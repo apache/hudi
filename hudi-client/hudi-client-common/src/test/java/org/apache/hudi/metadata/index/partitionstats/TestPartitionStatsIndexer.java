@@ -112,13 +112,13 @@ class TestPartitionStatsIndexer {
         .thenReturn((HoodieData) HoodieListData.eager(storedStats));
 
     try (MockedStatic<HoodieTableMetadataUtil> util = mockStatic(HoodieTableMetadataUtil.class, CALLS_REAL_METHODS);
-         MockedStatic<HoodieMetadataWriteUtils> writeUtils = mockStatic(HoodieMetadataWriteUtils.class)) {
+         MockedStatic<HoodieMetadataWriteUtils> writeUtils = mockStatic(HoodieMetadataWriteUtils.class, CALLS_REAL_METHODS)) {
       util.when(() -> HoodieTableMetadataUtil.getColumnsToIndex(any(), any(), any(), anyBoolean(), any(), any()))
           .thenReturn(columns);
       util.when(() -> HoodieTableMetadataUtil.translateWriteStatToFileStats(any(), any(), any(), any())).thenReturn(newStats);
       writeUtils.when(() -> HoodieMetadataWriteUtils.getMaxInstantTime(metaClient, "002")).thenReturn("002");
-      writeUtils.when(() -> HoodieMetadataWriteUtils.getFilesToFetchColumnStats(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
-          .thenReturn(Collections.singleton("old.parquet"));
+      writeUtils.when(() -> HoodieMetadataWriteUtils.getFilesToFetchColumnStats(any(), any(), any(), any(), any(), any(), any()))
+          .thenReturn(Collections.singletonMap("p1", Collections.singleton("old.parquet")));
 
       List<HoodieRecord> records = PartitionStatsIndexer.convertMetadataToPartitionStatsRecords(
           commit, "002", engineContext, writeConfig, metaClient, tableMetadata, metadataConfig, Option.empty(), false).collectAsList();
@@ -280,7 +280,7 @@ class TestPartitionStatsIndexer {
     List<IndexPartitionAndRecords> result;
     try (MockedStatic<PartitionStatsIndexer> mockedPartitionStatsIndexer = mockStatic(PartitionStatsIndexer.class)) {
       mockedPartitionStatsIndexer.when(() -> PartitionStatsIndexer.convertMetadataToPartitionStatsRecords(
-              any(), any(), any(), any(), any(), any(), any(), any(), anyBoolean()))
+              any(), any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any()))
           .thenReturn(partitionStatsData);
 
       result = indexer.buildUpdate(IndexUpdateContext.of(

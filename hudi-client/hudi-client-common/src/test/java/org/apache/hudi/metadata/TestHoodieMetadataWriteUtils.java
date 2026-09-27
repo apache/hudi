@@ -45,6 +45,8 @@ import org.apache.hudi.common.table.log.HoodieLogFormat;
 import org.apache.hudi.common.table.log.NativeLogFooterMetadata;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
+import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import org.apache.hudi.common.table.view.SpillableMapBasedFileSystemView;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.util.HoodieStorageUtils;
@@ -89,12 +91,15 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class TestHoodieMetadataWriteUtils {
 
-  @Test
-  void testGetFilesToFetchColumnStatsExcludesReplacedFileGroups() {
+  @ParameterizedTest
+  @EnumSource(value = FileSystemViewStorageType.class, names = {"MEMORY", "REMOTE_FIRST"})
+  void testGetFilesToFetchColumnStatsExcludesReplacedFileGroups(FileSystemViewStorageType storageType) {
     String partition = "p1";
     String instant = "002";
     FileSlice replaced = new FileSlice(partition, "001", "replaced");
@@ -114,7 +119,8 @@ public class TestHoodieMetadataWriteUtils {
     HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
     when(metaClient.getBasePath()).thenReturn(new StoragePath("/table"));
     doReturn(getDefaultStorageConf()).when(metaClient).getStorageConf();
-    HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withPath("/table").build();
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withPath("/table")
+        .withFileSystemViewConfig(FileSystemViewStorageConfig.newBuilder().withStorageType(storageType).build()).build();
     HoodieTableMetadata metadata = mock(HoodieTableMetadata.class);
     FileSystemViewManager manager = mock(FileSystemViewManager.class);
     SyncableFileSystemView committedView = mock(SyncableFileSystemView.class);
@@ -140,6 +146,8 @@ public class TestHoodieMetadataWriteUtils {
 
       assertEquals(new HashSet<>(Arrays.asList("untouched_1-0-1_001.parquet", ".untouched_001.log.1_1-0-1")), files);
       assertEquals(1, consolidatedViews.constructed().size());
+      // the timeline server is asked for the partition alone, a local view loads the partitions of the batch at once
+      verify(committedView, times(storageType == FileSystemViewStorageType.MEMORY ? 1 : 0)).loadPartitions(Collections.singletonList(partition));
     }
   }
 

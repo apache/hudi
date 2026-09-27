@@ -20,6 +20,8 @@ package org.apache.hudi.metadata;
 
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.data.HoodieBroadcast;
+import org.apache.hudi.common.data.HoodieBroadcastScope;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
@@ -44,8 +46,11 @@ import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.FileSystemViewStorageType;
+import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.table.view.TableFileSystemView;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
@@ -53,6 +58,7 @@ import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.common.util.collection.Triple;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieException;
@@ -68,6 +74,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -110,6 +117,26 @@ public class SecondaryIndexRecordGenerationUtils {
                                                                                       HoodieEngineContext engineContext,
                                                                                       HoodieWriteConfig writeConfig,
                                                                                       HoodieCommitMetadata commitMetadata) {
+    return convertWriteStatsToSecondaryIndexRecords(allWriteStats, instantTime, indexDefinition, metadataConfig, dataMetaClient, engineContext,
+        writeConfig, commitMetadata, Lazy.lazily(() -> getPreviousFileSlices(allWriteStats, instantTime, dataMetaClient, writeConfig, commitMetadata)),
+        new HoodieBroadcastScope(engineContext));
+  }
+
+  /**
+   * Converts the write stats to secondary index records, with the previous file slices of the file groups that the
+   * commit writes or replaces looked up by {@link #getPreviousFileSlices}. The file slices do not depend on the index,
+   * so the secondary indexes of a table share one lookup per commit. The broadcasts are made in the given scope.
+   */
+  public static <T> HoodieData<HoodieRecord> convertWriteStatsToSecondaryIndexRecords(List<HoodieWriteStat> allWriteStats,
+                                                                                      String instantTime,
+                                                                                      HoodieIndexDefinition indexDefinition,
+                                                                                      HoodieMetadataConfig metadataConfig,
+                                                                                      HoodieTableMetaClient dataMetaClient,
+                                                                                      HoodieEngineContext engineContext,
+                                                                                      HoodieWriteConfig writeConfig,
+                                                                                      HoodieCommitMetadata commitMetadata,
+                                                                                      Lazy<Map<HoodieFileGroupId, FileSlice>> previousFileSlices,
+                                                                                      HoodieBroadcastScope broadcastScope) {
     // Secondary index cannot support logs having inserts with current offering. So, lets validate that.
     if (allWriteStats.stream().anyMatch(writeStat -> {
       String fileName = FSUtils.getFileName(writeStat.getPath(), writeStat.getPartitionPath());
@@ -118,7 +145,7 @@ public class SecondaryIndexRecordGenerationUtils {
       throw new HoodieIOException("Secondary index cannot support logs having inserts with current offering. Please disable secondary index.");
     }
     return convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords(allWriteStats, instantTime, indexDefinition, metadataConfig, dataMetaClient,
-        engineContext, writeConfig, commitMetadata);
+        engineContext, writeConfig, commitMetadata, previousFileSlices, broadcastScope);
   }
 
   /**
@@ -147,6 +174,25 @@ public class SecondaryIndexRecordGenerationUtils {
                                                                                                         HoodieEngineContext engineContext,
                                                                                                         HoodieWriteConfig writeConfig,
                                                                                                         HoodieCommitMetadata commitMetadata) {
+    return convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords(allWriteStats, instantTime, indexDefinition, metadataConfig, dataMetaClient,
+        engineContext, writeConfig, commitMetadata, Lazy.lazily(() -> getPreviousFileSlices(allWriteStats, instantTime, dataMetaClient, writeConfig, commitMetadata)),
+        new HoodieBroadcastScope(engineContext));
+  }
+
+  /**
+   * Converts the write stats to secondary index records like {@link #convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords},
+   * with the previous file slices looked up by {@link #getPreviousFileSlices} and the broadcasts made in the given scope.
+   */
+  public static <T> HoodieData<HoodieRecord> convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords(List<HoodieWriteStat> allWriteStats,
+                                                                                                        String instantTime,
+                                                                                                        HoodieIndexDefinition indexDefinition,
+                                                                                                        HoodieMetadataConfig metadataConfig,
+                                                                                                        HoodieTableMetaClient dataMetaClient,
+                                                                                                        HoodieEngineContext engineContext,
+                                                                                                        HoodieWriteConfig writeConfig,
+                                                                                                        HoodieCommitMetadata commitMetadata,
+                                                                                                        Lazy<Map<HoodieFileGroupId, FileSlice>> previousFileSlices,
+                                                                                                        HoodieBroadcastScope broadcastScope) {
     HoodieSchema tableSchema = resolveTableSchema(dataMetaClient, () -> commitMetadata.getMetadata(HoodieCommitMetadata.SCHEMA_KEY));
     // a file group is identified by its partition and file id, the file id alone is only unique within a partition for files
     // written outside Hudi, e.g. Spark names a file part-00048-<job uuid> in every partition its task writes
@@ -154,18 +200,23 @@ public class SecondaryIndexRecordGenerationUtils {
         .collect(Collectors.groupingBy(writeStat -> new HoodieFileGroupId(writeStat.getPartitionPath(), writeStat.getFileId())));
     int parallelism = Math.max(Math.min(writeStatsByFileGroupId.size(), metadataConfig.getSecondaryIndexParallelism()), 1);
 
-    ReaderContextFactory<T> readerContextFactory = engineContext.getReaderContextFactory(dataMetaClient);
-    HoodieData<HoodieRecord> secondaryIndexRecords = engineContext.parallelize(new ArrayList<>(writeStatsByFileGroupId.entrySet()), parallelism).flatMap(
-        writeStatsByFileGroupIdEntry -> convertFileGroupWriteStatsToSecondaryIndexRecords(writeStatsByFileGroupIdEntry.getKey(), writeStatsByFileGroupIdEntry.getValue(),
-            instantTime, indexDefinition, dataMetaClient, readerContextFactory, tableSchema, writeConfig, getSliceView(writeConfig, dataMetaClient)).iterator());
+    List<HoodieFileGroupId> replacedFileGroups = getReplacedFileGroupsNotWritten(commitMetadata, dataMetaClient, writeStatsByFileGroupId.keySet());
+    Map<HoodieFileGroupId, FileSlice> latestFileSlices = previousFileSlices.get();
 
-    if (commitMetadata instanceof HoodieReplaceCommitMetadata && WriteOperationType.isUnknown(commitMetadata.getOperationType())
-        && !dataMetaClient.getTableConfig().hasRecordKey()) {
-      // a replace commit without a known operation type registers files written outside Hudi and drops the replaced
-      // file groups without rewriting their records under the same key
+    List<Triple<HoodieFileGroupId, List<HoodieWriteStat>, Option<FileSlice>>> fileGroupWrites = writeStatsByFileGroupId.entrySet().stream()
+        .map(entry -> Triple.of(entry.getKey(), entry.getValue(), Option.ofNullable(latestFileSlices.get(entry.getKey()))))
+        .collect(Collectors.toList());
+    TypedProperties props = writeConfig.getProps();
+    ReaderContextFactory<T> readerContextFactory = engineContext.getReaderContextFactory(dataMetaClient);
+    HoodieBroadcast<HoodieTableMetaClient> metaClientBroadcast = broadcastScope.broadcast(dataMetaClient);
+    HoodieData<HoodieRecord> secondaryIndexRecords = engineContext.parallelize(fileGroupWrites, parallelism).flatMap(
+        fileGroupWrite -> convertFileGroupWriteStatsToSecondaryIndexRecords(fileGroupWrite.getLeft(), fileGroupWrite.getMiddle(),
+            instantTime, indexDefinition, metaClientBroadcast.value(), readerContextFactory, tableSchema, props, fileGroupWrite.getRight()).iterator());
+
+    if (!replacedFileGroups.isEmpty()) {
       secondaryIndexRecords = secondaryIndexRecords.union(convertReplacedFileGroupsToSecondaryIndexRecords(
-          (HoodieReplaceCommitMetadata) commitMetadata, writeStatsByFileGroupId.keySet(), instantTime, indexDefinition, metadataConfig,
-          dataMetaClient, engineContext, writeConfig, tableSchema));
+          replacedFileGroups, latestFileSlices, instantTime, indexDefinition, metadataConfig, metaClientBroadcast, readerContextFactory,
+          engineContext, props, tableSchema));
     }
 
     // Deduplicate secondary index records by grouping by the secondary index key
@@ -213,7 +264,8 @@ public class SecondaryIndexRecordGenerationUtils {
         HoodieFileGroupId fileGroupId = entry.getKey().getRight();
         try {
           records.addAll(convertFileGroupWriteStatsToSecondaryIndexRecords(fileGroupId, entry.getValue(), instantTime, indexDefinition, dataMetaClient,
-              readerContextFactory, tableSchema, writeConfig, sliceView));
+              readerContextFactory, tableSchema, writeConfig.getProps(),
+              sliceView.getLatestMergedFileSliceBeforeOrOn(fileGroupId.getPartitionPath(), instantTime, fileGroupId.getFileId())));
         } catch (IOException e) {
           throw new HoodieIOException("Failed to generate the secondary index records of " + entry.getKey().getLeft() + " for file group " + fileGroupId, e);
         }
@@ -235,9 +287,8 @@ public class SecondaryIndexRecordGenerationUtils {
                                                                                           HoodieTableMetaClient dataMetaClient,
                                                                                           ReaderContextFactory<T> readerContextFactory,
                                                                                           HoodieSchema tableSchema,
-                                                                                          HoodieWriteConfig writeConfig,
-                                                                                          TableFileSystemView.SliceView sliceView) throws IOException {
-    TypedProperties props = writeConfig.getProps();
+                                                                                          TypedProperties props,
+                                                                                          Option<FileSlice> fileSliceOption) throws IOException {
     String fileId = fileGroupId.getFileId();
     String partition = fileGroupId.getPartitionPath();
     StoragePath basePath = dataMetaClient.getBasePath();
@@ -259,7 +310,6 @@ public class SecondaryIndexRecordGenerationUtils {
       // we should expect only 1 parquet file
       ValidationUtils.checkArgument(writeStats.size() == 1, "Only one new parquet file expected per file group per commit");
     }
-    Option<FileSlice> fileSliceOption = sliceView.getLatestMergedFileSliceBeforeOrOn(partition, instantTime, fileId);
     Map<String, String> recordKeyToSecondaryKeyForPreviousFileSlice;
     Map<String, String> recordKeyToSecondaryKeyForCurrentFileSlice;
     if (fileSliceOption.isPresent()) { // if previous file slice is present.
@@ -353,50 +403,115 @@ public class SecondaryIndexRecordGenerationUtils {
   }
 
   /**
-   * Generates delete records for every record of the file groups that the given replace commit replaces without
-   * writing to them again, e.g. files written outside Hudi that are superseded by newer files. A file group that
-   * the same commit writes again is skipped, because its rewritten records reach the index through the write stats.
+   * Looks up the latest merged file slice before or on the instant of the commit of each file group that the commit
+   * writes, or replaces without writing to it again. File groups without such a file slice are absent from the result.
+   */
+  public static Map<HoodieFileGroupId, FileSlice> getPreviousFileSlices(List<HoodieWriteStat> allWriteStats,
+                                                                        String instantTime,
+                                                                        HoodieTableMetaClient dataMetaClient,
+                                                                        HoodieWriteConfig writeConfig,
+                                                                        HoodieCommitMetadata commitMetadata) {
+    Set<HoodieFileGroupId> writtenFileGroupIds = allWriteStats.stream()
+        .map(writeStat -> new HoodieFileGroupId(writeStat.getPartitionPath(), writeStat.getFileId()))
+        .collect(Collectors.toCollection(LinkedHashSet::new));
+    List<HoodieFileGroupId> fileGroupIds = new ArrayList<>(writtenFileGroupIds);
+    fileGroupIds.addAll(getReplacedFileGroupsNotWritten(commitMetadata, dataMetaClient, writtenFileGroupIds));
+    return getLatestMergedFileSlices(writeConfig, dataMetaClient, instantTime, fileGroupIds);
+  }
+
+  /**
+   * Returns the file groups that a replace commit without a known operation type replaces on a table without record
+   * keys, and does not write to again. Such a commit registers files written outside Hudi and drops the replaced file
+   * groups, e.g. files superseded by newer files, without rewriting their records under the same key. A file group
+   * that the same commit writes again is skipped, because its rewritten records reach the index through the write stats.
+   */
+  private static List<HoodieFileGroupId> getReplacedFileGroupsNotWritten(HoodieCommitMetadata commitMetadata, HoodieTableMetaClient dataMetaClient,
+                                                                         Set<HoodieFileGroupId> writtenFileGroupIds) {
+    if (!(commitMetadata instanceof HoodieReplaceCommitMetadata) || !WriteOperationType.isUnknown(commitMetadata.getOperationType())
+        || dataMetaClient.getTableConfig().hasRecordKey()) {
+      return Collections.emptyList();
+    }
+    return ((HoodieReplaceCommitMetadata) commitMetadata).getPartitionToReplaceFileIds().entrySet().stream()
+        .flatMap(partitionAndFileIds -> partitionAndFileIds.getValue().stream()
+            .map(fileId -> new HoodieFileGroupId(partitionAndFileIds.getKey(), fileId))
+            .filter(fileGroupId -> !writtenFileGroupIds.contains(fileGroupId)))
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * Generates delete records for every record of the replaced file groups that are not written again by the commit.
    * A keyed table that takes this path can delete and insert the same key in one commit when a record moves
    * between file groups; {@link HoodieTableMetadataUtil#reduceByKeys} then prefers the non-deleted record.
    * A table without record keys never writes a file group it replaces, because the record index rejects such a commit.
    */
-  private static <T> HoodieData<HoodieRecord> convertReplacedFileGroupsToSecondaryIndexRecords(HoodieReplaceCommitMetadata replaceCommitMetadata,
-                                                                                               Set<HoodieFileGroupId> writtenFileGroupIds,
+  private static <T> HoodieData<HoodieRecord> convertReplacedFileGroupsToSecondaryIndexRecords(List<HoodieFileGroupId> replacedFileGroups,
+                                                                                               Map<HoodieFileGroupId, FileSlice> latestFileSlices,
                                                                                                String instantTime,
                                                                                                HoodieIndexDefinition indexDefinition,
                                                                                                HoodieMetadataConfig metadataConfig,
-                                                                                               HoodieTableMetaClient dataMetaClient,
+                                                                                               HoodieBroadcast<HoodieTableMetaClient> metaClientBroadcast,
+                                                                                               ReaderContextFactory<T> readerContextFactory,
                                                                                                HoodieEngineContext engineContext,
-                                                                                               HoodieWriteConfig writeConfig,
+                                                                                               TypedProperties props,
                                                                                                HoodieSchema tableSchema) {
-    List<Pair<String, String>> replacedFileGroups = replaceCommitMetadata.getPartitionToReplaceFileIds().entrySet().stream()
-        .flatMap(partitionAndFileIds -> partitionAndFileIds.getValue().stream()
-            .filter(fileId -> !writtenFileGroupIds.contains(new HoodieFileGroupId(partitionAndFileIds.getKey(), fileId)))
-            .map(fileId -> Pair.of(partitionAndFileIds.getKey(), fileId)))
-        .collect(Collectors.toList());
-    if (replacedFileGroups.isEmpty()) {
+    List<FileSlice> replacedFileSlices = new ArrayList<>();
+    for (HoodieFileGroupId replacedFileGroup : replacedFileGroups) {
+      FileSlice replacedFileSlice = latestFileSlices.get(replacedFileGroup);
+      if (replacedFileSlice == null) {
+        log.warn("Replaced file group {} in partition {} has no file slice to read the secondary keys to delete from",
+            replacedFileGroup.getFileId(), replacedFileGroup.getPartitionPath());
+      } else {
+        replacedFileSlices.add(replacedFileSlice);
+      }
+    }
+    if (replacedFileSlices.isEmpty()) {
       return engineContext.emptyHoodieData();
     }
-    TypedProperties props = writeConfig.getProps();
-    ReaderContextFactory<T> readerContextFactory = engineContext.getReaderContextFactory(dataMetaClient);
-    int parallelism = Math.max(Math.min(replacedFileGroups.size(), metadataConfig.getSecondaryIndexParallelism()), 1);
-    return engineContext.parallelize(replacedFileGroups, parallelism).flatMap(partitionAndFileId -> {
-      Option<FileSlice> replacedFileSlice = getSliceView(writeConfig, dataMetaClient)
-          .getLatestMergedFileSliceBeforeOrOn(partitionAndFileId.getKey(), instantTime, partitionAndFileId.getValue());
-      if (!replacedFileSlice.isPresent()) {
-        log.warn("Replaced file group {} in partition {} has no file slice to read the secondary keys to delete from",
-            partitionAndFileId.getValue(), partitionAndFileId.getKey());
-        return Collections.<HoodieRecord>emptyIterator();
-      }
+    int parallelism = Math.max(Math.min(replacedFileSlices.size(), metadataConfig.getSecondaryIndexParallelism()), 1);
+    return engineContext.parallelize(replacedFileSlices, parallelism).flatMap(replacedFileSlice -> {
       ClosableIterator<Pair<String, String>> recordKeyAndSecondaryKeyIterator = createSecondaryIndexRecordGenerator(
-          readerContextFactory.getContext(), dataMetaClient, replacedFileSlice.get(), tableSchema, indexDefinition, instantTime, props, false);
+          readerContextFactory.getContext(), metaClientBroadcast.value(), replacedFileSlice, tableSchema, indexDefinition, instantTime, props, false);
       return new CloseableMappingIterator<>(recordKeyAndSecondaryKeyIterator,
           pair -> createSecondaryIndexRecord(pair.getKey(), pair.getValue(), indexDefinition.getIndexName(), true));
     });
   }
 
-  private static TableFileSystemView.SliceView getSliceView(HoodieWriteConfig config, HoodieTableMetaClient dataMetaClient) {
-    return createViewManager(config, dataMetaClient).getFileSystemView(dataMetaClient);
+  /**
+   * Looks up the latest merged file slice before or on the given instant of each file group, on one file system view
+   * that is closed afterwards. File groups without such a file slice are absent from the result.
+   */
+  private static Map<HoodieFileGroupId, FileSlice> getLatestMergedFileSlices(HoodieWriteConfig config,
+                                                                             HoodieTableMetaClient dataMetaClient,
+                                                                             String instantTime,
+                                                                             List<HoodieFileGroupId> fileGroupIds) {
+    if (fileGroupIds.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    FileSystemViewManager viewManager = createViewManager(config, dataMetaClient);
+    try {
+      SyncableFileSystemView view = viewManager.getFileSystemView(dataMetaClient);
+      Map<HoodieFileGroupId, FileSlice> latestFileSlices = new HashMap<>();
+      FileSystemViewStorageType storageType = config.getViewStorageConfig().getStorageType();
+      if (storageType == FileSystemViewStorageType.REMOTE_FIRST || storageType == FileSystemViewStorageType.REMOTE_ONLY) {
+        // the timeline server answers the lookup of one file group without sending the other file groups of its partition
+        fileGroupIds.forEach(fileGroupId -> {
+          Option<FileSlice> fileSlice = view.getLatestMergedFileSliceBeforeOrOn(fileGroupId.getPartitionPath(), instantTime, fileGroupId.getFileId());
+          if (fileSlice.isPresent()) {
+            latestFileSlices.put(fileGroupId, fileSlice.get());
+          }
+        });
+      } else {
+        Map<String, Set<String>> fileIdsByPartition = fileGroupIds.stream().collect(Collectors.groupingBy(
+            HoodieFileGroupId::getPartitionPath, Collectors.mapping(HoodieFileGroupId::getFileId, Collectors.toSet())));
+        view.loadPartitions(new ArrayList<>(fileIdsByPartition.keySet()));
+        fileIdsByPartition.forEach((partition, fileIds) -> view.getLatestMergedFileSlicesBeforeOrOn(partition, instantTime)
+            .filter(fileSlice -> fileIds.contains(fileSlice.getFileId()))
+            .forEach(fileSlice -> latestFileSlices.put(new HoodieFileGroupId(partition, fileSlice.getFileId()), fileSlice)));
+      }
+      return latestFileSlices;
+    } finally {
+      viewManager.close();
+    }
   }
 
   private static FileSystemViewManager createViewManager(HoodieWriteConfig config, HoodieTableMetaClient dataMetaClient) {
@@ -447,16 +562,18 @@ public class SecondaryIndexRecordGenerationUtils {
     Option<HoodieSchema> tableSchema = fileSlices.stream().anyMatch(slice -> !hasDataBaseFile(slice.getFileSlice()))
         ? Option.of(resolveTableSchema(metaClient))
         : Option.empty();
+    String latestCompletedInstant = metaClient.getActiveTimeline().filterCompletedInstants().lastInstant().map(HoodieInstant::requestedTime).orElse("");
+    HoodieBroadcast<HoodieTableMetaClient> metaClientBroadcast = engineContext.broadcast(metaClient);
     return engineContext.parallelize(fileSlices, parallelism).flatMap(partitionAndBaseFile -> {
       final FileSlice fileSlice = partitionAndBaseFile.getFileSlice();
+      final HoodieTableMetaClient taskMetaClient = metaClientBroadcast.value();
       // the storage path keeps the directory prefix of a file written outside Hudi, which its file name alone loses
       HoodieSchema readerSchema = hasDataBaseFile(fileSlice)
-          ? HoodieIOFactory.getIOFactory(metaClient.getStorage()).getFileFormatUtils(baseFileFormat)
-              .readSchema(metaClient.getStorage(), fileSlice.getBaseFile().get().getStoragePath())
+          ? HoodieIOFactory.getIOFactory(taskMetaClient.getStorage()).getFileFormatUtils(baseFileFormat)
+              .readSchema(taskMetaClient.getStorage(), fileSlice.getBaseFile().get().getStoragePath())
           : tableSchema.get();
       ClosableIterator<Pair<String, String>> secondaryIndexGenerator = createSecondaryIndexRecordGenerator(
-          readerContextFactory.getContext(), metaClient, fileSlice, readerSchema, indexDefinition,
-          metaClient.getActiveTimeline().filterCompletedInstants().lastInstant().map(HoodieInstant::requestedTime).orElse(""), props, false);
+          readerContextFactory.getContext(), taskMetaClient, fileSlice, readerSchema, indexDefinition, latestCompletedInstant, props, false);
       return new CloseableMappingIterator<>(secondaryIndexGenerator, pair -> createSecondaryIndexRecord(pair.getKey(), pair.getValue(), indexDefinition.getIndexName(), false));
     });
   }
