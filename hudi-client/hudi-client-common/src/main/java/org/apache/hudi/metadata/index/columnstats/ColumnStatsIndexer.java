@@ -243,6 +243,41 @@ public class ColumnStatsIndexer extends BaseIndexer {
         });
   }
 
+  /**
+   * Convert clean metadata to column stats index records marking the stats of the given columns of every cleaned file
+   * as deleted in the given metadata partition.
+   *
+   * @param cleanMetadata         - Clean action metadata
+   * @param engineContext         - Engine context
+   * @param columnsToIndex        - Columns whose stats are deleted
+   * @param indexVersion          - Version of the index the records belong to
+   * @param metadataPartitionName - Metadata partition the records belong to
+   * @param parallelism           - Maximum parallelism for record generation
+   * @return Column stats index records for the clean metadata
+   */
+  public static HoodieData<HoodieRecord> convertMetadataToColumnStatsRecords(
+      HoodieCleanMetadata cleanMetadata,
+      HoodieEngineContext engineContext,
+      List<String> columnsToIndex,
+      HoodieIndexVersion indexVersion,
+      String metadataPartitionName,
+      int parallelism) {
+    List<Pair<String, String>> deleteFileList = new ArrayList<>();
+    cleanMetadata.getPartitionMetadata().forEach((partition, partitionMetadata) ->
+        partitionMetadata.getDeletePathPatterns().forEach(entry -> deleteFileList.add(Pair.of(partition, entry))));
+    if (deleteFileList.isEmpty() || columnsToIndex.isEmpty()) {
+      return engineContext.emptyHoodieData();
+    }
+    return engineContext.parallelize(deleteFileList, Math.max(Math.min(deleteFileList.size(), parallelism), 1))
+        .flatMap(deleteFileInfoPair -> {
+          List<HoodieColumnRangeMetadata<Comparable>> columnRangeMetadataList = columnsToIndex.stream()
+              .map(columnName -> HoodieColumnRangeMetadata.stub(deleteFileInfoPair.getRight(), columnName, indexVersion))
+              .collect(Collectors.toList());
+          return HoodieMetadataPayload.createColumnStatsRecords(deleteFileInfoPair.getLeft(), columnRangeMetadataList, true,
+              metadataPartitionName, COLUMN_STATS.getRecordType()).iterator();
+        });
+  }
+
   private static Stream<HoodieRecord> translateWriteStatToColumnStats(
       HoodieWriteStat writeStat,
       HoodieTableMetaClient datasetMetaClient,
