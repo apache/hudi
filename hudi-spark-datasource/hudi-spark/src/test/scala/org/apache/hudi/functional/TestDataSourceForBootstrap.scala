@@ -47,7 +47,7 @@ import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.{CsvSource, EnumSource}
+import org.junit.jupiter.params.provider.{CsvSource, EnumSource, ValueSource}
 
 import java.time.Instant
 import java.util.Collections
@@ -466,6 +466,45 @@ class TestDataSourceForBootstrap {
       assertEquals(expected, read(dataSkipping = true, filter), filter)
     }
     spark.sql(s"drop table $tableName")
+  }
+
+  /**
+   * A metadata-only bootstrap with column stats enabled, the Spark default, succeeds and registers the column stats
+   * index definition like any other commit.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = Array("COPY_ON_WRITE", "MERGE_ON_READ"))
+  def testMetadataBootstrapWithColumnStats(tableType: String): Unit = {
+    val timestamp = Instant.now.toEpochMilli
+    val jsc = JavaSparkContext.fromSparkContext(spark.sparkContext)
+
+    val sourceDF = TestBootstrap.generateTestRawTripDataset(timestamp, 0, numRecords, partitionPaths.asJava, jsc,
+      spark.sqlContext)
+
+    sourceDF.write.format("parquet")
+      .partitionBy("datestr")
+      .mode(SaveMode.Overwrite)
+      .save(srcPath)
+
+    val writeOpts = commonOpts ++ Map(
+      DataSourceWriteOptions.HIVE_STYLE_PARTITIONING.key -> "true",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "datestr",
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "true"
+    )
+    runBootstrapAndVerifyCommit(tableType, writeOpts, classOf[SimpleKeyGenerator].getName)
+
+    val metaClient = HoodieTestUtils.createMetaClient(storage, basePath)
+    assertTrue(metaClient.getTableConfig.getMetadataPartitions.contains(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS))
+    assertTrue(metaClient.getIndexForMetadataPartition(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS).isPresent)
+    assertEquals(sort(sourceDF).collectAsList(),
+      sort(dropMetaCols(spark.read.format("hudi").load(basePath))).collectAsList())
+    // The skeleton files have no stats for data columns, so data skipping right after the bootstrap keeps them
+    val filter = "driver >= 'driver_5'"
+    assertEquals(sort(sourceDF.filter(filter)).collectAsList(),
+      sort(dropMetaCols(spark.read.format("hudi")
+        .option(HoodieMetadataConfig.ENABLE.key, "true")
+        .option(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key, "true")
+        .load(basePath).filter(filter))).collectAsList())
   }
 
   @Test
