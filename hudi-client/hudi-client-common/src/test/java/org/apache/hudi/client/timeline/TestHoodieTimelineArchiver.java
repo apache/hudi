@@ -25,21 +25,38 @@ import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.versioning.v1.ActiveTimelineV1;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.testutils.InProcessTimeGenerator;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieArchivalConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.HoodieWriteableTestTable;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.function.Predicate;
 
 import static org.apache.hudi.common.testutils.SchemaTestUtil.getSchemaFromResource;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -99,6 +116,63 @@ class TestHoodieTimelineArchiver extends HoodieCommonTestHarness {
   }
 
   /**
+   * The archival lists the temporary folder once and deletes only the marker directories it finds there; when the
+   * listing fails, it deletes the marker directory of every archived instant.
+   */
+  @ParameterizedTest
+  @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+  void archiveIfRequired_onlyDeletesExistingMarkerDirs(boolean useLsmArchiver, boolean failTempFolderListing) throws Exception {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig
+        .newBuilder()
+        .withPath(tempDir.toString())
+        .withArchivalConfig(HoodieArchivalConfig.newBuilder()
+            .archiveCommitsWith(2, 3)
+            .build())
+        .withMarkersType("DIRECT")
+        .build();
+    StorageConfiguration<Configuration> conf = HadoopFSUtils.getStorageConfWithCopy(
+        metaClient.getStorageConf().unwrapAs(Configuration.class));
+    RecordingLocalFileSystem.register(conf.unwrap());
+    if (failTempFolderListing) {
+      conf.unwrap().setClass(RecordingLocalFileSystem.FILE_IMPL_KEY, TempFolderListingFailingFileSystem.class, FileSystem.class);
+    }
+    metaClient = HoodieTestUtils.createMetaClient(conf, basePath);
+    HoodieEngineContext context = new HoodieLocalEngineContext(conf);
+    HoodieStorage hoodieStorage = metaClient.getStorage();
+    HoodieWriteableTestTable testTable = new HoodieWriteableTestTable(basePath, hoodieStorage, metaClient, SCHEMA, null, null, Option.of(context));
+    List<String> instantTimes = new ArrayList<>();
+    for (int i = 0; i < 5; i++) {
+      instantTimes.add(InProcessTimeGenerator.createNewInstantTime());
+      testTable.addCommit(instantTimes.get(i));
+    }
+    StoragePath leftOverMarkerDir = new StoragePath(metaClient.getMarkerFolderPath(instantTimes.get(1)));
+    hoodieStorage.create(new StoragePath(leftOverMarkerDir, "MARKERS.type")).close();
+    HoodieTable hoodieTable = setupMockHoodieTable(context, writeConfig);
+    when(hoodieTable.getStorage()).thenReturn(hoodieStorage);
+    HoodieTimelineArchiver archiver = useLsmArchiver
+        ? new TimelineArchiverV2<>(writeConfig, hoodieTable) : new TimelineArchiverV1<>(writeConfig, hoodieTable);
+    RecordingLocalFileSystem.reset();
+
+    // three commits are archived, which the timeline-v1 archiver counts per instant state
+    assertEquals(useLsmArchiver ? 3 : 9, archiver.archiveIfRequired(context));
+
+    Predicate<Call> tempFolderListing = Call.operation("listStatus").and(Call.pathEndsWith(HoodieTableMetaClient.TEMPFOLDER_NAME));
+    assertEquals(1, RecordingLocalFileSystem.count(tempFolderListing),
+        () -> "Listings of the temporary folder: " + RecordingLocalFileSystem.describe(tempFolderListing));
+    // without the listing, the marker directory of each archived instant is probed, per instant state for timeline v1
+    long expectedCallsPerArchivedInstant = failTempFolderListing ? (useLsmArchiver ? 1 : 3) : 0;
+    for (int i = 0; i < instantTimes.size(); i++) {
+      Predicate<Call> markerDirCalls = Call.pathContains(HoodieTableMetaClient.TEMPFOLDER_NAME + "/" + instantTimes.get(i));
+      if (i != 1) {
+        assertEquals(i < 3 ? expectedCallsPerArchivedInstant : 0, RecordingLocalFileSystem.count(markerDirCalls),
+            () -> "Calls on the marker directory of an instant without one: " + RecordingLocalFileSystem.describe(markerDirCalls));
+      }
+    }
+    assertFalse(hoodieStorage.exists(leftOverMarkerDir));
+    RecordingLocalFileSystem.reset();
+  }
+
+  /**
    * The LSM writer must build its config on a table upgraded to version 10.
    *
    * <p>{@code LSMTimelineWriter#getOrCreateWriterConfig} inherits the parent config's props and then
@@ -134,6 +208,20 @@ class TestHoodieTimelineArchiver extends HoodieCommonTestHarness {
     assertEquals(MetaFieldsMode.NONE, lsmConfig.getMetaFieldsMode(),
         "the LSM writer's explicit NONE mode must win over the table's inherited ALL");
     assertFalse(lsmConfig.populateMetaFields());
+  }
+
+  /**
+   * Recording file system whose listings of the temporary folder fail after they are recorded.
+   */
+  private static class TempFolderListingFailingFileSystem extends RecordingLocalFileSystem {
+    @Override
+    public FileStatus[] listStatus(Path f) throws IOException {
+      FileStatus[] statuses = super.listStatus(f);
+      if (f.toString().endsWith(HoodieTableMetaClient.TEMPFOLDER_NAME)) {
+        throw new IOException("Simulated failure to list " + f);
+      }
+      return statuses;
+    }
   }
 
   private HoodieTable setupMockHoodieTable(HoodieEngineContext context, HoodieWriteConfig writeConfig) {
