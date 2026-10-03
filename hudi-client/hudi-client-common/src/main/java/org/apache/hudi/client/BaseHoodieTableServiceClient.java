@@ -38,6 +38,7 @@ import org.apache.hudi.common.model.ActionType;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.TableServiceType;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -661,8 +662,17 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
       return;
     }
 
+    // Compaction only applies to merge-on-read tables. The table type is taken from the table, not the write config,
+    // which can carry compaction options meant for other tables (e.g. session-level SQL configs).
+    HoodieTableType tableType = table.getMetaClient().getTableType();
+    boolean isMergeOnRead = tableType == HoodieTableType.MERGE_ON_READ;
+    if (!isMergeOnRead && (config.inlineCompactionEnabled() || config.scheduleInlineCompaction() || config.inlineLogCompactionEnabled())) {
+      log.warn("Skipping inline compaction configured for {} table {}: compaction only applies to merge-on-read tables",
+          tableType, config.getBasePath());
+    }
+
     // Do an inline compaction if enabled
-    if (config.inlineCompactionEnabled()) {
+    if (isMergeOnRead && config.inlineCompactionEnabled()) {
       metadata.addMetadata(HoodieCompactionConfig.INLINE_COMPACT.key(), "true");
       inlineCompaction(table, extraMetadata);
     } else {
@@ -670,7 +680,7 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
     }
 
     // if just inline schedule is enabled
-    if (!config.inlineCompactionEnabled() && config.scheduleInlineCompaction()
+    if (isMergeOnRead && !config.inlineCompactionEnabled() && config.scheduleInlineCompaction()
         && table.getActiveTimeline().getWriteTimeline().filterPendingCompactionTimeline().empty()) {
       // proceed only if there are no pending compactions
       metadata.addMetadata(HoodieCompactionConfig.SCHEDULE_INLINE_COMPACT.key(), "true");
@@ -678,7 +688,7 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
     }
 
     // Do an inline log compaction if enabled
-    if (config.inlineLogCompactionEnabled()) {
+    if (isMergeOnRead && config.inlineLogCompactionEnabled()) {
       runAnyPendingLogCompactions(table);
       metadata.addMetadata(HoodieCompactionConfig.INLINE_LOG_COMPACT.key(), "true");
       inlineLogCompact(extraMetadata);
