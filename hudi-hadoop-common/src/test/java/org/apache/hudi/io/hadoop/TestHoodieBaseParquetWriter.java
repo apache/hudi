@@ -33,12 +33,15 @@ import org.apache.hudi.storage.StoragePath;
 
 import lombok.Getter;
 import lombok.Setter;
+import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.parquet.avro.AvroSchemaConverter;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.Properties;
@@ -117,5 +120,30 @@ public class TestHoodieBaseParquetWriter {
       assertFalse(writer.canWrite(),
           "The writer stops write new records while the file doesn't reach the max file size limit");
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1, 5000})
+  void testWrittenFileSizeMatchesFileLength(int numRecords) throws IOException {
+    HoodieSchema schema = HoodieTestDataGenerator.HOODIE_SCHEMA;
+    HoodieAvroWriteSupport writeSupport = new HoodieAvroWriteSupport(new AvroSchemaConverter().convert(schema.toAvroSchema()),
+        schema, Option.empty(), new Properties());
+    // Small row groups and pages so the larger case spans several row groups.
+    HoodieParquetConfig<HoodieAvroWriteSupport> parquetConfig =
+        new HoodieParquetConfig<>(writeSupport, CompressionCodecName.GZIP, 64 * 1024, 4 * 1024,
+            1024 * 1024 * 1024L, HoodieTestUtils.getDefaultStorageConfWithDefaults(), 0, true);
+    StoragePath filePath = new StoragePath(new StoragePath(tempDir.toUri()), "test_written_size.parquet");
+
+    MockHoodieParquetWriter writer = new MockHoodieParquetWriter(filePath, parquetConfig);
+    try (HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator()) {
+      for (GenericRecord record : dataGen.generateGenericRecords(numRecords)) {
+        writer.write(record);
+      }
+    }
+    assertFalse(writer.getWrittenFileSize().isPresent());
+    writer.close();
+
+    long fileLength = HoodieTestUtils.getStorage(filePath).getPathInfo(filePath).getLength();
+    assertEquals(fileLength, writer.getWrittenFileSize().get());
   }
 }

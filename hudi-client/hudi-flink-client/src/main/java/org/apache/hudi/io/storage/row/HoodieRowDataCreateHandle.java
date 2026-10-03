@@ -268,7 +268,8 @@ public class HoodieRowDataCreateHandle implements Serializable {
     stat.setFileId(fileId);
     StoragePath storagePath = convertToStoragePath(path);
     stat.setPath(new StoragePath(writeConfig.getBasePath()), storagePath);
-    long fileSizeInBytes = FSUtils.getFileSize(table.getStorage(), storagePath);
+    Option<Long> writtenFileSize = fileWriter.getWrittenFileSize();
+    long fileSizeInBytes = writtenFileSize.isPresent() ? writtenFileSize.get() : FSUtils.getFileSize(table.getStorage(), storagePath);
     stat.setTotalWriteBytes(fileSizeInBytes);
     stat.setFileSizeInBytes(fileSizeInBytes);
     stat.setTotalWriteErrors(writeStatus.getTotalErrorRecords());

@@ -192,6 +192,11 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
   }
 
   @Override
+  public Option<Long> getWrittenFileSize() {
+    return Option.empty();
+  }
+
+  @Override
   protected HoodieBaseVortexWriter.ArrowWriter<InternalRow> createArrowWriter(VectorSchemaRoot root) {
     return SparkArrowWriterAdapter.of(ArrowWriter$.MODULE$.create(root));
   }

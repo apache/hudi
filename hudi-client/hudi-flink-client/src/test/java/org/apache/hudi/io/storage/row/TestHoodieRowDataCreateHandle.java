@@ -28,6 +28,7 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieFlinkTable;
 import org.apache.hudi.testutils.HoodieFlinkClientTestHarness;
@@ -54,6 +55,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Test cases for {@link HoodieRowDataCreateHandle}.
@@ -126,6 +132,31 @@ public class TestHoodieRowDataCreateHandle extends HoodieFlinkClientTestHarness 
       assertEquals(mode.isFileNamePopulated() ? file.getName() : null,
           Objects.toString(stored.get(HoodieRecord.FILENAME_METADATA_FIELD), null));
     }
+  }
+
+  @Test
+  void testCloseTakesFileSizeFromWriter() throws Exception {
+    RowType rowType = (RowType) DataTypes.ROW(DataTypes.FIELD("id", DataTypes.STRING())).notNull().getLogicalType();
+    HoodieSchema schema = HoodieSchemaConverter.convertToSchema(rowType);
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withEngineType(EngineType.FLINK)
+        .withEmbeddedTimelineServerEnabled(false)
+        .withSchema(schema.toString())
+        .build();
+    HoodieFlinkTable<?> table = spy(HoodieFlinkTable.create(config, context, metaClient));
+    HoodieStorage storage = spy(table.getStorage());
+    doReturn(storage).when(table).getStorage();
+    HoodieRowDataCreateHandle handle = new HoodieRowDataCreateHandle(
+        table, config, PARTITION_PATH, FILE_ID, INSTANT_TIME, TASK_PARTITION_ID, TASK_ID, TASK_EPOCH_ID,
+        HoodieSchemaUtils.addMetadataFields(schema, false), false, false);
+    handle.write("id1", PARTITION_PATH, GenericRowData.of(StringData.fromString("id1")));
+    WriteStatus status = handle.close();
+
+    verify(storage, never()).getPathInfo(argThat(path -> path.getName().equals(handle.getFileName())));
+    long fileLength = metaClient.getStorage().getPathInfo(new StoragePath(basePath, status.getStat().getPath())).getLength();
+    assertEquals(fileLength, status.getStat().getFileSizeInBytes());
+    assertEquals(fileLength, status.getStat().getTotalWriteBytes());
   }
 
   @Test
