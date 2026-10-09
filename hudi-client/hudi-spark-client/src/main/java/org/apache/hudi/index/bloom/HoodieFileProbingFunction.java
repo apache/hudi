@@ -138,7 +138,7 @@ public class HoodieFileProbingFunction implements
 
             final HoodieBaseFile baseFile = fileIDBaseFileMap.get(fileId);
             Collection<Pair<String, Long>> matchingKeysAndPositions = HoodieIndexUtils.filterKeysFromFile(
-                baseFile.getStoragePath(), candidateRecordKeys, HoodieStorageUtils.getStorage(baseFile.getStoragePath(), storageConf));
+                baseFile, candidateRecordKeys, HoodieStorageUtils.getStorage(baseFile.getStoragePath(), storageConf));
 
             log.debug(
                 "Bloom filter candidates ({}) / false positives ({}), actual matches ({})",
