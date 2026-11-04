@@ -131,7 +131,6 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
   private static final int COLUMN_STATS_METADATA_FIELD_OFFSET = BLOOM_FILTER_METADATA_FIELD_OFFSET + 1;
   private static final int RECORD_INDEX_METADATA_FIELD_OFFSET = COLUMN_STATS_METADATA_FIELD_OFFSET + 1;
   private static final int SECONDARY_INDEX_METADATA_FIELD_OFFSET = RECORD_INDEX_METADATA_FIELD_OFFSET + 1;
-  private static final int VECTOR_INDEX_METADATA_FIELD_OFFSET = SECONDARY_INDEX_METADATA_FIELD_OFFSET + 1;
 
   /**
    * HoodieMetadata schema field ids
@@ -887,12 +886,6 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
       return Option.of(record);
     } else {
       // Otherwise, the assumption is that the schema required contains the metadata fields so we construct a new GenericRecord with these fields
-      List<Schema.Field> fields = schema.getFields();
-      if (fields.size() <= VECTOR_INDEX_METADATA_FIELD_OFFSET || !KEY_FIELD_NAME.equals(fields.get(KEY_FIELD_OFFSET).name())) {
-        // Without this check a schema lacking the metadata fields could take the positional writes below and
-        // return a record with values in the wrong fields instead of failing.
-        throw new HoodieMetadataException("Metadata payload schema must contain the Hudi metadata fields: " + schema);
-      }
       GenericData.Record record = new GenericData.Record(schema);
       record.put(KEY_FIELD_OFFSET, key);
       record.put(TYPE_FIELD_OFFSET, type);
@@ -912,7 +905,12 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
         record.put(SECONDARY_INDEX_METADATA_FIELD_OFFSET, secondaryIndexMetadata);
       }
       if (vectorIndexMetadata != null) {
-        record.put(VECTOR_INDEX_METADATA_FIELD_OFFSET, vectorIndexMetadata);
+        // By name: a schema that predates the vector field (e.g. an upgrade/downgrade rewrite) has no slot for it.
+        if (schema.getField(SCHEMA_FIELD_ID_VECTOR_INDEX) == null) {
+          throw new HoodieMetadataException("Cannot write a vector index metadata record: schema has no "
+              + SCHEMA_FIELD_ID_VECTOR_INDEX + " field: " + schema);
+        }
+        record.put(SCHEMA_FIELD_ID_VECTOR_INDEX, vectorIndexMetadata);
       }
       return Option.of(record);
     }

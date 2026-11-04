@@ -19,6 +19,7 @@
 
 package org.apache.hudi.metadata;
 
+import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.avro.model.HoodieVectorIndexActiveManifest;
 import org.apache.hudi.avro.model.HoodieVectorIndexCentroids;
 import org.apache.hudi.avro.model.HoodieVectorIndexClusterStats;
@@ -27,15 +28,25 @@ import org.apache.hudi.avro.model.HoodieVectorIndexPostingDelta;
 import org.apache.hudi.avro.model.HoodieVectorIndexQuantizer;
 import org.apache.hudi.avro.model.HoodieVectorIndexSourceInstantMarker;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.exception.HoodieMetadataException;
 
+import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TestVectorIndexMetadataPayload {
@@ -158,5 +169,64 @@ class TestVectorIndexMetadataPayload {
         (HoodieVectorIndexQuantizer) record.getData().getVectorIndexMetadata().get();
     assertEquals("IVF_RABITQ", quantizer.getQuantizerType());
     assertEquals(42L, quantizer.getRandomSeed());
+  }
+
+  @Test
+  void testNonVectorPayloadInsertsIntoPreVectorSchema() throws IOException {
+    // A metadata-table schema that predates the vector field, as an upgrade/downgrade rewrite passes.
+    HoodieRecord<HoodieMetadataPayload> files =
+        HoodieMetadataPayload.createPartitionFilesRecord("p1", Collections.emptyMap(), Collections.emptyList());
+
+    GenericRecord inserted = (GenericRecord) files.getData().getInsertValue(preVectorSchema()).get();
+
+    assertEquals("p1", inserted.get(HoodieMetadataPayload.KEY_FIELD_NAME).toString());
+    assertNotNull(inserted.get(HoodieMetadataPayload.SCHEMA_FIELD_NAME_METADATA));
+  }
+
+  @Test
+  void testVectorPayloadRejectsPreVectorSchema() {
+    HoodieRecord<HoodieMetadataPayload> posting = postingRecord();
+
+    HoodieMetadataException e = assertThrows(HoodieMetadataException.class,
+        () -> posting.getData().getInsertValue(preVectorSchema()));
+    assertTrue(e.getMessage().contains(HoodieMetadataPayload.SCHEMA_FIELD_ID_VECTOR_INDEX), e.getMessage());
+  }
+
+  @Test
+  void testPayloadsInsertIntoFieldsByNameWithFullSchema() throws IOException {
+    Schema fullSchema = withMetaFields(HoodieMetadataRecord.getClassSchema());
+
+    GenericRecord files = (GenericRecord) HoodieMetadataPayload.createPartitionFilesRecord(
+        "p1", Collections.emptyMap(), Collections.emptyList()).getData().getInsertValue(fullSchema).get();
+    assertEquals("p1", files.get(HoodieMetadataPayload.KEY_FIELD_NAME).toString());
+    assertNotNull(files.get(HoodieMetadataPayload.SCHEMA_FIELD_NAME_METADATA));
+    assertNull(files.get(HoodieMetadataPayload.SCHEMA_FIELD_ID_VECTOR_INDEX));
+
+    HoodieRecord<HoodieMetadataPayload> posting = postingRecord();
+    GenericRecord vector = (GenericRecord) posting.getData().getInsertValue(fullSchema).get();
+    assertEquals(posting.getRecordKey(), vector.get(HoodieMetadataPayload.KEY_FIELD_NAME).toString());
+    assertNull(vector.get(HoodieMetadataPayload.SCHEMA_FIELD_NAME_METADATA));
+    assertEquals(posting.getData().getVectorIndexMetadata().get(),
+        vector.get(HoodieMetadataPayload.SCHEMA_FIELD_ID_VECTOR_INDEX));
+  }
+
+  private static HoodieRecord<HoodieMetadataPayload> postingRecord() {
+    return HoodieMetadataPayload.createVectorIndexPostingRecord(
+        7, "rk-1", 3, 1, "file-group-1", "dt=2026-04-01", "20260603120000",
+        new byte[] {0x01, 0x02}, 1.5f, 123456789L, "vector_index_demo");
+  }
+
+  /** The current metadata record schema minus the vector field, with Hudi meta fields as the MDT writer adds. */
+  private static Schema preVectorSchema() {
+    Schema current = HoodieMetadataRecord.getClassSchema();
+    List<Schema.Field> fields = current.getFields().stream()
+        .filter(field -> !HoodieMetadataPayload.SCHEMA_FIELD_ID_VECTOR_INDEX.equals(field.name()))
+        .map(field -> new Schema.Field(field.name(), field.schema(), field.doc(), field.defaultVal()))
+        .collect(Collectors.toList());
+    return withMetaFields(Schema.createRecord(current.getName(), current.getDoc(), current.getNamespace(), false, fields));
+  }
+
+  private static Schema withMetaFields(Schema schema) {
+    return HoodieSchemaUtils.addMetadataFields(HoodieSchema.fromAvroSchema(schema)).toAvroSchema();
   }
 }
