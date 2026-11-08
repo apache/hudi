@@ -1331,7 +1331,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       case attr: AttributeReference if rangeCheckedKeyIds.contains(attr.exprId) => attr.withExprId(rangeCheckedKeyIds(attr.exprId))
     }
 
-    bindReference(rangeCheckedExpr, joinedExpectedOutputAttributes, allowFailures = false)
+    // NOTE: The rows these expressions are evaluated against are deserialized from Avro, where
+    //       tinyint and smallint columns are stored as int. Read such columns as int and cast
+    //       them back, otherwise the generated code calls getByte/getShort on an int slot.
+    bindReference(rangeCheckedExpr, joinedExpectedOutputAttributes, allowFailures = false).transform {
+      case ref: BoundReference if ref.dataType == ByteType || ref.dataType == ShortType =>
+        castIfNeeded(ref.copy(dataType = IntegerType), ref.dataType)
+    }
   }
 
   /**
