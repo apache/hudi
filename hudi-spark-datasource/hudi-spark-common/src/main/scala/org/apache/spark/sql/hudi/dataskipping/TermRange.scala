@@ -68,10 +68,15 @@ case class ColumnStatsSource(indexedCols: Seq[String]) extends RangeSource {
  * Expression index: the stats of one `f(col)`, stored under the source column's name. Only a term that is
  * that `f(col)` has a range; any other term, including the bare column of a non-identity index, has none.
  * A rule step may still reach the indexed `f(col)` as its child, for ex `CAST(hour(ts) AS BIGINT)`.
+ *
+ * NOTE: The range has no `rows`. The value count of an expression index is the number of non-null values of
+ *       `f(col)`, while the one of a column stats index counts every row. IS NOT NULL keeps a file whose null count
+ *       is below its row count, so it would drop a file holding at least as many NULLs as values, matching rows
+ *       included. Without `rows`, IS NOT NULL keeps every file.
  */
 case class ExpressionIndexSource(indexed: IndexedExpression) extends RangeSource {
   override def rangeOf(term: Expression): Option[TermRange] =
-    if (indexed.matches(term)) Some(TermRange.ofStatsColumns(indexed.sourceColumn)) else None
+    if (indexed.matches(term)) Some(TermRange.ofStatsColumns(indexed.sourceColumn).copy(rows = None)) else None
 }
 
 object TermRange {
