@@ -29,6 +29,7 @@ import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.data.HoodieJavaRDD;
+import org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap;
 import org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap$;
 
 import lombok.extern.slf4j.Slf4j;
@@ -166,11 +167,9 @@ public final class SparkVectorIndexBootstrap {
           jsc, vectorRows, dimension, numClusters, sampleFraction, totalVectors, vectorType, metric,
           resolvedOptions.maxIterations, quantizerSeed, indexName);
       float[][] centroids = trainingArtifacts.centroids;
-      Object routingModel = trainingArtifacts.routingModel;
-      float[][] coarseCentroids = routingModel == null ? null
-          : TwoLevelKMeansBootstrap$.MODULE$.coarseCentroidsForJava(routingModel);
-      int[] leafOffsets = routingModel == null ? null
-          : TwoLevelKMeansBootstrap$.MODULE$.leafOffsetsForJava(routingModel);
+      TwoLevelKMeansBootstrap.TwoLevelModel routingModel = trainingArtifacts.routingModel;
+      float[][] coarseCentroids = routingModel == null ? null : routingModel.coarseCentroids();
+      int[] leafOffsets = routingModel == null ? null : routingModel.leafOffsets();
       double[][] centroidsDouble = toDoubleCentroids(centroids);
       float[][] persistedCentroids = persistedCentroidGeometry(centroids, vectorType);
       int actualK = centroids.length;
@@ -183,14 +182,14 @@ public final class SparkVectorIndexBootstrap {
       Broadcast<VectorDistanceMetric> bMetric = jsc.broadcast(metric);
       Broadcast<Integer> bDimension = jsc.broadcast(dimension);
       Broadcast<HoodieSchema.Vector.VectorElementType> bVectorType = jsc.broadcast(vectorType);
-      Broadcast<Object> bRoutingModel = routingModel == null ? null : jsc.broadcast(routingModel);
+      Broadcast<TwoLevelKMeansBootstrap.TwoLevelModel> bRoutingModel = routingModel == null ? null : jsc.broadcast(routingModel);
       final float assignmentExpandRatio = 1.1f;
 
       // Assign cluster IDs and collect (clusterId -> count) and (clusterId -> set of fileGroupIds)
       JavaPairRDD<Integer, VectorRow> assignedRows = vectorRows.mapToPair(row -> {
         float[] vector = toFloatArrayFromBytes(row.vectorBytes, bDimension.value(), bVectorType.value());
         int clusterId = bRoutingModel != null
-            ? TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(bRoutingModel.value(), vector, assignmentExpandRatio)
+            ? TwoLevelKMeansBootstrap$.MODULE$.assignOne(bRoutingModel.value(), vector, assignmentExpandRatio)
             : findNearestCentroid(vector, bCentroids.value(), bMetric.value());
         return new Tuple2<>(clusterId, row);
       });
@@ -356,16 +355,14 @@ public final class SparkVectorIndexBootstrap {
       SparkSession spark = SparkSession.builder().sparkContext(jsc.sc()).getOrCreate();
       JavaRDD<float[]> sampledVectors = trainingRows.map(
           row -> toFloatArrayFromBytes(row.vectorBytes, dimension, vectorType));
-      Object model = TwoLevelKMeansBootstrap$.MODULE$.trainModelForJava(
+      TwoLevelKMeansBootstrap.TwoLevelModel model = TwoLevelKMeansBootstrap$.MODULE$.train(
           spark,
           sampledVectors.rdd(),
           actualK,
           Math.max(1, maxIter),
           seed,
           metric);
-      return new BootstrapTrainingArtifacts(
-          TwoLevelKMeansBootstrap$.MODULE$.leafCentroidsForJava(model),
-          model);
+      return new BootstrapTrainingArtifacts(model.leafCentroids(), model);
     } finally {
       if (ownsTrainingRows) {
         trainingRows.unpersist(false);
@@ -541,9 +538,9 @@ public final class SparkVectorIndexBootstrap {
     private static final long serialVersionUID = 1L;
 
     private final float[][] centroids;
-    private final Object routingModel;
+    private final TwoLevelKMeansBootstrap.TwoLevelModel routingModel;
 
-    private BootstrapTrainingArtifacts(float[][] centroids, Object routingModel) {
+    private BootstrapTrainingArtifacts(float[][] centroids, TwoLevelKMeansBootstrap.TwoLevelModel routingModel) {
       this.centroids = centroids;
       this.routingModel = routingModel;
     }

@@ -22,6 +22,7 @@ import org.apache.hudi.avro.model.HoodieVectorIndexManifest;
 import org.apache.hudi.common.index.vector.VectorArtifactIdentity;
 import org.apache.hudi.common.index.vector.VectorDistanceMetric;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap;
 import org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap$;
 
 import java.nio.ByteBuffer;
@@ -71,7 +72,7 @@ public final class VectorRoutingArtifacts {
     return buffer;
   }
 
-  public static Object restore(HoodieVectorIndexManifest manifest, float[][] leafCentroids) {
+  public static TwoLevelKMeansBootstrap.TwoLevelModel restore(HoodieVectorIndexManifest manifest, float[][] leafCentroids) {
     if (manifest.getRoutingVersion() == null
         || manifest.getRoutingCoarseCentroids() == null
         || manifest.getRoutingLeafOffsets() == null
@@ -80,11 +81,10 @@ public final class VectorRoutingArtifacts {
         || manifest.getRoutingArtifactDigest().toString().isEmpty()) {
       throw new HoodieMetadataException("ACTIVE vector generation lacks persisted two-level routing geometry; rebuild before updating");
     }
-    Object model = restore(manifest.getRoutingVersion(), manifest.getRoutingCoarseCentroids(),
+    TwoLevelKMeansBootstrap.TwoLevelModel model = restore(manifest.getRoutingVersion(), manifest.getRoutingCoarseCentroids(),
         manifest.getRoutingLeafOffsets(), manifest.getRoutingExpandRatio(), manifest.getDimension(),
         routingMetric(manifest.getMetric()), leafCentroids);
-    String actual = digest(TwoLevelKMeansBootstrap$.MODULE$.coarseCentroidsForJava(model),
-        leafCentroids, TwoLevelKMeansBootstrap$.MODULE$.leafOffsetsForJava(model),
+    String actual = digest(model.coarseCentroids(), leafCentroids, model.leafOffsets(),
         manifest.getRoutingExpandRatio());
     if (!actual.equals(manifest.getRoutingArtifactDigest().toString())) {
       throw new HoodieMetadataException("ACTIVE vector generation routing artifact digest does not match persisted centroids");
@@ -92,7 +92,7 @@ public final class VectorRoutingArtifacts {
     return model;
   }
 
-  public static Object restore(
+  public static TwoLevelKMeansBootstrap.TwoLevelModel restore(
       int routingVersion,
       ByteBuffer coarseCentroidBytes,
       ByteBuffer leafOffsetBytes,
@@ -110,7 +110,7 @@ public final class VectorRoutingArtifacts {
         coarseCentroidBytes, dimension, "routing coarse centroids");
     int[] leafOffsets = decodeIntArray(leafOffsetBytes, "routing leaf offsets");
     try {
-      return TwoLevelKMeansBootstrap$.MODULE$.restoreModelForJava(
+      return TwoLevelKMeansBootstrap$.MODULE$.restore(
           coarseCentroids, leafCentroids, leafOffsets, metric);
     } catch (IllegalArgumentException exception) {
       throw new HoodieMetadataException("ACTIVE vector generation has invalid routing artifacts", exception);

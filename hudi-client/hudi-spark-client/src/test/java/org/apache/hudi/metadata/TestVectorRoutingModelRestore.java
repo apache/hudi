@@ -22,6 +22,7 @@ import org.apache.hudi.avro.model.HoodieVectorIndexManifest;
 import org.apache.hudi.common.index.vector.VectorDistanceMetric;
 import org.apache.hudi.common.index.vector.VectorIndexPruner;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap;
 import org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap$;
 
 import org.junit.jupiter.api.Test;
@@ -38,14 +39,14 @@ class TestVectorRoutingModelRestore {
   @Test
   void restoredTwoLevelAssignmentDiffersFromFlatNearestLeaf() {
     // At the coarse level x=0 selects cell 0; leaf 1 is nearer but belongs to cell 1.
-    Object model = TwoLevelKMeansBootstrap$.MODULE$.restoreModelForJava(
+    TwoLevelKMeansBootstrap.TwoLevelModel model = TwoLevelKMeansBootstrap$.MODULE$.restore(
         new float[][] {{0.0f, 0.0f}, {10.0f, 0.0f}},
         new float[][] {{100.0f, 0.0f}, {11.0f, 0.0f}},
         new int[] {0, 1, 2}, VectorDistanceMetric.L2);
 
-    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(
+    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
         model, new float[] {0.0f, 0.0f}, 1.1f));
-    assertEquals(1, TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(
+    assertEquals(1, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
         model, new float[] {10.0f, 0.0f}, 1.1f));
   }
 
@@ -56,10 +57,10 @@ class TestVectorRoutingModelRestore {
     int[] offsets = {0, 1, 2};
     ByteBuffer coarseBytes = VectorRoutingArtifacts.serializeFloatMatrix(coarse);
     ByteBuffer offsetBytes = VectorRoutingArtifacts.serializeIntArray(offsets);
-    Object restored = VectorRoutingArtifacts.restore(VectorRoutingArtifacts.ROUTING_VERSION,
+    TwoLevelKMeansBootstrap.TwoLevelModel restored = VectorRoutingArtifacts.restore(VectorRoutingArtifacts.ROUTING_VERSION,
         coarseBytes, offsetBytes, 1.1f, 2, VectorDistanceMetric.L2, leaves);
 
-    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(
+    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
         restored, new float[] {0.0f, 0.0f}, 1.1f));
     assertEquals(coarseBytes.position(), 0, "Restoration must not consume persisted bytes");
     assertEquals(offsetBytes.position(), 0, "Restoration must not consume persisted bytes");
@@ -108,7 +109,7 @@ class TestVectorRoutingModelRestore {
     manifest.setRoutingLeafOffsets(VectorRoutingArtifacts.serializeIntArray(offsets));
     manifest.setRoutingExpandRatio(1.1f);
     manifest.setRoutingArtifactDigest(VectorRoutingArtifacts.digest(coarse, leaves, offsets, 1.1f));
-    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(
+    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
         VectorRoutingArtifacts.restore(manifest, leaves), new float[] {0.0f, 0.0f}, 1.1f));
 
     manifest.setRoutingArtifactDigest("wrong");
@@ -118,7 +119,7 @@ class TestVectorRoutingModelRestore {
   @Test
   void rejectsInvalidPersistedLeafOffsets() {
     assertThrows(IllegalArgumentException.class, () ->
-        TwoLevelKMeansBootstrap$.MODULE$.restoreModelForJava(
+        TwoLevelKMeansBootstrap$.MODULE$.restore(
             new float[][] {{0.0f}, {10.0f}},
             new float[][] {{1.0f}, {11.0f}},
             new int[] {0, 2, 1}, VectorDistanceMetric.L2));
@@ -150,10 +151,10 @@ class TestVectorRoutingModelRestore {
     manifest.setRoutingArtifactDigest(VectorRoutingArtifacts.digest(coarse, leaves, offsets, 1.1f));
 
     manifest.setMetric("COSINE");
-    assertEquals(1, TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(
+    assertEquals(1, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
         VectorRoutingArtifacts.restore(manifest, leaves), v, 1.1f));
     manifest.setMetric("L2");
-    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(
+    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
         VectorRoutingArtifacts.restore(manifest, leaves), v, 1.1f));
     manifest.setMetric("DOT");
     assertThrows(HoodieMetadataException.class, () -> VectorRoutingArtifacts.restore(manifest, leaves));
@@ -181,11 +182,11 @@ class TestVectorRoutingModelRestore {
   private static int assign(VectorDistanceMetric metric, float[][] leaves, float[] v) {
     float[][] coarse = {new float[leaves[0].length]};
     coarse[0][coarse[0].length - 1] = 1.0f;
-    Object model = VectorRoutingArtifacts.restore(VectorRoutingArtifacts.ROUTING_VERSION,
+    TwoLevelKMeansBootstrap.TwoLevelModel model = VectorRoutingArtifacts.restore(VectorRoutingArtifacts.ROUTING_VERSION,
         VectorRoutingArtifacts.serializeFloatMatrix(coarse),
         VectorRoutingArtifacts.serializeIntArray(new int[] {0, leaves.length}),
         1.1f, leaves[0].length, metric, leaves);
-    return TwoLevelKMeansBootstrap$.MODULE$.assignOneForJava(model, v, 1.1f);
+    return TwoLevelKMeansBootstrap$.MODULE$.assignOne(model, v, 1.1f);
   }
 
   private static float[] randomVector(Random random, int dimension) {

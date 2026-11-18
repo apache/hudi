@@ -146,9 +146,7 @@ class TestSparkVectorIndexBootstrap extends SparkClientFunctionalTestHarness {
         ((org.apache.hudi.avro.model.HoodieVectorIndexCentroids)
             ((HoodieMetadataPayload) centroidRecord.getData()).getVectorIndexMetadata().get()).getCentroidBytes(),
         HoodieSchema.createVector(dim, HoodieSchema.Vector.VectorElementType.FLOAT));
-    Object restored = VectorRoutingArtifacts.restore(manifest, leaves);
-    assertEquals(leaves.length, org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap$.MODULE$
-        .leafCentroidsForJava(restored).length);
+    assertEquals(leaves.length, VectorRoutingArtifacts.restore(manifest, leaves).leafCentroids().length);
     assertTrue(records.stream()
         .filter(record -> family(record.getRecordKey()) == VectorIndexMetadataKey.FAMILY_CLUSTER_STATS)
         .map(record -> (HoodieVectorIndexClusterStats)

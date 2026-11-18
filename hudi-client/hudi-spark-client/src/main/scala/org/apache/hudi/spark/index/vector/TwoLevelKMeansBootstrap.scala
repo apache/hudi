@@ -79,13 +79,13 @@ object TwoLevelKMeansBootstrap {
       .leafCentroids
   }
 
-  def trainModelForJava(
+  def train(
       spark: SparkSession,
       sample: RDD[Array[Float]],
       numClusters: Int,
       coarseMaxIter: Int,
       seed: Long,
-      metric: VectorDistanceMetric): AnyRef = {
+      metric: VectorDistanceMetric): TwoLevelModel = {
     train(
       spark,
       sample,
@@ -96,20 +96,12 @@ object TwoLevelKMeansBootstrap {
         metric = metric))
   }
 
-  def leafCentroidsForJava(model: AnyRef): Array[Array[Float]] =
-    model.asInstanceOf[TwoLevelModel].leafCentroids
-
-  def coarseCentroidsForJava(model: AnyRef): Array[Array[Float]] =
-    model.asInstanceOf[TwoLevelModel].coarseCentroids
-
-  def leafOffsetsForJava(model: AnyRef): Array[Int] =
-    model.asInstanceOf[TwoLevelModel].leafOffsets
-
-  def restoreModelForJava(
+  /** Rebuilds a model from persisted routing geometry; norms are derived, not stored. */
+  def restore(
       coarseCentroids: Array[Array[Float]],
       leafCentroids: Array[Array[Float]],
       leafOffsets: Array[Int],
-      metric: VectorDistanceMetric): AnyRef = {
+      metric: VectorDistanceMetric): TwoLevelModel = {
     require(metric == VectorDistanceMetric.L2 || metric == VectorDistanceMetric.COSINE,
       s"two-level routing supports L2 and COSINE, not $metric")
     require(coarseCentroids.nonEmpty, "coarse centroids must not be empty")
@@ -127,9 +119,6 @@ object TwoLevelKMeansBootstrap {
       coarseCentroids.map(sqNorm),
       metric)
   }
-
-  def assignOneForJava(model: AnyRef, v: Array[Float], expandRatio: Float): Int =
-    assignOne(model.asInstanceOf[TwoLevelModel], v, expandRatio)
 
   // ---------------------------------------------------------------------------
   // Training
@@ -305,7 +294,7 @@ object TwoLevelKMeansBootstrap {
     }
   }
 
-  private[vector] def assignOne(m: TwoLevelModel, v: Array[Float], expandRatio: Float): Int = {
+  def assignOne(m: TwoLevelModel, v: Array[Float], expandRatio: Float): Int = {
     val k1 = m.coarseCentroids.length
     val queryNorm = sqNorm(v).toDouble
     var bestD = Double.MaxValue
