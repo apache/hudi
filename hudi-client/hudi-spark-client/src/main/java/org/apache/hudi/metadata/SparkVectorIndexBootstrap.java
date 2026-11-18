@@ -361,7 +361,8 @@ public final class SparkVectorIndexBootstrap {
           sampledVectors.rdd(),
           actualK,
           Math.max(1, maxIter),
-          seed);
+          seed,
+          metric);
       return new BootstrapTrainingArtifacts(
           TwoLevelKMeansBootstrap$.MODULE$.leafCentroidsForJava(model),
           model);

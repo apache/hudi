@@ -20,6 +20,7 @@ package org.apache.hudi.metadata;
 
 import org.apache.hudi.avro.model.HoodieVectorIndexManifest;
 import org.apache.hudi.common.index.vector.VectorArtifactIdentity;
+import org.apache.hudi.common.index.vector.VectorDistanceMetric;
 import org.apache.hudi.exception.HoodieMetadataException;
 import org.apache.hudi.spark.index.vector.TwoLevelKMeansBootstrap$;
 
@@ -80,7 +81,8 @@ public final class VectorRoutingArtifacts {
       throw new HoodieMetadataException("ACTIVE vector generation lacks persisted two-level routing geometry; rebuild before updating");
     }
     Object model = restore(manifest.getRoutingVersion(), manifest.getRoutingCoarseCentroids(),
-        manifest.getRoutingLeafOffsets(), manifest.getRoutingExpandRatio(), manifest.getDimension(), leafCentroids);
+        manifest.getRoutingLeafOffsets(), manifest.getRoutingExpandRatio(), manifest.getDimension(),
+        routingMetric(manifest.getMetric()), leafCentroids);
     String actual = digest(TwoLevelKMeansBootstrap$.MODULE$.coarseCentroidsForJava(model),
         leafCentroids, TwoLevelKMeansBootstrap$.MODULE$.leafOffsetsForJava(model),
         manifest.getRoutingExpandRatio());
@@ -96,10 +98,12 @@ public final class VectorRoutingArtifacts {
       ByteBuffer leafOffsetBytes,
       float routingExpandRatio,
       int dimension,
+      VectorDistanceMetric metric,
       float[][] leafCentroids) {
     if (routingVersion != ROUTING_VERSION
         || !Float.isFinite(routingExpandRatio)
-        || routingExpandRatio < 1.0f) {
+        || routingExpandRatio < 1.0f
+        || (metric != VectorDistanceMetric.L2 && metric != VectorDistanceMetric.COSINE)) {
       throw new HoodieMetadataException("ACTIVE vector generation has unsupported routing geometry");
     }
     float[][] coarseCentroids = decodeFloatMatrix(
@@ -107,10 +111,19 @@ public final class VectorRoutingArtifacts {
     int[] leafOffsets = decodeIntArray(leafOffsetBytes, "routing leaf offsets");
     try {
       return TwoLevelKMeansBootstrap$.MODULE$.restoreModelForJava(
-          coarseCentroids, leafCentroids, leafOffsets);
+          coarseCentroids, leafCentroids, leafOffsets, metric);
     } catch (IllegalArgumentException exception) {
       throw new HoodieMetadataException("ACTIVE vector generation has invalid routing artifacts", exception);
     }
+  }
+
+  /** Two-level routing exists only for L2 and COSINE generations; anything else is not routable. */
+  private static VectorDistanceMetric routingMetric(CharSequence manifestMetric) {
+    String name = manifestMetric == null ? "" : manifestMetric.toString();
+    if (VectorDistanceMetric.L2.name().equals(name)) {
+      return VectorDistanceMetric.L2;
+    }
+    return VectorDistanceMetric.COSINE.name().equals(name) ? VectorDistanceMetric.COSINE : null;
   }
 
   private static float[][] decodeFloatMatrix(ByteBuffer source, int columns, String name) {

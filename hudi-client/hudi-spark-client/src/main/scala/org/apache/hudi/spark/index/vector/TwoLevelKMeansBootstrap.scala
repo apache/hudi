@@ -5,6 +5,8 @@
 
 package org.apache.hudi.spark.index.vector
 
+import org.apache.hudi.common.index.vector.VectorDistanceMetric
+
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.mllib.clustering.{KMeans => MLlibKMeans, KMeansModel}
 import org.apache.spark.mllib.linalg.Vectors
@@ -27,6 +29,10 @@ import scala.collection.mutable.ArrayBuffer
  * centroid epoch).
  *
  * All leaf-level math is float32; MLlib's double Vectors are confined to the coarse fit.
+ *
+ * Assignment ranks centroids by the index metric. For COSINE it calls the same
+ * [[VectorDistanceMetric#compute]] the query pruner uses, so the cluster a vector is stored in is the
+ * cluster a query for that vector probes first.
  */
 object TwoLevelKMeansBootstrap {
 
@@ -38,7 +44,8 @@ object TwoLevelKMeansBootstrap {
       leafCentroids: Array[Array[Float]],
       leafOffsets: Array[Int],
       leafNorms: Array[Float],
-      coarseNorms: Array[Float]) extends Serializable {
+      coarseNorms: Array[Float],
+      metric: VectorDistanceMetric) extends Serializable {
 
     def numLeaves: Int = leafCentroids.length
 
@@ -53,7 +60,8 @@ object TwoLevelKMeansBootstrap {
       subConvergenceTol: Double = 1e-3,
       neighborExpandRatio: Float = 1.1f,
       maxClusterShareGate: Double = 0.05,
-      seed: Long = 42L)
+      seed: Long = 42L,
+      metric: VectorDistanceMetric = VectorDistanceMetric.L2)
 
   def trainLeafCentroids(
       spark: SparkSession,
@@ -76,14 +84,16 @@ object TwoLevelKMeansBootstrap {
       sample: RDD[Array[Float]],
       numClusters: Int,
       coarseMaxIter: Int,
-      seed: Long): AnyRef = {
+      seed: Long,
+      metric: VectorDistanceMetric): AnyRef = {
     train(
       spark,
       sample,
       TrainConfig(
         numClusters = numClusters,
         coarseMaxIter = math.max(1, coarseMaxIter),
-        seed = seed))
+        seed = seed,
+        metric = metric))
   }
 
   def leafCentroidsForJava(model: AnyRef): Array[Array[Float]] =
@@ -98,7 +108,10 @@ object TwoLevelKMeansBootstrap {
   def restoreModelForJava(
       coarseCentroids: Array[Array[Float]],
       leafCentroids: Array[Array[Float]],
-      leafOffsets: Array[Int]): AnyRef = {
+      leafOffsets: Array[Int],
+      metric: VectorDistanceMetric): AnyRef = {
+    require(metric == VectorDistanceMetric.L2 || metric == VectorDistanceMetric.COSINE,
+      s"two-level routing supports L2 and COSINE, not $metric")
     require(coarseCentroids.nonEmpty, "coarse centroids must not be empty")
     require(leafCentroids.nonEmpty, "leaf centroids must not be empty")
     require(leafOffsets.length == coarseCentroids.length + 1,
@@ -111,7 +124,8 @@ object TwoLevelKMeansBootstrap {
       leafCentroids,
       leafOffsets,
       leafCentroids.map(sqNorm),
-      coarseCentroids.map(sqNorm))
+      coarseCentroids.map(sqNorm),
+      metric)
   }
 
   def assignOneForJava(model: AnyRef, v: Array[Float], expandRatio: Float): Int =
@@ -177,7 +191,7 @@ object TwoLevelKMeansBootstrap {
     while (cellIdx < coarseCellCount) { offsets(cellIdx + 1) = flat.length; cellIdx += 1 }
 
     val leafCentroids = flat.toArray
-    val model = TwoLevelModel(coarse, leafCentroids, offsets, leafCentroids.map(sqNorm), coarse.map(sqNorm))
+    val model = TwoLevelModel(coarse, leafCentroids, offsets, leafCentroids.map(sqNorm), coarse.map(sqNorm), cfg.metric)
     LOG.info(s"[vector_bootstrap][train] leaves=${model.numLeaves} (requested ${cfg.numClusters})")
     model
   }
@@ -298,7 +312,7 @@ object TwoLevelKMeansBootstrap {
     val cellD = new Array[Double](k1)
     var c = 0
     while (c < k1) {
-      val d = math.max(0.0, l2SqWithNorm(v, m.coarseCentroids(c), m.coarseNorms(c)) + queryNorm)
+      val d = math.max(0.0, distance(m, v, queryNorm, m.coarseCentroids(c), m.coarseNorms(c)))
       cellD(c) = d
       if (d < bestD) {
         bestD = d
@@ -314,7 +328,7 @@ object TwoLevelKMeansBootstrap {
         var l = m.leafOffsets(c)
         val end = m.leafOffsets(c + 1)
         while (l < end) {
-          val d = l2SqWithNorm(v, m.leafCentroids(l), m.leafNorms(l))
+          val d = distance(m, v, queryNorm, m.leafCentroids(l), m.leafNorms(l))
           if (d < bestLeafD) { bestLeafD = d; bestLeaf = l }
           l += 1
         }
@@ -322,10 +336,18 @@ object TwoLevelKMeansBootstrap {
       c += 1
     }
     if (bestLeaf < 0) {
-      bestLeaf = bruteForceNearest(m.leafCentroids, m.leafNorms, v)
+      bestLeaf = bruteForceNearest(m, v)
     }
     bestLeaf
   }
+
+  /**
+   * Ranking distance of `v` to centroid `c` under the model's metric. L2 is the full squared
+   * distance; COSINE is exactly the query pruner's [[VectorDistanceMetric#compute]].
+   */
+  private def distance(m: TwoLevelModel, v: Array[Float], vNormSq: Double, c: Array[Float], cNormSq: Float): Double =
+    if (m.metric == VectorDistanceMetric.COSINE) m.metric.compute(v, c).toDouble
+    else l2SqWithNorm(v, c, cNormSq) + vNormSq
 
   final case class TrainGates(relativeQuantError: Double, maxClusterShare: Double, assignmentMismatchPct: Double)
 
@@ -353,7 +375,7 @@ object TwoLevelKMeansBootstrap {
         })
         if (rnd.nextDouble() < bruteForceCheckFraction) {
           checked += 1
-          if (bruteForceNearest(m.leafCentroids, m.leafNorms, v) != leaf) mismatched += 1
+          if (bruteForceNearest(m, v) != leaf) mismatched += 1
         }
       }
       Iterator.single((qErr, norm, n, checked, mismatched, counts))
@@ -375,12 +397,13 @@ object TwoLevelKMeansBootstrap {
       assignmentMismatchPct = if (stats._4 == 0) 0.0 else 100.0 * stats._5 / stats._4)
   }
 
-  private def bruteForceNearest(cs: Array[Array[Float]], norms: Array[Float], v: Array[Float]): Int = {
+  private def bruteForceNearest(m: TwoLevelModel, v: Array[Float]): Int = {
+    val vNormSq = sqNorm(v).toDouble
     var best = 0
     var bd = Double.MaxValue
     var i = 0
-    while (i < cs.length) {
-      val d = l2SqWithNorm(v, cs(i), norms(i))
+    while (i < m.leafCentroids.length) {
+      val d = distance(m, v, vNormSq, m.leafCentroids(i), m.leafNorms(i))
       if (d < bd) { bd = d; best = i }
       i += 1
     }
