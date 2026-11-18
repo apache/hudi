@@ -141,6 +141,8 @@ public final class SparkVectorIndexBootstrap {
 
     // ---- Phase 1: Sample → Train centroids with Spark ML KMeans ----
 
+    // Rows the updater would refuse to index are not indexed by the bootstrap either.
+    vectorRows = vectorRows.filter(row -> isIndexable(row, dimension, vectorType, metric));
     vectorRows.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK());
     try {
       long totalVectors = vectorRows.count();
@@ -376,6 +378,43 @@ public final class SparkVectorIndexBootstrap {
    * Convert raw vector bytes to float array. This handles FLOAT, DOUBLE, and INT8 element types
    * where the backing storage is a fixed-size byte array (the primary production path).
    */
+  /**
+   * Decodes a row's vector for indexing, or throws {@link IllegalArgumentException} when the row
+   * cannot be indexed: bytes that do not match the dimension, a non-finite element, or a zero vector
+   * under COSINE, whose direction (and so its cluster and distance) is undefined. Bootstrap ingest,
+   * updater ingest and routing of a previous vector all apply this one rule.
+   */
+  static float[] decodeIndexableVector(VectorRow row, int dimension,
+                                       HoodieSchema.Vector.VectorElementType elementType,
+                                       VectorDistanceMetric metric) {
+    if (row.vectorBytes == null || row.vectorBytes.length != (long) dimension * elementType.getElementSize()) {
+      throw new IllegalArgumentException("Vector bytes do not match the indexed dimension");
+    }
+    float[] vector = toFloatArrayFromBytes(row.vectorBytes, dimension, elementType);
+    double normSq = 0;
+    for (float value : vector) {
+      if (!Float.isFinite(value)) {
+        throw new IllegalArgumentException("Vector contains a non-finite value");
+      }
+      normSq += (double) value * value;
+    }
+    if (metric == VectorDistanceMetric.COSINE && normSq == 0) {
+      throw new IllegalArgumentException("Zero vector has no cosine direction");
+    }
+    return vector;
+  }
+
+  static boolean isIndexable(VectorRow row, int dimension,
+                             HoodieSchema.Vector.VectorElementType elementType,
+                             VectorDistanceMetric metric) {
+    try {
+      decodeIndexableVector(row, dimension, elementType, metric);
+      return true;
+    } catch (IllegalArgumentException exception) {
+      return false;
+    }
+  }
+
   static float[] toFloatArrayFromBytes(byte[] vectorBytes, int dimension,
                                        HoodieSchema.Vector.VectorElementType elementType) {
     ByteBuffer buffer = ByteBuffer.wrap(vectorBytes).order(HoodieSchema.VectorLogicalType.VECTOR_BYTE_ORDER);
