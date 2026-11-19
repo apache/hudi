@@ -32,6 +32,7 @@ import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
 import org.apache.hudi.client.embedded.EmbeddedTimelineServerHelper;
 import org.apache.hudi.client.embedded.EmbeddedTimelineService;
+import org.apache.hudi.client.transaction.ConcurrentOperation;
 import org.apache.hudi.commit.BaseDatasetBulkInsertCommitActionExecutor;
 import org.apache.hudi.commit.HoodieStreamerDatasetBulkInsertCommitActionExecutor;
 import org.apache.hudi.common.config.HoodieConfig;
@@ -41,6 +42,7 @@ import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.config.metrics.HoodieMetricsConfig;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
@@ -81,6 +83,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieMetaSyncException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hive.HiveSyncConfig;
@@ -102,6 +105,7 @@ import org.apache.hudi.utilities.callback.kafka.HoodieWriteCommitKafkaCallback;
 import org.apache.hudi.utilities.callback.kafka.HoodieWriteCommitKafkaCallbackConfig;
 import org.apache.hudi.utilities.callback.pulsar.HoodieWriteCommitPulsarCallback;
 import org.apache.hudi.utilities.callback.pulsar.HoodieWriteCommitPulsarCallbackConfig;
+import org.apache.hudi.utilities.exception.HoodiePreCommitRefusalException;
 import org.apache.hudi.utilities.exception.HoodieSchemaFetchException;
 import org.apache.hudi.utilities.exception.HoodieSourceTimeoutException;
 import org.apache.hudi.utilities.exception.HoodieStreamerException;
@@ -117,6 +121,9 @@ import org.apache.hudi.utilities.sources.Source;
 import org.apache.hudi.utilities.sources.SourceContract;
 import org.apache.hudi.utilities.sources.SourceContracts;
 import org.apache.hudi.utilities.streamer.validator.SparkStreamerValidatorUtils;
+import org.apache.hudi.utilities.transform.ChainedTransformer;
+import org.apache.hudi.utilities.transform.CloseableTransformer;
+import org.apache.hudi.utilities.transform.InstantAwareTransformer;
 import org.apache.hudi.utilities.transform.Transformer;
 
 import com.codahale.metrics.Timer;
@@ -146,7 +153,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -214,7 +223,8 @@ public class StreamSync implements Serializable, Closeable {
   /**
    * Allows transforming source to target table before writing.
    */
-  private transient Option<Transformer> transformer;
+  private transient Option<Transformer> transformer = Option.empty();
+  private final AtomicBoolean transformerClosed = new AtomicBoolean();
 
   /** The contract of the job's source, which prepared {@link #props}; {@link SourceContracts#NONE} for a source without one. */
   private transient SourceContract sourceContract = SourceContracts.NONE;
@@ -289,6 +299,10 @@ public class StreamSync implements Serializable, Closeable {
 
   private final boolean autoGenerateRecordKeys;
   private final boolean isErrorTableWriteUnificationEnabled;
+  /** The instant this round started before its transformer and has not yet handed to its write. */
+  private transient Option<String> instantStartedBeforeTransformer = Option.empty();
+  /** Whether this round already retried the last pending inline table service, before it started its instant. */
+  private transient boolean tableServicesRetriedThisRound;
 
   @VisibleForTesting
   StreamSync(HoodieStreamer.Config cfg, SparkSession sparkSession,
@@ -578,8 +592,9 @@ public class StreamSync implements Serializable, Closeable {
     try {
       // Refresh Timeline
       HoodieTableMetaClient metaClient = initializeMetaClientAndRefreshTimeline();
+      tableServicesRetriedThisRound = false;
 
-      Pair<InputBatch, Boolean> inputBatchAndUseRowWriter = readFromSource(metaClient);
+      Pair<InputBatch, Boolean> inputBatchAndUseRowWriter = instantAwareChain().isPresent() ? readBatch(metaClient) : readFromSource(metaClient);
 
       if (inputBatchAndUseRowWriter != null) {
         InputBatch inputBatch = inputBatchAndUseRowWriter.getLeft();
@@ -594,7 +609,11 @@ public class StreamSync implements Serializable, Closeable {
       metrics.updateStreamerSyncMetrics(System.currentTimeMillis());
       return result;
     } finally {
-      this.formatAdapter.getSource().releaseResources();
+      try {
+        releaseInstantStartedBeforeTransformer();
+      } finally {
+        this.formatAdapter.getSource().releaseResources();
+      }
     }
   }
 
@@ -624,6 +643,17 @@ public class StreamSync implements Serializable, Closeable {
       }
     }
 
+    if (!tableServicesRetriedThisRound) {
+      retryLastPendingInlineTableService(metaClient);
+    }
+  }
+
+  /**
+   * Completes the last pending inline compaction or clustering when the job asks for it. A round that starts its instant before
+   * its transformer runs this before it starts the instant ({@link #startCommitBeforeTransformer}), so the table service does not
+   * run against the round's own pending instant.
+   */
+  private void retryLastPendingInlineTableService(HoodieTableMetaClient metaClient) throws IOException {
     // complete the pending compaction before writing to sink
     if (cfg.retryLastPendingInlineCompactionJob && writeClient.getConfig().inlineCompactionEnabled()) {
       Option<String> pendingCompactionInstant = getLastPendingCompactionInstant(allCommitsTimelineOpt);
@@ -631,7 +661,12 @@ public class StreamSync implements Serializable, Closeable {
         HoodieWriteMetadata<JavaRDD<WriteStatus>> writeMetadata = writeClient.compact(pendingCompactionInstant.get());
         writeClient.commitCompaction(pendingCompactionInstant.get(), writeMetadata, Option.empty());
         initializeMetaClientAndRefreshTimeline();
-        reInitWriteClient(schemaProvider.getSourceHoodieSchema(), schemaProvider.getTargetHoodieSchema(), null, metaClient);
+        if (schemaProvider != null) {
+          reInitWriteClient(schemaProvider.getSourceHoodieSchema(), schemaProvider.getTargetHoodieSchema(), null, metaClient);
+        } else {
+          // before the round's first batch (startCommitBeforeTransformer): the client is the one built from the table schema
+          initWriteClientFromTableSchema(metaClient);
+        }
       }
     } else if (cfg.retryLastPendingInlineClusteringJob && writeClient.getConfig().inlineClusteringEnabled()) {
       // complete the pending clustering before writing to sink
@@ -667,12 +702,20 @@ public class StreamSync implements Serializable, Closeable {
   }
 
   /**
-   * Read from Upstream Source and apply transformation if needed.
+   * Read from Upstream Source and apply transformation if needed. Refused for a chain with an {@link InstantAwareTransformer}:
+   * only a sync round can start the instant it needs, and finish it.
    *
    * @return Pair<InputBatch and Boolean> Input data read from upstream source, and boolean is true if the result should use the row writer path.
    * @throws Exception in case of any Exception
    */
   public Pair<InputBatch, Boolean> readFromSource(HoodieTableMetaClient metaClient) throws IOException {
+    if (instantAwareChain().isPresent()) {
+      throw new HoodieNotSupportedException("A transformer that needs the round's instant runs only in a sync round");
+    }
+    return readBatch(metaClient);
+  }
+
+  private Pair<InputBatch, Boolean> readBatch(HoodieTableMetaClient metaClient) throws IOException {
     // Retrieve the previous round checkpoints, if any
     Option<Checkpoint> checkpointToResume = StreamerCheckpointUtils.resolveCheckpointToResumeFrom(commitsTimelineOpt, cfg, props, metaClient);
     log.info("Checkpoint to resume from : {}", checkpointToResume);
@@ -684,6 +727,8 @@ public class StreamSync implements Serializable, Closeable {
       try {
         sourceDataToSync = fetchFromSourceAndPrepareRecords(checkpointToResume, metaClient);
       } catch (HoodieSourceTimeoutException e) {
+        // the next attempt may return no rows, and its write must not take the instant of this one
+        releaseInstantStartedBeforeTransformer();
         if (curRetryCount >= maxRetryCount) {
           throw e;
         }
@@ -715,7 +760,7 @@ public class StreamSync implements Serializable, Closeable {
     final Checkpoint checkpoint = inputBatch.getCheckpointForNextBatch();
 
     // handle no new data and no change in checkpoint
-    if (!cfg.allowCommitOnNoCheckpointChange && checkpoint.equals(resumeCheckpoint.orElse(null))) {
+    if (isNoNewData(resumeCheckpoint, checkpoint)) {
       log.info("No new data, source checkpoint has not changed. Nothing to commit. Old checkpoint=({}). New Checkpoint=({})",
           resumeCheckpoint, checkpoint);
       String commitActionType = CommitUtils.getCommitActionType(cfg.operation, HoodieTableType.valueOf(cfg.tableType));
@@ -726,6 +771,11 @@ public class StreamSync implements Serializable, Closeable {
     // handle empty batch with change in checkpoint
     hoodieSparkContext.setJobStatus(this.getClass().getSimpleName(), "Checking if input is empty: " + cfg.targetTableName);
     return Pair.of(inputBatch, useRowWriter);
+  }
+
+  /** Whether an unchanged checkpoint ends the round before starting an instant or transforming its input. */
+  private boolean isNoNewData(Option<Checkpoint> resumeCheckpoint, Checkpoint checkpoint) {
+    return !cfg.allowCommitOnNoCheckpointChange && checkpoint.equals(resumeCheckpoint.orElse(null));
   }
 
   @VisibleForTesting
@@ -759,14 +809,25 @@ public class StreamSync implements Serializable, Closeable {
       // to generic records for writing
       InputBatch<Dataset<Row>> dataAndCheckpoint =
           formatAdapter.fetchNewDataInRowFormat(resumeCheckpoint, cfg.sourceLimit);
+      checkpoint = dataAndCheckpoint.getCheckpointForNextBatch();
 
-      Option<Dataset<Row>> transformed =
-          dataAndCheckpoint.getBatch().map(data -> transformer.get().apply(hoodieSparkContext.jsc(), sparkSession, data, props));
+      Option<Dataset<Row>> transformed;
+      boolean startsInstant = instantAwareChain().isPresent();
+      if (startsInstant && isNoNewData(resumeCheckpoint, checkpoint)) {
+        // the caller ends the round on the unchanged checkpoint: no instant is started and nothing is transformed
+        return Pair.of(new InputBatch(Option.empty(), checkpoint, dataAndCheckpoint.getSchemaProvider()), false);
+      }
+      if (startsInstant && dataAndCheckpoint.getBatch().isPresent()) {
+        // the source returned data (its driver-side result, no Spark action): start the commit before the transformer
+        String instantTime = startCommitBeforeTransformer(metaClient);
+        transformed = applyTransformerForInstant(dataAndCheckpoint.getBatch(), instantTime, metaClient);
+      } else {
+        transformed = dataAndCheckpoint.getBatch().map(data -> transformer.get().apply(hoodieSparkContext.jsc(), sparkSession, data, props));
+      }
 
       transformed = formatAdapter.processErrorEvents(transformed,
           ErrorEvent.ErrorReason.CUSTOM_TRANSFORMER_FAILURE);
 
-      checkpoint = dataAndCheckpoint.getCheckpointForNextBatch();
       if (this.userProvidedSchemaProvider != null && this.userProvidedSchemaProvider.getTargetHoodieSchema() != null
           && this.userProvidedSchemaProvider.getTargetHoodieSchema() != HoodieSchema.NULL_SCHEMA) {
         // Let's deduce the schema provider for writer side first!
@@ -859,14 +920,144 @@ public class StreamSync implements Serializable, Closeable {
     }
   }
 
+  /**
+   * Tells the instant-aware transformers about the commit of the instant they were given. A successful return of the commit can
+   * also mean an empty commit was skipped, so only a durable one.
+   */
+  private void notifyTransformerOfCommit(HoodieTableMetaClient metaClient, String instantTime) {
+    if (CompletedWrite.exists(metaClient, instantTime)) {
+      instantAwareChain().get().onCommit(writeClient.getConfig().getProps(), instantTime);
+    }
+  }
+
+  /**
+   * {@link InstantAwareTransformer#onPreCommit} as the write client's pre-commit function: it runs inside the commit
+   * transaction, so a transformer can refuse the round before its instant completes.
+   */
+  private BiConsumer<HoodieTableMetaClient, HoodieCommitMetadata> transformerPreCommit(String instantTime) {
+    return (metaClient, metadata) ->
+        instantAwareChain().get().onPreCommit(writeClient.getConfig().getProps(), instantTime, metaClient);
+  }
+
   /** Rolls back {@code instantTime} and returns {@code failure}, with any rollback failure added as suppressed. */
-  private HoodieStreamerWriteException rollback(String instantTime, HoodieStreamerWriteException failure) {
+  private <E extends RuntimeException> E rollback(String instantTime, E failure) {
+    return rollback(() -> writeClient.rollback(instantTime), failure);
+  }
+
+  @VisibleForTesting
+  static <E extends RuntimeException> E rollback(Runnable action, E failure) {
     try {
-      writeClient.rollback(instantTime);
+      action.run();
     } catch (RuntimeException rollbackFailure) {
       failure.addSuppressed(rollbackFailure);
     }
     return failure;
+  }
+
+  /**
+   * The transformer chain when it has an {@link InstantAwareTransformer}, so a round with rows starts its instant before the
+   * chain; else empty, and the round runs as stock. Empty before the transformer is created: the constructor builds its
+   * metrics-only write config first, and every write client is built after the transformer.
+   */
+  private Option<ChainedTransformer> instantAwareChain() {
+    return transformer != null && transformer.isPresent() && transformer.get() instanceof ChainedTransformer
+        && ((ChainedTransformer) transformer.get()).isInstantAware() ? Option.of((ChainedTransformer) transformer.get()) : Option.empty();
+  }
+
+  /**
+   * For an instant-aware chain ({@link #instantAwareChain()}): builds the write client from the table schema
+   * if there is none yet and starts the commit of the round (REQUESTED). The transformer moves it to INFLIGHT right before the
+   * first instant-aware transformer ({@link #applyTransformerForInstant}), so every file it writes is written under an inflight
+   * instant after its marker, as in any write, and a failed round is rolled back by the standard marker-based rollback.
+   *
+   * @return the REQUESTED instant, held until the round's write takes it
+   */
+  private String startCommitBeforeTransformer(HoodieTableMetaClient metaClient) {
+    try {
+      if (writeClient == null) {
+        initWriteClientFromTableSchema(metaClient);
+      }
+      if (!tableServicesRetriedThisRound) {
+        // the pending table service runs before the round's instant exists, not against it
+        retryLastPendingInlineTableService(metaClient);
+        tableServicesRetriedThisRound = true;
+      }
+    } catch (IOException e) {
+      throw new HoodieIOException("Cannot prepare the write client of " + cfg.targetBasePath, e);
+    }
+    String instantTime = startCommit(metaClient, !autoGenerateRecordKeys);
+    instantStartedBeforeTransformer = Option.of(instantTime);
+    return instantTime;
+  }
+
+  /**
+   * Builds the write client from the latest table schema; an empty table has none, so its client carries no schema and is
+   * re-created from the batch schema after the transformer.
+   */
+  private void initWriteClientFromTableSchema(HoodieTableMetaClient metaClient) throws IOException {
+    Option<HoodieSchema> tableSchema = UtilHelpers.getLatestTableSchema(hoodieSparkContext.jsc(), storage, cfg.targetBasePath, metaClient);
+    if (tableSchema.isPresent()) {
+      reInitWriteClient(null, tableSchema.get(), Option.empty(), metaClient);
+    } else {
+      replaceWriteClient(getHoodieClientConfigAndWriterSchema(null, false, metaClient).getLeft(), metaClient);
+    }
+  }
+
+  /**
+   * Applies the instant-aware transformer with the REQUESTED instant started before it, and the transition that moves the
+   * instant to INFLIGHT, which it runs right before the first transformer that writes for the instant. The round's write takes
+   * the instant as the transformer leaves it: INFLIGHT, or still REQUESTED when the transition did not run. A throw rolls the
+   * instant back and stops its heartbeat before it propagates.
+   */
+  private Option<Dataset<Row>> applyTransformerForInstant(Option<Dataset<Row>> batch, String instantTime, HoodieTableMetaClient metaClient) {
+    ChainedTransformer chain = instantAwareChain().get();
+    TypedProperties transformerProps = TypedProperties.copy(props);
+    // the write client's file-system view settings (its timeline server), passed to the transformer
+    transformerProps.putAll(writeClient.getConfig().getViewStorageConfig().getProps());
+    transformerProps.setProperty(HoodieWriteConfig.BASE_PATH.key(), cfg.targetBasePath);
+    String commitActionType = CommitUtils.getCommitActionType(cfg.operation, HoodieTableType.valueOf(cfg.tableType));
+    AtomicBoolean inflight = new AtomicBoolean();
+    // The instant-aware client's same-instant handoff lets the write replace this marker with its workload profile, so a blocking
+    // clustering waits for a marked commit or delta commit (PreferWriterConflictResolutionStrategy).
+    Option<HoodieCommitMetadata> pendingProfile = marksInflightPendingProfile(cfg.operation)
+        ? Option.of(ConcurrentOperation.pendingWorkloadProfileMetadata(cfg.operation)) : Option.empty();
+    Runnable toInflight = () -> {
+      if (inflight.compareAndSet(false, true)) {
+        metaClient.getActiveTimeline().transitionRequestedToInflight(
+            metaClient.createNewInstant(HoodieInstant.State.REQUESTED, commitActionType, instantTime), pendingProfile);
+      }
+    };
+    try {
+      return batch.map(data -> chain.apply(hoodieSparkContext.jsc(), sparkSession, data, transformerProps, instantTime, toInflight));
+    } catch (RuntimeException e) {
+      log.warn("The transformer failed for instant {}; rolling the instant back", instantTime);
+      try {
+        throw rollback(instantTime, e);
+      } finally {
+        releaseInstantStartedBeforeTransformer();
+      }
+    }
+  }
+
+  /**
+   * Whether the streamer marks the round's inflight as pending its workload profile. A marker is only safe where the write later
+   * overwrites the inflight with its profile ({@code saveWorkloadProfileMetadataToInflight}, through the same-instant handoff),
+   * since that is what removes it before the write ends: insert and upsert ({@code BaseSparkCommitActionExecutor}) and delete
+   * ({@code HoodieDeleteHelper}, or that executor) do. A bulk insert saves no profile and writes only new file groups. A replace
+   * commit (insert overwrite, delete partition) does save one, but is left unmarked as before: its inflight is replace metadata
+   * that conflict resolution reads by file group. A write that stops saving a profile must leave this list first.
+   */
+  static boolean marksInflightPendingProfile(WriteOperationType operation) {
+    return operation == WriteOperationType.INSERT || operation == WriteOperationType.UPSERT || operation == WriteOperationType.DELETE;
+  }
+
+  /** Stops the heartbeat of an instant started before the transformer that the round's write never took. */
+  private void releaseInstantStartedBeforeTransformer() {
+    if (instantStartedBeforeTransformer.isPresent()) {
+      String instantTime = instantStartedBeforeTransformer.get();
+      instantStartedBeforeTransformer = Option.empty();
+      releaseResources(instantTime);
+    }
   }
 
   /**
@@ -913,6 +1104,10 @@ public class StreamSync implements Serializable, Closeable {
     }
     hoodieConfig.setValue(HoodieWriteConfig.KEYGENERATOR_CLASS_NAME.key(), HoodieSparkKeyGeneratorFactory.getKeyGeneratorClassName(props));
     hoodieConfig.setValue("path", cfg.targetBasePath);
+    if (instantAwareChain().isPresent()) {
+      // This round takes the instant prepared by its transformer; generic writers retain their configured guard.
+      hoodieConfig.setValue(HoodieWriteConfig.ALLOW_MULTI_WRITE_ON_SAME_INSTANT_ENABLE, "true");
+    }
     return HoodieSparkSqlWriter.getBulkInsertRowConfig(writerSchema != HoodieSchema.NULL_SCHEMA ? Option.of(writerSchema) : Option.empty(),
         hoodieConfig, cfg.targetBasePath, cfg.targetTableName);
   }
@@ -932,7 +1127,14 @@ public class StreamSync implements Serializable, Closeable {
                                                                               HoodieIngestionMetrics metrics,
                                                                               Timer.Context overallTimerContext) {
     boolean releaseResourcesInvoked = false;
-    String instantTime = startCommit(metaClient, !autoGenerateRecordKeys);
+    String instantTime;
+    boolean startedBeforeTransformer = instantStartedBeforeTransformer.isPresent();
+    if (startedBeforeTransformer) {
+      instantTime = instantStartedBeforeTransformer.get();
+      instantStartedBeforeTransformer = Option.empty();
+    } else {
+      instantTime = startCommit(metaClient, !autoGenerateRecordKeys);
+    }
     try {
       Option<String> scheduledCompactionInstant = Option.empty();
       // write to hudi and fetch result
@@ -1050,9 +1252,15 @@ public class StreamSync implements Serializable, Closeable {
           }
         }
 
-        // Step 5: Commit. No WriteStatusValidator callback — all checks are above.
-        success = writeClient.commit(instantTime, writeStatusRDD, Option.of(checkpointCommitMetadata),
-            commitActionType, partitionToReplacedFileIds, Option.empty());
+        // Step 5: Commit. No WriteStatusValidator callback — all checks are above. A refusal from the transformer's
+        // pre-commit propagates out of the commit after it released the commit lock, and is rolled back like Steps 2-4.
+        try {
+          success = writeClient.commit(instantTime, writeStatusRDD, Option.of(checkpointCommitMetadata),
+              commitActionType, partitionToReplacedFileIds, startedBeforeTransformer ? Option.of(transformerPreCommit(instantTime)) : Option.empty());
+        } catch (HoodiePreCommitRefusalException e) {
+          log.error("Transformer refused commit {}", instantTime, e);
+          throw rollback(instantTime, e);
+        }
       } finally {
         if (shouldUnpersist) {
           writeStatusRDD.unpersist();
@@ -1063,6 +1271,9 @@ public class StreamSync implements Serializable, Closeable {
         log.info("Commit {} successful!", instantTime);
         this.formatAdapter.getSource().onCommit(inputBatch.getCheckpointForNextBatch() != null
             ? inputBatch.getCheckpointForNextBatch().getCheckpointKey() : null);
+        if (startedBeforeTransformer) {
+          notifyTransformerOfCommit(metaClient, instantTime);
+        }
         // Schedule compaction if needed
         if (cfg.isAsyncCompactionEnabled()) {
           scheduledCompactionInstant = writeClient.scheduleCompaction(Option.empty());
@@ -1292,7 +1503,15 @@ public class StreamSync implements Serializable, Closeable {
     final HoodieWriteConfig writeConfig = SparkSampleWritesUtils
         .getWriteConfigWithRecordSizeEstimate(hoodieSparkContext.jsc(), recordsOpt, initialWriteConfig)
         .orElse(initialWriteConfig);
+    replaceWriteClient(writeConfig, metaClient);
+  }
 
+  /**
+   * Closes the current write client, if any, and creates one with {@code writeConfig}. The new client keeps the heartbeat of
+   * an instant started before the transformer: closing the old one stopped its refresh, and the commit fails on an expired
+   * heartbeat.
+   */
+  private void replaceWriteClient(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) throws IOException {
     if (writeConfig.isEmbeddedTimelineServerEnabled()) {
       if (!embeddedTimelineService.isPresent()) {
         embeddedTimelineService = Option.of(EmbeddedTimelineServerHelper.createEmbeddedTimelineService(hoodieSparkContext, writeConfig));
@@ -1313,6 +1532,10 @@ public class StreamSync implements Serializable, Closeable {
       if (previousWriteClient != null) {
         previousWriteClient.close();
       }
+    }
+    if (instantStartedBeforeTransformer.isPresent() && writeConfig.getFailedWritesCleanPolicy().isLazy()) {
+      // startCommit started the heartbeat only under LAZY failed-writes cleaning
+      writeClient.getHeartbeatClient().start(instantStartedBeforeTransformer.get());
     }
   }
 
@@ -1356,6 +1579,9 @@ public class StreamSync implements Serializable, Closeable {
             .withRecordMergeImplClasses(cfg.recordMergeImplClasses)
             .forTable(cfg.targetTableName)
             .withProps(props);
+    if (instantAwareChain().isPresent()) {
+      builder.withAllowMultiWriteOnSameInstant(true);
+    }
     // Merge strategy id can be NULL.
     if (!StringUtils.isNullOrEmpty(cfg.recordMergeStrategyId)) {
       builder.withRecordMergeStrategyId(cfg.recordMergeStrategyId);
@@ -1479,24 +1705,26 @@ public class StreamSync implements Serializable, Closeable {
    */
   @Override
   public void close() {
-    if (writeClient != null) {
-      writeClient.close();
-      writeClient = null;
-    }
+    boolean closesTransformer = transformerClosed.compareAndSet(false, true) && transformer.isPresent() && transformer.get() instanceof CloseableTransformer;
+    try (CloseableTransformer closing = closesTransformer ? (CloseableTransformer) transformer.get() : null) {
+      if (writeClient != null) {
+        writeClient.close();
+        writeClient = null;
+      }
 
-    if (formatAdapter != null) {
-      formatAdapter.close();
-    }
+      if (formatAdapter != null) {
+        formatAdapter.close();
+      }
 
-    log.info("Shutting down embedded timeline server");
-    if (embeddedTimelineService.isPresent()) {
-      embeddedTimelineService.get().stopForBasePath(cfg.targetBasePath);
-    }
+      log.info("Shutting down embedded timeline server");
+      if (embeddedTimelineService.isPresent()) {
+        embeddedTimelineService.get().stopForBasePath(cfg.targetBasePath);
+      }
 
-    if (metrics != null) {
-      metrics.shutdown();
+      if (metrics != null) {
+        metrics.shutdown();
+      }
     }
-
   }
 
   /**
