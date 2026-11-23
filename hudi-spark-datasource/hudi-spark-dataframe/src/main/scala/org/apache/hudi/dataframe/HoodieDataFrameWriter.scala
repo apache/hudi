@@ -56,6 +56,9 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{coalesce, col, hash, input_file_name, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
 import org.apache.spark.sql.hudi.command.SqlKeyGenerator
@@ -250,9 +253,12 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     // Stage 1 + 2: key generation, meta columns, and upfront precombine as pure projections.
     val prepared = prepareInput(input, spec, writeConfig, table.getMetaClient, instantTime)
 
+    val routesLocatedRows = operation == WriteOperationType.UPSERT || operation == WriteOperationType.DELETE ||
+      spec.locationFromMetaColumns
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val tagged = tagRecords(spark, prepared.rows, spec, writeConfig, table, engineContext)
+    val (tagged, touched) = withTouchedFileGroups(spark,
+      tagRecords(spark, prepared.rows, spec, writeConfig, table, engineContext), table, routesLocatedRows || !overwrite)
 
     // Stage 4: routing on a bucket column; updates pin to their file group, inserts hash
     // across small-file padding slots and new-file buckets planned from table metadata. An
@@ -265,8 +271,10 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val insertPlan = if (overwrite) {
       InsertRoutingPlan(Map.empty, newFileBuckets)
     } else {
-      MetadataSizingProfiler.plan(table, writeConfig, newFileBuckets, mergeOnRead,
-        if (mergeOnRead) MERGE_BUCKET_PREFIX else UPDATE_BUCKET_PREFIX, pendingClusteringFileGroups)
+      MetadataSizingProfiler.plan(table, writeConfig,
+        touched.map(_.insertPartitions).getOrElse(table.getTableMetadata.getAllPartitionPaths.asScala),
+        newFileBuckets, mergeOnRead, if (mergeOnRead) MERGE_BUCKET_PREFIX else UPDATE_BUCKET_PREFIX,
+        pendingClusteringFileGroups)
     }
     val profilerMode = params.getOrElse(PROFILER, PROFILER_METADATA)
     // The tagged updates of a small file group that takes inserts join them in one bucket, so
@@ -282,9 +290,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       .map(marker => routedToBuckets.filter(!(col(ROUTING_BUCKET_COL).startsWith(INSERT_BUCKET_PREFIX) && marker)))
       .getOrElse(routedToBuckets)
     val bucketOrdinal = withBucket.schema.fieldIndex(ROUTING_BUCKET_COL)
-    val routesLocatedRows = operation == WriteOperationType.UPSERT || operation == WriteOperationType.DELETE ||
-      spec.locationFromMetaColumns
-    val pinned = pinnedBuckets(table, insertPlan, routesLocatedRows, colocateUpdatesWithPadding)
+    val pinned = pinnedBuckets(table, insertPlan, routesLocatedRows, colocateUpdatesWithPadding, touched)
 
     val actionType = CommitUtils.getCommitActionType(operation, tableConfig.getTableType)
     table.getActiveTimeline.transitionRequestedToInflight(
@@ -1222,22 +1228,57 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
   }
 
   /**
+   * The tagged rows and, on a partitioned table with commits, the file groups they touch, which
+   * the routing then plans and pins in place of those of the whole table. The touched file groups
+   * come from a distinct over the RDD of the tagged rows' physical plan, and the write runs on that
+   * RDD too, so both reuse the shuffle output of the tagging and only its last stage runs twice.
+   * Where that stage reads a source, running it twice would read the input twice, and the routing
+   * covers the whole table instead.
+   */
+  private def withTouchedFileGroups(spark: org.apache.spark.sql.SparkSession,
+                                    tagged: Dataset[Row],
+                                    table: HoodieTable[_, _, _, _],
+                                    plansRouting: Boolean): (Dataset[Row], Option[TouchedFileGroups]) = {
+    if (plansRouting
+      && table.getMetaClient.getTableConfig.isTablePartitioned
+      && !table.getMetaClient.getCommitsTimeline.filterCompletedInstants().empty()
+      && !readsSourceInLastStage(tagged.queryExecution.executedPlan)) {
+      val rows = sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark, tagged.queryExecution.toRdd, tagged.schema)
+      (rows, Some(new TouchedFileGroups(rows)))
+    } else {
+      (tagged, None)
+    }
+  }
+
+  /** Whether the last stage of a physical plan reads a source rather than only exchanged rows. */
+  private def readsSourceInLastStage(plan: SparkPlan): Boolean = plan match {
+    case adaptive: AdaptiveSparkPlanExec => readsSourceInLastStage(adaptive.executedPlan)
+    case _: Exchange | _: ReusedExchangeExec | _: QueryStageExec => false
+    case leaf if leaf.children.isEmpty => true
+    case node => node.children.exists(readsSourceInLastStage)
+  }
+
+  /**
    * The routing buckets that each get a reducer of their own, in a stable order: the small file
    * groups the inserts pad and, for a write that routes rows to the file groups they are located
-   * in, the update bucket of every file group of the table, unless its updates go to its padding
-   * bucket.
+   * in, the update bucket of every file group the rows touch (or, without them, of the table),
+   * unless its updates go to its padding bucket.
    */
   private def pinnedBuckets(table: HoodieTable[_, _, _, _],
                             insertPlan: InsertRoutingPlan,
                             routesLocatedRows: Boolean,
-                            colocateUpdatesWithPadding: Boolean): Array[String] = {
+                            colocateUpdatesWithPadding: Boolean,
+                            touched: Option[TouchedFileGroups]): Array[String] = {
     val padding = insertPlan.smallFileSlotsByPartition.values.flatten.toSeq
     val updates = if (routesLocatedRows) {
       val paddedFileIds: Set[String] =
         if (colocateUpdatesWithPadding) padding.map(_.substring(UPDATE_BUCKET_PREFIX.length)).toSet else Set.empty
-      val fsView = table.getHoodieView
-      table.getTableMetadata.getAllPartitionPaths.asScala.iterator
-        .flatMap(partition => fsView.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId))
+      val fileIds = touched.map(_.locatedFileIds.iterator).getOrElse {
+        val fsView = table.getHoodieView
+        table.getTableMetadata.getAllPartitionPaths.asScala.iterator
+          .flatMap(partition => fsView.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId))
+      }
+      fileIds
         .filterNot(paddedFileIds.contains)
         .map(UPDATE_BUCKET_PREFIX + _)
         .toSeq
@@ -1329,6 +1370,20 @@ object HoodieDataFrameWriter {
 
   /** The prepared rows, and the schema of the data columns they carry after the meta columns. */
   private case class PreparedRows(rows: DataFrame, dataSchema: StructType)
+
+  /**
+   * The partitions that take inserts and the file groups that located rows go to, read off the
+   * tagged rows by a distinct the first time either is asked for.
+   */
+  private class TouchedFileGroups(tagged: DataFrame) {
+    private lazy val partitionsAndFileIds: Seq[(String, String)] = tagged
+      .select(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD), col(TAGGED_FILE_ID_COL))
+      .distinct().collect().map(row => (row.getString(0), row.getString(1))).toSeq
+
+    def insertPartitions: Seq[String] = partitionsAndFileIds.collect { case (partition, null) => partition }.sorted
+
+    def locatedFileIds: Seq[String] = partitionsAndFileIds.collect { case (_, fileId) if fileId != null => fileId }.distinct.sorted
+  }
 
   /** Number of writes this JVM ran on the DataFrame write path. */
   val writeCount = new AtomicLong()

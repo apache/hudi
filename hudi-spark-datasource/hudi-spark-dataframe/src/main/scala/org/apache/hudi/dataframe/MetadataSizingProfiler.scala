@@ -39,14 +39,16 @@ case class InsertRoutingPlan(smallFileSlotsByPartition: Map[String, Array[String
 /**
  * Plans insert routing from table metadata only, with no pass over the incoming data: the
  * average record size comes from commit metadata and small file groups come from the file-system
- * view. Small file groups with room left become padding slots, so inserts fill them up through
- * the merge path instead of opening new file groups; the write handles cap file sizes by the
- * bytes they write.
+ * view of the partitions the caller names, which are only evaluated when there is a plan to make.
+ * Small file groups with room left become padding slots, so inserts fill them up through the
+ * merge path instead of opening new file groups; the write handles cap file sizes by the bytes
+ * they write.
  */
 object MetadataSizingProfiler extends Logging {
 
   def plan(table: HoodieTable[_, _, _, _],
            writeConfig: HoodieWriteConfig,
+           partitions: => Iterable[String],
            newFileBuckets: Int,
            mergeOnRead: Boolean,
            paddingBucketPrefix: String,
@@ -70,7 +72,7 @@ object MetadataSizingProfiler extends Logging {
         // partition offers its smallest slices, as many as the candidates limit allows.
         val candidatesLimit = writeConfig.getSmallFileGroupCandidatesLimit
         val latestCompleted = completedCommits.lastInstant().get().requestedTime()
-        table.getTableMetadata.getAllPartitionPaths.asScala.iterator.flatMap { partition =>
+        partitions.iterator.flatMap { partition =>
           fsView.getLatestFileSlicesBeforeOrOn(partition, latestCompleted, false).iterator().asScala
             .filter(slice => slice.getLogFiles.count() == 0
               && slice.getBaseFile.isPresent
@@ -81,7 +83,7 @@ object MetadataSizingProfiler extends Logging {
             .map(slice => (partition, slice.getFileId))
         }
       } else {
-        table.getTableMetadata.getAllPartitionPaths.asScala.iterator.flatMap { partition =>
+        partitions.iterator.flatMap { partition =>
           fsView.getLatestBaseFiles(partition).iterator().asScala
             .filter(baseFile => baseFile.getFileSize > 0
               && baseFile.getFileSize < smallFileLimit

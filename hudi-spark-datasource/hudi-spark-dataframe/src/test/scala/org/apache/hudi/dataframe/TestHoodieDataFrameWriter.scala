@@ -709,6 +709,65 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testRoutingPlansOnlyThePartitionsTheWriteTouches(): Unit = {
+    val partitionedIndex = Map(
+      "hoodie.index.type" -> "RECORD_LEVEL_INDEX",
+      "hoodie.metadata.global.record.level.index.enable" -> "false",
+      "hoodie.metadata.record.level.index.enable" -> "true")
+    val globalIndex = Map(
+      "hoodie.index.type" -> "RECORD_INDEX",
+      "hoodie.metadata.record.index.enable" -> "true")
+    val cases = Seq(
+      ("partitioned_index", HoodieDataFrameWriter.PROFILER_METADATA, partitionedIndex),
+      ("global_index", HoodieDataFrameWriter.PROFILER_METADATA, globalIndex),
+      ("shuffle_stats", HoodieDataFrameWriter.PROFILER_SHUFFLE_STATS, partitionedIndex))
+    val partitions = (0 until 24).map(i => f"p$i%02d")
+    val initial = partitions.flatMap(p => Seq((s"$p-a", p, 1L, "v1"), (s"$p-b", p, 1L, "v1")))
+    // Updates in three partitions, an insert that pads the small file group of one of them, and
+    // inserts into a partition the table does not have yet.
+    val upserts = Seq(
+      ("p03-a", "p03", 2L, "v2"), ("p11-b", "p11", 2L, "v2"), ("p17-a", "p17", 2L, "v2"),
+      ("p11-c", "p11", 2L, "v2"), ("pnew-a", "pnew", 2L, "v2"), ("pnew-b", "pnew", 2L, "v2"))
+    cases.foreach { case (name, profiler, indexOpts) =>
+      val path = tempDir.resolve(s"test_table_touched_partitions_$name").toString
+      val opts = indexOpts + (HoodieDataFrameWriter.PROFILER -> profiler)
+      writeHudi(initial, "insert", path, opts)
+      val filesBefore = latestFileByFileGroup(path)
+      Assertions.assertEquals(partitions.toSet, filesBefore.values.map(_._1).toSet, name)
+      writeHudi(upserts, "upsert", path, opts)
+
+      if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
+        val writeStages = writeTaskByFileGroup(path).values.map(_.split("-")(1).toInt).toSet
+        Assertions.assertEquals(1, writeStages.size, name)
+        val writeTasks = spark.sparkContext.statusTracker.getStageInfo(writeStages.head).get.numTasks
+        // A write task of its own for each file group the write touches (p03, p17, and p11 whose
+        // update joins the insert that pads it), next to the insert reducers.
+        Assertions.assertEquals(3, writeTasks - spark.sparkContext.defaultParallelism, s"$name: $writeTasks write tasks")
+      }
+
+      val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+      val actual = spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted
+      Assertions.assertEquals(expected, actual, name)
+
+      // The insert into p11 pads its small file group and the new partition gets one file group;
+      // only the touched file groups get a new file.
+      val filesAfter = latestFileByFileGroup(path)
+      val newFileGroups = filesAfter.keySet -- filesBefore.keySet
+      Assertions.assertEquals(Set("pnew"), newFileGroups.map(filesAfter(_)._1), name)
+      Assertions.assertEquals(1, newFileGroups.size, name)
+      val rewritten = filesBefore.keys.filter(fileId => filesAfter(fileId) != filesBefore(fileId)).map(filesBefore(_)._1).toSet
+      Assertions.assertEquals(Set("p03", "p11", "p17"), rewritten, name)
+    }
+  }
+
+  /** The partition and latest base file name of each file group of the table. */
+  private def latestFileByFileGroup(path: String): Map[String, (String, String)] = {
+    spark.read.format("hudi").load(path).select("_hoodie_partition_path", "_hoodie_file_name").distinct().collect()
+      .map(r => FSUtils.getFileId(r.getString(1)) -> (r.getString(0), r.getString(1))).toMap
+  }
+
+  @Test
   def testInsertMergedByKeyAppliesDeleteMarkers(): Unit = {
     val deleteSchema = StructType(schema.fields :+ StructField("_hoodie_is_deleted", org.apache.spark.sql.types.BooleanType, nullable = false))
     def df(rows: Seq[(String, String, Long, String, Boolean)]) = spark.createDataFrame(
