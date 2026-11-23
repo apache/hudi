@@ -978,6 +978,25 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testPayloadClassUnderAGlobalIndexOfANonPartitionedTable(): Unit = {
+    // No key can move to another partition, so the global index only locates the stored record
+    // that the payload merges with in the write handle.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"test_table_global_index_payload_$tableType",
+        Map("hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.PartialUpdateAvroPayload",
+          "hoodie.datasource.write.table.type" -> tableType,
+          DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+          "hoodie.index.type" -> "GLOBAL_RECORD_LEVEL_INDEX",
+          "hoodie.metadata.global.record.level.index.enable" -> "true",
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> Seq(("g1", "p1", 5L, "a1"), ("g2", "p1", 5L, "a2")),
+          "upsert" -> Seq(("g1", "p2", 9L, "newer"), ("g2", "p2", 1L, "older"), ("g3", "p2", 3L, "x"), ("g3", "p2", 4L, "y"))))
+      Assertions.assertEquals(Seq(("g1", "p2", 9L, "newer"), ("g2", "p1", 5L, "a2"), ("g3", "p2", 4L, "y")), rows)
+    }
+  }
+
+  @Test
   def testNullOrderingValueFailsTheWrite(): Unit = {
     val nullableSchema = StructType(schema.map(_.copy(nullable = true)))
     Seq("true", "false").foreach { enabled =>

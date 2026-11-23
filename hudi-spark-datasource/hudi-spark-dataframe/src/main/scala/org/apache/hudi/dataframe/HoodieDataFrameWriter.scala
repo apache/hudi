@@ -91,7 +91,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       (() => tableConfig.getBaseFileFormat != HoodieFileFormat.PARQUET || tableConfig.isMultipleBaseFileFormatsEnabled,
         s"base file format ${tableConfig.getBaseFileFormat}"),
       (() => (isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig))
-        && SparkHoodieIndexFactory.isGlobalIndex(writeConfig), "custom merging under a global index"),
+        && SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && globalIndexMergesWithStoredRecords(spec, writeConfig, tableConfig),
+        "custom merges a global index makes while tagging"),
       (() => combinesInTask(spec, writeConfig, tableConfig)
         && params.getOrElse(PROFILER, PROFILER_METADATA) == PROFILER_SHUFFLE_STATS,
         "custom merging that combines records with the shuffle-stats profiler"),
@@ -530,6 +531,37 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
                              tableConfig: HoodieTableConfig): Boolean =
     shouldCombine(spec, writeConfig, tableConfig) && (isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig))
 
+  /**
+   * Whether the global index of the record path, where records merge through a payload class or a
+   * custom merger, merges incoming records with the stored records of their keys while tagging
+   * them, so that the merge decides where a record goes and whether it is written: when a key may
+   * move to another partition, and on a merge-on-read table that does not order by commit time,
+   * when the index may locate a key in more than one file group or a row deletes. The record path
+   * also combines the records of a key across the partitions they come with, which combining in
+   * the write task does not.
+   */
+  private def globalIndexMergesWithStoredRecords(spec: DataFrameWriteSpec,
+                                                 writeConfig: HoodieWriteConfig,
+                                                 tableConfig: HoodieTableConfig): Boolean = {
+    val ordersAgainstStored = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
+      writeConfig.getRecordMergeMode != RecordMergeMode.COMMIT_TIME_ORDERING
+    val locatesKeysInSeveralFileGroups = writeConfig.getIndexType == HoodieIndex.IndexType.GLOBAL_SIMPLE ||
+      writeConfig.getIndexType == HoodieIndex.IndexType.GLOBAL_BLOOM
+    val props = mergeProps(writeConfig, tableConfig)
+    val deletes = spec.operation == WriteOperationType.DELETE || spec.inputSchema.fieldNames.exists(field =>
+      field == DELETE_MARKER_COL || field == props.getProperty(DefaultHoodieRecordPayload.DELETE_KEY))
+    (tableConfig.isTablePartitioned && (updatesPartitionPath(writeConfig) || combinesInTask(spec, writeConfig, tableConfig))) ||
+      (ordersAgainstStored && (locatesKeysInSeveralFileGroups || deletes))
+  }
+
+  /** Whether the global index of the write moves a key whose record comes with another partition. */
+  private def updatesPartitionPath(writeConfig: HoodieWriteConfig): Boolean = writeConfig.getIndexType match {
+    case HoodieIndex.IndexType.RECORD_INDEX | HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX =>
+      writeConfig.getRecordIndexUpdatePartitionPath
+    case HoodieIndex.IndexType.GLOBAL_BLOOM => writeConfig.getGlobalBloomIndexUpdatePartitionPath
+    case _ => writeConfig.getGlobalSimpleIndexUpdatePartitionPath
+  }
+
   private def mergeProps(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): TypedProperties =
     ConfigUtils.getMergeProps(writeConfig.getProps, tableConfig)
 
@@ -806,13 +838,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     } else {
       val joined = located
       // A delete goes to wherever the key is; only an upsert can move a key to a new partition.
-      val updatePartitionPath = globalIndex && operation == WriteOperationType.UPSERT && (if (recordIndexConfigured) {
-        writeConfig.getRecordIndexUpdatePartitionPath
-      } else if (indexType == HoodieIndex.IndexType.GLOBAL_BLOOM) {
-        writeConfig.getGlobalBloomIndexUpdatePartitionPath
-      } else {
-        writeConfig.getGlobalSimpleIndexUpdatePartitionPath
-      })
+      val updatePartitionPath = globalIndex && operation == WriteOperationType.UPSERT && updatesPartitionPath(writeConfig)
       val storedOrderingFields = if (writeConfig.getRecordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING) {
         table.getMetaClient.getTableConfig.getOrderingFields.asScala.toSeq
       } else {
