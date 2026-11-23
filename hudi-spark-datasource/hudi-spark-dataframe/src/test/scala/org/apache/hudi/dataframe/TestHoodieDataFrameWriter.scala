@@ -18,8 +18,10 @@
 package org.apache.hudi.dataframe
 
 import org.apache.hudi.{DataSourceWriteOptions, HoodieDataFrameWritePath}
+import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import org.apache.hudi.storage.StoragePath
 
 import org.apache.spark.sql.{functions, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
@@ -279,7 +281,6 @@ class TestHoodieDataFrameWriter {
     val path = tempDir.resolve("test_table_shuffle_stats").toString
     val extra = Map(
       HoodieDataFrameWriter.PROFILER -> HoodieDataFrameWriter.PROFILER_SHUFFLE_STATS,
-      HoodieDataFrameWriter.SHUFFLE_UPDATE_REDUCERS -> "4",
       HoodieDataFrameWriter.SHUFFLE_INSERT_REDUCERS -> "4")
 
     writeHudi(Seq(
@@ -657,6 +658,54 @@ class TestHoodieDataFrameWriter {
       .map(_.getFileName.toString).filter(_.endsWith(".parquet")).toSeq
     Assertions.assertEquals(4, baseFiles.size, s"base files: $baseFiles")
     Assertions.assertEquals(40L, spark.read.format("hudi").load(path).count())
+  }
+
+  /**
+   * The write task (stage and partition) that wrote each file group in the last commit, from the
+   * write token in the file name.
+   */
+  private def writeTaskByFileGroup(path: String): Map[String, String] = {
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    val timeline = metaClient.getActiveTimeline
+    timeline.readCommitMetadata(timeline.getCommitsTimeline.filterCompletedInstants().lastInstant().get())
+      .getWriteStats.asScala.map { stat =>
+        val writeToken = FSUtils.getWriteTokenFromBaseFile(new StoragePath(stat.getPath).getName)
+        stat.getFileId -> writeToken.split("-").take(2).mkString("-")
+      }.toMap
+  }
+
+  @Test
+  def testEachUpdatedFileGroupGetsAWriteTaskOfItsOwn(): Unit = {
+    // More file groups than the local session's default parallelism and than the update
+    // reducers the shuffle-stats profiler hashed buckets onto, so hashing could not keep them apart.
+    val rows = (1 to 1000).map(i => (s"g$i", "p1", 1L, s"v$i"))
+    Seq(HoodieDataFrameWriter.PROFILER_METADATA, HoodieDataFrameWriter.PROFILER_SHUFFLE_STATS).foreach { profiler =>
+      val path = tempDir.resolve(s"test_table_task_per_file_group_$profiler").toString
+      val opts = Map(HoodieDataFrameWriter.PROFILER -> profiler)
+      writeHudi(rows, "insert", path, opts + (HoodieDataFrameWriter.INSERT_BUCKETS_PER_PARTITION -> "60"))
+      val keyByFileGroup = spark.read.format("hudi").load(path).select("_hoodie_file_name", "key").collect()
+        .map(r => FSUtils.getFileId(r.getString(0)) -> r.getString(1)).toMap
+      Assertions.assertEquals(60, keyByFileGroup.size, profiler)
+
+      // One update per file group.
+      writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 2L, "updated")), "upsert", path, opts)
+      val taskByFileGroup = writeTaskByFileGroup(path)
+      Assertions.assertEquals(keyByFileGroup.keySet, taskByFileGroup.keySet, profiler)
+      Assertions.assertEquals(taskByFileGroup.size, taskByFileGroup.values.toSet.size,
+        s"$profiler: file groups per write task: ${taskByFileGroup.groupBy(_._2).values.map(_.size).toSeq.sorted}")
+
+      if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
+        // Capped, the file groups are dealt evenly across the write tasks.
+        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "capped")), "upsert", path,
+          opts + (HoodieDataFrameWriter.WRITE_TASKS -> "4"))
+        val fileGroupsPerTask = writeTaskByFileGroup(path).groupBy(_._2).values.map(_.size)
+        Assertions.assertEquals(Seq(15, 15, 15, 15), fileGroupsPerTask.toSeq, s"file groups per write task: $fileGroupsPerTask")
+      }
+      Assertions.assertEquals(1000L, spark.read.format("hudi").load(path).count(), profiler)
+    }
   }
 
   @Test

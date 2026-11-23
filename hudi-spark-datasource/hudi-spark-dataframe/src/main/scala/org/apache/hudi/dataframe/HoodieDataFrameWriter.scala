@@ -281,6 +281,9 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       .map(marker => routedToBuckets.filter(!(col(ROUTING_BUCKET_COL).startsWith(INSERT_BUCKET_PREFIX) && marker)))
       .getOrElse(routedToBuckets)
     val bucketOrdinal = withBucket.schema.fieldIndex(ROUTING_BUCKET_COL)
+    val routesLocatedRows = operation == WriteOperationType.UPSERT || operation == WriteOperationType.DELETE ||
+      spec.locationFromMetaColumns
+    val pinned = pinnedBuckets(table, insertPlan, routesLocatedRows, colocateUpdatesWithPadding)
 
     val actionType = CommitUtils.getCommitActionType(operation, tableConfig.getTableType)
     table.getActiveTimeline.transitionRequestedToInflight(
@@ -315,8 +318,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       val sizeRatio = readShuffleSizeRatio(table.getMetaClient)
       val binSize = math.max(1L, (writeConfig.getParquetMaxFileSize * sizeRatio).toLong)
       val shuffleExec = org.apache.spark.sql.hudi.execution.HoodieRoutingShuffleExec(
-        withBucket.queryExecution.executedPlan, bucketOrdinal,
-        params.getOrElse(SHUFFLE_UPDATE_REDUCERS, "50").toInt,
+        withBucket.queryExecution.executedPlan, bucketOrdinal, pinned,
         params.getOrElse(SHUFFLE_INSERT_REDUCERS, "50").toInt,
         INSERT_BUCKET_PREFIX, binSize)
       val routedRows = org.apache.spark.sql.hudi.execution.HoodieSqlExecution.withExecutionId(
@@ -336,8 +338,14 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
         routedRows.mapPartitionsWithIndex((index, iter) => task.execute(index, iter)), SQLConf.get),
         Map(SHUFFLE_BYTES_METADATA_KEY -> shuffle.totalShuffleBytes.toString))
     } else {
-      val numWriteTasks = params.get(WRITE_TASKS).map(_.toInt)
-        .getOrElse(spark.sparkContext.defaultParallelism)
+      // Each pinned bucket gets a write task of its own, up to the cap of write tasks. The inserts
+      // of a table without partitions get one per new-file bucket; those of a partitioned table
+      // spread over the default parallelism, as the partitions they go to are not known up front.
+      val insertTasks = if (tableConfig.isTablePartitioned) spark.sparkContext.defaultParallelism else newFileBuckets
+      val partitioner = new org.apache.spark.sql.hudi.execution.BucketRangePartitioner(pinned, insertTasks,
+        INSERT_BUCKET_PREFIX, params.get(WRITE_TASKS).map(tasks => math.max(1, tasks.toInt)).getOrElse(Int.MaxValue))
+      log.info(s"Routing ${pinned.length} pinned buckets and $insertTasks insert reducers "
+        + s"to ${partitioner.numPartitions} write tasks")
       // Within a bucket, the inserts that pad the file group come before its tagged updates, so
       // the write task sees from the first row whether the run pads. Combining in the write task
       // also needs the records of a key next to each other. Inserts come in key order, so that a
@@ -345,8 +353,9 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       val recordKey = col(HoodieRecord.RECORD_KEY_METADATA_FIELD)
       val sortColumns = Seq(col(ROUTING_BUCKET_COL), col(TAGGED_FILE_ID_COL).isNotNull,
         if (combinesInTask(spec, writeConfig, tableConfig)) recordKey else when(col(TAGGED_FILE_ID_COL).isNull, recordKey))
-      val routed = withBucket
-        .repartition(numWriteTasks, col(ROUTING_BUCKET_COL))
+      val routedRows = org.apache.spark.sql.hudi.execution.HoodieRoutingShuffle.exchange(
+        withBucket.queryExecution.toRdd, withBucket.schema, bucketOrdinal, partitioner)
+      val routed = sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark, routedRows, withBucket.schema)
         .sortWithinPartitions(sortColumns: _*)
       (HoodieSparkUtils.injectSQLConf(
         routed.queryExecution.toRdd.mapPartitionsWithIndex((index, iter) => task.execute(index, iter)), SQLConf.get),
@@ -1187,6 +1196,32 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
   }
 
   /**
+   * The routing buckets that each get a reducer of their own, in a stable order: the small file
+   * groups the inserts pad and, for a write that routes rows to the file groups they are located
+   * in, the update bucket of every file group of the table, unless its updates go to its padding
+   * bucket.
+   */
+  private def pinnedBuckets(table: HoodieTable[_, _, _, _],
+                            insertPlan: InsertRoutingPlan,
+                            routesLocatedRows: Boolean,
+                            colocateUpdatesWithPadding: Boolean): Array[String] = {
+    val padding = insertPlan.smallFileSlotsByPartition.values.flatten.toSeq
+    val updates = if (routesLocatedRows) {
+      val paddedFileIds: Set[String] =
+        if (colocateUpdatesWithPadding) padding.map(_.substring(UPDATE_BUCKET_PREFIX.length)).toSet else Set.empty
+      val fsView = table.getHoodieView
+      table.getTableMetadata.getAllPartitionPaths.asScala.iterator
+        .flatMap(partition => fsView.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId))
+        .filterNot(paddedFileIds.contains)
+        .map(UPDATE_BUCKET_PREFIX + _)
+        .toSeq
+    } else {
+      Seq.empty
+    }
+    (padding ++ updates).distinct.toArray
+  }
+
+  /**
    * Calibrates the shuffle-bytes-to-parquet-bytes ratio from recent commit metadata, so bin
    * sizes track this table's actual encoding and compression instead of a fixed guess.
    */
@@ -1221,7 +1256,6 @@ object HoodieDataFrameWriter {
   val PROFILER = "hoodie.datasource.write.dataframe.profiler"
   val PROFILER_METADATA = "metadata"
   val PROFILER_SHUFFLE_STATS = "shuffle_stats"
-  val SHUFFLE_UPDATE_REDUCERS = "hoodie.datasource.write.dataframe.shuffle.update.reducers"
   val SHUFFLE_INSERT_REDUCERS = "hoodie.datasource.write.dataframe.shuffle.insert.reducers"
   val SHUFFLE_BYTES_METADATA_KEY = "hoodie.dataframe.shuffle.bytes"
   private val DEFAULT_SHUFFLE_SIZE_RATIO = 3.0d

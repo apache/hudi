@@ -17,34 +17,51 @@
 
 package org.apache.spark.sql.hudi.execution
 
-import org.apache.spark.{MapOutputTrackerMaster, Partition, Partitioner, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
+import org.apache.spark.{MapOutputTrackerMaster, Partition, Partitioner, PartitionIdPassthrough, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{RDD, ShuffledRDD}
+import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode, UnsafeRowSerializer}
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.ThreadUtils
 
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration.Duration
 
 /**
- * Routes update buckets and insert buckets into disjoint reducer ranges: update buckets must
- * never be split across write tasks (one merge handle owns a whole file group), while insert
- * reducers are safe to bin-pack because insert runs may open as many files as needed.
+ * Maps routing buckets to reducers. A pinned bucket (a file group the write merges into or
+ * appends to) gets a reducer of its own, by its index in `pinnedBuckets`: its write task rewrites
+ * or appends to a whole file group, whose cost follows the file group rather than the rows the
+ * bucket receives, and pinned buckets that share a reducer are written one after the other. A
+ * bucket missing from `pinnedBuckets` hashes into their range. Insert buckets spread over a
+ * range of `insertReducers` after it, the buckets of a partition onto consecutive reducers.
+ * Below the reducer count, `maxPartitions` wraps reducer ids around, dealing the pinned buckets
+ * evenly; a reduce side that splits reducers by map output must not cap them, as a split reducer
+ * would then split a pinned bucket.
  */
-class BucketRangePartitioner(updateReducers: Int,
+class BucketRangePartitioner(pinnedBuckets: Array[String],
                              insertReducers: Int,
-                             insertBucketPrefix: String) extends Partitioner {
-  override def numPartitions: Int = updateReducers + insertReducers
+                             insertBucketPrefix: String,
+                             maxPartitions: Int = Int.MaxValue) extends Partitioner {
+  private val pinnedIndex: Map[String, Int] = pinnedBuckets.zipWithIndex.toMap
+
+  val pinnedReducers: Int = math.max(1, pinnedBuckets.length)
+
+  override val numPartitions: Int = math.min(pinnedReducers + insertReducers, maxPartitions)
 
   override def getPartition(key: Any): Int = {
     val bucket = key.asInstanceOf[String]
-    if (bucket.startsWith(insertBucketPrefix)) {
-      updateReducers + nonNegativeMod(bucket.hashCode, insertReducers)
+    val reducer = if (bucket.startsWith(insertBucketPrefix)) {
+      // An insert bucket ends in ":" and its slot within the partition.
+      val slotStart = bucket.lastIndexOf(':') + 1
+      val slot = bucket.substring(slotStart).toInt
+      pinnedReducers + nonNegativeMod(bucket.substring(0, slotStart).hashCode + slot, insertReducers)
     } else {
-      nonNegativeMod(bucket.hashCode, updateReducers)
+      pinnedIndex.getOrElse(bucket, nonNegativeMod(bucket.hashCode, pinnedReducers))
     }
+    reducer % numPartitions
   }
 
   private def nonNegativeMod(hash: Int, mod: Int): Int = ((hash % mod) + mod) % mod
@@ -88,7 +105,7 @@ case class RoutingShuffleResult(rows: RDD[(String, InternalRow)], totalShuffleBy
  */
 case class HoodieRoutingShuffleExec(child: SparkPlan,
                                     bucketOrdinal: Int,
-                                    updateReducers: Int,
+                                    pinnedBuckets: Array[String],
                                     insertReducers: Int,
                                     insertBucketPrefix: String,
                                     binSizeBytes: Long) extends UnaryExecNode {
@@ -107,7 +124,7 @@ case class HoodieRoutingShuffleExec(child: SparkPlan,
       rows.map(row => (row.getString(ordinal), row.copy()))
     }
     planned = HoodieRoutingShuffle.execute(
-      pairs, updateReducers, insertReducers, insertBucketPrefix, binSizeBytes)
+      pairs, pinnedBuckets, insertReducers, insertBucketPrefix, binSizeBytes)
     planned.rows.map(_._2)
   }
 
@@ -130,40 +147,71 @@ object HoodieSqlExecution {
  * The shuffle-stats profiler mechanism: materialize only the map stage of the routing shuffle,
  * read per-block byte sizes from the map output tracker (free metadata every shuffle produces,
  * accurate to the tracker's size quantization), and plan write tasks from measured sizes on the
- * driver. Update reducers pass through whole; insert reducers are bin-packed into contiguous
+ * driver. Pinned reducers pass through whole; insert reducers are bin-packed into contiguous
  * map ranges targeting the given byte size.
  */
 object HoodieRoutingShuffle extends Logging {
 
+  /**
+   * Shuffles rows to the reducers the partitioner maps their routing buckets to, the way a SQL
+   * exchange shuffles rows (reducer ids computed on the map side, unsafe-row serialization). Being
+   * an RDD shuffle rather than a SQL exchange, adaptive query execution cannot coalesce or split
+   * its partitions.
+   */
+  def exchange(rows: RDD[InternalRow],
+               schema: StructType,
+               bucketOrdinal: Int,
+               partitioner: Partitioner): RDD[InternalRow] = {
+    // As in a SQL exchange: a sort-based shuffle serializes each row as it takes it, while other
+    // shuffle managers may hold on to the reused row objects.
+    val copyRows = !SparkEnv.get.shuffleManager.isInstanceOf[SortShuffleManager]
+    val pairs = rows.mapPartitions { iter =>
+      val toUnsafe = UnsafeProjection.create(schema)
+      iter.map { row =>
+        val unsafe = row match {
+          case unsafeRow: UnsafeRow => unsafeRow
+          case other => toUnsafe(other)
+        }
+        (partitioner.getPartition(unsafe.getString(bucketOrdinal)), if (copyRows) unsafe.copy() else unsafe)
+      }
+    }
+    new ShuffledRDD[Int, InternalRow, InternalRow](pairs, new PartitionIdPassthrough(partitioner.numPartitions))
+      .setSerializer(new UnsafeRowSerializer(schema.length))
+      .map(_._2)
+  }
+
   def execute(pairs: RDD[(String, InternalRow)],
-              updateReducers: Int,
+              pinnedBuckets: Array[String],
               insertReducers: Int,
               insertBucketPrefix: String,
               binSizeBytes: Long): RoutingShuffleResult = {
     val sc = pairs.sparkContext
-    val partitioner = new BucketRangePartitioner(updateReducers, insertReducers, insertBucketPrefix)
+    val partitioner = new BucketRangePartitioner(pinnedBuckets, insertReducers, insertBucketPrefix)
     val dependency = new ShuffleDependency[String, InternalRow, InternalRow](
       pairs, partitioner, SparkEnv.get.serializer, Option(implicitly[Ordering[String]]))
 
     val stats = ThreadUtils.awaitResult(sc.submitMapStage(dependency), Duration.Inf)
     val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
-    val blockSizes: Array[Array[Long]] = tracker.shuffleStatuses(dependency.shuffleId)
+    val pinnedReducers = partitioner.pinnedReducers
+    // Only insert reducers are split by map output, so only their block sizes are read per map.
+    val insertBlockSizes: Array[Array[Long]] = tracker.shuffleStatuses(dependency.shuffleId)
       .withMapStatuses { statuses =>
-        statuses.map(status => Array.tabulate(partitioner.numPartitions)(r => status.getSizeForBlock(r)))
+        statuses.map(status => Array.tabulate(insertReducers)(i => status.getSizeForBlock(pinnedReducers + i)))
       }
-    val numMaps = blockSizes.length
+    val numMaps = insertBlockSizes.length
 
     val bins = new ArrayBuffer[ShuffleBin]()
-    (0 until updateReducers).foreach { reducer =>
-      if (blockSizes.exists(mapSizes => mapSizes(reducer) > 0)) {
+    (0 until pinnedReducers).foreach { reducer =>
+      if (stats.bytesByPartitionId(reducer) > 0) {
         bins += ShuffleBin(reducer, 0, numMaps)
       }
     }
-    (updateReducers until partitioner.numPartitions).foreach { reducer =>
+    (0 until insertReducers).foreach { insertReducer =>
+      val reducer = pinnedReducers + insertReducer
       var start = 0
       var accumulated = 0L
       (0 until numMaps).foreach { mapIndex =>
-        accumulated += blockSizes(mapIndex)(reducer)
+        accumulated += insertBlockSizes(mapIndex)(insertReducer)
         if (accumulated >= binSizeBytes && mapIndex + 1 < numMaps) {
           bins += ShuffleBin(reducer, start, mapIndex + 1)
           start = mapIndex + 1
