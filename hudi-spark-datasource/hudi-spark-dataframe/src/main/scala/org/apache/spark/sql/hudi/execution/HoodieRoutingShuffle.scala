@@ -36,7 +36,8 @@ import scala.concurrent.duration.Duration
  * or appends to a whole file group, whose cost follows the file group rather than the rows the
  * bucket receives, and pinned buckets that share a reducer are written one after the other. A
  * bucket missing from `pinnedBuckets` hashes into their range. Insert buckets spread over a
- * range of `insertReducers` after it, the buckets of a partition onto consecutive reducers.
+ * range of `insertReducers` after it, the buckets of a partition onto consecutive reducers: from
+ * the offset `insertOffsets` gives the start of their names, or else from a hash of it.
  * Below the reducer count, `maxPartitions` wraps reducer ids around, dealing the pinned buckets
  * evenly; a reduce side that splits reducers by map output must not cap them, as a split reducer
  * would then split a pinned bucket.
@@ -44,7 +45,8 @@ import scala.concurrent.duration.Duration
 class BucketRangePartitioner(pinnedBuckets: Array[String],
                              insertReducers: Int,
                              insertBucketPrefix: String,
-                             maxPartitions: Int = Int.MaxValue) extends Partitioner {
+                             maxPartitions: Int = Int.MaxValue,
+                             insertOffsets: Map[String, Int] = Map.empty) extends Partitioner {
   private val pinnedIndex: Map[String, Int] = pinnedBuckets.zipWithIndex.toMap
 
   val pinnedReducers: Int = math.max(1, pinnedBuckets.length)
@@ -57,7 +59,9 @@ class BucketRangePartitioner(pinnedBuckets: Array[String],
       // An insert bucket ends in ":" and its slot within the partition.
       val slotStart = bucket.lastIndexOf(':') + 1
       val slot = bucket.substring(slotStart).toInt
-      pinnedReducers + nonNegativeMod(bucket.substring(0, slotStart).hashCode + slot, insertReducers)
+      val partitionBuckets = bucket.substring(0, slotStart)
+      val offset = insertOffsets.getOrElse(partitionBuckets, partitionBuckets.hashCode)
+      pinnedReducers + nonNegativeMod(offset + slot, insertReducers)
     } else {
       pinnedIndex.getOrElse(bucket, nonNegativeMod(bucket.hashCode, pinnedReducers))
     }

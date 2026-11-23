@@ -747,8 +747,9 @@ class TestHoodieDataFrameWriter {
         writeStages.foreach { stage =>
           val writeTasks = spark.sparkContext.statusTracker.getStageInfo(stage).get.numTasks
           // A write task of its own for each file group the write touches (p03, p17, and p11 whose
-          // update joins the insert that pads it), next to the insert reducers.
-          Assertions.assertEquals(3, writeTasks - spark.sparkContext.defaultParallelism, s"$name: $writeTasks write tasks")
+          // update joins the insert that pads it), and one insert reducer for the one new-file
+          // bucket of pnew.
+          Assertions.assertEquals(4, writeTasks, s"$name: $writeTasks write tasks")
         }
       }
 
@@ -766,6 +767,57 @@ class TestHoodieDataFrameWriter {
       val rewritten = filesBefore.keys.filter(fileId => filesAfter(fileId) != filesBefore(fileId)).map(filesBefore(_)._1).toSet
       Assertions.assertEquals(Set("p03", "p11", "p17"), rewritten, name)
     }
+  }
+
+  @Test
+  def testInsertsBeyondOneFileGetNewFileBucketsByTheirSize(): Unit = {
+    // 100 records of the estimated size fill a base file, and the base file of the first commit
+    // is already past that size, so no small file group takes the inserts.
+    val sizing = Map(
+      "hoodie.parquet.max.file.size" -> "10000",
+      "hoodie.copyonwrite.record.size.estimate" -> "100",
+      DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+      "hoodie.compact.inline" -> "false")
+    val initial = (0 until 20).map(i => (f"n$i%03d", "p0", 1L, "v1"))
+    val upserts = (0 until 10).map(i => (f"n$i%03d", "p0", 2L, "v2")) ++ (0 until 450).map(i => (f"m$i%03d", "p0", 2L, "v2"))
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Seq("COPY_ON_WRITE" -> Map.empty[String, String],
+      "MERGE_ON_READ" -> Map("hoodie.merge.small.file.group.candidates.limit" -> "0")).foreach { case (tableType, padding) =>
+      val name = s"test_table_insert_sizing_$tableType"
+      val opts = sizing ++ padding + ("hoodie.datasource.write.table.type" -> tableType)
+      Assertions.assertEquals(expected, writeOnBothPaths(name, opts, Seq("insert" -> initial, "upsert" -> upserts)), tableType)
+
+      // The 450 inserts take ceil(450 * 100 / 10000) = 5 new-file buckets, each with a write task of its own.
+      val path = tempDir.resolve(s"${name}_true").toString
+      val newFileTasks = newFileWriteTasks(path)
+      Assertions.assertEquals(450L, newFileTasks.values.sum, tableType)
+      Assertions.assertEquals(5, newFileTasks.size, s"$tableType: inserts per write task $newFileTasks")
+
+      // The count of inserts comes from the shuffle output of the tagging, not from reading the input again.
+      val evaluated = spark.sparkContext.longAccumulator
+      val counted = functions.udf((value: String) => { evaluated.add(1); value }).asNondeterministic()
+      val more = (0 until 450).map(i => (f"q$i%03d", "p0", 3L, "v3"))
+      makeDf(more).withColumn("value", counted(functions.col("value"))).write.format("hudi")
+        .options(writeOptions("upsert", opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true")))
+        .mode(SaveMode.Append).save(path)
+      Assertions.assertEquals(450L, evaluated.sum, s"$tableType: input rows evaluated")
+      Assertions.assertEquals(5, newFileWriteTasks(path).size, tableType)
+      Assertions.assertEquals(expected.size + 450L, spark.read.format("hudi").load(path).count(), tableType)
+    }
+  }
+
+  /** The number of records each write task (by its partition) of the last commit wrote into new file groups. */
+  private def newFileWriteTasks(path: String): Map[String, Long] = {
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    val timeline = metaClient.getActiveTimeline
+    timeline.readCommitMetadata(timeline.getCommitsTimeline.filterCompletedInstants().lastInstant().get())
+      .getWriteStats.asScala
+      .filter(_.getPrevCommit == org.apache.hudi.common.model.HoodieWriteStat.NULL_COMMIT)
+      .groupBy(stat => FSUtils.getWriteTokenFromBaseFile(new StoragePath(stat.getPath).getName).split("-")(0))
+      .map { case (task, stats) => task -> stats.map(_.getNumInserts).sum }
   }
 
   /** The partition and latest base file name of each file group of the table. */
