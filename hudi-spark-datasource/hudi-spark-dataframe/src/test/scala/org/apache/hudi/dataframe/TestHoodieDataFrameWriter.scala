@@ -737,12 +737,19 @@ class TestHoodieDataFrameWriter {
       writeHudi(upserts, "upsert", path, opts)
 
       if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
-        val writeStages = writeTaskByFileGroup(path).values.map(_.split("-")(1).toInt).toSet
-        Assertions.assertEquals(1, writeStages.size, name)
-        val writeTasks = spark.sparkContext.statusTracker.getStageInfo(writeStages.head).get.numTasks
-        // A write task of its own for each file group the write touches (p03, p17, and p11 whose
-        // update joins the insert that pads it), next to the insert reducers.
-        Assertions.assertEquals(3, writeTasks - spark.sparkContext.defaultParallelism, s"$name: $writeTasks write tasks")
+        val writeTaskByFile = writeTaskByFileGroup(path)
+        // With streaming metadata writes a second stage reads the persisted write statuses, and a
+        // file is written by whichever of the two stages computes its partition first. Both run
+        // over the routed partitions, so each has the same number of tasks.
+        val writeStages = writeTaskByFile.values.map(_.split("-")(1).toInt).toSet
+        Assertions.assertEquals(writeTaskByFile.size, writeTaskByFile.values.map(_.split("-")(0)).toSet.size,
+          s"$name: two file groups were written by one task")
+        writeStages.foreach { stage =>
+          val writeTasks = spark.sparkContext.statusTracker.getStageInfo(stage).get.numTasks
+          // A write task of its own for each file group the write touches (p03, p17, and p11 whose
+          // update joins the insert that pads it), next to the insert reducers.
+          Assertions.assertEquals(3, writeTasks - spark.sparkContext.defaultParallelism, s"$name: $writeTasks write tasks")
+        }
       }
 
       val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
