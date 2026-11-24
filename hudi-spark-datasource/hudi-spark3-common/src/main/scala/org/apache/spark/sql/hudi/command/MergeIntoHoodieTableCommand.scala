@@ -984,7 +984,9 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    */
   private def getOperationType(parameters: Map[String, String]) = {
     val upserts = if (hasPrimaryKey()) updatingActions.nonEmpty || upsertsWithoutUpdateClause else mergeInto.matchedActions.nonEmpty
-    if (StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(parameters.asJava)) && !upserts) {
+    // The cardinality check runs on the records an upsert locates
+    if (StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(parameters.asJava))
+      && !upserts && !shouldCheckCardinality(parameters)) {
       INSERT_OPERATION_OPT_VAL
     } else {
       UPSERT_OPERATION_OPT_VAL
