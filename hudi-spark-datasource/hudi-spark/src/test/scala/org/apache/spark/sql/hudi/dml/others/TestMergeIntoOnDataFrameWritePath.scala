@@ -155,6 +155,51 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
     }
   }
 
+  for (tableType <- Seq("mor", "cow")) {
+    test(s"Test MergeInto under a global record-level index when the write tasks run more than once ($tableType)") {
+      // Without cached write statuses, every stage of the commit that reads them runs the write
+      // tasks again, as Spark does for a lost cached block or for a partition that two stages
+      // compute on different executors. The record index then has to name the file groups the
+      // commit keeps, or the updates of later statements go to file groups without the key.
+      withTempDir { tmp =>
+        withSQLConf(globalRecordLevelIndex ++ Seq(
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
+          "hoodie.write.status.storage.level" -> "NONE"): _*) {
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               |create table $tableName (id bigint, c1 string, c2 string, c3 string, ts bigint) using hudi
+               | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
+               | location '${tmp.getCanonicalPath}/$tableName'
+       """.stripMargin)
+          spark.sql(s"insert into $tableName values " +
+            (1 to 4).map(i => s"($i, 'a$i', 'b$i', 'c$i', 10)").mkString(", "))
+          // Keys 5 and 6 are inserted by the first statements and updated by the last one.
+          val merges = partialUpdates :+ partialUpdateAndInsert(source(
+            (1, "y1", "-", "-", 40), (5, "y5", "-", "-", 40), (6, "y6", "-", "-", 40), (7, "x7", "y7", "z7", 40))) _
+          merges.foreach { merge =>
+            val pathWrites = HoodieDataFrameWriter.writeCount.get()
+            spark.sql(merge(tableName))
+            assertResult(pathWrites + 1)(HoodieDataFrameWriter.writeCount.get())
+          }
+          val expected = Seq(
+            Seq(1L, "y1", "b1", "c1", 40L),
+            Seq(2L, "a2", "b2", "c2", 10L),
+            Seq(3L, "x3", "b3", "c3", 20L),
+            Seq(4L, "xx4", "b4", "c4", 30L),
+            Seq(5L, "y5", "y5", "z5", 40L),
+            Seq(6L, "y6", "y6", "z6", 40L),
+            Seq(7L, "x7", "y7", "z7", 40L))
+          checkAnswer(s"select $columns from $tableName order by id")(expected: _*)
+          if (tableType == "mor") {
+            spark.sql(s"call run_compaction(op => 'scheduleAndExecute', table => '$tableName')")
+            checkAnswer(s"select $columns from $tableName order by id")(expected: _*)
+          }
+        }
+      }
+    }
+  }
+
   test("Test MergeInto that can move a key across partitions under a global index stays on the RDD write path") {
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> "GLOBAL_SIMPLE", "hoodie.simple.index.update.partition.path" -> "true") {
