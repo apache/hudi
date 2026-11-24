@@ -43,7 +43,7 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.{attributeEquals, Matc
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, Cast, Coalesce, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, Cast, Coalesce, CreateNamedStruct, EqualNullSafe, EqualTo, ExprId, Expression, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, TryEval, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
@@ -866,12 +866,17 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * clauses accepts. Such a record writes nothing, but the upsert can keep a single record per record
    * key before the payload evaluates the clause conditions, where it could take the place of a record
    * with the same key that a clause accepts.
+   *
+   * A record on which the conditions fail to evaluate (e.g. a cast error under ANSI mode) stays, and the
+   * write evaluates them after the lookup as before: a record that matches a record of the table takes no
+   * clause, so its conditions are never evaluated, and only a record that matches none can fail the write.
    */
   private def sourceTableWithoutIgnoredRecords: LogicalPlan = {
     val insertConditions = insertingActions.map(_.condition)
     if (mergeInto.matchedActions.isEmpty && insertConditions.nonEmpty
       && insertConditions.forall(_.exists(_.deterministic))) {
-      Filter(insertConditions.flatten.reduce(Or), mergeInto.sourceTable)
+      val accepted = Coalesce(Seq(insertConditions.flatten.reduce(Or), Literal.FalseLiteral))
+      Filter(Coalesce(Seq(TryEval(accepted), Literal.TrueLiteral)), mergeInto.sourceTable)
     } else {
       mergeInto.sourceTable
     }
