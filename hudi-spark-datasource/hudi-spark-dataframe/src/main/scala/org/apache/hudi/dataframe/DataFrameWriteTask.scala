@@ -21,7 +21,6 @@ import org.apache.hudi.{AvroConversionUtils, HoodieCreateRecordUtils}
 import org.apache.hudi.client.WriteStatus
 import org.apache.hudi.common.avro.HoodieAvroUtils
 import org.apache.hudi.common.engine.{ReaderContextFactory, TaskContextSupplier}
-import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{HoodieEmptyRecord, HoodieFileGroupId, HoodieKey, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieSparkRecord, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaCache}
@@ -42,6 +41,9 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
+
+import java.nio.charset.StandardCharsets
+import java.util.UUID
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
@@ -111,23 +113,24 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
 
   @transient private var recordReducer: Option[(HoodieRecord[InternalRow], HoodieRecord[InternalRow]) => HoodieRecord[InternalRow]] = None
 
-  def execute(iter: Iterator[InternalRow]): Iterator[WriteStatus] = {
+  /** Writes the rows of one partition of the routed rows, `writeTaskIndex` being its index. */
+  def execute(writeTaskIndex: Int, iter: Iterator[InternalRow]): Iterator[WriteStatus] = {
     if (!iter.hasNext) {
       Iterator.empty
     } else if (sqlConfOverrides.isEmpty) {
-      executeNonEmpty(iter)
+      executeNonEmpty(writeTaskIndex, iter)
     } else {
       // The handles read the conf when they open their file writers, all within this call.
       val conf = new SQLConf()
       SQLConf.get.getAllConfs.foreach { case (key, value) => conf.setConfString(key, value) }
       sqlConfOverrides.foreach { case (key, value) => conf.setConfString(key, value) }
       SQLConf.withExistingConf(conf) {
-        executeNonEmpty(iter)
+        executeNonEmpty(writeTaskIndex, iter)
       }
     }
   }
 
-  private def executeNonEmpty(iter: Iterator[InternalRow]): Iterator[WriteStatus] = {
+  private def executeNonEmpty(writeTaskIndex: Int, iter: Iterator[InternalRow]): Iterator[WriteStatus] = {
     val metaFieldCount = HoodieRecord.HOODIE_META_COLUMNS.size()
     // Meta columns are nullable in a base file, whichever handle writes it.
     val writeSchema = StructType(routedSchema.fields.take(metaFieldCount).map(_.copy(nullable = true)) ++ writerSchema.fields)
@@ -149,10 +152,13 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
         } else {
           statuses ++= appendBucket(buffered, bucket, recordFactory, taskContextSupplier)
         }
-      } else if (recordBasedInserts || handlesTrackSecondaryIndexes) {
-        statuses ++= insertBucket(buffered, bucket, recordFactory, taskContextSupplier)
       } else {
-        statuses ++= insertRowBucket(buffered, writeSchema, writeProjection, taskContextSupplier)
+        val bucketFileIdPrefix = DataFrameWriteTask.newFileIdPrefix(instantTime, writeTaskIndex, bucket)
+        if (recordBasedInserts || handlesTrackSecondaryIndexes) {
+          statuses ++= insertBucket(buffered, bucket, bucketFileIdPrefix, recordFactory, taskContextSupplier)
+        } else {
+          statuses ++= insertRowBucket(buffered, bucketFileIdPrefix, writeSchema, writeProjection, taskContextSupplier)
+        }
       }
     }
     statuses.iterator
@@ -163,6 +169,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
    * files of a write follow from its routing plan and not from which buckets share a task.
    */
   private def insertRowBucket(buffered: BufferedIterator[InternalRow],
+                              bucketFileIdPrefix: String,
                               writeSchema: StructType,
                               writeProjection: InternalRow => InternalRow,
                               taskContextSupplier: TaskContextSupplier): Seq[WriteStatus] = {
@@ -171,7 +178,13 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     val helper = new BulkInsertDataInternalWriterHelper(
       table, rowInsertConfig, instantTime, taskContextSupplier.getPartitionIdSupplier.get,
       taskContextSupplier.getStageIdSupplier.get.toLong, taskContextSupplier.getAttemptIdSupplier.get,
-      writeSchema, writeConfig.populateMetaFields(), true)
+      writeSchema, writeConfig.populateMetaFields(), true) {
+      override protected def getNextFileId(): String = {
+        val fileId = s"$bucketFileIdPrefix-$numFilesWritten"
+        numFilesWritten += 1
+        fileId
+      }
+    }
     while (buffered.hasNext && buffered.head.getUTF8String(bucketOrdinal) == bucket) {
       helper.write(writeProjection(buffered.next()))
     }
@@ -387,12 +400,13 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
   /** Insert run through the record-based create handle, which rolls files over on size. */
   private def insertBucket(buffered: BufferedIterator[InternalRow],
                            bucket: String,
+                           bucketFileIdPrefix: String,
                            recordFactory: RecordFactory,
                            taskContextSupplier: TaskContextSupplier): Seq[WriteStatus] = {
     val recordItr = bucketRecordIterator(buffered, bucket, recordFactory, located = false)
     val writeStatuses: java.util.Iterator[java.util.List[WriteStatus]] =
       new SparkLazyInsertIterable[InternalRow](recordItr, true, writeConfig, instantTime, table,
-        FSUtils.createNewFileIdPfx(), taskContextSupplier,
+        bucketFileIdPrefix, taskContextSupplier,
         new CreateHandleFactory[InternalRow, AnyRef, AnyRef, AnyRef]())
     writeStatuses.asScala.flatMap(_.asScala).toList
   }
@@ -407,6 +421,14 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
 }
 
 object DataFrameWriteTask {
+
+  /**
+   * The file id prefix of the file groups an insert run opens. Spark may run a write task more
+   * than once, and the record index and the commit can each take the statuses of a different run,
+   * so the prefix is a function of the instant, the write task and the bucket.
+   */
+  def newFileIdPrefix(instantTime: String, writeTaskIndex: Int, bucket: String): String =
+    UUID.nameUUIDFromBytes(s"$instantTime/$writeTaskIndex/$bucket".getBytes(StandardCharsets.UTF_8)).toString
 
   def pendingClusteringUpdateError(fileGroup: HoodieFileGroupId): HoodieClusteringUpdateException =
     new HoodieClusteringUpdateException(

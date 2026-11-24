@@ -909,6 +909,26 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testWriteTasksThatRunAgainUnderARecordLevelIndex(): Unit = {
+    // Without cached write statuses, each stage of the commit that reads them runs the write tasks
+    // again. The record index has to name the file group the commit keeps for g3, which the last
+    // upsert updates.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"test_table_write_tasks_run_again_$tableType",
+        Map("hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.index.type" -> "GLOBAL_RECORD_LEVEL_INDEX",
+          "hoodie.metadata.global.record.level.index.enable" -> "true",
+          "hoodie.write.status.storage.level" -> "NONE",
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> Seq(("g1", "p1", 1L, "a1"), ("g2", "p2", 1L, "a2")),
+          "upsert" -> Seq(("g1", "p1", 2L, "b1"), ("g3", "p1", 2L, "b3")),
+          "upsert" -> Seq(("g2", "p2", 3L, "c2"), ("g3", "p1", 3L, "c3"))))
+      Assertions.assertEquals(Seq(("g1", "p1", 2L, "b1"), ("g2", "p2", 3L, "c2"), ("g3", "p1", 3L, "c3")), rows)
+    }
+  }
+
+  @Test
   def testNullOrderingValueFailsTheWrite(): Unit = {
     val nullableSchema = StructType(schema.map(_.copy(nullable = true)))
     Seq("true", "false").foreach { enabled =>

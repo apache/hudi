@@ -333,21 +333,23 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       spark.sparkContext.setJobDescription(
         s"hudi dataframe write: ${shuffle.binCount} write tasks and commit ($operation)")
       (HoodieSparkUtils.injectSQLConf(
-        routedRows.mapPartitions(iter => task.execute(iter)), SQLConf.get),
+        routedRows.mapPartitionsWithIndex((index, iter) => task.execute(index, iter)), SQLConf.get),
         Map(SHUFFLE_BYTES_METADATA_KEY -> shuffle.totalShuffleBytes.toString))
     } else {
       val numWriteTasks = params.get(WRITE_TASKS).map(_.toInt)
         .getOrElse(spark.sparkContext.defaultParallelism)
       // Within a bucket, the inserts that pad the file group come before its tagged updates, so
       // the write task sees from the first row whether the run pads. Combining in the write task
-      // also needs the records of a key next to each other.
-      val sortColumns = Seq(col(ROUTING_BUCKET_COL), col(TAGGED_FILE_ID_COL).isNotNull) ++
-        (if (combinesInTask(spec, writeConfig, tableConfig)) Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD)) else Seq.empty)
+      // also needs the records of a key next to each other. Inserts come in key order, so that a
+      // write task Spark runs again rolls over to the next file group after the same keys.
+      val recordKey = col(HoodieRecord.RECORD_KEY_METADATA_FIELD)
+      val sortColumns = Seq(col(ROUTING_BUCKET_COL), col(TAGGED_FILE_ID_COL).isNotNull,
+        if (combinesInTask(spec, writeConfig, tableConfig)) recordKey else when(col(TAGGED_FILE_ID_COL).isNull, recordKey))
       val routed = withBucket
         .repartition(numWriteTasks, col(ROUTING_BUCKET_COL))
         .sortWithinPartitions(sortColumns: _*)
       (HoodieSparkUtils.injectSQLConf(
-        routed.queryExecution.toRdd.mapPartitions(iter => task.execute(iter)), SQLConf.get),
+        routed.queryExecution.toRdd.mapPartitionsWithIndex((index, iter) => task.execute(index, iter)), SQLConf.get),
         Map.empty[String, String])
     }
 
