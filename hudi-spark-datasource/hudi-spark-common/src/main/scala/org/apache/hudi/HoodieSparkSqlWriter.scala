@@ -55,6 +55,7 @@ import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils, TimestampBasedAvroKeyGenerator, TimestampBasedKeyGenerator}
 import org.apache.hudi.keygen.constant.{ComplexKeyGenEncoding, KeyGeneratorType}
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
+import org.apache.hudi.metadata.MetadataPartitionType
 import org.apache.hudi.metrics.Metrics
 import org.apache.hudi.storage.HoodieStorage
 import org.apache.hudi.sync.common.HoodieSyncConfig
@@ -126,6 +127,14 @@ object HoodieSparkSqlWriter {
    */
   val SQL_MERGE_INTO_WRITES: ConfigProperty[Boolean] =
     ConfigProperty.key("hoodie.internal.sql.merge.into.writes")
+      .defaultValue(false)
+
+  /**
+   * Set for a MERGE INTO that is written as an insert, which fails on a record key that more than one incoming
+   * record carries, besides the keys the duplicate key policy checks. This config is used for internal purposes.
+   */
+  val SQL_MERGE_INTO_INSERTS: ConfigProperty[Boolean] =
+    ConfigProperty.key("hoodie.internal.sql.merge.into.inserts")
       .defaultValue(false)
 
   /**
@@ -1386,6 +1395,22 @@ object HoodieSparkSqlWriterInternal {
     operation == WriteOperationType.INSERT
   }
 
+  // Without the record level index its lookup reads the keys of the base files only, which misses the keys in the log
+  // files of a merge-on-read table. The start of the commit may have dropped the index, as by rolling back a failed
+  // write with the index disabled.
+  private def validateRecordIndexFindsEveryKey(tableConfig: HoodieTableConfig, writeConfig: HoodieWriteConfig): Unit = {
+    val isRecordIndex = writeConfig.getIndexType match {
+      case HoodieIndex.IndexType.RECORD_INDEX | HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX |
+           HoodieIndex.IndexType.RECORD_LEVEL_INDEX => true
+      case _ => false
+    }
+    if (isRecordIndex && tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
+      && !tableConfig.isMetadataPartitionAvailable(MetadataPartitionType.RECORD_INDEX)) {
+      throw new HoodieException("Cannot insert the source records of a MERGE INTO whose merge condition is always false: " +
+        "the record level index is not available, so the write cannot tell whether the table holds a record key")
+    }
+  }
+
   def handleInsertDuplicates(incomingRecords: JavaRDD[HoodieRecord[_]],
                              hoodieConfig: HoodieConfig,
                              tableMetaClient: HoodieTableMetaClient,
@@ -1397,7 +1422,12 @@ object HoodieSparkSqlWriterInternal {
     // context that ran the lookup, and postCommit drains the client's context; a separate context would
     // strand those counters and the INSERT would publish none. See RecordIndexLookupMetrics.
     lazy val engineContext = client.getEngineContext.asInstanceOf[HoodieSparkEngineContext]
-    if (!isDeduplicationNeeded(operation)) {
+    val mergeIntoInserts = isDeduplicationRequired(hoodieConfig) && isDeduplicationNeeded(operation) &&
+      hoodieConfig.getBooleanOrDefault(HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS)
+    if (mergeIntoInserts) {
+      validateRecordIndexFindsEveryKey(tableMetaClient.getTableConfig, client.getConfig)
+    }
+    val records = if (!isDeduplicationNeeded(operation)) {
       incomingRecords
     } else if (shouldFailWhenDuplicatesFound(hoodieConfig)) {
       DataSourceUtils.failOnDuplicates(engineContext, incomingRecords, client.getConfig, instantTime, true)
@@ -1409,6 +1439,11 @@ object HoodieSparkSqlWriterInternal {
       incomingRecords
     } else {
       incomingRecords
+    }
+    if (mergeIntoInserts) {
+      DataSourceUtils.failOnRepeatedKeys(records, client.getConfig)
+    } else {
+      records
     }
   }
 }

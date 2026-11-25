@@ -412,6 +412,22 @@ public class DataSourceUtils {
   }
 
   /**
+   * Throws a {@link HoodieDuplicateKeyException} if more than one of the records carries the same key. The records
+   * are keyed as the index of the write keys a record: by record key for a global index, and by record key and
+   * partition path otherwise.
+   */
+  public static JavaRDD<HoodieRecord> failOnRepeatedKeys(JavaRDD<HoodieRecord> records, HoodieWriteConfig writeConfig) {
+    boolean isIndexingGlobal = SparkHoodieIndexFactory.isGlobalIndex(writeConfig);
+    return records
+        .mapToPair(record -> new Tuple2<Object, HoodieRecord>(
+            isIndexingGlobal ? record.getRecordKey() : record.getKey(), record.copy()))
+        .reduceByKey((first, second) -> {
+          throw new HoodieDuplicateKeyException(first.getRecordKey());
+        }, records.getNumPartitions())
+        .values();
+  }
+
+  /**
    * Determines if a record should be included in the result after deduplication.
    *
    * @param record            The Hoodie record to evaluate.
