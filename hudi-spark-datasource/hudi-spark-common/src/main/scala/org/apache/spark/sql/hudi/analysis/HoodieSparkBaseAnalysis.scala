@@ -253,8 +253,17 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
                 resolveAssignments(assignments, m, resolveValuesWithSourceOnly = true))
             case o => o
           }
-          validateNestedFieldAssignments(m.targetTable.output,
-            newMatchedActions.flatMap(catalystPlanUtils.unapplyUpdateAction(_).map(_._2).getOrElse(Nil)))
+          val updateAssignments = newMatchedActions.flatMap(catalystPlanUtils.unapplyUpdateAction(_).map(_._2).getOrElse(Nil))
+          // In a MERGE INTO of a table into itself, the source and the target share attributes here, so the source
+          // fields of a nested assignment cannot be told apart from the target fields once Spark 4.1 and later
+          // deduplicate the source without remapping the resolved expressions
+          if (targetTable.outputSet.intersect(sourceTable.outputSet).nonEmpty) {
+            updateAssignments.find(!_.key.isInstanceOf[Attribute]).foreach { a =>
+              throw new HoodieAnalysisException(
+                s"Only assignments of the form `t.field = ...` are supported at the moment (provided: `${a.sql}`)")
+            }
+          }
+          validateNestedFieldAssignments(m.targetTable.output, updateAssignments)
           val resolvedMergeCondition = resolveExpressionByPlanChildren(m.mergeCondition, m)
           m.copy(mergeCondition = resolvedMergeCondition,
             matchedActions = newMatchedActions,
