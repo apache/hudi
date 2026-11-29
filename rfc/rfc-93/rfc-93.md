@@ -90,7 +90,7 @@ Hudi uses the creation of an action-complete file (e:g .commit, .deltacommit, .c
 2. Storing the action completion time in the table format's commit metadata.
 
 The Hudi timeline is still very much used for all internal operations and the table format's commit metadata will be an overlay on top of this.
-With this, the action is only completed when both the above steps are completed. The plugin provided timeline needs to fence the timeline ensuring the definition of complete stays consistent.  This ensures the snapshot isolation is maintained.
+With this, the action is only completed in the plugin provided timeline when both the above steps are completed. The plugin provided timeline needs to fence the timeline ensuring the definition of complete stays consistent.  Snapshot isolation, and recovery of an action interrupted between the two steps, hold only for a plugin timeline that fences publication and can reconcile such an instant on restart.
 
 There will be a hudi table-property "hoodie.table.format" to identify the table format with default being "native". This allows consistency in plugin behaviors across all hudi writers.
 
@@ -127,9 +127,10 @@ the table's is silently ignored; a planned change makes such a write fail fast.
 ### Actions the table format is notified of
 
 Every Hudi action that changes the table notifies the table format once the action is complete in
-the Hudi timeline (a rollback also before it), so the table format's metadata never lags behind a
-file rewrite. The instant passed is the completed instant of the Hudi timeline, so a table service
-arrives under the action it completes as. Status is **shipped** (released, or merged for 1.3.0),
+the Hudi timeline (a rollback also before it), so the table format's metadata catches up with a file
+rewrite once the callback returns. Until then it lags the Hudi timeline, and after a failure in
+between it catches up only if the plugin timeline reconciles that instant. The instant passed is the
+completed instant of the Hudi timeline, so a table service arrives under the action it completes as. Status is **shipped** (released, or merged for 1.3.0),
 **open PR** (in review), or **proposed** (designed here, not built).
 
 | Hudi action | Callback | Instant passed | Status |
