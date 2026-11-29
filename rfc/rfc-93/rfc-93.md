@@ -105,7 +105,7 @@ There will be a hudi table-property "hoodie.table.format" to identify the table 
   and tokens, such as those of its catalog, from settings outside this prefix or from the environment,
   and its documentation says so.
 - **The name resolves or the table fails to load.** The table format name is matched ignoring case
-  (open PR #20936).
+  (shipped, 1.3.0, #20936).
   A name that matches no table format on the classpath fails the table load instead of falling back
   to the native format, since a writer that ignores the table format would complete instants the
   table format never records. This holds for every reader and writer that loads the table, including
@@ -136,17 +136,17 @@ completed instant of the Hudi timeline, so a table service arrives under the act
 | Hudi action | Callback | Instant passed | Status |
 |---|---|---|---|
 | Write, copy-on-write | `commit` | completed `commit` | shipped, 1.1 |
-| Write, merge-on-read | `commit` | completed `deltacommit` | shipped, 1.1; RFC-114 writes: open PR #20167 |
+| Write, merge-on-read | `commit` | completed `deltacommit` | shipped, 1.1; RFC-114 writes: shipped, 1.3.0 (#20167) |
 | Insert overwrite, clustering | `commit` | completed `replacecommit` | shipped, 1.1 |
 | Compaction | `commit`, operation type `COMPACT` | completed `commit` | shipped, 1.3.0 (#20877) |
 | Log compaction | `commit`, operation type `LOG_COMPACT` | completed `deltacommit` | shipped, 1.3.0 (#20877) |
 | Clean | `clean` | completed `clean` | shipped, 1.1 |
 | Archival | `archive` | the archived instants | shipped, 1.1 |
 | Rollback, copy-on-write | `rollback` before Hudi reverts, `completedRollback` after | instant rolled back; completed `rollback` | shipped, 1.1 |
-| Rollback, merge-on-read | `rollback` before Hudi reverts | instant rolled back | open PR #20167 |
+| Rollback, merge-on-read | `rollback` before Hudi reverts | instant rolled back | shipped, 1.3.0 (#20167) |
 | Rollback, merge-on-read | `completedRollback` after | completed `rollback` | shipped, 1.1 |
 | Savepoint | `savepoint` | completed `savepoint` | shipped, 1.1 |
-| Restore | `rollback` per completed instant it reverts, no `completedRollback`; then `restore` | instant rolled back; completed `restore` | shipped, 1.1; per-instant `rollback` on merge-on-read: open PR #20167 |
+| Restore | `rollback` per completed instant it reverts, no `completedRollback`; then `restore` | instant rolled back; completed `restore` | shipped, 1.1; per-instant `rollback` on merge-on-read: shipped, 1.3.0 (#20167) |
 | Table creation, client start | table config defaults, write config defaults, validation | none | proposed |
 
 `rollback` runs only for an instant that is complete in the table format's timeline. An instant that
@@ -224,8 +224,8 @@ so the table format loses those values unless Hudi carries them.
 
 A row that an update moves to another file group (the update as delete and insert mode of RFC-114) is
 an update of that row and keeps its value as an in-place update does, getting `valueOnUpdate` of
-the value resolved at its old position. The writer will carry that value in a follow-up once the RFC-114 mode (#20167) and format meta columns (#20883) have merged. Until it lands, whichever
-of the two merges second makes the RFC-114 mode refuse a table format that declares columns.
+the value resolved at its old position. The RFC-114 mode has merged (#20167), and the writer will carry that value in a follow-up once format meta columns (#20883)
+merge. Until the follow-up lands, #20883 makes the RFC-114 mode refuse a table format that declares columns.
 
 ### Write configuration defaults and validation
 
