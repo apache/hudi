@@ -20,7 +20,7 @@ package org.apache.spark.sql.avro
 import org.apache.avro.Schema
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.junit.jupiter.api.Assertions.{assertDoesNotThrow, assertEquals, assertFalse, assertThrows, assertTrue}
+import org.junit.jupiter.api.Assertions.{assertDoesNotThrow, assertEquals, assertFalse, assertNotNull, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.function.Executable
 
@@ -200,18 +200,32 @@ class TestHoodieSparkAvroUtils {
 
   @Test
   def testSparkAvroUtilsIsNotShadowed(): Unit = {
-    // Spark ships org.apache.spark.sql.avro.AvroUtils in spark-sql. The vendored fork used to be
-    // shipped under the same name, so whichever copy came first on the classpath was loaded and
-    // Spark's callers could bind to the Spark 3.3 fork: they lost methods the fork does not have
-    // (Spark 4.0's SchemaConverters needs nonNullUnionBranches, Hudi #20601), and SPARK-59108's
-    // sixth AvroSchemaHelper constructor parameter broke Hudi's AvroSerializer on Spark 4.0.5+
-    // (Hudi #20916). The fork must therefore not be loadable under Spark's name.
-    val sparkAvroUtils = Class.forName("org.apache.spark.sql.avro.AvroUtils$")
-    val location = Option(sparkAvroUtils.getProtectionDomain)
-      .flatMap(pd => Option(pd.getCodeSource))
-      .flatMap(cs => Option(cs.getLocation))
-      .map(_.toString)
-    assertFalse(location.exists(_.contains("hudi-spark-common")),
-      s"Spark's AvroUtils was shadowed by the Hudi fork, loaded from $location")
+    // Spark ships org.apache.spark.sql.avro.AvroUtils in its Avro connector artifact: spark-sql on
+    // Spark 4.x, the separate spark-avro artifact on Spark 3.x. hudi-spark does not depend on
+    // spark-avro, so on Spark 3.x the class is legitimately absent from this test classpath.
+    //
+    // The vendored fork used to be shipped under Spark's name, so whichever copy came first on the
+    // classpath was loaded and Spark's callers could bind to the Spark 3.3 fork: they lost methods
+    // the fork does not have (Spark 4.0's SchemaConverters needs nonNullUnionBranches, Hudi
+    // #20601), and SPARK-59108's sixth AvroSchemaHelper constructor parameter broke Hudi's
+    // AvroSerializer on Spark 4.0.5+ (Hudi #20916). Only Spark may provide that class.
+    val classLoader = getClass.getClassLoader
+    val sparkClassName = "org.apache.spark.sql.avro.AvroUtils$"
+
+    // The fork stays on the classpath under its own name for the vendored serializer/deserializer.
+    assertNotNull(classLoader.getResource("org/apache/spark/sql/avro/HoodieSparkAvroUtils$.class"))
+
+    Option(classLoader.getResource("org/apache/spark/sql/avro/AvroUtils$.class")) match {
+      case Some(url) =>
+        // Spark's Avro connector is on the classpath; the class must come from Spark, not Hudi.
+        assertFalse(url.toString.contains("hudi-spark-common"),
+          s"Spark's AvroUtils was shadowed by the Hudi fork, loaded from $url")
+      case None =>
+        // Spark's Avro connector is not on this classpath, so nothing may answer to Spark's name.
+        assertThrows(classOf[ClassNotFoundException], () => {
+          Class.forName(sparkClassName, false, classLoader)
+          ()
+        })
+    }
   }
 }
