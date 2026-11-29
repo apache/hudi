@@ -3370,5 +3370,42 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
           }
         }
       }
+
+      test(s"Test MergeInto with a filtered or shifted read of the target table as source on $tableType table"
+        + s" with record key $keyed") {
+        withTempDir { tmp =>
+          type Case = (String => String, Seq[Seq[Any]])
+          val cases = Seq[Case](
+            (t => s"(select * from $t where id = 2) s on t.id = s.id when matched then update set v = s.v + 100",
+              Seq(Seq(1, 10), Seq(2, 120), Seq(3, 30))),
+            (t => s"(select id + 1 as id, v from $t where id < 3) s on t.id = s.id when matched then update set v = s.v",
+              Seq(Seq(1, 10), Seq(2, 10), Seq(3, 20))),
+            (t => s"(select id + 1 as id, v from $t where id = 3) s on t.id = s.id when not matched then insert *",
+              Seq(Seq(1, 10), Seq(2, 20), Seq(3, 30), Seq(4, 30)))) ++
+            // Only a table without a record key takes an expression of the source in the ON condition
+            (if (keyed) {
+              Nil
+            } else {
+              Seq[Case](
+                (t => s"(select * from $t where id < 3) s on t.id = s.id + 1 when matched then update set v = s.v",
+                  Seq(Seq(1, 10), Seq(2, 10), Seq(3, 20))))
+            })
+          cases.foreach { case (sourceAndClauses, expected) =>
+            val tableName = generateTableName
+            val keyProp = if (keyed) ", primaryKey = 'id'" else ""
+            spark.sql(
+              s"""
+                 | create table $tableName (id int, v int) using hudi
+                 | tblproperties (type = '$tableType' $keyProp)
+                 | location '${tmp.getCanonicalPath}/$tableName'
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 10), (2, 20), (3, 30)")
+            withClue(sourceAndClauses("target")) {
+              spark.sql(s"merge into $tableName t using ${sourceAndClauses(tableName)}")
+              checkAnswer(s"select id, v from $tableName")(expected: _*)
+            }
+          }
+        }
+      }
   }
 }
