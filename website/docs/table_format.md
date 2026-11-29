@@ -225,8 +225,8 @@ the XTable docs for the jars to add.
 |:-------------------------------|:------------------------------------------------------------------------------------------------------------|
 | Iceberg format version         | 3 (default) or 2, chosen when the table is created                                                          |
 | Copy-on-write tables           | Format version 2 or 3                                                                                       |
-| Merge-on-read tables           | Format version 3. Updates and deletes are published as deletion vectors on the base files                   |
-| Row lineage                    | At format version 3, a row keeps its row ID when Hudi rewrites its file or updates it                       |
+| Merge-on-read tables           | Not in a released plugin yet. Planned for format version 3, with updates and deletes published as deletion vectors on the base files |
+| Row lineage                    | Format version 3. Keeping a row's row ID when Hudi rewrites its file or updates it is not in a released plugin yet |
 | Catalogs                       | Any Iceberg catalog, such as AWS Glue, Hive Metastore or an Iceberg REST catalog, or none                   |
 | Hudi metadata table and indexes | Supported. Merge-on-read tables need one of the indexes listed under [Iceberg Configs](#iceberg-configs)   |
 | Partitioning                   | Partition paths that are plain column values. Timestamp-based key generators are not supported              |
@@ -271,7 +271,8 @@ a positional delete of the old row plus an insert of the new one, so the log fil
 
 #### Usage
 
-A Spark write that creates a merge-on-read table registered in AWS Glue as `db.trips`:
+A Spark write that creates a merge-on-read table registered in AWS Glue as `db.trips` (merge-on-read needs a plugin release
+that supports it; for a copy-on-write table, leave out the table type and `hoodie.write.updates.as.deletes.and.inserts`):
 
 ```scala
 df.write.format("hudi")
