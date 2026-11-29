@@ -244,6 +244,9 @@ class TestVectorizedMorRead extends SparkClientFunctionalTestHarness {
     val positionRowRead = readRows(byPosition + (vectorizedKey -> "false"), noOpts)._1
     assertEquals(rowRead.filter(_._1 != "ku"), positionRowRead.filter(_._1 != "ku"))
     assertEquals(positionRowRead, readRows(byPosition + (vectorizedKey -> "true"), noOpts)._1)
+    // Merged row by row, the read gives up the base file open that started during its log scan
+    assertEquals(positionRowRead, readRows(byPosition ++ Map(vectorizedKey -> "true",
+      HoodieReaderConfig.VECTORIZED_MOR_READ_MAX_LOG_RECORDS.key -> "0"), noOpts)._1)
   }
 
   @Test

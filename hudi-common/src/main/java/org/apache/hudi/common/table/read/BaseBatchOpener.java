@@ -22,9 +22,11 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.InterruptedIOException;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -58,7 +60,8 @@ final class BaseBatchOpener {
       }
       try {
         return new PeekedIterator<>(batches);
-      } catch (RuntimeException e) {
+      } catch (Throwable e) {
+        // An engine iterator may throw a checked exception from its first read
         batches.close();
         throw e;
       }
@@ -67,25 +70,32 @@ final class BaseBatchOpener {
 
   /**
    * The opened batches, or null when the open failed and the caller should open the file again.
+   *
+   * @throws InterruptedIOException when the thread is interrupted while waiting for the open
    */
-  static <B> ClosableIterator<B> await(CompletableFuture<ClosableIterator<B>> future) {
+  static <B> ClosableIterator<B> await(CompletableFuture<ClosableIterator<B>> future) throws InterruptedIOException {
     try {
-      return future.join();
-    } catch (CompletionException e) {
+      return future.get();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("Interrupted while opening a base file ahead of the log scan");
+    } catch (ExecutionException e) {
       log.warn("Opening a base file ahead of the log scan failed; opening it again", e.getCause());
       return null;
     }
   }
 
   /**
-   * Closes batches opened ahead that the read does not use.
+   * Closes batches opened ahead that the read does not use. An open that still runs is not waited for; its batches
+   * are closed when it ends.
    */
   static <B> void discard(CompletableFuture<ClosableIterator<B>> future) {
     if (future != null) {
-      ClosableIterator<B> batches = await(future);
-      if (batches != null) {
-        batches.close();
-      }
+      future.whenComplete((batches, failure) -> {
+        if (batches != null) {
+          batches.close();
+        }
+      });
     }
   }
 

@@ -47,7 +47,8 @@ public interface BatchSupport<T, B> {
   ClosableIterator<B> readBaseFile(HoodieBaseFile baseFile, HoodieSchema readSchema, boolean applyFilters) throws IOException;
 
   /**
-   * Whether {@link #readBaseFile} may run on a thread other than the one consuming the batches.
+   * Whether {@link #readBaseFile} may run on a thread other than the one consuming the batches. Such a read may
+   * overlap another read of the same file, and its batches may be closed on that thread without being consumed.
    */
   default boolean supportsConcurrentOpen() {
     return false;
