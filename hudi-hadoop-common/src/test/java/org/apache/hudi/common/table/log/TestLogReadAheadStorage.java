@@ -72,6 +72,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -86,8 +87,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /**
  * Reads multi-file, multi-block log files through {@link LogReadAheadStorage} with windows of different sizes and
@@ -156,6 +161,13 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
     assertEquals(logFiles.size(), large.filesFetched);
     assertEquals(0, large.blocksFetched);
     assertEquals(0, large.inlineReads);
+    // Each file is opened once, by its fetch: the scan reads up to the end of every file from memory
+    HoodieStorage counting = spy(storage);
+    try (LogReadAheadStorage readAhead = LogReadAheadStorage.create(counting, logFiles, total * 2, Long.MAX_VALUE)) {
+      assertEquals(expected, readMerged(fileSlice, readAhead, useRecordPositions, Long.MAX_VALUE));
+    }
+    verify(counting, times(logFiles.size()))
+        .openSeekable(argThat(path -> path.getName().contains(HoodieLogFile.DELTA_EXTENSION)), anyInt(), anyBoolean());
   }
 
   @Test
@@ -178,7 +190,7 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
 
   /**
    * A fetch holds its bytes against the executor-wide cap until it ends, even after its scan is closed, while a fetch
-   * that is still queued gives them back when its scan is closed.
+   * that is still queued leaves the queue when its scan is closed, giving them back, or runs it itself.
    */
   @Test
   void testFetchHoldsItsBytesUntilItEnds() throws Exception {
@@ -187,15 +199,18 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
     long limit = (long) running * fileSize;
     CountDownLatch started = new CountDownLatch(running);
     CountDownLatch proceed = new CountDownLatch(1);
+    List<HoodieLogFile> busy = IntStream.rangeClosed(1, running)
+        .mapToObj(version -> syntheticLogFile(version, fileSize)).collect(Collectors.toList());
+    Set<StoragePath> busyPaths = busy.stream().map(HoodieLogFile::getPath).collect(Collectors.toSet());
     HoodieStorage blocking = spy(storage);
     doAnswer(invocation -> {
-      started.countDown();
-      assertTrue(proceed.await(60, TimeUnit.SECONDS));
+      if (busyPaths.contains(invocation.<StoragePath>getArgument(0))) {
+        started.countDown();
+        assertTrue(proceed.await(60, TimeUnit.SECONDS));
+      }
       return new ByteArraySeekableDataInputStream(new ByteBufferBackedInputStream(new byte[fileSize]));
     }).when(blocking).openSeekable(any(StoragePath.class), anyBoolean());
 
-    List<HoodieLogFile> busy = IntStream.rangeClosed(1, running)
-        .mapToObj(version -> syntheticLogFile(version, fileSize)).collect(Collectors.toList());
     try {
       LogReadAheadStorage first = LogReadAheadStorage.create(blocking, busy, limit, limit);
       assertTrue(started.await(60, TimeUnit.SECONDS));
@@ -209,11 +224,26 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
         assertEquals(0, second.getStats().filesFetched);
         assertEquals(1, second.getStats().executorCapDenials);
       }
-      // Every fetch thread is busy, so this fetch is queued and its bytes come back on close
-      try (LogReadAheadStorage third = LogReadAheadStorage.create(
-          blocking, Collections.singletonList(syntheticLogFile(running + 2, fileSize)), limit, Long.MAX_VALUE)) {
-        assertEquals(1, third.getStats().filesFetched);
-        assertEquals(limit + fileSize, LogReadAheadStorage.executorBytesInUse());
+      // Every fetch thread is busy, so this fetch is queued; on close its bytes come back and it leaves the queue
+      for (int i = 0; i < 100; i++) {
+        try (LogReadAheadStorage third = LogReadAheadStorage.create(
+            blocking, Collections.singletonList(syntheticLogFile(running + 2, fileSize)), limit, Long.MAX_VALUE)) {
+          assertEquals(1, third.getStats().filesFetched);
+          assertEquals(limit + fileSize, LogReadAheadStorage.executorBytesInUse());
+          assertEquals(1, LogReadAheadStorage.queuedFetches());
+        }
+        assertEquals(limit, LogReadAheadStorage.executorBytesInUse());
+        assertEquals(0, LogReadAheadStorage.queuedFetches());
+      }
+      // The scan runs a queued fetch itself when it gets to the file, and the fetch leaves the queue then
+      HoodieLogFile readByScan = syntheticLogFile(running + 3, fileSize);
+      try (LogReadAheadStorage fourth = LogReadAheadStorage.create(
+          blocking, Collections.singletonList(readByScan), limit, Long.MAX_VALUE);
+           SeekableDataInputStream in = fourth.openSeekable(readByScan.getPath(), 4096, true)) {
+        assertEquals(1, LogReadAheadStorage.queuedFetches());
+        assertEquals(0, in.read());
+        assertEquals(0, LogReadAheadStorage.queuedFetches());
+        assertEquals(0, fourth.getStats().inlineReads);
       }
       assertEquals(limit, LogReadAheadStorage.executorBytesInUse());
     } finally {
@@ -250,12 +280,75 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
         assertEquals(-1, in.read());
         in.seek(size);
         assertEquals(-1, in.read(new byte[8], 0, 8));
-        assertThrows(EOFException.class, () -> in.seek(size + 1));
+        if (window > 0) {
+          assertThrows(EOFException.class, () -> in.seek(size + 1));
+        } else {
+          // A file that is not fetched ends where the file system says it does
+          try (SeekableDataInputStream direct = storage.openSeekable(logFile.getPath(), 4096, true)) {
+            assertEquals(seekAndRead(direct, size + 1), seekAndRead(in, size + 1));
+          }
+        }
         in.seek(0);
         byte[] again = new byte[(int) size];
         in.readFully(again);
         assertTrue(Arrays.equals(whole, again));
       }
+    }
+  }
+
+  /**
+   * A listed size shorter than the log file, as a listing taken before an append to the file gives, leaves the bytes
+   * past it to the scan as a read through the file system does.
+   */
+  @Test
+  void testListedSizeShorterThanFileKeepsTheBytesPastIt() throws Exception {
+    FileSlice fileSlice = writeFileSlice(false);
+    List<HoodieLogFile> logFiles = logFilesOf(fileSlice);
+    List<String> expected = readSerial(fileSlice, false);
+    long total = logFiles.stream().mapToLong(HoodieLogFile::getFileSize).sum();
+    long smallest = logFiles.stream().mapToLong(HoodieLogFile::getFileSize).min().getAsLong();
+
+    for (int i = 0; i < logFiles.size(); i++) {
+      long size = logFiles.get(i).getFileSize();
+      // Within the first block header, in the middle of the file, and one byte short of the file
+      for (long listedSize : new long[] {1, size / 2, size - 1}) {
+        HoodieLogFile shortListed = new HoodieLogFile(logFiles.get(i).getPath(), listedSize);
+        List<HoodieLogFile> listed = new ArrayList<>(logFiles);
+        listed.set(i, shortListed);
+        FileSlice listedSlice = new FileSlice(fileSlice.getFileGroupId(), BASE_INSTANT, fileSlice.getBaseFile().get(), listed);
+        assertEquals(expected, readSerial(listedSlice, false));
+        for (long window : new long[] {smallest / 2, total / 2, total * 2}) {
+          assertReadAheadMatches(listedSlice, false, window, expected);
+        }
+
+        try (LogReadAheadStorage readAhead = LogReadAheadStorage.create(
+            storage, Collections.singletonList(shortListed), Long.MAX_VALUE / 4, Long.MAX_VALUE);
+             SeekableDataInputStream in = readAhead.openSeekable(shortListed.getPath(), 4096, true);
+             SeekableDataInputStream direct = storage.openSeekable(shortListed.getPath(), 4096, true)) {
+          byte[] whole = new byte[(int) size];
+          direct.readFully(whole);
+          byte[] actual = new byte[(int) size];
+          in.readFully(actual);
+          assertTrue(Arrays.equals(whole, actual));
+          assertEquals(-1, in.read());
+          in.seek(size - 8);
+          assertEquals(8, in.skip(8));
+          assertEquals(-1, in.read());
+          in.seek(listedSize - 1);
+          assertEquals(whole[(int) listedSize - 1] & 0xFF, in.read());
+          assertEquals(whole[(int) listedSize] & 0xFF, in.read());
+        }
+        awaitExecutorBytesReturned();
+      }
+    }
+  }
+
+  private static String seekAndRead(SeekableDataInputStream in, long position) throws IOException {
+    try {
+      in.seek(position);
+      return "read " + in.read();
+    } catch (EOFException e) {
+      return "end of file";
     }
   }
 

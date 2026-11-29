@@ -75,7 +75,9 @@ import java.util.stream.Collectors;
  * storage, as without this storage.
  *
  * <p>Streams over fetched bytes behave as file system streams do at the end of a file: a read there returns -1, and a
- * seek past it throws {@link EOFException}.
+ * seek past it throws {@link EOFException}. The listed size of a log file decides what is fetched. It is taken as the
+ * end of the file only when a fetch of the whole file found the end there; otherwise the wrapped storage serves the
+ * reads and seeks past it.
  */
 @Slf4j
 public final class LogReadAheadStorage extends HoodieStorage {
@@ -159,6 +161,13 @@ public final class LogReadAheadStorage extends HoodieStorage {
    */
   static long executorBytesInUse() {
     return EXECUTOR_BUDGET.used.get();
+  }
+
+  /**
+   * @return the fetches of all log scans in this JVM that wait for a fetch thread
+   */
+  static int queuedFetches() {
+    return FETCH_POOL.getQueue().size();
   }
 
   Stats getStats() {
@@ -282,11 +291,15 @@ public final class LogReadAheadStorage extends HoodieStorage {
     } else {
       stats.blocksFetched++;
     }
-    FETCH_POOL.execute(() -> runFetch(unit));
+    unit.task = () -> runFetch(unit, false);
+    FETCH_POOL.execute(unit.task);
     return true;
   }
 
-  private void runFetch(Unit unit) {
+  /**
+   * @param onScanThread whether the scan runs the fetch itself, so that the task queued for it no longer has to run
+   */
+  private void runFetch(Unit unit, boolean onScanThread) {
     CompletableFuture<byte[]> future;
     synchronized (this) {
       future = unit.bytes;
@@ -295,6 +308,9 @@ public final class LogReadAheadStorage extends HoodieStorage {
       }
       unit.fetchClaimed = true;
       unit.fetchRunning = true;
+      if (onScanThread) {
+        FETCH_POOL.remove(unit.task);
+      }
     }
     byte[] bytes = null;
     Throwable failure = null;
@@ -305,11 +321,23 @@ public final class LogReadAheadStorage extends HoodieStorage {
           in.seek(unit.offset);
         }
         in.readFully(bytes, 0, bytes.length);
+        if (unit.wholeFile) {
+          unit.file.endsAtSize = isAtEndOfFile(in);
+        }
       }
     } catch (Throwable t) {
       failure = t;
     }
     onFetchEnd(unit, future, bytes, failure);
+  }
+
+  private static boolean isAtEndOfFile(SeekableDataInputStream in) {
+    try {
+      return in.read() < 0;
+    } catch (IOException | RuntimeException e) {
+      // The fetched bytes stand; the wrapped storage answers for the positions past them
+      return false;
+    }
   }
 
   /**
@@ -346,7 +374,7 @@ public final class LogReadAheadStorage extends HoodieStorage {
     if (future == null) {
       return null;
     }
-    runFetch(unit);
+    runFetch(unit, true);
     try {
       return future.get();
     } catch (InterruptedException e) {
@@ -365,7 +393,11 @@ public final class LogReadAheadStorage extends HoodieStorage {
       if (unit.state == State.RETAINED) {
         retainedBytes -= unit.length;
       }
-      // A fetch that has not started yet does not run; one that is running returns the bytes when it ends
+      // A fetch that has not started yet leaves the queue and does not run; one that is running returns the bytes
+      // when it ends
+      if (!unit.fetchClaimed) {
+        FETCH_POOL.remove(unit.task);
+      }
       unit.fetchClaimed = true;
       CompletableFuture<byte[]> future = unit.bytes;
       if (future != null) {
@@ -702,6 +734,8 @@ public final class LogReadAheadStorage extends HoodieStorage {
     private final List<Unit> ranges = new ArrayList<>();
     private long bytesAfter;
     private int lastRange = -1;
+    // A fetch of the whole file read {@code size} bytes and found the end of the file there
+    private volatile boolean endsAtSize;
 
     private FileEntry(int index, HoodieLogFile logFile) {
       this.index = index;
@@ -723,6 +757,8 @@ public final class LogReadAheadStorage extends HoodieStorage {
     // Guarded by the storage: a thread has taken the fetch, and that thread has not handed its bytes over yet
     private boolean fetchClaimed;
     private boolean fetchRunning;
+    // Guarded by the storage: what the fetch pool was given to run the fetch
+    private Runnable task;
     private boolean wholeFile;
     private int index = -1;
     private State state = State.PENDING;
@@ -818,8 +854,11 @@ public final class LogReadAheadStorage extends HoodieStorage {
       this.opener = opener;
     }
 
+    /**
+     * @return the size of the file once a fetch found its end at the listed size, which may be stale until then; else -1
+     */
     private long knownSize() {
-      return file.size > 0 ? file.size : -1;
+      return file.size > 0 && file.endsAtSize ? file.size : -1;
     }
 
     private void locate() throws IOException {
@@ -915,8 +954,10 @@ public final class LogReadAheadStorage extends HoodieStorage {
       if (target < 0 || (size >= 0 && target > size)) {
         throw new EOFException("Cannot seek to " + target + " in " + file.path + " of " + size + " bytes");
       }
-      if (size < 0 && !(buffer != null && target >= bufferStart && target <= bufferStart + buffer.length)) {
-        // The size is unknown: let the file system decide whether the position exists
+      if (size < 0 && (file.size <= 0 || target > file.size)
+          && !(buffer != null && target >= bufferStart && target <= bufferStart + buffer.length)) {
+        // The size is unknown, and the position is not within the listed size: let the file system decide whether
+        // the position exists
         SeekableDataInputStream in = inlineStream();
         in.seek(target);
         inlinePos = target;
