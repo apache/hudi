@@ -214,12 +214,14 @@ job that writes or reads the table through Hudi needs the plugin jar, including 
 
 ### Apache Iceberg
 
-With the Iceberg plugin, available from Hudi 1.3, every Hudi write, compaction, clustering, clean and savepoint also commits an Iceberg snapshot that follows the
+With the Iceberg plugin, every Hudi write, compaction, clustering, clean and savepoint also commits an Iceberg snapshot that follows the
 [Iceberg table spec](https://iceberg.apache.org/spec/), at format version 3 by default. Engines that read Iceberg see each write
 as soon as it completes, with no sync job and no second copy of the data, while Hudi keeps its timeline,
 [metadata table](metadata.md), [indexes](indexes.md) and table services. [Apache XTable (incubating)](https://xtable.apache.org/)
-provides the plugin; see [Write Hudi tables as Iceberg tables](https://xtable.apache.org/docs/how-to-iceberg-table-format) in
-the XTable docs for the jars to add.
+provides the plugin. This section describes the plugin on Hudi 1.3. The XTable guide
+[Write Hudi tables as Iceberg tables](https://xtable.apache.org/docs/how-to-iceberg-table-format) lists the jars to add for
+XTable 0.5.0. That release runs on Hudi 1.2.x and supports copy-on-write tables at Iceberg format version 2, with the Hudi
+metadata table turned off.
 
 | Feature                        | Support                                                                                                     |
 |:-------------------------------|:------------------------------------------------------------------------------------------------------------|
