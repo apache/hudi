@@ -53,8 +53,10 @@ import java.io.UncheckedIOException;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -552,6 +554,45 @@ public class TestExternalSpillableMap extends HoodieCommonTestHarness {
       assertEquals(5, map.size());
       assertEquals("v5-new", map.get("k5"));
       assertEquals("v4-new", map.get("k4"));
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = ExternalSpillableMap.DiskMapType.class, names = {"BITCASK", "ROCKS_DB"})
+  void testFailedSizeEstimateLeavesMapUnchanged(ExternalSpillableMap.DiskMapType diskMapType) throws IOException {
+    AtomicBoolean failNextEstimate = new AtomicBoolean(true);
+    SizeEstimator<String> keyEstimator = s -> {
+      if (failNextEstimate.getAndSet(false)) {
+        throw new IllegalStateException("estimate failed");
+      }
+      return 5L;
+    };
+    SizeEstimator<String> fiveBytes = s -> 5L;
+    // A 10 byte budget (13 * 0.8) holds one key in memory
+    try (ExternalSpillableMap<String, String> map = new ExternalSpillableMap<>(13L, basePath, keyEstimator, fiveBytes,
+        diskMapType, new DefaultSerializer<>(), false, TEST_LOGGING_CONTEXT)) {
+      assertThrows(IllegalStateException.class, () -> map.put("k0", "v0"));
+      assertEquals(0, map.size());
+      assertEquals(0L, map.getCurrentInMemoryMapSize());
+      map.put("k0", "v0");
+      assertEquals(10L, map.getCurrentInMemoryMapSize());
+
+      // k1 spills, then the budget frees up and the next new key in memory re-estimates the payload size
+      map.put("k1", "v1");
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      map.remove("k0");
+      failNextEstimate.set(true);
+      assertThrows(IllegalStateException.class, () -> map.put("k1", "v1-new"));
+      assertEquals(0, map.getInMemoryMapNumEntries());
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      assertEquals("v1", map.get("k1"));
+
+      map.put("k1", "v1-new");
+      assertEquals(1, map.getInMemoryMapNumEntries());
+      assertEquals(0, map.getDiskBasedMapNumEntries());
+      assertEquals(1, map.size());
+      assertEquals(10L, map.getCurrentInMemoryMapSize());
+      assertEquals(Collections.singletonList("v1-new"), new ArrayList<>(map.values()));
     }
   }
 

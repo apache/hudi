@@ -217,22 +217,32 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
       int sizeBefore = this.inMemoryMap.size();
       this.inMemoryMap.put(key, value);
       if (this.inMemoryMap.size() != sizeBefore) {
-        if (this.estimatedPayloadSize == 0) {
-          // At first, use the sizeEstimate of a record being inserted into the spillable map.
-          // Note, the converter may over-estimate the size of a record in the JVM
-          this.estimatedPayloadSize = keySizeEstimator.sizeEstimate(key) + valueSizeEstimator.sizeEstimate(value);
-        } else if (sizeBefore % NUMBER_OF_RECORDS_TO_ESTIMATE_PAYLOAD_SIZE == 0) {
-          this.estimatedPayloadSize = (long) (this.estimatedPayloadSize * 0.9 + (keySizeEstimator.sizeEstimate(key) + valueSizeEstimator.sizeEstimate(value)) * 0.1);
-          this.currentInMemoryMapSize = sizeBefore * this.estimatedPayloadSize;
-          if (sizeBefore / NUMBER_OF_RECORDS_TO_ESTIMATE_PAYLOAD_SIZE == 1) {
-            log.info("{} : Updated Estimated Payload size {}", loggingContext, this.estimatedPayloadSize);
+        long payloadSizeBefore = this.estimatedPayloadSize;
+        long mapSizeBefore = this.currentInMemoryMapSize;
+        try {
+          if (this.estimatedPayloadSize == 0) {
+            // At first, use the sizeEstimate of a record being inserted into the spillable map.
+            // Note, the converter may over-estimate the size of a record in the JVM
+            this.estimatedPayloadSize = keySizeEstimator.sizeEstimate(key) + valueSizeEstimator.sizeEstimate(value);
+          } else if (sizeBefore % NUMBER_OF_RECORDS_TO_ESTIMATE_PAYLOAD_SIZE == 0) {
+            this.estimatedPayloadSize = (long) (this.estimatedPayloadSize * 0.9 + (keySizeEstimator.sizeEstimate(key) + valueSizeEstimator.sizeEstimate(value)) * 0.1);
+            this.currentInMemoryMapSize = sizeBefore * this.estimatedPayloadSize;
+            if (sizeBefore / NUMBER_OF_RECORDS_TO_ESTIMATE_PAYLOAD_SIZE == 1) {
+              log.info("{} : Updated Estimated Payload size {}", loggingContext, this.estimatedPayloadSize);
+            }
           }
+          // Remove the old version of the record from disk to avoid data duplication.
+          if (inDiskContainsKey(key)) {
+            diskBasedMap.remove(key);
+          }
+        } catch (Throwable t) {
+          // A failed put leaves the map as it was, so a retry takes this new key path again
+          this.inMemoryMap.remove(key);
+          this.estimatedPayloadSize = payloadSizeBefore;
+          this.currentInMemoryMapSize = mapSizeBefore;
+          throw t;
         }
         this.currentInMemoryMapSize += this.estimatedPayloadSize;
-        // Remove the old version of the record from disk to avoid data duplication.
-        if (inDiskContainsKey(key)) {
-          diskBasedMap.remove(key);
-        }
       }
     } else if (this.inMemoryMap.containsKey(key)) {
       this.inMemoryMap.put(key, value);
