@@ -214,7 +214,7 @@ public class TestPostgresDebeziumAvroPayload {
         .combineAndGetUpdateValue(currentValue, avroSchema).get();
 
     // Pin that the parameterization really exercises the lazily deserialized implementation.
-    assertEquals(lazyIncomingRecord, outputRecord instanceof SerializableIndexedRecord);
+    assertEquals(lazyIncomingRecord, payload.getInsertValue(avroSchema).get() instanceof SerializableIndexedRecord);
     assertEquals("valid string value", outputRecord.get("string_col").toString());
     assertEquals("valid byte value", fromUTF8Bytes(((ByteBuffer) outputRecord.get("byte_col")).array()));
     assertNull(outputRecord.get("string_null_col_1"));
