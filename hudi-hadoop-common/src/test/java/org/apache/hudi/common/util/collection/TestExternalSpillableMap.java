@@ -36,6 +36,7 @@ import org.apache.hudi.common.util.DefaultSizeEstimator;
 import org.apache.hudi.common.util.HoodieRecordSizeEstimator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.SizeEstimator;
+import org.apache.hudi.exception.HoodieException;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
@@ -49,7 +50,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -68,6 +71,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 /**
  * Tests external spillable map {@link ExternalSpillableMap}.
@@ -594,6 +601,45 @@ public class TestExternalSpillableMap extends HoodieCommonTestHarness {
       assertEquals(10L, map.getCurrentInMemoryMapSize());
       assertEquals(Collections.singletonList("v1-new"), new ArrayList<>(map.values()));
     }
+  }
+
+  @Test
+  void testFailedDiskDeleteKeepsKeyOnDisk() throws Exception {
+    try (ExternalSpillableMap<String, String> map = newFixedSizeMap(ExternalSpillableMap.DiskMapType.ROCKS_DB)) {
+      for (int i = 0; i < 5; i++) {
+        map.put("k" + i, "v" + i);
+      }
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      map.remove("k0");
+
+      // Fail the next RocksDB delete, which the put of k4 into memory issues to drop the copy on disk
+      Object diskMap = readField(map, ExternalSpillableMap.class, "diskBasedMap");
+      RocksDBDAO dao = spy((RocksDBDAO) readField(diskMap, RocksDbDiskMap.class, "rocksDb"));
+      doThrow(new HoodieException("delete failed")).doCallRealMethod().when(dao).delete(anyString(), any(Serializable.class));
+      writeField(diskMap, RocksDbDiskMap.class, "rocksDb", dao);
+
+      assertThrows(HoodieException.class, () -> map.put("k4", "v4-new"));
+      assertEquals(4, map.size());
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      assertEquals("v4", map.get("k4"));
+
+      map.put("k4", "v4-new");
+      assertEquals(4, map.size());
+      assertEquals(0, map.getDiskBasedMapNumEntries());
+      assertEquals(Arrays.asList("v1", "v2", "v3", "v4-new"), map.values().stream().sorted().collect(Collectors.toList()));
+    }
+  }
+
+  private static Object readField(Object target, Class<?> declaringClass, String name) throws ReflectiveOperationException {
+    Field field = declaringClass.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(target);
+  }
+
+  private static void writeField(Object target, Class<?> declaringClass, String name, Object value) throws ReflectiveOperationException {
+    Field field = declaringClass.getDeclaredField(name);
+    field.setAccessible(true);
+    field.set(target, value);
   }
 
   @ParameterizedTest
