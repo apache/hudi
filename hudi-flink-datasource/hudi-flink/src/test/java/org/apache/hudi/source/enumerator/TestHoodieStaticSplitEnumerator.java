@@ -300,12 +300,11 @@ public class TestHoodieStaticSplitEnumerator {
   }
 
   @Test
-  public void testGlobalProviderAddSplitsBackAfterOtherReadersGotNoMoreSplits() {
-    // Failure recovery once the pool has already been drained and some readers have finished:
-    // the split a failed reader hands back must land in the shared pool and stay claimable by a
-    // subtask that is neither the failed one nor an already-finished one. Under per-subtask
-    // pinning it would instead be re-pinned to hash(fileId), possibly a reader that is already
-    // done, and never be read.
+  public void testGlobalProviderAddSplitsBackServedToRestartedSubtask() {
+    // Failure recovery once the pool has already been drained and some readers have finished: the
+    // split a failed reader hands back waits for that subtask, which Flink restarts before calling
+    // addSplitsBack, rather than going to a surviving reader that may already have read later
+    // commits.
     GlobalHoodieSplitProvider globalProvider = new GlobalHoodieSplitProvider();
     HoodieStaticSplitEnumerator globalEnumerator =
         new HoodieStaticSplitEnumerator("test-table", context, globalProvider);
@@ -325,15 +324,22 @@ public class TestHoodieStaticSplitEnumerator {
     context.unregisterReader(0);
     globalEnumerator.addSplitsBack(Collections.singletonList(split1), 0);
     assertEquals(1, globalProvider.pendingSplitCount(),
-        "Returned split should be back in the shared pool");
+        "Returned split should be pending for the failed subtask");
 
-    // Reader 2, which has neither failed nor finished, claims it.
+    // Reader 2, which has neither failed nor finished, does not get it.
     globalEnumerator.handleSplitRequest(2, "localhost");
+    assertFalse(context.getAssignedSplits().containsKey(2),
+        "A surviving subtask should not claim the returned split");
+    assertTrue(context.getNoMoreSplitsSignaled().contains(2),
+        "Reader 2 should be told no-more-splits");
 
-    assertEquals(Collections.singletonList(split1), context.getAssignedSplits().get(2),
-        "A different, still-running subtask should claim the returned split");
-    assertFalse(context.getNoMoreSplitsSignaled().contains(2),
-        "Reader 2 got the returned split, so it should not be told no-more-splits");
+    // The restarted reader 0 asks again and gets its split back.
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    globalEnumerator.handleSplitRequest(0, "localhost");
+    assertEquals(Arrays.asList(split1, split1), context.getAssignedSplits().get(0),
+        "The restarted subtask should get the returned split again");
+    assertFalse(context.getNoMoreSplitsSignaled().contains(0),
+        "Reader 0 got the returned split, so it should not be told no-more-splits");
     assertEquals(0, globalProvider.pendingSplitCount(), "Pool should be drained again");
   }
 

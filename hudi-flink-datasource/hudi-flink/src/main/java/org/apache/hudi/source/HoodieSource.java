@@ -24,12 +24,15 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.source.enumerator.HoodieContinuousSplitEnumerator;
 import org.apache.hudi.source.enumerator.HoodieEnumeratorStateSerializer;
 import org.apache.hudi.source.enumerator.HoodieSplitEnumeratorState;
 import org.apache.hudi.source.enumerator.HoodieStaticSplitEnumerator;
+import org.apache.hudi.source.reader.CommitBoundaryWatermarkEmitter;
 import org.apache.hudi.source.reader.HoodieRecordEmitter;
+import org.apache.hudi.source.reader.HoodieRecordWithPosition;
 import org.apache.hudi.source.reader.HoodieSourceReader;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.DefaultHoodieSplitDiscover;
@@ -37,6 +40,7 @@ import org.apache.hudi.source.split.DefaultHoodieSplitProvider;
 import org.apache.hudi.source.split.GlobalHoodieSplitProvider;
 import org.apache.hudi.source.split.HoodieContinuousSplitDiscover;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.source.split.HoodieSourceSplitComparator;
 import org.apache.hudi.source.split.HoodieSourceSplitSerializer;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSplitProvider;
@@ -47,6 +51,7 @@ import org.apache.hudi.util.FileIndexReader;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.annotation.VisibleForTesting;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.api.connector.source.SourceReader;
@@ -54,6 +59,7 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 
@@ -70,6 +76,10 @@ import java.util.stream.Collectors;
  * based on the configuration. It uses Flink's new Source API @see FLIP-27 to
  * provide efficient reading of Hudi tables.
  *
+ * <p>Bounded reads of base-file only splits can emit event-time watermarks at commit boundaries:
+ * pass a {@link WatermarkStrategy} to the constructor and {@link WatermarkStrategy#noWatermarks()}
+ * to {@code StreamExecutionEnvironment#fromSource}, see {@link CommitBoundaryWatermarkEmitter}.
+ *
  * @param <T> the record type to emit
  */
 @Slf4j
@@ -79,6 +89,8 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
   private final SerializableComparator<HoodieSourceSplit> splitComparator;
   private final HoodieTableMetaClient metaClient;
   private final HoodieRecordEmitter<T> recordEmitter;
+  @Nullable
+  private final WatermarkStrategy<T> watermarkStrategy;
   private final String tableName;
 
   public HoodieSource(
@@ -87,17 +99,45 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
       SerializableComparator<HoodieSourceSplit> splitComparator,
       @Nullable HoodieTableMetaClient metaClient,
       HoodieRecordEmitter<T> recordEmitter) {
+    this(scanContext, readerFunctionSupplier, splitComparator, metaClient, recordEmitter, null);
+  }
+
+  /**
+   * Creates a source that, when {@code watermarkStrategy} is set, assigns event timestamps and
+   * emits watermarks itself, advancing them only at commit boundaries.
+   *
+   * <p>Requires a bounded read whose splits are base-file only (a copy-on-write table, or a
+   * read-optimized query), without CDC, ordered by {@link HoodieSourceSplitComparator}. Pass
+   * {@link WatermarkStrategy#noWatermarks()} to {@code fromSource}: a real strategy there would
+   * advance the watermark with every record. Watermarks emitted by a source are ignored in
+   * {@code BATCH} runtime mode, so the job must run in {@code STREAMING} mode.
+   *
+   * @param watermarkStrategy the strategy whose timestamp assigner and watermark generator run in
+   *                          each reader, or null to emit no watermarks other than {@code MAX} at
+   *                          end of input
+   */
+  public HoodieSource(
+      HoodieScanContext scanContext,
+      SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
+      SerializableComparator<HoodieSourceSplit> splitComparator,
+      @Nullable HoodieTableMetaClient metaClient,
+      HoodieRecordEmitter<T> recordEmitter,
+      @Nullable WatermarkStrategy<T> watermarkStrategy) {
     ValidationUtils.checkArgument(scanContext != null, "scanContext can't be null.");
     ValidationUtils.checkArgument(readerFunctionSupplier != null, "readerFunctionSupplier can't be null.");
     ValidationUtils.checkArgument(splitComparator != null, "splitComparator can't be null.");
     ValidationUtils.checkArgument(scanContext.isStreaming() || metaClient != null, "Bounded reads require a meta client.");
     ValidationUtils.checkArgument(recordEmitter != null, "recordEmitter can't be null.");
+    if (watermarkStrategy != null) {
+      validateCommitBoundaryWatermarks(scanContext, splitComparator);
+    }
 
     this.scanContext = scanContext;
     this.readerFunctionSupplier = readerFunctionSupplier;
     this.splitComparator = splitComparator;
     this.metaClient = metaClient;
     this.recordEmitter = recordEmitter;
+    this.watermarkStrategy = watermarkStrategy;
     this.tableName = metaClient == null
         ? scanContext.getConf().get(FlinkOptions.TABLE_NAME)
         : metaClient.getTableConfig().getTableName();
@@ -131,8 +171,35 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
 
   @Override
   public SourceReader<T, HoodieSourceSplit> createReader(SourceReaderContext readerContext) throws Exception {
+    RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> emitter = watermarkStrategy == null
+        ? recordEmitter
+        : CommitBoundaryWatermarkEmitter.create(recordEmitter, watermarkStrategy, readerContext.metricGroup());
     return new HoodieSourceReader<T>(
-        tableName, recordEmitter, scanContext, readerContext, readerFunctionSupplier, splitComparator);
+        tableName, emitter, scanContext, readerContext, readerFunctionSupplier, splitComparator);
+  }
+
+  /**
+   * Checks the conditions under which every reader sees splits in commit order and every split
+   * holds the records of one commit only.
+   */
+  private static void validateCommitBoundaryWatermarks(
+      HoodieScanContext scanContext, SerializableComparator<HoodieSourceSplit> splitComparator) {
+    ValidationUtils.checkArgument(!scanContext.isStreaming(),
+        "Commit boundary watermarks support bounded reads only.");
+    ValidationUtils.checkArgument(!scanContext.isCdcEnabled(),
+        "Commit boundary watermarks do not support CDC reads.");
+    // The bounded split pool always sorts by HoodieSourceSplitComparator; the comparator passed in
+    // orders the splits a reader holds, e.g. after a restore, and must agree with it.
+    ValidationUtils.checkArgument(splitComparator.getClass() == HoodieSourceSplitComparator.class,
+        () -> "Commit boundary watermarks require splits ordered by "
+            + HoodieSourceSplitComparator.class.getSimpleName() + ", got " + splitComparator.getClass().getName());
+    Configuration conf = scanContext.getConf();
+    boolean baseFileOnly = FlinkOptions.QUERY_TYPE_READ_OPTIMIZED.equals(conf.get(FlinkOptions.QUERY_TYPE))
+        || OptionsResolver.isCowTable(conf);
+    ValidationUtils.checkArgument(baseFileOnly,
+        () -> "Commit boundary watermarks support base-file only reads (copy-on-write tables or the "
+            + FlinkOptions.QUERY_TYPE_READ_OPTIMIZED + " query type), got table type "
+            + conf.get(FlinkOptions.TABLE_TYPE) + " and query type " + conf.get(FlinkOptions.QUERY_TYPE) + ".");
   }
 
   private SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> createEnumerator(
