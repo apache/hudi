@@ -20,6 +20,7 @@
 package org.apache.hudi.functional
 
 import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.common.config.{HoodieMemoryConfig, HoodieReaderConfig}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness.getSparkSqlConf
@@ -175,6 +176,74 @@ class TestVectorizedMorRead extends SparkClientFunctionalTestHarness {
     } finally {
       spark.conf.unset(vectorizedKey)
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = Array("COMMIT_TIME_ORDERING", "EVENT_TIME_ORDERING"))
+  def testDeleteAppliesToEveryBaseRowWithTheKey(mergeMode: String): Unit = {
+    // One file group whose base file holds two rows for each of the keys kd, ke, kf and ku
+    val opts = writeOptions(Some(mergeMode)) ++ Map(
+      "hoodie.insert.shuffle.parallelism" -> "1", "hoodie.upsert.shuffle.parallelism" -> "1",
+      "hoodie.combine.before.insert" -> "false")
+    def row(id: String, ts: Long, s: String, deleted: Boolean) = (id, "p0", ts, 0, s, deleted)
+    def write(data: Seq[(String, String, Long, Int, String, Boolean)], operation: String, mode: SaveMode): Unit =
+      spark.createDataFrame(data).toDF("id", "part", "ts", "v", "s", "_hoodie_is_deleted").coalesce(1)
+        .write.format("hudi").options(opts).option(DataSourceWriteOptions.OPERATION.key, operation)
+        .mode(mode).save(tablePath)
+    write((0 until 5).map(i => row(s"k$i", 10L, s"base$i", deleted = false)) ++ Seq(
+      row("kd", 10L, "kd_a", deleted = false), row("kd", 10L, "kd_b", deleted = false),
+      row("ke", 10L, "ke_low", deleted = false), row("ke", 50L, "ke_high", deleted = false),
+      row("kf", 50L, "kf_high", deleted = false), row("kf", 10L, "kf_low", deleted = false),
+      row("ku", 10L, "ku_a", deleted = false), row("ku", 10L, "ku_b", deleted = false)),
+      DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL, SaveMode.Overwrite)
+    assertEquals(1L, spark.read.format("hudi").load(tablePath).select("_hoodie_file_name").distinct().count())
+    // Deletes of kd, and of ke and kf ordered between their two rows, and an update of ku
+    write(Seq(row("kd", 30L, "del", deleted = true), row("ke", 30L, "del", deleted = true),
+      row("kf", 30L, "del", deleted = true),
+      row("ku", 20L, "ku_upd", deleted = false)), DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL, SaveMode.Append)
+
+    def readRows(conf: Map[String, String], readOpts: Map[String, String]): (Seq[(String, Long, String)], Boolean) = {
+      conf.foreach { case (k, v) => spark.conf.set(k, v) }
+      try {
+        val df = spark.read.format("hudi").options(readOpts).load(tablePath).select("id", "ts", "s")
+        val scan = df.queryExecution.executedPlan.collectFirst { case s: FileSourceScanExec => s }
+        val rows = df.collect().map(r => (r.getString(0), r.getLong(1), r.getString(2))).toSeq.sorted
+        (rows, scan.exists(_.supportsColumnar))
+      } finally {
+        conf.keys.foreach(spark.conf.unset)
+      }
+    }
+
+    // A delete removes each row with its key that it orders after; an update replaces one row with its key
+    val survivors = (0 until 5).map(i => (s"k$i", 10L, s"base$i")) ++
+      (if (mergeMode == "EVENT_TIME_ORDERING") Seq(("ke", 50L, "ke_high"), ("kf", 50L, "kf_high")) else Seq.empty)
+    val byKey = Map("hoodie.merge.use.record.positions" -> "false")
+    val noOpts = Map.empty[String, String]
+    val (rowRead, rowScanBatches) = readRows(byKey + (vectorizedKey -> "false"), noOpts)
+    assertFalse(rowScanBatches)
+    assertEquals(survivors, rowRead.filter(_._1 != "ku"))
+    assertEquals(Seq(10L, 20L), rowRead.filter(_._1 == "ku").map(_._2))
+    val tinyMergeMemory = Map(HoodieMemoryConfig.MAX_MEMORY_FOR_COMPACTION.key -> "1")
+    Seq(
+      // Log records merged into the base batches, also with one row per batch
+      (byKey + (vectorizedKey -> "true"), noOpts),
+      (byKey ++ Map(vectorizedKey -> "true", "spark.sql.parquet.columnarReaderBatchSize" -> "1"), noOpts),
+      // Row merges in a scan that returns batches: more log records than the limit, and log records spilled to disk
+      (byKey ++ Map(vectorizedKey -> "true", HoodieReaderConfig.VECTORIZED_MOR_READ_MAX_LOG_RECORDS.key -> "0"),
+        noOpts),
+      (byKey + (vectorizedKey -> "true"), tinyMergeMemory),
+      // The row read with the log records and the applied deletes spilled to disk
+      (byKey + (vectorizedKey -> "false"), tinyMergeMemory)
+    ).foreach { case (conf, readOpts) =>
+      val (rows, scanBatches) = readRows(conf, readOpts)
+      assertEquals(conf(vectorizedKey).toBoolean, scanBatches, s"$conf $readOpts")
+      assertEquals(rowRead, rows, s"$conf $readOpts")
+    }
+    // Matched by record position, the deletes remove the same rows (the update applies to both rows of ku)
+    val byPosition = Map("hoodie.merge.use.record.positions" -> "true")
+    val positionRowRead = readRows(byPosition + (vectorizedKey -> "false"), noOpts)._1
+    assertEquals(rowRead.filter(_._1 != "ku"), positionRowRead.filter(_._1 != "ku"))
+    assertEquals(positionRowRead, readRows(byPosition + (vectorizedKey -> "true"), noOpts)._1)
   }
 
   @Test
