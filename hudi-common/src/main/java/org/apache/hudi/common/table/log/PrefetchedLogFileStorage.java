@@ -45,6 +45,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A storage that fetches the log files of one file slice concurrently, each with one whole-file read, and
@@ -52,7 +53,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * the wrapped storage, including block payloads read through an inline storage from {@link #newInstance}
  * (Parquet data blocks, HFile key lookups). The log scan still reads the files in order, but no longer waits on
  * one request per file in turn. The fetched bytes are held until {@link #close()}, so close it once the log scan
- * is done.
+ * is done. The bytes held by all instances in the JVM are capped at 10% of the heap, at most 512 MB, and a file that
+ * does not fit under that cap is left to the wrapped storage. An instance that is never closed keeps its share of
+ * the cap.
  */
 public final class PrefetchedLogFileStorage extends HoodieStorage {
 
@@ -69,14 +72,18 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
       },
       // When every fetch thread is busy, the caller reads the file itself
       new ThreadPoolExecutor.CallerRunsPolicy());
+  private static final ProcessBudget PROCESS_BUDGET = new ProcessBudget(Math.min(512L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 10));
 
   private final HoodieStorage delegate;
   private final Map<StoragePath, CompletableFuture<byte[]>> fetched;
+  private final CompletableFuture<Void> closed;
 
-  private PrefetchedLogFileStorage(HoodieStorage delegate, Map<StoragePath, CompletableFuture<byte[]>> fetched) {
+  private PrefetchedLogFileStorage(HoodieStorage delegate, Map<StoragePath, CompletableFuture<byte[]>> fetched,
+                                   CompletableFuture<Void> closed) {
     super(delegate.getConf());
     this.delegate = delegate;
     this.fetched = fetched;
+    this.closed = closed;
   }
 
   /**
@@ -91,8 +98,8 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
   /**
    * Starts fetching the given log files, up to {@code maxBytes} in total for this call, by streaming each through
    * the wrapped storage. A file is served as exactly {@link HoodieLogFile#getFileSize()} bytes, so the sizes must be
-   * the files' lengths. Files whose size is unknown or would exceed the remaining budget are left to the wrapped
-   * storage. A failed fetch surfaces as an {@link IOException} when the file is opened.
+   * the files' lengths. Files whose size is unknown or would exceed the remaining budget or the JVM-wide cap are left
+   * to the wrapped storage. A failed fetch surfaces as an {@link IOException} when the file is opened.
    */
   public static PrefetchedLogFileStorage prefetch(HoodieStorage delegate, List<HoodieLogFile> logFiles, long maxBytes) {
     return prefetch(delegate, logFiles, maxBytes, (path, buffer) -> readFully(delegate, path, buffer));
@@ -102,19 +109,32 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
    * As {@link #prefetch(HoodieStorage, List, long)}, fetching each file with {@code fetcher}.
    */
   public static PrefetchedLogFileStorage prefetch(HoodieStorage delegate, List<HoodieLogFile> logFiles, long maxBytes, FileFetcher fetcher) {
+    return prefetch(delegate, logFiles, maxBytes, fetcher, PROCESS_BUDGET);
+  }
+
+  static PrefetchedLogFileStorage prefetch(HoodieStorage delegate, List<HoodieLogFile> logFiles, long maxBytes, FileFetcher fetcher,
+                                           ProcessBudget processBudget) {
     Map<StoragePath, CompletableFuture<byte[]>> fetched = new HashMap<>();
+    CompletableFuture<Void> closed = new CompletableFuture<>();
     long budget = maxBytes;
     for (HoodieLogFile logFile : logFiles) {
       long size = logFile.getFileSize();
       if (size <= 0 || size > Integer.MAX_VALUE || size > budget) {
         continue;
       }
-      budget -= size;
       StoragePath path = logFile.getPath();
       // Keyed by the qualified path, which is what the log reader opens
-      fetched.put(FSUtils.makeQualified(delegate, path), CompletableFuture.supplyAsync(() -> fetch(fetcher, path, (int) size), FETCH_POOL));
+      StoragePath qualifiedPath = FSUtils.makeQualified(delegate, path);
+      if (!processBudget.tryReserve(size)) {
+        continue;
+      }
+      budget -= size;
+      CompletableFuture<byte[]> future = CompletableFuture.supplyAsync(() -> fetch(fetcher, path, (int) size), FETCH_POOL);
+      // The bytes stay reserved until both the fetch has ended and this instance is closed
+      CompletableFuture.allOf(future, closed).whenComplete((ignored, error) -> processBudget.release(size));
+      fetched.put(qualifiedPath, future);
     }
-    return new PrefetchedLogFileStorage(delegate, fetched);
+    return new PrefetchedLogFileStorage(delegate, fetched, closed);
   }
 
   private static byte[] fetch(FileFetcher fetcher, StoragePath path, int size) {
@@ -373,5 +393,39 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
   public void close() throws IOException {
     // The wrapped storage belongs to the caller; drop the fetched bytes
     fetched.clear();
+    closed.complete(null);
+  }
+
+  /**
+   * The bytes that the prefetches of all instances sharing it hold, reserved for each file before its fetch starts and
+   * released once the fetch has ended and the instance is closed.
+   */
+  static final class ProcessBudget {
+    private final AtomicLong used = new AtomicLong();
+    private final long cap;
+
+    ProcessBudget(long cap) {
+      this.cap = cap;
+    }
+
+    private boolean tryReserve(long bytes) {
+      while (true) {
+        long current = used.get();
+        if (current + bytes > cap) {
+          return false;
+        }
+        if (used.compareAndSet(current, current + bytes)) {
+          return true;
+        }
+      }
+    }
+
+    private void release(long bytes) {
+      used.addAndGet(-bytes);
+    }
+
+    long used() {
+      return used.get();
+    }
   }
 }

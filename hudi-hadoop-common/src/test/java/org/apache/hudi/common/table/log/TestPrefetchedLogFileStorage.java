@@ -59,6 +59,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 
 import static org.apache.hudi.common.testutils.SchemaTestUtil.getSimpleSchema;
 import static org.apache.hudi.common.util.StringUtils.getUTF8Bytes;
@@ -256,6 +257,73 @@ public class TestPrefetchedLogFileStorage {
     expectedSizes.put("a.log", 10);
     expectedSizes.put("b.log", 20);
     assertEquals(expectedSizes, fetchedSizes);
+  }
+
+  /**
+   * The prefetches of all instances sharing a JVM-wide budget hold at most its cap: a file that does not fit is read
+   * through the wrapped storage, and closing an instance frees its bytes for later prefetches.
+   */
+  @Test
+  void testJvmWideCap(@TempDir Path tempDir) throws IOException {
+    HoodieStorage storage = HoodieStorageUtils.getStorage(tempDir.toUri().toString(), HoodieTestUtils.getDefaultStorageConf());
+    StoragePath a = new StoragePath(tempDir.toUri().toString(), "a.log");
+    StoragePath b = new StoragePath(tempDir.toUri().toString(), "b.log");
+    StoragePath c = new StoragePath(tempDir.toUri().toString(), "c.log");
+    byte[] onDisk = bytes(60, 7);
+    try (OutputStream out = storage.create(b, false)) {
+      out.write(onDisk);
+    }
+    List<String> fetchedNames = Collections.synchronizedList(new ArrayList<>());
+    PrefetchedLogFileStorage.FileFetcher fetcher = (path, buffer) -> {
+      fetchedNames.add(path.getName());
+      System.arraycopy(bytes(buffer.length, path.getName().charAt(0)), 0, buffer, 0, buffer.length);
+    };
+    PrefetchedLogFileStorage.ProcessBudget budget = new PrefetchedLogFileStorage.ProcessBudget(100);
+    PrefetchedLogFileStorage first = PrefetchedLogFileStorage.prefetch(storage, Collections.singletonList(new HoodieLogFile(a, 60L)), 100, fetcher, budget);
+    assertEquals(60, budget.used());
+    try (PrefetchedLogFileStorage second = PrefetchedLogFileStorage.prefetch(storage,
+        Arrays.asList(new HoodieLogFile(b, 60L), new HoodieLogFile(c, 30L)), 100, fetcher, budget)) {
+      assertEquals(90, budget.used());
+      assertArrayEquals(onDisk, readAll(second.openSeekable(b, 4096, true)));
+      assertArrayEquals(bytes(30, 'c'), readAll(second.openSeekable(c, 4096, true)));
+      // a's fetch has ended, so closing first releases its bytes
+      assertArrayEquals(bytes(60, 'a'), readAll(first.openSeekable(a, 4096, true)));
+      first.close();
+      first.close();
+      awaitUsed(budget, 30);
+    }
+    awaitUsed(budget, 0);
+    try (PrefetchedLogFileStorage third = PrefetchedLogFileStorage.prefetch(storage, Collections.singletonList(new HoodieLogFile(b, 60L)), 100, fetcher, budget)) {
+      assertArrayEquals(bytes(60, 'b'), readAll(third.openSeekable(b, 4096, true)));
+    }
+    Collections.sort(fetchedNames);
+    assertEquals(Arrays.asList("a.log", "b.log", "c.log"), fetchedNames);
+
+    // A fetch still running when its instance closes keeps its bytes reserved until it ends
+    CountDownLatch fetchMayEnd = new CountDownLatch(1);
+    PrefetchedLogFileStorage inFlight = PrefetchedLogFileStorage.prefetch(storage,
+        Collections.singletonList(new HoodieLogFile(new StoragePath(tempDir.toUri().toString(), "d.log"), 40L)), 100, (path, buffer) -> {
+          try {
+            fetchMayEnd.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }, budget);
+    inFlight.close();
+    assertEquals(40, budget.used());
+    fetchMayEnd.countDown();
+    awaitUsed(budget, 0);
+  }
+
+  /**
+   * Waits for the budget to reach the given use, as a release can run on the fetch thread right after a close.
+   */
+  private static void awaitUsed(PrefetchedLogFileStorage.ProcessBudget budget, long expected) {
+    assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+      while (budget.used() != expected) {
+        Thread.sleep(10);
+      }
+    });
   }
 
   /**
