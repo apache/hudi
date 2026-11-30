@@ -1182,6 +1182,10 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
           assertTrue(caught.getMessage.contains("Column 'quantity2' has secondary index 'secondary_index_idx_quantity2' and cannot be renamed or dropped"),
             s"Got unexpected exception message: ${caught.getMessage}")
         }
+        // The rejected ALTERs leave no instant on the timeline
+        val metaClient = HoodieTableMetaClient.builder().setBasePath(basePath).setConf(HoodieTestUtils.getDefaultStorageConf).build()
+        assertTrue(metaClient.getActiveTimeline.filterInflightsAndRequested().empty(),
+          s"Pending instants left: ${metaClient.getActiveTimeline.filterInflightsAndRequested().getInstants}")
 
         // Try data source write evolution on quantity1 - should fail because of secondary index
         val caughtDSWriteException = intercept[Exception] {
