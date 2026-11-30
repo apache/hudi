@@ -103,7 +103,9 @@ private[analysis] object VectorExactSearchPlanner extends SparkAdapterSupport {
         ctx.metadataTable, ctx.indexPartition, cache.getGenerationId, shardCounts,
         queryVector, cache.getDimension, cache.getQuantizerSeed, cache.getRaBitQBits, cache.isAssumeNormalized,
         metric, VectorIndexOptions.RABITQ_ASYMMETRIC_SCORING,
-        residualEncoding, if (residualEncoding) cache.getCentroids else null, refineK)
+        residualEncoding,
+        if (residualEncoding) VectorIndexMdtSearchUtils.probedCentroids(cache.getCentroids, topClusters) else null,
+        refineK)
       val topCandidateMaterializeStartNs = System.nanoTime()
       val materializedCandidates = try {
         topCandidates.collectAsList().asScala.toSeq

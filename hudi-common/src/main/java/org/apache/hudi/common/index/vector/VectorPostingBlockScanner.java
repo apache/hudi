@@ -69,9 +69,6 @@ final class VectorPostingBlockScanner {
     if (candidateHeapSize <= 0 || postingPrefixes.isEmpty()) {
       return HoodieListData.eager(Collections.emptyList());
     }
-    if (rabitqBits <= 1) {
-      throw new IllegalArgumentException("Packed block scanner requires multibit RaBitQ postings.");
-    }
     if (centroids == null || centroids.length == 0) {
       throw new IllegalArgumentException("Packed block scanner requires IVF centroids for residual scoring.");
     }

@@ -95,91 +95,6 @@ public final class VectorIndexMdtSearchUtils {
         metadataTable, indexPartition, generationId, clusterShardCounts, shouldLoadInMemory);
   }
 
-  public static HoodieData<ScoredVectorPostingMatch> scoreSymmetric1Bit(HoodieData<VectorPostingMatch> postingMatches,
-                                                                  float[] queryVector,
-                                                                  int dimension,
-                                                                  long randomSeed,
-                                                                  boolean assumeNormalized) {
-    return scoreConfiguredPostings(postingMatches, queryVector, dimension, randomSeed, 1, assumeNormalized,
-        VectorDistanceMetric.COSINE, false);
-  }
-
-  /**
-   * Metric-aware approximate scoring of posting matches (RFC-109 L2 fix).
-   *
-   * <p>The binary code captures direction only; magnitude lives in the posting {@code scalar}.
-   * We recover a cosine estimate (binary-symmetric Hamming or, when {@code asymmetric}, the
-   * lower-variance float-vs-binary dot using the rotated query) and reconstruct the configured
-   * {@code metric} via {@code ||q||} and {@code ||x||}. Passing the metric is what makes L2/dot
-   * candidate selection consistent with the index definition.
-   */
-  public static HoodieData<ScoredVectorPostingMatch> scoreConfigured1Bit(HoodieData<VectorPostingMatch> postingMatches,
-                                                                  float[] queryVector,
-                                                                  int dimension,
-                                                                  long randomSeed,
-                                                                  boolean assumeNormalized,
-                                                                  VectorDistanceMetric metric,
-                                                                  boolean asymmetric) {
-    return scoreConfiguredPostings(postingMatches, queryVector, dimension, randomSeed, 1, assumeNormalized,
-        metric, asymmetric);
-  }
-
-  public static HoodieData<ScoredVectorPostingMatch> scoreConfiguredPostings(HoodieData<VectorPostingMatch> postingMatches,
-                                                                      float[] queryVector,
-                                                                      int dimension,
-                                                                      long randomSeed,
-                                                                      int rabitqBits,
-                                                                      boolean assumeNormalized,
-                                                                      VectorDistanceMetric metric,
-                                                                      boolean asymmetric) {
-    return scoreConfiguredPostings(postingMatches, queryVector, dimension, randomSeed, rabitqBits, assumeNormalized,
-        metric, asymmetric, false, null);
-  }
-
-  /**
-   * Metric-aware approximate scoring of posting matches with optional residual-mode query prep.
-   *
-   * <p>When {@code residualEncoding} is enabled, posting codes/scalars represent {@code x - c}
-   * for the posting's IVF cluster centroid {@code c}. The query must be transformed per posting
-   * cluster to {@code q - c} before RaBitQ scoring; otherwise L2 ranking inside a cluster remains
-   * fundamentally misaligned with the encoded payload.
-   */
-  public static HoodieData<ScoredVectorPostingMatch> scoreResidual1Bit(HoodieData<VectorPostingMatch> postingMatches,
-                                                                float[] queryVector,
-                                                                int dimension,
-                                                                long randomSeed,
-                                                                boolean assumeNormalized,
-                                                                VectorDistanceMetric metric,
-                                                                boolean asymmetric,
-                                                                boolean residualEncoding,
-                                                                float[][] centroids) {
-    return scoreConfiguredPostings(postingMatches, queryVector, dimension, randomSeed, 1, assumeNormalized,
-        metric, asymmetric, residualEncoding, centroids);
-  }
-
-  public static HoodieData<ScoredVectorPostingMatch> scoreConfiguredPostings(HoodieData<VectorPostingMatch> postingMatches,
-                                                                      float[] queryVector,
-                                                                      int dimension,
-                                                                      long randomSeed,
-                                                                      int rabitqBits,
-                                                                      boolean assumeNormalized,
-                                                                      VectorDistanceMetric metric,
-                                                                      boolean asymmetric,
-                                                                      boolean residualEncoding,
-                                                                      float[][] centroids) {
-    return VectorPostingScorer.score(
-        postingMatches,
-        queryVector,
-        dimension,
-        randomSeed,
-        rabitqBits,
-        assumeNormalized,
-        metric,
-        asymmetric,
-        residualEncoding,
-        centroids);
-  }
-
   /**
    * Scans MDT vector postings and returns the best approximate candidates held by
    * the candidate heap. {@code candidateHeapSize} is a precomputed candidate-set
@@ -200,7 +115,12 @@ public final class VectorIndexMdtSearchUtils {
                                                                      boolean residualEncoding,
                                                                      float[][] centroids,
                                                                      int candidateHeapSize) {
-    return scanPostingCandidates(
+    if (asymmetric || !residualEncoding) {
+      throw new IllegalArgumentException(
+          "Vector postings are residual-encoded and scored symmetrically: asymmetric=" + asymmetric
+              + ", residualEncoding=" + residualEncoding);
+    }
+    return scanPackedPostingBlockCandidates(
         metadataTable,
         indexPartition,
         generationId,
@@ -211,107 +131,8 @@ public final class VectorIndexMdtSearchUtils {
         rabitqBits,
         assumeNormalized,
         metric,
-        asymmetric,
-        residualEncoding,
         centroids,
-        candidateHeapSize,
-        selectPostingScanMode(rabitqBits, metric, asymmetric, residualEncoding));
-  }
-
-  static HoodieData<ScoredVectorPostingMatch> scanPostingCandidates(HoodieTableMetadata metadataTable,
-                                                             String indexPartition,
-                                                             int generationId,
-                                                             Map<Integer, Integer> clusterShardCounts,
-                                                             float[] queryVector,
-                                                             int dimension,
-                                                             long randomSeed,
-                                                             int rabitqBits,
-                                                             boolean assumeNormalized,
-                                                             VectorDistanceMetric metric,
-                                                             boolean asymmetric,
-                                                             boolean residualEncoding,
-                                                             float[][] centroids,
-                                                             int candidateHeapSize,
-                                                             PostingScanMode scanMode) {
-    switch (scanMode) {
-      case POSTING_MATCHES:
-        return scanPostingMatchCandidates(
-            metadataTable,
-            indexPartition,
-            generationId,
-            clusterShardCounts,
-            queryVector,
-            dimension,
-            randomSeed,
-            rabitqBits,
-            assumeNormalized,
-            metric,
-            asymmetric,
-            residualEncoding,
-            centroids,
-            candidateHeapSize);
-      case PACKED_BLOCKS:
-        return scanPackedPostingBlockCandidates(
-            metadataTable,
-            indexPartition,
-            generationId,
-            clusterShardCounts,
-            queryVector,
-            dimension,
-            randomSeed,
-            rabitqBits,
-            assumeNormalized,
-            metric,
-            centroids,
-            candidateHeapSize);
-      default:
-        throw new IllegalArgumentException("Unsupported vector posting scan mode: " + scanMode);
-    }
-  }
-
-  static PostingScanMode selectPostingScanMode(int rabitqBits,
-                                               VectorDistanceMetric metric,
-                                               boolean asymmetric,
-                                               boolean residualEncoding) {
-    if (rabitqBits > 1 && residualEncoding && !asymmetric) {
-      return PostingScanMode.PACKED_BLOCKS;
-    }
-    if (rabitqBits == 1) {
-      return PostingScanMode.POSTING_MATCHES;
-    }
-    throw new IllegalArgumentException(
-        "Unsupported vector posting scan configuration: bits=" + rabitqBits
-            + ", metric=" + metric
-            + ", asymmetric=" + asymmetric
-            + ", residualEncoding=" + residualEncoding);
-  }
-
-  private static HoodieData<ScoredVectorPostingMatch> scanPostingMatchCandidates(HoodieTableMetadata metadataTable,
-                                                                          String indexPartition,
-                                                                          int generationId,
-                                                                          Map<Integer, Integer> clusterShardCounts,
-                                                                          float[] queryVector,
-                                                                          int dimension,
-                                                                          long randomSeed,
-                                                                          int rabitqBits,
-                                                                          boolean assumeNormalized,
-                                                                          VectorDistanceMetric metric,
-                                                                          boolean asymmetric,
-                                                                          boolean residualEncoding,
-                                                                          float[][] centroids,
-                                                                          int candidateHeapSize) {
-    HoodieData<ScoredVectorPostingMatch> scored = scoreConfiguredPostings(
-        readPostingMatches(metadataTable, indexPartition, generationId, clusterShardCounts, false),
-        queryVector,
-        dimension,
-        randomSeed,
-        rabitqBits,
-        assumeNormalized,
-        metric,
-        asymmetric,
-        residualEncoding,
-        centroids);
-    return selectTopK(overlayByRecordKey(scored), candidateHeapSize);
+        candidateHeapSize);
   }
 
   private static HoodieData<ScoredVectorPostingMatch> scanPackedPostingBlockCandidates(HoodieTableMetadata metadataTable,
@@ -339,11 +160,6 @@ public final class VectorIndexMdtSearchUtils {
         metric,
         centroids,
         candidateHeapSize);
-  }
-
-  enum PostingScanMode {
-    POSTING_MATCHES,
-    PACKED_BLOCKS
   }
 
   static Iterator<ScoredVectorPostingMatch> scanBlockPartition(
@@ -395,6 +211,28 @@ public final class VectorIndexMdtSearchUtils {
     String safeLeft = left == null ? "" : left;
     String safeRight = right == null ? "" : right;
     return safeLeft.compareTo(safeRight);
+  }
+
+  /**
+   * Returns a centroid array holding only the probed clusters' rows; every other row is null.
+   *
+   * <p>The posting scan captures the centroid array in its task closure, so passing the full IVF
+   * codebook ships {@code numClusters x dimension} floats with every scan stage (about 25 MB at
+   * 16,384 x 384) although a scan only reads the probed clusters' postings. Indexing stays by cluster
+   * id, and {@link #clusterQuery} fails loudly if a scanned block names an unprobed cluster.
+   */
+  public static float[][] probedCentroids(float[][] centroids, int[] probedClusters) {
+    if (centroids == null) {
+      return null;
+    }
+    float[][] probed = new float[centroids.length][];
+    for (int clusterId : probedClusters) {
+      if (clusterId < 0 || clusterId >= centroids.length) {
+        throw new IllegalArgumentException("Probed clusterId=" + clusterId + " outside " + centroids.length + " centroids");
+      }
+      probed[clusterId] = centroids[clusterId];
+    }
+    return probed;
   }
 
   static MetricQueryState.ClusterQuery clusterQuery(

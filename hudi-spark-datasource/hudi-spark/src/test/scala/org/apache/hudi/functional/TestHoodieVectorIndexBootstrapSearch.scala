@@ -94,7 +94,10 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
     "l2, 4",
     "l2, 1",
     "cosine, 1",
-    "dot_product, 1"))
+    "dot_product, 1",
+    "cosine, 4",
+    "dot_product, 4",
+    "cosine, 8"))
   def testSearchAfterBootstrap(metric: String, bits: String): Unit = {
     val (tableName, tablePath) = createTableWithRows(s"bootstrap_${metric}_$bits", GlobalRecordIndex)
     createIndex(tableName, Map("vector.metric" -> metric, "vector.rabitq.bits" -> bits))
@@ -109,13 +112,10 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
         assertEquals(expected, actual, DistanceEpsilon)
       }
 
-      // Single-bit residual scoring estimates distances between residuals, which ranks correctly only
-      // for l2; cosine and dot product are covered by exact rerank above.
-      if (metric == "l2") {
-        val approximate = search(tableName, query, 3, metric, "ivf_rabitq_mdt",
-          s"vector.query.nprobes=$NumClusters,vector.query.mode=approximate")
-        assertEquals(bruteForce.take(3).map(_._1).toSet, approximate.map(_._1).toSet)
-      }
+      // Every bit width rebuilds each metric from metric-neutral factors on the shared packed-block path.
+      val approximate = search(tableName, query, 3, metric, "ivf_rabitq_mdt",
+        s"vector.query.nprobes=$NumClusters,vector.query.mode=approximate")
+      assertEquals(bruteForce.take(3).map(_._1).toSet, approximate.map(_._1).toSet)
     }
   }
 

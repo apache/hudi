@@ -29,12 +29,10 @@ import org.apache.hudi.common.table.timeline.{HoodieTimeline, InstantComparison}
 import org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.core.index.record.HoodieRecordIndex
-import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.metadata.{HoodieTableMetadata, HoodieTableMetadataUtil}
 
 import org.apache.spark.api.java.JavaSparkContext
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -45,11 +43,9 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{broadcast, col, monotonically_increasing_id, row_number}
 import org.apache.spark.sql.hudi.command.exception.HoodieAnalysisException
 import org.apache.spark.sql.types.{ArrayType, ByteType, DataType, DoubleType, FloatType, Metadata, StructField, StructType}
-import org.apache.spark.util.LongAccumulator
 import org.slf4j.LoggerFactory
 
 import scala.collection.JavaConverters._
-import scala.collection.mutable.ArrayBuffer
 import scala.util.{Failure, Success, Try}
 
 /**
@@ -369,7 +365,9 @@ object IvfRaBitQMdtSearchAlgorithm extends VectorSearchAlgorithm with SparkAdapt
       ctx.metadataTable, ctx.indexPartition, cache.getGenerationId, shardCounts,
       queryVector, cache.getDimension, cache.getQuantizerSeed, cache.getRaBitQBits, cache.isAssumeNormalized,
       metric, VectorIndexOptions.RABITQ_ASYMMETRIC_SCORING,
-      residualEncoding, if (residualEncoding) cache.getCentroids else null, candidateHeapSize)
+      residualEncoding,
+      if (residualEncoding) VectorIndexMdtSearchUtils.probedCentroids(cache.getCentroids, topClusters) else null,
+      candidateHeapSize)
     val postingPlanMs = elapsedMs(postingPlanStartNs)
     val resultRddPlanStartNs = System.nanoTime()
     val resultSchema = new StructType(Array(
@@ -378,47 +376,40 @@ object IvfRaBitQMdtSearchAlgorithm extends VectorSearchAlgorithm with SparkAdapt
       StructField(FILE_GROUP_ID_COL, org.apache.spark.sql.types.DataTypes.StringType, nullable = true, Metadata.empty),
       StructField(DISTANCE_COL, org.apache.spark.sql.types.DataTypes.DoubleType, nullable = false, Metadata.empty)
     ))
+    // The candidate heap is a few dozen rows: materialize it once and arbitrate on the driver, as
+    // the exact path does, instead of re-deriving it in a single-task Spark job after the RLI lookup.
+    val finalists = try {
+      topCandidates.collectAsList()
+    } finally {
+      topCandidates.unpersistWithDependencies()
+    }
     // RFC-109 RLI finalist arbiter, mandatory for correctness: exclude STALE (rewritten/moved) and
     // DELETED finalists so approximate search never serves a posting that no longer faithfully
     // represents a live row.
-    val arbitrated = VectorIndexMdtSearchUtils.arbitrateFinalists(
-      ctx.metadataTable, topCandidates, isPartitionedRecordIndex(ctx))
-    val staleAcc: LongAccumulator = spark.sparkContext.longAccumulator("vector_arbiter_stale")
-    val deletedAcc: LongAccumulator = spark.sparkContext.longAccumulator("vector_arbiter_deleted")
-    val candidateRdd: RDD[ScoredVectorPostingMatch] =
-      HoodieJavaRDD.getJavaRDD(arbitrated).rdd.mapPartitions { it =>
-        var stale = 0L
-        var deleted = 0L
-        val kept = ArrayBuffer.empty[ScoredVectorPostingMatch]
-        it.foreach { c =>
-          approximateArbitratedCandidate(c) match {
-            case Some(candidate) => kept += candidate
-            case None if c.getArbiterDecision == VectorIndexArbiter.Decision.STALE => stale += 1L
-            case None => deleted += 1L
-          }
-        }
-        staleAcc.add(stale)
-        deletedAcc.add(deleted)
-        if (stale > 0L || deleted > 0L) {
-          LOG.info(s"[vector_search][approximate][arbiter] arbiterExclusions{stale=$stale, deleted=$deleted} kept=${kept.size}")
-        }
-        kept.iterator
-      }
-    val resultRows = candidateRdd.map { c =>
-      val liveLocation = Option(c.getLocation)
-      Row(
-        c.getRecordKey,
-        liveLocation.map(_.getPartitionPath).orElse(Option(c.getPartitionPath)).getOrElse(""),
-        liveLocation.map(_.getFileId).orElse(Option(c.getFileGroupId)).getOrElse(""),
-        c.getApproxDistance.toDouble
-      )
+    val arb = VectorIndexMdtSearchUtils.arbitrateMaterializedFinalists(
+      ctx.metadataTable, finalists, isPartitionedRecordIndex(ctx))
+    val kept = (arb.serve.asScala ++ arb.stale.asScala).flatMap(approximateArbitratedCandidate)
+    val staleDropped = arb.staleCount - kept.count(_.getArbiterDecision == VectorIndexArbiter.Decision.STALE)
+    if (staleDropped > 0L || arb.deletedCount > 0L) {
+      LOG.info(s"[vector_search][approximate][arbiter] arbiterExclusions{stale=$staleDropped, " +
+        s"deleted=${arb.deletedCount}} kept=${kept.size}")
     }
+    val resultRows = kept
+      .sortBy(c => (c.getApproxDistance.toDouble, c.getRecordKey))
+      .take(k)
+      .map { c =>
+        val liveLocation = Option(c.getLocation)
+        Row(
+          c.getRecordKey,
+          liveLocation.map(_.getPartitionPath).orElse(Option(c.getPartitionPath)).getOrElse(""),
+          liveLocation.map(_.getFileId).orElse(Option(c.getFileGroupId)).getOrElse(""),
+          c.getApproxDistance.toDouble
+        )
+      }
     val resultRddPlanMs = elapsedMs(resultRddPlanStartNs)
     val sparkAnalysisStartNs = System.nanoTime()
-    val analyzedPlan = spark.createDataFrame(resultRows, resultSchema)
-      .orderBy(col(DISTANCE_COL).asc)
-      .limit(k)
-      .queryExecution.analyzed
+    // A local relation holding the final top-k: no further Spark job is needed to serve it.
+    val analyzedPlan = spark.createDataFrame(resultRows.asJava, resultSchema).queryExecution.analyzed
     val sparkAnalysisMs = elapsedMs(sparkAnalysisStartNs)
     LOG.info(
       s"[vector_search][approximate] basePath=${ctx.basePath} probedClusters=${topClusters.length} " +

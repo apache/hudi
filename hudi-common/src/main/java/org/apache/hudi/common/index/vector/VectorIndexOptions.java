@@ -158,7 +158,6 @@ public final class VectorIndexOptions {
     VectorStalePolicy staleLocatorPolicy = getStaleLocatorPolicy(options);
     boolean verifyFetchKeys = shouldVerifyFetchKeys(options);
 
-    validateMetricAndBits(quantizer, metric, bits);
 
     if (numProbes > numClusters) {
       throw new HoodieMetadataIndexException(
@@ -181,22 +180,6 @@ public final class VectorIndexOptions {
     normalized.put(STALE_LOCATOR_POLICY, staleLocatorPolicy.name().toLowerCase(Locale.ROOT));
     normalized.put(FETCH_VERIFY_KEYS, String.valueOf(verifyFetchKeys));
     return Collections.unmodifiableMap(normalized);
-  }
-
-  /**
-   * Multi-bit RaBitQ ({@code bits > 1}) stores extended codes whose estimator is defined for L2
-   * only; the bootstrap cannot encode them for cosine or dot product. Single-bit RaBitQ supports
-   * every metric.
-   */
-  private static void validateMetricAndBits(VectorQuantizer quantizer, VectorDistanceMetric metric, int bits) {
-    if (quantizer == VectorQuantizer.IVF_RABITQ && bits > 1 && metric != VectorDistanceMetric.L2) {
-      String metricName = metric.name().toLowerCase(Locale.ROOT);
-      throw new HoodieMetadataIndexException(String.format(
-          "Unsupported combination of options '%s' = '%s' and '%s' = '%d': multi-bit RaBitQ supports "
-              + "only the l2 metric. Set '%s' = 'l2' (for unit-norm embeddings, l2 ranks results in the same "
-              + "order as cosine), or set '%s' = '1' to keep '%s'.",
-          METRIC, metricName, RABITQ_BITS, bits, METRIC, RABITQ_BITS, metricName));
-    }
   }
 
   public static VectorDistanceMetric getMetric(Map<String, String> options) {

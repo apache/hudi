@@ -78,13 +78,9 @@ class TestVectorIndexOptions {
 
   @Test
   void testEveryMetricQueryModeAndStalePolicyIsAccepted() {
-    assertCanonical(
-        opts(VectorIndexOptions.METRIC, "cosine", VectorIndexOptions.RABITQ_BITS, "1"),
-        VectorIndexOptions.METRIC, "cosine");
+    assertCanonical(VectorIndexOptions.METRIC, "cosine", "cosine");
     assertCanonical(VectorIndexOptions.METRIC, "l2", "l2");
-    assertCanonical(
-        opts(VectorIndexOptions.METRIC, "dot_product", VectorIndexOptions.RABITQ_BITS, "1"),
-        VectorIndexOptions.METRIC, "dot_product");
+    assertCanonical(VectorIndexOptions.METRIC, "dot_product", "dot_product");
     assertCanonical(VectorIndexOptions.QUERY_MODE, "approximate", "approximate");
     assertCanonical(VectorIndexOptions.QUERY_MODE, "exact_rerank", "exact_rerank");
     assertCanonical(VectorIndexOptions.FRESHNESS_POLICY, "fail", "fail");

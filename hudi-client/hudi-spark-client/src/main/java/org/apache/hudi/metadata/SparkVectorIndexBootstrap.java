@@ -128,9 +128,6 @@ public final class SparkVectorIndexBootstrap {
     long quantizerSeed = resolvedOptions.rabitqSeed;
     int rabitqBits = resolvedOptions.rabitqBits;
     boolean assumeNormalized = resolvedOptions.assumeNormalized;
-    if ("IVF_RABITQ".equals(quantizerType) && rabitqBits > 1 && metric != VectorDistanceMetric.L2) {
-      throw new IllegalArgumentException("Multibit RaBitQ currently supports L2 metric only. Requested: " + metric);
-    }
     int quantizedCodeBytes = "IVF_RABITQ".equals(quantizerType)
         ? new RaBitQEncoder(dimension, rabitqBits, quantizerSeed, assumeNormalized).totalCodeBytes()
         : 0;
