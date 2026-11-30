@@ -45,8 +45,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.URISyntaxException;
@@ -60,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.hudi.common.testutils.SchemaTestUtil.getSimpleSchema;
 import static org.apache.hudi.common.util.StringUtils.getUTF8Bytes;
@@ -296,6 +299,7 @@ public class TestPrefetchedLogFileStorage {
     try (PrefetchedLogFileStorage third = PrefetchedLogFileStorage.prefetch(storage, Collections.singletonList(new HoodieLogFile(b, 60L)), 100, fetcher, budget)) {
       assertArrayEquals(bytes(60, 'b'), readAll(third.openSeekable(b, 4096, true)));
     }
+    awaitUsed(budget, 0);
     Collections.sort(fetchedNames);
     assertEquals(Arrays.asList("a.log", "b.log", "c.log"), fetchedNames);
 
@@ -313,6 +317,67 @@ public class TestPrefetchedLogFileStorage {
     assertEquals(40, budget.used());
     fetchMayEnd.countDown();
     awaitUsed(budget, 0);
+  }
+
+  /**
+   * The fetches of one instance run at the same time: each waits, for a bounded time, until the other has started.
+   */
+  @Test
+  void testFetchesRunConcurrently(@TempDir Path tempDir) throws IOException {
+    HoodieStorage storage = HoodieStorageUtils.getStorage(tempDir.toUri().toString(), HoodieTestUtils.getDefaultStorageConf());
+    StoragePath a = new StoragePath(tempDir.toUri().toString(), "a.log");
+    StoragePath b = new StoragePath(tempDir.toUri().toString(), "b.log");
+    CountDownLatch started = new CountDownLatch(2);
+    try (PrefetchedLogFileStorage prefetched = PrefetchedLogFileStorage.prefetch(storage,
+        Arrays.asList(new HoodieLogFile(a, 10L), new HoodieLogFile(b, 20L)), Long.MAX_VALUE, (path, buffer) -> {
+          started.countDown();
+          try {
+            if (!started.await(30, TimeUnit.SECONDS)) {
+              throw new IOException("The other fetch did not start while " + path.getName() + " was being fetched");
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Interrupted fetching " + path.getName());
+          }
+          System.arraycopy(bytes(buffer.length, path.getName().charAt(0)), 0, buffer, 0, buffer.length);
+        })) {
+      assertArrayEquals(bytes(10, 'a'), readAll(prefetched.openSeekable(a, 4096, true)));
+      assertArrayEquals(bytes(20, 'b'), readAll(prefetched.openSeekable(b, 4096, true)));
+    }
+  }
+
+  /**
+   * A path that cannot be qualified fails the prefetch, and the fetches already started for earlier files release
+   * their bytes once they end, since the caller gets no instance to close.
+   */
+  @Test
+  void testSetupFailureReleasesReservations(@TempDir Path tempDir) {
+    HoodieStorage storage = HoodieStorageUtils.getStorage(tempDir.toUri().toString(), HoodieTestUtils.getDefaultStorageConf());
+    PrefetchedLogFileStorage.ProcessBudget budget = new PrefetchedLogFileStorage.ProcessBudget(100);
+    List<HoodieLogFile> logFiles = Arrays.asList(
+        new HoodieLogFile(new StoragePath(tempDir.toUri().toString(), "a.log"), 10L), new HoodieLogFile(new StoragePath("relative.log"), 10L));
+    List<String> fetchedNames = Collections.synchronizedList(new ArrayList<>());
+    assertThrows(IllegalStateException.class, () -> PrefetchedLogFileStorage.prefetch(storage, logFiles, 100,
+        (path, buffer) -> fetchedNames.add(path.getName()), budget));
+    awaitUsed(budget, 0);
+    assertEquals(Collections.singletonList("a.log"), fetchedNames);
+  }
+
+  /**
+   * A listed log file that is gone when it is fetched fails its open with a FileNotFoundException, as a read through
+   * the wrapped storage would.
+   */
+  @Test
+  void testMissingFile(@TempDir Path tempDir) throws IOException {
+    HoodieStorage storage = HoodieStorageUtils.getStorage(tempDir.toUri().toString(), HoodieTestUtils.getDefaultStorageConf());
+    StoragePath missing = new StoragePath(tempDir.toUri().toString(), "missing.log");
+    try (PrefetchedLogFileStorage prefetched = PrefetchedLogFileStorage.prefetch(
+        storage, Collections.singletonList(new HoodieLogFile(missing, 10L)), Long.MAX_VALUE)) {
+      FileNotFoundException seekable = assertThrows(FileNotFoundException.class, () -> prefetched.openSeekable(missing, 4096, true));
+      assertTrue(seekable.getMessage().contains(missing + " was not found when it was prefetched"), seekable.getMessage());
+      assertTrue(seekable.getCause() instanceof FileNotFoundException, String.valueOf(seekable.getCause()));
+      assertThrows(FileNotFoundException.class, () -> prefetched.open(missing));
+    }
   }
 
   /**

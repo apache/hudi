@@ -29,6 +29,7 @@ import org.apache.hudi.storage.StoragePathInfo;
 
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -117,22 +118,34 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
     Map<StoragePath, CompletableFuture<byte[]>> fetched = new HashMap<>();
     CompletableFuture<Void> closed = new CompletableFuture<>();
     long budget = maxBytes;
-    for (HoodieLogFile logFile : logFiles) {
-      long size = logFile.getFileSize();
-      if (size <= 0 || size > Integer.MAX_VALUE || size > budget) {
-        continue;
+    try {
+      for (HoodieLogFile logFile : logFiles) {
+        long size = logFile.getFileSize();
+        if (size <= 0 || size > Integer.MAX_VALUE || size > budget) {
+          continue;
+        }
+        StoragePath path = logFile.getPath();
+        // Keyed by the qualified path, which is what the log reader opens
+        StoragePath qualifiedPath = FSUtils.makeQualified(delegate, path);
+        if (!processBudget.tryReserve(size)) {
+          continue;
+        }
+        CompletableFuture<byte[]> future;
+        try {
+          future = CompletableFuture.supplyAsync(() -> fetch(fetcher, path, (int) size), FETCH_POOL);
+        } catch (Throwable t) {
+          processBudget.release(size);
+          throw t;
+        }
+        budget -= size;
+        // The bytes stay reserved until both the fetch has ended and this instance is closed
+        CompletableFuture.allOf(future, closed).whenComplete((ignored, error) -> processBudget.release(size));
+        fetched.put(qualifiedPath, future);
       }
-      StoragePath path = logFile.getPath();
-      // Keyed by the qualified path, which is what the log reader opens
-      StoragePath qualifiedPath = FSUtils.makeQualified(delegate, path);
-      if (!processBudget.tryReserve(size)) {
-        continue;
-      }
-      budget -= size;
-      CompletableFuture<byte[]> future = CompletableFuture.supplyAsync(() -> fetch(fetcher, path, (int) size), FETCH_POOL);
-      // The bytes stay reserved until both the fetch has ended and this instance is closed
-      CompletableFuture.allOf(future, closed).whenComplete((ignored, error) -> processBudget.release(size));
-      fetched.put(qualifiedPath, future);
+    } catch (Throwable t) {
+      // The caller gets no instance to close, so the fetches already started release their bytes when they end
+      closed.complete(null);
+      throw t;
     }
     return new PrefetchedLogFileStorage(delegate, fetched, closed);
   }
@@ -179,6 +192,11 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
       }
       if (e.getCause() instanceof InterruptedIOException) {
         throw (InterruptedIOException) e.getCause();
+      }
+      if (e.getCause() instanceof FileNotFoundException) {
+        FileNotFoundException notFound = new FileNotFoundException("Log file " + path + " was not found when it was prefetched");
+        notFound.initCause(e.getCause());
+        throw notFound;
       }
       throw new IOException("Failed to prefetch log file " + path, e.getCause());
     }
@@ -389,9 +407,15 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
     return delegate.isEmpty(path);
   }
 
+  /**
+   * Drops the fetched bytes, whose share of the JVM-wide cap is released once each fetch has ended. Close the streams
+   * opened from this storage first: a stream still open keeps reading the fetched bytes, which then no longer count
+   * against the cap. The log scan of a {@code HoodieFileGroupReader} closes its streams when it ends, so its caller can
+   * close this storage once the scan is done.
+   */
   @Override
   public void close() throws IOException {
-    // The wrapped storage belongs to the caller; drop the fetched bytes
+    // The wrapped storage belongs to the caller
     fetched.clear();
     closed.complete(null);
   }
