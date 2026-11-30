@@ -53,8 +53,10 @@ public class KeyGeneratorOptions extends HoodieConfig {
           + "partitioned table is created, true for a table created at table version 10 or later and false for an "
           + "older version, and fixed from then on: changing it would route a row with fractional seconds to a "
           + "different partition path than the one its earlier versions were written under. A table without the "
-          + "property truncates. Kept across upgrades. A writer that predates it truncates, so a table that enables it "
-          + "cannot be downgraded below table version 10.");
+          + "property truncates, and an upgrade to table version 10 records false for it. Kept across upgrades. A "
+          + "writer that predates it truncates, so a table with a partition path that keeps fractional seconds cannot "
+          + "be downgraded below table version 10. A table with no such path can, and records false from then on, "
+          + "which describes the paths it has.");
 
   public static final ConfigProperty<String> URL_ENCODE_PARTITIONING = ConfigProperty
       .key("hoodie.datasource.write.partitionpath.urlencode")

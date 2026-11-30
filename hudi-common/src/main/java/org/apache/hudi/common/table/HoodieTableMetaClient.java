@@ -1738,6 +1738,15 @@ public class HoodieTableMetaClient implements Serializable {
 
     public HoodieTableMetaClient initTable(StorageConfiguration<?> storageConf, StoragePath basePath) throws IOException {
       Properties props = build();
+      String fractionalSecondsKey = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key();
+      if (null == timestampPartitionFractionalSeconds && props.containsKey(fractionalSecondsKey)
+          && HoodieStorageUtils.getStorage(basePath, storageConf).exists(
+              new StoragePath(new StoragePath(basePath, METAFOLDER_NAME), HoodieTableConfig.HOODIE_PROPERTIES_FILE))) {
+        // Only a new table takes the default. A table that exists and records no value truncates, and has to keep
+        // doing so when it is initialized again, as ALTER TABLE RENAME does from the table's own properties. A
+        // recorded value comes back only through the properties the table is initialized from.
+        props.remove(fractionalSecondsKey);
+      }
       createTableLayoutOnStorage(storageConf, basePath, props, timelineLayoutVersion, true);
       HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder().setConf(storageConf).setBasePath(basePath)
           .setMetaserverConfig(props)

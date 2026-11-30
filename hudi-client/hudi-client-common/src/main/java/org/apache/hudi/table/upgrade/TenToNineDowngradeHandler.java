@@ -20,14 +20,11 @@ package org.apache.hudi.table.upgrade;
 
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.MetaFieldsMode;
-import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
-import org.apache.hudi.common.table.TableSchemaResolver;
-import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieUpgradeDowngradeException;
 
@@ -38,6 +35,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Version 10 writes native log files by default. Downgrading to version 9 requires
@@ -70,6 +68,8 @@ import java.util.Set;
 @Slf4j
 public class TenToNineDowngradeHandler implements DowngradeHandler {
 
+  private static final Pattern FRACTIONAL_SECONDS_PATH = Pattern.compile("\\d{2}%3A\\d{2}%3A\\d{2}\\.\\d{1,6}$");
+
   @Override
   public UpgradeDowngrade.TableConfigChangeSet downgrade(
       HoodieWriteConfig config,
@@ -83,7 +83,12 @@ public class TenToNineDowngradeHandler implements DowngradeHandler {
     if (upgradeDowngradeHelper != null) {
       HoodieTableMetaClient metaClient = upgradeDowngradeHelper.getTable(config, context).getMetaClient();
       HoodieTableConfig tableConfig = metaClient.getTableConfig();
-      checkDowngradable(metaClient);
+      if (tableConfig.getBooleanOrDefault(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)) {
+        // UpgradeDowngrade#run refuses the downgrade before it starts when a partition path keeps fractional
+        // seconds, so none does here. A version 9 writer truncates from here on, so the table has to keep
+        // truncating once it is upgraded again.
+        propertiesToUpdate.put(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS, "false");
+      }
       MetaFieldsMode metaFieldsMode = tableConfig.getMetaFieldsMode();
 
       // Always restate the legacy boolean from the mode. Version 9 readers understand only that
@@ -153,31 +158,33 @@ public class TenToNineDowngradeHandler implements DowngradeHandler {
   /**
    * Fails when the table cannot be downgraded to version 9. A version 9 writer predates the fractional seconds property
    * and truncates a TIMESTAMP partition value to whole seconds, so it would write an update of a row with fractional
-   * seconds under another partition path than its earlier versions.
+   * seconds under another partition path than its earlier versions. A table with no such partition path has the
+   * paths a truncating writer produces, whatever wrote them, and can be downgraded.
+   *
+   * <p>The partition paths decide, rather than the type of the partition fields: the schema of a table that drops
+   * its partition columns reads them back as strings. A path of another type that ends the same way is refused too.
    */
-  static void checkDowngradable(HoodieTableMetaClient metaClient) {
-    if (metaClient.getTableConfig().getBooleanOrDefault(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)
-        && hasTimestampPartitionField(metaClient)) {
-      throw new HoodieUpgradeDowngradeException(String.format(
-          "Cannot downgrade to table version 9: %s=true keeps the fractional seconds of a TIMESTAMP partition value "
-              + "in the partition path, while a version 9 writer truncates them, so it would route an update of a "
-              + "record to a different partition path. Keep the table at version 10 or later.",
-          HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()));
+  static void checkDowngradable(HoodieWriteConfig config, HoodieEngineContext context, HoodieTableMetaClient metaClient) {
+    if (!metaClient.getTableConfig().getBooleanOrDefault(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)) {
+      return;
     }
+    FSUtils.getAllPartitionPaths(context, metaClient, config.getMetadataConfig()).stream()
+        .filter(TenToNineDowngradeHandler::hasFractionalSeconds)
+        .findFirst()
+        .ifPresent(partitionPath -> {
+          throw new HoodieUpgradeDowngradeException(String.format(
+              "Cannot downgrade to table version 9: %s=true and partition path %s keeps the fractional seconds of a "
+                  + "TIMESTAMP partition value, while a version 9 writer truncates them, so it would route an update "
+                  + "of a record to a different partition path. Keep the table at version 10 or later.",
+              HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key(), partitionPath));
+        });
   }
 
   /**
-   * Whether a partition field of the table is a TIMESTAMP column, the only kind of value the fractional seconds
-   * property changes the partition path of. A table without a schema has written no partition path.
+   * Whether a level of the partition path is a timestamp with fractional seconds as the SQL key generator writes it:
+   * always escaped, with one to six digits after the seconds.
    */
-  private static boolean hasTimestampPartitionField(HoodieTableMetaClient metaClient) {
-    Option<String[]> partitionFields = metaClient.getTableConfig().getPartitionFields();
-    if (!partitionFields.isPresent() || partitionFields.get().length == 0) {
-      return false;
-    }
-    Option<HoodieSchema> schema = new TableSchemaResolver(metaClient).getTableSchemaIfPresent(false);
-    return schema.isPresent() && Arrays.stream(partitionFields.get()).anyMatch(field -> schema.get().getField(field)
-        .map(schemaField -> schemaField.getNonNullSchema().getType() == HoodieSchemaType.TIMESTAMP)
-        .orElse(false));
+  private static boolean hasFractionalSeconds(String partitionPath) {
+    return Arrays.stream(partitionPath.split("/")).anyMatch(level -> FRACTIONAL_SECONDS_PATH.matcher(level).find());
   }
 }

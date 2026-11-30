@@ -503,6 +503,46 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
         .containsKey(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()));
   }
 
+  @Test
+  void testTableInitializedAgainKeepsItsTimestampPartitionFractionalSeconds() throws IOException {
+    String key = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key();
+    String tablePath = new StoragePath(basePath, "partitioned").toString();
+    HoodieTableMetaClient created = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test-table")
+        .setTableVersion(HoodieTableVersion.TEN)
+        .setPartitionFields("ts")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertEquals("true", created.getTableConfig().getString(key));
+
+    // ALTER TABLE RENAME initializes the table again from its own properties
+    HoodieTableMetaClient renamed = HoodieTableMetaClient.newTableBuilder()
+        .fromProperties(created.getTableConfig().getProps())
+        .setTableName("renamed")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertEquals("true", renamed.getTableConfig().getString(key));
+
+    // A table that records no value truncates, as one written by a release that predates the property, and
+    // taking the default of a new table would move its rows with fractional seconds to other partition paths
+    HoodieTableConfig.delete(renamed.getStorage(), renamed.getMetaPath(), Collections.singleton(key));
+    HoodieTableMetaClient renamedAgain = HoodieTableMetaClient.newTableBuilder()
+        .fromProperties(HoodieTestUtils.createMetaClient(tablePath).getTableConfig().getProps())
+        .setTableName("renamed_again")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertEquals("renamed_again", renamedAgain.getTableConfig().getTableName());
+    assertEquals("ts", renamedAgain.getTableConfig().getProps().getProperty(HoodieTableConfig.PARTITION_FIELDS.key()));
+    assertFalse(renamedAgain.getTableConfig().contains(key));
+
+    // The same holds without the table's properties: an existing table is never given the default
+    HoodieTableMetaClient initializedAgain = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test-table")
+        .setTableVersion(HoodieTableVersion.TEN)
+        .setPartitionFields("ts")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertFalse(initializedAgain.getTableConfig().contains(key));
+  }
+
   private static Properties newTableProps(HoodieTableVersion tableVersion, String partitionFields, Boolean fractionalSeconds) {
     return HoodieTableMetaClient.newTableBuilder()
         .setTableType(HoodieTableType.COPY_ON_WRITE)
