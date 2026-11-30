@@ -221,10 +221,10 @@ public class TimelineService {
       try {
         createApp();
         app.start(tryPort);
-        if (advertisedHost == null || isServingAt(advertisedHost, app.port())) {
+        if (advertisedHost == null || isServingAt(advertisedHost, app.port(), attempt == START_SERVICE_MAX_RETRIES - 1)) {
           return app.port();
         }
-        log.warn("Another listener answers at {}:{} in place of the timeline server. Attempting another port.",
+        log.warn("Another listener is at {}:{} in place of the timeline server. Attempting another port.",
             advertisedHost, app.port());
       } catch (Exception e) {
         if (e instanceof JavalinBindException) {
@@ -247,15 +247,17 @@ public class TimelineService {
    * some platforms hand out a port to a wildcard bind while such a listener holds it, so the bound port alone
    * does not tell whether clients reach this server.
    *
-   * @return {@code false} only if an HTTP response to a request for the root page at the given address came while
-   *     this server did not get that request, told apart from other requests by a token of its own. No response, as
-   *     from a slow host, keeps the port. The status line of the response decides: a redirect is not followed and the
-   *     body is not read, as they may lead elsewhere or never end.
+   * @return {@code false} only if a listener at the given address accepted a request for the root page while this
+   *     server did not get that request, told apart from other requests by a token of its own, whether that listener
+   *     answered or the request then timed out or got a malformed response. A connection that cannot be made keeps
+   *     the port, and so does a failed request on the last attempt. The status line of a response decides: a
+   *     redirect is not followed and the body is not read, as they may lead elsewhere or never end.
    */
-  private boolean isServingAt(String host, int port) {
+  private boolean isServingAt(String host, int port, boolean lastAttempt) {
     String token = UUID.randomUUID().toString();
     pendingProbeToken.set(token);
     HttpURLConnection connection = null;
+    boolean connected = false;
     try {
       URI uri = new URIBuilder().setScheme("http").setHost(host).setPort(port).setPath("/").build();
       connection = (HttpURLConnection) uri.toURL().openConnection(Proxy.NO_PROXY);
@@ -263,6 +265,8 @@ public class TimelineService {
       connection.setConnectTimeout(PROBE_TIMEOUT_MS);
       connection.setReadTimeout(PROBE_TIMEOUT_MS);
       connection.setRequestProperty(PROBE_TOKEN_HEADER, token);
+      connection.connect();
+      connected = true;
       int status = connection.getResponseCode();
       if (pendingProbeToken.get() == null) {
         return true;
@@ -270,6 +274,10 @@ public class TimelineService {
       log.warn("Another listener answers at {}:{} with status {}", host, port, status);
       return false;
     } catch (URISyntaxException | IOException e) {
+      if (connected && pendingProbeToken.get() != null && !lastAttempt) {
+        log.warn("Another listener at {}:{} accepted the request without a valid answer: {}", host, port, e.toString());
+        return false;
+      }
       log.info("Could not check the timeline server at {}:{}, keeping the port: {}", host, port, e.toString());
       return true;
     } finally {
@@ -339,10 +347,15 @@ public class TimelineService {
 
   private void stopApp() {
     if (app != null) {
-      if (requestHandler != null) {
-        requestHandler.stop();
+      try {
+        if (requestHandler != null) {
+          requestHandler.stop();
+        }
+      } catch (Exception e) {
+        log.warn("Failed to stop the timeline request handler", e);
+      } finally {
+        app.stop();
       }
-      app.stop();
     }
   }
 

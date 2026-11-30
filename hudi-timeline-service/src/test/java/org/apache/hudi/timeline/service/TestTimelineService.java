@@ -23,6 +23,7 @@ import org.apache.hudi.common.table.timeline.TimelineServiceClient;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.storage.StorageConfiguration;
 
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -34,14 +35,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -124,7 +129,7 @@ class TestTimelineService {
 
   /**
    * A redirect from the listener at the advertised host is its answer, so the check does not follow it, here to a
-   * listener that never answers, which would look like a slow host and keep the port.
+   * listener that never answers, which would only cost the check its read timeout.
    */
   @Test
   void createServerMovesOffPortAnsweredByRedirectingListenerAtAdvertisedHost(@TempDir Path markerDir) throws Exception {
@@ -151,55 +156,80 @@ class TestTimelineService {
    */
   @Test
   void createServerMovesOffPortWhenAnotherRequestReachesServiceDuringProbe(@TempDir Path markerDir) throws Exception {
+    assumeTrue(canBindIpv6Loopback());
     HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-    int takenPort = server.getAddress().getPort();
-    // Only where the platform hands the held port to a wildcard bind does the service probe it
-    assumeTrue(canBindWildcard(takenPort));
-    server.createContext("/", exchange -> {
-      HttpURLConnection connection = null;
-      try {
-        connection = (HttpURLConnection) new URL("http://[::1]:" + takenPort + "/").openConnection(Proxy.NO_PROXY);
-        connection.setConnectTimeout(1000);
-        connection.setReadTimeout(1000);
-        connection.getResponseCode();
-      } catch (IOException e) {
-        // The service may not listen at the IPv6 loopback address
-      } finally {
-        if (connection != null) {
-          connection.disconnect();
-        }
-      }
-      exchange.sendResponseHeaders(404, -1);
-      exchange.close();
-    });
     server.start();
     try {
+      int takenPort = server.getAddress().getPort();
+      // Only where the platform hands the held port to a wildcard bind does the service probe it
+      assumeTrue(canBindWildcard(takenPort));
+      AtomicReference<String> rootPage = new AtomicReference<>();
+      server.createContext("/", exchange -> {
+        HttpURLConnection connection = null;
+        try {
+          connection = (HttpURLConnection) new URL("http://[::1]:" + takenPort + "/").openConnection(Proxy.NO_PROXY);
+          connection.setConnectTimeout(1000);
+          connection.setReadTimeout(1000);
+          try (InputStream in = connection.getInputStream()) {
+            rootPage.set(FileIOUtils.readAsUTFString(in));
+          }
+        } catch (IOException e) {
+          rootPage.set(e.toString());
+        } finally {
+          if (connection != null) {
+            connection.disconnect();
+          }
+        }
+        exchange.sendResponseHeaders(404, -1);
+        exchange.close();
+      });
       assertServesMarkerRequestsOffPort(takenPort, markerDir);
+      assertEquals("Hello Hudi", rootPage.get());
     } finally {
       server.stop(0);
     }
   }
 
   /**
-   * A listener that never answers looks the same to the check as a slow host, so the service keeps the port it
-   * bound rather than moving off a port it may well serve.
+   * A listener at the advertised host that accepts the connection and never answers is not the service.
    */
   @Test
-  void createServerKeepsPortWhenAdvertisedHostDoesNotAnswer() throws Exception {
+  void createServerMovesOffPortWhenListenerAtAdvertisedHostDoesNotAnswer(@TempDir Path markerDir) throws Exception {
     try (ServerSocket silentListener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
       int takenPort = silentListener.getLocalPort();
-      // Where the platform refuses the wildcard bind on the held port, the service moves on as before
-      boolean wildcardBindAllowed = canBindWildcard(takenPort);
-      TimelineService timelineService = new TimelineService(HoodieTestUtils.getDefaultStorageConf(),
-          TimelineService.Config.builder().serverPort(takenPort).build(), mock(FileSystemViewManager.class));
-      try {
-        int servicePort = timelineService.startService(InetAddress.getLoopbackAddress().getHostAddress());
-        if (wildcardBindAllowed) {
-          assertEquals(takenPort, servicePort);
+      assumeTrue(canBindWildcard(takenPort));
+      assertServesMarkerRequestsOffPort(takenPort, markerDir);
+    }
+  }
+
+  /**
+   * A listener at the advertised host that answers with something other than HTTP is not the service.
+   */
+  @Test
+  void createServerMovesOffPortWhenListenerAtAdvertisedHostAnswersMalformedHttp(@TempDir Path markerDir) throws Exception {
+    try (ServerSocket malformedListener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      int takenPort = malformedListener.getLocalPort();
+      assumeTrue(canBindWildcard(takenPort));
+      Thread acceptor = new Thread(() -> {
+        while (!malformedListener.isClosed()) {
+          try (Socket socket = malformedListener.accept()) {
+            socket.getOutputStream().write("BAD\r\n".getBytes(StandardCharsets.US_ASCII));
+          } catch (IOException e) {
+            // The listener is closed
+          }
         }
-      } finally {
-        timelineService.close();
-      }
+      });
+      acceptor.setDaemon(true);
+      acceptor.start();
+      assertServesMarkerRequestsOffPort(takenPort, markerDir);
+    }
+  }
+
+  private static boolean canBindIpv6Loopback() {
+    try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("::1"))) {
+      return true;
+    } catch (IOException e) {
+      return false;
     }
   }
 
