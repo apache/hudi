@@ -91,7 +91,7 @@ class TestVectorRoutingModelRestore {
     assertThrows(HoodieMetadataException.class, () -> VectorRoutingArtifacts.restore(
         VectorRoutingArtifacts.ROUTING_VERSION,
         VectorRoutingArtifacts.serializeFloatMatrix(new float[][] {{0.0f}, {10.0f}}),
-        validOffsets, 1.1f, 1, VectorDistanceMetric.DOT_PRODUCT, leaves));
+        validOffsets, 1.1f, 1, null, leaves));
   }
 
   @Test
@@ -137,6 +137,19 @@ class TestVectorRoutingModelRestore {
   }
 
   @Test
+  void dotProductAssignmentStoresAVectorWhereTheDotProductPrunerProbesFirst() {
+    // Leaf 0 = 0.5*u1, leaf 1 = 0.95*u2; w has cosine 0.6 to u1 and 0.5 to u2. Cosine and squared L2
+    // favour leaf 0, but the longer leaf 1 has the larger inner product (0.475 vs 0.3).
+    float[][] leaves = {{0.5f, 0.0f, 0.0f}, {0.0f, 0.95f, 0.0f}};
+    float[] w = {0.6f, 0.5f, (float) Math.sqrt(1.0 - 0.6 * 0.6 - 0.5 * 0.5)};
+
+    assertEquals(1, new VectorIndexPruner(leaves, VectorDistanceMetric.DOT_PRODUCT).findTopClusters(w, 1)[0]);
+    assertEquals(1, assign(VectorDistanceMetric.DOT_PRODUCT, leaves, w));
+    assertEquals(0, assign(VectorDistanceMetric.COSINE, leaves, w));
+    assertEquals(0, assign(VectorDistanceMetric.L2, leaves, w));
+  }
+
+  @Test
   void manifestMetricSelectsTheAssignmentRanking() {
     float[][] coarse = {{0.0f, 0.0f, 1.0f}};
     float[][] leaves = {{0.5f, 0.0f, 0.0f}, {0.0f, 0.95f, 0.0f}};
@@ -156,7 +169,15 @@ class TestVectorRoutingModelRestore {
     manifest.setMetric("L2");
     assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
         VectorRoutingArtifacts.restore(manifest, leaves), v, 1.1f));
+    // Bootstrap persists DOT_PRODUCT as "DOT"; only the inner product sends w to the longer leaf 1.
+    float[] w = {0.6f, 0.5f, (float) Math.sqrt(1.0 - 0.6 * 0.6 - 0.5 * 0.5)};
+    manifest.setMetric("COSINE");
+    assertEquals(0, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
+        VectorRoutingArtifacts.restore(manifest, leaves), w, 1.1f));
     manifest.setMetric("DOT");
+    assertEquals(1, TwoLevelKMeansBootstrap$.MODULE$.assignOne(
+        VectorRoutingArtifacts.restore(manifest, leaves), w, 1.1f));
+    manifest.setMetric("UNKNOWN");
     assertThrows(HoodieMetadataException.class, () -> VectorRoutingArtifacts.restore(manifest, leaves));
   }
 
@@ -170,7 +191,7 @@ class TestVectorRoutingModelRestore {
     for (int leaf = 0; leaf < leaves.length; leaf++) {
       leaves[leaf] = scaled(randomVector(random, dimension), 0.2f + 1.8f * random.nextFloat());
     }
-    for (VectorDistanceMetric metric : new VectorDistanceMetric[] {VectorDistanceMetric.L2, VectorDistanceMetric.COSINE}) {
+    for (VectorDistanceMetric metric : VectorDistanceMetric.values()) {
       VectorIndexPruner pruner = new VectorIndexPruner(leaves, metric);
       for (int i = 0; i < 500; i++) {
         float[] v = scaled(randomVector(random, dimension), 0.1f + 3.0f * random.nextFloat());

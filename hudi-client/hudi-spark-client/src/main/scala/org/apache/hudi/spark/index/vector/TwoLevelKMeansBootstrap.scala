@@ -30,9 +30,10 @@ import scala.collection.mutable.ArrayBuffer
  *
  * All leaf-level math is float32; MLlib's double Vectors are confined to the coarse fit.
  *
- * Assignment ranks centroids by the index metric. For COSINE it calls the same
- * [[VectorDistanceMetric#compute]] the query pruner uses, so the cluster a vector is stored in is the
- * cluster a query for that vector probes first.
+ * Training is metric-independent: centroids are means, fitted by Euclidean k-means. Assignment
+ * ranks centroids by the index metric; for COSINE and DOT_PRODUCT it calls the same
+ * [[VectorDistanceMetric#compute]] the query pruner uses, so the cluster a vector is stored in is
+ * the cluster a query for that vector probes first.
  */
 object TwoLevelKMeansBootstrap {
 
@@ -102,8 +103,7 @@ object TwoLevelKMeansBootstrap {
       leafCentroids: Array[Array[Float]],
       leafOffsets: Array[Int],
       metric: VectorDistanceMetric): TwoLevelModel = {
-    require(metric == VectorDistanceMetric.L2 || metric == VectorDistanceMetric.COSINE,
-      s"two-level routing supports L2 and COSINE, not $metric")
+    require(metric != null, "routing metric must be set")
     require(coarseCentroids.nonEmpty, "coarse centroids must not be empty")
     require(leafCentroids.nonEmpty, "leaf centroids must not be empty")
     require(leafOffsets.length == coarseCentroids.length + 1,
@@ -332,11 +332,11 @@ object TwoLevelKMeansBootstrap {
 
   /**
    * Ranking distance of `v` to centroid `c` under the model's metric. L2 is the full squared
-   * distance; COSINE is exactly the query pruner's [[VectorDistanceMetric#compute]].
+   * distance; every other metric is exactly the query pruner's [[VectorDistanceMetric#compute]].
    */
   private def distance(m: TwoLevelModel, v: Array[Float], vNormSq: Double, c: Array[Float], cNormSq: Float): Double =
-    if (m.metric == VectorDistanceMetric.COSINE) m.metric.compute(v, c).toDouble
-    else l2SqWithNorm(v, c, cNormSq) + vNormSq
+    if (m.metric == VectorDistanceMetric.L2) l2SqWithNorm(v, c, cNormSq) + vNormSq
+    else m.metric.compute(v, c).toDouble
 
   final case class TrainGates(relativeQuantError: Double, maxClusterShare: Double, assignmentMismatchPct: Double)
 

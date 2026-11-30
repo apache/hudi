@@ -103,7 +103,7 @@ public final class VectorRoutingArtifacts {
     if (routingVersion != ROUTING_VERSION
         || !Float.isFinite(routingExpandRatio)
         || routingExpandRatio < 1.0f
-        || (metric != VectorDistanceMetric.L2 && metric != VectorDistanceMetric.COSINE)) {
+        || metric == null) {
       throw new HoodieMetadataException("ACTIVE vector generation has unsupported routing geometry");
     }
     float[][] coarseCentroids = decodeFloatMatrix(
@@ -117,13 +117,18 @@ public final class VectorRoutingArtifacts {
     }
   }
 
-  /** Two-level routing exists only for L2 and COSINE generations; anything else is not routable. */
+  /** Maps the manifest's metric name (bootstrap writes DOT_PRODUCT as "DOT"); unknown names are not routable. */
   private static VectorDistanceMetric routingMetric(CharSequence manifestMetric) {
     String name = manifestMetric == null ? "" : manifestMetric.toString();
-    if (VectorDistanceMetric.L2.name().equals(name)) {
-      return VectorDistanceMetric.L2;
+    if ("DOT".equals(name)) {
+      return VectorDistanceMetric.DOT_PRODUCT;
     }
-    return VectorDistanceMetric.COSINE.name().equals(name) ? VectorDistanceMetric.COSINE : null;
+    for (VectorDistanceMetric metric : VectorDistanceMetric.values()) {
+      if (metric.name().equals(name)) {
+        return metric;
+      }
+    }
+    return null;
   }
 
   private static float[][] decodeFloatMatrix(ByteBuffer source, int columns, String name) {

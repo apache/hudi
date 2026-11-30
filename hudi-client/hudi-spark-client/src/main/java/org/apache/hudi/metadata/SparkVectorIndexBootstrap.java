@@ -341,17 +341,6 @@ public final class SparkVectorIndexBootstrap {
       }
 
       int actualK = (int) Math.min(numClusters, trainingCount);
-      if (metric == VectorDistanceMetric.DOT_PRODUCT) {
-        log.warn("Spark ML KMeans does not support dot_product distance; falling back to bounded driver-local training for {}", indexName);
-        List<double[]> sampleVectors = trainingRows
-            .map(row -> toDoubleArray(row.vectorBytes, dimension, vectorType))
-            .collect();
-        return new BootstrapTrainingArtifacts(
-            toFloatCentroids(VectorIndexBootstrapUtils.trainCentroids(
-                sampleVectors, dimension, actualK, maxIter, metric)),
-            null);
-      }
-
       log.info("Training two-level KMeans centroids for {} on {} sampled vectors with K={}, maxIter={}",
           indexName, trainingCount, actualK, maxIter);
       SparkSession spark = SparkSession.builder().sparkContext(jsc.sc()).getOrCreate();
@@ -440,34 +429,6 @@ public final class SparkVectorIndexBootstrap {
     }
   }
 
-  /**
-   * Convert raw vector bytes to double array for centroid training.
-   */
-  static double[] toDoubleArray(byte[] vectorBytes, int dimension,
-                                HoodieSchema.Vector.VectorElementType elementType) {
-    ByteBuffer buffer = ByteBuffer.wrap(vectorBytes).order(HoodieSchema.VectorLogicalType.VECTOR_BYTE_ORDER);
-    double[] result = new double[dimension];
-    switch (elementType) {
-      case FLOAT:
-        for (int i = 0; i < dimension; i++) {
-          result[i] = buffer.getFloat();
-        }
-        return result;
-      case DOUBLE:
-        for (int i = 0; i < dimension; i++) {
-          result[i] = buffer.getDouble();
-        }
-        return result;
-      case INT8:
-        for (int i = 0; i < dimension; i++) {
-          result[i] = buffer.get();
-        }
-        return result;
-      default:
-        throw new IllegalArgumentException("Unsupported vector element type: " + elementType);
-    }
-  }
-
   // ---- Centroid math ----
 
   static int findNearestCentroid(float[] vector, float[][] centroids, VectorDistanceMetric metric) {
@@ -505,17 +466,6 @@ public final class SparkVectorIndexBootstrap {
     }
     long computed = (clusterPopulation + targetRowsPerShard - 1L) / targetRowsPerShard;
     return (int) Math.min(Math.max(1L, computed), maxShardsPerCluster);
-  }
-
-  private static float[][] toFloatCentroids(double[][] centroids) {
-    float[][] result = new float[centroids.length][];
-    for (int i = 0; i < centroids.length; i++) {
-      result[i] = new float[centroids[i].length];
-      for (int j = 0; j < centroids[i].length; j++) {
-        result[i][j] = (float) centroids[i][j];
-      }
-    }
-    return result;
   }
 
   private static float[][] persistedCentroidGeometry(
