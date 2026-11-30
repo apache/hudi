@@ -830,7 +830,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * under a record key that differs from the stored value, so the column is projected through an ANSI cast
    * to the key type and back, which fails on such a value. It is a projection rather than a filter so that
    * it is not pushed below a join in the source, onto rows the join drops. This covers every record key
-   * field, including one the merge condition does not match on.
+   * field. The alias gets a new expression id because one that reused the source attribute's would make
+   * the projection's output identical to its child's, so the optimizer would remove it as a no-op.
    */
   private def withRecordKeyRangeCheck(attr: Attribute): NamedExpression = {
     val resolver = sparkSession.sessionState.analyzer.resolver

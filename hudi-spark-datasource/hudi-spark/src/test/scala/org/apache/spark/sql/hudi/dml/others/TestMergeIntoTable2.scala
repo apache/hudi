@@ -3247,6 +3247,12 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
                |when matched then update set v = s.v
                |when not matched then insert *
              """.stripMargin)("overflow")
+          // a plain table as the source, where a projection that is dropped would let the key through
+          checkExceptionContain(
+            s"""
+               |merge into $tableName t using ${tableName}_big s on t.id = s.id
+               |when matched then update set v = 70
+             """.stripMargin)("overflow")
           checkAnswer(s"select id, v from $tableName order by id")(
             Seq(1, 11), Seq(2, 21), Seq(3, 30), Seq(4, 40), Seq(5, 50), Seq(6, 60))
         }
