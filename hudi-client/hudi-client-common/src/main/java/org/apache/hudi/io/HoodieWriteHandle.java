@@ -36,7 +36,6 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCache;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
-import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.log.HoodieLogFormat;
@@ -56,6 +55,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.marker.WriteMarkers;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
+import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -206,18 +206,11 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
   }
 
   /**
-   * Returns the config of the file writers of the handle: the write config, naming the table format of the table when
-   * the write config does not, as a file writer derives defaults of a non-native table format from it.
+   * Returns the config of the file writers of the handle, see {@link CommonClientUtils#getFileWriterConfig}.
    */
   protected HoodieConfig getFileWriterConfig() {
     if (fileWriterConfig == null) {
-      HoodieTableConfig tableConfig = hoodieTable.getMetaClient().getTableConfig();
-      if (config.contains(HoodieTableConfig.TABLE_FORMAT) || !tableConfig.contains(HoodieTableConfig.TABLE_FORMAT)) {
-        fileWriterConfig = config;
-      } else {
-        fileWriterConfig = new HoodieConfig(TypedProperties.copy(config.getProps()));
-        fileWriterConfig.setValue(HoodieTableConfig.TABLE_FORMAT, tableConfig.getString(HoodieTableConfig.TABLE_FORMAT));
-      }
+      fileWriterConfig = CommonClientUtils.getFileWriterConfig(config, hoodieTable.getMetaClient().getTableConfig());
     }
     return fileWriterConfig;
   }

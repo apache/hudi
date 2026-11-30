@@ -32,8 +32,11 @@ import org.apache.hudi.common.table.log.block.HoodieParquetDataBlock;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.core.io.HoodieParquetConfigInjector;
 import org.apache.hudi.core.io.storage.HoodieFileWriter;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 
 import org.apache.avro.Schema;
@@ -97,7 +100,28 @@ class TestHoodieAvroParquetListLayout {
         Arguments.of(NON_NATIVE_FORMAT, Collections.singletonMap(AvroWriteSupport.WRITE_OLD_LIST_STRUCTURE, "false"),
             Collections.singletonMap(HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED.key(), "true"), false),
         Arguments.of(NON_NATIVE_FORMAT, Collections.singletonMap(AvroWriteSupport.WRITE_OLD_LIST_STRUCTURE, "true"),
-            Collections.singletonMap(HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED.key(), "false"), true));
+            Collections.singletonMap(HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED.key(), "false"), true),
+        // The layout the user-defined config injector sets wins over hoodie.parquet.writelegacyformat.enabled
+        Arguments.of(NON_NATIVE_FORMAT, none, withThreeLevelListInjector(HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED.key(), "true"), true));
+  }
+
+  private static Map<String, String> withThreeLevelListInjector(String key, String value) {
+    Map<String, String> configs = new HashMap<>();
+    configs.put(HoodieStorageConfig.HOODIE_PARQUET_CONFIG_INJECTOR_CLASS.key(), ThreeLevelListInjector.class.getName());
+    configs.put(key, value);
+    return configs;
+  }
+
+  /**
+   * A user-defined config injector that sets the three-level list layout.
+   */
+  public static class ThreeLevelListInjector implements HoodieParquetConfigInjector {
+    @Override
+    public Pair<StorageConfiguration, HoodieConfig> injectConfig(StoragePath path, StorageConfiguration storageConf, HoodieConfig hoodieConfig) {
+      StorageConfiguration injected = storageConf.newInstance();
+      injected.set(AvroWriteSupport.WRITE_OLD_LIST_STRUCTURE, "false");
+      return Pair.of(injected, hoodieConfig);
+    }
   }
 
   @ParameterizedTest

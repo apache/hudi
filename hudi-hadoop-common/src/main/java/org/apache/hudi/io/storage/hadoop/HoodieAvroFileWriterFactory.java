@@ -114,10 +114,12 @@ public class HoodieAvroFileWriterFactory extends HoodieFileWriterFactory {
       TaskContextSupplier taskContextSupplier) throws IOException {
     MetaFieldsMode metaFieldsMode = MetaFieldsMode.resolve(config);
 
+    // The list layout default goes before the config injectors, so that a layout the user-defined injector sets in the
+    // storage configuration wins
     Pair<StorageConfiguration, HoodieConfig> injectedConfigs =
-        ParquetUtils.injectParquetWriterConfigs(path, storage.getConf(), config);
+        ParquetUtils.injectParquetWriterConfigs(path, withListLayout(storage.getConf(), config), config);
+    StorageConfiguration storageConfiguration = injectedConfigs.getLeft();
     HoodieConfig hoodieConfig = injectedConfigs.getRight();
-    StorageConfiguration storageConfiguration = withListLayout(injectedConfigs.getLeft(), hoodieConfig);
 
     HoodieAvroWriteSupport writeSupport = getHoodieAvroWriteSupport(schema, hoodieConfig, storageConfiguration,
         enableBloomFilter(metaFieldsMode, hoodieConfig, path));
