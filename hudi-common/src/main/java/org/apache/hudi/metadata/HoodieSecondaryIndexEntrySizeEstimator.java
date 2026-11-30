@@ -52,15 +52,17 @@ public class HoodieSecondaryIndexEntrySizeEstimator {
   // Index keys kept to estimate the entry size, across all partitions of the index records.
   static final int SAMPLE_KEY_COUNT = 100_000;
 
-  // UTF-8 bytes of index keys kept, across all partitions, so that wide secondary keys do not overwhelm the driver.
-  static final long SAMPLE_KEY_BYTES = 64L * 1024 * 1024;
+  // UTF-8 bytes of index keys kept, across all partitions, so that wide secondary keys do not overwhelm the driver, where
+  // the keys and their copies take a few times as much.
+  static final long SAMPLE_KEY_BYTES = 16L * 1024 * 1024;
 
   // Fixed seed, so that the same records always sample the same keys.
   private static final long SAMPLE_SEED = 42L;
 
   /**
    * Counts the index records and samples up to about {@link #SAMPLE_KEY_COUNT} of their keys, holding up to about
-   * {@link #SAMPLE_KEY_BYTES} bytes, in one pass.
+   * {@link #SAMPLE_KEY_BYTES} bytes, in one pass. Each partition gets an equal share of the sample and the same seed, so
+   * when the records are skewed across partitions the keys of small partitions weigh more in the sample than in the index.
    */
   public static KeySample countAndSampleKeys(HoodieData<HoodieRecord> records) {
     int partitions = Math.max(1, records.getNumPartitions());
@@ -126,7 +128,7 @@ public class HoodieSecondaryIndexEntrySizeEstimator {
         .map(key -> new HoodieIndexEntrySample(key.getBytes(StandardCharsets.UTF_8), value))
         .sorted(HoodieIndexEntrySample.HFILE_KEY_ORDER)
         .collect(Collectors.toList());
-    int entrySize = Math.max(1, (int) Math.ceil((double) HoodieIndexEntrySample.compressedSize(entries, true) / entries.size()));
+    int entrySize = Math.max(1, (int) Math.ceil((double) HoodieIndexEntrySample.compressedSize(entries) / entries.size()));
     log.info("Estimating secondary index entries at {} bytes from {} sampled keys", entrySize, entries.size());
     return entrySize;
   }

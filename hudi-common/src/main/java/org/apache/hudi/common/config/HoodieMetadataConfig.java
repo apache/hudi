@@ -431,31 +431,19 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       .withDocumentation("The current number of records are multiplied by this number when estimating the number of "
           + "file groups to create automatically. This helps account for growth in the number of records in the dataset.");
 
-  public static final ConfigProperty<String> RECORD_INDEX_AVERAGE_RECORD_SIZE_PROP = ConfigProperty
-      .key(METADATA_PREFIX + ".record.index.average.record.size")
+  public static final ConfigProperty<String> INDEX_ENTRY_SIZE_BYTES = ConfigProperty
+      .key(METADATA_PREFIX + ".index.entry.size.bytes")
       .noDefaultValue()
       .markAdvanced()
       .sinceVersion("1.3.0")
-      .withDocumentation("Average size in bytes of a record index or secondary index entry, used with "
-          + RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key() + " to work out the number of file groups when the index is "
-          + "initialized. When not set, the global record index estimates it from the record keys in the base file footers "
-          + "and the file slices, the secondary index from a sample of its keys, and the partitioned record index uses 48 "
-          + "bytes.");
-
-  public static final ConfigProperty<Float> RECORD_INDEX_ENTRY_SIZE_KEY_FACTOR_PROP = ConfigProperty
-      .key(METADATA_PREFIX + ".record.index.entry.size.key.factor")
-      .defaultValue(1.3f)
-      .markAdvanced()
-      .sinceVersion("1.3.0")
-      .withDocumentation("When estimating the number of file groups of the global record index, the size of an entry is "
-          + "estimated as the compressed size of its value plus this factor times the compressed size of its record key, "
-          + "as the record key column of the base file footers reports it. The record index HFiles compress the keys with "
-          + "GZ in key order, which takes more bytes than the base files take, so the factor scales the footer size up to "
-          + "the size the keys take in the record index. The default is measured on keys led by a random UUID and the "
-          + "default GZ compression of the metadata table HFiles. Keys whose neighbours differ in a few characters, such "
-          + "as some keys of several fields or sequential numbers, compress far better in the base files than in the HFiles "
-          + "and can be estimated up to about 20% short; a higher factor, or " + RECORD_INDEX_AVERAGE_RECORD_SIZE_PROP.key()
-          + ", covers them.");
+      .withDocumentation("Size in bytes of an entry of the record index (global or partitioned) or of a secondary index, "
+          + "used with " + RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key() + " to work out the number of file groups when "
+          + "the index is initialized with a file group count that is not fixed. It does not apply to the other metadata "
+          + "table indexes. When not set, the global record index estimates it from the record keys in the footers of its "
+          + "Parquet base files compressed with ZSTD, GZIP, Snappy or LZ4, and the secondary index from a sample of its keys. "
+          + "The partitioned record index, tables without meta fields or with file ids stored as strings, other base files, "
+          + "and estimates that fail use 48 bytes. Keys whose neighbours differ in a few characters can be estimated short; "
+          + "setting this covers them.");
 
   public static final ConfigProperty<Boolean> DEFER_RLI_INIT_FOR_FRESH_TABLE = ConfigProperty
       .key(METADATA_PREFIX + ".record.level.index.defer.init")
@@ -898,31 +886,24 @@ public final class HoodieMetadataConfig extends HoodieConfig {
   }
 
   /**
-   * Returns the average size of a record index or secondary index entry set to override the estimated one, or empty
-   * when the entry size is estimated. {@link Builder#build()} rejects a value that is not a positive number of bytes.
+   * Returns the entry size set for the record index and secondary indexes, or empty when the entry size is estimated.
+   *
+   * @throws IllegalArgumentException when the size is not a positive number of bytes
    */
-  public Option<Integer> getRecordIndexAverageRecordSize() {
-    String value = getString(RECORD_INDEX_AVERAGE_RECORD_SIZE_PROP);
+  public Option<Integer> getIndexEntrySizeBytes() {
+    String value = getString(INDEX_ENTRY_SIZE_BYTES);
     if (value == null) {
       return Option.empty();
     }
-    String invalidValueMessage = RECORD_INDEX_AVERAGE_RECORD_SIZE_PROP.key() + " must be a positive number of bytes, but is " + value;
-    int averageRecordSize;
+    String invalidValueMessage = INDEX_ENTRY_SIZE_BYTES.key() + " must be a positive number of bytes, but is " + value;
+    int entrySize;
     try {
-      averageRecordSize = Integer.parseInt(value.trim());
+      entrySize = Integer.parseInt(value.trim());
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException(invalidValueMessage, e);
     }
-    checkArgument(averageRecordSize > 0, invalidValueMessage);
-    return Option.of(averageRecordSize);
-  }
-
-  /**
-   * Returns the factor that scales the compressed record key size reported by the base file footers up to the size the
-   * keys take in the global record index. {@link Builder#build()} rejects a factor that is not a positive finite number.
-   */
-  public float getRecordIndexEntrySizeKeyFactor() {
-    return getFloat(RECORD_INDEX_ENTRY_SIZE_KEY_FACTOR_PROP);
+    checkArgument(entrySize > 0, invalidValueMessage);
+    return Option.of(entrySize);
   }
 
   public long getRecordIndexMaxFileGroupSizeBytes() {
@@ -1337,8 +1318,8 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       return this;
     }
 
-    public Builder withRecordIndexAverageRecordSize(int sizeInBytes) {
-      metadataConfig.setValue(RECORD_INDEX_AVERAGE_RECORD_SIZE_PROP, String.valueOf(sizeInBytes));
+    public Builder withIndexEntrySizeBytes(int sizeInBytes) {
+      metadataConfig.setValue(INDEX_ENTRY_SIZE_BYTES, String.valueOf(sizeInBytes));
       return this;
     }
 
@@ -1492,8 +1473,6 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       // fix me: disable when schema on read is enabled.
       metadataConfig.setDefaults(HoodieMetadataConfig.class.getName());
 
-      validateRecordIndexEntrySizeSettings();
-
       String tsmActions = metadataConfig.getString(TABLE_SERVICE_MANAGER_ACTIONS);
       if (tsmActions != null && !tsmActions.isEmpty()) {
         validateTableServiceManagerActions(tsmActions);
@@ -1505,17 +1484,6 @@ public final class HoodieMetadataConfig extends HoodieConfig {
             + " (supported: " + SUPPORTED_TABLE_SERVICE_MANAGER_ACTIONS + ").");
       }
       return metadataConfig;
-    }
-
-    /**
-     * Rejects a record index entry size or key factor that is not a positive number, so that a bad setting fails when the
-     * config is built rather than when an index is initialized.
-     */
-    private void validateRecordIndexEntrySizeSettings() {
-      metadataConfig.getRecordIndexAverageRecordSize();
-      float keyFactor = metadataConfig.getFloat(RECORD_INDEX_ENTRY_SIZE_KEY_FACTOR_PROP);
-      checkArgument(keyFactor > 0 && !Float.isInfinite(keyFactor),
-          RECORD_INDEX_ENTRY_SIZE_KEY_FACTOR_PROP.key() + " must be a positive number, but is " + keyFactor);
     }
 
     private boolean getDefaultMetadataEnable(EngineType engineType) {

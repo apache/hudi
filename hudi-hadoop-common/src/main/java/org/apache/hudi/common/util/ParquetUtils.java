@@ -413,6 +413,15 @@ public class ParquetUtils extends FileFormatUtils {
     return readColumnStatsFromMetadata(metadata, filePath.getName(), Option.of(columnList), indexVersion);
   }
 
+  @Override
+  public Set<String> readColumnCompressionCodecs(HoodieStorage storage, StoragePath filePath, String column) {
+    return readMetadata(storage, filePath).getBlocks().stream()
+        .flatMap(blockMetaData -> blockMetaData.getColumns().stream())
+        .filter(columnChunkMetaData -> column.equals(columnChunkMetaData.getPath().toDotString()))
+        .map(columnChunkMetaData -> columnChunkMetaData.getCodec().name())
+        .collect(Collectors.toSet());
+  }
+
   public List<HoodieColumnRangeMetadata<Comparable>> readColumnStatsFromMetadata(ParquetMetadata metadata, String filePath, Option<List<String>> columnList, HoodieIndexVersion indexVersion) {
     // Create a set of columns to match, including both canonical (.list.element) and Parquet (.array) formats
     // This handles files written by both Spark (uses .array) and Avro (uses .list.element) writers

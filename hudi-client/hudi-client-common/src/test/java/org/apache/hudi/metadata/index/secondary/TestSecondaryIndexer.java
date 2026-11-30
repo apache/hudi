@@ -25,6 +25,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
+import org.apache.hudi.metadata.HoodieSecondaryIndexEntrySizeEstimator;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils;
 import org.apache.hudi.metadata.index.model.IndexCleanContext;
@@ -45,6 +46,7 @@ import java.util.List;
 import java.util.Set;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.getDefaultStorageConf;
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.RECORD_INDEX_AVERAGE_RECORD_SIZE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -53,6 +55,7 @@ import static org.mockito.ArgumentMatchers.anyFloat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -91,7 +94,7 @@ class TestSecondaryIndexer {
     when(writeConfig.getMetadataConfig()).thenReturn(metadataConfig);
     when(metadataConfig.getSecondaryIndexParallelism()).thenReturn(8);
     when(writeConfig.getProps()).thenReturn(new TypedProperties());
-    when(writeConfig.getRecordIndexAverageRecordSize()).thenReturn(Option.empty());
+    when(writeConfig.getIndexEntrySizeBytes()).thenReturn(Option.empty());
 
     HoodieData<HoodieRecord> records = (HoodieData<HoodieRecord>) (HoodieData<?>) engineContext.parallelize(
         Collections.singletonList(HoodieMetadataPayload.createPartitionFilesRecord("p_sec",
@@ -131,14 +134,15 @@ class TestSecondaryIndexer {
     when(writeConfig.getMetadataConfig()).thenReturn(metadataConfig);
     when(metadataConfig.getSecondaryIndexParallelism()).thenReturn(8);
     when(writeConfig.getProps()).thenReturn(new TypedProperties());
-    when(writeConfig.getRecordIndexAverageRecordSize()).thenReturn(Option.of(120));
+    when(writeConfig.getIndexEntrySizeBytes()).thenReturn(Option.of(120));
     when(writeConfig.getGlobalRecordLevelIndexMinFileGroupCount()).thenReturn(1);
     when(writeConfig.getGlobalRecordLevelIndexMaxFileGroupCount()).thenReturn(100);
 
     HoodieData<HoodieRecord> records = (HoodieData<HoodieRecord>) (HoodieData<?>) engineContext.parallelize(
         Collections.singletonList(HoodieMetadataPayload.createSecondaryIndexRecord("r1", "s1", "secondary_index_sec_idx", false)), 1);
     try (MockedStatic<HoodieTableMetadataUtil> mockedUtil = mockStatic(HoodieTableMetadataUtil.class);
-         MockedStatic<org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils> mockedSecondaryUtil = mockStatic(org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.class)) {
+         MockedStatic<org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils> mockedSecondaryUtil = mockStatic(org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.class);
+         MockedStatic<HoodieSecondaryIndexEntrySizeEstimator> mockedEstimator = mockStatic(HoodieSecondaryIndexEntrySizeEstimator.class)) {
       mockedUtil.when(() -> HoodieTableMetadataUtil.getSecondaryIndexPartitionsToInit(any(), any(), any()))
           .thenReturn(Collections.singleton("sec_idx"));
       mockedUtil.when(() -> HoodieTableMetadataUtil.getHoodieIndexDefinition("sec_idx", metaClient)).thenReturn(mock(HoodieIndexDefinition.class));
@@ -151,6 +155,44 @@ class TestSecondaryIndexer {
           IndexInitializationContext.of("001", "002", Collections.emptyMap(), Lazy.lazily(Collections::emptyList), Lazy.lazily(Option::empty)));
       // the configured 120 bytes an entry reach the file group count, in place of an estimate from the keys
       assertEquals(9, initializationList.get(0).totalFileGroups());
+      mockedEstimator.verifyNoInteractions();
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  @Test
+  void testFailedEntrySizeEstimateFallsBackToTheFixedSize() throws IOException {
+    HoodieEngineContext engineContext = new HoodieLocalEngineContext(getDefaultStorageConf());
+    HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
+    HoodieMetadataConfig metadataConfig = mock(HoodieMetadataConfig.class);
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    when(writeConfig.getMetadataConfig()).thenReturn(metadataConfig);
+    when(metadataConfig.getSecondaryIndexParallelism()).thenReturn(8);
+    when(writeConfig.getProps()).thenReturn(new TypedProperties());
+    when(writeConfig.getIndexEntrySizeBytes()).thenReturn(Option.empty());
+    when(writeConfig.getGlobalRecordLevelIndexMinFileGroupCount()).thenReturn(1);
+    when(writeConfig.getGlobalRecordLevelIndexMaxFileGroupCount()).thenReturn(100);
+
+    HoodieData<HoodieRecord> records = (HoodieData<HoodieRecord>) (HoodieData<?>) engineContext.parallelize(
+        Collections.singletonList(HoodieMetadataPayload.createSecondaryIndexRecord("r1", "s1", "secondary_index_sec_idx", false)), 1);
+    try (MockedStatic<HoodieTableMetadataUtil> mockedUtil = mockStatic(HoodieTableMetadataUtil.class);
+         MockedStatic<org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils> mockedSecondaryUtil = mockStatic(org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.class);
+         MockedStatic<HoodieSecondaryIndexEntrySizeEstimator> mockedEstimator = mockStatic(HoodieSecondaryIndexEntrySizeEstimator.class, CALLS_REAL_METHODS)) {
+      mockedUtil.when(() -> HoodieTableMetadataUtil.getSecondaryIndexPartitionsToInit(any(), any(), any()))
+          .thenReturn(Collections.singleton("sec_idx"));
+      mockedUtil.when(() -> HoodieTableMetadataUtil.getHoodieIndexDefinition("sec_idx", metaClient)).thenReturn(mock(HoodieIndexDefinition.class));
+      mockedSecondaryUtil.when(() -> org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.readSecondaryKeysFromFileSlices(any(), any(), anyInt(), any(), any(), any(), any()))
+          .thenReturn(records);
+      mockedEstimator.when(() -> HoodieSecondaryIndexEntrySizeEstimator.estimateEntrySize(any()))
+          .thenThrow(new IllegalStateException("estimate failed"));
+      mockedUtil.when(() -> HoodieTableMetadataUtil.estimateFileGroupCount(any(), any(), eq(RECORD_INDEX_AVERAGE_RECORD_SIZE), eq(1), eq(100),
+          anyFloat(), anyLong())).thenReturn(5);
+
+      List<IndexInitializationPlan> initializationList = new SecondaryIndexer(engineContext, writeConfig, metaClient).buildInitialization(
+          IndexInitializationContext.of("001", "002", Collections.emptyMap(), Lazy.lazily(Collections::emptyList), Lazy.lazily(Option::empty)));
+      // the failed estimate falls back to the fixed entry size instead of failing the initialization
+      assertEquals(5, initializationList.get(0).totalFileGroups());
+      mockedEstimator.verify(() -> HoodieSecondaryIndexEntrySizeEstimator.estimateEntrySize(any()));
     }
   }
 

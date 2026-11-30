@@ -19,6 +19,7 @@
 
 package org.apache.hudi.metadata.index.secondary;
 
+import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
@@ -102,26 +103,38 @@ public class SecondaryIndexer extends BaseIndexer {
         dataTableWriteConfig.getProps());
 
     // Initialize the file groups with the bounds of the global record index
-    final int fileGroupCount = estimateFileGroupCount(records);
+    final int fileGroupCount = estimateFileGroupCount(indexName, records);
 
     return Collections.singletonList(IndexInitializationPlan.of(fileGroupCount, indexName, records));
   }
 
   /**
-   * Estimates the file group count from the records the index is initialized with. Entries take the size set by
-   * {@code hoodie.metadata.record.index.average.record.size} when set. Otherwise, when the count is not fixed, the pass
-   * that counts the records also samples their keys, from which the size of an entry is estimated.
+   * Estimates the file group count from the records the index is initialized with, when it is not fixed. Entries take
+   * the size set by {@link HoodieMetadataConfig#INDEX_ENTRY_SIZE_BYTES} when set. Otherwise the pass that counts the
+   * records also samples their keys, from which the size of an entry is estimated; an estimate that fails
+   * falls back to {@link HoodieTableMetadataUtil#RECORD_INDEX_AVERAGE_RECORD_SIZE} bytes.
    */
-  private int estimateFileGroupCount(HoodieData<HoodieRecord> records) {
+  private int estimateFileGroupCount(String indexName, HoodieData<HoodieRecord> records) {
     int minFileGroupCount = dataTableWriteConfig.getGlobalRecordLevelIndexMinFileGroupCount();
     int maxFileGroupCount = dataTableWriteConfig.getGlobalRecordLevelIndexMaxFileGroupCount();
     Supplier<Long> recordCount = records::count;
-    Option<Integer> configuredRecordSize = dataTableWriteConfig.getRecordIndexAverageRecordSize();
-    int averageRecordSize = configuredRecordSize.orElse(RECORD_INDEX_AVERAGE_RECORD_SIZE);
-    if (!configuredRecordSize.isPresent() && (minFileGroupCount != maxFileGroupCount || minFileGroupCount == 0)) {
-      HoodieSecondaryIndexEntrySizeEstimator.KeySample sample = HoodieSecondaryIndexEntrySizeEstimator.countAndSampleKeys(records);
-      recordCount = sample::getCount;
-      averageRecordSize = HoodieSecondaryIndexEntrySizeEstimator.estimateEntrySize(sample.getKeys());
+    int averageRecordSize = RECORD_INDEX_AVERAGE_RECORD_SIZE;
+    // a fixed file group count needs no entry size
+    if (!HoodieTableMetadataUtil.isFixedFileGroupCount(minFileGroupCount, maxFileGroupCount)) {
+      Option<Integer> configuredEntrySize = dataTableWriteConfig.getIndexEntrySizeBytes();
+      if (configuredEntrySize.isPresent()) {
+        averageRecordSize = configuredEntrySize.get();
+      } else {
+        // the pass reads the records, so its failures are those of the initialization, not of the estimate
+        HoodieSecondaryIndexEntrySizeEstimator.KeySample sample = HoodieSecondaryIndexEntrySizeEstimator.countAndSampleKeys(records);
+        recordCount = sample::getCount;
+        try {
+          averageRecordSize = HoodieSecondaryIndexEntrySizeEstimator.estimateEntrySize(sample.getKeys());
+        } catch (Exception e) {
+          log.warn("Failed to estimate the entry size of secondary index {}, using {} bytes", indexName,
+              RECORD_INDEX_AVERAGE_RECORD_SIZE, e);
+        }
+      }
     }
     return HoodieTableMetadataUtil.estimateFileGroupCount(SECONDARY_INDEX, recordCount, averageRecordSize, minFileGroupCount,
         maxFileGroupCount, dataTableWriteConfig.getRecordIndexGrowthFactor(), dataTableWriteConfig.getRecordIndexMaxFileGroupSizeBytes());

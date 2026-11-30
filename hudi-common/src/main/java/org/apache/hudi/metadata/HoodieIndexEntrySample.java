@@ -20,6 +20,7 @@ package org.apache.hudi.metadata;
 
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.common.avro.HoodieAvroUtils;
+import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieMetadataException;
@@ -36,13 +37,15 @@ import java.util.zip.GZIPOutputStream;
 
 /**
  * A sample entry of a metadata table index, laid out and compressed the way the index HFiles store their entries, so
- * that the size the entries take can be measured before the index is written.
+ * that the size the entries take can be measured before the index is written. The layout follows the key-values that
+ * {@code org.apache.hudi.io.hfile.HFileWriterImpl} writes, with the GZ codec and block size the metadata table HFiles
+ * are always written with, as the metadata table write config takes the default HFile settings.
  */
 @Value
 class HoodieIndexEntrySample {
 
   // Uncompressed size of the data blocks of the index HFiles, each compressed on its own.
-  static final int HFILE_BLOCK_SIZE_BYTES = 1024 * 1024;
+  static final int HFILE_BLOCK_SIZE_BYTES = Integer.parseInt(HoodieStorageConfig.HFILE_BLOCK_SIZE.defaultValue());
 
   // Type of the key of an HFile key-value that puts a value.
   private static final byte KEY_TYPE_PUT = 4;
@@ -77,11 +80,12 @@ class HoodieIndexEntrySample {
   }
 
   /**
-   * Compresses the entries, in the given order, or only their keys, in GZ blocks of {@link #HFILE_BLOCK_SIZE_BYTES}
+   * Compresses the entries, in the given order, in GZ blocks of {@link #HFILE_BLOCK_SIZE_BYTES}
    * uncompressed entry bytes, and returns the total compressed size. An entry is laid out as an HFile key-value: the key
-   * and value lengths, then the row length, row, family length, timestamp and type of the key, then the value.
+   * and value lengths, then the row length, row, family length, timestamp and type of the key, then the value and its
+   * MVCC version.
    */
-  static long compressedSize(List<HoodieIndexEntrySample> entries, boolean wholeEntries) {
+  static long compressedSize(List<HoodieIndexEntrySample> entries) {
     ByteArrayOutputStream block = new ByteArrayOutputStream();
     DataOutputStream blockOut = new DataOutputStream(block);
     long compressedBytes = 0;
@@ -91,19 +95,16 @@ class HoodieIndexEntrySample {
         byte[] key = entry.getKey();
         byte[] value = entry.getValue();
         int keyLength = Short.BYTES + key.length + Byte.BYTES + Long.BYTES + Byte.BYTES;
-        if (wholeEntries) {
-          blockOut.writeInt(keyLength);
-          blockOut.writeInt(value.length);
-          blockOut.writeShort(key.length);
-          blockOut.write(key);
-          blockOut.writeByte(0);
-          blockOut.writeLong(0L);
-          blockOut.writeByte(KEY_TYPE_PUT);
-          blockOut.write(value);
-        } else {
-          blockOut.write(key);
-        }
-        blockEntryBytes += Integer.BYTES * 2 + keyLength + value.length;
+        blockOut.writeInt(keyLength);
+        blockOut.writeInt(value.length);
+        blockOut.writeShort(key.length);
+        blockOut.write(key);
+        blockOut.writeByte(0);
+        blockOut.writeLong(Long.MAX_VALUE);
+        blockOut.writeByte(KEY_TYPE_PUT);
+        blockOut.write(value);
+        blockOut.writeByte(0);
+        blockEntryBytes += Integer.BYTES * 2 + keyLength + value.length + Byte.BYTES;
         if (blockEntryBytes >= HFILE_BLOCK_SIZE_BYTES) {
           compressedBytes += gzipSize(block);
           block.reset();

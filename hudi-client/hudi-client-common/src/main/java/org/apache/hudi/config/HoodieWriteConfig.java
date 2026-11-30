@@ -2995,12 +2995,8 @@ public class HoodieWriteConfig extends HoodieConfig {
     return metadataConfig.getRecordIndexGrowthFactor();
   }
 
-  public Option<Integer> getRecordIndexAverageRecordSize() {
-    return metadataConfig.getRecordIndexAverageRecordSize();
-  }
-
-  public float getRecordIndexEntrySizeKeyFactor() {
-    return metadataConfig.getRecordIndexEntrySizeKeyFactor();
+  public Option<Integer> getIndexEntrySizeBytes() {
+    return metadataConfig.getIndexEntrySizeBytes();
   }
 
   public long getRecordIndexMaxFileGroupSizeBytes() {

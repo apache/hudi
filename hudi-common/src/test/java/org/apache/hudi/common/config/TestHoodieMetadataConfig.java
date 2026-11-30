@@ -273,34 +273,26 @@ class TestHoodieMetadataConfig {
   }
 
   @Test
-  void testRecordIndexAverageRecordSize() {
-    assertFalse(HoodieMetadataConfig.newBuilder().build().getRecordIndexAverageRecordSize().isPresent());
-    assertEquals(120, HoodieMetadataConfig.newBuilder().withRecordIndexAverageRecordSize(120).build()
-        .getRecordIndexAverageRecordSize().get());
+  void testIndexEntrySizeBytes() {
+    assertFalse(HoodieMetadataConfig.newBuilder().build().getIndexEntrySizeBytes().isPresent());
+    assertEquals(120, HoodieMetadataConfig.newBuilder().withIndexEntrySizeBytes(120).build().getIndexEntrySizeBytes().get());
+  }
+
+  @Test
+  void testIndexEntrySizeBytesTrimsTheValue() {
+    Properties props = new Properties();
+    props.put(HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key(), " 120 ");
+    assertEquals(120, HoodieMetadataConfig.newBuilder().fromProperties(props).build().getIndexEntrySizeBytes().get());
   }
 
   @ParameterizedTest
   @ValueSource(strings = {"0", "-5", "abc"})
-  void testRecordIndexAverageRecordSizeRejectsInvalidValues(String size) {
+  void testIndexEntrySizeBytesRejectsInvalidValuesWhenRead(String size) {
     Properties props = new Properties();
-    props.put(HoodieMetadataConfig.RECORD_INDEX_AVERAGE_RECORD_SIZE_PROP.key(), size);
-    assertThrows(IllegalArgumentException.class, () -> HoodieMetadataConfig.newBuilder().fromProperties(props).build());
-  }
-
-  @Test
-  void testRecordIndexEntrySizeKeyFactor() {
-    assertEquals(1.3f, HoodieMetadataConfig.newBuilder().build().getRecordIndexEntrySizeKeyFactor());
-    Properties props = new Properties();
-    props.put(HoodieMetadataConfig.RECORD_INDEX_ENTRY_SIZE_KEY_FACTOR_PROP.key(), "1.1");
-    assertEquals(1.1f, HoodieMetadataConfig.newBuilder().fromProperties(props).build().getRecordIndexEntrySizeKeyFactor());
-  }
-
-  @ParameterizedTest
-  @ValueSource(strings = {"0", "-1", "Infinity", "NaN"})
-  void testRecordIndexEntrySizeKeyFactorRejectsNonPositiveValues(String factor) {
-    Properties props = new Properties();
-    props.put(HoodieMetadataConfig.RECORD_INDEX_ENTRY_SIZE_KEY_FACTOR_PROP.key(), factor);
-    assertThrows(IllegalArgumentException.class, () -> HoodieMetadataConfig.newBuilder().fromProperties(props).build());
+    props.put(HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key(), size);
+    // building the config, as readers do, does not check a setting only the index initialization reads
+    HoodieMetadataConfig config = HoodieMetadataConfig.newBuilder().fromProperties(props).build();
+    assertThrows(IllegalArgumentException.class, config::getIndexEntrySizeBytes);
   }
 
   @Test

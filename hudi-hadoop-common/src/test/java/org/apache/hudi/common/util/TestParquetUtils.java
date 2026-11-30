@@ -125,6 +125,16 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
   }
 
   @Test
+  void testReadColumnCompressionCodecs() throws Exception {
+    String filePath = Paths.get(basePath, "codecs.parquet").toUri().toString();
+    writeParquetFile(BloomFilterTypeCode.SIMPLE.name(), filePath, Arrays.asList("a", "b", "c"));
+    HoodieStorage storage = HoodieTestUtils.getStorage(filePath);
+    assertEquals(Collections.singleton("GZIP"),
+        parquetUtils.readColumnCompressionCodecs(storage, new StoragePath(filePath), HoodieRecord.RECORD_KEY_METADATA_FIELD));
+    assertTrue(parquetUtils.readColumnCompressionCodecs(storage, new StoragePath(filePath), "missing_column").isEmpty());
+  }
+
+  @Test
   public void testReadRowKeysFromFileWithoutRecordKeys() throws Exception {
     // a file written outside Hudi has no record key column, so each row is keyed by the relative file path and row position
     List<String> rowKeys = Arrays.asList("a", "b", "c");

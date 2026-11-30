@@ -46,6 +46,7 @@ import javax.annotation.Nonnull;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -387,6 +388,19 @@ public abstract class FileFormatUtils {
                                                                                           StoragePath filePath,
                                                                                           List<String> columnList,
                                                                                           HoodieIndexVersion indexVersion);
+
+  /**
+   * Reads the names of the compression codecs that the chunks of a column are written with, for formats that record a
+   * codec per column.
+   *
+   * @param storage  {@link HoodieStorage} instance.
+   * @param filePath the data file path.
+   * @param column   the column whose codecs to read.
+   * @return the codec names, or an empty set when the format does not record them or the file has no such column.
+   */
+  public Set<String> readColumnCompressionCodecs(HoodieStorage storage, StoragePath filePath, String column) {
+    return Collections.emptySet();
+  }
 
   /**
    * @return The subclass's {@link HoodieFileFormat}.

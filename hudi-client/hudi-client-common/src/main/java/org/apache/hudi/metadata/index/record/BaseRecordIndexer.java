@@ -344,10 +344,11 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
   }
 
   /**
-   * Estimates the file group count from the records the index is initialized with. Entries take the size set by
-   * {@code hoodie.metadata.record.index.average.record.size} when set. Otherwise, when the file group count of the global
-   * record index is not fixed, its entries are sized from the file slices the records are read from; the partitioned
-   * record index, and a fixed file group count, use {@link HoodieTableMetadataUtil#RECORD_INDEX_AVERAGE_RECORD_SIZE} bytes.
+   * Estimates the file group count from the records the index is initialized with, when it is not fixed. Entries take
+   * the size set by {@link HoodieMetadataConfig#INDEX_ENTRY_SIZE_BYTES} when set. Otherwise the entries of the global
+   * record index are sized from the base files of the file slices the records are read from; the partitioned record
+   * index, file ids stored as strings, and an estimate that fails use
+   * {@link HoodieTableMetadataUtil#RECORD_INDEX_AVERAGE_RECORD_SIZE} bytes.
    */
   protected int estimateFileGroupCount(HoodieData<HoodieRecord> records, List<FileSliceAndPartition> fileSlices) {
     boolean partitioned = dataTableWriteConfig.isRecordLevelIndexEnabled();
@@ -355,17 +356,18 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         ? dataTableWriteConfig.getRecordLevelIndexMinFileGroupCount() : dataTableWriteConfig.getGlobalRecordLevelIndexMinFileGroupCount();
     int maxFileGroupCount = partitioned
         ? dataTableWriteConfig.getRecordLevelIndexMaxFileGroupCount() : dataTableWriteConfig.getGlobalRecordLevelIndexMaxFileGroupCount();
-    Option<Integer> configuredRecordSize = dataTableWriteConfig.getRecordIndexAverageRecordSize();
     int averageRecordSize;
-    if (configuredRecordSize.isPresent()) {
-      averageRecordSize = configuredRecordSize.get();
-    } else if (partitioned || (minFileGroupCount == maxFileGroupCount && minFileGroupCount != 0)) {
-      // The partitioned record index keeps the fixed size, and a fixed file group count needs none, so the footers are
-      // read only when the file group count of the global record index is estimated.
+    if (HoodieTableMetadataUtil.isFixedFileGroupCount(minFileGroupCount, maxFileGroupCount)) {
+      // a fixed file group count needs no entry size
       averageRecordSize = RECORD_INDEX_AVERAGE_RECORD_SIZE;
     } else {
-      averageRecordSize = HoodieRecordIndexEntrySizeEstimator.estimateEntrySize(engineContext, dataTableMetaClient, fileSlices,
-          getFileIdEncoding(dataTableMetaClient, dataTableWriteConfig), dataTableWriteConfig.getRecordIndexEntrySizeKeyFactor());
+      Option<Integer> configuredEntrySize = dataTableWriteConfig.getIndexEntrySizeBytes();
+      if (configuredEntrySize.isPresent()) {
+        averageRecordSize = configuredEntrySize.get();
+      } else {
+        // the partitioned record index keeps the fixed size
+        averageRecordSize = partitioned ? RECORD_INDEX_AVERAGE_RECORD_SIZE : estimateEntrySize(fileSlices);
+      }
     }
     Supplier<Long> recordCountSupplier = () -> {
       records.persist("MEMORY_AND_DISK_SER");
@@ -382,6 +384,27 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         dataTableWriteConfig.getRecordIndexGrowthFactor(),
         dataTableWriteConfig.getRecordIndexMaxFileGroupSizeBytes()
     );
+  }
+
+  /**
+   * Estimates the size of a global record index entry from the file slices, falling back to
+   * {@link HoodieTableMetadataUtil#RECORD_INDEX_AVERAGE_RECORD_SIZE} bytes when the estimate fails, as it only sizes the
+   * index and must not fail its initialization.
+   */
+  private int estimateEntrySize(List<FileSliceAndPartition> fileSlices) {
+    try {
+      if (getFileIdEncoding(dataTableMetaClient, dataTableWriteConfig) != HoodieMetadataPayload.RECORD_INDEX_FIELD_FILEID_ENCODING_UUID) {
+        // the estimate allows for file ids stored as UUID bits, which take far fewer bytes than file id strings
+        log.info("Estimating record index entries of table {} at {} bytes, as it stores file ids as strings",
+            dataTableMetaClient.getBasePath(), RECORD_INDEX_AVERAGE_RECORD_SIZE);
+        return RECORD_INDEX_AVERAGE_RECORD_SIZE;
+      }
+      return HoodieRecordIndexEntrySizeEstimator.estimateEntrySize(engineContext, dataTableMetaClient, fileSlices);
+    } catch (Exception e) {
+      log.warn("Failed to estimate the record index entry size of table {}, using {} bytes",
+          dataTableMetaClient.getBasePath(), RECORD_INDEX_AVERAGE_RECORD_SIZE, e);
+      return RECORD_INDEX_AVERAGE_RECORD_SIZE;
+    }
   }
 
   @VisibleForTesting
