@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.parser.{ParseErrorListener, ParseException, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, TimeTravelRelation, UnresolvedWith}
 import org.apache.spark.sql.catalyst.trees.Origin
+import org.apache.spark.sql.internal.{ReadOnlySQLConf, SQLConf}
 import org.apache.spark.sql.types.{DataType, StructType}
 
 import scala.jdk.CollectionConverters._
@@ -44,7 +45,8 @@ class HoodieCommonSqlParser(session: SparkSession, delegate: ParserInterface)
   override def parsePlan(sqlText: String): LogicalPlan = parse(sqlText) { parser =>
     builder.visit(parser.singleStatement()) match {
       case plan: LogicalPlan => plan
-      case _ => convertNativeTimeTravel(sparkExtendedParser.parsePlan(sqlText))
+      case _ => convertNativeTimeTravel(
+        HoodieCommonSqlParser.withLiteralsAsWritten(sqlText)(sparkExtendedParser.parsePlan(sqlText)))
     }
   }
 
@@ -132,6 +134,73 @@ class HoodieCommonSqlParser(session: SparkSession, delegate: ParserInterface)
   }
 
   def parseRoutineParam(sqlText: String): StructType = throw new UnsupportedOperationException()
+}
+
+object HoodieCommonSqlParser {
+
+  /** Shorter statements spend too little time unescaping literals to be worth copying the conf. */
+  private[parser] val LITERALS_AS_WRITTEN_MIN_LENGTH = 1024
+
+  /**
+   * Runs `parse` with `spark.sql.parser.escapedStringLiterals` set for this thread only, when that
+   * cannot change the value of any string literal in `sqlText`.
+   *
+   * Spark unescapes every string literal it parses, trying several regexes at each character. For
+   * a long literal that is most of the parse: a vector search query passes its 1024-float query
+   * vector as one ~20 KB string, and unescaping it takes ~70% of the driver's parse. With the
+   * setting on, Spark keeps the text between the quotes as written instead.
+   *
+   * The two give the same value unless a literal holds a backslash escape or is a raw literal
+   * (`r'...'`, which the setting would keep with its prefix). [[literalsUnescapeToThemselves]]
+   * also rules out what could add either before the text is lexed (`${var}` substitution) or
+   * read differently on another Spark version (doubled quotes). It covers the whole text,
+   * comments and identifiers included, so it can only be too strict.
+   *
+   * The setting is applied to a copy of the conf through [[SQLConf.withExistingConf]], so the
+   * session's conf and other threads are unaffected. A task's read-only conf cannot be copied, so
+   * there the statement is parsed as before.
+   */
+  private[parser] def withLiteralsAsWritten[T](sqlText: String)(parse: => T): T = {
+    val conf = SQLConf.get
+    if (sqlText.length < LITERALS_AS_WRITTEN_MIN_LENGTH || conf.escapedStringLiterals
+      || conf.isInstanceOf[ReadOnlySQLConf] || !literalsUnescapeToThemselves(sqlText)) {
+      parse
+    } else {
+      SQLConf.withExistingConf(literalsAsWritten(conf))(parse)
+    }
+  }
+
+  /**
+   * `conf` with string literals kept as written. Copies the settings map as it is: `SQLConf.clone`
+   * would re-validate every setting and log a warning for each deprecated one, on every query.
+   */
+  private[parser] def literalsAsWritten(conf: SQLConf): SQLConf = {
+    val asWritten = new SQLConf
+    conf.settings.synchronized {
+      asWritten.settings.putAll(conf.settings)
+    }
+    asWritten.settings.put(SQLConf.ESCAPED_STRING_LITERALS.key, "true")
+    asWritten
+  }
+
+  /**
+   * True when `sqlText` has no backslash, no `r` or `R` directly before a quote, no `${` and no
+   * doubled quote (`''` or `""`).
+   */
+  private[parser] def literalsUnescapeToThemselves(sqlText: String): Boolean = {
+    var i = 0
+    var plain = true
+    while (plain && i < sqlText.length) {
+      val c = sqlText.charAt(i)
+      val next = if (i + 1 < sqlText.length) sqlText.charAt(i + 1) else ' '
+      plain = c != '\\' &&
+        !((c == 'r' || c == 'R') && (next == '\'' || next == '"')) &&
+        !(c == '$' && next == '{') &&
+        !((c == '\'' || c == '"') && next == c)
+      i += 1
+    }
+    plain
+  }
 }
 
 /**
