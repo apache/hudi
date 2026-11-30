@@ -28,9 +28,12 @@ import org.apache.hudi.exception.HoodieIOException;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
 /**
@@ -57,6 +60,9 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
   private final int matchColumn;
   private final UnaryOperator<T> logToOutput;
   private final HoodieSchema outputSchema;
+  private final HoodieReadStats readStats;
+  // The deletes a base row took, which the key-based matcher still returns among the leftovers
+  private final Set<BufferedRecord<T>> takenDeletes = Collections.newSetFromMap(new IdentityHashMap<>());
   private final ArrayDeque<B> ready = new ArrayDeque<>();
   private final List<T> pendingRows = new ArrayList<>();
   // The log records no base row took, read one output batch at a time once the base batches are done
@@ -78,7 +84,8 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
                        HoodieSchema baseReadSchema,
                        HoodieSchema logSchema,
                        HoodieSchema outputSchema,
-                       List<String> orderingFieldNames) {
+                       List<String> orderingFieldNames,
+                       HoodieReadStats readStats) {
     this.batchSupport = batchSupport;
     this.baseBatches = baseBatches;
     this.matcher = matcher;
@@ -91,6 +98,7 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
     this.matchColumn = baseReadSchema.getField(matcher.columnName()).get().pos();
     this.logToOutput = recordContext.projectRecord(logSchema, outputSchema);
     this.outputSchema = outputSchema;
+    this.readStats = readStats;
   }
 
   @Override
@@ -123,7 +131,14 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
   }
 
   private void addLogRow(BufferedRecord<T> record) {
-    if (!record.isDelete() && record.getRecord() != null) {
+    if (record.isDelete()) {
+      if (!takenDeletes.contains(record)) {
+        readStats.incrementNumDeletes();
+      }
+      return;
+    }
+    readStats.incrementNumInserts();
+    if (record.getRecord() != null) {
       pendingRows.add(recordContext.seal(outputSchema, logToOutput.apply(record.getRecord())));
       if (pendingRows.size() >= OUTPUT_BATCH_ROWS) {
         flushRows();
@@ -150,6 +165,9 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
     int kept = 0;
     for (int row = 0; row < numRows; row++) {
       BufferedRecord<T> logRecord = matcher.take(batchSupport, batch, matchColumn, row);
+      if (logRecord != null && logRecord.isDelete()) {
+        takenDeletes.add(logRecord);
+      }
       if (logRecord == null || keepsBaseRow(batch, row, logRecord)) {
         if (keep != null) {
           keep[kept] = row;
@@ -193,8 +211,13 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
         return true;
       }
     }
-    if (!result.isDelete() && result.getRecord() != null) {
-      pendingRows.add(recordContext.seal(outputSchema, logToOutput.apply(result.getRecord())));
+    if (result.isDelete()) {
+      readStats.incrementNumDeletes();
+    } else {
+      readStats.incrementNumUpdates();
+      if (result.getRecord() != null) {
+        pendingRows.add(recordContext.seal(outputSchema, logToOutput.apply(result.getRecord())));
+      }
     }
     return false;
   }
@@ -206,6 +229,7 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
     matcher = null;
     leftovers = null;
     leftoversDone = true;
+    takenDeletes.clear();
     ready.clear();
     pendingRows.clear();
   }

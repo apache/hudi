@@ -62,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
@@ -483,6 +484,9 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
         return rowsAsBatches(batchSupport,
             new CloseableMappingIterator<>(new HoodieFileGroupReaderIterator<>(this), BufferedRecord::getRecord));
       }
+      // The matcher holds the log records from here on
+      recordBuffer.close();
+      recordBuffer = null;
 
       HoodieSchema baseReadSchema = baseReadSchema(requestedSchema, matcher.get().columnName(), mergeMode);
       if (earlyBase != null) {
@@ -502,7 +506,7 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
       BufferedRecordMerger<T> merger = BufferedRecordMergerFactory.create(readerContext, mergeMode, false,
           readerContext.getRecordMerger(), logSchema, readerContext.getPayloadClasses(props), props, Option.empty());
       return new BatchMergeIterator<>(new BatchFileGroupMerger<>(batchSupport, baseBatches, matcher.get(), merger, mergeMode,
-          readerContext.getRecordContext(), baseReadSchema, logSchema, requestedSchema, orderingFieldNames), this);
+          readerContext.getRecordContext(), baseReadSchema, logSchema, requestedSchema, orderingFieldNames, readStats), this);
     } catch (IOException | RuntimeException e) {
       // Nothing returned owns the base file or the record buffer yet
       BaseBatchOpener.discard(earlyBase);
@@ -581,6 +585,9 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
 
       @Override
       public B next() {
+        if (!rows.hasNext()) {
+          throw new NoSuchElementException();
+        }
         List<T> batch = new ArrayList<>();
         while (rows.hasNext() && batch.size() < ROWS_PER_BATCH) {
           batch.add(readerContext.getRecordContext().seal(rowSchema, rows.next()));

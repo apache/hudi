@@ -68,7 +68,8 @@ public interface BatchSupport<T, B> {
   Object toEngineKey(String recordKey);
 
   /**
-   * A row of a batch in the read schema layout. It is only valid until the batch advances.
+   * A row of a batch in the read schema layout. It is only valid until the next call of this method on the same batch,
+   * or until the batch advances.
    */
   T getRow(B batch, int row);
 
