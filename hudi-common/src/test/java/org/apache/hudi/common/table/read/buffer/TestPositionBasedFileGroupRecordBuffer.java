@@ -21,6 +21,7 @@ package org.apache.hudi.common.table.read.buffer;
 
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.HoodieMemoryConfig;
+import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -87,6 +88,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -196,8 +198,7 @@ class TestPositionBasedFileGroupRecordBuffer {
     buffer.processDataBlock(dataBlock(null, record("k1", 5), record("k2", 5), record("k3", 5)), Option.empty());
     buffer.processDeleteBlock(deleteBlock(null, "k0", "k2"));
     assertEquals(HoodieFileGroupRecordBuffer.BufferType.KEY_BASED_MERGE, buffer.getBufferType());
-    assertEquals(skip ? new HashSet<>(Arrays.asList(0L, 1L, "k0", "k1", "k2", "k3")) : new HashSet<>(Arrays.asList("k0", "k1", "k2", "k3")),
-        new HashSet<>(buffer.getLogRecords().keySet()));
+    assertEquals(new HashSet<>(Arrays.asList("k0", "k1", "k2", "k3")), new HashSet<>(buffer.getLogRecords().keySet()));
     assertEquals(Arrays.asList("k1:5", "k3:5"), mergeWithBase(buffer, 4));
   }
 
@@ -213,6 +214,24 @@ class TestPositionBasedFileGroupRecordBuffer {
     buffer.processDeleteBlock(deleteBlock(Collections.singletonList(0L), "k0"));
     buffer.processDeleteBlock(deleteBlock(null, "k0"));
     assertEquals(Collections.singletonList("k1:1"), mergeWithBase(buffer, record("k0", 1), record("k0", 1), record("k1", 1)));
+  }
+
+  /**
+   * A fallback to key-based merging reads the record keys of the deletes taken from the header, so a delete by
+   * position removes every base row with the key like the delete read from the block content, and a later record at
+   * a deleted position stays.
+   */
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "true,true"})
+  void testFallbackReadsTheKeysOfSkippedDeletes(boolean skip, boolean spill) throws Exception {
+    PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer =
+        createBuffer(RecordMergeMode.COMMIT_TIME_ORDERING, props(skip, spill), false, Option.empty());
+    buffer.processDeleteBlock(deleteBlock(Arrays.asList(0L, 3L), "k0", "k2"));
+    buffer.processDataBlock(dataBlock(Collections.singletonList(3L), record("k2", 4)), Option.empty());
+    buffer.processDeleteBlock(deleteBlock(Collections.singletonList(1L), "k0"));
+    buffer.processDataBlock(dataBlock(null, record("k1", 5)), Option.empty());
+    assertEquals(Arrays.asList("k1:5", "k2:4"),
+        mergeWithBase(buffer, record("k0", 1), record("k0", 1), record("k1", 1), record("k2", 1), record("k0", 1)));
   }
 
   /**
@@ -312,8 +331,68 @@ class TestPositionBasedFileGroupRecordBuffer {
     verify(loader, never()).getRecordBuffer(any(), any(), any(), any(), any(), any(), any(), any(), any());
   }
 
+  /**
+   * A reader configured to skip merging is rejected before it reads a log file.
+   */
+  @Test
+  void testFileGroupReaderRejectsLogRecordsWhenMergingIsSkipped() throws Exception {
+    HoodieTableConfig tableConfig = tableConfig(RecordMergeMode.COMMIT_TIME_ORDERING);
+    HoodieFileGroupRecordBuffer<IndexedRecord> unmerged = mock(HoodieFileGroupRecordBuffer.class);
+    when(unmerged.getBufferType()).thenReturn(HoodieFileGroupRecordBuffer.BufferType.UNMERGED);
+    FileGroupRecordBufferLoader<IndexedRecord> loader = mock(FileGroupRecordBufferLoader.class);
+    when(loader.getRecordBuffer(any(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(Pair.of(unmerged, Collections.emptyList()));
+    TypedProperties props = props(false, false);
+    props.setProperty(HoodieReaderConfig.MERGE_TYPE.key(), HoodieReaderConfig.REALTIME_SKIP_MERGE);
+    try (HoodieFileGroupReader<IndexedRecord> reader = fileGroupReader(readerContext(tableConfig), tableConfig, loader, false, props)) {
+      IllegalArgumentException e = assertThrows(IllegalArgumentException.class, reader::getLogRecordsByPositionOrKey);
+      assertEquals("Log records are not returned when merging is skipped", e.getMessage());
+    }
+    verify(loader, never()).getRecordBuffer(any(), any(), any(), any(), any(), any(), any(), any(), any());
+  }
+
+  /**
+   * The log records returned on their own carry the record keys of deletes by position, so the delete block content
+   * is read even when the property is set.
+   */
+  @Test
+  void testLogRecordsOnlyReadTheKeysOfDeletes() throws Exception {
+    HoodieTableConfig tableConfig = tableConfig(RecordMergeMode.COMMIT_TIME_ORDERING);
+    HoodieReaderContext<IndexedRecord> readerContext = spy(new HoodieAvroReaderContext(
+        mock(StorageConfiguration.class), tableConfig, Option.empty(), Option.empty()));
+    doReturn(ClosableIterator.wrap(Collections.emptyIterator()))
+        .when(readerContext).getFileRecordIterator(any(StoragePath.class), anyLong(), anyLong(), any(), any(), any());
+    HoodieDeleteBlock deleteBlock = deleteBlock(Collections.singletonList(2L), "k2");
+    FileGroupRecordBufferLoader<IndexedRecord> loader = (context, storage, split, orderingFields, tableState, props,
+                                                         readerParameters, readStats, callback) -> {
+      PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer = new PositionBasedFileGroupRecordBuffer<>(
+          context, context.getMergeMode(), Option.empty(), split.getBaseFileOption().get().getCommitTime(), props, orderingFields,
+          UpdateProcessor.create(readStats, context, readerParameters.isEmitDeletes(), callback, props));
+      try {
+        buffer.processDataBlock(dataBlock(Collections.singletonList(1L), record("k1", 2)), Option.empty());
+        buffer.processDeleteBlock(deleteBlock);
+      } catch (IOException e) {
+        throw new HoodieException(e);
+      }
+      return Pair.of(buffer, Collections.singletonList("002"));
+    };
+    List<String> keys = new ArrayList<>();
+    try (HoodieFileGroupReader<IndexedRecord> reader = fileGroupReader(readerContext, tableConfig, loader, false);
+         ClosableIterator<BufferedRecord<IndexedRecord>> records = reader.getLogRecordsOnly()) {
+      records.forEachRemaining(record -> keys.add(record.getRecordKey() + (record.isDelete() ? ":deleted" : "")));
+    }
+    Collections.sort(keys);
+    assertEquals(Arrays.asList("k1", "k2:deleted"), keys);
+    verify(deleteBlock).getRecordsToDelete(any(HoodieReaderContext.class));
+  }
+
   private HoodieFileGroupReader<IndexedRecord> fileGroupReader(HoodieReaderContext<IndexedRecord> readerContext, HoodieTableConfig tableConfig,
                                                                FileGroupRecordBufferLoader<IndexedRecord> loader, boolean sortOutput) {
+    return fileGroupReader(readerContext, tableConfig, loader, sortOutput, props(true, false));
+  }
+
+  private HoodieFileGroupReader<IndexedRecord> fileGroupReader(HoodieReaderContext<IndexedRecord> readerContext, HoodieTableConfig tableConfig,
+                                                               FileGroupRecordBufferLoader<IndexedRecord> loader, boolean sortOutput,
+                                                               TypedProperties props) {
     String tablePath = tempDir.toUri().toString();
     return HoodieFileGroupReader.<IndexedRecord>builder()
         .withReaderContext(readerContext)
@@ -322,7 +401,7 @@ class TestPositionBasedFileGroupRecordBuffer {
         .withLatestCommitTime("002")
         .withDataSchema(SCHEMA)
         .withRequestedSchema(SCHEMA)
-        .withProps(props(true, false))
+        .withProps(props)
         .withBaseFileOption(Option.of(new HoodieBaseFile(tablePath + "/f1_1-0-1_001.parquet")))
         .withLogFiles(Stream.of(new HoodieLogFile(new StoragePath(tablePath + "/.f1_001.log.1_1-0-1"))))
         .withPartitionPath("")

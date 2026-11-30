@@ -68,12 +68,15 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
 
   /**
    * Reader property: under commit-time ordering, take a delete block's positions from its header without reading
-   * its content. The deletes then carry no record key, so it is ignored when the reader emits deletes or reports
-   * updates to a callback, which need those keys.
+   * its content. The deletes then carry no record key until a fallback to key-based merging reads the content, so
+   * it is ignored when the reader emits deletes, reports updates to a callback or returns the records of
+   * {@code HoodieFileGroupReader#getLogRecordsOnly}, which need those keys.
    */
   public static final String SKIP_DELETE_BLOCK_CONTENT = "hoodie.merge.record.positions.skip.delete.content";
   protected final String baseFileInstantTime;
   private final boolean skipDeleteBlockContent;
+  // Delete blocks whose positions were taken from the header, read for their record keys on a fallback to key-based merging
+  private final List<HoodieDeleteBlock> skippedDeleteBlocks = new ArrayList<>();
   private long nextRecordPosition = 0L;
   private boolean needToDoHybridStrategy = false;
 
@@ -183,8 +186,26 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
     }
   }
 
-  private void fallbackToKeyBasedBuffer() {
+  private void fallbackToKeyBasedBuffer() throws IOException {
     readerContext.setShouldMergeUseRecordPosition(false);
+    // Give the deletes taken from a header the record keys from the block content, newest block first, so they
+    // fall back like the deletes read from the content
+    for (int i = skippedDeleteBlocks.size() - 1; i >= 0; i--) {
+      HoodieDeleteBlock deleteBlock = skippedDeleteBlocks.get(i);
+      List<Long> recordPositions = deleteBlock.getRecordPositionList();
+      List<BufferedRecord<T>> deleteRecords = deleteBlock.getRecordsToDelete(readerContext);
+      if (deleteRecords.size() != recordPositions.size()) {
+        throw new HoodieException(String.format(
+            "Delete block yields %d records but its header has %d record positions.", deleteRecords.size(), recordPositions.size()));
+      }
+      for (int j = 0; j < recordPositions.size(); j++) {
+        BufferedRecord<T> entry = records.get(recordPositions.get(j));
+        if (entry != null && entry.isDelete() && entry.getRecordKey() == null) {
+          records.put(recordPositions.get(j), deleteRecords.get(j));
+        }
+      }
+    }
+    skippedDeleteBlocks.clear();
     //need to make a copy of the keys to avoid concurrent modification exception
     ArrayList<Serializable> positions = new ArrayList<>(records.keySet());
     for (Serializable position : positions) {
@@ -220,11 +241,12 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
 
     if (skipDeleteBlockContent) {
       // Under commit-time ordering a delete at a position supersedes everything before it, so the positions in the
-      // header are all the merge needs. The deletes carry no record key, so a later fallback to key-based merging
-      // keeps them as position deletes.
+      // header are all the merge needs. The deletes carry no record key until a later fallback to key-based merging
+      // reads the block content.
       for (Long recordPosition : recordPositions) {
         records.put(recordPosition, BufferedRecords.createDelete(null, OrderingValues.getDefault()));
       }
+      skippedDeleteBlocks.add(deleteBlock);
       return;
     }
 
