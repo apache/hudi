@@ -112,6 +112,7 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
     if (query == null || query.length == 0) {
       return Collections.emptyList();
     }
+    query = normalize(query);
     double queryNorm = norm(query);
 
     int heapSize = Math.min(topK, rows.length);
@@ -198,6 +199,11 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
               }
               loadedRows.add(values);
               double[] vector = toVector(copied);
+              if (vector != null) {
+                // Scaling by the largest absolute component keeps the dot product finite for
+                // valid DOUBLE vectors near Double.MAX_VALUE.
+                vector = normalize(vector);
+              }
               loadedVectors.add(vector);
               loadedNorms.add(vector == null ? 0.0d : norm(vector));
             }
@@ -260,6 +266,21 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
       sum += value * value;
     }
     return Math.sqrt(sum);
+  }
+
+  private static double[] normalize(double[] vector) {
+    double scale = 0.0d;
+    for (double value : vector) {
+      scale = Math.max(scale, Math.abs(value));
+    }
+    if (scale == 0.0d) {
+      return vector;
+    }
+    double[] normalized = new double[vector.length];
+    for (int i = 0; i < vector.length; i++) {
+      normalized[i] = vector[i] / scale;
+    }
+    return normalized;
   }
 
   private static double cosine(double[] left, double leftNorm, double[] right, double rightNorm) {

@@ -41,10 +41,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -78,18 +82,28 @@ class ITTestHoodieVectorSearchSQL {
     org.apache.flink.configuration.Configuration conf =
         TestConfigurations.getDefaultConf(path, TABLE_DATA_TYPE);
     conf.set(FlinkOptions.TABLE_TYPE, tableType);
+    if ("MERGE_ON_READ".equals(tableType)) {
+      // Keep the update and delete in the log files so the search has to merge them.
+      conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
+      conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    }
     TestData.writeData(
         Arrays.asList(
-            row(RowKind.INSERT, "id1", 1L, 1, 1.0f, 0.0f),
+            row(RowKind.INSERT, "id1", 1L, 1, 0.0f, 1.0f),
             row(RowKind.INSERT, "id2", 1L, 2, 0.0f, 1.0f),
             row(RowKind.INSERT, "id3", 1L, 3, 0.9f, 0.1f)),
         conf);
     TestData.writeData(
         Arrays.asList(
             row(RowKind.UPDATE_BEFORE, "id2", 2L, 2, 0.0f, 1.0f),
-            row(RowKind.UPDATE_AFTER, "id2", 3L, 2, 0.99f, 0.01f),
+            row(RowKind.UPDATE_AFTER, "id2", 3L, 2, 1.0f, 0.0f),
             row(RowKind.DELETE, "id3", 4L, 3, 0.9f, 0.1f)),
         conf);
+    if ("MERGE_ON_READ".equals(tableType)) {
+      assertTrue(
+          hasLogFiles(new File(tempFile, "par1")),
+          "expected MoR log files before compaction");
+    }
 
     TableEnvironment tableEnv = TestTableEnvs.getBatchTableEnv();
     tableEnv.executeSql(
@@ -126,18 +140,19 @@ class ITTestHoodieVectorSearchSQL {
     Set<Integer> ids = new HashSet<>();
     rows.forEach(row -> ids.add((Integer) row.getField(0)));
     assertEquals(new HashSet<>(Arrays.asList(1, 2)), ids);
-    Row first =
-        rows.stream()
-            .filter(row -> Integer.valueOf(1).equals(row.getField(0)))
-            .findFirst()
-            .orElseThrow(() -> new AssertionError("row 1 is missing"));
     Row updated =
         rows.stream()
             .filter(row -> Integer.valueOf(2).equals(row.getField(0)))
             .findFirst()
             .orElseThrow(() -> new AssertionError("row 2 is missing"));
-    assertTrue((double) first.getField(1) > (double) updated.getField(1));
+    Row remaining =
+        rows.stream()
+            .filter(row -> Integer.valueOf(1).equals(row.getField(0)))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("row 1 is missing"));
+    assertTrue((double) updated.getField(1) > (double) remaining.getField(1));
     assertTrue((double) updated.getField(1) > 0.9d);
+    assertTrue((double) remaining.getField(1) < 0.1d);
   }
 
   private static boolean vectorSearchApiAvailable() {
@@ -146,6 +161,15 @@ class ITTestHoodieVectorSearchSQL {
       return true;
     } catch (ClassNotFoundException e) {
       return false;
+    }
+  }
+
+  private static boolean hasLogFiles(File partitionDir) throws IOException {
+    if (!partitionDir.isDirectory()) {
+      return false;
+    }
+    try (Stream<Path> paths = Files.walk(partitionDir.toPath())) {
+      return paths.anyMatch(path -> path.getFileName().toString().contains(".log."));
     }
   }
 

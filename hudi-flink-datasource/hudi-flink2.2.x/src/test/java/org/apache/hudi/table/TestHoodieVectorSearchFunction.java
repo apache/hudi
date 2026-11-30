@@ -22,6 +22,7 @@ import org.apache.hudi.adapter.CollectionInputFormatAdapter;
 
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.io.GenericInputSplit;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
@@ -30,6 +31,7 @@ import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -141,6 +143,49 @@ class TestHoodieVectorSearchFunction {
   }
 
   @Test
+  void testLargeFiniteDoubleVectorsStayFinite() throws Exception {
+    HoodieVectorSearchFunction function =
+        function(
+            DOUBLE_ROW_TYPE,
+            doubleRow(1, Double.MAX_VALUE, Double.MAX_VALUE),
+            doubleRow(2, Double.MAX_VALUE, 0.0d));
+    function.open(null);
+
+    List<RowData> results =
+        new ArrayList<>(
+            function.vectorSearch(2, doubleQuery(Double.MAX_VALUE, 0.0d)));
+
+    assertEquals(2, results.size());
+    assertEquals(2, results.get(0).getInt(0));
+    assertEquals(1, results.get(1).getInt(0));
+    assertTrue(Double.isFinite(results.get(0).getDouble(2)));
+    assertTrue(Double.isFinite(results.get(1).getDouble(2)));
+    assertEquals(1.0d, results.get(0).getDouble(2), 1e-9);
+  }
+
+  @Test
+  void testSnapshotLoadedOnceAndReusedForQueries() throws Exception {
+    CountingInputFormat input =
+        new CountingInputFormat(
+            Arrays.asList(row(1, 1.0f, 0.0f), row(2, 0.0f, 1.0f)));
+    HoodieVectorSearchFunction function =
+        new HoodieVectorSearchFunction(
+            () -> input, new Configuration(), TABLE_ROW_TYPE, SEARCH_COLUMN_INDEX);
+    function.open(null);
+
+    List<RowData> first =
+        new ArrayList<>(function.vectorSearch(1, query(1.0f, 0.0f)));
+    List<RowData> second =
+        new ArrayList<>(function.vectorSearch(1, query(0.0f, 1.0f)));
+
+    assertEquals(1, input.splitCalls);
+    assertEquals(1, input.openCalls);
+    assertEquals(1, input.closeCalls);
+    assertEquals(1, first.get(0).getInt(0));
+    assertEquals(2, second.get(0).getInt(0));
+  }
+
+  @Test
   void testNullVectorsAreSkipped() throws Exception {
     HoodieVectorSearchFunction function =
         function(row(1, 1.0f, 0.0f), nullRow(2), row(3, 0.0f, 1.0f));
@@ -172,6 +217,35 @@ class TestHoodieVectorSearchFunction {
 
     assertThrows(
         IllegalArgumentException.class, () -> function.vectorSearch(2, query(1.0f, 0.0f, 0.0f)));
+  }
+
+  private static final class CountingInputFormat
+      extends CollectionInputFormatAdapter<RowData> {
+    private int splitCalls;
+    private int openCalls;
+    private int closeCalls;
+
+    private CountingInputFormat(Collection<RowData> data) {
+      super(data, InternalSerializers.create(TABLE_ROW_TYPE));
+    }
+
+    @Override
+    public GenericInputSplit[] createInputSplits(int minNumSplits) throws IOException {
+      splitCalls++;
+      return super.createInputSplits(minNumSplits);
+    }
+
+    @Override
+    public void open(GenericInputSplit split) throws IOException {
+      openCalls++;
+      super.open(split);
+    }
+
+    @Override
+    public void close() throws IOException {
+      closeCalls++;
+      super.close();
+    }
   }
 
   private static HoodieVectorSearchFunction function(RowData... rows) {
