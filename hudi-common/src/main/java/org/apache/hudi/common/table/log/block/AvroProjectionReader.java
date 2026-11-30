@@ -24,13 +24,18 @@ import org.apache.hudi.common.util.Option;
 import org.apache.avro.AvroTypeException;
 import org.apache.avro.LogicalType;
 import org.apache.avro.Schema;
+import org.apache.avro.SystemLimitException;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumReader;
 import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.avro.io.Decoder;
+import org.apache.avro.specific.SpecificData;
 
 import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,7 +43,8 @@ import java.util.Map;
 /**
  * Reads records written in a writer schema as records of a reader schema that keeps a subset of the writer's fields,
  * each with the writer's own field schema. The fields the reader drops are skipped by a plan compiled once from the
- * writer schema, without the per-field {@code GenericDatumReader.skip} calls of Avro's resolving reader. The records
+ * writer schema, without the per-field {@code GenericDatumReader.skip} calls of Avro's resolving reader, except for
+ * arrays and maps when Avro's fast reader would skip them with collection limits (Avro 1.12.2 and later). The records
  * read are equal to the ones {@code new GenericDatumReader<>(writerSchema, readerSchema, data)} reads.
  */
 final class AvroProjectionReader {
@@ -50,6 +56,10 @@ final class AvroProjectionReader {
   private interface FieldReader {
     Object read(Decoder decoder) throws IOException;
   }
+
+  // Avro 1.12.2 and later bound the collection elements of zero encoded size across a datum within this scope; null before
+  private static final MethodHandle BEGIN_COLLECTION_ALLOCATION_SCOPE = scopeMethod("beginCollectionAllocationScope");
+  private static final MethodHandle END_COLLECTION_ALLOCATION_SCOPE = scopeMethod("endCollectionAllocationScope");
 
   private final GenericData data;
   private final Schema readerSchema;
@@ -90,10 +100,12 @@ final class AvroProjectionReader {
     Map<Schema, Boolean> visiting = new IdentityHashMap<>();
     visiting.put(writerSchema, Boolean.TRUE);
     Map<Schema, FieldReader> recordSkippers = new IdentityHashMap<>();
+    // The fast reader of Avro 1.12.2 and later skips dropped fields with GenericDatumReader.skip, which bounds collections
+    boolean avroSkipsCollections = BEGIN_COLLECTION_ALLOCATION_SCOPE != null && data.isFastReaderEnabled();
     for (int i = 0; i < fields.size(); i++) {
       Schema.Field readerField = readerSchema.getField(fields.get(i).name());
       if (readerField == null) {
-        writerFields[i] = skipper(fields.get(i).schema(), visiting, recordSkippers);
+        writerFields[i] = skipper(fields.get(i).schema(), visiting, recordSkippers, avroSkipsCollections);
         if (writerFields[i] == null) {
           return Option.empty();
         }
@@ -107,6 +119,18 @@ final class AvroProjectionReader {
   }
 
   IndexedRecord read(Decoder decoder) throws IOException {
+    if (BEGIN_COLLECTION_ALLOCATION_SCOPE == null || END_COLLECTION_ALLOCATION_SCOPE == null) {
+      return readFields(decoder);
+    }
+    invokeScopeMethod(BEGIN_COLLECTION_ALLOCATION_SCOPE);
+    try {
+      return readFields(decoder);
+    } finally {
+      invokeScopeMethod(END_COLLECTION_ALLOCATION_SCOPE);
+    }
+  }
+
+  private IndexedRecord readFields(Decoder decoder) throws IOException {
     IndexedRecord record = (IndexedRecord) data.newRecord(null, readerSchema);
     for (int i = 0; i < writerFields.length; i++) {
       Object value = writerFields[i].read(decoder);
@@ -117,9 +141,28 @@ final class AvroProjectionReader {
     return record;
   }
 
+  private static MethodHandle scopeMethod(String name) {
+    try {
+      return MethodHandles.publicLookup().findStatic(SystemLimitException.class, name, MethodType.methodType(void.class));
+    } catch (NoSuchMethodException | IllegalAccessException e) {
+      return null;
+    }
+  }
+
+  private static void invokeScopeMethod(MethodHandle scopeMethod) {
+    try {
+      scopeMethod.invokeExact();
+    } catch (RuntimeException | Error e) {
+      throw e;
+    } catch (Throwable e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   /**
    * Reads a kept value as {@code GenericDatumReader} does. Values with a logical type conversion registered in the
-   * model, strings of a non-default string type, records, arrays and maps are read by Avro's reader itself.
+   * model, strings of a non-default string type or with a {@code java-class}, records, arrays and maps are read by
+   * Avro's reader itself.
    */
   private static FieldReader reader(Schema schema, GenericData data) {
     LogicalType logicalType = schema.getLogicalType();
@@ -143,6 +186,9 @@ final class AvroProjectionReader {
       case DOUBLE:
         return Decoder::readDouble;
       case STRING: {
+        if (schema.getProp(SpecificData.CLASS_PROP) != null) {
+          return avroReader(schema, data);
+        }
         String stringType = schema.getProp(GenericData.STRING_PROP);
         if (stringType == null) {
           return decoder -> decoder.readString(null);
@@ -185,7 +231,8 @@ final class AvroProjectionReader {
    * Skips a dropped value as {@code GenericDatumReader.skip} does; null for a recursive schema. The skipper of each
    * record schema is built once and reused, so a record type referenced from many places does not multiply the plan.
    */
-  private static FieldReader skipper(Schema schema, Map<Schema, Boolean> visiting, Map<Schema, FieldReader> recordSkippers) {
+  private static FieldReader skipper(Schema schema, Map<Schema, Boolean> visiting, Map<Schema, FieldReader> recordSkippers,
+                                     boolean avroSkipsCollections) {
     switch (schema.getType()) {
       case NULL:
         return decoder -> {
@@ -248,7 +295,7 @@ final class AvroProjectionReader {
         List<Schema> types = schema.getTypes();
         FieldReader[] branches = new FieldReader[types.size()];
         for (int i = 0; i < branches.length; i++) {
-          branches[i] = skipper(types.get(i), visiting, recordSkippers);
+          branches[i] = skipper(types.get(i), visiting, recordSkippers, avroSkipsCollections);
           if (branches[i] == null) {
             return null;
           }
@@ -266,7 +313,7 @@ final class AvroProjectionReader {
         List<Schema.Field> fields = schema.getFields();
         FieldReader[] skippers = new FieldReader[fields.size()];
         for (int i = 0; i < skippers.length; i++) {
-          skippers[i] = skipper(fields.get(i).schema(), visiting, recordSkippers);
+          skippers[i] = skipper(fields.get(i).schema(), visiting, recordSkippers, avroSkipsCollections);
           if (skippers[i] == null) {
             return null;
           }
@@ -282,9 +329,12 @@ final class AvroProjectionReader {
         return recordSkipper;
       }
       case ARRAY: {
-        FieldReader element = skipper(schema.getElementType(), visiting, recordSkippers);
+        FieldReader element = skipper(schema.getElementType(), visiting, recordSkippers, avroSkipsCollections);
         if (element == null) {
           return null;
+        }
+        if (avroSkipsCollections) {
+          return avroSkipper(schema);
         }
         return decoder -> {
           // skipArray skips any block written with its byte size whole and returns the item count of the next block, 0 at the end
@@ -297,9 +347,12 @@ final class AvroProjectionReader {
         };
       }
       case MAP: {
-        FieldReader value = skipper(schema.getValueType(), visiting, recordSkippers);
+        FieldReader value = skipper(schema.getValueType(), visiting, recordSkippers, avroSkipsCollections);
         if (value == null) {
           return null;
+        }
+        if (avroSkipsCollections) {
+          return avroSkipper(schema);
         }
         return decoder -> {
           for (long entries = decoder.skipMap(); entries != 0; entries = decoder.skipMap()) {
@@ -314,5 +367,12 @@ final class AvroProjectionReader {
       default:
         return null;
     }
+  }
+
+  private static FieldReader avroSkipper(Schema schema) {
+    return decoder -> {
+      GenericDatumReader.skip(schema, decoder);
+      return null;
+    };
   }
 }

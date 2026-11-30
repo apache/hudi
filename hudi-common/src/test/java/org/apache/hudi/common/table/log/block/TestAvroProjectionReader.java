@@ -22,6 +22,7 @@ package org.apache.hudi.common.table.log.block;
 import org.apache.avro.AvroTypeException;
 import org.apache.avro.Conversions;
 import org.apache.avro.Schema;
+import org.apache.avro.SystemLimitException;
 import org.apache.avro.data.TimeConversions;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumReader;
@@ -29,13 +30,16 @@ import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.avro.io.BinaryDecoder;
+import org.apache.avro.io.BinaryEncoder;
 import org.apache.avro.io.DecoderFactory;
 import org.apache.avro.io.Encoder;
 import org.apache.avro.io.EncoderFactory;
+import org.apache.avro.specific.SpecificData;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -187,6 +191,95 @@ class TestAvroProjectionReader {
     assertReadsLikeAvro(writerSchema, project(writerSchema, "row", "key", "c_last"), GenericData.get(), encode(writerSchema, records, false));
   }
 
+  /**
+   * Strings naming a class in {@code java-class}, which Avro's fast reader instantiates in the specific data model.
+   */
+  @Test
+  void testKeptStringsWithJavaClassReadTheRecordsOfAvrosResolvingReader() throws IOException {
+    Schema writerSchema = parseRow("{\"name\": \"key\", \"type\": \"string\"}, "
+        + "{\"name\": \"c_class\", \"type\": {\"type\": \"string\", \"avro.java.string\": \"String\", \"java-class\": \"java.math.BigDecimal\"}}, "
+        + "{\"name\": \"c_class_union\", \"type\": [\"null\", {\"type\": \"string\", \"avro.java.string\": \"String\", \"java-class\": \"java.math.BigDecimal\"}]}, "
+        + "{\"name\": \"c_class_utf8\", \"type\": {\"type\": \"string\", \"java-class\": \"java.math.BigDecimal\"}}, "
+        + "{\"name\": \"c_last\", \"type\": \"long\"}");
+    List<GenericRecord> records = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      GenericData.Record record = new GenericData.Record(writerSchema);
+      record.put("key", "key" + i);
+      record.put("c_class", i + ".5");
+      record.put("c_class_union", i % 2 == 0 ? null : "-" + i + ".25");
+      record.put("c_class_utf8", "1" + i);
+      record.put("c_last", (long) i);
+      records.add(record);
+    }
+    for (GenericData data : Arrays.asList(GenericData.get(), SpecificData.get())) {
+      assertReadsLikeAvro(writerSchema, project(writerSchema, "row", "c_class", "c_class_union"), data, encode(writerSchema, records, false));
+      // Avro 1.12.1 fails to read a Utf8 string as its class
+      assertReadsOrFailsLikeAvro(writerSchema, project(writerSchema, "row", "c_class_utf8"), data, encode(writerSchema, records, false));
+    }
+  }
+
+  /**
+   * Dropped and kept collections in several blocks and fields, read under small Avro collection limits: the reader
+   * fails, or reads the same record, as Avro's resolving reader does with the Avro version on the classpath.
+   */
+  @Test
+  void testCollectionsUnderAvroLimitsReadOrFailLikeAvrosResolvingReader() throws Exception {
+    Schema writerSchema = parseRow("{\"name\": \"key\", \"type\": \"long\"}, "
+        + "{\"name\": \"c_longs\", \"type\": {\"type\": \"array\", \"items\": \"long\"}}, "
+        + "{\"name\": \"c_map\", \"type\": {\"type\": \"map\", \"values\": \"long\"}}, "
+        + "{\"name\": \"c_nulls\", \"type\": {\"type\": \"array\", \"items\": \"null\"}}, "
+        + "{\"name\": \"c_nulls_2\", \"type\": {\"type\": \"array\", \"items\": \"null\"}}, "
+        + "{\"name\": \"c_last\", \"type\": \"long\"}");
+    // Block item counts of c_longs, c_map, c_nulls and c_nulls_2, each block under the limit of 10
+    List<byte[]> encoded = Arrays.asList(
+        encodeBlocks(new long[] {4, 4}, new long[] {4, 4}, new long[] {4}, new long[] {4}),
+        encodeBlocks(new long[] {4, 4, 4}, new long[] {}, new long[] {}, new long[] {}),
+        encodeBlocks(new long[] {}, new long[] {4, 4, 4}, new long[] {}, new long[] {}),
+        encodeBlocks(new long[] {}, new long[] {}, new long[] {6, 6}, new long[] {}),
+        encodeBlocks(new long[] {}, new long[] {}, new long[] {6}, new long[] {6}),
+        encodeBlocks(new long[] {6}, new long[] {6}, new long[] {}, new long[] {}));
+    List<Schema> projections = Arrays.asList(
+        project(writerSchema, "row", "key", "c_last"),
+        project(writerSchema, "row", "key", "c_nulls_2"),
+        project(writerSchema, "row", "c_longs", "c_last"));
+    Method resetLimits = SystemLimitException.class.getDeclaredMethod("resetLimits");
+    resetLimits.setAccessible(true);
+    String[] limits = {"org.apache.avro.limits.collectionItems.maxLength", "org.apache.avro.limits.collectionItems.maxAllocation"};
+    String[] previous = new String[limits.length];
+    GenericData slowReader = new GenericData();
+    slowReader.setFastReaderEnabled(false);
+    List<GenericData> models = Arrays.asList(GenericData.get(), slowReader);
+    int[][] failures = new int[models.size()][projections.size()];
+    try {
+      for (int i = 0; i < limits.length; i++) {
+        previous[i] = System.setProperty(limits[i], "10");
+      }
+      resetLimits.invoke(null);
+      for (int m = 0; m < models.size(); m++) {
+        for (int i = 0; i < projections.size(); i++) {
+          failures[m][i] = assertReadsOrFailsLikeAvro(writerSchema, projections.get(i), models.get(m), encoded);
+        }
+      }
+    } finally {
+      for (int i = 0; i < limits.length; i++) {
+        if (previous[i] == null) {
+          System.clearProperty(limits[i]);
+        } else {
+          System.setProperty(limits[i], previous[i]);
+        }
+      }
+      resetLimits.invoke(null);
+    }
+    // The fast reader of Avro 1.12.2 and later bounds the items of a skipped collection, and zero-byte elements across a datum
+    boolean boundedSkips = Arrays.stream(SystemLimitException.class.getMethods()).anyMatch(m -> m.getName().equals("beginCollectionAllocationScope"));
+    for (int m = 0; m < models.size(); m++) {
+      for (int failed : failures[m]) {
+        assertTrue(failed < encoded.size(), "some records are read");
+      }
+      assertEquals(boundedSkips && models.get(m).isFastReaderEnabled() ? 4 : 0, failures[m][0], "records over the limits whose collections are all dropped");
+    }
+  }
+
   @Test
   void testSchemaResolutionKeepsTheResolvingReader() {
     // Every field kept: nothing to skip
@@ -221,11 +314,26 @@ class TestAvroProjectionReader {
   }
 
   private static void assertReadsLikeAvro(Schema writerSchema, Schema readerSchema, GenericData data, List<byte[]> encoded) throws IOException {
+    assertEquals(0, assertReadsOrFailsLikeAvro(writerSchema, readerSchema, data, encoded), "records Avro fails to read");
+  }
+
+  /**
+   * Returns the number of records that both readers fail to read, with the same exception class.
+   */
+  private static int assertReadsOrFailsLikeAvro(Schema writerSchema, Schema readerSchema, GenericData data, List<byte[]> encoded)
+      throws IOException {
+    int failures = 0;
     AvroProjectionReader projectionReader = AvroProjectionReader.create(writerSchema, readerSchema, data).get();
     GenericDatumReader<IndexedRecord> stockReader = new GenericDatumReader<>(writerSchema, readerSchema, data);
     for (byte[] bytes : encoded) {
-      IndexedRecord expected = stockReader.read(null, DecoderFactory.get().binaryDecoder(bytes, null));
+      Object expectedOrFailure = readOrFailure(() -> stockReader.read(null, DecoderFactory.get().binaryDecoder(bytes, null)));
       BinaryDecoder decoder = DecoderFactory.get().binaryDecoder(bytes, null);
+      if (expectedOrFailure instanceof Exception) {
+        assertEquals(expectedOrFailure.getClass(), assertThrows(Exception.class, () -> projectionReader.read(decoder)).getClass());
+        failures++;
+        continue;
+      }
+      IndexedRecord expected = (IndexedRecord) expectedOrFailure;
       IndexedRecord actual = projectionReader.read(decoder);
       assertTrue(decoder.isEnd(), "the whole record is consumed");
       assertEquals(readerSchema, actual.getSchema());
@@ -236,6 +344,53 @@ class TestAvroProjectionReader {
         assertEquals(expectedValue == null ? null : expectedValue.getClass(), actualValue == null ? null : actualValue.getClass(), field.name());
       }
     }
+    return failures;
+  }
+
+  private interface RecordRead {
+    IndexedRecord read() throws IOException;
+  }
+
+  private static Object readOrFailure(RecordRead read) {
+    try {
+      return read.read();
+    } catch (Exception e) {
+      return e;
+    }
+  }
+
+  /**
+   * A record of the limits test schema with each collection written in blocks of the given item counts.
+   */
+  private static byte[] encodeBlocks(long[] longs, long[] map, long[] nulls, long[] nulls2) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    BinaryEncoder encoder = EncoderFactory.get().binaryEncoder(out, null);
+    encoder.writeLong(1);
+    for (long items : longs) {
+      encoder.writeLong(items);
+      for (long item = 0; item < items; item++) {
+        encoder.writeLong(item);
+      }
+    }
+    encoder.writeLong(0);
+    int key = 0;
+    for (long entries : map) {
+      encoder.writeLong(entries);
+      for (long entry = 0; entry < entries; entry++) {
+        encoder.writeString("k" + key++);
+        encoder.writeLong(entry);
+      }
+    }
+    encoder.writeLong(0);
+    for (long[] blocks : new long[][] {nulls, nulls2}) {
+      for (long items : blocks) {
+        encoder.writeLong(items);
+      }
+      encoder.writeLong(0);
+    }
+    encoder.writeLong(2);
+    encoder.flush();
+    return out.toByteArray();
   }
 
   private static Schema parseRow(String fields) {
