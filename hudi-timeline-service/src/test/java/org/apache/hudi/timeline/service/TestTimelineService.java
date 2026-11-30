@@ -35,14 +35,18 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.ServerSocket;
+import java.net.URL;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.mock;
 
 class TestTimelineService {
@@ -138,6 +142,41 @@ class TestTimelineService {
       } finally {
         server.stop(0);
       }
+    }
+  }
+
+  /**
+   * A request for the root page of the service that reaches it while the listener at the advertised host answers the
+   * probe, here one the listener itself sends to the IPv6 loopback address, is not the answer to the probe.
+   */
+  @Test
+  void createServerMovesOffPortWhenAnotherRequestReachesServiceDuringProbe(@TempDir Path markerDir) throws Exception {
+    HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    int takenPort = server.getAddress().getPort();
+    // Only where the platform hands the held port to a wildcard bind does the service probe it
+    assumeTrue(canBindWildcard(takenPort));
+    server.createContext("/", exchange -> {
+      HttpURLConnection connection = null;
+      try {
+        connection = (HttpURLConnection) new URL("http://[::1]:" + takenPort + "/").openConnection(Proxy.NO_PROXY);
+        connection.setConnectTimeout(1000);
+        connection.setReadTimeout(1000);
+        connection.getResponseCode();
+      } catch (IOException e) {
+        // The service may not listen at the IPv6 loopback address
+      } finally {
+        if (connection != null) {
+          connection.disconnect();
+        }
+      }
+      exchange.sendResponseHeaders(404, -1);
+      exchange.close();
+    });
+    server.start();
+    try {
+      assertServesMarkerRequestsOffPort(takenPort, markerDir);
+    } finally {
+      server.stop(0);
     }
   }
 

@@ -49,7 +49,8 @@ import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A standalone timeline service exposing File-System View interfaces to clients.
@@ -60,11 +61,12 @@ public class TimelineService {
   private static final int START_SERVICE_MAX_RETRIES = 16;
   private static final int DEFAULT_NUM_THREADS = 250;
   private static final int PROBE_TIMEOUT_MS = 5000;
+  private static final String PROBE_TOKEN_HEADER = "X-Hudi-Timeline-Probe";
 
   @Getter
   private int serverPort;
-  // Requests the root page of this service got, which tells its own answer to the probe from another listener's
-  private final AtomicLong rootRequests = new AtomicLong();
+  // Token of the pending probe, cleared when the probe reaches this service rather than another listener
+  private final AtomicReference<String> pendingProbeToken = new AtomicReference<>();
   private final Config timelineServerConf;
   @Getter
   private final StorageConfiguration<?> storageConf;
@@ -246,11 +248,13 @@ public class TimelineService {
    * does not tell whether clients reach this server.
    *
    * @return {@code false} only if an HTTP response to a request for the root page at the given address came while
-   *     this server got no such request. No response, as from a slow host, keeps the port. The status line of the
-   *     response decides: a redirect is not followed and the body is not read, as they may lead elsewhere or never end.
+   *     this server did not get that request, told apart from other requests by a token of its own. No response, as
+   *     from a slow host, keeps the port. The status line of the response decides: a redirect is not followed and the
+   *     body is not read, as they may lead elsewhere or never end.
    */
   private boolean isServingAt(String host, int port) {
-    long requestsBefore = rootRequests.get();
+    String token = UUID.randomUUID().toString();
+    pendingProbeToken.set(token);
     HttpURLConnection connection = null;
     try {
       URI uri = new URIBuilder().setScheme("http").setHost(host).setPort(port).setPath("/").build();
@@ -258,8 +262,9 @@ public class TimelineService {
       connection.setInstanceFollowRedirects(false);
       connection.setConnectTimeout(PROBE_TIMEOUT_MS);
       connection.setReadTimeout(PROBE_TIMEOUT_MS);
+      connection.setRequestProperty(PROBE_TOKEN_HEADER, token);
       int status = connection.getResponseCode();
-      if (rootRequests.get() > requestsBefore) {
+      if (pendingProbeToken.get() == null) {
         return true;
       }
       log.warn("Another listener answers at {}:{} with status {}", host, port, status);
@@ -268,6 +273,7 @@ public class TimelineService {
       log.info("Could not check the timeline server at {}:{}, keeping the port: {}", host, port, e.toString());
       return true;
     } finally {
+      pendingProbeToken.set(null);
       if (connection != null) {
         connection.disconnect();
       }
@@ -318,7 +324,10 @@ public class TimelineService {
     requestHandler = new RequestHandler(
         app, storageConf, timelineServerConf, fsViewsManager);
     app.get("/", ctx -> {
-      rootRequests.incrementAndGet();
+      String probeToken = ctx.header(PROBE_TOKEN_HEADER);
+      if (probeToken != null) {
+        pendingProbeToken.updateAndGet(token -> probeToken.equals(token) ? null : token);
+      }
       ctx.result("Hello Hudi");
     });
     requestHandler.register();
