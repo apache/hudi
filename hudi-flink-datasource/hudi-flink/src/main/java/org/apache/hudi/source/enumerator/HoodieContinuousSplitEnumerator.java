@@ -39,6 +39,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -63,6 +64,9 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   // Splits restored from the state, whose lag info is resolved once the enumerator starts, released then
   private List<HoodieSourceSplit> restoredSplits;
 
+  // Monotonically increasing generation for async undiscovered-commits refreshes, accessed on the coordinator thread
+  private long undiscoveredCommitsGeneration;
+
   public HoodieContinuousSplitEnumerator(
       String tableName,
       SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext,
@@ -85,7 +89,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     }
 
     if (enumeratorContext.metricGroup() != null) {
-      this.lagMetrics = new FlinkStreamReadLagMetrics(enumeratorContext.metricGroup(), tableName, splitDiscover.getTimelineZone());
+      this.lagMetrics = new FlinkStreamReadLagMetrics(enumeratorContext.metricGroup(), tableName);
       this.lagMetrics.registerMetrics();
     } else {
       this.lagMetrics = null;
@@ -125,16 +129,22 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   }
 
   @Override
-  void onSplitsFinished(Collection<String> finishedSplitIds) {
+  void onSplitsFinished(Collection<String> finishedSplitKeys) {
     if (lagMetrics != null) {
-      lagMetrics.finishSplits(finishedSplitIds);
+      lagMetrics.finishSplits(finishedSplitKeys);
     }
   }
 
   @Override
   void onSplitsAddedBack(List<HoodieSourceSplit> splits) {
-    if (lagMetrics != null) {
-      lagMetrics.addSplits(HoodieSourceSplitLagInfo.ofSplits(splits));
+    if (lagMetrics != null && !splits.isEmpty()) {
+      Set<String> newlyAdded = lagMetrics.addSplits(HoodieSourceSplitLagInfo.ofSplits(splits));
+      if (!newlyAdded.isEmpty()) {
+        List<HoodieSourceSplit> toResolve = splits.stream()
+            .filter(split -> newlyAdded.remove(HoodieSourceSplitLagInfo.splitKey(split)))
+            .collect(Collectors.toList());
+        resolveLagInfo(toResolve, "added back");
+      }
     }
   }
 
@@ -191,13 +201,16 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
    * does not delay the splits.
    */
   private void refreshUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
+    long generation = ++undiscoveredCommitsGeneration;
     enumeratorContext.callAsync(
         () -> splitDiscover.getUndiscoveredCommits(offset, reloadTimeline),
         (undiscoveredCommits, throwable) -> {
           if (throwable != null) {
             log.warn("Failed to get the undiscovered commits after {}", offset, throwable);
-          } else if (undiscoveredCommits != null) {
-            lagMetrics.setUndiscoveredCommits(undiscoveredCommits);
+          } else if (undiscoveredCommits != null && generation == undiscoveredCommitsGeneration) {
+            lagMetrics.setUndiscoveredCommits(
+                undiscoveredCommits.getCount(),
+                undiscoveredCommits.getOldestCommitCompletionTime());
           }
         });
   }

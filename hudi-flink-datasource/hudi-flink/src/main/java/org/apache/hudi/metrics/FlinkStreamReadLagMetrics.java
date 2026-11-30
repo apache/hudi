@@ -18,23 +18,22 @@
 
 package org.apache.hudi.metrics;
 
-import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.source.split.HoodieSourceSplitLagInfo;
 
-import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.metrics.MetricGroup;
+
+import javax.annotation.Nullable;
 
 import java.time.Clock;
 import java.time.Duration;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.format.DateTimeParseException;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -48,18 +47,12 @@ import java.util.TreeMap;
  * <p>Splits that the readers restore from their own state are not known to the enumerator, so they are
  * not counted until they are added back.
  */
-@Slf4j
 public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
 
   private final Clock clock;
 
   /**
-   * Time zone of the completion times of the table.
-   */
-  private final ZoneId timelineZone;
-
-  /**
-   * Lag info of the discovered splits that are not finished yet, keyed by split id.
+   * Lag info of the discovered splits that are not finished yet, keyed by split key.
    */
   private final Map<String, HoodieSourceSplitLagInfo> pendingSplits = new HashMap<>();
 
@@ -71,27 +64,27 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
   /**
    * Number of pending splits by the completion time of the oldest commit they read.
    */
-  private final TreeMap<String, Integer> oldestCompletionTimes = new TreeMap<>();
+  private final TreeMap<Instant, Integer> oldestCompletionTimes = new TreeMap<>();
 
   private int undiscoveredCommits;
 
   /**
    * Completion time of the oldest undiscovered commit, null if there is none.
    */
-  private String oldestUndiscoveredCompletionTime;
+  @Nullable
+  private Instant oldestUndiscoveredCompletionTime;
 
   private long pendingRecords;
 
   private long pendingBytes;
 
-  public FlinkStreamReadLagMetrics(MetricGroup metricGroup, String tableName, ZoneId timelineZone) {
-    this(metricGroup, tableName, timelineZone, Clock.systemUTC());
+  public FlinkStreamReadLagMetrics(MetricGroup metricGroup, String tableName) {
+    this(metricGroup, tableName, Clock.systemUTC());
   }
 
   @VisibleForTesting
-  FlinkStreamReadLagMetrics(MetricGroup metricGroup, String tableName, ZoneId timelineZone, Clock clock) {
+  FlinkStreamReadLagMetrics(MetricGroup metricGroup, String tableName, Clock clock) {
     super(metricGroup.addGroup("table", tableName));
-    this.timelineZone = timelineZone;
     this.clock = clock;
   }
 
@@ -107,14 +100,18 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
   }
 
   /**
-   * Starts tracking the splits that were discovered, restored or added back, keyed by split id. Splits
-   * that are already tracked are ignored.
+   * Starts tracking the splits that were discovered, restored or added back, keyed by split key.
+   * Splits that are already tracked are ignored.
+   *
+   * @return the keys of the splits that were newly added
    */
-  public synchronized void addSplits(Map<String, HoodieSourceSplitLagInfo> lagInfos) {
+  public synchronized Set<String> addSplits(Map<String, HoodieSourceSplitLagInfo> lagInfos) {
+    Set<String> addedKeys = new HashSet<>();
     Map<Collection<String>, Integer> commitRangeCounts = new IdentityHashMap<>();
-    Map<String, Integer> completionTimeCounts = new HashMap<>();
-    lagInfos.forEach((splitId, lagInfo) -> {
-      if (pendingSplits.putIfAbsent(splitId, lagInfo) == null) {
+    Map<Instant, Integer> completionTimeCounts = new HashMap<>();
+    lagInfos.forEach((splitKey, lagInfo) -> {
+      if (pendingSplits.putIfAbsent(splitKey, lagInfo) == null) {
+        addedKeys.add(splitKey);
         commitRangeCounts.merge(lagInfo.getReadCommits(), 1, Integer::sum);
         if (lagInfo.getOldestCommitCompletionTime() != null) {
           completionTimeCounts.merge(lagInfo.getOldestCommitCompletionTime(), 1, Integer::sum);
@@ -124,18 +121,19 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
       }
     });
     addCounts(commitRangeCounts, completionTimeCounts);
+    return addedKeys;
   }
 
   /**
-   * Replaces the lag info of the splits that are still tracked, keyed by split id.
+   * Replaces the lag info of the splits that are still tracked, keyed by split key.
    */
   public synchronized void updateSplits(Map<String, HoodieSourceSplitLagInfo> lagInfos) {
     Map<Collection<String>, Integer> removedCommitRanges = new IdentityHashMap<>();
-    Map<String, Integer> removedCompletionTimes = new HashMap<>();
+    Map<Instant, Integer> removedCompletionTimes = new HashMap<>();
     Map<Collection<String>, Integer> addedCommitRanges = new IdentityHashMap<>();
-    Map<String, Integer> addedCompletionTimes = new HashMap<>();
-    lagInfos.forEach((splitId, lagInfo) -> {
-      HoodieSourceSplitLagInfo previous = pendingSplits.get(splitId);
+    Map<Instant, Integer> addedCompletionTimes = new HashMap<>();
+    lagInfos.forEach((splitKey, lagInfo) -> {
+      HoodieSourceSplitLagInfo previous = pendingSplits.get(splitKey);
       if (previous != null) {
         removedCommitRanges.merge(previous.getReadCommits(), 1, Integer::sum);
         if (previous.getOldestCommitCompletionTime() != null) {
@@ -144,7 +142,7 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
         pendingRecords -= previous.getEstimatedRecords();
         pendingBytes -= previous.getEstimatedBytes();
 
-        pendingSplits.put(splitId, lagInfo);
+        pendingSplits.put(splitKey, lagInfo);
         addedCommitRanges.merge(lagInfo.getReadCommits(), 1, Integer::sum);
         if (lagInfo.getOldestCommitCompletionTime() != null) {
           addedCompletionTimes.merge(lagInfo.getOldestCommitCompletionTime(), 1, Integer::sum);
@@ -160,11 +158,11 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
   /**
    * Stops tracking the splits whose records were all emitted. Splits that are not tracked are ignored.
    */
-  public synchronized void finishSplits(Collection<String> splitIds) {
+  public synchronized void finishSplits(Collection<String> splitKeys) {
     Map<Collection<String>, Integer> removedCommitRanges = new IdentityHashMap<>();
-    Map<String, Integer> removedCompletionTimes = new HashMap<>();
-    for (String splitId : splitIds) {
-      HoodieSourceSplitLagInfo lagInfo = pendingSplits.remove(splitId);
+    Map<Instant, Integer> removedCompletionTimes = new HashMap<>();
+    for (String splitKey : splitKeys) {
+      HoodieSourceSplitLagInfo lagInfo = pendingSplits.remove(splitKey);
       if (lagInfo != null) {
         removedCommitRanges.merge(lagInfo.getReadCommits(), 1, Integer::sum);
         if (lagInfo.getOldestCommitCompletionTime() != null) {
@@ -178,32 +176,26 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
   }
 
   /**
-   * Sets the completion times of the completed commits that are not discovered yet, in ascending order.
+   * Sets the number of completed commits that are not discovered yet and the completion time of the
+   * oldest one.
    */
-  public synchronized void setUndiscoveredCommits(List<String> completionTimes) {
-    this.undiscoveredCommits = completionTimes.size();
-    this.oldestUndiscoveredCompletionTime = completionTimes.isEmpty() ? null : completionTimes.get(0);
+  public synchronized void setUndiscoveredCommits(int count, @Nullable Instant oldestCompletionTime) {
+    this.undiscoveredCommits = count;
+    this.oldestUndiscoveredCompletionTime = count > 0 ? oldestCompletionTime : null;
   }
 
   /**
    * Returns the seconds since the oldest pending commit completed, 0 if no commit is pending.
    */
   private synchronized long getReadLagSeconds() {
-    String oldest = oldestUndiscoveredCompletionTime;
-    if (!oldestCompletionTimes.isEmpty() && (oldest == null || oldestCompletionTimes.firstKey().compareTo(oldest) < 0)) {
+    Instant oldest = oldestUndiscoveredCompletionTime;
+    if (!oldestCompletionTimes.isEmpty() && (oldest == null || oldestCompletionTimes.firstKey().isBefore(oldest))) {
       oldest = oldestCompletionTimes.firstKey();
     }
     if (oldest == null) {
       return 0L;
     }
-    try {
-      LocalDateTime completionTime = LocalDateTime.parse(
-          HoodieInstantTimeGenerator.fixInstantTimeCompatibility(oldest), HoodieInstantTimeGenerator.MILLIS_INSTANT_TIME_FORMATTER);
-      return Duration.between(completionTime.atZone(timelineZone).toInstant(), clock.instant()).getSeconds();
-    } catch (DateTimeParseException e) {
-      log.warn("Invalid commit completion time: {}", oldest);
-      return 0L;
-    }
+    return Duration.between(oldest, clock.instant()).getSeconds();
   }
 
   private synchronized long getPendingCommits() {
@@ -230,21 +222,21 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
     return pendingBytes;
   }
 
-  private void addCounts(Map<Collection<String>, Integer> commitRangeCounts, Map<String, Integer> completionTimeCounts) {
+  private void addCounts(Map<Collection<String>, Integer> commitRangeCounts, Map<Instant, Integer> completionTimeCounts) {
     commitRangeCounts.forEach((commits, count) ->
         commits.forEach(commit -> inFlightCommits.merge(commit, count, Integer::sum)));
     completionTimeCounts.forEach((completionTime, count) ->
         oldestCompletionTimes.merge(completionTime, count, Integer::sum));
   }
 
-  private void removeCounts(Map<Collection<String>, Integer> commitRangeCounts, Map<String, Integer> completionTimeCounts) {
+  private void removeCounts(Map<Collection<String>, Integer> commitRangeCounts, Map<Instant, Integer> completionTimeCounts) {
     commitRangeCounts.forEach((commits, count) ->
         commits.forEach(commit -> decrement(inFlightCommits, commit, count)));
     completionTimeCounts.forEach((completionTime, count) ->
         decrement(oldestCompletionTimes, completionTime, count));
   }
 
-  private static void decrement(Map<String, Integer> counts, String key, int delta) {
+  private static <K> void decrement(Map<K, Integer> counts, K key, int delta) {
     counts.computeIfPresent(key, (k, count) -> count > delta ? count - delta : null);
   }
 }

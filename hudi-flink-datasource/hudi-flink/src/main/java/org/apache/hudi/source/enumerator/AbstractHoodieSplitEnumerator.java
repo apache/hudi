@@ -101,7 +101,7 @@ abstract class AbstractHoodieSplitEnumerator
       SplitRequestEvent splitRequestEvent = (SplitRequestEvent) sourceEvent;
       log.info("Received request split event from subtask {}", subtaskId);
       splitProvider.onCompletedSplits(splitRequestEvent.finishedSplitIds());
-      onSplitsFinished(splitRequestEvent.finishedSplitIds());
+      onSplitsFinished(splitRequestEvent.finishedSplitKeys());
       readersAwaitingSplit.put(subtaskId, splitRequestEvent.requesterHostname());
       assignSplits();
     } else {
@@ -183,7 +183,7 @@ abstract class AbstractHoodieSplitEnumerator
   /**
    * Called when a reader finished the splits, after the split provider is notified.
    */
-  void onSplitsFinished(Collection<String> finishedSplitIds) {
+  void onSplitsFinished(Collection<String> finishedSplitKeys) {
   }
 
   /**

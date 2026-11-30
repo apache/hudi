@@ -23,9 +23,12 @@ import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.IncrementalQueryAnalyzer;
+import org.apache.hudi.common.table.timeline.CompletionTimeQueryView;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
@@ -41,7 +44,10 @@ import org.apache.hadoop.conf.Configuration;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -97,10 +103,10 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
   }
 
   @Override
-  public List<String> getUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
+  public UndiscoveredCommits getUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null || offset == null) {
-      return Collections.emptyList();
+      return UndiscoveredCommits.EMPTY;
     }
     if (reloadTimeline) {
       client.reloadActiveTimeline();
@@ -117,7 +123,7 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
               && (endCommit == null || compareTimestamps(completionTime, LESSER_THAN_OR_EQUALS, endCommit));
         });
     if (candidateTimeline.empty()) {
-      return Collections.emptyList();
+      return UndiscoveredCommits.EMPTY;
     }
     HoodieTimeline timeline = IncrementalQueryAnalyzer.filterInstantsAsPerUserConfigs(
         client,
@@ -125,10 +131,20 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
         scanContext.isSkipCompaction(),
         scanContext.isSkipClustering(),
         scanContext.isSkipInsertOverwrite());
-    return timeline.getInstantsAsStream()
-        .map(HoodieInstant::getCompletionTime)
-        .sorted()
-        .collect(Collectors.toList());
+    int count = 0;
+    String oldestCompletionTime = null;
+    for (HoodieInstant instant : timeline.getInstants()) {
+      count++;
+      String completionTime = instant.getCompletionTime();
+      if (completionTime != null && (oldestCompletionTime == null || completionTime.compareTo(oldestCompletionTime) < 0)) {
+        oldestCompletionTime = completionTime;
+      }
+    }
+    if (count == 0) {
+      return UndiscoveredCommits.EMPTY;
+    }
+    ZoneId timelineZone = client.getTableConfig().getTimelineTimezone().getZoneId();
+    return new UndiscoveredCommits(count, parseCompletionTime(oldestCompletionTime, timelineZone));
   }
 
   /**
@@ -136,7 +152,8 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
    * A copy-on-write or append-only split only emits the records of the commits that wrote its file
    * group, so those are its read commits. Its records are their inserts and updates, which counts a
    * record written by several of them more than once, and its bytes are the size of the latest file
-   * written. Splits without an exact-match range read their latest commit, with unknown estimates.
+   * written. Splits without an exact-match range read their latest commit (or change commits for CDC),
+   * with unknown estimates.
    */
   @Override
   public Map<String, HoodieSourceSplitLagInfo> getLagInfo(Collection<HoodieSourceSplit> splits) {
@@ -144,15 +161,77 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
     if (client == null || splits.isEmpty()) {
       return HoodieContinuousSplitDiscover.super.getLagInfo(splits);
     }
-    Map<String, Pair<HoodieInstant, HoodieTimeline>> commits = getCommits(client, splits);
-    Map<String, String> completionTimes = new HashMap<>();
-    commits.forEach((instantTime, commit) -> completionTimes.put(instantTime, commit.getLeft().getCompletionTime()));
+    ZoneId timelineZone = client.getTableConfig().getTimelineTimezone().getZoneId();
+    Set<String> allInstantTimes = getRangeCommits(splits);
+    Set<String> exactMatchCommits = getExactMatchCommits(splits);
+    Map<String, Pair<HoodieInstant, HoodieTimeline>> exactMatchInstants = new HashMap<>();
+    Map<String, Instant> completionTimes = new HashMap<>();
+
+    HoodieTimeline activeTimeline = client.getCommitsTimeline().filterCompletedInstants();
+    activeTimeline.getInstantsAsStream()
+        .filter(instant -> allInstantTimes.contains(instant.requestedTime()))
+        .forEach(instant -> {
+          String requestedTime = instant.requestedTime();
+          Instant completionTime = parseCompletionTime(instant.getCompletionTime(), timelineZone);
+          if (completionTime != null) {
+            completionTimes.put(requestedTime, completionTime);
+          }
+          if (exactMatchCommits.contains(requestedTime)) {
+            exactMatchInstants.put(requestedTime, Pair.of(instant, activeTimeline));
+          }
+        });
+
+    // Only load archived commit metadata for missing exact-match incremental commits that need write stats
+    exactMatchCommits.stream()
+        .filter(instantTime -> !exactMatchInstants.containsKey(instantTime))
+        .min(String::compareTo)
+        .ifPresent(oldest -> {
+          HoodieTimeline archivedTimeline = client.getArchivedTimeline(oldest, false)
+              .getCommitsTimeline()
+              .filterCompletedInstants();
+          archivedTimeline.getInstantsAsStream()
+              .filter(instant -> allInstantTimes.contains(instant.requestedTime()))
+              .forEach(instant -> {
+                String requestedTime = instant.requestedTime();
+                if (!completionTimes.containsKey(requestedTime)) {
+                  Instant completionTime = parseCompletionTime(instant.getCompletionTime(), timelineZone);
+                  if (completionTime != null) {
+                    completionTimes.put(requestedTime, completionTime);
+                  }
+                }
+                if (exactMatchCommits.contains(requestedTime)) {
+                  exactMatchInstants.putIfAbsent(requestedTime, Pair.of(instant, archivedTimeline));
+                }
+              });
+        });
+
+    // For remaining commits (e.g. snapshot or CDC splits referencing archived commits), use the
+    // completion-time query view instead of eagerly loading archived commit metadata
+    List<String> missingCompletionTimes = allInstantTimes.stream()
+        .filter(instantTime -> !completionTimes.containsKey(instantTime))
+        .collect(Collectors.toList());
+    if (!missingCompletionTimes.isEmpty()) {
+      try (CompletionTimeQueryView completionTimeQueryView =
+               client.getTableFormat().getTimelineFactory().createCompletionTimeQueryView(client)) {
+        for (String instantTime : missingCompletionTimes) {
+          completionTimeQueryView.getCompletionTime(instantTime).ifPresent(rawCompletionTime -> {
+            Instant completionTime = parseCompletionTime(rawCompletionTime, timelineZone);
+            if (completionTime != null) {
+              completionTimes.put(instantTime, completionTime);
+            }
+          });
+        }
+      } catch (Exception e) {
+        log.warn("Failed to query completion times for {} commits", missingCompletionTimes.size(), e);
+      }
+    }
+
     // the writes of the exact-match commits by file id, then by instant time, so that each split only
     // visits the commits that wrote its file group
     Map<String, TreeMap<String, long[]>> writesByFileId = new HashMap<>();
     Set<String> unknownCommits = new TreeSet<>();
-    for (String commit : getExactMatchCommits(splits)) {
-      Pair<HoodieInstant, HoodieTimeline> instant = commits.get(commit);
+    for (String commit : exactMatchCommits) {
+      Pair<HoodieInstant, HoodieTimeline> instant = exactMatchInstants.get(commit);
       if (instant == null) {
         unknownCommits.add(commit);
         continue;
@@ -160,9 +239,9 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
       getWritesByFileId(instant.getLeft(), instant.getRight()).forEach(
           (fileId, write) -> writesByFileId.computeIfAbsent(fileId, k -> new TreeMap<>()).put(commit, write));
     }
-    Map<String, HoodieSourceSplitLagInfo> lagInfos = new HashMap<>();
+    Map<String, HoodieSourceSplitLagInfo> lagInfos = new HashMap<>(splits.size());
     for (HoodieSourceSplit split : splits) {
-      lagInfos.put(split.splitId(), getLagInfo(split, completionTimes, writesByFileId, unknownCommits));
+      lagInfos.put(HoodieSourceSplitLagInfo.splitKey(split), getLagInfo(split, completionTimes, writesByFileId, unknownCommits));
     }
     return lagInfos;
   }
@@ -177,11 +256,17 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
     if (client == null || splits.isEmpty()) {
       return HoodieContinuousSplitDiscover.super.getRangeLagInfo(splits);
     }
+    ZoneId timelineZone = client.getTableConfig().getTimelineTimezone().getZoneId();
     Set<String> instantTimes = getRangeCommits(splits);
-    Map<String, String> completionTimes = new HashMap<>();
+    Map<String, Instant> completionTimes = new HashMap<>();
     client.getCommitsTimeline().filterCompletedInstants().getInstantsAsStream()
         .filter(instant -> instantTimes.contains(instant.requestedTime()))
-        .forEach(instant -> completionTimes.put(instant.requestedTime(), instant.getCompletionTime()));
+        .forEach(instant -> {
+          Instant completionTime = parseCompletionTime(instant.getCompletionTime(), timelineZone);
+          if (completionTime != null) {
+            completionTimes.put(instant.requestedTime(), completionTime);
+          }
+        });
     Map<Collection<String>, HoodieSourceSplitLagInfo> lagInfoByRange = new IdentityHashMap<>();
     Map<String, HoodieSourceSplitLagInfo> lagInfos = new HashMap<>(splits.size());
     for (HoodieSourceSplit split : splits) {
@@ -189,20 +274,14 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
       HoodieSourceSplitLagInfo lagInfo = lagInfoByRange.computeIfAbsent(
           rangeCommits,
           commits -> new HoodieSourceSplitLagInfo(commits, getOldestCompletionTime(commits, completionTimes), 0L, 0L));
-      lagInfos.put(split.splitId(), lagInfo);
+      lagInfos.put(HoodieSourceSplitLagInfo.splitKey(split), lagInfo);
     }
     return lagInfos;
   }
 
-  @Override
-  public ZoneId getTimelineZone() {
-    HoodieTableMetaClient client = getOrCreateMetaClient();
-    return client == null ? HoodieContinuousSplitDiscover.super.getTimelineZone() : client.getTableConfig().getTimelineTimezone().getZoneId();
-  }
-
   private static HoodieSourceSplitLagInfo getLagInfo(
       HoodieSourceSplit split,
-      Map<String, String> completionTimes,
+      Map<String, Instant> completionTimes,
       Map<String, TreeMap<String, long[]>> writesByFileId,
       Set<String> unknownCommits) {
     Collection<String> rangeCommits = HoodieSourceSplitLagInfo.getRangeCommits(split);
@@ -229,12 +308,28 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
   }
 
   @Nullable
-  private static String getOldestCompletionTime(Collection<String> commits, Map<String, String> completionTimes) {
+  private static Instant getOldestCompletionTime(Collection<String> commits, Map<String, Instant> completionTimes) {
     return commits.stream()
         .map(completionTimes::get)
         .filter(Objects::nonNull)
-        .min(String::compareTo)
+        .min(Instant::compareTo)
         .orElse(null);
+  }
+
+  @Nullable
+  private static Instant parseCompletionTime(@Nullable String completionTime, ZoneId timelineZone) {
+    if (completionTime == null) {
+      return null;
+    }
+    try {
+      LocalDateTime dateTime = LocalDateTime.parse(
+          HoodieInstantTimeGenerator.fixInstantTimeCompatibility(completionTime),
+          HoodieInstantTimeGenerator.MILLIS_INSTANT_TIME_FORMATTER);
+      return dateTime.atZone(timelineZone).toInstant();
+    } catch (DateTimeParseException e) {
+      log.warn("Invalid commit completion time: {}", completionTime);
+      return null;
+    }
   }
 
   private static Set<String> getRangeCommits(Collection<HoodieSourceSplit> splits) {
@@ -246,27 +341,6 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
         commits.addAll(rangeCommits);
       }
     }
-    return commits;
-  }
-
-  /**
-   * Returns the completed commits of the splits keyed by instant time, with the timeline to read their
-   * metadata from, looking up the archived timeline for the commits that are not active anymore.
-   */
-  private Map<String, Pair<HoodieInstant, HoodieTimeline>> getCommits(
-      HoodieTableMetaClient client, Collection<HoodieSourceSplit> splits) {
-    Set<String> instantTimes = getRangeCommits(splits);
-    Map<String, Pair<HoodieInstant, HoodieTimeline>> commits = new HashMap<>();
-    HoodieTimeline activeTimeline = client.getCommitsTimeline().filterCompletedInstants();
-    activeTimeline.getInstantsAsStream()
-        .filter(instant -> instantTimes.contains(instant.requestedTime()))
-        .forEach(instant -> commits.put(instant.requestedTime(), Pair.of(instant, activeTimeline)));
-    instantTimes.stream().filter(instantTime -> !commits.containsKey(instantTime)).min(String::compareTo).ifPresent(oldest -> {
-      HoodieTimeline archivedTimeline = client.getArchivedTimeline(oldest, false).getCommitsTimeline().filterCompletedInstants();
-      archivedTimeline.getInstantsAsStream()
-          .filter(instant -> instantTimes.contains(instant.requestedTime()))
-          .forEach(instant -> commits.putIfAbsent(instant.requestedTime(), Pair.of(instant, archivedTimeline)));
-    });
     return commits;
   }
 
@@ -310,8 +384,9 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
     return writes;
   }
 
+  @VisibleForTesting
   @Nullable
-  private HoodieTableMetaClient getOrCreateMetaClient() {
+  HoodieTableMetaClient getOrCreateMetaClient() {
     if (metaClient == null && StreamerUtil.tableExists(scanContext.getPath().toString(), hadoopConf)) {
       metaClient = StreamerUtil.createMetaClient(scanContext.getPath().toString(), hadoopConf);
     }

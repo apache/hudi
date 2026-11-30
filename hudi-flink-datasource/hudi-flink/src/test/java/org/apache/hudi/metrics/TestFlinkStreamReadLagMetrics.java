@@ -38,10 +38,11 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.TimeZone;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Tests for {@link FlinkStreamReadLagMetrics}.
@@ -50,10 +51,8 @@ class TestFlinkStreamReadLagMetrics {
 
   private static final String COMMIT_1 = "20261109095000000";
   private static final String COMMIT_2 = "20261109105000000";
-  private static final String COMMIT_3 = "20261109115000000";
-  private static final String COMPLETION_1 = "20261109100000000";
-  private static final String COMPLETION_2 = "20261109110000000";
-  private static final String COMPLETION_3 = "20261109120000000";
+  private static final Instant COMPLETION_1 = Instant.parse("2026-11-09T10:00:00Z");
+  private static final Instant COMPLETION_2 = Instant.parse("2026-11-09T11:00:00Z");
 
   private CapturingMetricGroup metricGroup;
   private MutableClock clock;
@@ -63,34 +62,8 @@ class TestFlinkStreamReadLagMetrics {
   void setUp() {
     metricGroup = new CapturingMetricGroup();
     clock = new MutableClock(Instant.parse("2026-11-09T12:00:00Z"));
-    metrics = new FlinkStreamReadLagMetrics(metricGroup, "test_table", ZoneOffset.UTC, clock);
+    metrics = new FlinkStreamReadLagMetrics(metricGroup, "test_table", clock);
     metrics.registerMetrics();
-  }
-
-  @Test
-  void testCompletionTimesAreParsedInTheTimelineZone() {
-    TimeZone defaultZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
-    try {
-      metrics.setUndiscoveredCommits(Collections.singletonList(COMPLETION_3));
-      clock.advance(Duration.ofSeconds(90));
-
-      assertEquals(90L, gauge("readLagSeconds"));
-    } finally {
-      TimeZone.setDefault(defaultZone);
-    }
-  }
-
-  @Test
-  void testCompletionTimesOfALocalTimelineAreParsedInItsZone() {
-    CapturingMetricGroup shanghaiGroup = new CapturingMetricGroup();
-    FlinkStreamReadLagMetrics shanghaiMetrics = new FlinkStreamReadLagMetrics(
-        shanghaiGroup, "test_table", ZoneId.of("Asia/Shanghai"), new MutableClock(Instant.parse("2026-11-09T04:01:00Z")));
-    shanghaiMetrics.registerMetrics();
-
-    shanghaiMetrics.setUndiscoveredCommits(Collections.singletonList(COMPLETION_3));
-
-    assertEquals(60L, shanghaiGroup.gauges.get("readLagSeconds").getValue());
   }
 
   @Test
@@ -147,7 +120,7 @@ class TestFlinkStreamReadLagMetrics {
 
   @Test
   void testReadLagFallsBackToTheOldestUndiscoveredCommit() {
-    metrics.setUndiscoveredCommits(Arrays.asList(COMPLETION_2, COMPLETION_3));
+    metrics.setUndiscoveredCommits(2, COMPLETION_2);
 
     assertEquals(3600L, gauge("readLagSeconds"));
     assertEquals(2L, gauge("undiscoveredCommits"));
@@ -157,7 +130,7 @@ class TestFlinkStreamReadLagMetrics {
   @Test
   void testPendingCommitsAddUndiscoveredAndInFlightCommits() {
     metrics.addSplits(Collections.singletonMap("split-1", lagInfo(COMPLETION_1, 0L, 0L, COMMIT_1)));
-    metrics.setUndiscoveredCommits(Arrays.asList(COMPLETION_2, COMPLETION_3));
+    metrics.setUndiscoveredCommits(2, COMPLETION_2);
 
     assertEquals(3L, gauge("pendingCommits"));
     assertEquals(7200L, gauge("readLagSeconds"));
@@ -165,10 +138,12 @@ class TestFlinkStreamReadLagMetrics {
 
   @Test
   void testAddingATrackedSplitAgainIsIgnored() {
-    metrics.addSplits(Collections.singletonMap("split-1", lagInfo(COMPLETION_1, 10L, 100L, COMMIT_1)));
-    metrics.addSplits(Collections.singletonMap("split-1", lagInfo(COMPLETION_1, 10L, 100L, COMMIT_1)));
+    Set<String> firstAdded = metrics.addSplits(Collections.singletonMap("split-1", lagInfo(COMPLETION_1, 10L, 100L, COMMIT_1)));
+    Set<String> secondAdded = metrics.addSplits(Collections.singletonMap("split-1", lagInfo(COMPLETION_1, 10L, 100L, COMMIT_1)));
     metrics.finishSplits(Collections.singletonList("split-1"));
 
+    assertEquals(Collections.singleton("split-1"), firstAdded);
+    assertTrue(secondAdded.isEmpty());
     assertEquals(0L, gauge("pendingSplits"));
     assertEquals(0L, gauge("pendingRecords"));
     assertEquals(0L, gauge("inFlightCommits"));
@@ -217,9 +192,10 @@ class TestFlinkStreamReadLagMetrics {
   }
 
   @Test
-  void testInvalidCompletionTimeReportsZeroReadLag() {
-    metrics.setUndiscoveredCommits(Collections.singletonList("not-an-instant"));
+  void testUndiscoveredCommitsWithNullCompletionTimeReportsZeroReadLag() {
+    metrics.setUndiscoveredCommits(1, null);
 
+    assertEquals(1L, gauge("undiscoveredCommits"));
     assertEquals(0L, gauge("readLagSeconds"));
   }
 
@@ -270,7 +246,7 @@ class TestFlinkStreamReadLagMetrics {
   }
 
   private static HoodieSourceSplitLagInfo lagInfo(
-      String oldestCommitCompletionTime, long records, long bytes, String... commits) {
+      Instant oldestCommitCompletionTime, long records, long bytes, String... commits) {
     return new HoodieSourceSplitLagInfo(Arrays.asList(commits), oldestCommitCompletionTime, records, bytes);
   }
 

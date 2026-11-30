@@ -18,6 +18,7 @@
 
 package org.apache.hudi.source.split;
 
+import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.log.InstantRange;
 
 import lombok.AllArgsConstructor;
@@ -27,9 +28,13 @@ import lombok.ToString;
 
 import javax.annotation.Nullable;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -50,7 +55,7 @@ public class HoodieSourceSplitLagInfo {
    * Completion time of the oldest of the read commits, null if unknown.
    */
   @Nullable
-  private final String oldestCommitCompletionTime;
+  private final Instant oldestCommitCompletionTime;
 
   /**
    * Expected number of records the split emits, 0 if unknown.
@@ -63,24 +68,48 @@ public class HoodieSourceSplitLagInfo {
   private final long estimatedBytes;
 
   /**
-   * Returns the lag info known from the split alone: it reads the instants of its exact-match range,
-   * otherwise its latest commit, and the completion time and estimates are unknown.
+   * Returns a stable tracking key for the split that distinguishes restored splits from newly
+   * discovered splits for the same file group even if the split-number generator restarts.
+   */
+  public static String splitKey(HoodieSourceSplit split) {
+    return String.join("\0",
+        split.splitId(),
+        Objects.toString(split.getPartitionPath(), ""),
+        Objects.toString(split.getLatestCommit(), ""));
+  }
+
+  /**
+   * Returns the lag info known from the split alone: it reads the instants of its exact-match range
+   * (or change instants for a CDC split), otherwise its latest commit, and the completion time and
+   * estimates are unknown.
    */
   public static HoodieSourceSplitLagInfo of(HoodieSourceSplit split) {
     return new HoodieSourceSplitLagInfo(getRangeCommits(split), null, 0L, 0L);
   }
 
   /**
-   * Returns the lag info known from the splits alone, see {@link #of(HoodieSourceSplit)}, keyed by split id.
+   * Returns the lag info known from the splits alone, see {@link #of(HoodieSourceSplit)}, keyed by
+   * {@link #splitKey(HoodieSourceSplit)}.
    */
   public static Map<String, HoodieSourceSplitLagInfo> ofSplits(Collection<HoodieSourceSplit> splits) {
-    return splits.stream().collect(Collectors.toMap(HoodieSourceSplit::splitId, split -> of(split), (first, second) -> first));
+    return splits.stream().collect(Collectors.toMap(HoodieSourceSplitLagInfo::splitKey, HoodieSourceSplitLagInfo::of, (first, second) -> first));
   }
 
   /**
-   * Returns the instants of the exact-match range of the split, otherwise its latest commit.
+   * Returns the distinct change instants for a CDC split, the instants of the exact-match range for
+   * an incremental split, or otherwise the split's latest commit.
    */
   static Collection<String> getRangeCommits(HoodieSourceSplit split) {
+    if (split instanceof HoodieCdcSourceSplit) {
+      HoodieCDCFileSplit[] changes = ((HoodieCdcSourceSplit) split).getChanges();
+      if (changes != null && changes.length > 0) {
+        Set<String> instants = new LinkedHashSet<>();
+        for (HoodieCDCFileSplit change : changes) {
+          instants.add(change.getInstant());
+        }
+        return instants;
+      }
+    }
     if (split.getInstantRange().isPresent() && split.getInstantRange().get() instanceof InstantRange.ExactMatchRange) {
       return ((InstantRange.ExactMatchRange) split.getInstantRange().get()).getInstants();
     }

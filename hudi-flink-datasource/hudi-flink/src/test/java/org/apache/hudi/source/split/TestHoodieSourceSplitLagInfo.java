@@ -18,16 +18,20 @@
 
 package org.apache.hudi.source.split;
 
+import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
+import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.util.Option;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 /**
  * Test cases for {@link HoodieSourceSplitLagInfo}.
@@ -53,6 +57,35 @@ public class TestHoodieSourceSplitLagInfo {
     HoodieSourceSplitLagInfo lagInfo = HoodieSourceSplitLagInfo.of(split);
 
     assertEquals(new HoodieSourceSplitLagInfo(Collections.singletonList("20231202000000000"), null, 0L, 0L), lagInfo);
+  }
+
+  @Test
+  void testCdcSplitReadsDistinctChangeInstants() {
+    HoodieCDCFileSplit[] changes = new HoodieCDCFileSplit[] {
+        new HoodieCDCFileSplit("20231201000000000", HoodieCDCInferenceCase.BASE_FILE_INSERT, "file1.parquet"),
+        new HoodieCDCFileSplit("20231202000000000", HoodieCDCInferenceCase.AS_IS, "file2.log"),
+        new HoodieCDCFileSplit("20231202000000000", HoodieCDCInferenceCase.AS_IS, "file3.log")
+    };
+    HoodieCdcSourceSplit split = new HoodieCdcSourceSplit(
+        1, "/table", 1024L, "file-1", "par1", changes, "read_optimized", "20231202000000000");
+
+    HoodieSourceSplitLagInfo lagInfo = HoodieSourceSplitLagInfo.of(split);
+
+    assertEquals(Arrays.asList("20231201000000000", "20231202000000000"), new ArrayList<>(lagInfo.getReadCommits()));
+  }
+
+  @Test
+  void testSplitKeyDistinguishesSameSplitIdAcrossCommitsAndPartitions() {
+    HoodieSourceSplit first = new HoodieSourceSplit(
+        0, "base-1", Option.empty(), "/table", "par1", "read_optimized", "20231201000000000", "file-1", Option.empty());
+    HoodieSourceSplit secondCommit = new HoodieSourceSplit(
+        0, "base-2", Option.empty(), "/table", "par1", "read_optimized", "20231202000000000", "file-1", Option.empty());
+    HoodieSourceSplit otherPartition = new HoodieSourceSplit(
+        0, "base-1", Option.empty(), "/table", "par2", "read_optimized", "20231201000000000", "file-1", Option.empty());
+
+    assertEquals(first.splitId(), secondCommit.splitId());
+    assertNotEquals(HoodieSourceSplitLagInfo.splitKey(first), HoodieSourceSplitLagInfo.splitKey(secondCommit));
+    assertNotEquals(HoodieSourceSplitLagInfo.splitKey(first), HoodieSourceSplitLagInfo.splitKey(otherPartition));
   }
 
   private static HoodieSourceSplit createSplit(Option<InstantRange> instantRange) {
