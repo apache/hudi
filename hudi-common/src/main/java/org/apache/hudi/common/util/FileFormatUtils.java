@@ -390,16 +390,22 @@ public abstract class FileFormatUtils {
                                                                                           HoodieIndexVersion indexVersion);
 
   /**
-   * Reads the names of the compression codecs that the chunks of a column are written with, for formats that record a
-   * codec per column.
+   * Reads the column statistics of a column together with the names of the compression codecs its chunks are written
+   * with, from a single read of the file metadata.
    *
-   * @param storage  {@link HoodieStorage} instance.
-   * @param filePath the data file path.
-   * @param column   the column whose codecs to read.
-   * @return the codec names, or an empty set when the format does not record them or the file has no such column.
+   * @param storage      {@link HoodieStorage} instance.
+   * @param filePath     the data file path.
+   * @param column       the column to read.
+   * @param indexVersion the index version of the statistics.
+   * @return the column statistics, and the codec names, which are empty when the format does not record a codec per
+   * column or the file has no such column.
+   * @throws UnsupportedOperationException when the format does not support column statistics.
    */
-  public Set<String> readColumnCompressionCodecs(HoodieStorage storage, StoragePath filePath, String column) {
-    return Collections.emptySet();
+  public Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> readColumnStatsAndCodecs(HoodieStorage storage,
+                                                                                                StoragePath filePath,
+                                                                                                String column,
+                                                                                                HoodieIndexVersion indexVersion) {
+    return Pair.of(readColumnStatsFromMetadata(storage, filePath, Collections.singletonList(column), indexVersion), Collections.emptySet());
   }
 
   /**

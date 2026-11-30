@@ -25,6 +25,7 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.FileFormatUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.metadata.model.FileSliceAndPartition;
 import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
@@ -201,18 +202,16 @@ public class HoodieRecordIndexEntrySizeEstimator {
    */
   private static KeyColumnSizes readRecordKeyColumnSizes(HoodieStorage storage, StoragePath path) {
     FileFormatUtils parquetUtils = HoodieIOFactory.getIOFactory(storage).getFileFormatUtils(HoodieFileFormat.PARQUET);
-    List<HoodieColumnRangeMetadata<Comparable>> columnStats;
-    Set<String> codecs;
+    Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> statsAndCodecs;
     try {
-      columnStats = parquetUtils.readColumnStatsFromMetadata(storage, path,
-          Collections.singletonList(HoodieRecord.RECORD_KEY_METADATA_FIELD), HoodieIndexVersion.V1);
-      codecs = parquetUtils.readColumnCompressionCodecs(storage, path, HoodieRecord.RECORD_KEY_METADATA_FIELD);
+      statsAndCodecs = parquetUtils.readColumnStatsAndCodecs(storage, path, HoodieRecord.RECORD_KEY_METADATA_FIELD, HoodieIndexVersion.V1);
     } catch (Exception e) {
       log.warn("Skipping the footer of {} in the record key size estimate, as it cannot be read", path, e);
       return KeyColumnSizes.NONE;
     }
+    Set<String> codecs = statsAndCodecs.getRight();
     String codec = codecs.size() == 1 ? codecs.iterator().next() : null;
-    return columnStats.stream()
+    return statsAndCodecs.getLeft().stream()
         .filter(stats -> HoodieRecord.RECORD_KEY_METADATA_FIELD.equals(stats.getColumnName()) && stats.getValueCount() > 0)
         .filter(HoodieRecordIndexEntrySizeEstimator::isPlainEncodedSize)
         .findFirst()
