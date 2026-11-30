@@ -26,14 +26,19 @@ import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieRecordMerger;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodiePayloadConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.data.HoodieJavaRDD;
 import org.apache.hudi.index.HoodieIndex.IndexType;
+import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness;
 
 import org.apache.spark.SparkConf;
@@ -45,6 +50,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -109,6 +115,8 @@ public class TestRecordIndexRepeatedKeys extends SparkClientFunctionalTestHarnes
         // a partitioned index keys entries by partition, so the same key in two partitions is two entries
         insert(client, batch, operation);
         assertRows(metaClient, "0/p1", "1/p1", "2/p1", "2/p2", "3/p1");
+        assertEquals(P1, readRecordIndexLocation(writeConfig, metaClient, "2", P1).getPartitionPath());
+        assertEquals(P2, readRecordIndexLocation(writeConfig, metaClient, "2", P2).getPartitionPath());
         return;
       }
 
@@ -152,6 +160,17 @@ public class TestRecordIndexRepeatedKeys extends SparkClientFunctionalTestHarnes
         .sorted()
         .collect(Collectors.toList());
     assertEquals(Arrays.asList(expectedIdAndPartition), actual);
+  }
+
+  private HoodieRecordGlobalLocation readRecordIndexLocation(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient,
+                                                             String recordKey, String partition) {
+    try (HoodieBackedTableMetadata tableMetadata = new HoodieBackedTableMetadata(
+        context(), metaClient.getStorage(), writeConfig.getMetadataConfig(), writeConfig.getBasePath(), true)) {
+      List<Pair<String, HoodieRecordGlobalLocation>> locations = tableMetadata.readRecordIndexLocationsWithKeys(
+          HoodieJavaRDD.of(jsc().parallelize(Collections.singletonList(recordKey), 1)), Option.of(partition)).collectAsList();
+      assertEquals(1, locations.size(), "record index entries of key " + recordKey + " in " + partition);
+      return locations.get(0).getValue();
+    }
   }
 
   private static String causeMessages(Throwable t) {

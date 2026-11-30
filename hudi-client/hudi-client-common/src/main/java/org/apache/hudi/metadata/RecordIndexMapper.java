@@ -97,6 +97,6 @@ public class RecordIndexMapper extends MetadataIndexMapper {
    */
   @Override
   public HoodieData<HoodieRecord> postProcess(HoodieData<HoodieRecord> records) {
-    return reduceByKeys(records, records.getNumPartitions(), dataWriteConfig.isRecordLevelIndexEnabled());
+    return reduceByKeys(records, records.deduceNumPartitions(), dataWriteConfig.isRecordLevelIndexEnabled());
   }
 }
