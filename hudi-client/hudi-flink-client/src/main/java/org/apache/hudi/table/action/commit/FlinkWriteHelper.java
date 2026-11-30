@@ -30,19 +30,21 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.read.BufferedRecordMerger;
 import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.util.CollectionUtils;
+import org.apache.hudi.common.util.collection.MappingIterator;
 import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 /**
  * Overrides the {@link #write} method to not look up index and partition the records, because
@@ -100,17 +102,28 @@ public class FlinkWriteHelper<T, R> extends BaseWriteHelper<T, Iterator<HoodieRe
                                                       BufferedRecordMerger<T> recordMerger,
                                                       HoodieReaderContext<T> readerContext,
                                                       String[] orderingFieldNames) {
-    // If index used is global, then records are expected to differ in their partitionPath
-    Map<Object, List<HoodieRecord<T>>> keyedRecords = CollectionUtils.toStream(records)
-        .collect(Collectors.groupingBy(
-            record -> record.getKey().getRecordKey(), LinkedHashMap::new, Collectors.toList()));
+    Map<String, HoodieRecord<T>> firstByKey = new LinkedHashMap<>();
+    Map<String, List<HoodieRecord<T>>> duplicatesByKey = new HashMap<>();
+    records.forEachRemaining(record -> {
+      String key = Objects.requireNonNull(record.getKey().getRecordKey());
+      if (firstByKey.putIfAbsent(key, record) != null) {
+        duplicatesByKey.computeIfAbsent(key, ignored -> new ArrayList<>()).add(record);
+      }
+    });
 
     // caution that the avro schema is not serializable
     final HoodieSchema schema = HoodieSchema.parse(schemaStr);
     DeleteContext deleteContext = DeleteContext.fromRecordSchema(props, schema);
-    return keyedRecords.values().stream().map(x -> x.stream().reduce((previous, next) ->
-      reduceRecords(props, recordMerger, orderingFieldNames, previous, next, schema, readerContext.getRecordContext(), deleteContext)
-    ).orElse(null)).filter(Objects::nonNull).iterator();
+    return new MappingIterator<>(firstByKey.entrySet().iterator(), entry -> {
+      HoodieRecord<T> reduced = entry.getValue();
+      List<HoodieRecord<T>> duplicates = duplicatesByKey.get(entry.getKey());
+      if (duplicates != null) {
+        for (HoodieRecord<T> next : duplicates) {
+          reduced = reduceRecords(props, recordMerger, orderingFieldNames, reduced, next, schema, readerContext.getRecordContext(), deleteContext);
+        }
+      }
+      return reduced;
+    });
   }
 
   /**

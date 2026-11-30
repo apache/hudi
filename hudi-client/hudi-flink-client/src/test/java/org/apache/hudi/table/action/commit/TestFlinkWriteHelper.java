@@ -46,6 +46,7 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
@@ -195,6 +196,30 @@ class TestFlinkWriteHelper {
     List<HoodieRecord<RowData>> actual = assertMatchesGroupedReduction(records, true, merger, readerContext());
     assertEquals(1, actual.size());
     assertEquals("((1,2),3)", actual.get(0).getData().getString(2).toString());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testUnsortedDeduplicationInvokesMergerInGroupOrder() throws Exception {
+    List<String> mergeOrder = new ArrayList<>();
+    BufferedRecordMerger<RowData> merger = mock(BufferedRecordMerger.class);
+    when(merger.deltaMerge(any(BufferedRecord.class), any(BufferedRecord.class))).thenAnswer(invocation -> {
+      BufferedRecord<RowData> next = invocation.getArgument(0);
+      mergeOrder.add(next.getRecord().getString(2).toString());
+      return Option.of(next);
+    });
+    HoodieRecord<RowData> singleton = row("c", 1, "c1", HoodieOperation.INSERT);
+    List<HoodieRecord<RowData>> records = Arrays.asList(
+        row("b", 1, "b1", HoodieOperation.INSERT), singleton, row("a", 1, "a1", HoodieOperation.INSERT),
+        row("a", 2, "a2", HoodieOperation.UPDATE_AFTER), row("b", 2, "b2", HoodieOperation.UPDATE_AFTER),
+        row("b", 3, "b3", HoodieOperation.UPDATE_AFTER));
+    List<HoodieRecord<RowData>> actual = CollectionUtils.toList(rowWriteHelper.deduplicateRecords(
+        records.iterator(), null, -1, ROW_SCHEMA, new TypedProperties(), merger, readerContext(), ORDERING_FIELDS));
+
+    assertEquals(Arrays.asList("b2", "b3", "a2"), mergeOrder);
+    assertEquals(Arrays.asList("b3", "c1", "a2"),
+        actual.stream().map(record -> record.getData().getString(2).toString()).collect(Collectors.toList()));
+    assertSame(singleton, actual.get(1));
   }
 
   @Test
