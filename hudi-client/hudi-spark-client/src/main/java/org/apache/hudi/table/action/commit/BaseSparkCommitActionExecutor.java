@@ -113,7 +113,11 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
                                        Option<Map<String, String>> extraMetadata) {
     super(context, config, table, instantTime, operationType, extraMetadata);
     keyGeneratorOpt = HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(config);
-    readerContextFactory = WriteOperationType.isChangingRecords(operationType) ? table.getReaderContextFactoryForWrite() : null;
+    // The concat handle of an insert into a small file needs the reader context to carry over the format meta columns of its records
+    readerContextFactory = WriteOperationType.isChangingRecords(operationType)
+        || ((operationType == WriteOperationType.INSERT || operationType == WriteOperationType.INSERT_PREPPED)
+        && !table.getMetaClient().getTableFormat().getFormatMetaColumns().isEmpty())
+        ? table.getReaderContextFactoryForWrite() : null;
   }
 
   protected HoodieData<HoodieRecord<T>> clusteringHandleUpdate(HoodieData<HoodieRecord<T>> inputRecords) {
@@ -480,7 +484,7 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
       return Collections.emptyIterator();
     }
     return new SparkLazyInsertIterable<>(recordItr, true, config, instantTime, table, idPfx,
-        taskContextSupplier, new CreateHandleFactory<>());
+        taskContextSupplier, readerContextFactory == null ? new CreateHandleFactory<>() : new CreateHandleFactory<>(readerContextFactory));
   }
 
   public Partitioner getUpsertPartitioner(WorkloadProfile profile) {

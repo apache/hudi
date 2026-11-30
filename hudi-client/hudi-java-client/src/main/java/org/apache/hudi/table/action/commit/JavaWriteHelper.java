@@ -34,6 +34,7 @@ import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.table.HoodieTable;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,14 +73,17 @@ public class JavaWriteHelper<T,R> extends BaseWriteHelper<T, List<HoodieRecord<T
     Map<HoodieKey, HoodieRecord<T>> latestByKey = new LinkedHashMap<>();
     taggedRecords.forEach(
         record -> latestByKey.merge(record.getKey(), record, JavaWriteHelper::latestLocation));
-    return latestByKey.values().stream().flatMap(record -> {
+    List<HoodieRecord<T>> latestRecords = ReplacedFormatMetaColumns.set(HoodieListData.eager(new ArrayList<>(latestByKey.values())), table).collectAsList();
+    return latestRecords.stream().flatMap(record -> {
       if (!record.isCurrentLocationKnown() || record.isDelete(deleteContext, props)) {
         return Stream.of(record);
       }
       HoodieRecord<T> deleteRecord = HoodieDeleteHelper.createDeleteRecord(config, record.getKey());
       deleteRecord.setIgnoreIndexUpdate(true);
       HoodieIndexUtils.tagRecord(deleteRecord, record.getCurrentLocation());
-      return Stream.of(deleteRecord, record.newInstance(record.getKey()));
+      HoodieRecord<T> insertRecord = record.newInstance(record.getKey());
+      insertRecord.setReplacedFormatMetaColumnValues(record.getReplacedFormatMetaColumnValues());
+      return Stream.of(deleteRecord, insertRecord);
     }).collect(Collectors.toList());
   }
 

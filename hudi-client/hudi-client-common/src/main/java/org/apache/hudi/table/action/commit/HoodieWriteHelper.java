@@ -109,7 +109,7 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
     // against the not-matched clauses on the insert path
     TypedProperties updateProps = TypedProperties.copy(props);
     updateProps.setProperty(HoodiePayloadProps.PAYLOAD_IS_UPDATE_RECORD_FOR_MOR, "true");
-    return keepLatestLocations(taggedRecords, parallelism)
+    return ReplacedFormatMetaColumns.set(keepLatestLocations(taggedRecords, parallelism), table)
         .flatMap(record -> {
           if (!record.isCurrentLocationKnown() || record.isDelete(deleteContext, updateProps)
               || (isExpressionPayload(record) && record.shouldIgnore(schema, updateProps))) {
@@ -117,6 +117,9 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
           }
           HoodieRecord<T> insertRecord = isExpressionPayload(record)
               ? evaluatedNewVersion(record, schema, updateProps) : record.newInstance(record.getKey());
+          if (insertRecord != null) {
+            insertRecord.setReplacedFormatMetaColumnValues(record.getReplacedFormatMetaColumnValues());
+          }
           HoodieRecord<T> deleteRecord = HoodieDeleteHelper.createDeleteRecord(config, record.getKey());
           deleteRecord.setIgnoreIndexUpdate(insertRecord != null);
           HoodieIndexUtils.tagRecord(deleteRecord, record.getCurrentLocation());
