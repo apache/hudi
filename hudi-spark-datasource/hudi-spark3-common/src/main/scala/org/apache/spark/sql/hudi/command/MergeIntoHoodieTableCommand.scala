@@ -42,7 +42,7 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.{attributeEquals, Matc
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, Cast, Coalesce, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, Cast, Coalesce, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
@@ -62,6 +62,7 @@ import java.util.Base64
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable.ListMap
+import scala.collection.mutable
 import scala.util.Try
 
 /**
@@ -117,6 +118,10 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   with PredicateHelper {
 
   private var sparkSession: SparkSession = _
+
+  // The id each range checked source key column is projected under, kept across derivations of the input plan.
+  // It is a new id, since Spark rejects an alias that reuses the id of an attribute and would drop the projection.
+  private val rangeCheckedKeyIds = mutable.Map.empty[ExprId, ExprId]
 
   /**
    * The target table schema without hoodie meta fields.
@@ -653,12 +658,12 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       existingAttributes.find(keyAttr => resolver(keyAttr.name, attr.name)) match {
         // To align the casing we just rename the attribute to match that one of the
         // target table
-        case Some(keyAttr) => attr.withName(keyAttr.name)
-        case _ => attr
+        case Some(keyAttr) => withRecordKeyRangeCheck(attr.withName(keyAttr.name))
+        case _ => withRecordKeyRangeCheck(attr)
       }
     }
 
-    val amendedPlan = Project(adjustedSourceTableOutput ++ additionalColumns, withRecordKeyRangeCheck(inputPlan))
+    val amendedPlan = Project(adjustedSourceTableOutput ++ additionalColumns, inputPlan)
 
     Dataset.ofRows(sparkSession, amendedPlan)
   }
@@ -822,23 +827,24 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   /**
    * A source column of a wider integral type than its record key field renders the record key from its
    * own value. A value the record key field cannot hold must fail the statement rather than be written
-   * under a record key that differs from the stored value, so the input is filtered through an ANSI cast
-   * of the source column to the key type, which fails on such a value and keeps every other row. This
-   * covers every record key field, including one the merge condition does not match on.
+   * under a record key that differs from the stored value, so the column is projected through an ANSI cast
+   * to the key type and back, which fails on such a value. It is a projection rather than a filter so that
+   * it is not pushed below a join in the source, onto rows the join drops. This covers every record key
+   * field, including one the merge condition does not match on.
    */
-  private def withRecordKeyRangeCheck(inputPlan: LogicalPlan): LogicalPlan = {
+  private def withRecordKeyRangeCheck(attr: Attribute): NamedExpression = {
     val resolver = sparkSession.sessionState.analyzer.resolver
-    val checks = if (!hasPrimaryKey()) {
-      Seq.empty
+    val keyAttrOpt = if (!hasPrimaryKey()) {
+      None
     } else {
-      for {
-        keyField <- hoodieCatalogTable.primaryKeys.toSeq
-        keyAttr <- mergeInto.targetTable.output.find(attr => resolver(attr.name, keyField))
-        attr <- inputPlan.output.find(attr => resolver(attr.name, keyField))
-        if isWiderIntegralType(attr.dataType, keyAttr.dataType)
-      } yield Or(IsNull(attr), EqualTo(Cast(Cast(attr, keyAttr.dataType, ansiEnabled = true), attr.dataType), attr))
+      hoodieCatalogTable.primaryKeys.find(keyField => resolver(attr.name, keyField))
+        .flatMap(keyField => mergeInto.targetTable.output.find(keyAttr => resolver(keyAttr.name, keyField)))
+        .filter(keyAttr => isWiderIntegralType(attr.dataType, keyAttr.dataType))
     }
-    checks.reduceOption(And).map(Filter(_, inputPlan)).getOrElse(inputPlan)
+    keyAttrOpt.map { keyAttr =>
+      Alias(Cast(Cast(attr, keyAttr.dataType, ansiEnabled = true), attr.dataType), attr.name)(
+        exprId = rangeCheckedKeyIds.getOrElseUpdate(attr.exprId, NamedExpression.newExprId), qualifier = attr.qualifier)
+    }.getOrElse(attr)
   }
 
   /**
@@ -1207,8 +1213,11 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     //       check its corresponding java-doc for more details) we have to get up-to-date list
     //       of its output attributes
     val joinedExpectedOutputAttributes = joinedExpectedOutput(props)
+    val rangeCheckedExpr = expr.transform {
+      case attr: AttributeReference if rangeCheckedKeyIds.contains(attr.exprId) => attr.withExprId(rangeCheckedKeyIds(attr.exprId))
+    }
 
-    bindReference(expr, joinedExpectedOutputAttributes, allowFailures = false)
+    bindReference(rangeCheckedExpr, joinedExpectedOutputAttributes, allowFailures = false)
   }
 
   /**

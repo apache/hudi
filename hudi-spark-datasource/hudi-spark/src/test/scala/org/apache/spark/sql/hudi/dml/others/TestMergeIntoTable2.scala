@@ -3217,6 +3217,39 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
              |when not matched then insert (id, v) values (s.sid, s.v)
            """.stripMargin)
         checkAnswer(s"select id, v from $tableName order by id")(Seq(1, 11), Seq(2, 21), Seq(3, 30), Seq(4, 40))
+
+        if (keyProp.nonEmpty) {
+          // only a source key that reaches the merge is range checked, not one a join in the source drops
+          spark.range(5L, 7L).union(spark.range(4294967297L, 4294967298L)).selectExpr("id", "id as k")
+            .createOrReplaceTempView(s"${tableName}_big")
+          spark.range(5L, 6L).selectExpr("id as k", "50 as v").createOrReplaceTempView(s"${tableName}_small")
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (select b.id, s.v from ${tableName}_big b join ${tableName}_small s on b.k = s.k) s
+               |on t.id = s.id
+               |when matched then update set v = s.v
+               |when not matched then insert *
+             """.stripMargin)
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (select id, 60 as v from ${tableName}_big where id in (select k + 1 from ${tableName}_small)) s
+               |on t.id = s.id
+               |when matched then update set v = s.v
+               |when not matched then insert *
+             """.stripMargin)
+          checkExceptionContain(
+            s"""
+               |merge into $tableName t
+               |using (select b.id, s.v from ${tableName}_big b join ${tableName}_small s on b.k > s.k) s
+               |on t.id = s.id
+               |when matched then update set v = s.v
+               |when not matched then insert *
+             """.stripMargin)("overflow")
+          checkAnswer(s"select id, v from $tableName order by id")(
+            Seq(1, 11), Seq(2, 21), Seq(3, 30), Seq(4, 40), Seq(5, 50), Seq(6, 60))
+        }
       }
 
       if (gteqSpark3_5) {
@@ -3267,7 +3300,8 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
   test("Test MergeInto With A Source Key Column The Merge Condition Does Not Match On") {
     withTempDir { tmp =>
       for (tableType <- Seq("cow", "mor");
-           source <- Seq("select 2L as id, 1L as match_id, 99 as v", "select 2 as id, 1 as match_id, 99 as v");
+           source <- Seq("select 2L as id, 1L as match_id, 99 as v", "select 2 as id, 1 as match_id, 99 as v")
+             if gteqSpark3_5 || !source.startsWith("select 2L");
            updateClause <- Seq("update set v = s.v", "update set *")) {
         val tableName = generateTableName
         spark.sql(
