@@ -292,7 +292,11 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
       if (positionDelete != null) {
         // Deletes stay keyed by position only if buffered before the fallback, so a record buffered under the key
         // of this row since the fallback is newer
-        BufferedRecord<T> keyRecord = records.remove(readerContext.getRecordContext().getRecordKey(baseRecord, readerSchema));
+        String recordKey = readerContext.getRecordContext().getRecordKey(baseRecord, readerSchema);
+        BufferedRecord<T> keyRecord = records.remove(recordKey);
+        if (keyRecord != null && keyRecord.isDelete()) {
+          putAppliedDelete(recordKey, copy(keyRecord));
+        }
         BufferedRecord<T> logRecord = keyRecord == null
             ? positionDelete
             : bufferedRecordMerger.deltaMerge(keyRecord, positionDelete).orElse(positionDelete);

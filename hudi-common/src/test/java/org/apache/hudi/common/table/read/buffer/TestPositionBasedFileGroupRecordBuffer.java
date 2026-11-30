@@ -202,6 +202,20 @@ class TestPositionBasedFileGroupRecordBuffer {
   }
 
   /**
+   * A key delete buffered after the fallback to key-based merging removes every base row with the key, also when
+   * one of those rows has a delete taken by position from the header.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testKeyDeleteAfterFallbackRemovesEveryRowWithTheKey(boolean skip) throws Exception {
+    PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer =
+        createBuffer(RecordMergeMode.COMMIT_TIME_ORDERING, props(skip, false), false, Option.empty());
+    buffer.processDeleteBlock(deleteBlock(Collections.singletonList(0L), "k0"));
+    buffer.processDeleteBlock(deleteBlock(null, "k0"));
+    assertEquals(Collections.singletonList("k1:1"), mergeWithBase(buffer, record("k0", 1), record("k0", 1), record("k1", 1)));
+  }
+
+  /**
    * Readers that emit deletes or report them to a callback need the keys of deleted records, so they read the
    * delete block content even when the property is set.
    */
@@ -410,8 +424,14 @@ class TestPositionBasedFileGroupRecordBuffer {
    * sorted.
    */
   private static List<String> mergeWithBase(PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer, int baseRows) throws IOException {
-    List<IndexedRecord> base = LongStream.range(0, baseRows).mapToObj(i -> record("k" + i, 1)).collect(Collectors.toList());
-    buffer.setBaseFileIterator(ClosableIterator.wrap(base.iterator()));
+    return mergeWithBase(buffer, LongStream.range(0, baseRows).mapToObj(i -> record("k" + i, 1)).toArray(IndexedRecord[]::new));
+  }
+
+  /**
+   * Merges the buffer with the given base rows and returns the surviving rows as {@code key:ts}, sorted.
+   */
+  private static List<String> mergeWithBase(PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer, IndexedRecord... base) throws IOException {
+    buffer.setBaseFileIterator(ClosableIterator.wrap(Arrays.asList(base).iterator()));
     List<String> rows = new ArrayList<>();
     while (buffer.hasNext()) {
       rows.add(format(buffer.next().getRecord()));
