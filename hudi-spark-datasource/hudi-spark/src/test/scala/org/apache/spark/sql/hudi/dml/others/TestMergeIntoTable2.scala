@@ -809,6 +809,24 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
           Seq(1, 20, Row(1, Row(5, 6))),
           Seq(2, 30, Row(3, Row(7, 8))))
 
+        // The ANSI policy wraps the cast of an ordering field value in an overflow check, which is dropped so
+        // that the command still reads the ordering field from the source column assigned to it
+        val orderedTable = generateTableName
+        spark.sql(
+          s"""
+             |create table $orderedTable (id int, v int, ts int) using hudi
+             | location '${tmp.getCanonicalPath}/$orderedTable'
+             | tblproperties (primaryKey = 'id', preCombineField = 'ts', type = 'cow',
+             |   'hoodie.table.format' = 'test-format')
+           """.stripMargin)
+        spark.sql(s"insert into $orderedTable select 1, 10, 10")
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "ansi") {
+          spark.sql(s"merge into $orderedTable t using store_assignment_source s on t.id = s.id " +
+            "when matched then update set t.v = 1, t.ts = s.c5 " +
+            "when not matched then insert (id, v, ts) values (s.id, 2, s.c5)")
+        }
+        checkAnswer(s"select id, v, ts from $orderedTable order by id")(Seq(1, 1, 20), Seq(2, 2, 30))
+
         // A table of the native format keeps casting the values to the types of the columns
         val nativeTable = generateTableName
         spark.sql(

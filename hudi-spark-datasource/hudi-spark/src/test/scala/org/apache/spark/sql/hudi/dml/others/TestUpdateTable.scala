@@ -817,8 +817,9 @@ class TestUpdateTable extends HoodieSparkSqlTestBase {
         spark.sql(s"update $nativeTable set v = '20'")
         Seq("ansi", "legacy").foreach { policy =>
           withSQLConf("spark.sql.storeAssignmentPolicy" -> policy) {
-            Seq("v = cast(3000000000 as bigint)", "d = cast(12345.678 as decimal(10, 3))").foreach { assignment =>
-              intercept[Exception](spark.sql(s"update $nativeTable set $assignment"))
+            Seq("v = cast(3000000000 as bigint)" -> "[CAST_OVERFLOW]",
+              "d = cast(12345.678 as decimal(10, 3))" -> "NUMERIC_VALUE_OUT_OF_RANGE").foreach { case (assignment, error) =>
+              checkExceptionContain(s"update $nativeTable set $assignment")(error)
             }
           }
         }
