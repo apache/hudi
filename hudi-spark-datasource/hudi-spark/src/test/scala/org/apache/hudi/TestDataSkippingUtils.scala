@@ -620,9 +620,18 @@ object TestDataSkippingUtils {
         Seq(
           IndexRow("file_1", valueCount = 1, B_minValue = "aba", B_maxValue = "adf", B_nullCount = 1), // may contain strings starting w/ "abc"
           IndexRow("file_2", valueCount = 1, B_minValue = "adf", B_maxValue = "azy", B_nullCount = 0),
-          IndexRow("file_3", valueCount = 1, B_minValue = "aaa", B_maxValue = "aba", B_nullCount = 0)
+          IndexRow("file_3", valueCount = 1, B_minValue = "aaa", B_maxValue = "aba", B_nullCount = 0),
+          // every value extends the prefix, so the min sorts after "abc" (#20430)
+          IndexRow("file_4", valueCount = 2, B_minValue = "abc1", B_maxValue = "abc9", B_nullCount = 0),
+          IndexRow("file_5", valueCount = 1, B_minValue = "abc", B_maxValue = "abc", B_nullCount = 0),
+          IndexRow("file_6", valueCount = 2, B_minValue = "abb", B_maxValue = "abc", B_nullCount = 0),
+          IndexRow("file_7", valueCount = 2, B_minValue = "abc9", B_maxValue = "abd", B_nullCount = 0),
+          // past every string starting w/ "abc"
+          IndexRow("file_8", valueCount = 2, B_minValue = "abd", B_maxValue = "abz", B_nullCount = 0),
+          // before every string starting w/ "abc"
+          IndexRow("file_9", valueCount = 2, B_minValue = "ab", B_maxValue = "abbz", B_nullCount = 0)
         ),
-        Seq("file_1")),
+        Seq("file_1", "file_4", "file_5", "file_6", "file_7")),
       arguments(
         Not(sparkAdapter.getExpressionFromColumn(col("B").startsWith("abc"))),
         Seq(
