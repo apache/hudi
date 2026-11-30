@@ -113,7 +113,9 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
     super(context, config, table, instantTime, operationType, extraMetadata);
     keyGeneratorOpt = HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(config);
     // The concat handle of an insert into a small file needs the reader context to carry over the format meta columns of its records
-    readerContextFactory = WriteOperationType.isChangingRecords(operationType) || !table.getMetaClient().getTableFormat().getFormatMetaColumns().isEmpty()
+    readerContextFactory = WriteOperationType.isChangingRecords(operationType)
+        || ((operationType == WriteOperationType.INSERT || operationType == WriteOperationType.INSERT_PREPPED)
+        && !table.getMetaClient().getTableFormat().getFormatMetaColumns().isEmpty())
         ? table.getReaderContextFactoryForWrite() : null;
   }
 

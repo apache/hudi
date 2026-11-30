@@ -167,9 +167,11 @@ public interface HoodieTableFormat extends Serializable {
    * order, and fails if it cannot carry them over.
    *
    * <p>The names of the columns are reserved: a rewrite fails if the table has a column with one of them. The Flink
-   * writers refuse to rewrite the base files of a table whose format declares columns. A table format that declares
-   * columns should verify at {@link #commit} that the base files the commit adds carry them, which also covers a
-   * custom merge handle or clustering strategy that does not.
+   * writers refuse to rewrite the base files of a table whose format declares columns, and the write mode
+   * {@code hoodie.write.updates.as.deletes.and.inserts} refuses such a merge-on-read table. A row that a partition
+   * path update under a global index moves to another partition is written as a new row, with the values on write of
+   * the columns. A table format that declares columns should verify at {@link #commit} that the base files the commit
+   * adds carry them, which also covers a custom merge handle or clustering strategy that does not.
    */
   default List<FormatMetaColumn> getFormatMetaColumns() {
     return Collections.emptyList();

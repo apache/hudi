@@ -57,7 +57,8 @@ public final class FormatMetaColumnHandler<T> {
   private final List<BaseFileColumnResolver> baseFileResolvers;
   // Position in the base file of the next record read from it
   private long baseFilePosition = 0;
-  // The last record read from the base file with its schema, its key once needed, and the values resolved for it
+  // The last record read from the base file with its schema, its key once needed, and the values resolved for it. The
+  // engine can reuse the record for the next one read, so its key is only read before the next record of the base file
   private T lastBaseFileRecord;
   private HoodieSchema lastBaseFileRecordSchema;
   private String lastBaseFileRecordKey;

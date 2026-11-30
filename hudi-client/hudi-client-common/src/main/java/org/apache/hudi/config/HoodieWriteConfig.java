@@ -976,7 +976,8 @@ public class HoodieWriteConfig extends HoodieConfig {
           + "fails when a compaction requested after it started, as by a compactor without this config, covers a file "
           + "group it wrote positional deletes into. Small-file "
           + "routing is off, so each upsert writes the new versions to new file groups; schedule clustering to combine "
-          + "them. Every writer and table service of the table has to set this config.");
+          + "them. Every writer and table service of the table has to set this config. A table format that declares "
+          + "format meta columns is not supported.");
 
   public static final ConfigProperty<String> WRITE_PARTIAL_UPDATE_SCHEMA = ConfigProperty
       .key("hoodie.write.partial.update.schema")

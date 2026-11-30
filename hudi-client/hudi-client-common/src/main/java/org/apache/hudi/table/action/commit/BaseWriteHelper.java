@@ -18,6 +18,7 @@
 
 package org.apache.hudi.table.action.commit;
 
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -66,6 +67,7 @@ import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.table.timeline.InstantComparison.GREATER_THAN;
@@ -156,6 +158,15 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
    */
   public static void validateUpdatesAsDeletesAndInserts(HoodieWriteConfig config, HoodieTableMetaClient metaClient,
                                                         WriteOperationType operationType) {
+    List<FormatMetaColumn> formatMetaColumns = metaClient.getTableFormat().getFormatMetaColumns();
+    if (!formatMetaColumns.isEmpty()) {
+      // The new version of an updated row is written as a new row and gets the values on write of the columns, so a
+      // row ID column would give the row a new row ID
+      throw new HoodieNotSupportedException(
+          HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " does not support a table format that declares "
+              + "format meta columns but " + metaClient.getTableFormat().getName() + " declares "
+              + formatMetaColumns.stream().map(column -> column.field().name()).collect(Collectors.toList()));
+    }
     HoodieTableVersion writeVersion = config.getWriteVersion();
     if (writeVersion.lesserThan(HoodieTableVersion.EIGHT)) {
       // Log files carry record positions only from write table version 8 on
