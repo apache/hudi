@@ -38,7 +38,6 @@ import org.apache.hudi.table.action.HoodieWriteMetadata;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -102,28 +101,40 @@ public class FlinkWriteHelper<T, R> extends BaseWriteHelper<T, Iterator<HoodieRe
                                                       BufferedRecordMerger<T> recordMerger,
                                                       HoodieReaderContext<T> readerContext,
                                                       String[] orderingFieldNames) {
-    Map<String, HoodieRecord<T>> firstByKey = new LinkedHashMap<>();
-    Map<String, List<HoodieRecord<T>>> duplicatesByKey = new HashMap<>();
+    Map<String, RecordGroup<T>> groups = new LinkedHashMap<>();
     records.forEachRemaining(record -> {
       String key = Objects.requireNonNull(record.getKey().getRecordKey());
-      if (firstByKey.putIfAbsent(key, record) != null) {
-        duplicatesByKey.computeIfAbsent(key, ignored -> new ArrayList<>()).add(record);
-      }
+      groups.computeIfAbsent(key, ignored -> new RecordGroup<>()).add(record);
     });
 
     // caution that the avro schema is not serializable
     final HoodieSchema schema = HoodieSchema.parse(schemaStr);
     DeleteContext deleteContext = DeleteContext.fromRecordSchema(props, schema);
-    return new MappingIterator<>(firstByKey.entrySet().iterator(), entry -> {
-      HoodieRecord<T> reduced = entry.getValue();
-      List<HoodieRecord<T>> duplicates = duplicatesByKey.get(entry.getKey());
-      if (duplicates != null) {
-        for (HoodieRecord<T> next : duplicates) {
+    return new MappingIterator<>(groups.values().iterator(), group -> {
+      HoodieRecord<T> reduced = group.first;
+      if (group.duplicates != null) {
+        for (HoodieRecord<T> next : group.duplicates) {
           reduced = reduceRecords(props, recordMerger, orderingFieldNames, reduced, next, schema, readerContext.getRecordContext(), deleteContext);
         }
       }
       return reduced;
     });
+  }
+
+  private static final class RecordGroup<T> {
+    private HoodieRecord<T> first;
+    private List<HoodieRecord<T>> duplicates;
+
+    private void add(HoodieRecord<T> record) {
+      if (first == null) {
+        first = record;
+        return;
+      }
+      if (duplicates == null) {
+        duplicates = new ArrayList<>();
+      }
+      duplicates.add(record);
+    }
   }
 
   /**
