@@ -26,7 +26,7 @@ import org.apache.spark.sql.{SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, HoodieCatalogTable}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSeq, Expression, GenericInternalRow, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSeq, Expression, GenericInternalRow, SubqueryExpression, WindowExpression, WindowFunction}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -651,8 +651,8 @@ case class ResolveImplementations(sparkSession: SparkSession) extends Rule[Logic
       (mergeInto.matchedActions ++ mergeInto.notMatchedActions).exists(_.condition.exists(!_.deterministic))
 
   /**
-   * The write evaluates the condition of each action per record, where a subquery has no result
-   * and an aggregate has no group to aggregate.
+   * The write evaluates the condition of each action per record, where a subquery has no result,
+   * an aggregate has no group to aggregate and a window function has no window.
    */
   private def validateActionConditions(mergeInto: MergeIntoTable): Unit =
     (mergeInto.matchedActions ++ mergeInto.notMatchedActions).foreach { action =>
@@ -670,6 +670,10 @@ case class ResolveImplementations(sparkSession: SparkSession) extends Rule[Logic
         if (condition.exists(_.isInstanceOf[AggregateExpression])) {
           throw new HoodieAnalysisException(s"MERGE operation contains unsupported $actionName condition. " +
             s"Aggregates are not allowed: ${condition.sql}")
+        }
+        if (condition.exists(e => e.isInstanceOf[WindowExpression] || e.isInstanceOf[WindowFunction])) {
+          throw new HoodieAnalysisException(s"MERGE operation contains unsupported $actionName condition. " +
+            s"Window functions are not allowed: ${condition.sql}")
         }
       }
     }

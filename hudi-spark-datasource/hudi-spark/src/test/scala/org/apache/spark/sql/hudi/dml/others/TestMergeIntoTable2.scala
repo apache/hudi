@@ -2073,6 +2073,12 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
         checkExceptionContain(
           s"merge into $tableName t using $source s on t.id = s.id when matched and sum(t.id) < 1 then delete")(
           "MERGE operation contains unsupported DELETE condition. Aggregates are not allowed")
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id when matched and row_number() over (order by s.id) = 1 then delete")(
+          "MERGE operation contains unsupported DELETE condition. Window functions are not allowed")
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id when matched and row_number() = 1 then delete")(
+          "MERGE operation contains unsupported DELETE condition. Window functions are not allowed")
         checkAnswer(s"select id, v from $tableName order by id")(Seq(1, 10), Seq(2, 20))
       }
     }
