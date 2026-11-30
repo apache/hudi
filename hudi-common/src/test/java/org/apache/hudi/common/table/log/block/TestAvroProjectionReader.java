@@ -149,6 +149,44 @@ class TestAvroProjectionReader {
     assertReadsLikeAvro(TREE_SCHEMA, project(TREE_SCHEMA, "row", "tree", "c_last"), GenericData.get(), encode(TREE_SCHEMA, records, false));
   }
 
+  /**
+   * A dropped field whose record types each reuse the type below them twice: the skip plan is built once per record
+   * type, not once per path to it.
+   */
+  @Test
+  void testDroppedReusedRecordTypesReadTheRecordsOfAvrosResolvingReader() throws IOException {
+    Schema level = Schema.createRecord("level0", null, null, false,
+        Collections.singletonList(new Schema.Field("value", Schema.create(Schema.Type.LONG))));
+    for (int depth = 1; depth <= 40; depth++) {
+      Schema child = Schema.createUnion(Schema.create(Schema.Type.NULL), level);
+      level = Schema.createRecord("level" + depth, null, null, false, Arrays.asList(
+          new Schema.Field("left", child), new Schema.Field("right", child)));
+    }
+    Schema writerSchema = new Schema.Parser().parse(Schema.createRecord("row", null, null, false, Arrays.asList(
+        new Schema.Field("key", Schema.create(Schema.Type.STRING)),
+        new Schema.Field("deep", level),
+        new Schema.Field("c_last", Schema.create(Schema.Type.LONG)))).toString());
+    List<GenericRecord> records = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      Schema levelSchema = writerSchema.getField("deep").schema();
+      GenericData.Record deep = new GenericData.Record(levelSchema);
+      GenericData.Record node = deep;
+      while (node.getSchema().getField("value") == null) {
+        levelSchema = node.getSchema().getField("left").schema().getTypes().get(1);
+        GenericData.Record next = new GenericData.Record(levelSchema);
+        node.put(i % 2 == 0 ? "left" : "right", next);
+        node = next;
+      }
+      node.put("value", (long) i);
+      GenericData.Record record = new GenericData.Record(writerSchema);
+      record.put("key", "key" + i);
+      record.put("deep", deep);
+      record.put("c_last", (long) i);
+      records.add(record);
+    }
+    assertReadsLikeAvro(writerSchema, project(writerSchema, "row", "key", "c_last"), GenericData.get(), encode(writerSchema, records, false));
+  }
+
   @Test
   void testSchemaResolutionKeepsTheResolvingReader() {
     // Every field kept: nothing to skip

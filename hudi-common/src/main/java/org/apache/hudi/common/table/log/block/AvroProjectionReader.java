@@ -89,10 +89,11 @@ final class AvroProjectionReader {
     int[] readerPositions = new int[fields.size()];
     Map<Schema, Boolean> visiting = new IdentityHashMap<>();
     visiting.put(writerSchema, Boolean.TRUE);
+    Map<Schema, FieldReader> recordSkippers = new IdentityHashMap<>();
     for (int i = 0; i < fields.size(); i++) {
       Schema.Field readerField = readerSchema.getField(fields.get(i).name());
       if (readerField == null) {
-        writerFields[i] = skipper(fields.get(i).schema(), visiting);
+        writerFields[i] = skipper(fields.get(i).schema(), visiting, recordSkippers);
         if (writerFields[i] == null) {
           return Option.empty();
         }
@@ -181,9 +182,10 @@ final class AvroProjectionReader {
   }
 
   /**
-   * Skips a dropped value as {@code GenericDatumReader.skip} does; null for a recursive schema.
+   * Skips a dropped value as {@code GenericDatumReader.skip} does; null for a recursive schema. The skipper of each
+   * record schema is built once and reused, so a record type referenced from many places does not multiply the plan.
    */
-  private static FieldReader skipper(Schema schema, Map<Schema, Boolean> visiting) {
+  private static FieldReader skipper(Schema schema, Map<Schema, Boolean> visiting, Map<Schema, FieldReader> recordSkippers) {
     switch (schema.getType()) {
       case NULL:
         return decoder -> {
@@ -246,7 +248,7 @@ final class AvroProjectionReader {
         List<Schema> types = schema.getTypes();
         FieldReader[] branches = new FieldReader[types.size()];
         for (int i = 0; i < branches.length; i++) {
-          branches[i] = skipper(types.get(i), visiting);
+          branches[i] = skipper(types.get(i), visiting, recordSkippers);
           if (branches[i] == null) {
             return null;
           }
@@ -254,27 +256,33 @@ final class AvroProjectionReader {
         return decoder -> branches[decoder.readIndex()].read(decoder);
       }
       case RECORD: {
+        FieldReader built = recordSkippers.get(schema);
+        if (built != null) {
+          return built;
+        }
         if (visiting.put(schema, Boolean.TRUE) != null) {
           return null;
         }
         List<Schema.Field> fields = schema.getFields();
         FieldReader[] skippers = new FieldReader[fields.size()];
         for (int i = 0; i < skippers.length; i++) {
-          skippers[i] = skipper(fields.get(i).schema(), visiting);
+          skippers[i] = skipper(fields.get(i).schema(), visiting, recordSkippers);
           if (skippers[i] == null) {
             return null;
           }
         }
         visiting.remove(schema);
-        return decoder -> {
+        FieldReader recordSkipper = decoder -> {
           for (FieldReader skipper : skippers) {
             skipper.read(decoder);
           }
           return null;
         };
+        recordSkippers.put(schema, recordSkipper);
+        return recordSkipper;
       }
       case ARRAY: {
-        FieldReader element = skipper(schema.getElementType(), visiting);
+        FieldReader element = skipper(schema.getElementType(), visiting, recordSkippers);
         if (element == null) {
           return null;
         }
@@ -289,7 +297,7 @@ final class AvroProjectionReader {
         };
       }
       case MAP: {
-        FieldReader value = skipper(schema.getValueType(), visiting);
+        FieldReader value = skipper(schema.getValueType(), visiting, recordSkippers);
         if (value == null) {
           return null;
         }
