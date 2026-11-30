@@ -40,8 +40,8 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
 import org.apache.spark.sql.catalyst.expressions.{And, BinaryComparison, Cast, Expression, FromUTCTimestamp, LessThan, Literal, TimeZoneAwareExpression, ToUTCTimestamp}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions.{col, expr}
-import org.apache.spark.sql.hudi.ColumnStatsExpressionUtils.AllowedTransformationExpression
 import org.apache.spark.sql.hudi.DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr
+import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, TermRange}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.junit.jupiter.api.{BeforeEach, DynamicTest, TestFactory}
@@ -244,7 +244,8 @@ object TestDataSkippingOracle {
     // Spark (and parquet) compare strings by their unsigned UTF-8 bytes
     case StringType => Ordering.fromLessThan[Any]((a, b) => compareUtf8(a.toString, b.toString) < 0)
     // collated strings (Spark 4 only) sort by their collation, so Spark does the comparison
-    case collated: StringType => Ordering.fromLessThan[Any]((a, b) => LessThan(Literal.create(a, collated), Literal.create(b, collated)).eval() == true)
+    case collated: StringType => Ordering.fromLessThan[Any]((a, b) =>
+      java.lang.Boolean.TRUE.equals(LessThan(Literal.create(a, collated), Literal.create(b, collated)).eval()))
     case ByteType => Ordering.by[Any, Byte](_.asInstanceOf[Byte])
     case FloatType => Ordering.by[Any, Float](_.asInstanceOf[Float])
     case BooleanType => Ordering.by[Any, Boolean](_.asInstanceOf[Boolean])
@@ -300,8 +301,8 @@ object TestDataSkippingOracle {
   def pick[T](rnd: Random, values: Seq[T]): T = values(rnd.nextInt(values.size))
 
   // ---------------------------------------------------------------------------------------------
-  // Transform templates. Every arm of OrderPreservingTransformation (BaseHoodieCatalystExpressionUtils
-  // and unapplyOrderPreservingDateParsing) is exercised with order-preserving and order-breaking
+  // Transform templates. Every function family of the data skipping range rules (RangeRules) is
+  // exercised with order-preserving and order-breaking
   // parameters; `control` templates are not whitelisted and must never prune.
   // ---------------------------------------------------------------------------------------------
 
@@ -593,7 +594,12 @@ object TestDataSkippingOracle {
     // distinct non-null values of every column, per file
     val fileValues: Map[String, Seq[Seq[Any]]] = COLUMNS.map(c => c.name -> files.map(f =>
       rows.filter(_.getInt(0) == f.fid).map(_.getAs[Any](c.name)).filter(_ != null).distinct)).toMap
-    val fileIndex: HoodieFileIndex = mock(classOf[HoodieFileIndex])
+    val fileIndex: HoodieFileIndex = {
+      val index = mock(classOf[HoodieFileIndex])
+      // partition stats pruning keeps only partitions of the query-path inventory
+      when(index.getAllQueryPartitionPaths).thenReturn(partitions.map(p => new PartitionPath(p, Array.empty[AnyRef])).asJava)
+      index
+    }
     val fileSlices: Seq[(Option[PartitionPath], Seq[FileSlice])] = partitions.map { p =>
       (Option(new PartitionPath(p, Array.empty[AnyRef])), files.filter(_.partition == p).map { f =>
         val slice = new FileSlice(p, "20260101000000000", f.fileName.split("_")(0))
@@ -1269,9 +1275,10 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
   }
 
   /**
-   * Prints, for every arm of the order-preserving whitelist (BaseHoodieCatalystExpressionUtils), which
-   * templates exercise it and whether the optimized expression actually reaches the matcher on this Spark
-   * version (RuntimeReplaceable expressions are rewritten before Hudi sees them)
+   * Prints, for every arm of the order-preserving whitelist (RangeRules), which templates exercise it
+   * and whether the optimized expression actually derives a range through the production rules
+   * ([[TermRange.derive]]) on this Spark version (RuntimeReplaceable expressions are rewritten before
+   * Hudi sees them)
    */
   private def checkArmCoverage(templates: Seq[ResolvedTemplate], ds: OracleDataset, print: Boolean): Seq[String] =
     withDim(Dim(ansi = false, "UTC")) {
@@ -1288,7 +1295,7 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
           .toOption.toSeq.flatten
           .collect { case c: BinaryComparison => c.children.filter(_.references.nonEmpty) }
           .flatten
-          .filter(side => AllowedTransformationExpression.unapply(side).isDefined)
+          .filter(side => TermRange.derive(side, ColumnStatsSource(side.references.map(_.name).toSeq)).isDefined)
           .foreach(_.foreach(e => if (WHITELIST_ARMS.contains(e.getClass.getSimpleName)) {
             reached.getOrElseUpdate(e.getClass.getSimpleName, mutable.Buffer()) += label
           }))
