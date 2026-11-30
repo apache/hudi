@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.connector.catalog.{Table, V1Table}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.execution.datasources.{DataSource, LogicalRelation}
-import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.isMetaField
+import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.{isMetaField, isNonNativeTableFormat}
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
 import org.apache.spark.sql.hudi.analysis.HoodieSparkBaseAnalysis.{HoodieV1OrV2Table, ResolvesToHudiTable}
 import org.apache.spark.sql.hudi.catalog.HoodieInternalV2Table
@@ -204,6 +204,8 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
 
         case _ =>
           val catalystPlanUtils = sparkAdapter.getCatalystPlanUtils
+          lazy val appliesStoreAssignmentPolicy =
+            ResolvesToHudiTable.unapply(targetTable).exists(isNonNativeTableFormat(spark, _))
           val newMatchedActions = m.matchedActions.map {
             case DeleteAction(deleteCondition) =>
               val resolvedDeleteCondition = deleteCondition.map(
@@ -216,7 +218,7 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
               UpdateAction(
                 resolvedUpdateCondition,
                 // The update value can access columns from both target and source tables.
-                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = false))
+                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = false, appliesStoreAssignmentPolicy))
             case UpdateStarAction(updateCondition) =>
               // START: custom Hudi change: filter out meta fields
               val assignments = targetTable.output.filter(a => !isMetaField(a.name)).map { attr =>
@@ -226,7 +228,7 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
               UpdateAction(
                 updateCondition.map(resolveExpressionByPlanChildren(_, m)),
                 // For UPDATE *, the value must from source table.
-                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = true))
+                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = true, appliesStoreAssignmentPolicy))
             case o => o
           }
           val newNotMatchedActions = m.notMatchedActions.map {
@@ -237,7 +239,7 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
                 resolveExpressionByPlanChildren(_, Project(Nil, m.sourceTable)))
               InsertAction(
                 resolvedInsertCondition,
-                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = true))
+                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = true, appliesStoreAssignmentPolicy))
             case InsertStarAction(insertCondition) =>
               // The insert action is used when not matched, so its condition and value can only
               // access columns from the source table.
@@ -250,7 +252,7 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
               // END: custom Hudi change
               InsertAction(
                 resolvedInsertCondition,
-                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = true))
+                resolveAssignments(assignments, m, resolveValuesWithSourceOnly = true, appliesStoreAssignmentPolicy))
             case o => o
           }
           val updateAssignments = newMatchedActions.flatMap(catalystPlanUtils.unapplyUpdateAction(_).map(_._2).getOrElse(Nil))
@@ -274,6 +276,11 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
       validateNestedFieldAssignments(ut.table.output, assignments)
       ut
 
+    case ut@UpdateTable(ResolvesToHudiTable(table), assignments, _) if !ut.resolved
+      && assignments.exists(a => sparkAdapter.getCatalystPlanUtils.deferAssignmentCast(a) ne a)
+      && isNonNativeTableFormat(spark, table) =>
+      ut.copy(assignments = assignments.map(sparkAdapter.getCatalystPlanUtils.deferAssignmentCast))
+
     case cmd: CreateIndex if cmd.table.resolved && cmd.columns.exists(_._1.isInstanceOf[UnresolvedFieldName]) =>
       cmd.copy(columns = cmd.columns.map {
         case (u: UnresolvedFieldName, prop) => resolveFieldNames(cmd.table, u.name, u) -> prop
@@ -284,7 +291,8 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
   def resolveAssignments(
                           assignments: Seq[Assignment],
                           mergeInto: MergeIntoTable,
-                          resolveValuesWithSourceOnly: Boolean): Seq[Assignment] = {
+                          resolveValuesWithSourceOnly: Boolean,
+                          appliesStoreAssignmentPolicy: => Boolean): Seq[Assignment] = {
     assignments.map { assign =>
       val resolvedKey = assign.key match {
         case c if !c.resolved =>
@@ -301,7 +309,9 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
           }
         case o => o
       }
-      Assignment(resolvedKey, resolvedValue)
+      val resolved = Assignment(resolvedKey, resolvedValue)
+      val deferred = sparkAdapter.getCatalystPlanUtils.deferAssignmentCast(resolved)
+      if ((deferred ne resolved) && appliesStoreAssignmentPolicy) deferred else resolved
     }
   }
 
@@ -313,7 +323,8 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
   private def validateNestedFieldAssignments(attrs: Seq[Attribute], assignments: Seq[Assignment]): Unit = {
     val outsideStructs = assignments.filter(isOutsideStructFieldPath)
     if (outsideStructs.nonEmpty) {
-      sparkAdapter.getCatalystPlanUtils.resolveRowLevelAssignments(attrs, outsideStructs, isInsert = false)
+      sparkAdapter.getCatalystPlanUtils.resolveRowLevelAssignments(
+        attrs, outsideStructs, isInsert = false, applyStoreAssignmentPolicy = false)
     }
   }
 

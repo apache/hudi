@@ -750,6 +750,101 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     })
   }
 
+  test("Test Merge Into Applies Store Assignment Policy") {
+    if (gteqSpark3_5) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  v int,
+             |  s struct<n1:int not null, n2:struct<dn1:int, dn2:int>>
+             |) using hudi
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties (primaryKey = 'id', type = 'cow', 'hoodie.table.format' = 'test-format')
+           """.stripMargin)
+        spark.sql(s"insert into $tableName select 1, 10, named_struct('n1', 1, 'n2', named_struct('dn1', 3, 'dn2', 4))")
+        spark.sql(
+          """
+            |create or replace temporary view store_assignment_source as
+            |select 1 as id, named_struct('n1', 1) as c2, 'str' as c3, named_struct('dn3', 1, 'dn1', 2) as c4,
+            |  cast(20 as bigint) as c5
+            |union all
+            |select 2, named_struct('n1', 2), 'str', named_struct('dn3', 3, 'dn1', 4), cast(30 as bigint)
+          """.stripMargin)
+        val merge = (action: String) =>
+          s"merge into $tableName t using store_assignment_source s on t.id = s.id when $action"
+
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "ansi") {
+          checkExceptionContain(merge("matched then update set t.s = s.c2"))(
+            "Cannot find data for the output column `s`.`n2`")
+          checkExceptionContain(merge("matched then update set t.s.n1 = s.c3"))(
+            "Cannot safely cast `s`.`n1` \"STRING\" to \"INT\"")
+          checkExceptionContain(merge("matched then update set t.s.n2 = s.c4"))(
+            "Cannot find data for the output column `s`.`n2`.`dn2`")
+          checkExceptionContain(merge("matched then update set t.s.n1 = null"))("value appeared in non-nullable field")
+          checkExceptionContain(merge("not matched then insert (id, v, s) values (s.id, s.c3, null)"))(
+            "Cannot safely cast `v` \"STRING\" to \"INT\"")
+          spark.sql(merge(
+            "matched then update set t.v = s.c5, t.s = named_struct('n2', named_struct('dn2', 6, 'dn1', 5), 'n1', 1)"))
+        }
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "strict") {
+          checkExceptionContain(merge("matched then update set t.v = s.c5"))("Cannot safely cast `v` \"BIGINT\" to \"INT\"")
+          checkExceptionContain(merge("matched then update set t.s.n1 = null"))(
+            "Cannot safely cast `s`.`n1` \"VOID\" to \"INT\"")
+          checkExceptionContain(merge("not matched then insert (id, v, s) values (s.id, s.c5, null)"))(
+            "Cannot safely cast `v` \"BIGINT\" to \"INT\"")
+          checkExceptionContain(merge("not matched then insert (id, v, s) values (s.id, 30, null)"))(
+            "Cannot safely cast `s` \"VOID\" to \"STRUCT<")
+          // a source of the unmatched id 2 only
+          spark.sql(s"merge into $tableName t using (select * from store_assignment_source where id = 2) s " +
+            "on t.id = s.id when not matched then insert (id, v, s) values " +
+            "(s.id, 30, named_struct('n1', 3, 'n2', named_struct('dn1', 7, 'dn2', 8)))")
+        }
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "legacy") {
+          checkExceptionContain(merge("matched then update set t.v = s.c5"))("LEGACY store assignment policy is disallowed")
+        }
+        checkAnswer(s"select id, v, s from $tableName order by id")(
+          Seq(1, 20, Row(1, Row(5, 6))),
+          Seq(2, 30, Row(3, Row(7, 8))))
+
+        // The ANSI policy wraps the cast of an ordering field value in an overflow check, which is dropped so
+        // that the command still reads the ordering field from the source column assigned to it
+        val orderedTable = generateTableName
+        spark.sql(
+          s"""
+             |create table $orderedTable (id int, v int, ts int) using hudi
+             | location '${tmp.getCanonicalPath}/$orderedTable'
+             | tblproperties (primaryKey = 'id', preCombineField = 'ts', type = 'cow',
+             |   'hoodie.table.format' = 'test-format')
+           """.stripMargin)
+        spark.sql(s"insert into $orderedTable select 1, 10, 10")
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "ansi") {
+          spark.sql(s"merge into $orderedTable t using store_assignment_source s on t.id = s.id " +
+            "when matched then update set t.v = 1, t.ts = s.c5 " +
+            "when not matched then insert (id, v, ts) values (s.id, 2, s.c5)")
+        }
+        checkAnswer(s"select id, v, ts from $orderedTable order by id")(Seq(1, 1, 20), Seq(2, 2, 30))
+
+        // A table of the native format keeps casting the values to the types of the columns
+        val nativeTable = generateTableName
+        spark.sql(
+          s"""
+             |create table $nativeTable (id int, v int) using hudi
+             | location '${tmp.getCanonicalPath}/$nativeTable'
+             | tblproperties (primaryKey = 'id', type = 'cow')
+           """.stripMargin)
+        spark.sql(s"insert into $nativeTable select 1, 10")
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "strict") {
+          spark.sql(s"merge into $nativeTable t using store_assignment_source s on t.id = s.id " +
+            "when matched then update set t.v = s.c5")
+        }
+        checkAnswer(s"select id, v from $nativeTable")(Seq(1, 20))
+      }
+    }
+  }
+
   testWithMergeHandles("Test Merge into where manually set DefaultHoodieRecordPayload") {
     withRecordType()(withTempDir { tmp =>
       val tableName = generateTableName
