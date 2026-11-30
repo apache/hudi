@@ -23,18 +23,18 @@ import org.apache.hudi.HoodieConversionUtils.toJavaOption
 import org.apache.hudi.HoodieFileIndex.DataSkippingFailureMode
 import org.apache.hudi.client.HoodieJavaWriteClient
 import org.apache.hudi.client.common.HoodieJavaEngineContext
-import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieStorageConfig}
+import org.apache.hudi.common.config.{HoodieConfig, HoodieMetadataConfig, HoodieStorageConfig, TypedProperties}
 import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT, TIMESTAMP_TYPE_FIELD}
 import org.apache.hudi.common.engine.EngineType
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{HoodieBaseFile, HoodieRecord, HoodieTableType}
+import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieRecord, HoodieTableType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.testutils.{HoodieTestDataGenerator, HoodieTestUtils}
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.recordsToStrings
 import org.apache.hudi.common.util.PartitionPathEncodeUtils
 import org.apache.hudi.common.util.StringUtils.isNullOrEmpty
-import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.config.{HoodieCompactionConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.keygen.TimestampBasedAvroKeyGenerator.TimestampType
 import org.apache.hudi.keygen.constant.KeyGeneratorType
@@ -43,25 +43,28 @@ import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration
 import org.apache.hudi.testutils.HoodieSparkClientTestBase
 import org.apache.hudi.util.JFunction
 
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql._
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, EqualTo, Expression, GetStructField, GreaterThanOrEqual, LessThan, Literal, Or}
-import org.apache.spark.sql.execution.datasources.{NoopCache, PartitionDirectory}
+import org.apache.spark.sql.execution.datasources.{FileIndex, HadoopFsRelation, LogicalRelation, NoopCache, PartitionDirectory, PartitionedFile}
 import org.apache.spark.sql.functions.{lit, struct}
 import org.apache.spark.sql.hudi.HoodieSparkSessionExtension
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{BeforeEach, Test}
-import org.junit.jupiter.api.Assertions.{assertEquals, assertThrows, assertTrue}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.{Arguments, CsvSource, MethodSource, ValueSource}
+import org.junit.jupiter.params.provider.{Arguments, CsvSource, EnumSource, MethodSource, ValueSource}
 
 import java.util.Properties
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.function.Consumer
 
 import scala.collection.JavaConverters._
 import scala.util.Random
 
-class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionSupport {
+class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionSupport with SparkAdapterSupport {
   protected def withRDDPersistenceValidation(f: => Unit): Unit = {
     org.apache.hudi.testutils.SparkRDDValidationUtils.withRDDPersistenceValidation(spark, new org.apache.hudi.testutils.SparkRDDValidationUtils.ThrowingRunnable {
       override def run(): Unit = f
@@ -530,6 +533,9 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
     val PartitionDirectory(partitionActualValues, filesAfterPrune) = partitionAndFilesAfterPrune.head
     val partitionExpectValues = Seq("default", "2021-03-01", "5", "CN")
     assertEquals(partitionExpectValues.mkString(","), partitionActualValues.toSeq(Seq(StringType)).mkString(","))
+    // `hh` is an int partition column, so the value parsed from the path must be typed: the rendered
+    // string above cannot tell Integer(5) from UTF8String("5"), getInt can
+    assertEquals(5, partitionActualValues.getInt(2))
     assertEquals(getFileCountInPartitionPath(makePartitionPath(partitionNames, partitionExpectValues, complexExpressionPushDown)),
       filesAfterPrune.size)
 
@@ -827,6 +833,118 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
     }
   }
 
+  /**
+   * Data skipping on column and partition stats must keep exactly the partitions and file
+   * groups holding a matching row. An index read in memory must be evaluated on the driver without launching
+   * a Spark job, and no lookup may leave anything persisted.
+   */
+  @ParameterizedTest
+  @EnumSource(value = classOf[HoodieTableType])
+  def testDataSkippingCandidatesAndSparkJobs(tableType: HoodieTableType): Unit = {
+    val schema = StructType(Seq(StructField("id", IntegerType, nullable = false), StructField("opt", LongType),
+      StructField("name", StringType), StructField("d", DateType), StructField("ts", LongType, nullable = false),
+      StructField("p", StringType, nullable = false)))
+    def row(id: Int, opt: java.lang.Long, ts: Long): Row = Row(id, opt, f"$id%04d",
+      java.sql.Date.valueOf(java.time.LocalDate.of(2020, 1, 1).plusDays(id)), ts, if (id < 200) "a" else "b")
+    // Four files of 100 consecutive ids, two per partition: "opt" is all null in the first and third,
+    // mixed in the second and never null in the fourth
+    val rows = (0 until 400).map { id =>
+      row(id, if ((id / 100 == 1 && id % 2 == 0) || id / 100 == 3) Long.box(id) else null, 0L)
+    }
+    val writeOpts = Map(
+      HoodieWriteConfig.TBL_NAME.key -> "hoodie_test",
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name,
+      RECORDKEY_FIELD.key -> "id",
+      PARTITIONPATH_FIELD.key -> "p",
+      HoodieTableConfig.ORDERING_FIELDS.key -> "ts",
+      HoodieMetadataConfig.ENABLE.key -> "true",
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "true",
+      // "ts" has no statistics
+      HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key -> "id,opt,name,d",
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key -> "true")
+    spark.createDataFrame(spark.sparkContext.parallelize(rows, 4), schema).write.format("hudi").options(writeOpts)
+      .option(OPERATION.key, BULK_INSERT_OPERATION_OPT_VAL).mode(SaveMode.Overwrite).save(basePath)
+    val fileGroupOfId = spark.read.format("hudi").load(basePath).select("id", HoodieRecord.FILENAME_METADATA_FIELD)
+      .collect().map(row => row.getInt(0) -> FSUtils.getFileId(row.getString(1))).toMap
+    val allFileGroups = fileGroupOfId.values.toSet
+    assertEquals(4, allFileGroups.size)
+    // An update adds a log file on MOR holding the only non-null "opt" of the first file group
+    spark.createDataFrame(spark.sparkContext.parallelize(Seq(row(10, Long.box(10), 1L)), 1), schema).write.format("hudi")
+      .options(writeOpts).option(OPERATION.key, UPSERT_OPERATION_OPT_VAL).mode(SaveMode.Append).save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+    spark.sqlContext.setConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Strict.value)
+
+    // Partition stats skip null-count predicates, so those keep every partition
+    val nullCountPredicates = Set("opt IS NOT NULL", "opt IS NULL")
+    Seq("id > 350", "id = 120", "id IN (5, 250)", "id < 0", "name = '0120'", "name >= '0350'",
+      "d < DATE '2020-01-05'", "ts >= 0L AND id > 350", "opt IS NOT NULL", "opt IS NULL"
+    ).foreach { predicate =>
+      val matching = spark.read.format("hudi").option(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key, "false")
+        .load(basePath).where(predicate).select("id", "p").collect()
+      val expectedFileGroups = matching.map(row => fileGroupOfId(row.getInt(0))).toSet
+      val expectedPartitions = if (nullCountPredicates.contains(predicate)) Set("a", "b") else matching.map(_.getString(1)).toSet
+      assertTrue(expectedFileGroups.size < allFileGroups.size, s"$predicate must be able to skip a file group")
+      Seq(HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_IN_MEMORY,
+        HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_ENGINE).foreach { mode =>
+        val fileIndex = HoodieFileIndex(spark, metaClient, Option.empty, queryOpts ++ Map(
+          HoodieMetadataConfig.ENABLE.key -> "true",
+          DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true",
+          HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_OVERRIDE.key -> mode), NoopCache,
+          includeLogFiles = tableType == HoodieTableType.MERGE_ON_READ)
+        val filter = HoodieCatalystExpressionUtils.resolveExpr(spark, predicate, fileIndex.schema)
+        assertEquals(expectedPartitions, fileIndex.prunePartitionsAndGetFileSlices(Seq(filter), Seq.empty)._2
+          .map(_._1.get.getPath).toSet, s"$predicate partitions in $mode mode")
+        val persistedBefore = spark.sparkContext.getPersistentRDDs.keySet
+        val (slices, jobs) = countSparkJobs(fileIndex.filterFileSlices(Seq(filter), Seq.empty))
+        assertEquals(expectedFileGroups, slices.flatMap(_._2).map(_.getFileId).toSet, s"$predicate in $mode mode")
+        assertEquals(persistedBefore, spark.sparkContext.getPersistentRDDs.keySet, s"$predicate left data persisted")
+        if (mode == HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_IN_MEMORY) {
+          assertEquals(0, jobs, s"$predicate must not launch a Spark job when the index is read in memory")
+        } else {
+          assertTrue(jobs > 0, s"$predicate must read the index on the cluster")
+        }
+      }
+    }
+  }
+
+  /**
+   * Returns the result of `f` with the number of Spark jobs it launched. Marker jobs before and after
+   * delimit them, since the listener bus delivers events asynchronously but in order.
+   */
+  private def countSparkJobs[T](f: => T): (T, Int) = {
+    val (before, after) = ("count-spark-jobs-before", "count-spark-jobs-after")
+    val jobGroups = new ConcurrentLinkedQueue[String]()
+    val afterSeen = new CountDownLatch(1)
+    val listener = new SparkListener {
+      override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+        val group = Option(jobStart.properties).flatMap(p => Option(p.getProperty("spark.jobGroup.id"))).getOrElse("")
+        jobGroups.add(group)
+        if (group == after) {
+          afterSeen.countDown()
+        }
+      }
+    }
+    def runMarker(group: String): Unit = {
+      spark.sparkContext.setJobGroup(group, group)
+      try {
+        spark.sparkContext.parallelize(Seq(1), 1).count()
+      } finally {
+        spark.sparkContext.clearJobGroup()
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      runMarker(before)
+      val result = f
+      runMarker(after)
+      assertTrue(afterSeen.await(60, TimeUnit.SECONDS), "Timed out waiting for Spark listener events")
+      val groups = jobGroups.asScala.toSeq
+      (result, groups.indexOf(after) - groups.indexOf(before) - 1)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
   private def attribute(partition: String): AttributeReference = {
     AttributeReference(partition, StringType, true)()
   }
@@ -887,6 +1005,246 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
     assertEquals(expected, HoodieFileIndex.extractNestedPartitionFilters(filters, partitionColumns))
   }
 
+
+  /**
+   * The file index returns one directory per partition for base-file-only slices, so that consumers
+   * of the listing see partitions rather than file slices, while slices with log files keep a directory
+   * of their own. Split planning stays the same as for one directory per file slice.
+   */
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieTableType])
+  def testListFilesGroupsFileSlicesByPartition(tableType: HoodieTableType): Unit = {
+    val partitionCount = 5
+    val commitCount = 3
+    val table = writeFileGroups(tableType, partitionCount, commitCount)
+    val fileIndex = HoodieFileIndex(spark, metaClient, None, queryOpts,
+      includeLogFiles = tableType == HoodieTableType.MERGE_ON_READ, shouldEmbedFileSlices = true)
+
+    val directories = fileIndex.listFiles(Nil, Nil)
+    assertDirectoryLayout(directories, partitionCount, partitionCount * commitCount, fileSlicesWithLogFilesCount = 0)
+    directories.foreach(directory => assertEquals(commitCount, directory.files.size))
+    assertSameSplitPlanning(fileIndex, directories, exactFileOrder = true)
+
+    val snapshot = DataSourceReadOptions.QUERY_TYPE_SNAPSHOT_OPT_VAL
+    val readOptimized = DataSourceReadOptions.QUERY_TYPE_READ_OPTIMIZED_OPT_VAL
+    val incremental = DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL
+    Seq(snapshot, readOptimized, incremental).foreach { queryType =>
+      assertDirectoryLayout(loadFileIndex(queryType).listFiles(Nil, Nil), partitionCount, partitionCount * commitCount,
+        fileSlicesWithLogFilesCount = 0)
+      assertEquals(table.timestamps.toSeq.sorted, readTimestamps(queryType))
+    }
+
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      // update one record in each of the first two partitions, which appends log files to one file group of each
+      val updates = Seq(("key-0-0", 0, "ts-3"), ("key-0-1", 1, "ts-3"))
+      upsertToLogFiles(table, updates)
+      fileIndex.refresh()
+
+      val directoriesWithLogFiles = fileIndex.listFiles(Nil, Nil)
+      assertDirectoryLayout(directoriesWithLogFiles, partitionCount, partitionCount * commitCount - 2, fileSlicesWithLogFilesCount = 2)
+      assertSameSplitPlanning(fileIndex, directoriesWithLogFiles, exactFileOrder = false)
+
+      // snapshot and incremental queries merge the log files, while read-optimized queries read the base files only
+      val updatedTimestamps = table.timestamps ++ updates.map { case (key, _, timestamp) => key -> timestamp }
+      Seq(snapshot, incremental).foreach { queryType =>
+        assertDirectoryLayout(loadFileIndex(queryType).listFiles(Nil, Nil), partitionCount, partitionCount * commitCount - 2,
+          fileSlicesWithLogFilesCount = 2)
+        assertEquals(updatedTimestamps.toSeq.sorted, readTimestamps(queryType))
+      }
+      assertDirectoryLayout(loadFileIndex(readOptimized).listFiles(Nil, Nil), partitionCount, partitionCount * commitCount,
+        fileSlicesWithLogFilesCount = 0)
+      assertEquals(table.timestamps.toSeq.sorted, readTimestamps(readOptimized))
+
+      // without embedded file slices, a partition directory lists the base and log files of the partition
+      val legacyFileIndex = HoodieFileIndex(spark, metaClient, None, queryOpts, includeLogFiles = true)
+      val legacyDirectories = legacyFileIndex.listFiles(Nil, Nil)
+      assertEquals(partitionCount, legacyDirectories.size)
+      assertFalse(legacyDirectories.exists(_.values.isInstanceOf[HoodiePartitionFileSliceMapping]))
+      assertEquals(partitionCount * commitCount + 2, legacyDirectories.map(_.files.size).sum)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieTableType])
+  def testListFilesGroupsFileSlicesOfNonPartitionedTable(tableType: HoodieTableType): Unit = {
+    val commitCount = 3
+    val table = writeFileGroups(tableType, partitionCount = 1, commitCount, partitioned = false)
+    val fileIndex = HoodieFileIndex(spark, metaClient, None, queryOpts,
+      includeLogFiles = tableType == HoodieTableType.MERGE_ON_READ, shouldEmbedFileSlices = true)
+
+    val directories = fileIndex.listFiles(Nil, Nil)
+    assertEquals(1, directories.size)
+    assertEquals(commitCount, directories.head.files.size)
+    assertFalse(directories.head.values.isInstanceOf[HoodiePartitionFileSliceMapping])
+    assertSameSplitPlanning(fileIndex, directories, exactFileOrder = true)
+
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      val updates = Seq(("key-0-0", 0, "ts-3"))
+      upsertToLogFiles(table, updates)
+      fileIndex.refresh()
+
+      val directoriesWithLogFiles = fileIndex.listFiles(Nil, Nil)
+      assertEquals(2, directoriesWithLogFiles.size)
+      assertFalse(directoriesWithLogFiles.head.values.isInstanceOf[HoodiePartitionFileSliceMapping])
+      assertEquals(commitCount - 1, directoriesWithLogFiles.head.files.size)
+      assertTrue(getMappedSlice(directoriesWithLogFiles.last).hasLogFiles)
+      assertEquals((table.timestamps ++ updates.map { case (key, _, timestamp) => key -> timestamp }).toSeq.sorted,
+        readTimestamps(DataSourceReadOptions.QUERY_TYPE_SNAPSHOT_OPT_VAL))
+    }
+  }
+
+  /**
+   * A table written by [[writeFileGroups]]: its write options, its partition paths, and the timestamp written for each record key.
+   */
+  private case class FileGroupsTable(writeOpts: Map[String, String], partitionPaths: Seq[String], timestamps: Map[String, String])
+
+  /**
+   * Writes `commitCount` inserts, each adding a new file group to every partition, and checks on storage that
+   * every partition holds `commitCount` base-file-only slices, which the small file limit of 0 is there to ensure.
+   */
+  private def writeFileGroups(tableType: HoodieTableType, partitionCount: Int, commitCount: Int,
+                              partitioned: Boolean = true): FileGroupsTable = {
+    val writeOpts = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name,
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> (if (partitioned) "partition" else ""),
+      HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0")
+    val partitionPaths = if (partitioned) (0 until partitionCount).map(_.toString) else Seq("")
+    val _spark = spark
+    import _spark.implicits._
+    val records = (0 until commitCount).flatMap { commit =>
+      val tuples = for (i <- 0 until 20) yield (s"key-$commit-$i", i % partitionCount, s"ts-$commit")
+      tuples.toDF("_row_key", "partition", "timestamp")
+        .write.format("hudi").options(writeOpts)
+        .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL)
+        .mode(if (commit == 0) SaveMode.Overwrite else SaveMode.Append)
+        .save(basePath)
+      tuples
+    }
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    latestFileSlices(partitionPaths).foreach { case (partitionPath, slices) =>
+      assertEquals(commitCount, slices.size, s"File groups in partition '$partitionPath'")
+      slices.foreach(slice => assertTrue(slice.getBaseFile.isPresent && !slice.hasLogFiles, s"Expected a base-file-only slice: $slice"))
+    }
+    FileGroupsTable(writeOpts, partitionPaths, records.map { case (key, _, timestamp) => key -> timestamp }.toMap)
+  }
+
+  /**
+   * Upserts records with existing keys and checks on storage that each update was appended as a log file to
+   * its file group, rather than merged into a new base file or written to a new file group.
+   */
+  private def upsertToLogFiles(table: FileGroupsTable, updates: Seq[(String, Int, String)]): Unit = {
+    def baseFiles(slices: Map[String, Seq[FileSlice]]): Set[String] =
+      slices.values.flatten.map(_.getBaseFile.get.getPath).toSet
+    val baseFilesBeforeUpdate = baseFiles(latestFileSlices(table.partitionPaths))
+
+    val _spark = spark
+    import _spark.implicits._
+    updates.toDF("_row_key", "partition", "timestamp")
+      .write.format("hudi").options(table.writeOpts)
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Append)
+      .save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val slices = latestFileSlices(table.partitionPaths)
+    assertEquals(baseFilesBeforeUpdate, baseFiles(slices))
+    val slicesWithLogFiles = slices.values.flatten.filter(_.hasLogFiles).toSeq
+    assertEquals(updates.size, slicesWithLogFiles.size)
+    slicesWithLogFiles.foreach(slice => assertEquals(1L, slice.getLogFiles.count()))
+  }
+
+  /**
+   * Lists the latest file slices of the partitions from storage, independent of the file index under test.
+   */
+  private def latestFileSlices(partitionPaths: Seq[String]): Map[String, Seq[FileSlice]] = {
+    val fileSystemView = HoodieTableFileSystemView.fileListingBasedFileSystemView(
+      new HoodieJavaEngineContext(new HadoopStorageConfiguration(false)), metaClient,
+      metaClient.getActiveTimeline.getCommitsTimeline.filterCompletedInstants)
+    try {
+      partitionPaths.map(partitionPath =>
+        partitionPath -> fileSystemView.getLatestFileSlices(partitionPath).iterator().asScala.toList).toMap
+    } finally {
+      fileSystemView.close()
+    }
+  }
+
+  private def readTable(queryType: String): DataFrame = {
+    val incrementalOpts = if (queryType == DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL) {
+      Map(DataSourceReadOptions.START_COMMIT.key -> "000")
+    } else {
+      Map.empty[String, String]
+    }
+    spark.read.format("hudi").option(DataSourceReadOptions.QUERY_TYPE.key, queryType).options(incrementalOpts).load(basePath)
+  }
+
+  private def loadFileIndex(queryType: String): FileIndex = {
+    readTable(queryType).queryExecution.analyzed.collectFirst {
+      case relation: LogicalRelation => relation.relation.asInstanceOf[HadoopFsRelation].location
+    }.get
+  }
+
+  private def readTimestamps(queryType: String): Seq[(String, String)] = {
+    readTable(queryType).select("_row_key", "timestamp").collect().map(row => (row.getString(0), row.getString(1))).toSeq.sorted
+  }
+
+  /**
+   * Asserts one directory per partition holding all base-file-only slices, plus one directory per file slice with log files.
+   */
+  private def assertDirectoryLayout(directories: Seq[PartitionDirectory], partitionCount: Int,
+                                    baseFileOnlyCount: Int, fileSlicesWithLogFilesCount: Int): Unit = {
+    val (perSliceDirectories, perPartitionDirectories) =
+      directories.partition(_.values.isInstanceOf[HoodiePartitionFileSliceMapping])
+    assertEquals(partitionCount, perPartitionDirectories.size)
+    assertEquals(partitionCount, perPartitionDirectories.map(_.values).distinct.size)
+    assertEquals(baseFileOnlyCount, perPartitionDirectories.map(_.files.size).sum)
+    assertEquals(fileSlicesWithLogFilesCount, perSliceDirectories.size)
+    perSliceDirectories.foreach(directory => assertTrue(getMappedSlice(directory).hasLogFiles))
+  }
+
+  private def getMappedSlice(directory: PartitionDirectory): FileSlice = {
+    assertEquals(1, directory.files.size)
+    val fileId = FSUtils.getFileIdFromFilePath(new StoragePath(directory.files.head.getPath.toString))
+    directory.values.asInstanceOf[HoodiePartitionFileSliceMapping].getSlice(fileId).get
+  }
+
+  /**
+   * Asserts that Spark plans the same file partitions from the listed directories as from one directory
+   * per file slice. Equal-sized files may swap places between tasks when the order is not exact.
+   */
+  private def assertSameSplitPlanning(fileIndex: HoodieFileIndex,
+                                      directories: Seq[PartitionDirectory],
+                                      exactFileOrder: Boolean): Unit = {
+    val config = new HoodieConfig(TypedProperties.fromMap(queryOpts.asJava))
+    val perSliceDirectories = fileIndex.filterFileSlices(Nil, Nil).flatMap { case (partitionOpt, slices) =>
+      slices.map(slice => PartitionDirectoryConverter.convertFileSliceToPartitionDirectory(
+        InternalRow.fromSeq(partitionOpt.get.getValues), slice, config))
+    }
+    assertTrue(perSliceDirectories.size > directories.size)
+    val maxSplitBytes = 4 * 1024L
+    def plan(dirs: Seq[PartitionDirectory]): Seq[Seq[(String, Long, Long, InternalRow)]] = {
+      val files = dirs.flatMap(dir => sparkAdapter.splitFiles(spark, dir, isSplitable = true, maxSplitBytes))
+        .sortBy(_.length)(implicitly[Ordering[Long]].reverse)
+      sparkAdapter.getFilePartitions(spark, files, maxSplitBytes).map(_.files.toSeq.map(describe))
+    }
+    val expected = plan(perSliceDirectories)
+    val actual = plan(directories)
+    assertEquals(expected.size, actual.size)
+    if (exactFileOrder) {
+      assertEquals(expected, actual)
+    } else {
+      assertEquals(expected.map(_.map(_._3)), actual.map(_.map(_._3)))
+      assertEquals(expected.flatten.sortBy(f => (f._1, f._2)), actual.flatten.sortBy(f => (f._1, f._2)))
+    }
+  }
+
+  private def describe(file: PartitionedFile): (String, Long, Long, InternalRow) = {
+    val partitionValues = file.partitionValues match {
+      case mapping: HoodiePartitionFileSliceMapping => mapping.getPartitionValues
+      case values => values
+    }
+    (sparkAdapter.getSparkPartitionedFileUtils.getPathFromPartitionedFile(file).toString, file.start, file.length, partitionValues)
+  }
 }
 
 object TestHoodieFileIndex {

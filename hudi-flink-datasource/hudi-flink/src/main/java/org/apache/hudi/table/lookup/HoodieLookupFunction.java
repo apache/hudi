@@ -145,7 +145,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
     // Determine whether to reload data by comparing instant
     if (latestCommitInstant.get().equals(currentCommit)) {
       scheduleNextLoad();
-      log.info("Ignore loading data because the commit instant " + currentCommit + " has not changed.");
+      log.info("Ignore loading data because the commit instant {} has not changed.", currentCommit);
       return;
     }
 
@@ -155,15 +155,17 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       try {
         long count = 0;
         GenericRowData reuse = new GenericRowData(rowType.getFieldCount());
-        partitionReader.open();
-        RowData row;
-        while ((row = partitionReader.read(reuse)) != null) {
-          count++;
-          RowData rowData = serializer.copy(row);
-          RowData key = extractLookupKey(rowData);
-          cache.addRow(key, rowData);
+        try (HoodieLookupTableReader reader = partitionReader) {
+          reader.open();
+          RowData row;
+          while ((row = reader.read(reuse)) != null) {
+            count++;
+            RowData rowData = serializer.copy(row);
+            RowData key = extractLookupKey(rowData);
+            cache.addRow(key, rowData);
+          }
         }
-        partitionReader.close();
+        cache.flush();
         currentCommit = latestCommitInstant.get();
         scheduleNextLoad();
         log.info("Loaded {} row(s) into lookup join cache", count);

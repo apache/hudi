@@ -39,6 +39,7 @@ import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.config.HoodieTimeGeneratorConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.config.metrics.HoodieMetricsConfig;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -50,6 +51,7 @@ import org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCompatibility;
 import org.apache.hudi.common.schema.HoodieSchemaType;
+import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
@@ -61,6 +63,7 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.CommitUtils;
 import org.apache.hudi.common.util.ConfigUtils;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.StringUtils;
@@ -75,7 +78,6 @@ import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodiePayloadConfig;
 import org.apache.hudi.config.HoodiePreCommitValidatorConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
-import org.apache.hudi.config.metrics.HoodieMetricsConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieMetaSyncException;
@@ -83,12 +85,11 @@ import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hive.HiveSyncConfig;
 import org.apache.hudi.hive.HiveSyncTool;
-import org.apache.hudi.internal.schema.InternalSchema;
 import org.apache.hudi.keygen.KeyGenUtils;
+import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory;
 import org.apache.hudi.metrics.HoodieMetrics;
 import org.apache.hudi.storage.HoodieStorage;
-import org.apache.hudi.storage.HoodieStorageUtils;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.sync.common.HoodieSyncConfig;
@@ -380,7 +381,9 @@ public class StreamSync implements Serializable, Closeable {
    * @throws IOException in case of any IOException
    */
   private HoodieTableMetaClient initializeMetaClient(boolean refreshTimeline) throws IOException {
-    if (storage.exists(new StoragePath(cfg.targetBasePath))) {
+    final StoragePath basePath = new StoragePath(cfg.targetBasePath);
+    final StoragePath metaPath = new StoragePath(basePath, HoodieTableMetaClient.METAFOLDER_NAME);
+    if (this.storage.exists(metaPath)) {
       try {
         HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
             .setConf(HadoopFSUtils.getStorageConfWithCopy(conf))
@@ -434,6 +437,10 @@ public class StreamSync implements Serializable, Closeable {
         throw e;
       }
     } else {
+      if (!this.storage.isEmpty(basePath)) {
+        throw new HoodieException("Target base path " + cfg.targetBasePath + " is not empty and not a hoodie table. "
+            + "Please either delete the existing data or use a different path.");
+      }
       return initializeEmptyTable();
     }
   }
@@ -476,8 +483,15 @@ public class StreamSync implements Serializable, Closeable {
         .setPartitionFields(partitionColumns)
         .setTableVersion(ConfigUtils.getIntWithAltKeys(props, WRITE_TABLE_VERSION))
         .setRecordKeyFields(props.getProperty(DataSourceWriteOptions.RECORDKEY_FIELD().key()))
-        .setPopulateMetaFields(props.getBoolean(HoodieTableConfig.POPULATE_META_FIELDS.key(),
-            HoodieTableConfig.POPULATE_META_FIELDS.defaultValue()))
+        .setComplexKeyGenEncoding(props.containsKey(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key())
+            ? ComplexKeyGenEncoding.fromString(props.getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key())) : null)
+        // null when unstated: TableBuilder rejects a boolean that contradicts an explicit
+        // meta.fields.mode, so handing it the `true` default would turn a plain
+        // hoodie.meta.fields.mode=COMMIT_TIME_ONLY run into a spurious conflict.
+        .setPopulateMetaFields(props.containsKey(HoodieTableConfig.POPULATE_META_FIELDS.key())
+            ? props.getBoolean(HoodieTableConfig.POPULATE_META_FIELDS.key()) : null)
+        .setMetaFieldsModeFromString(props.getString(HoodieTableConfig.META_FIELDS_MODE.key(),
+            null))
         .setKeyGeneratorClassProp(keyGenClassName)
         .setPartitionValueExtractorClass(partitionValueExtractorClassName)
         .setOrderingFields(cfg.sourceOrderingFields)
@@ -493,6 +507,7 @@ public class StreamSync implements Serializable, Closeable {
         .setUrlEncodePartitioning(props.getBoolean(URL_ENCODE_PARTITIONING.key(),
             Boolean.parseBoolean(URL_ENCODE_PARTITIONING.defaultValue())))
         .setTableFormat(props.getProperty(HoodieTableConfig.TABLE_FORMAT.key(), HoodieTableConfig.TABLE_FORMAT.defaultValue()))
+        .setTableFormatConfigs(props)
         .setRecordDeleteFieldAndMarker(props.getString(DefaultHoodieRecordPayload.DELETE_KEY, null),
             props.getString(DefaultHoodieRecordPayload.DELETE_MARKER, null))
         .initTable(storageConf, cfg.targetBasePath);
@@ -1239,12 +1254,19 @@ public class StreamSync implements Serializable, Closeable {
       }
     }
 
-    if (writeClient != null) {
-      // Close Write client.
-      writeClient.close();
-    }
+    KeyGenUtils.recordComplexKeygenEncodingIfMissing(metaClient, writeConfig);
+    SparkRDDWriteClient previousWriteClient = writeClient;
     writeClient = new SparkRDDWriteClient<>(hoodieSparkContext, writeConfig, embeddedTimelineService);
-    onInitializingHoodieWriteClient.apply(writeClient);
+    // Switch the async table services before closing the previous client, so new runs use the new client. The switch
+    // does not wait for an active run; a run still using the previous client may fail once it is closed, and that
+    // failure stops ingestion with its cause.
+    try {
+      onInitializingHoodieWriteClient.apply(writeClient);
+    } finally {
+      if (previousWriteClient != null) {
+        previousWriteClient.close();
+      }
+    }
   }
 
   protected void releaseResources(String instantTime) {
@@ -1293,6 +1315,12 @@ public class StreamSync implements Serializable, Closeable {
     }
 
     if (metaClient != null) {
+      // NOTE: hoodie.meta.fields.mode is deliberately *not* folded in here. It is a table property, and
+      // BaseHoodieWriteClient#validateAgainstTableProperties owns the rule for every engine: a writer
+      // that states neither meta-field property inherits the table's mode, and one that states either is
+      // compared and rejected on mismatch. Inheriting here as well would pre-empt that comparison — a
+      // restart passing only hoodie.populate.meta.fields would silently adopt the table's mode instead
+      // of being told its setting conflicts.
       HoodieTableConfig tableConfig = metaClient.getTableConfig();
       // After upgrade to table version 9 with MySqlDebeziumAvroPayload, ordering fields are changed from
       // `_event_seq` to `_event_bin_file,_event_pos`. The logic here ensures that deltastreamer config is updated

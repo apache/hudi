@@ -51,6 +51,13 @@ public interface UpdateProcessor<T> {
    */
   BufferedRecord<T> processUpdate(String recordKey, BufferedRecord<T> previousRecord, BufferedRecord<T> mergedRecord, boolean isDelete);
 
+  /**
+   * Counts a base record that a delete removes after an earlier base record with the same key was processed. The change
+   * of the key was already processed with that record, so this one is neither returned nor reported to a callback.
+   */
+  default void processDeletedDuplicate() {
+  }
+
   static <T> UpdateProcessor<T> create(HoodieReadStats readStats, HoodieReaderContext<T> readerContext,
                                        boolean emitDeletes, Option<BaseFileUpdateCallback<T>> updateCallback,
                                        TypedProperties properties) {
@@ -105,6 +112,11 @@ public interface UpdateProcessor<T> {
       }
     }
 
+    @Override
+    public void processDeletedDuplicate() {
+      readStats.incrementNumDeletes();
+    }
+
     protected BufferedRecord<T> handleNonDeletes(BufferedRecord<T> previousRecord, BufferedRecord<T> mergedRecord) {
       T prevRow = previousRecord != null ? previousRecord.getRecord() : null;
       T mergedRow = mergedRecord.getRecord();
@@ -122,17 +134,21 @@ public interface UpdateProcessor<T> {
   class PayloadUpdateProcessor<T> extends StandardUpdateProcessor<T> {
     private final String payloadClass;
     private final Properties properties;
+    // null for other payloads, and when no record is already merged
+    private final Integer mergedRecordSchemaId;
 
     public PayloadUpdateProcessor(HoodieReadStats readStats, HoodieReaderContext<T> readerContext, boolean emitDeletes,
                                   Properties properties, String payloadClass) {
       super(readStats, readerContext, emitDeletes);
       this.payloadClass = payloadClass;
       this.properties = properties;
+      HoodieSchema mergedRecordSchema = HoodieRecordUtils.isExpressionPayloadClass(payloadClass) ? readerContext.getSchemaHandler().getMergedRecordSchema() : null;
+      this.mergedRecordSchemaId = mergedRecordSchema == null ? null : readerContext.getRecordContext().encodeSchema(mergedRecordSchema);
     }
 
     @Override
     protected BufferedRecord<T> handleNonDeletes(BufferedRecord<T> previousRecord, BufferedRecord<T> mergedRecord) {
-      if (previousRecord == null) {
+      if (previousRecord == null && (mergedRecordSchemaId == null || !mergedRecordSchemaId.equals(mergedRecord.getSchemaId()))) {
         // special case for payloads when there is no previous record
         HoodieSchema recordSchema = readerContext.getRecordContext().decodeAvroSchema(mergedRecord.getSchemaId());
         GenericRecord record = readerContext.getRecordContext().convertToAvroRecord(mergedRecord.getRecord(), recordSchema);
@@ -179,6 +195,11 @@ public interface UpdateProcessor<T> {
         callback.onInsert(recordKey, mergedRecord);
       }
       return result;
+    }
+
+    @Override
+    public void processDeletedDuplicate() {
+      delegate.processDeletedDuplicate();
     }
   }
 }

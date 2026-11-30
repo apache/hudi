@@ -22,12 +22,15 @@ package org.apache.hudi.common.engine;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.expression.Predicate;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordMerger;
 import org.apache.hudi.common.model.HoodieRecordPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.internal.HoodieSchemaException;
 import org.apache.hudi.common.serialization.CustomSerializer;
 import org.apache.hudi.common.serialization.DefaultSerializer;
 import org.apache.hudi.common.table.HoodieTableConfig;
@@ -45,8 +48,6 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableFilterIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.common.util.collection.Triple;
-import org.apache.hudi.expression.Predicate;
-import org.apache.hudi.internal.schema.HoodieSchemaException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -58,9 +59,9 @@ import lombok.Setter;
 import lombok.experimental.Accessors;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
 
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_DEPRECATED_WRITE_CONFIG_KEY;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY;
@@ -211,6 +212,35 @@ public abstract class HoodieReaderContext<T> {
   }
 
   /**
+   * Optionally returns an iterator over records matching the given keys directly from the file.
+   *
+   * <p>Reader contexts can override this when the underlying engine-specific reader supports key
+   * seeking. The default implementation scans the file and filters records by key.
+   */
+  public ClosableIterator<T> lookupRecords(
+      StoragePath filePath,
+      HoodieFileFormat fileFormat,
+      HoodieSchema readerSchema,
+      HoodieStorage storage,
+      List<String> keys,
+      boolean fullKey) throws IOException {
+    ClosableIterator<T> fileRecordIterator = getFileRecordIterator(
+        filePath, 0, FSUtils.getFileSize(storage, filePath), readerSchema, readerSchema, storage);
+    if (keys.isEmpty()) {
+      return fileRecordIterator;
+    }
+
+    HashSet<String> keySet = new HashSet<>(keys);
+    return new CloseableFilterIterator<>(fileRecordIterator, record -> {
+      String recordKey = recordContext.getRecordKey(record, readerSchema);
+      if (recordKey == null) {
+        throw new IllegalStateException(String.format("Record without a key (%s)", record));
+      }
+      return fullKey ? keySet.contains(recordKey) : keys.stream().anyMatch(recordKey::startsWith);
+    });
+  }
+
+  /**
    * @param mergeMode        record merge mode
    * @param mergeStrategyId  record merge strategy ID
    * @param mergeImplClasses custom implementation classes for record merging
@@ -317,12 +347,18 @@ public abstract class HoodieReaderContext<T> {
                                                             List<Pair<String, Object>> requiredPartitionFieldAndValues);
 
   /**
-   * Optional per-row transformer applied to log-block records before they reach the merger.
-   * Engines override this to align records with a projected read schema (e.g. Spark 4.1's
-   * PushVariantIntoScan). Default is no projection.
+   * Wraps a log-block record iterator to align its rows with a projected read schema before they
+   * reach the merger (e.g. Spark 4.1's PushVariantIntoScan rewrites variant columns into struct
+   * extractions on the base-file side, so avro log rows must be rewritten to match). Default is a
+   * no-op pass-through; the parquet log path projects natively via the reader, so only engines
+   * whose avro log reader needs an explicit row rewrite (currently the Spark reader context)
+   * override this.
+   *
+   * @param recordIterator the deserialized log-block records in {@code dataBlockSchema} shape
+   * @param dataBlockSchema the schema the records are in
    */
-  public Option<Function<T, T>> getLogBlockRecordProjection(HoodieSchema dataBlockSchema) {
-    return Option.empty();
+  public ClosableIterator<T> projectLogBlockRecords(ClosableIterator<T> recordIterator, HoodieSchema dataBlockSchema) {
+    return recordIterator;
   }
 
   public Option<Pair<String, String>> getPayloadClasses(TypedProperties props) {

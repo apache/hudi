@@ -18,8 +18,9 @@
 
 package org.apache.hudi.client.model;
 
-import org.apache.hudi.avro.HoodieAvroUtils;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.config.HoodieStorageConfig;
+import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieOperation;
@@ -46,7 +47,6 @@ import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
-import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.data.utils.JoinedRowData;
 
 import java.io.ByteArrayOutputStream;
@@ -126,6 +126,17 @@ public class HoodieFlinkRecord extends HoodieRecord<RowData> {
     return HoodieRecordType.FLINK;
   }
 
+  /**
+   * Returns the cached record key, computing and caching it on the first lookup if absent.
+   * The record context is not consulted when this record already carries a key.
+   */
+  public String getRecordKey(HoodieSchema recordSchema, RecordContext<RowData> recordContext) {
+    if (key == null) {
+      key = new HoodieKey(recordContext.getRecordKey(data, recordSchema), null);
+    }
+    return getRecordKey();
+  }
+
   @Override
   public String getRecordKey(HoodieSchema recordSchema, Option<BaseKeyGenerator> keyGeneratorOpt) {
     if (key == null) {
@@ -170,11 +181,10 @@ public class HoodieFlinkRecord extends HoodieRecord<RowData> {
       return LocalDate.ofEpochDay(((Integer) fieldValue).longValue());
     } else if (schemaType == HoodieSchemaType.TIMESTAMP && keepConsistentLogicalTimestamp) {
       HoodieSchema.Timestamp timestampSchema = (HoodieSchema.Timestamp) fieldSchema;
-      TimestampData ts = (TimestampData) fieldValue;
       if (timestampSchema.getPrecision() == HoodieSchema.TimePrecision.MILLIS) {
-        return ts.getMillisecond();
+        return fieldValue;
       } else if (timestampSchema.getPrecision() == HoodieSchema.TimePrecision.MICROS) {
-        return ts.getMillisecond() / 1000;
+        return ((Long) fieldValue) / 1000;
       }
     } else if (schemaType == HoodieSchemaType.DECIMAL) {
       return ((DecimalData) fieldValue).toBigDecimal();

@@ -20,20 +20,21 @@ package org.apache.hudi.table.action.commit;
 
 import org.apache.hudi.avro.model.HoodieClusteringGroup;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
-import org.apache.hudi.client.CommitMetadataResolverFactory;
-import org.apache.hudi.client.HoodieColumnStatsIndexUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.transaction.TransactionManager;
-import org.apache.hudi.client.utils.TransactionUtils;
+import org.apache.hudi.client.transaction.TransactionUtils;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.internal.HoodieSchemaException;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
@@ -53,7 +54,8 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieClusteringException;
 import org.apache.hudi.exception.HoodieCommitException;
 import org.apache.hudi.exception.HoodieIOException;
-import org.apache.hudi.internal.schema.HoodieSchemaException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
+import org.apache.hudi.metadata.HoodieMetadataWriteUtils;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.WorkloadProfile;
 import org.apache.hudi.table.WorkloadStat;
@@ -71,6 +73,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.config.HoodieWriteConfig.WRITE_STATUS_STORAGE_LEVEL_VALUE;
@@ -118,6 +121,36 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
 
   public HoodieWriteMetadata<O> execute(I inputRecords, Option<HoodieTimer> sourceReadAndIndexTimer) {
     return this.execute(inputRecords);
+  }
+
+  /**
+   * Refuses a write in the {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS} write mode that
+   * locates a record in a file group with a pending compaction. The record becomes a positional delete
+   * appended to the file slice of the compaction, while its positions point into the base file the
+   * compaction rewrites, so they would mark the wrong rows of the compacted base file.
+   */
+  protected void validateNoPositionalDeletesUnderPendingCompaction(WorkloadProfile profile) {
+    if (!config.shouldWriteUpdatesAsDeletesAndInserts()
+        || table.getMetaClient().getTableType() != HoodieTableType.MERGE_ON_READ) {
+      return;
+    }
+    Map<HoodieFileGroupId, String> pendingCompactionInstants = table.getFileSystemView().getPendingCompactionOperations()
+        .collect(Collectors.toMap(operation -> operation.getValue().getFileGroupId(), Pair::getKey));
+    if (pendingCompactionInstants.isEmpty()) {
+      return;
+    }
+    for (String partitionPath : profile.getPartitionPaths()) {
+      for (String fileId : profile.getWorkloadStat(partitionPath).getUpdateLocationToCount().keySet()) {
+        HoodieFileGroupId fileGroupId = new HoodieFileGroupId(partitionPath, fileId);
+        String compactionInstant = pendingCompactionInstants.get(fileGroupId);
+        if (compactionInstant != null) {
+          throw new HoodieNotSupportedException(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key()
+              + " cannot update or delete records of file group " + fileGroupId + " while compaction " + compactionInstant
+              + " is pending on it, since the record positions of the deletes refer to the base file being compacted. "
+              + "Retry the write after the compaction completes.");
+        }
+      }
+    }
   }
 
   /**
@@ -188,7 +221,7 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
       initializeLastCompletedTnxAndPendingInstants();
     }
     autoCommit(result);
-    log.info("Completed commit for " + instantTime);
+    log.info("Completed commit for {}", instantTime);
   }
 
   protected void autoCommit(HoodieWriteMetadata<O> result) {
@@ -216,7 +249,7 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
 
   protected void commit(HoodieWriteMetadata<O> result, List<HoodieWriteStat> writeStats) {
     String actionType = getCommitActionType();
-    log.info("Committing " + instantTime + ", action Type " + actionType + ", operation Type " + operationType);
+    log.info("Committing {}, action Type {}, operation Type {}", instantTime, actionType, operationType);
     result.setCommitted(true);
     result.setWriteStats(writeStats);
     // Finalize write
@@ -234,10 +267,10 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
       activeTimeline.saveAsComplete(false,
           table.getMetaClient().createNewInstant(State.INFLIGHT, actionType, instantTime), Option.of(metadata),
           completedInstant -> table.getMetaClient().getTableFormat().commit(metadata, completedInstant, table.getContext(), table.getMetaClient(), table.getViewManager()));
-      log.info("Committed " + instantTime);
+      log.info("Committed {}", instantTime);
       result.setCommitMetadata(Option.of(metadata));
       // update cols to Index as applicable
-      HoodieColumnStatsIndexUtils.updateColsToIndex(table, config, metadata, actionType,
+      HoodieMetadataWriteUtils.updateColsToIndex(table, config, metadata, actionType,
           (Functions.Function2<HoodieTableMetaClient, List<String>, Void>) (metaClient, columnsToIndex) -> {
             updateColumnsToIndexForColumnStats(metaClient, columnsToIndex);
             return null;
@@ -281,6 +314,7 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
                                                               Iterator<HoodieRecord<T>> recordItr) throws Exception;
 
   protected abstract Iterator<List<WriteStatus>> handleUpdate(String partitionPath, String fileId,
+                                                              long numUpdates,
                                                               Iterator<HoodieRecord<T>> recordItr) throws IOException;
 
   protected HoodieWriteMetadata<HoodieData<WriteStatus>> executeClustering(HoodieClusteringPlan clusteringPlan) {
@@ -308,7 +342,7 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
 
     writeMetadata.setWriteStatuses(statuses);
 
-    log.debug("Create place holder commit metadata for clustering with instant time " + instantTime);
+    log.debug("Create place holder commit metadata for clustering with instant time {}", instantTime);
     HoodieCommitMetadata commitMetadata = CommitUtils.buildMetadata(Collections.emptyList(), Collections.emptyMap(),
         extraMetadata, operationType, schema.get().toString(), getCommitActionType());
     writeMetadata.setCommitMetadata(Option.of(commitMetadata));

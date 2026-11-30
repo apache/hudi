@@ -33,6 +33,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -40,8 +42,13 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -92,6 +99,37 @@ public class TestRecordLevelIndexBackend {
   }
 
   @Test
+  public void testLazyEvictMultiplePartitionsWithoutRepeatedHeapScans() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      Map<String, ExternalSpillableMap<String, Integer>> maps = new HashMap<>();
+      for (String partition : Arrays.asList("protected", "old1", "recent", "old2", "old3", "retained")) {
+        ExternalSpillableMap<String, Integer> map = mapWithStorage(ONE_MB / 4);
+        maps.put(partition, map);
+        backend.getPartitionBucketCaches().put(partition,
+            backend.newBucketCache(map, partition.equals("recent") ? 2L : 1L));
+        doAnswer(invocation -> {
+          when(map.getCurrentInMemoryMapSize()).thenReturn(0L);
+          return null;
+        }).when(map).close();
+      }
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.singletonMap(2L, "002")), 3L);
+
+      backend.cleanIfNecessary(ONE_MB / 4, "protected");
+
+      assertEquals(Arrays.asList("protected", "recent", "retained"),
+          new ArrayList<>(backend.getPartitionBucketCaches().keySet()));
+      for (Map.Entry<String, ExternalSpillableMap<String, Integer>> entry : maps.entrySet()) {
+        verify(entry.getValue(), atMost(2)).getCurrentInMemoryMapSize();
+        if (backend.getPartitionBucketCaches().containsKey(entry.getKey())) {
+          verify(entry.getValue(), never()).close();
+        } else {
+          verify(entry.getValue()).close();
+        }
+      }
+    }
+  }
+
+  @Test
   public void testLazyEvictKeepsRecentPartition() throws Exception {
     try (RecordLevelIndexBackend backend = createBackend()) {
       backend.getPartitionBucketCaches().put("old", cacheWithHeapSize(backend, 800 * 1024, 1L));
@@ -120,6 +158,54 @@ public class TestRecordLevelIndexBackend {
   }
 
   @Test
+  public void testGetAndUpdateLazilyCreatedPartitionCache() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.registerMetrics(new UnregisteredMetricsGroup());
+
+      assertNull(backend.get("new-partition", "new-key"));
+
+      backend.onCheckpoint(3L);
+      backend.update("new-partition", "new-key", "new-file-group");
+
+      assertEquals("new-file-group", backend.get("new-partition", "new-key"));
+      assertEquals(1, backend.getPartitionBucketCaches().size());
+    }
+  }
+
+  @Test
+  public void testNewPartitionUsesAverageExistingCacheSize() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.registerMetrics(new UnregisteredMetricsGroup());
+      backend.getPartitionBucketCaches().put(
+          "existing", cacheWithHeapSize(backend, ONE_MB / 2, 1L));
+
+      assertEquals(ONE_MB / 2, backend.inferMemorySizeForCache());
+      assertNull(backend.get("new-partition", "new-key"));
+
+      assertTrue(backend.getPartitionBucketCaches().containsKey("existing"));
+      assertTrue(backend.getPartitionBucketCaches().containsKey("new-partition"));
+    }
+  }
+
+  @Test
+  public void testCheckpointCompletionUsesOldestInflightCheckpoint() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.getPartitionBucketCaches().put("old", cacheWithHeapSize(backend, 2 * ONE_MB, 1L));
+      Map<Long, String> inflightInstants = new HashMap<>();
+      inflightInstants.put(2L, "002");
+      inflightInstants.put(4L, "004");
+
+      backend.onCheckpointComplete(new TestCorrespondent(inflightInstants), 5L);
+      backend.cleanIfNecessary(0L, null);
+
+      assertFalse(backend.getPartitionBucketCaches().containsKey("old"));
+      assertThrows(IllegalArgumentException.class,
+          () -> backend.onCheckpointComplete(
+              new TestCorrespondent(Collections.singletonMap(1L, "001")), 6L));
+    }
+  }
+
+  @Test
   public void testPartitionCacheDictionaryEncodesFileGroupId() throws Exception {
     try (RecordLevelIndexBackend backend = createBackend()) {
       ExternalSpillableMap<String, Integer> recordKeyToFileGroupIdCode = mapWithStorage(0L);
@@ -128,10 +214,13 @@ public class TestRecordLevelIndexBackend {
       cache.putRecordKey("key1", "file-group-id-000000000000000000000001");
       cache.putRecordKey("key2", "file-group-id-000000000000000000000001");
       cache.putRecordKey("key3", "file-group-id-000000000000000000000002");
+      cache.bootstrapRecordKey("key4", "file-group-id-000000000000000000000002");
 
       assertEquals("file-group-id-000000000000000000000001", cache.getFileGroupId("key1"));
       assertEquals("file-group-id-000000000000000000000001", cache.getFileGroupId("key2"));
       assertEquals("file-group-id-000000000000000000000002", cache.getFileGroupId("key3"));
+      assertEquals("file-group-id-000000000000000000000002", cache.getFileGroupId("key4"));
+      assertEquals(4, cache.size());
       assertEquals(Integer.valueOf(0), recordKeyToFileGroupIdCode.get("key1"));
       assertEquals(Integer.valueOf(0), recordKeyToFileGroupIdCode.get("key2"));
       assertEquals(Integer.valueOf(1), recordKeyToFileGroupIdCode.get("key3"));
@@ -163,6 +252,60 @@ public class TestRecordLevelIndexBackend {
 
       assertNotNull(metricGroup.getHistogram("partition_bootstrap_latency_millis"));
       assertNotNull(metricGroup.getHistogram("partition_bootstrap_keys_loaded"));
+    }
+  }
+
+  @Test
+  public void testBootstrapCreatesCacheWithoutScanningPersistedIndex() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      // Metrics are intentionally left unregistered: bootstrapPartition() would NPE on the metrics
+      // field if it were invoked, so a clean call here proves bootstrap() skips the persisted-index scan.
+      backend.bootstrap("new-partition", "key1", "file-group-1");
+
+      assertEquals(1, backend.getPartitionBucketCaches().size());
+      assertEquals("file-group-1", backend.get("new-partition", "key1"));
+    }
+  }
+
+  @Test
+  public void testBootstrapReusesExistingPartitionCache() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.registerMetrics(new UnregisteredMetricsGroup());
+      backend.update("partition", "existing-key", "existing-file");
+
+      backend.bootstrap("partition", "new-key", "new-file");
+
+      assertEquals(1, backend.getPartitionBucketCaches().size());
+      assertEquals("existing-file", backend.get("partition", "existing-key"));
+      assertEquals("new-file", backend.get("partition", "new-key"));
+    }
+  }
+
+  @Test
+  public void testBootstrapDoesNotMarkCacheAsRecentlyUpdated() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.onCheckpoint(2L);
+      backend.bootstrap("bootstrapped", "key1", "file1");
+      backend.getPartitionBucketCaches().put("recent", cacheWithHeapSize(backend, 2 * ONE_MB, 2L));
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.emptyMap()), 2L);
+
+      backend.cleanIfNecessary(0L, "recent");
+
+      assertFalse(backend.getPartitionBucketCaches().containsKey("bootstrapped"),
+          "A bootstrapped-only cache must not be protected as a recent update, so it is evicted first");
+      assertTrue(backend.getPartitionBucketCaches().containsKey("recent"));
+    }
+  }
+
+  @Test
+  public void testLazyEvictReturnsWhenOnlyProtectedPartitionExceedsLimit() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.getPartitionBucketCaches().put("protected", cacheWithHeapSize(backend, 2 * ONE_MB, 1L));
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.emptyMap()), 2L);
+
+      backend.cleanIfNecessary(0L, "protected");
+
+      assertTrue(backend.getPartitionBucketCaches().containsKey("protected"));
     }
   }
 

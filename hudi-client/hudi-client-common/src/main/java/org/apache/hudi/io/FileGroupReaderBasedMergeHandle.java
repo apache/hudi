@@ -39,6 +39,11 @@ import org.apache.hudi.common.model.HoodieRecordDelegate;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.internal.InternalSchema;
+import org.apache.hudi.common.schema.internal.utils.AvroSchemaEvolutionUtils;
+import org.apache.hudi.common.schema.internal.utils.SchemaChangeUtils;
+import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.cdc.HoodieCDCUtils;
 import org.apache.hudi.common.table.read.BaseFileUpdateCallback;
 import org.apache.hudi.common.table.read.BufferedRecord;
@@ -48,16 +53,17 @@ import org.apache.hudi.common.table.read.HoodieRecordReader;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieUpsertException;
-import org.apache.hudi.internal.schema.InternalSchema;
-import org.apache.hudi.internal.schema.utils.AvroSchemaEvolutionUtils;
-import org.apache.hudi.internal.schema.utils.SerDeHelper;
-import org.apache.hudi.io.storage.HoodieFileWriterFactory;
+import org.apache.hudi.io.cdc.HoodieCDCLogWriter;
+import org.apache.hudi.io.cdc.HoodieCDCLogger;
+import org.apache.hudi.io.cdc.HoodieNativeCDCLogger;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.compact.strategy.CompactionStrategy;
+import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.GenericRecord;
@@ -103,16 +109,16 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
    * @param config instance of {@link HoodieWriteConfig} to use.
    * @param instantTime instant time of the current commit.
    * @param hoodieTable instance of {@link HoodieTable} being updated.
-   * @param recordItr iterator of records to be merged with the file.
+   * @param mergeContext context carrying incoming data to merge and its characteristics.
    * @param partitionPath partition path of the base file.
    * @param fileId file ID of the base file.
    * @param taskContextSupplier instance of {@link TaskContextSupplier} to use.
    * @param keyGeneratorOpt optional instance of {@link BaseKeyGenerator} to use for extracting keys from records.
    */
   public FileGroupReaderBasedMergeHandle(HoodieWriteConfig config, String instantTime, HoodieTable<T, I, K, O> hoodieTable,
-                                         Iterator<HoodieRecord<T>> recordItr, String partitionPath, String fileId,
+                                         MergeContext<T> mergeContext, String partitionPath, String fileId,
                                          TaskContextSupplier taskContextSupplier, Option<BaseKeyGenerator> keyGeneratorOpt) {
-    this(config, instantTime, hoodieTable, recordItr, partitionPath, fileId, taskContextSupplier, getLatestBaseFile(hoodieTable, partitionPath, fileId), keyGeneratorOpt);
+    this(config, instantTime, hoodieTable, mergeContext, partitionPath, fileId, taskContextSupplier, getLatestBaseFile(hoodieTable, partitionPath, fileId), keyGeneratorOpt);
   }
 
   /**
@@ -122,7 +128,7 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
    * @param config instance of {@link HoodieWriteConfig} to use.
    * @param instantTime instant time of the current commit.
    * @param hoodieTable instance of {@link HoodieTable} being updated.
-   * @param recordItr iterator of records to be merged with the file.
+   * @param mergeContext context carrying incoming data to merge and its characteristics.
    * @param partitionPath partition path of the base file.
    * @param fileId file ID of the base file.
    * @param taskContextSupplier instance of {@link TaskContextSupplier} to use.
@@ -130,16 +136,16 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
    * @param keyGeneratorOpt optional instance of {@link BaseKeyGenerator} to use for extracting keys from records.
    */
   public FileGroupReaderBasedMergeHandle(HoodieWriteConfig config, String instantTime, HoodieTable<T, I, K, O> hoodieTable,
-                                         Iterator<HoodieRecord<T>> recordItr, String partitionPath, String fileId,
+                                         MergeContext<T> mergeContext, String partitionPath, String fileId,
                                          TaskContextSupplier taskContextSupplier, HoodieBaseFile baseFile, Option<BaseKeyGenerator> keyGeneratorOpt) {
-    super(config, instantTime, hoodieTable, recordItr, partitionPath, fileId, taskContextSupplier, baseFile, keyGeneratorOpt);
+    super(config, instantTime, hoodieTable, mergeContext, partitionPath, fileId, taskContextSupplier, baseFile, keyGeneratorOpt);
     this.compactionOperation = Option.empty();
     TypedProperties properties = config.getProps();
     properties.putAll(hoodieTable.getMetaClient().getTableConfig().getProps());
     this.maxInstantTime = instantTime;
-    initRecordTypeAndCdcLogger(hoodieTable.getConfig().getRecordMerger().getRecordType());
+    initRecordType(hoodieTable.getConfig().getRecordMerger().getRecordType());
     this.props = TypedProperties.copy(config.getProps());
-    this.incomingRecordsItr = recordItr;
+    this.incomingRecordsItr = mergeContext.getRecordIterator();
   }
 
   /**
@@ -164,28 +170,24 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
     this.keyToNewRecords = Collections.emptyMap();
     this.readerContext = readerContext;
     this.compactionOperation = Option.of(compactionOperation);
-    initRecordTypeAndCdcLogger(enginRecordType);
+    initRecordType(enginRecordType);
     init(compactionOperation, this.partitionPath);
     this.props = TypedProperties.copy(config.getProps());
     this.incomingRecordsItr = null;
   }
 
-  private void initRecordTypeAndCdcLogger(HoodieRecord.HoodieRecordType enginRecordType) {
+  private void initRecordType(HoodieRecord.HoodieRecordType enginRecordType) {
     // If the table is a metadata table or the base file is an HFile, we use AVRO record type, otherwise we use the engine record type.
     this.recordType = hoodieTable.isMetadataTable() || HFILE.getFileExtension().equals(hoodieTable.getBaseFileExtension()) ? HoodieRecord.HoodieRecordType.AVRO : enginRecordType;
-    if (hoodieTable.getMetaClient().getTableConfig().isCDCEnabled()) {
-      this.cdcLogger = Option.of(createCDCLogWriter());
-    } else {
-      this.cdcLogger = Option.empty();
-    }
   }
 
   private HoodieCDCLogWriter<?> createCDCLogWriter() {
-    if (HoodieCDCLogWriterFactory.shouldWriteNativeCDCLogs(hoodieTable.getMetaClient().getTableConfig())) {
+    HoodieTableConfig tableConfig = hoodieTable.getMetaClient().getTableConfig();
+    if (CommonClientUtils.shouldWriteNativeLogs(config)) {
       return new HoodieNativeCDCLogger(
           instantTime,
           config,
-          hoodieTable.getMetaClient().getTableConfig(),
+          tableConfig,
           partitionPath,
           storage,
           getWriterSchema(),
@@ -200,12 +202,12 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
     return new HoodieCDCLogger(
         instantTime,
         config,
-        hoodieTable.getMetaClient().getTableConfig(),
+        tableConfig,
         partitionPath,
         storage,
         getWriterSchema(),
         createLogWriter(instantTime, HoodieCDCUtils.CDC_LOGFILE_SUFFIX, Option.empty()),
-        IOUtils.getMaxMemoryPerPartitionMerge(taskContextSupplier, config));
+        MergeUtils.getMaxMemoryPerPartitionMerge(taskContextSupplier, config));
   }
 
   private void init(CompactionOperation operation, String partitionPath) {
@@ -232,7 +234,7 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
           new StoragePath(config.getBasePath()),
           FSUtils.constructAbsolutePath(config.getBasePath(), partitionPath),
           hoodieTable.getPartitionMetafileFormat());
-      partitionMetadata.trySave();
+      partitionMetadata.trySave(partitionPath);
 
       String oldFileName = latestValidFilePath.isPresent() ? latestValidFilePath.get() : null;
       String newFileName = createNewFileName(oldFileName);
@@ -280,7 +282,9 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
     boolean usePosition = config.getBooleanOrDefault(MERGE_USE_RECORD_POSITIONS);
     Option<InternalSchema> internalSchemaOption = SerDeHelper.fromJson(config.getInternalSchema())
         .map(internalSchema -> AvroSchemaEvolutionUtils.reconcileSchema(writeSchemaWithMetaFields, internalSchema,
-            config.getBooleanOrDefault(HoodieCommonConfig.SET_NULL_FOR_MISSING_COLUMNS)));
+            config.getBooleanOrDefault(HoodieCommonConfig.SET_NULL_FOR_MISSING_COLUMNS),
+            SchemaChangeUtils.parseTimestampLogicalTypeOverrides(
+                config.getStringOrDefault(HoodieCommonConfig.TIMESTAMP_LOGICAL_TYPE_OVERRIDES))));
     long maxMemoryPerCompaction = getMaxMemoryForMerge();
     props.put(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), String.valueOf(maxMemoryPerCompaction));
     Option<Stream<HoodieLogFile>> logFilesStreamOpt = compactionOperation.map(op -> op.getDeltaFileNames().stream().map(logFileName ->
@@ -328,14 +332,15 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
         this.updatedRecordsWritten = readStats.getNumUpdates();
         this.recordsDeleted = readStats.getNumDeletes();
       }
-    } catch (IOException e) {
+    } catch (Exception e) {
+      closeFileWriterQuietly(e);
       throw new HoodieUpsertException("Failed to compact file group: " + fileId, e);
     }
   }
 
   protected long getMaxMemoryForMerge() {
-    return compactionOperation.isPresent() ? IOUtils.getMaxMemoryPerCompaction(taskContextSupplier, config)
-        : IOUtils.getMaxMemoryPerPartitionMerge(taskContextSupplier, config);
+    return compactionOperation.isPresent() ? MergeUtils.getMaxMemoryPerCompaction(taskContextSupplier, config)
+        : MergeUtils.getMaxMemoryPerPartitionMerge(taskContextSupplier, config);
   }
 
   protected HoodieRecordReader<T> getFileGroupReader(boolean usePosition, Option<InternalSchema> internalSchemaOption, TypedProperties props,
@@ -391,6 +396,7 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
   protected Option<BaseFileUpdateCallback<T>> createCallback() {
     List<BaseFileUpdateCallback<T>> callbacks = new ArrayList<>();
     // Handle CDC workflow.
+    Option<HoodieCDCLogWriter<?>> cdcLogger = getOrCreateCDCLogWriter();
     if (cdcLogger.isPresent()) {
       HoodieCDCLogWriter<?> logger = cdcLogger.get();
       if (logger instanceof HoodieNativeCDCLogger) {
@@ -422,6 +428,18 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
       }
     }
     return callbacks.isEmpty() ? Option.empty() : Option.of(CompositeCallback.of(callbacks));
+  }
+
+  private Option<HoodieCDCLogWriter<?>> getOrCreateCDCLogWriter() {
+    if (cdcLogger != null) {
+      return cdcLogger;
+    }
+    if (!hoodieTable.getMetaClient().getTableConfig().isCDCEnabled()) {
+      this.cdcLogger = Option.empty();
+    } else {
+      cdcLogger = Option.of(createCDCLogWriter());
+    }
+    return cdcLogger;
   }
 
   private static class CDCCallback<T> implements BaseFileUpdateCallback<T> {

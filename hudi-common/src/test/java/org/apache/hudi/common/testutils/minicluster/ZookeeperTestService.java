@@ -18,6 +18,8 @@
 
 package org.apache.hudi.common.testutils.minicluster;
 
+import org.apache.hudi.common.testutils.NetworkTestUtils;
+
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.conf.Configuration;
@@ -58,6 +60,9 @@ public class ZookeeperTestService {
 
   private static final int TICK_TIME = 2000;
   private static final int CONNECTION_TIMEOUT = 30000;
+  // Chosen once per JVM rather than fixed at 2828 so that surefire forks running this module concurrently
+  // each get their own Zookeeper port; within one JVM every ZookeeperTestService instance still shares the port, as before.
+  private static final int CLIENT_PORT = NetworkTestUtils.nextFreePort();
 
   /**
    * Configuration settings.
@@ -65,7 +70,7 @@ public class ZookeeperTestService {
   @Getter
   private Configuration hadoopConf;
   private String workDir;
-  private Integer clientPort = 2828;
+  private Integer clientPort = CLIENT_PORT;
   private String bindIP = "127.0.0.1";
   private Boolean clean = false;
   private int tickTime = 0;
@@ -101,7 +106,7 @@ public class ZookeeperTestService {
 
     // NOTE: Changed from the original, where InetSocketAddress was
     // originally created to bind to the wildcard IP, we now configure it.
-    log.info("Zookeeper force binding to: " + this.bindIP);
+    log.info("Zookeeper force binding to: {}", this.bindIP);
     standaloneServerFactory.configure(new InetSocketAddress(bindIP, clientPort), 1000);
 
     // Start up this ZK server
@@ -118,7 +123,7 @@ public class ZookeeperTestService {
     }
 
     started = true;
-    log.info("Zookeeper Minicluster service started on client port: " + clientPort);
+    log.info("Zookeeper Minicluster service started on client port: {}", clientPort);
     return zooKeeperServer;
   }
 
@@ -217,7 +222,7 @@ public class ZookeeperTestService {
         }
       } catch (IOException e) {
         // ignore as this is expected
-        log.info("server " + hostname + ":" + port + " not up " + e);
+        log.info("server {}:{} not up {}", hostname, port, e.toString());
       }
 
       if (System.currentTimeMillis() > start + timeout) {
@@ -234,5 +239,12 @@ public class ZookeeperTestService {
 
   public String connectString() {
     return bindIP + ":" + clientPort;
+  }
+
+  /**
+   * The per-JVM Zookeeper client port every instance of this service binds to.
+   */
+  public static int clientPort() {
+    return CLIENT_PORT;
   }
 }

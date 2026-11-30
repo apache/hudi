@@ -18,17 +18,18 @@
 
 package org.apache.hudi.common.table.log;
 
-import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.internal.InternalSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
 import org.apache.hudi.common.util.HoodieRecordUtils;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
-import org.apache.hudi.internal.schema.InternalSchema;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -46,27 +47,26 @@ public class HoodieLogFormatReader implements HoodieLogFormat.Reader {
   private final HoodieStorage storage;
   private final HoodieSchema readerSchema;
   private final InternalSchema internalSchema;
-  private final HoodieReaderContext<?> readerContext;
-  private final HoodieTableMetaClient metaClient;
+  private final HoodieTableConfig tableConfig;
+  private final StoragePath basePath;
   private final String recordKeyField;
   private final boolean enableInlineReading;
   private final int bufferSize;
 
-  HoodieLogFormatReader(HoodieStorage storage, List<HoodieLogFile> logFiles, HoodieSchema readerSchema,
-                        boolean reverseLogReader, int bufferSize, boolean enableRecordLookups,
+  HoodieLogFormatReader(HoodieStorage storage, HoodieTableMetaClient metaClient, List<HoodieLogFile> logFiles,
+                        HoodieSchema readerSchema, boolean reverseLogReader, int bufferSize, boolean enableRecordLookups,
                         String recordKeyField, InternalSchema internalSchema) throws IOException {
-    this(storage, null, null, logFiles, readerSchema, reverseLogReader, bufferSize, enableRecordLookups,
-        recordKeyField, internalSchema);
+    this(storage, metaClient == null ? null : metaClient.getTableConfig(), metaClient == null ? null : metaClient.getBasePath(),
+        logFiles, readerSchema, reverseLogReader, bufferSize, enableRecordLookups, recordKeyField, internalSchema);
   }
 
-  HoodieLogFormatReader(HoodieStorage storage, HoodieReaderContext<?> readerContext, HoodieTableMetaClient metaClient,
-                        List<HoodieLogFile> logFiles, HoodieSchema readerSchema,
-                        boolean reverseLogReader, int bufferSize, boolean enableRecordLookups,
+  HoodieLogFormatReader(HoodieStorage storage, HoodieTableConfig tableConfig, StoragePath basePath, List<HoodieLogFile> logFiles,
+                        HoodieSchema readerSchema, boolean reverseLogReader, int bufferSize, boolean enableRecordLookups,
                         String recordKeyField, InternalSchema internalSchema) throws IOException {
     this.logFiles = logFiles;
     this.storage = storage;
-    this.readerContext = readerContext;
-    this.metaClient = metaClient;
+    this.tableConfig = tableConfig;
+    this.basePath = basePath;
     this.readerSchema = readerSchema;
     this.bufferSize = bufferSize;
     this.recordKeyField = recordKeyField;
@@ -135,14 +135,22 @@ public class HoodieLogFormatReader implements HoodieLogFormat.Reader {
   }
 
   private HoodieLogFormat.Reader createReader(HoodieLogFile logFile, boolean reverseLogReader) throws IOException {
-    if (FSUtils.matchNativeLogFile(logFile.getFileName()).isPresent()) {
-      if (readerContext == null || metaClient == null) {
-        throw new HoodieNotSupportedException("Native log files require HoodieFileGroupReader based reader context");
+    if (FSUtils.isNativeLogFile(logFile.getFileName())) {
+      if (tableConfig == null) {
+        throw new HoodieNotSupportedException("Native log files require the table config");
       }
-      return new HoodieNativeLogFileReader(storage, logFile, readerContext, readerSchema,
-          HoodieRecordUtils.getOrderingFieldNames(readerContext.getMergeMode(), metaClient));
+      List<String> orderingFieldNames =
+          HoodieRecordUtils.getOrderingFieldNames(tableConfig.getRecordMergeMode(), tableConfig);
+      return new HoodieNativeLogFileReader(storage, logFile, readerSchema, internalSchema,
+          orderingFieldNames,
+          getRelativePartitionPath(logFile), tableConfig.getProps());
     }
     return new HoodieLogFileReader(storage, logFile, readerSchema, bufferSize, reverseLogReader,
         enableInlineReading, recordKeyField, internalSchema);
+  }
+
+  private String getRelativePartitionPath(HoodieLogFile logFile) {
+    StoragePath logFileParent = logFile.getPath().getParent();
+    return FSUtils.getRelativePartitionPath(basePath, logFileParent);
   }
 }

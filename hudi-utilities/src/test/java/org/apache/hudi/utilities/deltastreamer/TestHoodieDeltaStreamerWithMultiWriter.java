@@ -28,6 +28,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.checkpoint.CheckpointUtils;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.JavaTestUtils;
+import org.apache.hudi.common.testutils.minicluster.ZookeeperTestService;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.exception.HoodieException;
@@ -184,6 +185,11 @@ public class TestHoodieDeltaStreamerWithMultiWriter extends HoodieDeltaStreamerT
     prepJobConfig.configs.add(
         String.format("%s=%d", SourceTestConfig.MAX_UNIQUE_RECORDS_PROP.key(), totalRecords));
     prepJobConfig.configs.add(String.format("%s=false", HoodieCleanConfig.AUTO_CLEAN.key()));
+    // if we don't disable small file handling, log files may never get created and hence for MOR, compaction may not kick in.
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      prepJobConfig.configs.add(String.format("%s=3", HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key()));
+      prepJobConfig.configs.add(String.format("%s=0", HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key()));
+    }
     HoodieDeltaStreamer prepJob = new HoodieDeltaStreamer(prepJobConfig, jsc);
 
     // Prepare base dataset with some commits
@@ -256,6 +262,11 @@ public class TestHoodieDeltaStreamerWithMultiWriter extends HoodieDeltaStreamerT
     prepJobConfig.configs.add(
         String.format("%s=%d", SourceTestConfig.MAX_UNIQUE_RECORDS_PROP.key(), totalRecords));
     prepJobConfig.configs.add(String.format("%s=false", HoodieCleanConfig.AUTO_CLEAN.key()));
+    // if we don't disable small file handling, log files may never get created and hence for MOR, compaction may not kick in.
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      prepJobConfig.configs.add(String.format("%s=3", HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key()));
+      prepJobConfig.configs.add(String.format("%s=0", HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key()));
+    }
     HoodieDeltaStreamer prepJob = new HoodieDeltaStreamer(prepJobConfig, jsc);
 
     // Prepare base dataset with some commits
@@ -352,7 +363,7 @@ public class TestHoodieDeltaStreamerWithMultiWriter extends HoodieDeltaStreamerT
     props.setProperty("hoodie.write.lock.hivemetastore.database", "testdb1");
     props.setProperty("hoodie.write.lock.hivemetastore.table", "table1");
     props.setProperty("hoodie.write.lock.zookeeper.url", "127.0.0.1");
-    props.setProperty("hoodie.write.lock.zookeeper.port", "2828");
+    props.setProperty("hoodie.write.lock.zookeeper.port", String.valueOf(ZookeeperTestService.clientPort()));
     props.setProperty("hoodie.write.lock.wait_time_ms", "1200000");
     props.setProperty("hoodie.write.lock.num_retries", "10");
     props.setProperty("hoodie.write.lock.zookeeper.lock_key", "test_table");
@@ -406,6 +417,7 @@ public class TestHoodieDeltaStreamerWithMultiWriter extends HoodieDeltaStreamerT
 
     AtomicBoolean continuousFailed = new AtomicBoolean(false);
     AtomicBoolean backfillFailed = new AtomicBoolean(false);
+    AtomicBoolean prerequisiteHeld = new AtomicBoolean(false);
     try {
       Future regularIngestionJobFuture = service.submit(() -> {
         try {
@@ -420,7 +432,7 @@ public class TestHoodieDeltaStreamerWithMultiWriter extends HoodieDeltaStreamerT
         try {
           // trigger backfill at least after 1 requested entry is added to timeline from continuous job. If not, there is a chance that backfill will complete even before
           // continuous job starts.
-          awaitCondition(new GetCommitsAfterInstant(tableBasePath, lastSuccessfulCommit));
+          prerequisiteHeld.set(awaitCondition(new GetCommitsAfterInstant(tableBasePath, lastSuccessfulCommit)));
           backfillJob.sync();
         } catch (Throwable ex) {
           log.error("Backfilling job failed {}", ex.getMessage());
@@ -431,6 +443,10 @@ public class TestHoodieDeltaStreamerWithMultiWriter extends HoodieDeltaStreamerT
       backfillJobFuture.get();
       regularIngestionJobFuture.get();
       if (expectConflict) {
+        Assertions.assertTrue(prerequisiteHeld.get(),
+            "The backfill job started before the ingestion job committed anything after " + lastSuccessfulCommit
+                + ", so the two jobs never overlapped and no conflict could be raised. This is a test-side "
+                + "prerequisite that did not hold, not a conflict-handling failure.");
         Assertions.fail("Failed to handle concurrent writes");
       }
     } catch (Exception e) {
@@ -483,18 +499,28 @@ public class TestHoodieDeltaStreamerWithMultiWriter extends HoodieDeltaStreamerT
     }
   }
 
-  private static void awaitCondition(GetCommitsAfterInstant callback) throws InterruptedException {
+  /**
+   * Waits for the continuous ingestion job to place a commit after the instant the callback was built with, the
+   * prerequisite for the backfill job to overlap with it. The return value lets the caller tell a prerequisite
+   * that never held from a genuine conflict-handling failure.
+   *
+   * @return true if the commit landed within the budget, false if the budget expired.
+   */
+  private static boolean awaitCondition(GetCommitsAfterInstant callback) throws InterruptedException {
     long startTime = System.currentTimeMillis();
     long soFar = 0;
     while (soFar <= 5000) {
       if (callback.getCommitsAfterInstant() > 0) {
-        break;
+        log.warn("Awaiting completed in {}", System.currentTimeMillis() - startTime);
+        return true;
       } else {
         Thread.sleep(500);
         soFar += 500;
       }
     }
-    log.warn("Awaiting completed in {}", System.currentTimeMillis() - startTime);
+    log.error("The continuous job placed no commit after {} within {} ms, so the backfill job is about to start "
+        + "unsynchronized with it", callback.lastSuccessfulCommit, System.currentTimeMillis() - startTime);
+    return false;
   }
 
 }

@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.text.ParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -72,6 +73,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 
 /**
  * Tests {@link HoodieActiveTimeline}.
@@ -351,7 +355,8 @@ public class TestHoodieActiveTimeline extends HoodieCommonTestHarness {
     checkTimeline.accept(timeline.getSavePointTimeline(), Collections.singleton(HoodieTimeline.SAVEPOINT_ACTION));
     checkTimeline.accept(timeline.getAllCommitsTimeline(), CollectionUtils.createSet(
         HoodieTimeline.COMMIT_ACTION, HoodieTimeline.DELTA_COMMIT_ACTION, HoodieTimeline.CLEAN_ACTION, HoodieTimeline.COMPACTION_ACTION, HoodieTimeline.LOG_COMPACTION_ACTION,
-        HoodieTimeline.REPLACE_COMMIT_ACTION, HoodieTimeline.CLUSTERING_ACTION, HoodieTimeline.SAVEPOINT_ACTION, HoodieTimeline.ROLLBACK_ACTION, HoodieTimeline.INDEXING_ACTION));
+        HoodieTimeline.REPLACE_COMMIT_ACTION, HoodieTimeline.CLUSTERING_ACTION, HoodieTimeline.SAVEPOINT_ACTION, HoodieTimeline.ROLLBACK_ACTION, HoodieTimeline.INDEXING_ACTION,
+        HoodieTimeline.RESTORE_ACTION));
 
     // Get some random Instants
     Random rand = new Random();
@@ -768,10 +773,29 @@ public class TestHoodieActiveTimeline extends HoodieCommonTestHarness {
     assertEquals(Option.empty(),
         TimelineUtils.parseDateFromInstantTimeSafely(HoodieTimeline.INIT_INSTANT_TS + "001"));
 
-    // Test a valid instant timestamp, should equal the same result as ActiveTimelineUtils.parseDateFromInstantTime
+    // Test a valid instant timestamp, should equal the same result as TimelineUtils.parseDateFromInstantTime
     String testInstant = "20210101120101";
     assertEquals(TimelineUtils.parseDateFromInstantTime(testInstant).getTime(),
         TimelineUtils.parseDateFromInstantTimeSafely(testInstant).get().getTime());
+  }
+
+  @Test
+  public void testCompactionCompletionActionWithTimelineOnlyImplementingPlainTransitions() {
+    HoodieActiveTimeline plainTimeline = mock(HoodieActiveTimeline.class, CALLS_REAL_METHODS);
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    HoodieInstant compactionInflight = INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMPACTION_ACTION, "1");
+    HoodieInstant compactionCompleted = INSTANT_GENERATOR.createNewInstant(State.COMPLETED, HoodieTimeline.COMMIT_ACTION, "1");
+    HoodieInstant logCompactionInflight = INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.LOG_COMPACTION_ACTION, "2");
+    HoodieInstant logCompactionCompleted = INSTANT_GENERATOR.createNewInstant(State.COMPLETED, HoodieTimeline.DELTA_COMMIT_ACTION, "2");
+    doReturn(compactionCompleted).when(plainTimeline).transitionCompactionInflightToComplete(false, compactionInflight, metadata);
+    doReturn(logCompactionCompleted).when(plainTimeline).transitionLogCompactionInflightToComplete(false, logCompactionInflight, metadata);
+
+    List<HoodieInstant> notifiedInstants = new ArrayList<>();
+    assertSame(compactionCompleted,
+        plainTimeline.transitionCompactionInflightToComplete(false, compactionInflight, metadata, notifiedInstants::add));
+    assertSame(logCompactionCompleted,
+        plainTimeline.transitionLogCompactionInflightToComplete(false, logCompactionInflight, metadata, notifiedInstants::add));
+    assertEquals(Arrays.asList(compactionCompleted, logCompactionCompleted), notifiedInstants);
   }
 
   @Test

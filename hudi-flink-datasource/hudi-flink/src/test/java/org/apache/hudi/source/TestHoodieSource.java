@@ -18,32 +18,47 @@
 
 package org.apache.hudi.source;
 
+import org.apache.hudi.adapter.DataStreamScanProviderAdapter;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.PartitionPathEncodeUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.bucket.BucketIdentifier;
+import org.apache.hudi.source.enumerator.HoodieSplitEnumeratorState;
+import org.apache.hudi.source.enumerator.HoodieStaticSplitEnumerator;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
 import org.apache.hudi.source.reader.HoodieRecordEmitter;
 import org.apache.hudi.source.reader.function.HoodieSplitReaderFunction;
+import org.apache.hudi.source.reader.function.SplitReaderFunction;
+import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
+import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
+import org.apache.hudi.table.HoodieTableSource;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.util.HoodieSchemaConverter;
+import org.apache.hudi.util.SerializableSchema;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 
 import org.apache.flink.api.connector.source.Boundedness;
+import org.apache.flink.api.connector.source.SplitEnumerator;
+import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.expressions.CallExpression;
@@ -57,6 +72,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.Arrays;
@@ -66,8 +82,12 @@ import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Test cases for {@link HoodieSource}.
@@ -151,6 +171,30 @@ public class TestHoodieSource {
     List<HoodieSourceSplit> splits = source.createBatchHoodieSplits();
 
     assertNotNull(splits, "Splits should not be null for incremental query");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {100, 256})
+  void testCdcSplitCompactionMemoryInBytes(int memoryMiB) throws Exception {
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
+    conf.set(FlinkOptions.CDC_ENABLED, true);
+    conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, true);
+    conf.set(FlinkOptions.COMPACTION_MAX_MEMORY, memoryMiB);
+    TestData.writeData(Collections.singletonList(TestData.DATA_SET_INSERT.get(0)), conf);
+
+    conf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_INCREMENTAL);
+    HoodieTableSource tableSource = new HoodieTableSource(
+        SerializableSchema.create(TestConfigurations.TABLE_SCHEMA), tablePath,
+        Collections.singletonList(conf.get(FlinkOptions.PARTITION_PATH_FIELD)), "default-par", conf);
+    DataStreamScanProviderAdapter provider = (DataStreamScanProviderAdapter) tableSource.getScanRuntimeProvider(null);
+    SourceTransformation<?, ?, ?> transformation = (SourceTransformation<?, ?, ?>)
+        provider.produceDataStream(StreamExecutionEnvironment.getExecutionEnvironment()).getTransformation();
+    HoodieSource<?> source = (HoodieSource<?>) transformation.getSource();
+
+    List<HoodieSourceSplit> splits = source.createBatchHoodieSplits();
+    assertEquals(1, splits.size());
+    HoodieCdcSourceSplit split = assertInstanceOf(HoodieCdcSourceSplit.class, splits.get(0));
+    assertEquals(memoryMiB * 1024L * 1024, split.getMaxCompactionMemoryInBytes());
   }
 
   @Test
@@ -418,6 +462,50 @@ public class TestHoodieSource {
     assertNotNull(splits, "Incremental splits with pruner should not be null");
   }
 
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testConstructorRejectsNullCollaborators() {
+    HoodieScanContext scanContext = mock(HoodieScanContext.class);
+    SerializableSupplier<SplitReaderFunction<RowData>> readerSupplier = mock(SerializableSupplier.class);
+    SerializableComparator<HoodieSourceSplit> comparator = mock(SerializableComparator.class);
+    HoodieTableMetaClient client = mock(HoodieTableMetaClient.class);
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    HoodieRecordEmitter<RowData> emitter = mock(HoodieRecordEmitter.class);
+    when(client.getTableConfig()).thenReturn(tableConfig);
+    when(tableConfig.getTableName()).thenReturn("test_table");
+
+    assertThrows(IllegalArgumentException.class,
+        () -> new HoodieSource<>(null, readerSupplier, comparator, client, emitter));
+    assertThrows(IllegalArgumentException.class,
+        () -> new HoodieSource<>(scanContext, null, comparator, client, emitter));
+    assertThrows(IllegalArgumentException.class,
+        () -> new HoodieSource<>(scanContext, readerSupplier, null, client, emitter));
+    assertThrows(IllegalArgumentException.class,
+        () -> new HoodieSource<>(scanContext, readerSupplier, comparator, null, emitter));
+    assertThrows(IllegalArgumentException.class,
+        () -> new HoodieSource<>(scanContext, readerSupplier, comparator, client, null));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testCreateAndRestoreStaticEnumerator() throws Exception {
+    metaClient = HoodieTestUtils.init(tempDir.getAbsolutePath(), HoodieTableType.COPY_ON_WRITE);
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
+    HoodieSource<RowData> source = createHoodieSource(conf, metaClient);
+    SplitEnumeratorContext<HoodieSourceSplit> context = mock(SplitEnumeratorContext.class);
+    when(context.currentParallelism()).thenReturn(1);
+
+    SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> created =
+        source.createEnumerator(context);
+    HoodieSplitEnumeratorState state = new HoodieSplitEnumeratorState(
+        Collections.emptyList(), Option.empty(), Option.empty());
+    SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> restored =
+        source.restoreEnumerator(context, state);
+
+    assertInstanceOf(HoodieStaticSplitEnumerator.class, created);
+    assertInstanceOf(HoodieStaticSplitEnumerator.class, restored);
+  }
+
   // Helper methods
 
   private HoodieSource<RowData> createHoodieSource(Configuration conf, HoodieTableMetaClient metaClient) {
@@ -465,18 +553,18 @@ public class TestHoodieSource {
         .build();
     HoodieSchema schema = HoodieSchemaConverter.convertToSchema(rowType);
     HadoopStorageConfiguration hadoopConf = new HadoopStorageConfiguration(HadoopConfigurations.getHadoopConf(conf));
-    HoodieSplitReaderFunction splitReaderFunction = new HoodieSplitReaderFunction(
-        conf,
-        schema, // schema will be resolved from table
-        schema, // required schema
-        InternalSchemaManager.get(hadoopConf, this.metaClient),
-        conf.get(FlinkOptions.MERGE_TYPE),
-        Collections.emptyList(),
-            false);
+    InternalSchemaManager internalSchemaManager = InternalSchemaManager.get(hadoopConf, this.metaClient);
 
     return new HoodieSource<>(
         scanContext,
-        splitReaderFunction,
+        () -> new HoodieSplitReaderFunction(
+            conf,
+            schema, // schema will be resolved from table
+            schema, // required schema
+            internalSchemaManager,
+            conf.get(FlinkOptions.MERGE_TYPE),
+            Collections.emptyList(),
+            false),
         new HoodieSourceSplitComparator(),
         metaClient,
         new HoodieRecordEmitter<>());

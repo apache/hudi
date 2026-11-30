@@ -18,7 +18,6 @@
 
 package org.apache.hudi.metadata;
 
-import org.apache.hudi.avro.AvroSchemaCache;
 import org.apache.hudi.avro.model.HoodieMetadataBloomFilter;
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.avro.model.HoodieMetadataFileInfo;
@@ -36,18 +35,18 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCache;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.util.CollectionUtils;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.hash.ColumnIndexID;
 import org.apache.hudi.common.util.hash.FileIndexID;
 import org.apache.hudi.common.util.hash.PartitionIndexID;
+import org.apache.hudi.core.index.expression.HoodieExpressionIndex;
+import org.apache.hudi.core.io.storage.HoodieAvroHFileReaderImplBase;
 import org.apache.hudi.exception.HoodieMetadataException;
-import org.apache.hudi.index.expression.HoodieExpressionIndex;
-import org.apache.hudi.io.storage.HoodieAvroHFileReaderImplBase;
-import org.apache.hudi.stats.HoodieColumnRangeMetadata;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
-import org.apache.hudi.util.Lazy;
 
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
@@ -106,11 +105,13 @@ import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getPartitionStats
  */
 public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadataPayload> {
 
-  // Note: Variable is unused, but caching is required.
+  // Unused as a variable. Interning the class schema when this class loads keeps the reference check in getInsertValue
+  // hitting for equal schemas interned later; getInsertValue does not depend on it.
   private static final HoodieSchema HOODIE_METADATA_SCHEMA = HoodieSchemaCache.intern(
       HoodieSchema.fromAvroSchema(HoodieMetadataRecord.getClassSchema()));
-  // Cache the Avro schema reference for O(1) equality checks during Avro.Schema -> HoodieSchema migration
-  private static final Schema HOODIE_METADATA_AVRO_SCHEMA = AvroSchemaCache.intern(HoodieMetadataRecord.getClassSchema());
+  // Held for the reference-equality fast path in getInsertValue: getClassSchema() returns the
+  // generated class's SCHEMA$ singleton, so no interning is needed.
+  private static final Schema HOODIE_METADATA_AVRO_SCHEMA = HoodieMetadataRecord.getClassSchema();
   /**
    * Field offsets when metadata fields are present
    */
@@ -321,7 +322,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
     filesAdded.forEach((fileName, fileSize) -> {
       // Assert that the file-size of the file being added is positive, since Hudi
       // should not be creating empty files
-      checkState(fileSize > 0, "File name " + fileName
+      checkState(fileSize > 0, () -> "File name " + fileName
           + ", is a 0 byte file. It does not have any contents");
       fileInfo.put(fileName, new HoodieMetadataFileInfo(fileSize, false));
     });
@@ -360,7 +361,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
                                                                                     String metadataPartitionName) {
     checkArgument(!baseFileName.contains(StoragePath.SEPARATOR)
             && FSUtils.isBaseFile(new StoragePath(baseFileName)),
-        "Invalid base file '" + baseFileName + "' for MetaIndexBloomFilter!");
+        () -> "Invalid base file '" + baseFileName + "' for MetaIndexBloomFilter!");
     final String bloomFilterIndexKey = getBloomFilterRecordKey(partitionName, baseFileName);
     HoodieKey key = new HoodieKey(bloomFilterIndexKey, metadataPartitionName);
 
@@ -383,9 +384,9 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
 
     // Validation of record merge scenario. Only records of same type and key can be combined. 
     checkArgument(previousRecord.type == type,
-        "Cannot combine " + previousRecord.type + " with " + type);
+        () -> "Cannot combine " + previousRecord.type + " with " + type);
     checkArgument(previousRecord.key.equals(key),
-        "Cannot combine " + previousRecord.key + " with " + key + " as the keys differ");
+        () -> "Cannot combine " + previousRecord.key + " with " + key + " as the keys differ");
 
     return MetadataPartitionType.get(type).combineMetadataPayloads(previousRecord, this);
   }
@@ -425,9 +426,12 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
     }
 
     // TODO: feature(schema): Swap this over to HOODIE_METADATA_SCHEMA after HoodieRecordPayload implementations are using HoodieSchema
-    // Uses cached Avro schema reference for O(1) equality check.
-    if (schema == null || schema == HOODIE_METADATA_AVRO_SCHEMA) {
-      // If the schema is same or none is provided, we can return the record directly
+    // The reference check is the fast path. The metadata schema has no meta fields, so an equal copy of it
+    // (parsed from its string form, for example on an executor) also gets the generated record: the
+    // branch below expects a schema that starts with the meta fields.
+    if (schema == null || schema == HOODIE_METADATA_AVRO_SCHEMA
+        || schema.getField(HoodieRecord.RECORD_KEY_METADATA_FIELD) == null) {
+      // No schema, or one without meta fields: return the generated record directly
       HoodieMetadataRecord record = new HoodieMetadataRecord(key, type, filesystemMetadata, bloomFilterMetadata,
           columnStatMetadata, recordIndexMetadata, secondaryIndexMetadata);
       return Option.of(record);

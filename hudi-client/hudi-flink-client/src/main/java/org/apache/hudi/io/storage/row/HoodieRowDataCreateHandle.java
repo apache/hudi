@@ -29,14 +29,15 @@ import org.apache.hudi.common.model.HoodieRecordDelegate;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.IOType;
+import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieInsertException;
-import org.apache.hudi.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
@@ -80,6 +81,7 @@ public class HoodieRowDataCreateHandle implements Serializable {
   private final String fileId;
   private final boolean preserveHoodieMetadata;
   private final boolean skipMetadataWrite;
+  private final MetaFieldsMode metaFieldsMode;
   // The schema (with meta fields appended when required) used to create the file writer.
   private final HoodieSchema writerSchema;
   private final HoodieStorage storage;
@@ -105,6 +107,7 @@ public class HoodieRowDataCreateHandle implements Serializable {
     this.newRecordLocation = new HoodieRecordLocation(instantTime, fileId);
     this.preserveHoodieMetadata = preserveHoodieMetadata;
     this.skipMetadataWrite = skipMetadataWrite;
+    this.metaFieldsMode = writeConfig.getMetaFieldsMode();
     this.writerSchema = schema;
     this.currTimer = HoodieTimer.start();
     this.storage = table.getStorage();
@@ -124,13 +127,13 @@ public class HoodieRowDataCreateHandle implements Serializable {
               new StoragePath(writeConfig.getBasePath()),
               FSUtils.constructAbsolutePath(writeConfig.getBasePath(), partitionPath),
               table.getPartitionMetafileFormat());
-      partitionMetadata.trySave();
+      partitionMetadata.trySave(partitionPath);
       createMarkerFile(partitionPath, FSUtils.makeBaseFileName(this.instantTime, getWriteToken(), this.fileId, table.getBaseFileExtension()));
       this.fileWriter = createNewFileWriter(path, table, writeConfig, this.instantTime);
     } catch (IOException e) {
       throw new HoodieInsertException("Failed to initialize file writer for path " + path, e);
     }
-    log.info("New handle created for partition :" + partitionPath + " with fileId " + fileId);
+    log.info("New handle created for partition :{} with fileId {}", partitionPath, fileId);
   }
 
   /**
@@ -149,14 +152,26 @@ public class HoodieRowDataCreateHandle implements Serializable {
       String commitInstant;
       RowData rowData;
       if (!skipMetadataWrite) {
-        seqId = preserveHoodieMetadata
-            ? record.getString(HoodieRecord.COMMIT_SEQNO_METADATA_FIELD_ORD).toString()
-            : HoodieRecord.generateSequenceId(instantTime, taskPartitionId, SEQGEN.getAndIncrement());
-        commitInstant = preserveHoodieMetadata
-            ? record.getString(HoodieRecord.COMMIT_TIME_METADATA_FIELD_ORD).toString()
-            : instantTime;
-        rowData = HoodieRowDataCreation.create(commitInstant, seqId, recordKey, partitionPath, path.getName(),
-            record, writeConfig.allowOperationMetadataField(), preserveHoodieMetadata);
+        if (metaFieldsMode == MetaFieldsMode.ALL) {
+          seqId = preserveHoodieMetadata
+              ? record.getString(HoodieRecord.COMMIT_SEQNO_METADATA_FIELD_ORD).toString()
+              : HoodieRecord.generateSequenceId(instantTime, taskPartitionId, SEQGEN.getAndIncrement());
+          commitInstant = preserveHoodieMetadata
+              ? record.getString(HoodieRecord.COMMIT_TIME_METADATA_FIELD_ORD).toString()
+              : instantTime;
+          rowData = HoodieRowDataCreation.create(commitInstant, seqId, recordKey, partitionPath, path.getName(),
+              record, writeConfig.allowOperationMetadataField(), preserveHoodieMetadata);
+        } else if (metaFieldsMode == MetaFieldsMode.NONE) {
+          rowData = HoodieRowDataCreation.create(null, null, null, null, null,
+              record, writeConfig.allowOperationMetadataField(), preserveHoodieMetadata);
+        } else {
+          commitInstant = !metaFieldsMode.isCommitTimePopulated() ? null : preserveHoodieMetadata
+              ? record.getString(HoodieRecord.COMMIT_TIME_METADATA_FIELD_ORD).toString()
+              : instantTime;
+          rowData = HoodieRowDataCreation.create(commitInstant, null, null, null,
+              metaFieldsMode.isFileNamePopulated() ? path.getName() : null,
+              record, writeConfig.allowOperationMetadataField(), preserveHoodieMetadata);
+        }
       } else {
         rowData = record;
       }
@@ -170,7 +185,7 @@ public class HoodieRowDataCreateHandle implements Serializable {
             ? HoodieRecordDelegate.create(recordKey, partitionPath, null, newRecordLocation) : null;
         writeStatus.markSuccess(recordDelegate, recordMetadata);
       } catch (Throwable t) {
-        log.error("Error writing record " + record, t);
+        log.error("Error writing record {}", record, t);
         if (!writeConfig.getIgnoreWriteFailed()) {
           throw new HoodieException(t.getMessage(), t);
         }

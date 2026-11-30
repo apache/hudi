@@ -66,6 +66,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -401,6 +402,7 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
 
     PartitionPruners.PartitionPruner partitionPruner =
         PartitionPruners.builder().rowType(TestConfigurations.ROW_TYPE).basePath(basePath).metaClient(metaClient).conf(conf).columnStatsProbe(columnStatsProbe).build();
+    assertEquals(Collections.singleton("par3"), partitionPruner.filter(Arrays.asList("par1", "par2", "par3", "par4")));
     IncrementalInputSplits iis = IncrementalInputSplits.builder()
         .conf(conf)
         .path(new Path(basePath))
@@ -409,7 +411,14 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
         .build();
     IncrementalInputSplits.Result result = iis.inputSplits(metaClient, null, false);
     List<String> partitions = getFilteredPartitions(result);
-    assertEquals(Arrays.asList("par3"), partitions);
+    assertEquals(Collections.singletonList("par3"), partitions);
+
+    PartitionPruners.PartitionPruner chainedPruner = PartitionPruners.builder()
+        .rowType(TestConfigurations.ROW_TYPE).basePath(basePath).metaClient(metaClient).conf(conf)
+        .columnStatsProbe(columnStatsProbe).candidatePartitions(Arrays.asList("par1", "par3")).build();
+    IncrementalInputSplits chainedSplits = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE).partitionPruner(chainedPruner).build();
+    assertEquals(Collections.singletonList("par3"), getFilteredPartitions(chainedSplits.inputSplits(metaClient, null, false)));
   }
 
   @Test
@@ -810,5 +819,16 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
     assertNotNull(result, "Batch result should not be null for table type: " + tableType);
     assertNotNull(result.getSplits(), "Batch splits should not be null for table type: " + tableType);
     assertFalse(result.getSplits().isEmpty(), "Batch splits should not be empty for table type: " + tableType);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testMergeListHandlesEmptyAndPopulatedInputs() throws Exception {
+    Method mergeList = IncrementalInputSplits.class.getDeclaredMethod("mergeList", List.class, List.class);
+    mergeList.setAccessible(true);
+
+    assertEquals(List.of(1), mergeList.invoke(null, Collections.emptyList(), List.of(1)));
+    assertEquals(List.of(1), mergeList.invoke(null, List.of(1), Collections.emptyList()));
+    assertEquals(List.of(1, 2), mergeList.invoke(null, List.of(1), List.of(2)));
   }
 }

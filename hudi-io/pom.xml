@@ -116,6 +116,9 @@
               <goal>shade</goal>
             </goals>
             <configuration>
+              <!-- The shaded jar is attached under the "shaded" classifier and the primary jar stays
+                   unshaded, so the published POM must keep declaring protobuf-java: reducing it would strip
+                   a dependency the primary jar really needs. -->
               <createDependencyReducedPom>false</createDependencyReducedPom>
               <shadedArtifactAttached>true</shadedArtifactAttached>
               <shadedClassifierName>shaded</shadedClassifierName>
@@ -185,7 +188,7 @@
 
     <dependency>
       <groupId>org.apache.logging.log4j</groupId>
-      <artifactId>log4j-slf4j-impl</artifactId>
+      <artifactId>log4j-slf4j2-impl</artifactId>
       <version>${log4j2.version}</version>
       <scope>provided</scope>
     </dependency>

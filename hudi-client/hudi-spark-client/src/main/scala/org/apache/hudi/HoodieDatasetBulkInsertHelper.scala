@@ -96,7 +96,7 @@ object HoodieDatasetBulkInsertHelper
 
       val prependedRdd: RDD[InternalRow] = {
         injectSQLConf(df.queryExecution.toRdd.mapPartitions { iter =>
-          val typedProps = TypedProperties.copy(config.getProps)
+          val typedProps = KeyGenUtils.withComplexKeyGenEncoding(TypedProperties.copy(config.getProps), tableConfig)
           if (autoGenerateRecordKeys) {
             typedProps.setProperty(KeyGenUtils.RECORD_KEY_GEN_PARTITION_ID_CONFIG, String.valueOf(TaskContext.getPartitionId()))
             typedProps.setProperty(KeyGenUtils.RECORD_KEY_GEN_INSTANT_TIME_CONFIG, instantTime)
@@ -137,7 +137,12 @@ object HoodieDatasetBulkInsertHelper
       //       need access to the [[InternalRow]] and therefore can avoid the need
       //       to dereference [[DataFrame]] into [[RDD]]
       val query = df.queryExecution.logical
-      val metaFieldsStubs = metaFields.map(f => Alias(Literal(UTF8String.EMPTY_UTF8, dataType = StringType), f.name)())
+      // Nullable null stubs — the actual meta-column values are set downstream by
+      // HoodieRowCreateHandle.write based on hoodie.meta.fields.mode. Using a null literal (rather
+      // than an empty-string literal) guarantees the resulting StructField's nullable=true so the
+      // physical Parquet column is written as OPTIONAL and can hold nulls under selective / NONE
+      // modes.
+      val metaFieldsStubs = metaFields.map(f => Alias(Literal.create(null, StringType), f.name)())
       val prependedQuery = Project(metaFieldsStubs ++ query.output, query)
 
       sparkAdapter.getUnsafeUtils.createDataFrameFrom(df.sparkSession, prependedQuery)
@@ -155,8 +160,29 @@ object HoodieDatasetBulkInsertHelper
                  table: HoodieTable[_, _, _, _],
                  writeConfig: HoodieWriteConfig,
                  arePartitionRecordsSorted: Boolean,
-                 shouldPreserveHoodieMetadata: Boolean): HoodieData[WriteStatus] = {
-    val schema = HoodieSchemaConversionUtils.alignFieldsNullability(dataset.schema, HoodieSchema.parse(writeConfig.getSchema))
+                 shouldPreserveHoodieMetadata: Boolean): HoodieData[WriteStatus] =
+    bulkInsert(dataset, instantTime, table, writeConfig, arePartitionRecordsSorted, shouldPreserveHoodieMetadata,
+      writerSchema(dataset.schema, writeConfig))
+
+  /**
+   * The schema the bulk-insert writers use for a dataset: its schema, with field nullability aligned to the table
+   * schema in `writeConfig`.
+   */
+  def writerSchema(datasetSchema: StructType, writeConfig: HoodieWriteConfig): StructType =
+    HoodieSchemaConversionUtils.alignFieldsNullability(datasetSchema, HoodieSchema.parse(writeConfig.getSchema))
+
+  /**
+   * Same as above, with the writer schema (see [[writerSchema]]) supplied by the caller. The write closure captures
+   * it, so a caller that unions many bulk inserts into one stage (clustering) passes one shared instance: Spark ships
+   * the whole stage lineage to every task, and a schema built per call is deserialized once per call by every task.
+   */
+  def bulkInsert(dataset: Dataset[Row],
+                 instantTime: String,
+                 table: HoodieTable[_, _, _, _],
+                 writeConfig: HoodieWriteConfig,
+                 arePartitionRecordsSorted: Boolean,
+                 shouldPreserveHoodieMetadata: Boolean,
+                 schema: StructType): HoodieData[WriteStatus] = {
     HoodieJavaRDD.of(
       injectSQLConf(dataset.queryExecution.toRdd.mapPartitions(iter => {
         val taskContextSupplier: TaskContextSupplier = table.getTaskContextSupplier

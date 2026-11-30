@@ -30,13 +30,14 @@ import org.apache.hudi.common.model.DeleteRecord;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.schema.HoodieSchemas;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.log.HoodieLogFormat;
 import org.apache.hudi.common.table.log.HoodieLogFormatWriter;
@@ -52,8 +53,8 @@ import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.io.storage.HoodieAvroFileWriter;
-import org.apache.hudi.io.storage.HoodieFileWriterFactory;
+import org.apache.hudi.core.io.storage.HoodieAvroFileWriter;
+import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.io.storage.hadoop.HoodieAvroParquetWriter;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -70,6 +71,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,7 +81,6 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.hudi.common.config.HoodieStorageConfig.HFILE_COMPRESSION_ALGORITHM_NAME;
-import static org.apache.hudi.common.config.HoodieStorageConfig.PARQUET_COMPRESSION_CODEC_NAME;
 import static org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType.BASE_FILE_INSTANT_TIME_OF_RECORD_POSITIONS;
 import static org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType.DELETE_BLOCK;
 import static org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType.PARQUET_DATA_BLOCK;
@@ -227,7 +228,7 @@ public class HoodieFileSliceTestUtils {
             records,
             header,
             HoodieRecord.RECORD_KEY_METADATA_FIELD,
-            PARQUET_COMPRESSION_CODEC_NAME.defaultValue(),
+            "zstd",
             0.1,
             true);
       default:
@@ -356,6 +357,30 @@ public class HoodieFileSliceTestUtils {
     return new HoodieLogFile(logFilePath);
   }
 
+  public static HoodieLogFile createNativeHFileDataLogFile(
+      String logFilePath,
+      List<IndexedRecord> records,
+      HoodieSchema schema,
+      String logInstantTime
+  ) throws IOException {
+    HoodieStorage storage = HoodieTestUtils.getStorage(logFilePath);
+    HoodieConfig config = HoodieStorageConfig.newBuilder().build();
+    config.setValue(HoodieTableConfig.POPULATE_META_FIELDS.key(), "true");
+    try (HoodieAvroFileWriter writer = (HoodieAvroFileWriter) HoodieFileWriterFactory.getFileWriter(
+        logInstantTime, new StoragePath(logFilePath), storage, config, schema,
+        new LocalTaskContextSupplier(), HoodieRecord.HoodieRecordType.AVRO)) {
+      writer.addFooterMetadata(NativeLogFooterMetadata.toFooterMetadata(getNativeLogBlockHeader(schema, logInstantTime)));
+      List<IndexedRecord> sortedRecords = records.stream()
+          .sorted(Comparator.comparing(record -> record.get(schema.getField(ROW_KEY).get().pos()).toString()))
+          .collect(Collectors.toList());
+      for (IndexedRecord record : sortedRecords) {
+        writer.writeAvro(
+            (String) record.get(schema.getField(ROW_KEY).get().pos()), record);
+      }
+    }
+    return new HoodieLogFile(logFilePath);
+  }
+
   public static HoodieLogFile createNativeDeleteLogFile(
       HoodieStorage storage,
       String logFilePath,
@@ -363,7 +388,7 @@ public class HoodieFileSliceTestUtils {
       HoodieSchema tableSchema,
       String logInstantTime
   ) throws IOException {
-    HoodieSchema deleteLogSchema = HoodieSchemas.createDeleteLogSchema(tableSchema, Arrays.asList(TIMESTAMP));
+    HoodieSchema deleteLogSchema = HoodieSchemaUtils.createDeleteLogSchema(tableSchema, Arrays.asList(TIMESTAMP));
     try (HoodieAvroFileWriter writer = createNativeLogWriter(storage, logFilePath, deleteLogSchema, logInstantTime)) {
       for (IndexedRecord record : records) {
         String recordKey = record.get(record.getSchema().getField(ROW_KEY).pos()).toString();
@@ -382,6 +407,21 @@ public class HoodieFileSliceTestUtils {
       HoodieSchema schema,
       String logInstantTime
   ) throws IOException {
+    if (logFilePath.endsWith(HoodieFileFormat.HFILE.getFileExtension())) {
+      Properties props = new Properties();
+      props.setProperty(HoodieTableConfig.POPULATE_META_FIELDS.key(), Boolean.FALSE.toString());
+      HoodieAvroFileWriter writer = (HoodieAvroFileWriter) HoodieFileWriterFactory.getFileWriter(
+          logInstantTime,
+          new StoragePath(logFilePath),
+          storage,
+          HoodieStorageConfig.newBuilder().fromProperties(props).build(),
+          schema,
+          new LocalTaskContextSupplier(),
+          HoodieRecord.HoodieRecordType.AVRO);
+      writer.addFooterMetadata(NativeLogFooterMetadata.toFooterMetadata(getNativeLogBlockHeader(schema, logInstantTime)));
+      return writer;
+    }
+
     HoodieAvroWriteSupport writeSupport = new HoodieAvroWriteSupport(
         getAvroSchemaConverter(storage.getConf().unwrapAs(Configuration.class)).convert(schema),
         schema,

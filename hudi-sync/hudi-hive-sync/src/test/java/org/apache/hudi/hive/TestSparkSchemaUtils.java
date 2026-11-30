@@ -121,6 +121,31 @@ public class TestSparkSchemaUtils {
   }
 
   @Test
+  public void testConvertWithFieldDocs() {
+    HoodieSchema nestedSchema = HoodieSchema.createRecord("profile", null, null, false, Arrays.asList(
+        HoodieSchemaField.of("city", HoodieSchema.create(HoodieSchemaType.STRING), "City of the person", null),
+        HoodieSchemaField.of("zip", HoodieSchema.createNullable(HoodieSchemaType.STRING), null, null)));
+    HoodieSchema schema = HoodieSchema.createRecord("root", null, null, false, Arrays.asList(
+        HoodieSchemaField.of("id", HoodieSchema.create(HoodieSchemaType.STRING), "Unique \"id\"\nof the record", null),
+        HoodieSchemaField.of("name", HoodieSchema.createNullable(HoodieSchemaType.STRING), "Name of the person", null),
+        HoodieSchemaField.of("age", HoodieSchema.createNullable(HoodieSchemaType.INT), null, null),
+        HoodieSchemaField.of("profile", nestedSchema, "Profile of the person", null)));
+
+    StructType withoutDocs = (StructType) StructType.fromJson(SparkSchemaUtils.convertToSparkSchemaJson(schema));
+    assertFalse(withoutDocs.fields()[0].getComment().isDefined());
+    assertFalse(((StructType) withoutDocs.fields()[3].dataType()).fields()[0].getComment().isDefined());
+
+    StructType withDocs = (StructType) StructType.fromJson(SparkSchemaUtils.convertToSparkSchemaJson(schema, true));
+    assertEquals("Unique \"id\"\nof the record", withDocs.fields()[0].getComment().get());
+    assertEquals("Name of the person", withDocs.fields()[1].getComment().get());
+    assertFalse(withDocs.fields()[2].getComment().isDefined());
+    assertEquals("Profile of the person", withDocs.fields()[3].getComment().get());
+    StructType nestedStruct = (StructType) withDocs.fields()[3].dataType();
+    assertEquals("City of the person", nestedStruct.fields()[0].getComment().get());
+    assertFalse(nestedStruct.fields()[1].getComment().isDefined());
+  }
+
+  @Test
   public void testConvertComplexType() {
     StructType sparkSchema = parser.parseTableSchema(
             "f0 int, f1 map<string, int>, f2 array<decimal(10,2)>"
@@ -232,5 +257,26 @@ public class TestSparkSchemaUtils {
 
     StructType variantStruct = (StructType) sparkSchema.fields()[1].dataType();
     assertEquals(2, variantStruct.fields().length);
+  }
+
+  @Test
+  public void testConvertSchemaSkipsNullTypeFields() {
+    HoodieSchema nested = HoodieSchema.createRecord("nested", null, null, false, Arrays.asList(
+        HoodieSchemaField.of("name", HoodieSchema.createNullable(HoodieSchemaType.STRING), null, null),
+        HoodieSchemaField.of("nested_null", HoodieSchema.create(HoodieSchemaType.NULL), null, null)
+    ));
+    HoodieSchema schema = HoodieSchema.createRecord("root", null, null, false, Arrays.asList(
+        HoodieSchemaField.of("id", HoodieSchema.create(HoodieSchemaType.INT), null, null),
+        HoodieSchemaField.of("top_level_null", HoodieSchema.create(HoodieSchemaType.NULL), null, null),
+        HoodieSchemaField.of("nested", HoodieSchema.createNullable(nested), null, null)
+    ));
+
+    StructType sparkSchema = (StructType) StructType.fromJson(SparkSchemaUtils.convertToSparkSchemaJson(schema));
+    assertEquals(2, sparkSchema.fields().length);
+    assertEquals("id", sparkSchema.fields()[0].name());
+    assertEquals("nested", sparkSchema.fields()[1].name());
+    StructType nestedStruct = (StructType) sparkSchema.fields()[1].dataType();
+    assertEquals(1, nestedStruct.fields().length);
+    assertEquals("name", nestedStruct.fields()[0].name());
   }
 }

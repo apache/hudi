@@ -37,12 +37,13 @@ import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.model.PartialUpdateAvroPayload;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.cdc.HoodieCDCSupplementalLoggingMode;
 import org.apache.hudi.common.table.log.HoodieLogFormat;
-import org.apache.hudi.common.table.log.block.HoodieHFileDataBlock;
+import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -52,6 +53,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.core.io.storage.HoodieAvroHFileReaderImplBase;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.io.ByteArraySeekableDataInputStream;
 import org.apache.hudi.io.ByteBufferBackedInputStream;
@@ -61,7 +63,6 @@ import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.io.hfile.HFileReader;
 import org.apache.hudi.io.hfile.HFileReaderImpl;
 import org.apache.hudi.io.hfile.UTF8StringKey;
-import org.apache.hudi.io.storage.HoodieAvroHFileReaderImplBase;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.source.IncrementalInputSplits;
@@ -117,6 +118,8 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN;
+import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_FILE_NAME_GENERATOR;
 import static org.apache.hudi.common.util.StringUtils.fromUTF8Bytes;
 import static org.apache.hudi.utils.TestData.insertRow;
@@ -209,7 +212,8 @@ public class TestInputFormat {
 
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
 
-    HoodieStorage storage = StreamerUtil.createMetaClient(conf).getStorage();
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    HoodieStorage storage = metaClient.getStorage();
     StoragePath recordIndexPath = new StoragePath(
         HoodieTableMetadata.getMetadataTableBasePath(conf.get(FlinkOptions.PATH)),
         MetadataPartitionType.RECORD_INDEX.getPartitionPath());
@@ -218,21 +222,21 @@ public class TestInputFormat {
         .collect(Collectors.toList());
 
     assertFalse(logFiles.isEmpty(), "The MDT record index partition should contain log files");
-    int hfileDataBlockCount = 0;
+    int nonEmptyHfileDataBlockCount = 0;
     for (StoragePathInfo logFile : logFiles) {
-      HoodieSchema schema = TableSchemaResolver.readSchemaFromLogFile(storage, logFile.getPath());
+      HoodieSchema schema = TableSchemaResolver.readSchemaFromLogFile(metaClient, logFile.getPath());
       try (HoodieLogFormat.Reader reader =
-               HoodieLogFormat.newReader(storage, new HoodieLogFile(logFile), schema)) {
+               HoodieLogFormat.newReader(metaClient, new HoodieLogFile(logFile), schema)) {
         while (reader.hasNext()) {
           HoodieLogBlock logBlock = reader.next();
-          if (logBlock instanceof HoodieHFileDataBlock) {
-            assertBloomFilterContainsWrittenKey(storage, logBlock);
-            hfileDataBlockCount++;
+          if (!(logBlock instanceof HoodieDeleteBlock)
+              && assertBloomFilterContainsWrittenKey(storage, logBlock)) {
+            nonEmptyHfileDataBlockCount++;
           }
         }
       }
     }
-    assertTrue(hfileDataBlockCount > 0, "The MDT record index log files should contain HFile data blocks");
+    assertTrue(nonEmptyHfileDataBlockCount > 0, "The MDT record index log files should contain non-empty HFile data blocks");
 
     HoodieTableMetadata metadataTable = StreamerUtil.createMetaClient(conf).getTableFormat().getMetadataFactory().create(
         HoodieFlinkEngineContext.DEFAULT,
@@ -612,10 +616,10 @@ public class TestInputFormat {
 
   @Test
   void testReadSkipClustering() throws Exception {
-    beforeEach(HoodieTableType.COPY_ON_WRITE);
+    beforeEach(HoodieTableType.COPY_ON_WRITE, Collections.singletonMap(
+        FlinkOptions.OPERATION.key(), "insert"));
 
     // write base first with clustering
-    conf.set(FlinkOptions.OPERATION, "insert");
     conf.set(FlinkOptions.CLUSTERING_SCHEDULE_ENABLED, true);
     conf.set(FlinkOptions.CLUSTERING_ASYNC_ENABLED, true);
     conf.set(FlinkOptions.CLUSTERING_DELTA_COMMITS, 1);
@@ -980,6 +984,75 @@ public class TestInputFormat {
 
     List<RowData> actual6 = readData(inputFormat6);
     TestData.assertRowDataEquals(actual6, Collections.emptyList());
+  }
+
+  @Test
+  void testReadArchivedCommitsIncrementallyForPreEightMOR() throws Exception {
+    Map<String, String> options = new HashMap<>();
+    options.put(FlinkOptions.QUERY_TYPE.key(), FlinkOptions.QUERY_TYPE_INCREMENTAL);
+    options.put(FlinkOptions.WRITE_TABLE_VERSION.key(), String.valueOf(HoodieTableVersion.SIX.versionCode()));
+    options.put(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    options.put(FlinkOptions.ARCHIVE_MIN_COMMITS.key(), "3");
+    options.put(FlinkOptions.ARCHIVE_MAX_COMMITS.key(), "4");
+    options.put(FlinkOptions.CLEAN_RETAIN_COMMITS.key(), "2");
+    options.put(FlinkOptions.METADATA_ENABLED.key(), "false");
+    options.put("hoodie.commits.archival.batch", "1");
+    beforeEach(HoodieTableType.MERGE_ON_READ, options);
+
+    // The second commit updates the same pre-v8 MOR file group. Its log block is appended
+    // to a log file whose filename still carries the first commit instant.
+    for (int i = 1; i <= 2; i++) {
+      TestData.writeData(Collections.singletonList(insertRow(
+          StringData.fromString("id1"), StringData.fromString("Danny"), 20 + i,
+          TimestampData.fromEpochMillis(i), StringData.fromString("par1"))), conf);
+    }
+    // Generate unrelated commits to archive the two commits under test without advancing
+    // the file slice containing id1.
+    for (int i = 3; i <= 8; i++) {
+      TestData.writeData(Collections.singletonList(insertRow(
+          StringData.fromString("id" + i), StringData.fromString("User" + i), 20 + i,
+          TimestampData.fromEpochMillis(i), StringData.fromString("par2"))), conf);
+    }
+
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    assertSame(HoodieTableVersion.SIX, metaClient.getTableConfig().getTableVersion());
+    List<String> archivedCommits = metaClient.getArchivedTimeline().getCommitsTimeline().filterCompletedInstants()
+        .getInstantsAsStream().map(HoodieInstant::requestedTime).collect(Collectors.toList());
+    assertTrue(archivedCommits.size() >= 2);
+
+    String startCommit = archivedCommits.get(0);
+    String endCommit = archivedCommits.get(1);
+    conf.set(FlinkOptions.READ_START_COMMIT, startCommit);
+    conf.set(FlinkOptions.READ_END_COMMIT, endCommit);
+    this.tableSource = getTableSource(conf);
+    InputFormat<RowData, ?> inputFormat = this.tableSource.getInputFormat();
+    assertThat(inputFormat, instanceOf(MergeOnReadInputFormat.class));
+
+    IncrementalInputSplits incrementalInputSplits = IncrementalInputSplits.builder()
+        .rowType(TestConfigurations.ROW_TYPE)
+        .conf(conf)
+        .path(FilePathUtils.toFlinkPath(metaClient.getBasePath()))
+        .build();
+    IncrementalInputSplits.Result splits = incrementalInputSplits.inputSplits(metaClient, false);
+    assertFalse(splits.isEmpty());
+    MergeOnReadInputSplit split = splits.getInputSplits().stream()
+        .filter(inputSplit -> inputSplit.getPartitionPath().equals("par1"))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("No input split found for par1"));
+    assertTrue(split.getLogPaths().isPresent());
+    String latestLogFileInstant = split.getLogPaths().get().stream()
+        .map(logPath -> new HoodieLogFile(new StoragePath(logPath)).getDeltaCommitTime())
+        .max(String::compareTo)
+        .orElseThrow(() -> new AssertionError("No log file found for par1"));
+    assertTrue(compareTimestamps(latestLogFileInstant, LESSER_THAN, endCommit),
+        "The in-range update must be newer than the filename-derived log instant");
+
+    List<RowData> actual = readData(inputFormat,
+        splits.getInputSplits().toArray(new MergeOnReadInputSplit[0]));
+    List<RowData> expected = Collections.singletonList(insertRow(
+        StringData.fromString("id1"), StringData.fromString("Danny"), 22,
+        TimestampData.fromEpochMillis(2), StringData.fromString("par1")));
+    TestData.assertRowDataEquals(actual, expected);
   }
 
   @Test
@@ -1501,6 +1574,8 @@ public class TestInputFormat {
   void testStreamWriteAndReadWithUpgrade(HoodieTableType tableType) throws Exception {
     Map<String, String> options = new HashMap<>();
     options.put(FlinkOptions.WRITE_TABLE_VERSION.key(), HoodieTableVersion.SIX.versionCode() + "");
+    options.put(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+        HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
     // init and write data with table version SIX
     beforeEach(tableType, options);
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
@@ -1598,7 +1673,12 @@ public class TestInputFormat {
         conf);
   }
 
-  private static void assertBloomFilterContainsWrittenKey(
+  /**
+   * Verifies that the block's bloom filter contains its first key when the block has records.
+   *
+   * @return {@code true} for a non-empty block, or {@code false} for an initialized empty native HFile block
+   */
+  private static boolean assertBloomFilterContainsWrittenKey(
       HoodieStorage storage, HoodieLogBlock logBlock) throws IOException {
     HoodieLogBlock.HoodieLogBlockContentLocation contentLocation =
         logBlock.getBlockContentLocation().get();
@@ -1619,9 +1699,12 @@ public class TestInputFormat {
           new UTF8StringKey(HoodieAvroHFileReaderImplBase.KEY_BLOOM_FILTER_TYPE_CODE)).get());
       BloomFilter bloomFilter = BloomFilterFactory.fromByteBuffer(bloomFilterBuffer, bloomFilterType);
 
-      assertTrue(hfileReader.seekTo(), "The HFile data block should contain at least one record");
+      if (!hfileReader.seekTo()) {
+        return false;
+      }
       String writtenKey = hfileReader.getKeyValue().get().getKey().getContentInString();
       assertTrue(bloomFilter.mightContain(writtenKey));
+      return true;
     }
   }
 

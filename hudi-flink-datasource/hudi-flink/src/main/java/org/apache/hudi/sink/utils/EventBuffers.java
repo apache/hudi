@@ -21,7 +21,6 @@ package org.apache.hudi.sink.utils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
@@ -48,26 +47,21 @@ public class EventBuffers implements Serializable {
 
   // {checkpointId -> (instant, data write events, index write events)}
   private final Map<Long, Pair<String, EventBuffer>> eventBuffers;
-  private final Option<CommitGuard> commitGuardOption;
   private final int dataWriteParallelism;
   private final int indexWriteParallelism;
 
   private EventBuffers(
       Map<Long, Pair<String, EventBuffer>> eventBuffers,
-      Option<CommitGuard> commitGuardOption,
       int dataWriteParallelism,
       int indexWriteParallelism) {
     this.eventBuffers = eventBuffers;
-    this.commitGuardOption = commitGuardOption;
     this.dataWriteParallelism = dataWriteParallelism;
     this.indexWriteParallelism = indexWriteParallelism;
   }
 
   public static EventBuffers getInstance(Configuration conf, int dataWriteParallelism) {
-    final Option<CommitGuard> commitGuardOpt = OptionsResolver.isBlockingInstantGeneration(conf)
-        ? Option.of(CommitGuard.create(conf.get(FlinkOptions.WRITE_COMMIT_ACK_TIMEOUT))) : Option.empty();
     final int indexWriteParallelism = OptionsResolver.indexWriteParallelism(conf);
-    return new EventBuffers(new ConcurrentSkipListMap<>(), commitGuardOpt, dataWriteParallelism, indexWriteParallelism);
+    return new EventBuffers(new ConcurrentSkipListMap<>(), dataWriteParallelism, indexWriteParallelism);
   }
 
   public EventBuffer addEventToBuffer(WriteMetadataEvent event) {
@@ -137,15 +131,8 @@ public class EventBuffers implements Serializable {
     this.eventBuffers.put(checkpointId, Pair.of(instantTime, new EventBuffer(dataWriteParallelism, indexWriteParallelism)));
   }
 
-  public void awaitAllInstantsToCompleteIfNecessary() {
-    if (this.commitGuardOption.isPresent() && nonEmpty()) {
-      this.commitGuardOption.get().blockFor(getPendingInstants());
-    }
-  }
-
   public void reset(long checkpointId) {
     this.eventBuffers.remove(checkpointId);
-    this.commitGuardOption.ifPresent(CommitGuard::unblock);
   }
 
   public boolean nonEmpty() {
@@ -162,16 +149,12 @@ public class EventBuffers implements Serializable {
         .collect(Collectors.toList());
   }
 
-  public String getPendingInstants() {
-    return this.eventBuffers.values().stream().map(Pair::getKey).collect(Collectors.joining(","));
-  }
-
   /**
    * Get write metadata events where there exists no event sent by eager flushing from writers.
    */
   public Map<Long, Pair<String, EventBuffer>> getAllCompletedEvents() {
     return this.eventBuffers.entrySet().stream()
-        .filter(entry -> entry.getValue().getRight().allEventsCompleted())
+        .filter(entry -> entry.getValue().getRight().allEventsReceived())
         .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
   }
 
@@ -206,11 +189,12 @@ public class EventBuffers implements Serializable {
     }
 
     public void addBootstrapEvent(WriteMetadataEvent event) {
-      if (event.isMetadataTable()) {
-        indexWriteEventBuffer[event.getTaskID()] = event;
-      } else {
-        dataWriteEventBuffer[event.getTaskID()] = event;
+      WriteMetadataEvent[] eventBuffer = event.isMetadataTable() ? indexWriteEventBuffer : dataWriteEventBuffer;
+      WriteMetadataEvent existing = eventBuffer[event.getTaskID()];
+      if (existing != null && existing.isBootstrap()) {
+        return;
       }
+      eventBuffer[event.getTaskID()] = event;
     }
 
     /**
@@ -239,14 +223,6 @@ public class EventBuffers implements Serializable {
       if (eventBuffer.length > event.getTaskID()) {
         eventBuffer[event.getTaskID()] = null;
       }
-    }
-
-    /**
-     * Return true if there is no event sent by eager flushing from writers.
-     */
-    public boolean allEventsCompleted() {
-      return Stream.concat(Arrays.stream(dataWriteEventBuffer), Arrays.stream(indexWriteEventBuffer))
-          .allMatch(event -> event == null || event.isLastBatch());
     }
 
     /**

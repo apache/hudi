@@ -20,17 +20,18 @@
 package org.apache.hudi.common.table.log;
 
 import org.apache.hudi.common.engine.HoodieReaderContext;
+import org.apache.hudi.common.expression.Expression;
+import org.apache.hudi.common.expression.Predicate;
+import org.apache.hudi.common.expression.Predicates;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.read.BufferedRecord;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.buffer.HoodieFileGroupRecordBuffer;
 import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
-import org.apache.hudi.expression.Expression;
-import org.apache.hudi.expression.Predicate;
-import org.apache.hudi.expression.Predicates;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 
@@ -65,12 +66,12 @@ public class HoodieMergedLogRecordReader<T> extends BaseHoodieLogRecordReader<T>
   private long totalTimeTakenToReadAndMergeBlocks;
 
   @SuppressWarnings("unchecked")
-  private HoodieMergedLogRecordReader(HoodieReaderContext<T> readerContext, HoodieTableMetaClient metaClient, HoodieStorage storage,
+  private HoodieMergedLogRecordReader(HoodieReaderContext<T> readerContext, TableState tableState, HoodieStorage storage,
                                       List<HoodieLogFile> logFiles, boolean reverseReader,
                                       int bufferSize, Option<InstantRange> instantRange, boolean withOperationField, boolean forceFullScan,
                                       Option<String> partitionName, Option<String> keyFieldOverride,
                                       HoodieFileGroupRecordBuffer<T> recordBuffer, boolean allowInflightInstants) {
-    super(readerContext, metaClient, storage, logFiles, reverseReader, bufferSize, instantRange, withOperationField,
+    super(readerContext, tableState, storage, logFiles, reverseReader, bufferSize, instantRange, withOperationField,
         forceFullScan, partitionName, keyFieldOverride, recordBuffer, allowInflightInstants);
 
     if (forceFullScan) {
@@ -171,7 +172,7 @@ public class HoodieMergedLogRecordReader<T> extends BaseHoodieLogRecordReader<T>
 
     private HoodieFileGroupRecordBuffer<T> recordBuffer;
     private boolean allowInflightInstants = false;
-    private HoodieTableMetaClient metaClient;
+    private TableState tableState;
 
     @Override
     public Builder<T> withHoodieReaderContext(HoodieReaderContext<T> readerContext) {
@@ -242,8 +243,17 @@ public class HoodieMergedLogRecordReader<T> extends BaseHoodieLogRecordReader<T>
       return this;
     }
 
+    /**
+     * @deprecated Use {@link #withTableState} with a state built once by the caller and passed down.
+     */
+    @Deprecated
     public Builder<T> withMetaClient(HoodieTableMetaClient metaClient) {
-      this.metaClient = metaClient;
+      this.tableState = TableState.fromMetaClient(metaClient);
+      return this;
+    }
+
+    public Builder<T> withTableState(TableState tableState) {
+      this.tableState = tableState;
       return this;
     }
 
@@ -257,7 +267,7 @@ public class HoodieMergedLogRecordReader<T> extends BaseHoodieLogRecordReader<T>
       }
 
       return new HoodieMergedLogRecordReader<>(
-          readerContext, metaClient, storage, logFiles,
+          readerContext, tableState, storage, logFiles,
           reverseReader, bufferSize, instantRange,
           withOperationField, forceFullScan,
           Option.ofNullable(partitionName),

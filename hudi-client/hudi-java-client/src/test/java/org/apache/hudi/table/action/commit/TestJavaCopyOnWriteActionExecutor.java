@@ -24,13 +24,16 @@ import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.engine.EngineType;
+import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.testutils.FileCreateUtilsLegacy;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.testutils.Transformations;
@@ -41,10 +44,15 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.hadoop.HoodieParquetInputFormat;
 import org.apache.hudi.hadoop.utils.HoodieHiveUtils;
 import org.apache.hudi.io.HoodieCreateHandle;
+import org.apache.hudi.io.HoodieWriteMergeHandle;
+import org.apache.hudi.io.MergeContext;
+import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieJavaCopyOnWriteTable;
 import org.apache.hudi.table.HoodieJavaTable;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.WorkloadProfile;
+import org.apache.hudi.table.WorkloadStat;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 import org.apache.hudi.testutils.MetadataMergeWriteStatus;
 
@@ -57,6 +65,8 @@ import org.apache.hadoop.mapred.JobConf;
 import org.apache.parquet.avro.AvroReadSupport;
 import org.apache.parquet.hadoop.ParquetReader;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.file.Paths;
@@ -64,9 +74,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.timeline.HoodieTimeline.COMMIT_ACTION;
@@ -110,6 +123,40 @@ public class TestJavaCopyOnWriteActionExecutor extends HoodieJavaClientTestHarne
         FSUtils.makeBaseFileName(instantTime, newPathWithWriteToken.getRight(), fileName, HoodieTableConfig.BASE_FILE_FORMAT.defaultValue().getFileExtension())).toString());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testSmallFileHandlingOfMergeOnReadSkipsFilesWithPartialUpdates(boolean partialUpdates) throws Exception {
+    initMetaClient(HoodieTableType.MERGE_ON_READ);
+    String partitionPath = "2016/01/31";
+    HoodieWriteConfig.Builder configBuilder = makeHoodieClientConfigBuilder()
+        .withStorageConfig(HoodieStorageConfig.newBuilder().parquetMaxFileSize(2048).build());
+    if (partialUpdates) {
+      configBuilder.withProps(Collections.singletonMap(HoodieWriteConfig.WRITE_PARTIAL_UPDATE_SCHEMA.key(), SCHEMA.toString()));
+    }
+    HoodieWriteConfig config = configBuilder.build();
+    for (String fileId : Arrays.asList("fg-1", "fg-2", "fg-3")) {
+      FileCreateUtilsLegacy.createBaseFile(basePath, partitionPath, "002", fileId, 1024);
+    }
+    FileCreateUtilsLegacy.createDeltaCommit(basePath, "002");
+
+    // Three inserts, and an update of a record in fg-2
+    WorkloadStat stat = new WorkloadStat();
+    stat.addInserts(3);
+    stat.addUpdates(new HoodieRecordLocation("002", "fg-2"), 1);
+    WorkloadStat globalStat = new WorkloadStat();
+    globalStat.addInserts(3);
+    globalStat.addUpdates(new HoodieRecordLocation("002", "fg-2"), 1);
+    WorkloadProfile profile = new WorkloadProfile(Pair.of(Collections.singletonMap(partitionPath, stat), globalStat));
+    HoodieTable table = HoodieJavaTable.create(config, context, HoodieTableMetaClient.reload(metaClient));
+
+    JavaUpsertPartitioner<?> partitioner = new JavaUpsertPartitioner<>(profile, context, table, config);
+
+    // The small file that takes the partial update takes no inserts, the others still do
+    Set<String> expected = partialUpdates ? new HashSet<>(Arrays.asList("fg-1", "fg-3"))
+        : new HashSet<>(Arrays.asList("fg-1", "fg-2", "fg-3"));
+    assertEquals(expected, new HashSet<>(partitioner.getSmallFileIds()));
+  }
+
   private HoodieWriteConfig makeHoodieClientConfig() {
     return makeHoodieClientConfigBuilder().build();
   }
@@ -120,6 +167,59 @@ public class TestJavaCopyOnWriteActionExecutor extends HoodieJavaClientTestHarne
         .withEngineType(EngineType.JAVA)
         .withPath(basePath)
         .withSchema(SCHEMA.toString());
+  }
+
+  @Test
+  public void testUpsertPropagatesProfiledNumUpdatesToMergeHandle() throws Exception {
+    // End-to-end check of the numUpdates plumbing for the Java client: workload profile ->
+    // JavaUpsertPartitioner -> BucketInfo -> handleUpdate -> MergeContext -> merge handle.
+    HoodieWriteConfig config = makeHoodieClientConfigBuilder()
+        .withProps(Collections.singletonMap(
+            HoodieWriteConfig.MERGE_HANDLE_CLASS_NAME.key(),
+            NumUpdatesRecordingMergeHandle.class.getName()))
+        .build();
+    int startInstant = 1;
+    String firstCommitTime = makeNewCommitTime(startInstant++, "%09d");
+    HoodieJavaWriteClient writeClient = getHoodieWriteClient(config);
+    WriteClientTestUtils.startCommitWithTime(writeClient, firstCommitTime);
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+
+    List<HoodieRecord> records = new ArrayList<>();
+    records.add(createSimpleRecord("aeb5b87a-1feh-4edd-87b4-6ec96dc405a0", "2016-01-31T03:16:41.415Z", 12));
+    records.add(createSimpleRecord("aeb5b87b-1feu-4edd-87b4-6ec96dc405a0", "2016-01-31T03:16:41.415Z", 100));
+    records.add(createSimpleRecord("aeb5b87c-1fej-4edd-87b4-6ec96dc405a0", "2016-01-31T03:16:41.415Z", 15));
+    writeClient.commit(firstCommitTime, writeClient.insert(records, firstCommitTime), Option.empty(), COMMIT_ACTION, Collections.emptyMap());
+
+    // Update two existing records and insert a new one. The tagged update count for the single
+    // file group must be exactly 2, no matter how the new insert is routed.
+    List<HoodieRecord> secondBatch = Arrays.asList(
+        createSimpleRecord("aeb5b87a-1feh-4edd-87b4-6ec96dc405a0", "2016-01-31T03:16:41.415Z", 15),
+        createSimpleRecord("aeb5b87b-1feu-4edd-87b4-6ec96dc405a0", "2016-01-31T03:16:41.415Z", 101),
+        createSimpleRecord("aeb5b87d-1fej-4edd-87b4-6ec96dc405a0", "2016-01-31T03:16:41.415Z", 51));
+    NumUpdatesRecordingMergeHandle.RECORDED_NUM_UPDATES.set(Long.MIN_VALUE);
+    String secondCommitTime = makeNewCommitTime(startInstant++, "%09d");
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+    WriteClientTestUtils.startCommitWithTime(writeClient, secondCommitTime);
+    List<WriteStatus> statuses = writeClient.upsert(secondBatch, secondCommitTime);
+    writeClient.commit(secondCommitTime, statuses, Option.empty(), COMMIT_ACTION, Collections.emptyMap());
+
+    assertEquals(2L, NumUpdatesRecordingMergeHandle.RECORDED_NUM_UPDATES.get(),
+        "The merge handle must receive the tagged update count from workload profiling");
+  }
+
+  /**
+   * A merge handle that records the numUpdates it receives, to assert the end-to-end propagation
+   * from workload profiling.
+   */
+  public static class NumUpdatesRecordingMergeHandle<T, I, K, O> extends HoodieWriteMergeHandle<T, I, K, O> {
+    public static final AtomicLong RECORDED_NUM_UPDATES = new AtomicLong(Long.MIN_VALUE);
+
+    public NumUpdatesRecordingMergeHandle(HoodieWriteConfig config, String instantTime, HoodieTable<T, I, K, O> hoodieTable,
+                                          MergeContext<T> mergeContext, String partitionPath, String fileId,
+                                          TaskContextSupplier taskContextSupplier, Option<BaseKeyGenerator> keyGeneratorOpt) {
+      super(config, instantTime, hoodieTable, mergeContext, partitionPath, fileId, taskContextSupplier, keyGeneratorOpt);
+      RECORDED_NUM_UPDATES.set(mergeContext.getNumUpdates());
+    }
   }
 
   @Test
@@ -366,7 +466,7 @@ public class TestJavaCopyOnWriteActionExecutor extends HoodieJavaClientTestHarne
     int counts = 0;
     for (File file : Paths.get(basePath, "2016/01/31").toFile().listFiles()) {
       if (file.getName().endsWith(table.getBaseFileExtension()) && FSUtils.getCommitTime(file.getName()).equals(instantTime)) {
-        log.info(file.getName() + "-" + file.length());
+        log.info("{}-{}", file.getName(), file.length());
         counts++;
       }
     }
@@ -413,7 +513,7 @@ public class TestJavaCopyOnWriteActionExecutor extends HoodieJavaClientTestHarne
 
     taskContextSupplier.reset();
     final List<List<WriteStatus>> updateStatus = new ArrayList<>();
-    newActionExecutor.handleUpdate(partitionPath, fileId, updates.iterator())
+    newActionExecutor.handleUpdate(partitionPath, fileId, updates.size(), updates.iterator())
         .forEachRemaining(x -> updateStatus.add((List<WriteStatus>)x));
     assertEquals(updates.size() - numRecordsInPartition, updateStatus.get(0).get(0).getTotalErrorRecords());
   }

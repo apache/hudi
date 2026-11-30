@@ -22,8 +22,14 @@ import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.PartitionBucketIndexHashingConfig;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.keygen.ComplexAvroKeyGenerator;
+import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.source.ExpressionPredicates;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.storage.StoragePath;
@@ -37,9 +43,17 @@ import org.apache.hudi.utils.TestUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.common.io.FileInputFormat;
 import org.apache.flink.api.common.io.InputFormat;
+import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.catalog.ResolvedSchema;
+import org.apache.flink.table.connector.ProviderContext;
+import org.apache.flink.table.connector.source.DataStreamScanProvider;
+import org.apache.flink.table.connector.source.LookupTableSource;
+import org.apache.flink.table.connector.source.ScanTableSource;
+import org.apache.flink.table.connector.source.lookup.AsyncLookupFunctionProvider;
+import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
@@ -54,6 +68,7 @@ import org.junit.jupiter.api.function.ThrowingSupplier;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -78,7 +93,10 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Test cases for HoodieTableSource.
@@ -143,6 +161,35 @@ public class TestHoodieTableSource {
         "Query type: 'incremental' should be supported");
   }
 
+  @Test
+  void testStreamingInputFormatPlanning() {
+    HoodieTableSource tableSource = getEmptyStreamingSource(false);
+
+    assertThat(tableSource.getInputFormat(true), is(instanceOf(MergeOnReadInputFormat.class)));
+
+    tableSource.getConf().set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_READ_OPTIMIZED);
+    assertThrows(HoodieException.class, () -> tableSource.getInputFormat(true));
+  }
+
+  @ParameterizedTest(name = "read.source-v2.enabled={0}")
+  @ValueSource(booleans = {false, true})
+  void testStreamingSourcePlanningBeforeFirstWrite(boolean isSourceV2) {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, isSourceV2);
+    conf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name());
+    HoodieTableSource tableSource = createHoodieTableSource(conf);
+    tableSource.applyFilters(Collections.singletonList(
+        createLitEquivalenceExpr("uuid", 0, DataTypes.STRING().notNull(), "id1")));
+    assertTrue(tableSource.getDataBucketFunc().isPresent());
+
+    DataStreamScanProvider provider = (DataStreamScanProvider)
+        tableSource.getScanRuntimeProvider(mock(ScanTableSource.ScanContext.class));
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+    assertNotNull(provider.produceDataStream(mock(ProviderContext.class), env));
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void testGetTableAvroSchema(boolean isSourceV2) {
@@ -158,6 +205,28 @@ public class TestHoodieTableSource {
         + "_hoodie_file_name,"
         + "uuid,name,age,ts,partition";
     assertThat(schemaFields, is(expected));
+  }
+
+  @Test
+  void testLookupRuntimeProvider() {
+    HoodieTableSource tableSource = getEmptyStreamingSource(true);
+    LookupTableSource.LookupContext lookupContext = mock(LookupTableSource.LookupContext.class);
+    when(lookupContext.getKeys()).thenReturn(new int[][] {{0}});
+
+    assertThat(
+        tableSource.getLookupRuntimeProvider(lookupContext),
+        is(instanceOf(LookupFunctionProvider.class)));
+
+    tableSource.getConf().set(FlinkOptions.LOOKUP_ASYNC, true);
+    assertThat(
+        tableSource.getLookupRuntimeProvider(lookupContext),
+        is(instanceOf(AsyncLookupFunctionProvider.class)));
+
+    LookupTableSource.LookupContext nestedLookupContext = mock(LookupTableSource.LookupContext.class);
+    when(nestedLookupContext.getKeys()).thenReturn(new int[][] {{0, 1}});
+    assertThrows(
+        UnsupportedOperationException.class,
+        () -> tableSource.getLookupRuntimeProvider(nestedLookupContext));
   }
 
   @ParameterizedTest
@@ -188,6 +257,33 @@ public class TestHoodieTableSource {
     HoodieTableSource hoodieTableSource = createHoodieTableSource(conf);
     hoodieTableSource.applyFilters(filters);
     assertEquals(expectedPartitions, hoodieTableSource.getReadPartitions());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"snapshot", "read_optimized", "incremental", "streaming"})
+  void testPartitionStatsPrunerForReadMode(String readMode) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.METADATA_ENABLED, true);
+    conf.set(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true);
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), "true");
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    if ("streaming".equals(readMode)) {
+      conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    } else {
+      conf.set(FlinkOptions.QUERY_TYPE, readMode);
+    }
+
+    HoodieTableSource tableSource = createHoodieTableSource(conf);
+    tableSource.applyFilters(Arrays.asList(
+        createLitEquivalenceExpr("age", 2, DataTypes.INT().notNull(), 18),
+        createLitEquivalenceExpr("partition", 4, DataTypes.STRING().notNull(), "par1")));
+    assertNotNull(tableSource.getColumnStatsProbe());
+    if ("incremental".equals(readMode) || "streaming".equals(readMode)) {
+      assertEquals(Collections.singletonList("par1"), tableSource.getReadPartitions());
+    } else {
+      assertTrue(tableSource.getReadPartitions().isEmpty());
+    }
   }
 
   @Test
@@ -549,6 +645,45 @@ public class TestHoodieTableSource {
     conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, isSourceV2);
 
     return createHoodieTableSource(conf);
+  }
+
+  /**
+   * A record key point lookup on a single-field complex keygen table prunes with the encoding the table stores,
+   * whether the property is recorded or, on a legacy table, deduced from the data.
+   */
+  @ParameterizedTest
+  @EnumSource(ComplexKeyGenEncoding.class)
+  void testRecordLevelIndexPruningHonorsRecordedEncoding(ComplexKeyGenEncoding encoding) throws Exception {
+    final String path = tempFile.getAbsolutePath();
+    conf = TestConfigurations.getDefaultConf(path);
+    conf.set(FlinkOptions.KEYGEN_CLASS_NAME, ComplexAvroKeyGenerator.class.getName());
+    conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), encoding.name());
+    if (encoding == ComplexKeyGenEncoding.VALUE_ONLY) {
+      // Bare record keys belong to legacy tables; new tables at version 9 and above must use FIELD_PREFIXED.
+      conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.EIGHT.versionCode());
+    }
+    conf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX.name());
+    conf.set(FlinkOptions.METADATA_ENABLED, true);
+    conf.setString(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key(), "true");
+    conf.set(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true);
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    assertThat(metaClient.getTableConfig().getComplexKeyGenEncoding().get(), is(encoding));
+
+    ResolvedExpression pointLookup = createLitEquivalenceExpr("uuid", 0, DataTypes.STRING().notNull(), "id1");
+    HoodieTableSource recordedSource = createHoodieTableSource(conf);
+    recordedSource.applyFilters(Collections.singletonList(pointLookup));
+    assertThat("the lookup must keep only the file holding id1",
+        recordedSource.getBaseFileOnlyFileSlices(recordedSource.getMetaClient()).size(), is(1));
+
+    // a legacy table without the property: the reader deduces the encoding from the data
+    HoodieTableConfig.delete(metaClient.getStorage(), metaClient.getMetaPath(),
+        Collections.singleton(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key()));
+    conf.removeConfig(ConfigOptions.key(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key()).stringType().noDefaultValue());
+    HoodieTableSource legacySource = createHoodieTableSource(conf);
+    legacySource.applyFilters(Collections.singletonList(pointLookup));
+    assertThat("the lookup must keep only the file holding id1 on a legacy table",
+        legacySource.getBaseFileOnlyFileSlices(legacySource.getMetaClient()).size(), is(1));
   }
 
   private HoodieTableSource createHoodieTableSource(Configuration conf) {

@@ -27,10 +27,10 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.io.storage.ColumnRangeMetadataProvider;
-import org.apache.hudi.io.storage.HoodieIOFactory;
+import org.apache.hudi.core.io.storage.ColumnRangeMetadataProvider;
+import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.metadata.HoodieIndexVersion;
-import org.apache.hudi.stats.HoodieColumnRangeMetadata;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -50,7 +50,7 @@ import static org.apache.hudi.common.model.HoodieFileFormat.PARQUET;
 
 /**
  * HoodieFlinkParquetDataBlock employs an HoodieRecord iterator rather than a HoodieRecord list for
- * parquet data block, aiming to better utilize the optimizations of {@code BinaryInMemorySortBuffer},
+ * parquet data block, aiming to better utilize the optimizations of {@code StableSortBuffer},
  * for example, object reusing to decrease GC costs.
  */
 public class HoodieFlinkParquetDataBlock extends HoodieParquetDataBlock implements ColumnRangeMetadataProvider {

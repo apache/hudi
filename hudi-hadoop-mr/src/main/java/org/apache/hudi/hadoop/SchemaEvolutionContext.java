@@ -21,8 +21,16 @@ package org.apache.hudi.hadoop;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.internal.InternalSchema;
+import org.apache.hudi.common.schema.internal.Type;
+import org.apache.hudi.common.schema.internal.Types;
+import org.apache.hudi.common.schema.internal.action.InternalSchemaMerger;
+import org.apache.hudi.common.schema.internal.convert.InternalSchemaConverter;
+import org.apache.hudi.common.schema.internal.utils.InternalSchemaUtils;
+import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.InternalSchemaCache;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
@@ -34,17 +42,10 @@ import org.apache.hudi.hadoop.hive.HoodieCombineHiveInputFormat;
 import org.apache.hudi.hadoop.realtime.AbstractRealtimeRecordReader;
 import org.apache.hudi.hadoop.realtime.RealtimeSplit;
 import org.apache.hudi.hadoop.utils.HoodieRealtimeRecordReaderUtils;
-import org.apache.hudi.internal.schema.InternalSchema;
-import org.apache.hudi.internal.schema.Type;
-import org.apache.hudi.internal.schema.Types;
-import org.apache.hudi.internal.schema.action.InternalSchemaMerger;
-import org.apache.hudi.internal.schema.convert.InternalSchemaConverter;
-import org.apache.hudi.internal.schema.utils.InternalSchemaUtils;
-import org.apache.hudi.internal.schema.utils.SerDeHelper;
 import org.apache.hudi.storage.HoodieStorage;
-import org.apache.hudi.storage.HoodieStorageUtils;
 import org.apache.hudi.storage.StoragePath;
 
+import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hive.metastore.api.hive_metastoreConstants;
@@ -64,8 +65,6 @@ import org.apache.hadoop.hive.serde2.typeinfo.TypeInfoUtils;
 import org.apache.hadoop.mapred.FileSplit;
 import org.apache.hadoop.mapred.InputSplit;
 import org.apache.hadoop.mapred.JobConf;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -85,9 +84,8 @@ import static org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToStoragePath;
  * If field is renamed in queried schema, its old name will be returned, which is relevant at the provided time.
  * If type of field is changed, its old type will be returned, and projection will be created that will convert the old type to the queried one.
  */
+@Slf4j
 public class SchemaEvolutionContext {
-
-  private static final Logger LOG = LoggerFactory.getLogger(SchemaEvolutionContext.class);
 
   private static final String HIVE_TMP_READ_COLUMN_NAMES_CONF_STR = "hive.tmp.io.file.readcolumn.ids";
   private static final String HIVE_TMP_COLUMNS = "hive.tmp.columns";
@@ -106,7 +104,7 @@ public class SchemaEvolutionContext {
     this.split = split;
     this.job = job;
     if (!job.getBoolean(HIVE_EVOLUTION_ENABLE, true)) {
-      LOG.info("Schema evolution is disabled for split: {}", split);
+      log.info("Schema evolution is disabled for split: {}", split);
       internalSchemaOption = Option.empty();
       this.metaClient = null;
       return;
@@ -158,7 +156,7 @@ public class SchemaEvolutionContext {
     try {
       return parser.apply(cachedJson);
     } catch (Exception e) {
-      LOG.warn("Failed to parse data from cache with key: {}", cacheKey, e);
+      log.warn("Failed to parse data from cache with key: {}", cacheKey, e);
       return Option.empty();
     }
   }
@@ -184,7 +182,7 @@ public class SchemaEvolutionContext {
       return HoodieTableMetaClient.builder().setBasePath(tablePath.get().toString())
           .setConf(HadoopFSUtils.getStorageConfWithCopy(job)).build();
     } catch (Exception e) {
-      LOG.error("Not a valid hoodie table, table path: {}", ((FileSplit) split).getPath(), e);
+      log.error("Not a valid hoodie table, table path: {}", ((FileSplit) split).getPath(), e);
       return null;
     }
   }
@@ -197,7 +195,7 @@ public class SchemaEvolutionContext {
    */
   public void doEvolutionForRealtimeInputFormat(AbstractRealtimeRecordReader realtimeRecordReader) throws Exception {
     if (!(split instanceof RealtimeSplit)) {
-      LOG.warn("Expected realtime split for mor table. Found split: {}", split);
+      log.warn("Expected realtime split for mor table. Found split: {}", split);
       return;
     }
     if (internalSchemaOption.isPresent()) {
@@ -221,7 +219,7 @@ public class SchemaEvolutionContext {
       realtimeRecordReader.setHiveSchema(hiveSchema);
       internalSchemaOption = Option.of(prunedInternalSchema);
       RealtimeSplit realtimeSplit = (RealtimeSplit) split;
-      LOG.info("About to read compacted logs {} for base split {}, projecting cols {}",
+      log.info("About to read compacted logs {} for base split {}, projecting cols {}",
           realtimeSplit.getDeltaLogPaths(), realtimeSplit.getPath(), requiredColumns);
     }
   }
@@ -254,13 +252,35 @@ public class SchemaEvolutionContext {
     }
   }
 
+  /**
+   * Reads {@code hive.io.file.readcolumn.ids} as its non-blank, trimmed tokens. The key is unset until
+   * something projects a column, and {@code HoodieRealtimeInputFormatUtils#cleanProjectionColumnIds} drops
+   * the blank ids HIVE-22438 leaves in it before any reader runs; this keeps both callers below safe if
+   * either ever reaches them anyway.
+   */
+  private static List<String> parseReadColumnIds(JobConf job) {
+    return Arrays.stream(job.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR, "").split(","))
+        .map(String::trim)
+        .filter(id -> !id.isEmpty())
+        .collect(Collectors.toList());
+  }
+
   public void setColumnTypeList(JobConf job, List<Types.Field> fields) {
     List<TypeInfo> fullTypeInfos = TypeInfoUtils.getTypeInfosFromTypeString(job.get(serdeConstants.LIST_COLUMN_TYPES));
-    List<Integer> tmpColIdList = Arrays.stream(job.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR).split(","))
+    // Blank ids are dropped rather than parsed: HIVE-22438 puts them in this conf value, and the key is
+    // unset until something projects a column. Either way the size check below reports the id list instead
+    // of failing with a bare NumberFormatException or an NPE.
+    List<Integer> tmpColIdList = parseReadColumnIds(job).stream()
         .map(Integer::parseInt).collect(Collectors.toList());
     if (tmpColIdList.size() != fields.size()) {
-      throw new HoodieException(String.format("The size of hive.io.file.readcolumn.ids: %s is not equal to projection columns: %s",
-          job.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR), fields.stream().map(Types.Field::name).collect(Collectors.joining(","))));
+      // Report the counts that were compared, not just the raw conf value: the ids are counted after blanks
+      // are dropped, so the string printed here can hold more entries than the number the check used.
+      throw new HoodieException(String.format(
+          "The size of hive.io.file.readcolumn.ids: %s is not equal to projection columns: %s. "
+              + "#nonBlankIds: %d, #projectionColumns: %d",
+          job.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR, ""),
+          fields.stream().map(Types.Field::name).collect(Collectors.joining(",")),
+          tmpColIdList.size(), fields.size()));
     }
     List<TypeInfo> fieldTypes = new ArrayList<>();
     for (int i = 0; i < tmpColIdList.size(); i++) {
@@ -337,7 +357,7 @@ public class SchemaEvolutionContext {
       case TIME_MILLIS:
         throw new UnsupportedOperationException(String.format("cannot convert %s type to hive", type));
       default:
-        LOG.error("cannot convert unknown type: {} to Hive", type);
+        log.error("cannot convert unknown type: {} to Hive", type);
         throw new UnsupportedOperationException(String.format("cannot convert unknown type: %s to Hive", type));
     }
   }
@@ -376,8 +396,8 @@ public class SchemaEvolutionContext {
       }
       String filterText = filterExpr.getExprString();
       String serializedFilterExpr = SerializationUtilities.serializeExpression(filterExpr);
-      if (LOG.isDebugEnabled()) {
-        LOG.debug("Pushdown initiated with filterText = {}, filterExpr = {}, serializedFilterExpr = {}",
+      if (log.isDebugEnabled()) {
+        log.debug("Pushdown initiated with filterText = {}, filterExpr = {}, serializedFilterExpr = {}",
             filterText, filterExpr, serializedFilterExpr);
       }
       job.set(TableScanDesc.FILTER_TEXT_CONF_STR, filterText);
@@ -389,7 +409,7 @@ public class SchemaEvolutionContext {
     if (fields == null) {
       return;
     }
-    List<String> tmpColIdList = Arrays.asList(job.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR).split(","));
+    List<String> tmpColIdList = parseReadColumnIds(job);
     if (fields.size() != tmpColIdList.size()) {
       return;
     }
@@ -417,11 +437,11 @@ public class SchemaEvolutionContext {
   public static List<String> getRequireColumn(JobConf jobConf) {
     String originColumnString = jobConf.get(HIVE_TMP_READ_COLUMN_NAMES_CONF_STR);
     if (StringUtils.isNullOrEmpty(originColumnString)) {
-      jobConf.set(HIVE_TMP_READ_COLUMN_NAMES_CONF_STR, jobConf.get(ColumnProjectionUtils.READ_COLUMN_NAMES_CONF_STR));
+      jobConf.set(HIVE_TMP_READ_COLUMN_NAMES_CONF_STR, jobConf.get(ColumnProjectionUtils.READ_COLUMN_NAMES_CONF_STR, ""));
     }
     String hoodieFullColumnString = jobConf.get(HIVE_TMP_COLUMNS);
     if (StringUtils.isNullOrEmpty(hoodieFullColumnString)) {
-      jobConf.set(HIVE_TMP_COLUMNS, jobConf.get(serdeConstants.LIST_COLUMNS));
+      jobConf.set(HIVE_TMP_COLUMNS, jobConf.get(serdeConstants.LIST_COLUMNS, ""));
     }
     String tableColumnString = jobConf.get(HIVE_TMP_READ_COLUMN_NAMES_CONF_STR);
     List<String> tableColumns = Arrays.asList(tableColumnString.split(","));

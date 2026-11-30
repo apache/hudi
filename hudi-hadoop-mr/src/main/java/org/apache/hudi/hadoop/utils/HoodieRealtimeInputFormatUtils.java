@@ -25,13 +25,12 @@ import org.apache.hudi.hadoop.realtime.HoodieRealtimeFileSplit;
 import org.apache.hudi.hadoop.realtime.HoodieVirtualKeyInfo;
 import org.apache.hudi.hadoop.realtime.RealtimeSplit;
 
+import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.serde.serdeConstants;
 import org.apache.hadoop.hive.serde2.ColumnProjectionUtils;
 import org.apache.hadoop.mapred.FileSplit;
 import org.apache.hadoop.mapred.JobConf;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.Arrays;
 import java.util.List;
@@ -39,9 +38,8 @@ import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.util.TypeUtils.unsafeCast;
 
+@Slf4j
 public class HoodieRealtimeInputFormatUtils extends HoodieInputFormatUtils {
-
-  private static final Logger LOG = LoggerFactory.getLogger(HoodieRealtimeInputFormatUtils.class);
 
   public static boolean doesBelongToIncrementalQuery(FileSplit s) {
     if (s instanceof HoodieRealtimeFileSplit) {
@@ -75,7 +73,7 @@ public class HoodieRealtimeInputFormatUtils extends HoodieInputFormatUtils {
       // If not already in the list - then add it
       conf.set(ColumnProjectionUtils.READ_COLUMN_NAMES_CONF_STR, readColNamesPrefix + fieldName);
       conf.set(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR, readColIdsPrefix + fieldIndex);
-      LOG.debug("Adding extra column {}, to enable log merging cols ({}) ids ({})",
+      log.debug("Adding extra column {}, to enable log merging cols ({}) ids ({})",
           fieldName,
           conf.get(ColumnProjectionUtils.READ_COLUMN_NAMES_CONF_STR),
           conf.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR));
@@ -128,17 +126,46 @@ public class HoodieRealtimeInputFormatUtils extends HoodieInputFormatUtils {
   }
 
   /**
-   * Hive will append read columns' ids to old columns' ids during getRecordReader. In some cases, e.g. SELECT COUNT(*),
-   * the read columns' id is an empty string and Hive will combine it with Hoodie required projection ids and becomes
-   * e.g. ",2,0,3" and will cause an error. Actually this method is a temporary solution because the real bug is from
-   * Hive. Hive has fixed this bug after 3.0.0, but the version before that would still face this problem. (HIVE-22438)
+   * Drops blank entries from the read-column id list held in {@code conf}.
+   *
+   * <p>For {@code SELECT COUNT(*)} on Hive before 3.0.0 the read-column ids arrive empty and Hive combines
+   * them into e.g. {@code ",2,0,3"} (HIVE-22438). Every consumer parses those ids with
+   * {@code Integer#parseInt}, so a blank entry fails with a bare {@code NumberFormatException} that carries
+   * none of the projection lists:
+   *
+   * <ul>
+   *   <li>{@code SchemaEvolutionContext#setColumnNameList} and {@code #setColumnTypeList}, both reached from
+   *       {@code doEvolutionForParquetFormat}</li>
+   *   <li>{@code HoodieColumnProjectionUtils#getReadColumnIDs}, on the bootstrap path</li>
+   *   <li>{@code HoodieRealtimeRecordReaderUtils#orderFields}, the path in the reported issue</li>
+   * </ul>
+   *
+   * <p>Each of those is reached from a {@code getRecordReader} that cleans the conf first:
+   * {@code HoodieParquetInputFormat} for the parquet and bootstrap paths, and
+   * {@code HoodieParquetRealtimeInputFormat} / {@code HoodieHFileRealtimeInputFormat} for the realtime ones.
+   * {@code HoodieCombineHiveInputFormat} builds its per-split readers through those same formats and hands
+   * them the conf they cleaned, so it is covered as well.
+   *
+   * <p>This is a workaround: the underlying bug is in Hive, fixed after 3.0.0, but earlier versions still
+   * hit it. Stripping a single leading comma is not enough. Hive prepends ids while appending names, so repeated
+   * empty appends give {@code ",,2,0"}, and an id prepended after an empty one gives {@code "3,,2,0"} where
+   * the blank is interior and no amount of leading-comma stripping reaches it.
+   *
+   * <p>Hive on Spark calls {@code getRecordReader} from several threads sharing one {@code JobConf}, so the
+   * read-modify-write below is synchronized on the conf the same way {@code addProjectionToJobConf} guards
+   * its own writes. The write-back is skipped when nothing changed, so an unset key stays unset rather than
+   * being written back as empty.
    */
   public static void cleanProjectionColumnIds(Configuration conf) {
-    String columnIds = conf.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR);
-    if (!columnIds.isEmpty() && columnIds.charAt(0) == ',') {
-      conf.set(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR, columnIds.substring(1));
-      if (LOG.isDebugEnabled()) {
-        LOG.debug("The projection Ids: {" + columnIds + "} start with ','. First comma is removed");
+    synchronized (conf) {
+      String columnIds = conf.get(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR, "");
+      String cleanedColumnIds = Arrays.stream(columnIds.split(","))
+          .map(String::trim)
+          .filter(id -> !id.isEmpty())
+          .collect(Collectors.joining(","));
+      if (!cleanedColumnIds.equals(columnIds)) {
+        conf.set(ColumnProjectionUtils.READ_COLUMN_IDS_CONF_STR, cleanedColumnIds);
+        log.debug("The projection Ids: {{}} contained blank entries. Cleaned to: {{}}", columnIds, cleanedColumnIds);
       }
     }
   }

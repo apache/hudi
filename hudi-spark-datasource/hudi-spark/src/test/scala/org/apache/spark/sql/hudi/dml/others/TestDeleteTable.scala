@@ -22,6 +22,7 @@ package org.apache.spark.sql.hudi.dml.others
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
@@ -76,6 +77,39 @@ class TestDeleteTable extends HoodieSparkSqlTestBase {
             )
           }
         }
+      }
+    }
+  }
+
+  Seq(true, false).foreach { hasPrimaryKey =>
+    test(s"Native log delete fails for a nested ordering field (hasPrimaryKey=$hasPrimaryKey)") {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        val primaryKey = if (hasPrimaryKey) "primaryKey = 'id'," else ""
+        spark.sql(
+          s"""
+             |CREATE TABLE $tableName (id INT, attributes STRUCT<ts: BIGINT, src: STRING>)
+             |USING hudi LOCATION '$tablePath'
+             |TBLPROPERTIES (
+             |  type = 'mor', $primaryKey
+             |  orderingFields = 'attributes.ts', recordMergeMode = 'EVENT_TIME_ORDERING',
+             |  hoodie.write.table.version = '10', hoodie.write.ignore.failed = 'true'
+             |)
+             |""".stripMargin)
+        spark.sql(
+          s"""
+             |INSERT INTO $tableName SELECT 1, named_struct('ts', 100L, 'src', 's1')
+             |UNION ALL SELECT 2, named_struct('ts', 100L, 'src', 's1')
+             |""".stripMargin)
+
+        val metaClient = createMetaClient(spark, tablePath)
+        def lastCompletedCommit = metaClient.reloadActiveTimeline().getCommitsTimeline.filterCompletedInstants().lastInstant().get()
+        val insertCommit = lastCompletedCommit
+        checkNestedExceptionContains(s"DELETE FROM $tableName WHERE id = 1")(
+          "Native delete log ordering field attributes.ts must be a top-level table field")
+        assert(lastCompletedCommit == insertCommit)
+        checkAnswer(s"SELECT id FROM $tableName")(Seq(1), Seq(2))
       }
     }
   }
@@ -273,6 +307,37 @@ class TestDeleteTable extends HoodieSparkSqlTestBase {
         checkAnswer(s"select id, name, price, ts, pt from $ptTableName")(
           Seq.empty: _*
         )
+      }
+    }
+  }
+
+  test("Test Delete Table removes every row of a duplicate key") {
+    // An insert keeps rows that share a record key, in the same base file and across file groups
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  dt string
+             |) using hudi
+             | partitioned by (dt)
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties (
+             |  type = '$tableType',
+             |  primaryKey = 'id',
+             |  'hoodie.record.merge.mode' = 'COMMIT_TIME_ORDERING'
+             | )
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (0, 'a0', 'p1'), (1, 'a1', 'p1'), (1, 'b1', 'p1'), (1, 'c1', 'p2')")
+        spark.sql(s"insert into $tableName values (1, 'd1', 'p1'), (1, 'e1', 'p2'), (2, 'a2', 'p2')")
+        checkAnswer(s"select count(1) from $tableName where id = 1")(Seq(5))
+
+        spark.sql(s"delete from $tableName where id in (1, 100)")
+        checkAnswer(s"select id, name, dt from $tableName order by id")(
+          Seq(0, "a0", "p1"), Seq(2, "a2", "p2"))
       }
     }
   }

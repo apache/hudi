@@ -21,13 +21,13 @@ package org.apache.hudi.index.bloom;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieIndexException;
 import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.io.HoodieKeyLookupResult;
-import org.apache.hudi.storage.HoodieStorageUtils;
 import org.apache.hudi.storage.StorageConfiguration;
 
 import lombok.extern.slf4j.Slf4j;
@@ -136,16 +136,16 @@ public class HoodieFileProbingFunction implements
 
             // TODO add assertion that file is checked only once
 
-            final HoodieBaseFile dataFile = fileIDBaseFileMap.get(fileId);
+            final HoodieBaseFile baseFile = fileIDBaseFileMap.get(fileId);
             Collection<Pair<String, Long>> matchingKeysAndPositions = HoodieIndexUtils.filterKeysFromFile(
-                dataFile.getStoragePath(), candidateRecordKeys, HoodieStorageUtils.getStorage(dataFile.getStoragePath(), storageConf));
+                baseFile.getStoragePath(), candidateRecordKeys, HoodieStorageUtils.getStorage(baseFile.getStoragePath(), storageConf));
 
             log.debug(
                 "Bloom filter candidates ({}) / false positives ({}), actual matches ({})",
                     candidateRecordKeys.size(), candidateRecordKeys.size() - matchingKeysAndPositions.size(),
                     matchingKeysAndPositions.size());
 
-            return new HoodieKeyLookupResult(fileId, partitionPath, dataFile.getCommitTime(), matchingKeysAndPositions);
+            return new HoodieKeyLookupResult(fileId, partitionPath, baseFile.getCommitTime(), matchingKeysAndPositions);
           })
           .iterator();
     }

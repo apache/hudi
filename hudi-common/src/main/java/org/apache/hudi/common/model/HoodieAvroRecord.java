@@ -19,8 +19,8 @@
 
 package org.apache.hudi.common.model;
 
-import org.apache.hudi.avro.AvroRecordContext;
-import org.apache.hudi.avro.HoodieAvroUtils;
+import org.apache.hudi.common.avro.AvroRecordContext;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.util.ConfigUtils;
@@ -125,7 +125,7 @@ public class HoodieAvroRecord<T extends HoodieRecordPayload> extends HoodieRecor
 
   @Override
   public Object[] getColumnValues(HoodieSchema recordSchema, String[] columns, boolean consistentLogicalTimestampEnabled) {
-    return HoodieAvroUtils.getRecordColumnValues(this, columns, recordSchema.toAvroSchema(), consistentLogicalTimestampEnabled);
+    return HoodieAvroUtils.getRecordColumnValues(this, columns, recordSchema, consistentLogicalTimestampEnabled);
   }
 
   @Override
@@ -188,6 +188,16 @@ public class HoodieAvroRecord<T extends HoodieRecordPayload> extends HoodieRecor
     GenericRecord avroRecordPayload = (GenericRecord) getData().getInsertValue(recordSchema.toAvroSchema(), props).get();
     avroRecordPayload.put(keyFieldName, StringUtils.EMPTY_STRING);
     return new HoodieAvroIndexedRecord(getKey(), avroRecordPayload, getOperation(), this.currentLocation, this.newLocation);
+  }
+
+  @Override
+  public boolean isDelete(DeleteContext deleteContext, Properties props) {
+    // The payload of a MERGE INTO applies the delete clause in the append handle only, so a false that the record was
+    // created with, or that the index tagging or the combining of source records cached, does not hold there
+    if (Boolean.FALSE.equals(isDelete) && data instanceof BaseAvroPayload && ((BaseAvroPayload) data).decidesDeleteOnWrite()) {
+      isDelete = null;
+    }
+    return super.isDelete(deleteContext, props);
   }
 
   @Override

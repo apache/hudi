@@ -21,7 +21,7 @@ package org.apache.hudi
 import org.apache.avro.generic.GenericRecord
 import org.apache.hudi.HoodieSparkUtils.sparkAdapter
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaType, HoodieSchemaUtils}
-import org.apache.hudi.internal.schema.HoodieSchemaException
+import org.apache.hudi.common.schema.internal.HoodieSchemaException
 
 import org.apache.avro.{AvroRuntimeException, Schema}
 import org.apache.spark.rdd.RDD
@@ -345,8 +345,7 @@ object HoodieSchemaConversionUtils {
 
   /**
    * Gets the fully-qualified Avro record name and namespace for a Hudi table
-   * This delegates to [[HoodieSchemaUtils.getRecordQualifiedName]] which in turn
-   * delegates to [[AvroSchemaUtils.getAvroRecordQualifiedName]].
+   * This delegates to [[HoodieSchemaUtils.getRecordQualifiedName]].
    *
    * The qualified name follows the pattern: hoodie.{tableName}.{tableName}_record
    * where tableName is sanitized for Avro compatibility.

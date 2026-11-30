@@ -18,31 +18,51 @@
 
 package org.apache.hudi.client.functional;
 
+import org.apache.hudi.callback.common.HoodieWriteCommitCallbackMessage;
 import org.apache.hudi.client.HoodieJavaWriteClient;
 import org.apache.hudi.client.WriteClientTestUtils;
+import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy;
+import org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionStrategy;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
+import org.apache.hudi.config.HoodieWriteCommitCallbackConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.table.HoodieJavaTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.testutils.GenericRecordValidationTestUtils;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
+import org.apache.hudi.testutils.RecordingCommitCallback;
 
 import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.TIMELINE_FACTORY;
 import static org.apache.hudi.testutils.GenericRecordValidationTestUtils.assertDataInMORTable;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TestHoodieJavaClientOnMergeOnReadStorage extends HoodieJavaClientTestHarness {
@@ -178,6 +198,233 @@ public class TestHoodieJavaClientOnMergeOnReadStorage extends HoodieJavaClientTe
   @Override
   protected HoodieTableType getTableType() {
     return HoodieTableType.MERGE_ON_READ;
+  }
+
+  /**
+   * Each delta commit records its own operation type, also when the same client ran a compaction
+   * between the write and its commit, or right before the write.
+   */
+  @Test
+  void testDeltaCommitsRecordTheirOwnOperationTypeAroundCompaction() throws Exception {
+    HoodieWriteConfig config = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA,
+        HoodieIndex.IndexType.INMEMORY)
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().withMaxNumDeltaCommitsBeforeCompaction(1).build())
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    insertBatch(config, client, insertTime, "000", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 100, 1, Option.empty(), INSTANT_GENERATOR);
+    Option<String> compactionTime = client.scheduleCompaction(Option.empty());
+    assertTrue(compactionTime.isPresent());
+
+    String upsertTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, upsertTime);
+    List<WriteStatus> statuses = client.upsert(dataGen.generateUniqueUpdates(upsertTime, 10), upsertTime);
+    client.commitCompaction(compactionTime.get(), client.compact(compactionTime.get()), Option.empty());
+    client.commit(upsertTime, statuses);
+
+    String nextUpsertTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, nextUpsertTime);
+    client.commit(nextUpsertTime, client.upsert(dataGen.generateUniqueUpdates(nextUpsertTime, 10), nextUpsertTime));
+
+    assertEquals(WriteOperationType.COMPACT, operationTypeOf(compactionTime.get()));
+    assertEquals(WriteOperationType.UPSERT, operationTypeOf(upsertTime));
+    assertEquals(WriteOperationType.UPSERT, operationTypeOf(nextUpsertTime));
+  }
+
+  /**
+   * A delta commit records its own operation type when a compaction of the same client starts with a meta client whose
+   * timeline was loaded before the write started.
+   */
+  @Test
+  void testDeltaCommitRecordsItsOwnOperationTypeAfterCompactionWithStaleTimeline() throws Exception {
+    HoodieWriteConfig config = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA,
+        HoodieIndex.IndexType.INMEMORY)
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().withMaxNumDeltaCommitsBeforeCompaction(1).build())
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    insertBatch(config, client, insertTime, "000", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 100, 1, Option.empty(), INSTANT_GENERATOR);
+    Option<String> compactionTime = client.scheduleCompaction(Option.empty());
+    assertTrue(compactionTime.isPresent());
+    HoodieTableMetaClient staleMetaClient = HoodieTableMetaClient.reload(metaClient);
+    staleMetaClient.reloadActiveTimeline();
+
+    String upsertTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, upsertTime);
+    List<WriteStatus> statuses = client.upsert(dataGen.generateUniqueUpdates(upsertTime, 10), upsertTime);
+    client.preWrite(compactionTime.get(), WriteOperationType.COMPACT, staleMetaClient);
+    assertEquals(Collections.singletonMap(upsertTime, WriteOperationType.UPSERT), client.getOperationTypesByInstant());
+    client.commitCompaction(compactionTime.get(), client.compact(compactionTime.get()), Option.empty());
+    client.commit(upsertTime, statuses);
+
+    assertEquals(WriteOperationType.COMPACT, operationTypeOf(compactionTime.get()));
+    assertEquals(WriteOperationType.UPSERT, operationTypeOf(upsertTime));
+    assertEquals(Collections.emptyMap(), client.getOperationTypesByInstant());
+  }
+
+  /**
+   * The client forgets the operation type of a write once it commits, auto-commits, fails or has its resources
+   * released, and tracks none for a compaction.
+   */
+  @Test
+  void testOperationTypesAreReleasedAfterEachWrite() throws Exception {
+    HoodieWriteConfig config = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA,
+        HoodieIndex.IndexType.INMEMORY)
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().withMaxNumDeltaCommitsBeforeCompaction(1).build())
+        .withProps(Collections.singletonMap(HoodieWriteConfig.ALLOW_EMPTY_COMMIT.key(), "false"))
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    insertBatch(config, client, insertTime, "000", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 100, 1, Option.empty(), INSTANT_GENERATOR);
+    assertEquals(Collections.emptyMap(), client.getOperationTypesByInstant());
+
+    String emptyTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, emptyTime);
+    client.commit(emptyTime, client.upsert(Collections.emptyList(), emptyTime));
+    assertEquals(Collections.emptyMap(), client.getOperationTypesByInstant(), "after a skipped empty commit");
+
+    String failedCommitTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, failedCommitTime);
+    List<WriteStatus> statuses = client.upsert(dataGen.generateUniqueUpdates(failedCommitTime, 10), failedCommitTime);
+    BiConsumer<HoodieTableMetaClient, HoodieCommitMetadata> failingPreCommit = (tableMetaClient, metadata) -> {
+      throw new HoodieException("failing the commit");
+    };
+    assertThrows(HoodieException.class, () -> client.commit(failedCommitTime, statuses, Option.empty(),
+        HoodieTimeline.DELTA_COMMIT_ACTION, Collections.emptyMap(), Option.of(failingPreCommit), Option.empty()));
+    assertEquals(Collections.emptyMap(), client.getOperationTypesByInstant(), "after a failed commit");
+
+    String uncommittedTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, uncommittedTime);
+    client.upsert(dataGen.generateUniqueUpdates(uncommittedTime, 10), uncommittedTime);
+    assertEquals(Collections.singletonMap(uncommittedTime, WriteOperationType.UPSERT), client.getOperationTypesByInstant());
+    String nextTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, nextTime);
+    client.commit(nextTime, client.upsert(dataGen.generateUniqueUpdates(nextTime, 10), nextTime));
+    assertEquals(Collections.singletonMap(uncommittedTime, WriteOperationType.UPSERT), client.getOperationTypesByInstant(),
+        "a pending write keeps its operation type across another write");
+    client.releaseResources(uncommittedTime);
+    assertEquals(Collections.emptyMap(), client.getOperationTypesByInstant(), "after releasing the resources of a write");
+    client.rollback(failedCommitTime);
+    client.rollback(uncommittedTime);
+
+    Option<String> compactionTime = client.scheduleCompaction(Option.empty());
+    assertTrue(compactionTime.isPresent());
+    client.commitCompaction(compactionTime.get(), client.compact(compactionTime.get()), Option.empty());
+    assertEquals(Collections.emptyMap(), client.getOperationTypesByInstant(), "after a compaction");
+
+    String autoCommitTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, autoCommitTime);
+    client.preWrite(autoCommitTime, WriteOperationType.DELETE_PARTITION, metaClient);
+    assertEquals(Collections.singletonMap(autoCommitTime, WriteOperationType.DELETE_PARTITION), client.getOperationTypesByInstant());
+    HoodieWriteMetadata<List<WriteStatus>> autoCommitResult = new HoodieWriteMetadata<>();
+    autoCommitResult.setWriteStatuses(Collections.emptyList());
+    autoCommitResult.setCommitMetadata(Option.of(new HoodieCommitMetadata()));
+    autoCommitResult.setCommitted(true);
+    client.postWrite(autoCommitResult, autoCommitTime, HoodieJavaTable.create(config, context, metaClient));
+    assertEquals(Collections.emptyMap(), client.getOperationTypesByInstant(), "after an auto-committed write");
+  }
+
+  private WriteOperationType operationTypeOf(String instantTime) throws Exception {
+    HoodieTimeline completedTimeline = metaClient.reloadActiveTimeline().filterCompletedInstants();
+    HoodieInstant instant = completedTimeline.getInstantsAsStream()
+        .filter(i -> i.requestedTime().equals(instantTime)).findFirst().get();
+    return completedTimeline.readCommitMetadata(instant).getOperationType();
+  }
+
+  @Test
+  public void testWriteCommitCallbackFiresOnCompaction() throws Exception {
+    RecordingCommitCallback.reset();
+    HoodieWriteConfig config = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA,
+        HoodieIndex.IndexType.INMEMORY)
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().withMaxNumDeltaCommitsBeforeCompaction(2).build())
+        .withCallbackConfig(HoodieWriteCommitCallbackConfig.newBuilder()
+            .writeCommitCallbackOn("true")
+            .withCallbackClass(RecordingCommitCallback.class.getName())
+            .build())
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    // Two delta commits through the auto-commit path.
+    String commitTime = WriteClientTestUtils.createNewInstantTime();
+    insertBatch(config, client, commitTime, "000", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 100, 1, Option.empty(), INSTANT_GENERATOR);
+    String prevCommit = commitTime;
+    commitTime = WriteClientTestUtils.createNewInstantTime();
+    updateBatch(config, client, commitTime, prevCommit,
+        Option.of(Arrays.asList(prevCommit)), "000", 50, HoodieJavaWriteClient::upsert,
+        false, false, 5, 100, 2, config.populateMetaFields(), INSTANT_GENERATOR);
+
+    // The callback must fire for the auto-committed delta commits with the deltacommit action.
+    assertTrue(RecordingCommitCallback.messages().stream().anyMatch(m ->
+            HoodieTimeline.DELTA_COMMIT_ACTION.equals(m.getCommitActionType().orElse(null))),
+        "callback must fire for delta commits");
+
+    // Schedule, execute and commit compaction.
+    Option<String> compactionTime = client.scheduleCompaction(Option.empty());
+    assertTrue(compactionTime.isPresent());
+    HoodieWriteMetadata writeMetadata = client.compact(compactionTime.get());
+    client.commitCompaction(compactionTime.get(), writeMetadata, Option.empty());
+    assertTrue(metaClient.reloadActiveTimeline().filterCompletedInstants().containsInstant(compactionTime.get()));
+
+    // The callback must fire exactly once for the compaction completion, reporting the completed
+    // timeline action (commit).
+    List<HoodieWriteCommitCallbackMessage> compactionMessages = RecordingCommitCallback.messages().stream()
+        .filter(m -> m.getCommitTime().equals(compactionTime.get()))
+        .collect(Collectors.toList());
+    assertEquals(1, compactionMessages.size(), "callback must fire once for the compaction commit");
+    assertEquals(HoodieTimeline.COMMIT_ACTION, compactionMessages.get(0).getCommitActionType().orElse(null));
+    assertNotNull(compactionMessages.get(0).getPrevFilePaths(), "prevFilePaths must never be null");
+  }
+
+  @Test
+  public void testWriteCommitCallbackFiresOnClustering() throws Exception {
+    RecordingCommitCallback.reset();
+    HoodieClusteringConfig clusteringConfig = HoodieClusteringConfig.newBuilder()
+        .withClusteringMaxNumGroups(10)
+        .withClusteringSortColumns("_row_key")
+        .withClusteringTargetPartitions(0)
+        .withClusteringPlanStrategyClass(JavaSizeBasedClusteringPlanStrategy.class.getName())
+        .withClusteringExecutionStrategyClass(JavaSortAndSizeExecutionStrategy.class.getName())
+        .build();
+    HoodieWriteConfig config = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA,
+        HoodieIndex.IndexType.INMEMORY)
+        .withClusteringConfig(clusteringConfig)
+        .withCallbackConfig(HoodieWriteCommitCallbackConfig.newBuilder()
+            .writeCommitCallbackOn("true")
+            .withCallbackClass(RecordingCommitCallback.class.getName())
+            .build())
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    // Two inserts create base-file groups that clustering can rewrite.
+    String commitTime = WriteClientTestUtils.createNewInstantTime();
+    insertBatch(config, client, commitTime, "000", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 100, 1, Option.empty(), INSTANT_GENERATOR);
+    commitTime = WriteClientTestUtils.createNewInstantTime();
+    insertBatch(config, client, commitTime, "001", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 200, 2, Option.empty(), INSTANT_GENERATOR);
+
+    // Schedule and execute clustering inline (shouldComplete = true completes the commit).
+    Option<String> clusteringTime = client.scheduleClustering(Option.empty());
+    assertTrue(clusteringTime.isPresent(), "expected a clustering plan to be scheduled");
+    client.cluster(clusteringTime.get(), true);
+    assertTrue(metaClient.reloadActiveTimeline().filterCompletedInstants().containsInstant(clusteringTime.get()));
+
+    // The callback must fire once for the clustering completion, reporting the action actually on
+    // the timeline (replacecommit).
+    List<HoodieWriteCommitCallbackMessage> clusteringMessages = RecordingCommitCallback.messages().stream()
+        .filter(m -> m.getCommitTime().equals(clusteringTime.get()))
+        .collect(Collectors.toList());
+    assertEquals(1, clusteringMessages.size(), "callback must fire once for the clustering commit");
+    assertEquals(HoodieTimeline.REPLACE_COMMIT_ACTION, clusteringMessages.get(0).getCommitActionType().orElse(null));
+    // Clustering writes new file groups, so every stat carries NULL_COMMIT and no prev path resolves.
+    assertTrue(clusteringMessages.get(0).getPrevFilePaths().isEmpty());
   }
 
 }

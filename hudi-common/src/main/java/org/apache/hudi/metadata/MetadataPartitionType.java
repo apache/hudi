@@ -29,10 +29,11 @@ import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
-import org.apache.hudi.index.expression.HoodieExpressionIndex;
-import org.apache.hudi.stats.ValueMetadata;
+import org.apache.hudi.core.index.expression.HoodieExpressionIndex;
+import org.apache.hudi.metadata.stats.ValueMetadata;
 
 import lombok.Getter;
 import org.apache.avro.generic.GenericRecord;
@@ -44,7 +45,6 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.util.TypeUtils.unsafeCast;
@@ -146,7 +146,7 @@ public enum MetadataPartitionType {
       //       Otherwise, it has to be present or the record would be considered invalid
       if (bloomFilterRecord == null) {
         checkArgument(record.getSchema().getField(SCHEMA_FIELD_ID_BLOOM_FILTER) == null,
-            String.format("Valid %s record expected for type: %s", SCHEMA_FIELD_ID_BLOOM_FILTER, MetadataPartitionType.BLOOM_FILTERS.getRecordType()));
+            () -> String.format("Valid %s record expected for type: %s", SCHEMA_FIELD_ID_BLOOM_FILTER, MetadataPartitionType.BLOOM_FILTERS.getRecordType()));
       } else {
         payload.bloomFilterMetadata = new HoodieMetadataBloomFilter(
             bloomFilterRecord.get(BLOOM_FILTER_FIELD_TYPE).toString(),
@@ -228,7 +228,7 @@ public enum MetadataPartitionType {
     @Override
     public void constructMetadataPayload(HoodieMetadataPayload payload, GenericRecord record) {
       GenericRecord secondaryIndexRecord = getNestedFieldValue(record, SCHEMA_FIELD_ID_SECONDARY_INDEX);
-      checkState(secondaryIndexRecord != null, "Valid SecondaryIndexMetadata record expected for type: " + MetadataPartitionType.SECONDARY_INDEX.getRecordType());
+      checkState(secondaryIndexRecord != null, () -> "Valid SecondaryIndexMetadata record expected for type: " + MetadataPartitionType.SECONDARY_INDEX.getRecordType());
       payload.secondaryIndexMetadata = new HoodieSecondaryIndexInfo((Boolean) secondaryIndexRecord.get(SECONDARY_INDEX_FIELD_IS_DELETED));
     }
 
@@ -315,7 +315,7 @@ public enum MetadataPartitionType {
     //       Otherwise, it has to be present or the record would be considered invalid
     if (columnStatsRecord == null) {
       checkArgument(record.getSchema().getField(SCHEMA_FIELD_ID_COLUMN_STATS) == null,
-          String.format("Valid %s record expected for type: %s", SCHEMA_FIELD_ID_COLUMN_STATS, MetadataPartitionType.COLUMN_STATS.getRecordType()));
+          () -> String.format("Valid %s record expected for type: %s", SCHEMA_FIELD_ID_COLUMN_STATS, MetadataPartitionType.COLUMN_STATS.getRecordType()));
     } else {
       ValueMetadata valueMetadata = ValueMetadata.getValueMetadata(columnStatsRecord);
       HoodieMetadataColumnStats.Builder columnStatsBuilder = HoodieMetadataColumnStats.newBuilder(METADATA_COLUMN_STATS_BUILDER_STUB.get())
@@ -455,21 +455,21 @@ public enum MetadataPartitionType {
   }
 
   /**
-   * Returns the set of all metadata partition names.
-   */
-  public static Set<String> getAllPartitionPaths() {
-    return Arrays.stream(getValidValues())
-        .map(MetadataPartitionType::getPartitionPath)
-        .collect(Collectors.toSet());
-  }
-
-  /**
    * Returns the set of all valid metadata partition types. Prefer using this method over {@link #values()}.
    */
-  public static MetadataPartitionType[] getValidValues() {
-    // ALL_PARTITIONS is just another record type in FILES partition
+  public static MetadataPartitionType[] getValidValues(HoodieTableVersion tableVersion) {
+    if (tableVersion.greaterThanOrEquals(HoodieTableVersion.EIGHT)) {
+      // ALL_PARTITIONS is just another record type in FILES partition
+      return EnumSet.complementOf(EnumSet.of(
+          ALL_PARTITIONS)).toArray(new MetadataPartitionType[0]);
+    }
     return EnumSet.complementOf(EnumSet.of(
-        ALL_PARTITIONS)).toArray(new MetadataPartitionType[0]);
+            ALL_PARTITIONS))
+        .stream()
+        .filter(type -> type != SECONDARY_INDEX
+            && type != EXPRESSION_INDEX
+            && type != PARTITION_STATS)
+        .toArray(MetadataPartitionType[]::new);
   }
 
   /**
@@ -479,7 +479,7 @@ public enum MetadataPartitionType {
     if (!dataMetadataConfig.isEnabled()) {
       return Collections.emptyList();
     }
-    return Arrays.stream(getValidValues())
+    return Arrays.stream(getValidValues(metaClient.getTableConfig().getTableVersion()))
         .filter(partitionType -> partitionType.isMetadataPartitionEnabled(dataMetadataConfig, metaClient.getTableConfig()) || partitionType.isMetadataPartitionAvailable(metaClient))
         .collect(Collectors.toList());
   }
@@ -493,7 +493,7 @@ public enum MetadataPartitionType {
   }
 
   public static MetadataPartitionType fromPartitionPath(String partitionPath) {
-    for (MetadataPartitionType partitionType : getValidValues()) {
+    for (MetadataPartitionType partitionType : values()) {
       if (partitionType.matchesPartitionPath(partitionPath)) {
         return partitionType;
       }
@@ -510,7 +510,7 @@ public enum MetadataPartitionType {
       return false;
     }
     // check the index definition already exists or not for this column
-    List<HoodieIndexDefinition> indexDefinitions = getIndexDefinitions(secondaryIndexColumn, PARTITION_NAME_SECONDARY_INDEX, dataMetaClient);
+    List<HoodieIndexDefinition> indexDefinitions = getIndexDefinitions(PARTITION_NAME_SECONDARY_INDEX, secondaryIndexColumn, dataMetaClient);
     return indexDefinitions.isEmpty();
   }
 
@@ -531,7 +531,7 @@ public enum MetadataPartitionType {
 
     // get all index definitions for this column and index type
     // check if none of the index definitions has index function matching the expression
-    List<HoodieIndexDefinition> indexDefinitions = getIndexDefinitions(expressionIndexColumn, PARTITION_NAME_EXPRESSION_INDEX, dataMetaClient);
+    List<HoodieIndexDefinition> indexDefinitions = getIndexDefinitions(PARTITION_NAME_EXPRESSION_INDEX, expressionIndexColumn, dataMetaClient);
     return indexDefinitions.isEmpty()
         || indexDefinitions.stream().noneMatch(indexDefinition -> indexDefinition.getIndexFunction().equals(expressionIndexOptions.get(HoodieExpressionIndex.EXPRESSION_OPTION)));
   }
@@ -547,11 +547,6 @@ public enum MetadataPartitionType {
           .forEach(indexDefinitions::add);
     }
     return indexDefinitions;
-  }
-
-  private static boolean isIndexDefinitionPresentForColumn(String indexedColumn, String indexType, HoodieTableMetaClient dataMetaClient) {
-    return dataMetaClient.getIndexMetadata().isPresent() && dataMetaClient.getIndexMetadata().get().getIndexDefinitions().values().stream()
-        .anyMatch(indexDefinition -> indexDefinition.getSourceFields().contains(indexedColumn) && indexDefinition.getIndexType().equals(indexType));
   }
 
   @Override

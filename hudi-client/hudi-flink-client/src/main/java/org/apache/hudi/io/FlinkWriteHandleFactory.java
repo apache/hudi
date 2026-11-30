@@ -22,7 +22,9 @@ import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.util.HoodieRecordUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.io.v2.RowDataInlineLogWriteHandle;
 import org.apache.hudi.io.v2.RowDataNativeLogWriteHandle;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -30,6 +32,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.commit.BucketInfo;
 import org.apache.hudi.table.action.commit.BucketType;
+import org.apache.hudi.util.CommonClientUtils;
 
 import org.apache.hadoop.fs.Path;
 
@@ -57,6 +60,11 @@ public class FlinkWriteHandleFactory {
       return ClusterWriteHandleFactory.getInstance();
     }
     if (tableConfig.getTableType().equals(HoodieTableType.MERGE_ON_READ)) {
+      if (writeConfig.shouldWriteUpdatesAsDeletesAndInserts()) {
+        // The Flink writer appends updates and inserts to logs as data blocks
+        throw new HoodieNotSupportedException("Flink upserts and inserts on merge-on-read tables are not supported when "
+            + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " is enabled");
+      }
       return HoodieTableMetadata.isMetadataTable(writeConfig.getBasePath())
           ? DeltaCommitWriteHandleFactory.getInstance() : DeltaCommitRowDataHandleFactory.getInstance();
     } else if (tableConfig.isCDCEnabled()) {
@@ -150,11 +158,10 @@ public class FlinkWriteHandleFactory {
 
   private static boolean isFileGroupReaderBasedHandle(HoodieWriteConfig writeConfig) {
     String mergeHandleClass = writeConfig.getMergeHandleClassName();
-    return FileGroupReaderBasedMergeHandle.class.getName().equalsIgnoreCase(mergeHandleClass)
-        || LsmFileGroupReaderBasedMergeHandle.class.getName().equalsIgnoreCase(mergeHandleClass);
+    return FileGroupReaderBasedMergeHandle.class.getName().equalsIgnoreCase(mergeHandleClass);
   }
 
-  private static boolean isLsmTreeStorageLayout(HoodieTable<?, ?, ?, ?> table) {
+  static boolean isLsmTreeStorageLayout(HoodieTable<?, ?, ?, ?> table) {
     return table.getMetaClient().getTableConfig().isLSMTreeStorageLayout();
   }
 
@@ -179,12 +186,12 @@ public class FlinkWriteHandleFactory {
         String partitionPath,
         String fileId,
         StoragePath basePath) {
-      if (isFileGroupReaderBasedHandle(config)) {
-        return isLsmTreeStorageLayout(table)
-            ? new FlinkLsmFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
-                table.getTaskContextSupplier(), basePath)
-            : new FlinkFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
-                table.getTaskContextSupplier(), basePath);
+      if (isLsmTreeStorageLayout(table)) {
+        return new FlinkLsmFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
+            table.getTaskContextSupplier(), basePath);
+      } else if (isFileGroupReaderBasedHandle(config)) {
+        return new FlinkFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
+            table.getTaskContextSupplier(), basePath);
       } else {
         return new FlinkIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
             table.getTaskContextSupplier(), basePath);
@@ -199,12 +206,12 @@ public class FlinkWriteHandleFactory {
         Iterator<HoodieRecord<T>> recordItr,
         String partitionPath,
         String fileId) {
-      if (isFileGroupReaderBasedHandle(config)) {
-        return isLsmTreeStorageLayout(table)
-            ? new FlinkLsmFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
-                fileId, table.getTaskContextSupplier())
-            : new FlinkFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
-                fileId, table.getTaskContextSupplier());
+      if (isLsmTreeStorageLayout(table)) {
+        return new FlinkLsmFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
+            fileId, table.getTaskContextSupplier());
+      } else if (isFileGroupReaderBasedHandle(config)) {
+        return new FlinkFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
+            fileId, table.getTaskContextSupplier());
       } else {
         return new FlinkMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
             fileId, table.getTaskContextSupplier());
@@ -271,12 +278,12 @@ public class FlinkWriteHandleFactory {
         String partitionPath,
         String fileId,
         StoragePath basePath) {
-      if (isFileGroupReaderBasedHandle(config)) {
-        return isLsmTreeStorageLayout(table)
-            ? new FlinkLsmFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
-                table.getTaskContextSupplier(), basePath)
-            : new FlinkFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
-                table.getTaskContextSupplier(), basePath);
+      if (isLsmTreeStorageLayout(table)) {
+        return new FlinkLsmFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
+            table.getTaskContextSupplier(), basePath);
+      } else if (isFileGroupReaderBasedHandle(config)) {
+        return new FlinkFileGroupReaderBasedIncrementalMergeHandle<>(config, instantTime, table, recordItr, partitionPath, fileId,
+            table.getTaskContextSupplier(), basePath);
       } else {
         return new FlinkIncrementalMergeHandleWithChangeLog<>(config, instantTime, table, recordItr, partitionPath, fileId,
             table.getTaskContextSupplier(), basePath);
@@ -291,12 +298,12 @@ public class FlinkWriteHandleFactory {
         Iterator<HoodieRecord<T>> recordItr,
         String partitionPath,
         String fileId) {
-      if (isFileGroupReaderBasedHandle(config)) {
-        return isLsmTreeStorageLayout(table)
-            ? new FlinkLsmFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
-                fileId, table.getTaskContextSupplier())
-            : new FlinkFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
-                fileId, table.getTaskContextSupplier());
+      if (isLsmTreeStorageLayout(table)) {
+        return new FlinkLsmFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
+            fileId, table.getTaskContextSupplier());
+      } else if (isFileGroupReaderBasedHandle(config)) {
+        return new FlinkFileGroupReaderBasedMergeHandle<>(config, instantTime, table, recordItr, partitionPath,
+            fileId, table.getTaskContextSupplier());
       } else {
         return new FlinkMergeHandleWithChangeLog<>(config, instantTime, table, recordItr, partitionPath,
             fileId, table.getTaskContextSupplier());
@@ -326,7 +333,10 @@ public class FlinkWriteHandleFactory {
       final String fileID = bucketInfo.getFileIdPrefix();
       final String partitionPath = bucketInfo.getPartitionPath();
       final TaskContextSupplier contextSupplier = table.getTaskContextSupplier();
-      if (table.getMetaClient().getTableConfig().isLSMTreeStorageLayout()) {
+      if (CommonClientUtils.shouldWriteNativeLogs(config)) {
+        if (table.requireSortedRecords()) {
+          recordItr = HoodieRecordUtils.sortRecordsByRecordKey(recordItr);
+        }
         return new FlinkNativeLogAppendHandle<>(config, instantTime, table, partitionPath, fileID,
             bucketInfo.getBucketType(), recordItr, contextSupplier);
       }
@@ -354,7 +364,7 @@ public class FlinkWriteHandleFactory {
         String instantTime,
         HoodieTable<T, I, K, O> table,
         Iterator<HoodieRecord<T>> recordIterator) {
-      if (table.getMetaClient().getTableConfig().isLSMTreeStorageLayout()) {
+      if (CommonClientUtils.shouldWriteNativeLogs(config)) {
         return new RowDataNativeLogWriteHandle<>(
             config,
             instantTime,

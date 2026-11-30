@@ -36,6 +36,7 @@ import org.apache.hudi.common.model.SerializableIndexedRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
+import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
@@ -46,11 +47,11 @@ import org.apache.hudi.common.table.read.FileGroupReaderSchemaHandler;
 import org.apache.hudi.common.table.read.HoodieReadStats;
 import org.apache.hudi.common.table.read.InputSplit;
 import org.apache.hudi.common.table.read.ReaderParameters;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.internal.schema.InternalSchema;
 
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
@@ -93,11 +94,17 @@ public class BaseTestFileGroupRecordBuffer {
   protected static void mockDeleteRecords(HoodieDeleteBlock deleteBlock, DeleteRecord... deleteRecords) {
     when(deleteBlock.getRecordsToDelete()).thenReturn(deleteRecords);
     when(deleteBlock.getRecordsToDelete(any())).thenAnswer(invocation -> {
-      RecordContext recordContext = invocation.getArgument(0);
+      HoodieReaderContext readerContext = invocation.getArgument(0);
       return Arrays.stream(deleteRecords)
-          .map(deleteRecord -> BufferedRecords.fromDeleteRecord(deleteRecord, recordContext))
+          .map(deleteRecord -> BufferedRecords.fromDeleteRecord(deleteRecord, readerContext.getRecordContext()))
           .collect(Collectors.toList());
     });
+  }
+
+  protected static HoodieTableMetaClient createMockMetaClient(HoodieTableConfig tableConfig) {
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class, RETURNS_DEEP_STUBS);
+    when(metaClient.getTableConfig()).thenReturn(tableConfig);
+    return metaClient;
   }
 
   protected static List<HoodieRecord> convertToHoodieRecordsList(List<IndexedRecord> indexedRecords) {
@@ -133,6 +140,7 @@ public class BaseTestFileGroupRecordBuffer {
     when(fileGroupReaderSchemaHandler.getRequiredSchema()).thenReturn(SCHEMA);
     when(fileGroupReaderSchemaHandler.getSchemaForUpdates()).thenReturn(SCHEMA);
     when(fileGroupReaderSchemaHandler.getInternalSchema()).thenReturn(InternalSchema.getEmptyInternalSchema());
+    when(fileGroupReaderSchemaHandler.getSchemaEvolutionTransformer(any(), any())).thenReturn(Option.empty());
     when(fileGroupReaderSchemaHandler.getDeleteContext()).thenReturn(new DeleteContext(props, SCHEMA));
     readerContext.setSchemaHandler(fileGroupReaderSchemaHandler);
     return buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, recordMerger, recordMergeMode, orderingFieldNames, props,
@@ -149,8 +157,7 @@ public class BaseTestFileGroupRecordBuffer {
                                                                                                  Option<Iterator<HoodieRecord>> fileGroupRecordBufferItrOpt) {
 
     readerContext.setRecordMerger(Option.ofNullable(recordMerger));
-    HoodieTableMetaClient mockMetaClient = mock(HoodieTableMetaClient.class, RETURNS_DEEP_STUBS);
-    when(mockMetaClient.getTableConfig()).thenReturn(tableConfig);
+    HoodieTableMetaClient mockMetaClient = createMockMetaClient(tableConfig);
     UpdateProcessor<IndexedRecord> updateProcessor = UpdateProcessor.create(readStats, readerContext, false, Option.empty(), props);
 
     if (fileGroupRecordBufferItrOpt.isEmpty()) {
@@ -164,7 +171,7 @@ public class BaseTestFileGroupRecordBuffer {
       ReaderParameters readerParameters = mock(ReaderParameters.class);
       when(readerParameters.isSortOutputs()).thenReturn(false);
       return (KeyBasedFileGroupRecordBuffer<IndexedRecord>) recordBufferLoader.getRecordBuffer(readerContext, mockMetaClient.getStorage(), inputSplit,
-          orderingFieldNames, mockMetaClient, props, readerParameters, readStats, Option.empty()).getKey();
+          orderingFieldNames, TableState.fromMetaClient(mockMetaClient), props, readerParameters, readStats, Option.empty()).getKey();
     }
   }
 

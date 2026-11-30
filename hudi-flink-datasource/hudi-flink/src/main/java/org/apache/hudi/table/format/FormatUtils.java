@@ -28,6 +28,9 @@ import org.apache.hudi.common.serialization.DefaultSerializer;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
+import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.table.read.lsm.HoodieLsmFileGroupReader;
+import org.apache.hudi.common.table.read.lsm.LsmReaderUtils;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
@@ -84,15 +87,22 @@ public class FormatUtils {
       List<DataType> fieldTypes,
       int[] selectedFields,
       Configuration hadoopConf) {
-    DataType selectedDataType = DataTypes.ROW(Arrays.stream(selectedFields)
+    HoodieSchema requestedSchema = HoodieSchemaConverter.convertToSchema(
+        DataTypes.ROW(Arrays.stream(selectedFields)
             .mapToObj(i -> DataTypes.FIELD(fieldNames.get(i), fieldTypes.get(i)))
             .toArray(DataTypes.Field[]::new))
-        .bridgedTo(RowData.class);
-    HoodieSchema requestedSchema = HoodieSchemaConverter.convertToSchema(selectedDataType.getLogicalType());
+            .getLogicalType());
+    return getLanceRecordIterator(path, requestedSchema, hadoopConf);
+  }
+
+  public static ClosableIterator<RowData> getLanceRecordIterator(
+      String path,
+      HoodieSchema requestedSchema,
+      Configuration hadoopConf) {
     HoodieRowDataLanceReader reader = new HoodieRowDataLanceReader(
         new StoragePath(path), StreamerUtil.getLanceReadConfig(hadoopConf));
     try {
-      return reader.getRowDataIterator(selectedDataType, requestedSchema);
+      return reader.getRowDataIterator(requestedSchema);
     } catch (RuntimeException e) {
       reader.close();
       throw new HoodieException("Failed to get iterator from Lance reader: " + path, e);
@@ -117,6 +127,55 @@ public class FormatUtils {
       throw new HoodieIOException(
           "IOException when creating ExternalSpillableMap at " + writeConfig.getSpillableMapBasePath(), e);
     }
+  }
+
+  /**
+   * Creates the record reader matching the physical layout of the file slice.
+   *
+   * <p>LSM-tree tables use the sorted LSM reader, except for skip-merge queries which use the
+   * general file-group reader to expose record versions independently.</p>
+   */
+  public static HoodieRecordReader<RowData> createRecordReader(
+      HoodieTableMetaClient metaClient,
+      HoodieWriteConfig writeConfig,
+      InternalSchemaManager internalSchemaManager,
+      FileSlice fileSlice,
+      HoodieSchema tableSchema,
+      HoodieSchema requiredSchema,
+      String latestInstant,
+      String mergeType,
+      boolean emitDelete,
+      List<ExpressionPredicates.Predicate> predicates,
+      Option<InstantRange> instantRangeOption) {
+    if (!LsmReaderUtils.shouldUseLsmReader(metaClient.getTableConfig(), mergeType)) {
+      return createFileGroupReader(metaClient, writeConfig, internalSchemaManager, fileSlice,
+          tableSchema, requiredSchema, latestInstant, mergeType, emitDelete, predicates, instantRangeOption);
+    }
+
+    final FlinkRowDataReaderContext readerContext =
+        new FlinkRowDataReaderContext(
+            metaClient.getStorageConf(),
+            () -> internalSchemaManager,
+            predicates,
+            metaClient.getTableConfig(),
+            instantRangeOption);
+
+    final TypedProperties typedProps = FlinkClientUtil.getReadProps(metaClient.getTableConfig(), writeConfig);
+    typedProps.put(HoodieReaderConfig.MERGE_TYPE.key(), mergeType);
+
+    return HoodieLsmFileGroupReader.<RowData>builder()
+        .withReaderContext(readerContext)
+        .withHoodieTableMetaClient(metaClient)
+        .withLatestCommitTime(latestInstant)
+        .withBaseFileOption(fileSlice.getBaseFile())
+        .withLogFiles(fileSlice.getLogFiles())
+        .withPartitionPath(fileSlice.getPartitionPath())
+        .withDataSchema(tableSchema)
+        .withRequestedSchema(requiredSchema)
+        .withInternalSchemaOpt(Option.ofNullable(internalSchemaManager.getQuerySchema()))
+        .withProps(typedProps)
+        .withEmitDelete(emitDelete)
+        .build();
   }
 
   /**

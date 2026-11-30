@@ -192,8 +192,10 @@ public class BootstrapExecutor implements Serializable {
         log.info("Target base path already exists, overwrite it");
         fs.delete(basePath, true);
       } else {
-        throw new HoodieException("target base path already exists at " + cfg.targetBasePath
-            + ". Cannot bootstrap data on top of an existing table");
+        if (fs.listLocatedStatus(basePath).hasNext()) {
+          throw new HoodieException("target base path already exists at " + cfg.targetBasePath
+              + ". Cannot bootstrap data on top of an existing table");
+        }
       }
     }
 
@@ -209,8 +211,11 @@ public class BootstrapExecutor implements Serializable {
         .setOrderingFields(ConfigUtils.getOrderingFieldsStrDuringWrite(props))
         .setTableVersion(ConfigUtils.getIntWithAltKeys(props, WRITE_TABLE_VERSION))
         .setTableFormat(props.getString(HoodieTableConfig.TABLE_FORMAT.key(), HoodieTableConfig.TABLE_FORMAT.defaultValue()))
-        .setPopulateMetaFields(props.getBoolean(
-            POPULATE_META_FIELDS.key(), POPULATE_META_FIELDS.defaultValue()))
+        // null when unstated: getBoolean's two-arg form returns a primitive, so passing the `true`
+        // default would contradict an explicit hoodie.meta.fields.mode and reject the table at
+        // creation. Matches StreamSync and HoodieSparkSqlWriter.
+        .setPopulateMetaFields(props.containsKey(POPULATE_META_FIELDS.key())
+            ? props.getBoolean(POPULATE_META_FIELDS.key()) : null)
         .setArchiveLogFolder(props.getString(
             TIMELINE_HISTORY_PATH.key(), TIMELINE_HISTORY_PATH.defaultValue()))
         .setPayloadClassName(cfg.payloadClassName)

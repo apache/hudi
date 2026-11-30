@@ -25,6 +25,7 @@ import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.CommitUtils;
+import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.SerializationUtils;
 import org.apache.hudi.common.util.ValidationUtils;
@@ -35,6 +36,7 @@ import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hive.HiveSyncTool;
+import org.apache.hudi.metrics.FlinkHiveSyncMetrics;
 import org.apache.hudi.sink.common.AbstractStreamWriteFunction;
 import org.apache.hudi.sink.event.Correspondent;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
@@ -96,16 +98,21 @@ import static org.apache.hudi.util.StreamerUtil.initTableIfNotExists;
  *
  * <p>Task failover workflow:
  * <pre>
- *             task failover
- *                  |
- *           initially started ?
- *            /(yes)     \(no)
- *           /            \
- *       has pending      send an empty
- *     instant event ?    bootstrap event
- *        /(yes)  \(no)
- *       /         \
- *    resend      no-op
+ *                task failover
+ *                     |
+ *       restored pending instant event ?
+ *               /(yes)     \(no)
+ *              /            \
+ *       resend metadata     |
+ *       on every attempt    |
+ *              \           /
+ *               \         /
+ *               attempt > 0 ?
+ *               /(yes)     \(no)
+ *              /           \
+ *       send an empty      no-op
+ *       bootstrap event
+ *       to clear legacy events
  * </pre>
  *
  * @see StreamWriteFunction         for the data inputs checkpointing and semantics
@@ -191,6 +198,11 @@ public class StreamWriteOperatorCoordinator
   private HiveSyncContext hiveSyncContext;
 
   /**
+   * Metrics for hive sync, registered on the coordinator's metric group when hive sync is enabled.
+   */
+  private FlinkHiveSyncMetrics hiveSyncMetrics;
+
+  /**
    * The table state.
    */
   private transient TableState tableState;
@@ -252,10 +264,14 @@ public class StreamWriteOperatorCoordinator
       if (OptionsResolver.isMultiWriter(conf)) {
         initClientIds(conf);
       }
-      restoreEvents();
-    } catch (Throwable throwable) {
-      log.error("Failed to start operator coordinator.", throwable);
-      context.failJob(throwable);
+      restoreEvents(Long.MAX_VALUE);
+    } catch (Exception exception) {
+      // Rethrow instead of context.failJob(): failJob triggers an in-graph global failover that
+      // keeps this same coordinator instance alive without calling start() again, leaving the
+      // half-initialized null fields (executor, writeClient, metaClient ...) to be reused and NPE
+      // later. Rethrowing surfaces the failure as a JobMaster start failure so the partially
+      // initialized instance is discarded rather than kept serving.
+      throw new HoodieException("Failed to start operator coordinator.", exception);
     }
   }
 
@@ -325,14 +341,16 @@ public class StreamWriteOperatorCoordinator
   @Override
   public void resetToCheckpoint(long checkpointID, byte[] checkpointData) {
     if (checkpointData != null) {
-      initEventBufferIfNecessary();
-      this.eventBuffers.addEventsToBuffer(SerializationUtils.deserialize(checkpointData));
       // resetToCheckpoint() is called in two cases:
       // 1. The job is restarted from state, start() will be called later.
       // 2. The job is recovered from global failover. The coordinator is already started, and start() will not be called again.
-      if (executor != null && tableState.isRecordLevelIndex) {
-        // use sync execution here to make sure the recommitting finishes before RLI bootstrapping
-        this.executor.executeSync(this::restoreEvents, "Recommit pending instants on resetting to checkpoint: %s.", checkpointID);
+      if (this.eventBuffers == null) {
+        // case1: the events restore is moved to start() since it requires the write/meta client instantiation.
+        initEventBuffer();
+        this.eventBuffers.addEventsToBuffer(SerializationUtils.deserialize(checkpointData));
+      } else {
+        // case2: restore the events directly.
+        restoreEvents(checkpointID);
       }
     }
   }
@@ -406,22 +424,27 @@ public class StreamWriteOperatorCoordinator
   }
 
   private CompletableFuture<CoordinationResponse> handleInstantRequest(Correspondent.InstantTimeRequest request) {
-    CompletableFuture<CoordinationResponse> response = new CompletableFuture<>();
-    instantRequestExecutor.execute(() -> {
-      long checkpointId = request.getCheckpointId();
-      Pair<String, EventBuffer> instantTimeAndEventBuffer = this.eventBuffers.getInstantAndEventBuffer(checkpointId);
-      final String instantTime;
-      if (instantTimeAndEventBuffer == null) {
-        // wait until previous instants are committed.
-        eventBuffers.awaitAllInstantsToCompleteIfNecessary();
-        instantTime = startInstant();
-        this.eventBuffers.initNewEventBuffer(checkpointId, instantTime);
-      } else {
-        instantTime = instantTimeAndEventBuffer.getLeft();
-      }
-      response.complete(CoordinationResponseSerDe.wrap(Correspondent.InstantTimeResponse.getInstance(instantTime)));
-    }, "request instant time");
-    return response;
+    long checkpointId = request.getCheckpointId();
+    // Existing instants must remain available while another checkpoint's creation is blocked.
+    Pair<String, EventBuffer> instantTimeAndEventBuffer = this.eventBuffers.getInstantAndEventBuffer(checkpointId);
+    if (instantTimeAndEventBuffer == null && !isInstantCreationBlocked(checkpointId) && !instantRequestExecutor.hasRunningTasks()) {
+      instantRequestExecutor.execute(() -> {
+        if (this.eventBuffers.getInstantAndEventBuffer(checkpointId) == null && !isInstantCreationBlocked(checkpointId)) {
+          this.eventBuffers.initNewEventBuffer(checkpointId, startInstant());
+        }
+      }, "request instant time");
+      instantTimeAndEventBuffer = this.eventBuffers.getInstantAndEventBuffer(checkpointId);
+    }
+    String instantTime = instantTimeAndEventBuffer == null ? null : instantTimeAndEventBuffer.getLeft();
+    return CompletableFuture.completedFuture(CoordinationResponseSerDe.wrap(Correspondent.InstantTimeResponse.getInstance(instantTime)));
+  }
+
+  /**
+   * Defers new instant creation while an earlier checkpoint has a pending instant, even without write metadata events.
+   * Later checkpoints belong to an abandoned attempt when a writer requests an earlier checkpoint after recovery.
+   */
+  private boolean isInstantCreationBlocked(long checkpointId) {
+    return OptionsResolver.isBlockingInstantGeneration(conf) && !eventBuffers.getPendingInstantsBefore(checkpointId).isEmpty();
   }
 
   private CompletableFuture<CoordinationResponse> handleInFlightInstantsRequest(Correspondent.InflightInstantsRequest request) {
@@ -433,10 +456,11 @@ public class StreamWriteOperatorCoordinator
   //  Utilities
   // -------------------------------------------------------------------------
 
-  private void restoreEvents() {
+  private void restoreEvents(long checkpointId) {
     if (this.eventBuffers.nonEmpty()) {
-      final HoodieTimeline completedTimeline = this.metaClient.getActiveTimeline().filterCompletedInstants();
+      final HoodieTimeline completedTimeline = this.metaClient.reloadActiveTimeline().filterCompletedInstants();
       this.eventBuffers.getEventBufferStream()
+          .filter(entry -> entry.getKey() < checkpointId)
           .forEach(entry -> recommitInstant(completedTimeline, entry.getKey(), entry.getValue().getLeft(), entry.getValue().getRight()));
       this.metaClient.reloadActiveTimeline();
     }
@@ -451,6 +475,7 @@ public class StreamWriteOperatorCoordinator
         .threadFactory(getThreadFactory("hive-sync"))
         .waitForTasksFinish(true).build();
     this.hiveSyncContext = HiveSyncContext.create(conf, this.storageConf);
+    this.hiveSyncMetrics = FlinkHiveSyncMetrics.register(context.metricGroup(), hiveSyncContext.isDetailedMetricsEnabled());
   }
 
   private void syncHiveAsync() {
@@ -470,8 +495,37 @@ public class StreamWriteOperatorCoordinator
    * Sync hoodie table metadata to Hive metastore.
    */
   public void doSyncHive() {
-    try (HiveSyncTool syncTool = hiveSyncContext.hiveSyncTool()) {
-      syncTool.syncHoodieTable();
+    HoodieTimer timer = HoodieTimer.start();
+    try (HiveSyncTool syncTool = createHiveSyncTool()) {
+      if (!syncTool.isSyncClientInitialized()) {
+        hiveSyncMetrics.markSyncFailed(timer.endTimer());
+        return;
+      }
+      try {
+        syncTool.syncHoodieTable();
+      } finally {
+        hiveSyncMetrics.updateSyncMetrics(syncTool.getSyncMetrics());
+      }
+    } catch (Throwable t) {
+      hiveSyncMetrics.markSyncFailed(timer.endTimer());
+      throw t;
+    }
+    hiveSyncMetrics.markSyncSucceeded(timer.endTimer());
+  }
+
+  /**
+   * Builds the sync tool. With detailed metrics enabled, records how long that took even when it
+   * fails, as when the metastore cannot be reached.
+   */
+  private HiveSyncTool createHiveSyncTool() {
+    if (!hiveSyncContext.isDetailedMetricsEnabled()) {
+      return hiveSyncContext.hiveSyncTool();
+    }
+    HoodieTimer timer = HoodieTimer.start();
+    try {
+      return hiveSyncContext.hiveSyncTool();
+    } finally {
+      hiveSyncMetrics.updateInitDuration(timer.endTimer());
     }
   }
 
@@ -503,14 +557,18 @@ public class StreamWriteOperatorCoordinator
     if (this.eventBuffers != null) {
       return;
     }
+    initEventBuffer();
+  }
+
+  private void initEventBuffer() {
     // initialize event buffer
     this.eventBuffers = EventBuffers.getInstance(conf, this.parallelism);
   }
 
   private String startInstant() {
-    // refresh the meta client which is reused
-    metaClient.reloadActiveTimeline();
-    // refresh the last txn metadata
+    // Refresh table properties and the timeline before validating the new write.
+    this.metaClient.reload();
+    // Validate the write and refresh the last txn metadata.
     this.writeClient.preTxn(tableState.operationType, this.metaClient);
     // put the assignment in front of metadata generation,
     // because the instant request from write task is asynchronous.
@@ -544,13 +602,12 @@ public class StreamWriteOperatorCoordinator
       log.info("Recommit instant {}", instant);
       // Recommit should start heartbeat for lazy failed writes clean policy to avoid aborting for heartbeat expired;
       // The following up checkpoints would recommit the instant.
-      if (writeClient.getConfig().getFailedWritesCleanPolicy().isLazy()) {
-        writeClient.getHeartbeatClient().start(instant);
-      }
+      writeClient.restartHeartbeat(instant);
       return commitInstant(checkpointId, instant, bootstrapBuffer);
     } else {
       // clean the corresponding event buffer if the instant is already committed.
       eventBuffers.reset(checkpointId);
+      writeClient.cleanResources(instant);
       return false;
     }
   }
@@ -560,11 +617,17 @@ public class StreamWriteOperatorCoordinator
       this.eventBuffers.cleanLegacyEvents(event);
       return;
     }
-    EventBuffer eventBuffer = this.eventBuffers.getOrCreateBootstrapBuffer(event);
-    eventBuffer.addBootstrapEvent(event);
-    if (eventBuffer.allBootstrapEventsReceived()) {
+    // The writer may have observed a pending instant before its normal commit finished.
+    // Do not recreate the committed buffer when that bootstrap event arrives later.
+    if (this.eventBuffers.getEventBuffer(event.getCheckpointId()) == null
+        && this.metaClient.reloadActiveTimeline().filterCompletedInstants().containsInstant(event.getInstantTime())) {
+      return;
+    }
+    EventBuffer bootstrapBuffer = this.eventBuffers.getOrCreateBootstrapBuffer(event);
+    bootstrapBuffer.addBootstrapEvent(event);
+    if (bootstrapBuffer.allBootstrapEventsReceived()) {
       // start to recommit the instant.
-      boolean committed = recommitInstant(event.getCheckpointId(), event.getInstantTime(), eventBuffer);
+      boolean committed = recommitInstant(event.getCheckpointId(), event.getInstantTime(), bootstrapBuffer);
       if (committed && tableState.isRecordLevelIndex) {
         context.failJob(new HoodieException("There are pending instants recommitted on job restart,"
             + "triggering a global failover so that RLI bootstrap operator can load the record level index completely."));

@@ -18,8 +18,10 @@
 
 package org.apache.hudi.common.table.view;
 
+import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.fs.FileNameParser;
 import org.apache.hudi.common.model.BootstrapBaseFileMapping;
 import org.apache.hudi.common.model.BootstrapFileMapping;
 import org.apache.hudi.common.model.CompactionOperation;
@@ -256,8 +258,7 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       }
       if (logFiles.containsKey(fileId)) {
         // this should work for both table versions >= 8 and lower.
-        logFiles.get(fileId).stream().sorted(HoodieLogFile.getLogFileComparator())
-            .forEach(logFile -> group.addLogFile(completionTimeQueryView, logFile));
+        group.addLogFiles(completionTimeQueryView, logFiles.get(fileId));
       }
       fileGroups.add(group);
     });
@@ -518,7 +519,13 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
         return pathName.contains(baseFileExtension);
       }
     };
-    return pathInfoList.stream().filter(roFilePredicate).map(HoodieBaseFile::new);
+    // A table of a non-native table format can hold data files that Hudi did not write; they carry
+    // no file id or commit time and belong to no file group, so they are not part of the view.
+    boolean nativeTableFormat = NativeTableFormat.TABLE_FORMAT.equals(metaClient.getTableFormat().getName());
+    return pathInfoList.stream()
+        .filter(roFilePredicate)
+        .filter(pathInfo -> nativeTableFormat || FileNameParser.isHudiNamedBaseFile(pathInfo.getPath().getName()))
+        .map(HoodieBaseFile::new);
   }
 
   /**
@@ -662,9 +669,9 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
   protected FileSlice addBootstrapBaseFileIfPresent(FileSlice fileSlice, Function<HoodieFileGroupId, Option<BootstrapBaseFileMapping>> bootstrapBaseFileMappingFunc) {
     if (fileSlice.getBaseInstantTime().equals(METADATA_BOOTSTRAP_INSTANT_TS)) {
       FileSlice copy = new FileSlice(fileSlice);
-      copy.getBaseFile().ifPresent(dataFile -> {
+      copy.getBaseFile().ifPresent(baseFile -> {
         Option<BootstrapBaseFileMapping> edf = getBootstrapBaseFile(copy.getFileGroupId());
-        bootstrapBaseFileMappingFunc.apply(copy.getFileGroupId()).ifPresent(e -> dataFile.setBootstrapBaseFile(e.getBootstrapBaseFile()));
+        bootstrapBaseFileMappingFunc.apply(copy.getFileGroupId()).ifPresent(e -> baseFile.setBootstrapBaseFile(e.getBootstrapBaseFile()));
       });
       return copy;
     }
@@ -741,8 +748,8 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       String partitionPath = formatPartitionKey(partitionStr);
       ensurePartitionLoadedCorrectly(partitionPath);
       return fetchLatestBaseFiles(partitionPath)
-          .filter(df -> !isFileGroupReplaced(partitionPath, df.getFileId()))
-          .map(df -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, df.getFileId()), df));
+          .filter(baseFile -> !isFileGroupReplaced(partitionPath, baseFile.getFileId()))
+          .map(baseFile -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, baseFile.getFileId()), baseFile));
     } finally {
       readLock.unlock();
     }
@@ -790,9 +797,9 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
         .map(fileGroup -> Option.fromJavaOptional(fileGroup.getAllBaseFiles()
             .filter(baseFile -> compareTimestamps(baseFile.getCommitTime(), LESSER_THAN_OR_EQUALS, maxCommitTime
             ))
-            .filter(df -> !isBaseFileDueToPendingCompaction(partitionPath, df) && !isBaseFileDueToPendingClustering(df)).findFirst()))
+            .filter(baseFile -> !isBaseFileDueToPendingCompaction(partitionPath, baseFile) && !isBaseFileDueToPendingClustering(baseFile)).findFirst()))
         .filter(Option::isPresent).map(Option::get)
-        .map(df -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, df.getFileId()), df));
+        .map(baseFile -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, baseFile.getFileId()), baseFile));
   }
 
   @Override
@@ -806,8 +813,8 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       } else {
         return fetchHoodieFileGroup(partitionPath, fileId).map(fileGroup -> fileGroup.getAllBaseFiles()
                 .filter(baseFile -> compareTimestamps(baseFile.getCommitTime(), EQUALS,
-                    instantTime)).filter(df -> !isBaseFileDueToPendingCompaction(partitionPath, df) && !isBaseFileDueToPendingClustering(df)).findFirst().orElse(null))
-            .map(df -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, fileId), df));
+                    instantTime)).filter(baseFile -> !isBaseFileDueToPendingCompaction(partitionPath, baseFile) && !isBaseFileDueToPendingClustering(baseFile)).findFirst().orElse(null))
+            .map(baseFile -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, fileId), baseFile));
       }
     } finally {
       readLock.unlock();
@@ -827,7 +834,7 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
         return Option.empty();
       } else {
         return fetchLatestBaseFile(partitionPath, fileId)
-            .map(df -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, fileId), df));
+            .map(baseFile -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, fileId), baseFile));
       }
     } finally {
       readLock.unlock();
@@ -876,10 +883,10 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       String partitionPath = formatPartitionKey(partitionStr);
       ensurePartitionLoadedCorrectly(partitionPath);
       return fetchAllBaseFiles(partitionPath)
-          .filter(df -> !isFileGroupReplaced(partitionPath, df.getFileId()))
-          .filter(df -> visibleCommitsAndCompactionTimeline.containsOrBeforeTimelineStarts(df.getCommitTime()))
-          .filter(df -> !isBaseFileDueToPendingCompaction(partitionPath, df) && !isBaseFileDueToPendingClustering(df))
-          .map(df -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, df.getFileId()), df));
+          .filter(baseFile -> !isFileGroupReplaced(partitionPath, baseFile.getFileId()))
+          .filter(baseFile -> visibleCommitsAndCompactionTimeline.containsOrBeforeTimelineStarts(baseFile.getCommitTime()))
+          .filter(baseFile -> !isBaseFileDueToPendingCompaction(partitionPath, baseFile) && !isBaseFileDueToPendingClustering(baseFile))
+          .map(baseFile -> addBootstrapBaseFileIfPresent(new HoodieFileGroupId(partitionPath, baseFile.getFileId()), baseFile));
     } finally {
       readLock.unlock();
     }
@@ -1526,7 +1533,10 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
 
   protected Option<HoodieBaseFile> getLatestBaseFile(HoodieFileGroup fileGroup) {
     return Option
-        .fromJavaOptional(fileGroup.getAllBaseFiles().filter(df -> !isBaseFileDueToPendingCompaction(fileGroup.getPartitionPath(), df) && !isBaseFileDueToPendingClustering(df)).findFirst());
+        .fromJavaOptional(fileGroup.getAllBaseFiles()
+            .filter(baseFile -> !isBaseFileDueToPendingCompaction(fileGroup.getPartitionPath(), baseFile)
+                && !isBaseFileDueToPendingClustering(baseFile))
+            .findFirst());
   }
 
   /**

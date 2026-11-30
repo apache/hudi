@@ -20,12 +20,12 @@
 package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions}
-import org.apache.hudi.avro.HoodieAvroUtils
+import org.apache.hudi.common.avro.HoodieAvroUtils
 import org.apache.hudi.common.config.{HoodieReaderConfig, HoodieStorageConfig, RecordMergeMode}
 import org.apache.hudi.common.model.{FileSlice, HoodieLogFile}
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils}
 import org.apache.hudi.common.table.{HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
-import org.apache.hudi.common.table.log.HoodieLogFileReader
+import org.apache.hudi.common.table.log.HoodieLogFormat
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType
 import org.apache.hudi.common.table.timeline.HoodieTimeline
 import org.apache.hudi.common.testutils.HoodieTestUtils
@@ -38,17 +38,17 @@ import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.getMetaClientAndF
 import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructField}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 
-import java.util.{Collections, List, Optional}
+import java.util.{List, Optional}
 
 import scala.collection.JavaConverters._
 
 class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
 
-  test("Test partial update with COW and Avro log format") {
+  testWithMergeHandles("Test partial update with COW and Avro log format") {
     testPartialUpdate("cow", "avro")
   }
 
-  test("Test partial update with COW and Avro log format and commit time ordering") {
+  testWithMergeHandles("Test partial update with COW and Avro log format and commit time ordering") {
     testPartialUpdate("cow", "avro", commitTimeOrdering = true)
   }
 
@@ -68,7 +68,7 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
     testPartialUpdate("mor", "parquet", commitTimeOrdering = true)
   }
 
-  test("Test partial update and insert with COW and Avro log format") {
+  testWithMergeHandles("Test partial update and insert with COW and Avro log format") {
     testPartialUpdateWithInserts("cow", "avro")
   }
 
@@ -203,6 +203,33 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
           2,
           Seq(Seq("id", "name", "price", "_ts", "description"), Seq("id", "name", "price", "_ts", "description")),
           false)
+      }
+    }
+  }
+
+  Seq(true, false).foreach { partitioned =>
+    test("Test partial update without an insert clause next to a source record without a match on a "
+      + s"${if (partitioned) "partitioned" else "non-partitioned"} MOR table with a small base file") {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, price double, dt string) using hudi
+             |${if (partitioned) "partitioned by (dt)" else ""}
+             |tblproperties (type = 'mor', primaryKey = 'id')
+             |location '${tmp.getCanonicalPath}/$tableName'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 'p1'), (2, 'a2', 20.0, 'p1')")
+        // id 9 matches no record and is written next to id 1, whose base file is small enough to take inserts
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 'x' as name, 11.0 as price, 'p1' as dt union all select 9, 'a9', 90.0, 'p1') s
+             |on t.id = s.id
+             |when matched then update set price = s.price
+           """.stripMargin)
+        checkAnswer(s"select id, name, price, dt from $tableName order by id")(
+          Seq(1, "a1", 11.0, "p1"), Seq(2, "a2", 20.0, "p1"))
       }
     }
   }
@@ -503,7 +530,6 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
       val tableName = generateTableName
       val basePath = tmp.getCanonicalPath + "/" + tableName
       withSQLConf(
-        HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key() -> "0",
         DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key() -> "true",
         HoodieStorageConfig.LOGFILE_DATA_BLOCK_FORMAT.key() -> logDataBlockFormat,
         HoodieReaderConfig.FILE_GROUP_READER_ENABLED.key() -> "true") {
@@ -608,8 +634,11 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
          |)""".stripMargin)
   }
 
-  test("Partial updates for table version 6 and 8 handled gracefully in MIT") {
-    Seq(HoodieTableVersion.SIX.versionCode(), HoodieTableVersion.EIGHT.versionCode()).foreach(
+  test("Partial updates for table version 6, 8 and 9 handled gracefully in MIT") {
+    Seq(
+      HoodieTableVersion.SIX.versionCode(),
+      HoodieTableVersion.EIGHT.versionCode(),
+      HoodieTableVersion.NINE.versionCode()).foreach(
       tableVersion => withTempDir { tmp =>
         val tableName = generateTableName
         spark.sql(
@@ -741,27 +770,32 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
       .findFirst()
     assertTrue(fileSlice.isPresent)
     val logFilePathList: List[String] = HoodieTestUtils.getLogFileListFromFileSlice(fileSlice.get)
-    Collections.sort(logFilePathList)
+    // Order by delta commit time. A plain string sort compares the write token first, which holds the Spark stage
+    // id, so it misorders the files once stage ids in the JVM cross a power of ten.
+    logFilePathList.sort((a: String, b: String) =>
+      HoodieLogFile.getLogFileComparator.compare(new HoodieLogFile(a), new HoodieLogFile(b)))
 
     val schema = new TableSchemaResolver(metaClient).getTableSchema
     for (i <- 0 until expectedNumLogFile) {
-      val logReader = new HoodieLogFileReader(
-        metaClient.getStorage, new HoodieLogFile(logFilePathList.get(i)),
-        schema, 1024 * 1024, false, false,
-        "id", null)
-      assertTrue(logReader.hasNext)
-      val logBlockHeader = logReader.next().getLogBlockHeader
-      assertTrue(logBlockHeader.containsKey(HeaderMetadataType.SCHEMA))
-      if (isPartial) {
-        assertTrue(logBlockHeader.containsKey(HeaderMetadataType.IS_PARTIAL))
-        assertTrue(logBlockHeader.get(HeaderMetadataType.IS_PARTIAL).toBoolean)
-      } else {
-        assertFalse(logBlockHeader.containsKey(HeaderMetadataType.IS_PARTIAL))
+      val logReader = HoodieLogFormat.newReader(
+        metaClient, new HoodieLogFile(logFilePathList.get(i)), schema)
+      try {
+        assertTrue(logReader.hasNext)
+        val logBlockHeader = logReader.next().getLogBlockHeader
+        assertTrue(logBlockHeader.containsKey(HeaderMetadataType.SCHEMA))
+        if (isPartial) {
+          assertTrue(logBlockHeader.containsKey(HeaderMetadataType.IS_PARTIAL))
+          assertTrue(logBlockHeader.get(HeaderMetadataType.IS_PARTIAL).toBoolean)
+        } else {
+          assertFalse(logBlockHeader.containsKey(HeaderMetadataType.IS_PARTIAL))
+        }
+        val actualSchema = HoodieSchema.parse(logBlockHeader.get(HeaderMetadataType.SCHEMA))
+        val expectedSchema = HoodieSchemaUtils.addMetadataFields(HoodieSchemaUtils.generateProjectionSchema(
+          schema, changedFields(i).asJava), false)
+        assertEquals(expectedSchema, actualSchema)
+      } finally {
+        logReader.close()
       }
-      val actualSchema = HoodieSchema.parse(logBlockHeader.get(HeaderMetadataType.SCHEMA))
-      val expectedSchema = HoodieSchemaUtils.addMetadataFields(HoodieSchemaUtils.generateProjectionSchema(
-        schema, changedFields(i).asJava), false)
-      assertEquals(expectedSchema, actualSchema)
     }
   }
 

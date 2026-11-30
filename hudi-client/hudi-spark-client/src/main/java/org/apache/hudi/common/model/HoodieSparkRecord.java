@@ -22,8 +22,8 @@ import org.apache.hudi.AvroConversionUtils;
 import org.apache.hudi.HoodieSchemaConversionUtils;
 import org.apache.hudi.SparkAdapterSupport$;
 import org.apache.hudi.SparkFileFormatInternalRecordContext;
-import org.apache.hudi.avro.HoodieAvroUtils;
 import org.apache.hudi.client.model.HoodieInternalRow;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.read.DeleteContext;
@@ -65,7 +65,6 @@ import java.util.Properties;
 import scala.Function1;
 
 import static org.apache.hudi.BaseSparkInternalRecordContext.getFieldValueFromInternalRowAsJava;
-import static org.apache.hudi.common.table.HoodieTableConfig.POPULATE_META_FIELDS;
 import static org.apache.spark.sql.HoodieInternalRowUtils.getCachedUnsafeProjection;
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -233,7 +232,17 @@ public class HoodieSparkRecord extends HoodieRecord<InternalRow> {
   public HoodieRecord updateMetaField(HoodieSchema recordSchema, int ordinal, String value) {
     StructType structType = HoodieInternalRowUtils.getCachedSchema(recordSchema);
     HoodieInternalRow updatableRow = wrapIntoUpdatableOverlay(this.data, structType);
-    updatableRow.update(ordinal, CatalystTypeConverters.convertToCatalyst(value));
+    if (value == null) {
+      // HoodieInternalRow#update cannot take a null: it accepts only UTF8String or String and
+      // otherwise reports the offending type via value.getClass(), which NPEs on a null before the
+      // exception is built. Clearing a meta column is a legitimate request -- a selective
+      // hoodie.meta.fields.mode leaves _hoodie_file_name unpopulated, and a record copied forward
+      // from a file written under ALL must have the stale value cleared rather than carried over --
+      // so route it through setNullAt, which handles the meta-field range correctly.
+      updatableRow.setNullAt(ordinal);
+    } else {
+      updatableRow.update(ordinal, CatalystTypeConverters.convertToCatalyst(value));
+    }
     return new HoodieSparkRecord(getKey(), updatableRow, structType, getOperation(), this.currentLocation, this.newLocation, false);
   }
 
@@ -296,9 +305,11 @@ public class HoodieSparkRecord extends HoodieRecord<InternalRow> {
     StructType structType = HoodieInternalRowUtils.getCachedSchema(recordSchema);
     String key;
     String partition;
-    boolean populateMetaFields = Boolean.parseBoolean(props.getOrDefault(POPULATE_META_FIELDS.key(),
-        POPULATE_META_FIELDS.defaultValue().toString()).toString());
-    if (!populateMetaFields && keyGen.isPresent()) {
+    // Resolve via hoodie.meta.fields.mode — reading the deprecated boolean alone would report
+    // "populated" for a selective-mode table (whose _hoodie_record_key column is null), sending us
+    // down the meta-column branch below and NPE-ing on the null ordinal.
+    boolean recordKeyPopulated = MetaFieldsMode.resolve(props).isRecordKeyPopulated();
+    if (!recordKeyPopulated && keyGen.isPresent()) {
       SparkKeyGeneratorInterface keyGenerator = (SparkKeyGeneratorInterface) keyGen.get();
       key = keyGenerator.getRecordKey(data, structType).toString();
       partition = keyGenerator.getPartitionPath(data, structType).toString();
@@ -357,11 +368,15 @@ public class HoodieSparkRecord extends HoodieRecord<InternalRow> {
             HoodieInternalRowUtils.getCachedPosList(structType, field);
         if (cachedNestedFieldPath.isDefined()) {
           NestedFieldPath nestedFieldPath = cachedNestedFieldPath.get();
+          Object value = HoodieUnsafeRowUtils.getNestedInternalRowValue(data, nestedFieldPath);
+          if (value == null) {
+            return OrderingValues.getDefault();
+          }
           if (nestedFieldPath.parts()[0]._2.dataType() instanceof org.apache.spark.sql.types.StringType) {
             return SparkAdapterSupport$.MODULE$.sparkAdapter().getUTF8StringFactory()
-                .wrapUTF8String((UTF8String) HoodieUnsafeRowUtils.getNestedInternalRowValue(data, nestedFieldPath));
+                .wrapUTF8String(((UTF8String) value).copy());
           }
-          return (Comparable<?>) HoodieUnsafeRowUtils.getNestedInternalRowValue(data, nestedFieldPath);
+          return (Comparable<?>) value;
         }
         return OrderingValues.getDefault();
       });
@@ -374,11 +389,15 @@ public class HoodieSparkRecord extends HoodieRecord<InternalRow> {
     if (orderingFields == null) {
       return OrderingValues.getDefault();
     } else {
+      StructType structType = HoodieInternalRowUtils.getCachedSchema(recordSchema);
       return OrderingValues.create(orderingFields, field -> {
-        if (recordSchema.getField(field).isEmpty()) {
+        // Ordering fields can be nested, so resolve them by path as doGetOrderingValue does.
+        scala.Option<NestedFieldPath> cachedNestedFieldPath =
+            HoodieInternalRowUtils.getCachedPosList(structType, field);
+        if (cachedNestedFieldPath.isEmpty()) {
           return OrderingValues.getDefault();
         }
-        return (Comparable<?>) getColumnValueAsJava(recordSchema, field, props);
+        return (Comparable<?>) getFieldValueFromInternalRowAsJava(data, cachedNestedFieldPath.get());
       });
     }
   }

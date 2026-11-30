@@ -33,8 +33,7 @@ import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
 import java.net.URI;
@@ -43,17 +42,18 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * Utils for creating dummy Hudi files in testing.
  */
+@Slf4j
 public class FileCreateUtilsBase {
-
-  protected static final Logger LOG = LoggerFactory.getLogger(FileCreateUtilsBase.class);
 
   protected static final String WRITE_TOKEN = "1-0-1";
   protected static final String BASE_FILE_EXTENSION = HoodieTableConfig.BASE_FILE_FORMAT.defaultValue().getFileExtension();
@@ -75,7 +75,7 @@ public class FileCreateUtilsBase {
 
   public static String logFileName(String instantTime, String fileId, int version,
                                    String fileExtension) {
-    return FSUtils.makeLogFileName(fileId, fileExtension, instantTime, version, WRITE_TOKEN);
+    return FSUtils.makeInlineLogFileName(fileId, fileExtension, instantTime, version, WRITE_TOKEN);
   }
 
   public static String markerFileName(String fileName, IOType ioType) {
@@ -100,6 +100,31 @@ public class FileCreateUtilsBase {
       }
     }
     return false;
+  }
+
+  public static List<Path> getPartitionPaths(Path basePath) throws IOException {
+    if (Files.notExists(basePath)) {
+      return Collections.emptyList();
+    }
+    return Files.list(basePath).filter(entry -> !entry.getFileName().toString().equals(HoodieTableMetaClient.METAFOLDER_NAME)
+            && !isBaseOrLogFilename(entry.getFileName().toString())
+            && !entry.getFileName().toString().startsWith(HoodiePartitionMetadata.HOODIE_PARTITION_METAFILE_PREFIX))
+        .collect(Collectors.toList());
+  }
+
+  public static Path getBaseFilePath(String basePath, String partitionPath, String instantTime, String fileId) {
+    Path parentPath = Paths.get(basePath, partitionPath);
+    return parentPath.resolve(baseFileName(instantTime, fileId));
+  }
+
+  public static Path renameFileToTemp(Path sourcePath, String instantTime) throws IOException {
+    Path dummyFilePath = sourcePath.getParent().resolve(instantTime + ".temp");
+    Files.move(sourcePath, dummyFilePath);
+    return dummyFilePath;
+  }
+
+  public static void renameTempToMetaFile(Path tempFilePath, Path destPath) throws IOException {
+    Files.move(tempFilePath, destPath);
   }
 
   public static URI createPartitionMetaFile(String basePath, String partitionPath) throws IOException {

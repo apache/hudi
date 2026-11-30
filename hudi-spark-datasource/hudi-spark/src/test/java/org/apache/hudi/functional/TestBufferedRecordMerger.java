@@ -22,11 +22,12 @@ package org.apache.hudi.functional;
 import org.apache.hudi.DefaultSparkRecordMerger;
 import org.apache.hudi.HoodieSchemaConversionUtils;
 import org.apache.hudi.OverwriteWithLatestSparkRecordMerger;
-import org.apache.hudi.avro.HoodieAvroReaderContext;
+import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.RecordContext;
+import org.apache.hudi.common.expression.Predicate;
 import org.apache.hudi.common.model.DeleteRecord;
 import org.apache.hudi.common.model.HoodieAvroRecordMerger;
 import org.apache.hudi.common.model.HoodieEmptyRecord;
@@ -51,7 +52,6 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.expression.Predicate;
 import org.apache.hudi.io.CustomMerger;
 import org.apache.hudi.io.CustomPayload;
 import org.apache.hudi.storage.HoodieStorage;
@@ -119,7 +119,8 @@ class TestBufferedRecordMerger extends SparkClientFunctionalTestHarness {
     storageConfig = mock(StorageConfiguration.class);
     when(tableConfig.getPayloadClass()).thenReturn(
         "org.apache.hudi.common.model.DefaultHoodieRecordPayload");
-    when(tableConfig.populateMetaFields()).thenReturn(false);
+    when(tableConfig.isRecordKeyPopulated()).thenReturn(false);
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
     when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[]{"id"}));
     // Create reader context.
     props = new TypedProperties();
@@ -616,6 +617,7 @@ class TestBufferedRecordMerger extends SparkClientFunctionalTestHarness {
       payloadClassName = Option.empty();
     }
     // Configure reader context with custom schema
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
     props.setProperty(ORDERING_FIELDS.key(), "timestamp");
     HoodieAvroReaderContext avroReaderContext = new HoodieAvroReaderContext(storageConfig, tableConfig, Option.empty(), Option.empty());
     avroReaderContext.setHasLogFiles(false);
@@ -959,6 +961,11 @@ class TestBufferedRecordMerger extends SparkClientFunctionalTestHarness {
     }
 
     @Override
+    public HoodieRecord.HoodieRecordType getEngineRecordType() {
+      return HoodieRecord.HoodieRecordType.SPARK;
+    }
+
+    @Override
     public InternalRow mergeWithEngineRecord(HoodieSchema schema,
                                              Map<Integer, Object> updateValues,
                                              BufferedRecord<InternalRow> baseRecord) {
@@ -986,7 +993,7 @@ class TestBufferedRecordMerger extends SparkClientFunctionalTestHarness {
     }
 
     @Override
-    public InternalRow seal(InternalRow record) {
+    public InternalRow seal(HoodieSchema schema, InternalRow record) {
       return null;
     }
 

@@ -139,8 +139,7 @@ public class FlinkRecordContext extends RecordContext<RowData> {
   @Override
   public HoodieRecord<RowData> constructHoodieRecord(BufferedRecord<RowData> bufferedRecord, String partitionPath) {
     HoodieKey hoodieKey = new HoodieKey(bufferedRecord.getRecordKey(), partitionPath);
-    // delete record
-    if (bufferedRecord.isDelete()) {
+    if (bufferedRecord.isDelete() && bufferedRecord.isEmpty()) {
       return new HoodieEmptyRecord<>(hoodieKey, bufferedRecord.getHoodieOperation(), bufferedRecord.getOrderingValue(), HoodieRecord.HoodieRecordType.FLINK);
     }
     RowData rowData = bufferedRecord.getRecord();
@@ -150,6 +149,11 @@ public class FlinkRecordContext extends RecordContext<RowData> {
   @Override
   public RowData constructEngineRecord(HoodieSchema recordSchema, Object[] fieldValues) {
     return GenericRowData.of(fieldValues);
+  }
+
+  @Override
+  public HoodieRecord.HoodieRecordType getEngineRecordType() {
+    return HoodieRecord.HoodieRecordType.FLINK;
   }
 
   @Override
@@ -169,11 +173,15 @@ public class FlinkRecordContext extends RecordContext<RowData> {
   }
 
   @Override
-  public RowData seal(RowData rowData) {
+  public RowData seal(HoodieSchema schema, RowData rowData) {
+    if (rowData instanceof GenericRowData) {
+      return rowData;
+    }
     if (rowData instanceof BinaryRowData) {
       return ((BinaryRowData) rowData).copy();
     }
-    return rowData;
+    RowDataSerializer rowDataSerializer = RowDataQueryContexts.getRowDataSerializer(schema);
+    return rowDataSerializer.copy(rowData);
   }
 
   @Override
