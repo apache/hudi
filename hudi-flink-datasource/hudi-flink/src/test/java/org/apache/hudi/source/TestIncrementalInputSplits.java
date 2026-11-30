@@ -21,8 +21,10 @@ package org.apache.hudi.source;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
@@ -32,6 +34,7 @@ import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
+import org.apache.hudi.common.testutils.FileCreateUtils;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.CommitUtils;
@@ -41,6 +44,7 @@ import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.sink.partitioner.profile.WriteProfiles;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.format.cdc.CdcInputSplit;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
@@ -64,6 +68,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.MockedStatic;
 
 import java.io.IOException;
 import java.lang.reflect.Method;
@@ -87,6 +92,9 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 /**
  * Test cases for {@link IncrementalInputSplits}.
@@ -362,6 +370,79 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
     IncrementalInputSplits.Result result = iis.inputSplits(metaClient, null, false);
     List<String> partitions = getFilteredPartitions(result);
     assertEquals(expectedPartitions, partitions);
+  }
+
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testIncrementalLookupChecksOnlySelectedPartitions(HoodieTableType tableType) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.TABLE_TYPE, tableType.name());
+    metaClient = HoodieTestUtils.init(basePath, tableType);
+    // The split planner only needs completed commit metadata and existing file statuses.
+    String instant = "001";
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    metadata.setOperationType(WriteOperationType.INSERT);
+    for (String partition : Arrays.asList("par1", "par2")) {
+      String fileId = "file-" + partition;
+      StoragePath file = new StoragePath(FileCreateUtils.createBaseFile(metaClient, partition, instant, fileId, 100L));
+      new HoodiePartitionMetadata(metaClient.getStorage(), instant, metaClient.getBasePath(),
+          file.getParent(), Option.empty()).trySave(partition);
+      HoodieWriteStat stat = new HoodieWriteStat();
+      stat.setFileId(fileId);
+      stat.setPartitionPath(partition);
+      stat.setPath(partition + "/" + file.getName());
+      stat.setFileSizeInBytes(100L);
+      metadata.addWriteStat(partition, stat);
+    }
+    if (tableType == HoodieTableType.COPY_ON_WRITE) {
+      FileCreateUtils.createCommit(metaClient, metaClient.getCommitMetadataSerDe(), instant, Option.of(metadata));
+    } else {
+      FileCreateUtils.createDeltaCommit(metaClient, metaClient.getCommitMetadataSerDe(), instant, Option.empty(), metadata);
+    }
+    HoodieInstant commit = metaClient.reloadActiveTimeline().getCommitsTimeline()
+        .filterCompletedInstants().lastInstant().get();
+    conf.set(FlinkOptions.READ_START_COMMIT, commit.getCompletionTime());
+
+    IncrementalInputSplits all = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE).build();
+    IncrementalInputSplits selected = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE)
+        .partitionPruner(partitions -> partitions.contains("par1") ? Collections.singleton("par1") : Collections.emptySet())
+        .build();
+
+    List<StoragePath> probes = new ArrayList<>();
+    try (MockedStatic<StreamerUtil> streamerUtil = mockStatic(StreamerUtil.class, CALLS_REAL_METHODS)) {
+      streamerUtil.when(() -> StreamerUtil.fileExists(any(), any())).thenAnswer(invocation -> {
+        StoragePath file = invocation.getArgument(1);
+        probes.add(file);
+        return invocation.callRealMethod();
+      });
+
+      assertEquals(Arrays.asList("par1", "par2"), getFilteredPartitions(all.inputSplits(metaClient, false)));
+      assertEquals(Arrays.asList("par1", "par2"), getFilteredPartitions(all.inputSplits(metaClient, null, false)));
+      List<StoragePath> excludedFiles = probes.stream().distinct()
+          .filter(file -> file.getParent().getName().equals("par2")).collect(Collectors.toList());
+      assertFalse(excludedFiles.isEmpty());
+      for (StoragePath file : excludedFiles) {
+        assertTrue(metaClient.getStorage().deleteFile(file));
+      }
+
+      probes.clear();
+      assertEquals(Collections.singletonList("par1"), getFilteredPartitions(selected.inputSplits(metaClient, false)));
+      assertEquals(Collections.singletonList("par1"), getFilteredPartitions(selected.inputSplits(metaClient, null, false)));
+      assertFalse(probes.isEmpty());
+      assertTrue(probes.stream().allMatch(file -> file.getParent().getName().equals("par1")), probes::toString);
+
+      List<StoragePath> selectedFiles = probes.stream().distinct().collect(Collectors.toList());
+      for (StoragePath file : selectedFiles) {
+        assertTrue(metaClient.getStorage().deleteFile(file));
+      }
+      probes.clear();
+      assertTrue(selected.inputSplits(metaClient, false).isEmpty());
+      assertTrue(selected.inputSplits(metaClient, null, false).isEmpty());
+      assertFalse(probes.isEmpty());
+      assertTrue(probes.stream().allMatch(file -> file.getParent().getName().equals("par1")), probes::toString);
+    }
   }
 
   @ParameterizedTest
