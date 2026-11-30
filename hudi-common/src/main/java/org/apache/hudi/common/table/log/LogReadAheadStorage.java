@@ -71,8 +71,8 @@ import java.util.stream.Collectors;
  * <p>The bytes held by all instances in the JVM are capped as well ({@link #defaultExecutorBudget}), and a scan can
  * lower that cap for its own fetches. A fetch holds its bytes against both caps until it ends, even when the scan
  * drops it while it runs. A file or block that cannot be fetched ahead, because it is larger than the window, because
- * the cap is used up when the scan reaches it, or because its fetch failed, is read in line through the wrapped
- * storage, as without this storage.
+ * the cap is used up when the scan reaches it, or because its fetch failed with an exception, is read in line through
+ * the wrapped storage, as without this storage.
  *
  * <p>Streams over fetched bytes behave as file system streams do at the end of a file: a read there returns -1, and a
  * seek past it throws {@link EOFException}. The listed size of a log file decides what is fetched. It is taken as the
@@ -105,6 +105,8 @@ public final class LogReadAheadStorage extends HoodieStorage {
   private long heldBytes;
   private long retainedBytes;
   private boolean closed;
+  // An error a fetch ended with, which the scan gets at its next lookup instead of reading in line
+  private Error fetchError;
 
   private LogReadAheadStorage(HoodieStorage delegate, List<HoodieLogFile> logFiles, long windowBytes, long executorLimitBytes) {
     super(delegate.getConf());
@@ -138,7 +140,7 @@ public final class LogReadAheadStorage extends HoodieStorage {
   public static LogReadAheadStorage create(HoodieStorage delegate, List<HoodieLogFile> logFiles, long windowBytes,
                                            long executorLimitBytes) {
     List<HoodieLogFile> ordered = logFiles.stream()
-        .filter(logFile -> !logFile.isCDC())
+        .filter(logFile -> !logFile.isCDC() && !logFile.isNativeLogFile())
         .sorted(HoodieLogFile.getLogFileComparator())
         .collect(Collectors.toList());
     LogReadAheadStorage storage = new LogReadAheadStorage(delegate, ordered, windowBytes, executorLimitBytes);
@@ -245,7 +247,7 @@ public final class LogReadAheadStorage extends HoodieStorage {
    * Starts fetches in scan order from the current position until the window or the executor-wide cap is full.
    */
   private void fillWindow() {
-    if (closed) {
+    if (closed || fetchError != null) {
       return;
     }
     if (ranges == null) {
@@ -342,10 +344,13 @@ public final class LogReadAheadStorage extends HoodieStorage {
 
   /**
    * Hands the bytes of a fetch to the scan, or returns them to the window and the executor-wide cap when the scan
-   * dropped the unit while the fetch ran. After a failure the scan reads the unit in line.
+   * dropped the unit while the fetch ran. After a failure with an exception the scan reads the unit in line.
    */
   private synchronized void onFetchEnd(Unit unit, CompletableFuture<byte[]> future, byte[] bytes, Throwable failure) {
     unit.fetchRunning = false;
+    if (failure instanceof Error && fetchError == null) {
+      fetchError = (Error) failure;
+    }
     if (unit.bytes != future) {
       returnReservation(unit);
       fillWindow();
@@ -367,7 +372,7 @@ public final class LogReadAheadStorage extends HoodieStorage {
   /**
    * Waits for the bytes of a fetched unit, fetching them on this thread if no fetch thread has started yet.
    *
-   * @return the bytes, or null when the unit has been released or its fetch failed
+   * @return the bytes, or null when the unit has been released or its fetch failed with an exception
    */
   private byte[] awaitBytes(Unit unit) throws IOException {
     CompletableFuture<byte[]> future = unit.bytes;
@@ -381,6 +386,9 @@ public final class LogReadAheadStorage extends HoodieStorage {
       Thread.currentThread().interrupt();
       throw new InterruptedIOException("Interrupted while reading ahead " + unit);
     } catch (ExecutionException e) {
+      if (e.getCause() instanceof Error) {
+        throw (Error) e.getCause();
+      }
       log.warn("Failed to read ahead {}; reading it through the wrapped storage", unit, e.getCause());
       return null;
     } catch (CancellationException e) {
@@ -498,6 +506,9 @@ public final class LogReadAheadStorage extends HoodieStorage {
   private synchronized Lookup lookup(FileEntry file, long pos, ReadAheadStream stream) {
     if (closed) {
       return Lookup.NONE;
+    }
+    if (fetchError != null) {
+      throw fetchError;
     }
     if (ranges == null) {
       Unit unit = file.unit;
@@ -881,9 +892,20 @@ public final class LogReadAheadStorage extends HoodieStorage {
 
     @Override
     public int read() throws IOException {
-      byte[] one = new byte[1];
-      int n = read(one, 0, 1);
-      return n < 0 ? -1 : one[0] & 0xFF;
+      long size = knownSize();
+      if (size >= 0 && pos >= size) {
+        return -1;
+      }
+      locate();
+      if (buffer != null) {
+        return buffer[(int) (pos++ - bufferStart)] & 0xFF;
+      }
+      int b = inlineStreamAt(pos).read();
+      if (b >= 0) {
+        pos++;
+        inlinePos = pos;
+      }
+      return b;
     }
 
     @Override
@@ -902,11 +924,7 @@ public final class LogReadAheadStorage extends HoodieStorage {
         pos += n;
         return n;
       }
-      SeekableDataInputStream in = inlineStream();
-      if (inlinePos != pos) {
-        in.seek(pos);
-        inlinePos = pos;
-      }
+      SeekableDataInputStream in = inlineStreamAt(pos);
       // Stop at the next fetched bytes, so that they are read from memory
       int max = lookupEnd > pos ? (int) Math.min(length, lookupEnd - pos) : length;
       int n = in.read(target, offset, max);
@@ -923,6 +941,15 @@ public final class LogReadAheadStorage extends HoodieStorage {
         inlinePos = 0;
       }
       return inline;
+    }
+
+    private SeekableDataInputStream inlineStreamAt(long position) throws IOException {
+      SeekableDataInputStream in = inlineStream();
+      if (inlinePos != position) {
+        in.seek(position);
+        inlinePos = position;
+      }
+      return in;
     }
 
     @Override

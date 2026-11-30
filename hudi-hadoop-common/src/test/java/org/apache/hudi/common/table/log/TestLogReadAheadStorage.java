@@ -24,15 +24,18 @@ import org.apache.hudi.common.config.HoodieMemoryConfig;
 import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.DeleteRecord;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
+import org.apache.hudi.common.model.LogExtensions;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.block.HoodieAvroDataBlock;
@@ -75,6 +78,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -90,6 +94,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -292,6 +297,11 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
         byte[] again = new byte[(int) size];
         in.readFully(again);
         assertTrue(Arrays.equals(whole, again));
+        in.seek(0);
+        for (int i = 0; i < size; i++) {
+          assertEquals(whole[i] & 0xFF, in.read(), "byte " + i);
+        }
+        assertEquals(-1, in.read());
       }
     }
   }
@@ -366,10 +376,39 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
       assertTrue(readAhead.getStats().inlineReads > 0);
       assertEquals(0, LogReadAheadStorage.executorBytesInUse());
     }
+
+    // A fetch that ends with an error fails the scan instead of being read in line, and gives its bytes back
+    HoodieStorage failing = spy(storage);
+    doThrow(new LinkageError("injected")).when(failing).openSeekable(any(StoragePath.class), anyBoolean());
+    try (LogReadAheadStorage readAhead = LogReadAheadStorage.create(
+        failing, Collections.singletonList(logFile), Long.MAX_VALUE / 4, Long.MAX_VALUE)) {
+      // The fetch ends before the scan starts, so the scan gets the error from its first lookup
+      awaitExecutorBytesReturned();
+      assertEquals("injected", assertThrows(LinkageError.class, () -> readBlocks(readAhead, logFile, null)).getMessage());
+      assertEquals(1, readAhead.getStats().filesFetched);
+    }
+    awaitExecutorBytesReturned();
   }
 
   @Test
-  void testBlockContentsReadAheadOfTheMerge() throws Exception {
+  void testNativeLogFilesAreNotReadAhead() throws Exception {
+    HoodieLogFile nativeLogFile = new HoodieLogFile(new StoragePath(basePath, FSUtils.makeNativeLogFileName(
+        FILE_ID, "1-0-1", BASE_INSTANT, 1, LogExtensions.DATA_LOG_EXTENSION, HoodieFileFormat.PARQUET)), 1024);
+    assertTrue(nativeLogFile.isNativeLogFile());
+    try (LogReadAheadStorage readAhead = LogReadAheadStorage.create(
+        storage, Collections.singletonList(nativeLogFile), Long.MAX_VALUE / 4, Long.MAX_VALUE)) {
+      assertEquals(0, readAhead.getStats().filesFetched);
+      assertEquals(0, LogReadAheadStorage.executorBytesInUse());
+    }
+  }
+
+  /**
+   * With a window smaller than every log file, the block contents are fetched ahead of the merge; a block fetch that
+   * fails is read in line.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testBlockContentsReadAheadOfTheMerge(boolean failEveryOtherFetch) throws Exception {
     FileSlice fileSlice = writeFileSlice(false);
     List<HoodieLogFile> logFiles = logFilesOf(fileSlice);
     List<String> expected = new ArrayList<>();
@@ -377,7 +416,20 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
       expected.addAll(readBlocks(storage, logFile, null));
     }
     long smallest = logFiles.stream().mapToLong(HoodieLogFile::getFileSize).min().getAsLong();
-    try (LogReadAheadStorage readAhead = LogReadAheadStorage.create(storage, logFiles, smallest - 1, Long.MAX_VALUE)) {
+    HoodieStorage fetchStorage = spy(storage);
+    AtomicInteger fetches = new AtomicInteger();
+    AtomicInteger failures = new AtomicInteger();
+    if (failEveryOtherFetch) {
+      // Only fetches open a file without a buffer size; the scan's in-line reads pass one
+      doAnswer(invocation -> {
+        if (fetches.incrementAndGet() % 2 == 1) {
+          failures.incrementAndGet();
+          throw new IOException("injected");
+        }
+        return invocation.callRealMethod();
+      }).when(fetchStorage).openSeekable(any(StoragePath.class), anyBoolean());
+    }
+    try (LogReadAheadStorage readAhead = LogReadAheadStorage.create(fetchStorage, logFiles, smallest - 1, Long.MAX_VALUE)) {
       List<String> actual = new ArrayList<>();
       List<HoodieLogBlock> blocks = new ArrayList<>();
       for (HoodieLogFile logFile : logFiles) {
@@ -396,6 +448,11 @@ class TestLogReadAheadStorage extends HoodieFileGroupReaderTestHarness {
       assertEquals(0, stats.filesFetched);
       assertTrue(stats.blocksFetched > 0);
       assertTrue(stats.peakHeldBytes <= smallest - 1);
+      if (failEveryOtherFetch) {
+        assertTrue(failures.get() > 0);
+        // Every log file is read in line, being larger than the window, and so are the blocks whose fetch failed
+        assertTrue(stats.inlineReads > logFiles.size());
+      }
     }
     awaitExecutorBytesReturned();
   }
