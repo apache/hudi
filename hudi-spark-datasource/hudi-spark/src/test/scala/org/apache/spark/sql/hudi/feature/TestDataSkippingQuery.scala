@@ -651,6 +651,48 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test data skipping keeps files whose every value starts with a LIKE prefix") {
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          "hoodie.metadata.index.partition.stats.enable" -> "true",
+          "hoodie.fileIndex.dataSkippingFailureMode" -> "strict",
+          "hoodie.enable.data.skipping" -> "false"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  s string,
+               |  ts long,
+               |  dt string
+               |) using hudi
+               | tblproperties (primaryKey = 'id', orderingFields = 'ts', type = '$tableType')
+               | partitioned by (dt)
+               | location '${tmp.getCanonicalPath}'
+               |""".stripMargin)
+          // Every value of partition p1 starts with 'abc', so its file's and its partition's min sorts after 'abc'
+          spark.sql(s"insert into $tableName values (1, 'abc1', 1, 'p1'), (2, 'abc9', 1, 'p1')")
+          spark.sql(s"insert into $tableName values (3, 'xyz', 1, 'p2')")
+          // The update writes a new base file (COW) or a log file (MOR) holding only 'abc5'
+          spark.sql(s"update $tableName set s = 'abc5', ts = 2 where id = 3")
+
+          checkWithAndWithoutDataSkipping(tableName) {
+            checkAnswer(s"select id, s from $tableName where s like 'abc%' order by id")(
+              Seq(1, "abc1"),
+              Seq(2, "abc9"),
+              Seq(3, "abc5")
+            )
+            checkAnswer(s"select id from $tableName where s like 'abd%'")()
+          }
+        }
+      }
+    }
+  }
+
   test("Test data skipping keeps rows across DST transitions of from_utc_timestamp and to_utc_timestamp") {
     withTempDir { tmp =>
       val tableName = generateTableName
