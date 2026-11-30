@@ -62,6 +62,8 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
 
   // Find the actual estimated payload size after inserting N records
   private static final int NUMBER_OF_RECORDS_TO_ESTIMATE_PAYLOAD_SIZE = 100;
+  // Tells a key that is absent from the in-memory map apart from one mapped to null, in one lookup
+  private static final Object ABSENT = new Object();
   // maximum space allowed in-memory for this map
   private final long maxInMemorySizeInBytes;
   // Map to store key-values in memory until it hits maxInMemorySizeInBytes
@@ -201,8 +203,8 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
 
   @Override
   public R get(Object key) {
-    R value = inMemoryMap.get(key);
-    if (value != null || inMemoryMap.containsKey(key)) {
+    R value = inMemoryMap.getOrDefault(key, (R) ABSENT);
+    if (value != ABSENT) {
       return value;
     } else if (inDiskContainsKey(key)) {
       return diskBasedMap.get(key);
