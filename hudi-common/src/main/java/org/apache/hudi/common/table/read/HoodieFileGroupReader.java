@@ -38,6 +38,7 @@ import org.apache.hudi.common.table.read.buffer.BatchMatcher;
 import org.apache.hudi.common.table.read.buffer.FileGroupRecordBufferLoader;
 import org.apache.hudi.common.table.read.buffer.HoodieFileGroupRecordBuffer;
 import org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer;
+import org.apache.hudi.common.table.read.buffer.ReusableFileGroupRecordBufferLoader;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.HoodieRecordUtils;
 import org.apache.hudi.common.util.HoodieStorageUtils;
@@ -58,10 +59,12 @@ import lombok.Builder;
 import lombok.Getter;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.UnaryOperator;
@@ -94,6 +97,8 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
   // Core structure to store and process records.
   private HoodieFileGroupRecordBuffer<T> recordBuffer;
   private ClosableIterator<T> baseFileIterator;
+  // Whether the log records are returned with the record keys of deletes, which a delete block header does not carry
+  private boolean readsDeleteKeys = false;
   private final Option<UnaryOperator<T>> outputConverter;
   @Getter
   private final HoodieReadStats readStats;
@@ -254,10 +259,15 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
    */
   private void loadRecordBuffer() throws IOException {
     Pair<HoodieFileGroupRecordBuffer<T>, List<String>> initializationResult;
+    TypedProperties bufferProps = props;
+    if (readsDeleteKeys && props.getBoolean(PositionBasedFileGroupRecordBuffer.SKIP_DELETE_BLOCK_CONTENT, false)) {
+      bufferProps = TypedProperties.copy(props);
+      bufferProps.setProperty(PositionBasedFileGroupRecordBuffer.SKIP_DELETE_BLOCK_CONTENT, "false");
+    }
     LogReadAheadStorage logReadAhead = startLogReadAhead();
     try {
       initializationResult = recordBufferLoader.getRecordBuffer(readerContext, logReadAhead != null ? logReadAhead : storage,
-          inputSplit, orderingFieldNames, tableState, props, readerParameters, readStats, fileGroupUpdateCallback);
+          inputSplit, orderingFieldNames, tableState, bufferProps, readerParameters, readStats, fileGroupUpdateCallback);
     } finally {
       // The log scan is over once the buffer is loaded
       if (logReadAhead != null) {
@@ -654,8 +664,31 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
   }
 
   public ClosableIterator<BufferedRecord<T>> getLogRecordsOnly() throws IOException {
+    readsDeleteKeys = true;
     initRecordIterators();
     return recordBuffer.getLogRecordIterator();
+  }
+
+  /**
+   * Reads the log files without opening the base file and returns the buffered log records, for engines that merge
+   * them into base file rows themselves. The records are keyed by base file row position when
+   * {@link HoodieReaderContext#getShouldMergeUseRecordPosition()} is true after this call, and by record key
+   * otherwise.
+   * The map is valid until this reader is closed, and this reader is not iterated after this call.
+   * A reader built with {@link FileGroupRecordBufferLoader#createReusable} is rejected.
+   */
+  public Map<Serializable, BufferedRecord<T>> getLogRecordsByPositionOrKey() throws IOException {
+    ValidationUtils.checkState(recordBuffer == null && baseFileIterator == null, "The log records of this reader are already read");
+    ValidationUtils.checkArgument(!readerParameters.isSortOutputs(), "Log records are not returned for sorted output");
+    // the reusable loader shares one map of log records across readers, and its buffers do not expose that map
+    ValidationUtils.checkArgument(!(recordBufferLoader instanceof ReusableFileGroupRecordBufferLoader),
+        "Log records are not returned for a reader that reuses the log records of another reader");
+    ValidationUtils.checkArgument(!ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true)
+        .equalsIgnoreCase(HoodieReaderConfig.REALTIME_SKIP_MERGE), "Log records are not returned when merging is skipped");
+    loadRecordBuffer();
+    ValidationUtils.checkState(recordBuffer.getBufferType() != HoodieFileGroupRecordBuffer.BufferType.UNMERGED,
+        "Log records are not returned when merging is skipped");
+    return recordBuffer.getLogRecords();
   }
 
   public static class HoodieFileGroupReaderIterator<T> implements ClosableIterator<BufferedRecord<T>> {
