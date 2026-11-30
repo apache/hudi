@@ -620,9 +620,19 @@ object TestDataSkippingUtils {
         Seq(
           IndexRow("file_1", valueCount = 1, B_minValue = "aba", B_maxValue = "adf", B_nullCount = 1), // may contain strings starting w/ "abc"
           IndexRow("file_2", valueCount = 1, B_minValue = "adf", B_maxValue = "azy", B_nullCount = 0),
-          IndexRow("file_3", valueCount = 1, B_minValue = "aaa", B_maxValue = "aba", B_nullCount = 0)
+          IndexRow("file_3", valueCount = 1, B_minValue = "aaa", B_maxValue = "aba", B_nullCount = 0),
+          // every value starts w/ "abc", so the min sorts after "abc"
+          IndexRow("file_4", valueCount = 2, B_minValue = "abc123", B_maxValue = "abc345", B_nullCount = 0),
+          IndexRow("file_5", valueCount = 1, B_minValue = "abc", B_maxValue = "abc", B_nullCount = 0),
+          IndexRow("file_6", valueCount = 2, B_minValue = "abb", B_maxValue = "abc", B_nullCount = 0),
+          IndexRow("file_7", valueCount = 2, B_minValue = "abc9", B_maxValue = "abd", B_nullCount = 0),
+          // past every string starting w/ "abc"
+          IndexRow("file_8", valueCount = 2, B_minValue = "abd", B_maxValue = "abz", B_nullCount = 0),
+          // before every string starting w/ "abc"
+          IndexRow("file_9", valueCount = 2, B_minValue = "ab", B_maxValue = "abbz", B_nullCount = 0),
+          IndexRow("file_10", valueCount = 2, B_minValue = "a", B_maxValue = "ab", B_nullCount = 0)
         ),
-        Seq("file_1")),
+        Seq("file_1", "file_4", "file_5", "file_6", "file_7")),
       arguments(
         Not(sparkAdapter.getExpressionFromColumn(col("B").startsWith("abc"))),
         Seq(
@@ -746,6 +756,20 @@ object TestDataSkippingUtils {
             C_nullCount = 0)
         ),
         Seq("file_2")),
+      arguments(
+        // Composite expression: file_1's formatted min "2022-03-07" sorts after the prefix "2022-03"
+        sparkAdapter.getExpressionFromColumn(date_format(col("C"), "yyyy-MM-dd").startsWith("2022-03")),
+        Seq(
+          IndexRow("file_1", valueCount = 2,
+            C_minValue = new Timestamp(1646625048000L), // 03/07/2022
+            C_maxValue = new Timestamp(1646797848000L), // 03/09/2022
+            C_nullCount = 0),
+          IndexRow("file_2", valueCount = 2,
+            C_minValue = new Timestamp(1648900800000L), // 04/02/2022
+            C_maxValue = new Timestamp(1648987200000L), // 04/03/2022
+            C_nullCount = 0)
+        ),
+        Seq("file_1")),
       arguments(
         // An infinite factor turns the zero min into NaN (0 * Infinity), which sorts above every
         // number, so the translated bound A_minValue * Infinity <= Infinity is false and would
