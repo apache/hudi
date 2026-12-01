@@ -21,7 +21,7 @@ package org.apache.hudi
 
 import org.apache.hudi.ColumnStatsIndexSupport.{composeColumnStatStructType, extractWrapperValueV1}
 import org.apache.hudi.ExpressionIndexSupport._
-import org.apache.hudi.HoodieCatalystUtils.{withPersistedData, withPersistedDataset}
+import org.apache.hudi.HoodieCatalystUtils.withPersistedData
 import org.apache.hudi.HoodieConversionUtils.{toJavaOption, toScalaOption}
 import org.apache.hudi.avro.model.{HoodieMetadataColumnStats, HoodieMetadataRecord}
 import org.apache.hudi.common.config.HoodieMetadataConfig
@@ -43,11 +43,14 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{And, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.hudi.DataSkippingUtils.translateIntoExpressionIndexFilterExpr
 import org.apache.spark.sql.hudi.dataskipping.{ExpressionIndexSource, IndexedExpression, Leaf, Op}
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.StorageLevel
+
+import java.time.{LocalDate, ZoneId}
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable.TreeSet
@@ -114,28 +117,13 @@ class ExpressionIndexSupport(spark: SparkSession,
           loadTransposed(Seq(use.definition.getIndexName, "partitions"), use.indexed.sourceColumn, use.statsType, readInMemory,
             expressionIndexRecords) {
             transposedPartitionStatsDF => {
-              try {
-                transposedPartitionStatsDF.persist(StorageLevel.MEMORY_AND_DISK_SER)
-                val allPartitions = transposedPartitionStatsDF.select(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME)
-                  .collect()
-                  .map(_.getString(0))
-                  .toSet
-                if (allPartitions.nonEmpty) {
-                  // NOTE: a leaf whose term the index holds no stats for compiles to TRUE, so it prunes no partition
-                  val source = ExpressionIndexSource(use.indexed)
-                  val indexFilter = use.conjuncts.map(translateIntoExpressionIndexFilterExpr(_, source)).reduce(And)
-                  Some(transposedPartitionStatsDF.where(sparkAdapter.createColumnFromExpression(indexFilter))
-                    .select(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME)
-                    .collect()
-                    .map(_.getString(0))
-                    .toSet)
-                } else {
-                  // Partition stats do not exist, skip the pruning
-                  Option.empty
-                }
-              } finally {
-                transposedPartitionStatsDF.unpersist()
-              }
+              // NOTE: a leaf whose term the index holds no stats for compiles to TRUE, so it prunes no partition
+              val source = ExpressionIndexSource(use.indexed)
+              val indexFilter = use.conjuncts.map(translateIntoExpressionIndexFilterExpr(_, source)).reduce(And)
+              val (allPartitions, matchingPartitions) = collectIndexedAndMatchingNames(transposedPartitionStatsDF,
+                sparkAdapter.createColumnFromExpression(indexFilter))
+              // Partition stats do not exist when no partition is indexed, skip the pruning
+              if (allPartitions.nonEmpty) Some(matchingPartitions) else Option.empty
             }
           }
         }.reduceOption(_ intersect _)
@@ -171,19 +159,16 @@ class ExpressionIndexSupport(spark: SparkSession,
             spark.createDataFrame(rdd, indexSchema)
           }
 
+          // NOTE: Each lookup runs a single action over the view, so only a cached view is persisted. A view read
+          //       in memory is a [[LocalRelation]] that Spark filters and projects on the driver; persisting it
+          //       would turn every action over it into a Spark job.
           if (allowCaching) {
             cachedExpressionIndexViews.put(cacheKey, df)
-            // NOTE: Instead of collecting the rows from the index and hold them in memory, we instead rely
-            //       on Spark as (potentially distributed) cache managing data lifecycle, while we simply keep
-            //       the referenced to persisted [[DataFrame]] instance
-            df.persist(StorageLevel.MEMORY_ONLY)
-
-            block(df)
-          } else {
-            withPersistedDataset(df) {
-              block(df)
+            if (!shouldReadInMemory) {
+              df.persist(StorageLevel.MEMORY_ONLY)
             }
           }
+          block(df)
         }
     }
   }
@@ -409,8 +394,8 @@ class ExpressionIndexSupport(spark: SparkSession,
   /**
    * Bloom filter keys: the values of `f(col) = v` and `f(col) IN (...)`, as strings like the writer added them. A file
    * passes if it may hold any key, which is conservative across conjuncts. A conjunct with a value that is not a
-   * non-null literal gives no keys, and is skipped. So does a term whose values the writer and the literal print
-   * differently, for ex a DATE is `2023-01-02` to the writer and `19359` here (#20567).
+   * non-null literal gives no keys, and is skipped. So does a term whose keys cannot be rebuilt here, see
+   * [[hasWriterKeys]].
    */
   private def bloomFilterKeys(use: IndexUse): List[String] =
     use.conjuncts.flatMap(Leaf.parse).filter(leaf => use.indexed.matches(leaf.term) && hasWriterKeys(leaf.term.dataType)).flatMap { leaf =>
@@ -418,12 +403,33 @@ class ExpressionIndexSupport(spark: SparkSession,
         case Literal(value, _) => value
         case _ => null
       }
-      if (values.isEmpty || values.contains(null)) Seq.empty else values.map(_.toString)
+      if (values.isEmpty || values.contains(null)) Seq.empty else values.flatMap(writerKeys(_, leaf.term.dataType))
     }.toList
 
+  /**
+   * Whether the writer's keys, `toString` of the external value, can be rebuilt from a literal of this type.
+   *
+   * NOTE: Not TIMESTAMP: the writer prints a `java.sql.Timestamp` in the executor's default time zone, or an `Instant`
+   * with `spark.sql.datetime.java8API.enabled`, which cannot be rebuilt here.
+   * NOTE: Not FLOAT/DOUBLE: `-0.0` and `0.0` print apart though they compare equal. Not DECIMAL: it prints its scale.
+   */
   private def hasWriterKeys(dataType: DataType): Boolean = dataType match {
-    case _: StringType | ByteType | ShortType | IntegerType | LongType => true
+    case _: StringType | ByteType | ShortType | IntegerType | LongType | DateType => true
     case _ => false
+  }
+
+  /**
+   * The writer's keys for an internal literal value. A DATE is epoch days here, and the writer prints a `java.sql.Date`,
+   * or a `LocalDate` with `spark.sql.datetime.java8API.enabled`; both are probed, as they differ for edge years.
+   * A `java.sql.Date` prints in the writer's JVM time zone, which is not known here, and a day that zone skipped prints
+   * as the next one (2011-12-30 is `2011-12-31` in Pacific/Apia). So a day some zone skipped also probes the next day.
+   */
+  private def writerKeys(value: Any, dataType: DataType): Seq[String] = dataType match {
+    case DateType =>
+      val days = value.asInstanceOf[Int]
+      val probedDays = if (isSkippedInSomeZone(days)) Seq(days, days + 1) else Seq(days)
+      probedDays.flatMap(day => Seq(DateTimeUtils.toJavaDate(day).toString, DateTimeUtils.daysToLocalDate(day).toString)).distinct
+    case _ => Seq(value.toString)
   }
 
   private def loadExpressionIndexRecords(indexPartition: String,
@@ -566,6 +572,14 @@ object ExpressionIndexSupport {
   }
 
   val INDEX_NAME = "EXPRESSION"
+
+  private lazy val allZones: Seq[ZoneId] = ZoneId.getAvailableZoneIds.asScala.toSeq.map(id => ZoneId.of(id))
+
+  /** Whether some time zone skipped this whole day: its earliest local time is then on a later day. */
+  private def isSkippedInSomeZone(days: Int): Boolean = {
+    val date = LocalDate.ofEpochDay(days)
+    allZones.exists(zone => date.atStartOfDay(zone).toLocalDate != date)
+  }
 
   /** One expression index, and the query conjuncts that read it. */
   private case class IndexUse(definition: HoodieIndexDefinition, indexed: IndexedExpression, conjuncts: Seq[Expression]) {
