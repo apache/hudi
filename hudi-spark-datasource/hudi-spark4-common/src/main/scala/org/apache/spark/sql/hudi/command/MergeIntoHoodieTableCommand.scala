@@ -595,7 +595,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       }
     } else {
       // For a target table with record key(s) configure, the source table is used
-      mergeInto.sourceTable
+      sourceTableWithoutIgnoredRecords
     }
 
     val inputPlanAttributes = inputPlan.output
@@ -859,6 +859,27 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       Alias(Cast(Cast(attr, keyAttr.dataType, ansiEnabled = true), attr.dataType), attr.name)(
         exprId = rangeCheckedKeyIds.getOrElseUpdate(attr.exprId, NamedExpression.newExprId), qualifier = attr.qualifier)
     }.getOrElse(attr)
+  }
+
+  /**
+   * The source table of a statement with not-matched clauses only, without the records none of the
+   * clauses accepts. Such a record writes nothing, but the upsert can keep a single record per record
+   * key before the payload evaluates the clause conditions, where it could take the place of a record
+   * with the same key that a clause accepts.
+   *
+   * A record on which the conditions fail to evaluate (e.g. a cast error under ANSI mode) stays, and the
+   * write evaluates them after the lookup as before: a record that matches a record of the table takes no
+   * clause, so its conditions are never evaluated, and only a record that matches none can fail the write.
+   */
+  private def sourceTableWithoutIgnoredRecords: LogicalPlan = {
+    val insertConditions = insertingActions.map(_.condition)
+    if (mergeInto.matchedActions.isEmpty && insertConditions.nonEmpty
+      && insertConditions.forall(_.exists(_.deterministic))) {
+      val accepted = Coalesce(Seq(insertConditions.flatten.reduce(Or), Literal.FalseLiteral))
+      Filter(Coalesce(Seq(HoodieTryEval(accepted), Literal.TrueLiteral)), mergeInto.sourceTable)
+    } else {
+      mergeInto.sourceTable
+    }
   }
 
   /**
