@@ -26,6 +26,7 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.function.SerializableBiFunction;
+import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodiePayloadProps;
@@ -145,10 +146,11 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
     // against the not-matched clauses on the insert path
     TypedProperties updateProps = TypedProperties.copy(props);
     updateProps.setProperty(HoodiePayloadProps.PAYLOAD_IS_UPDATE_RECORD_FOR_MOR, "true");
-    return ReplacedFormatMetaColumns.set(keepLatestLocations(taggedRecords, parallelism), table)
+    SerializableFunction<HoodieRecord<T>, Boolean> keptAsIs = record -> record.isDelete(deleteContext, updateProps)
+        || (isExpressionPayload(record) && record.shouldIgnore(schema, updateProps));
+    return ReplacedFormatMetaColumns.set(keepLatestLocations(taggedRecords, parallelism), table, keptAsIs)
         .flatMap(record -> {
-          if (!record.isCurrentLocationKnown() || record.isDelete(deleteContext, updateProps)
-              || (isExpressionPayload(record) && record.shouldIgnore(schema, updateProps))) {
+          if (!record.isCurrentLocationKnown() || keptAsIs.apply(record)) {
             return Collections.singletonList(record).iterator();
           }
           HoodieRecord<T> insertRecord = isExpressionPayload(record)

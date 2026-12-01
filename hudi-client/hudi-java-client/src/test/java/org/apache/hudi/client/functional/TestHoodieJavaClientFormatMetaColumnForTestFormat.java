@@ -23,17 +23,22 @@ import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy;
 import org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionStrategy;
+import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
@@ -49,6 +54,7 @@ import org.apache.hudi.table.action.commit.ReplacedFormatMetaColumns;
 import org.apache.hudi.tableformat.TestTableFormat;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
+import org.apache.avro.generic.IndexedRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
@@ -68,10 +74,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -244,12 +252,28 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
   }
 
   /**
-   * A base file that holds a key twice, with a delete of the key in a log file, which the file group reader applies to
-   * both rows and reports once: a record after these rows that an update moves to another partition still gets the
-   * values of its own row.
+   * Whether the delete is a delete operation rather than an upsert of a delete record, whether updates are written as
+   * deletes and inserts, and whether the update moves the records to the other partition rather than updating them in
+   * place, with the update of partition paths disabled.
    */
-  @Test
-  void testRecordMovedAfterDeletedDuplicateKeepsFirstInstantTime() throws Exception {
+  private static Stream<Arguments> deletedDuplicateCases() {
+    return Stream.of(
+        Arguments.of(false, false, true),
+        Arguments.of(true, false, true),
+        Arguments.of(true, true, true),
+        Arguments.of(true, true, false));
+  }
+
+  /**
+   * A base file holds a key in its first two rows, and a delete removes the key: by key from a log file, which the file
+   * group reader applies to both rows and reports once, or by position in the update-as-delete-insert write mode. The
+   * rows after the key that an update then moves to the other partition, or updates in place, get the values of their
+   * own rows, and a snapshot read gives neither the deleted key nor the replaced rows.
+   */
+  @ParameterizedTest
+  @MethodSource("deletedDuplicateCases")
+  void testRecordUpdatedAfterDeletedDuplicateKeepsFirstInstantTime(boolean deleteOperation, boolean updatesAsDeletesAndInserts,
+                                                                    boolean moveToOtherPartition) throws Exception {
     initTable(HoodieTableType.MERGE_ON_READ);
     List<HoodieRecord> inserts = new ArrayList<>(dataGen.generateInsertsForPartition("001", 5, PARTITION));
     inserts.sort(Comparator.comparing(HoodieRecord::getRecordKey));
@@ -268,17 +292,58 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
     assertEquals(Arrays.asList(duplicated.getRecordKey(), duplicated.getRecordKey()), keysInFileOrder.subList(0, 2), keysInFileOrder::toString);
     assertEquals(6, keysInFileOrder.size());
 
-    HoodieJavaWriteClient client = getHoodieWriteClient(buildGlobalSimpleIndexConfig(false, 0L));
-    write(client, dataGen.generateDeletesFromExistingRecords(Collections.singletonList(duplicated)), true);
+    HoodieJavaWriteClient client = getHoodieWriteClient(buildGlobalSimpleIndexConfig(updatesAsDeletesAndInserts, 0L, moveToOtherPartition));
+    if (deleteOperation) {
+      String deleteTime = WriteClientTestUtils.createNewInstantTime();
+      WriteClientTestUtils.startCommitWithTime(client, deleteTime);
+      List<WriteStatus> deleteStatuses = client.delete(Collections.singletonList(duplicated.getKey()), deleteTime);
+      assertNoWriteErrors(deleteStatuses);
+      assertTrue(client.commit(deleteTime, deleteStatuses));
+    } else {
+      write(client, dataGen.generateDeletesFromExistingRecords(Collections.singletonList(duplicated)), true);
+    }
     assertTrue(getOnlyLatestFileSlice(PARTITION).getLogFiles().findAny().isPresent(), "The delete is expected in a log file");
+    assertFalse(readSnapshotKeys(PARTITION).contains(duplicated.getRecordKey()));
 
     // The rows after the deleted duplicate are read at their own positions
-    List<HoodieRecord> moved = inserts.subList(1, 5);
-    String moveTime = write(client, dataGen.generateUpdatesForDifferentPartition("002", moved, System.currentTimeMillis() + 1000, OTHER_PARTITION), true);
+    List<HoodieRecord> updated = inserts.subList(1, 5);
+    String updateTime = write(client, moveToOtherPartition
+        ? dataGen.generateUpdatesForDifferentPartition("002", updated, System.currentTimeMillis() + 1000, OTHER_PARTITION)
+        : dataGen.generateUpdatesWithTimestamp("002", updated, System.currentTimeMillis() + 1000), true);
     Map<String, Pair<Long, Long>> liveValues = readLiveFirstAndInstantTimes();
-    for (HoodieRecord record : moved) {
-      assertEquals(Pair.of(Long.parseLong(insertTime), Long.parseLong(moveTime)), liveValues.get(record.getRecordKey()));
+    for (HoodieRecord record : updated) {
+      assertEquals(Pair.of(Long.parseLong(insertTime), Long.parseLong(updateTime)), liveValues.get(record.getRecordKey()));
     }
+    Set<String> updatedKeys = updated.stream().map(HoodieRecord::getRecordKey).collect(Collectors.toSet());
+    assertEquals(moveToOtherPartition ? Collections.emptySet() : updatedKeys, readSnapshotKeys(PARTITION));
+    assertEquals(moveToOtherPartition ? updatedKeys : Collections.emptySet(), readSnapshotKeys(OTHER_PARTITION));
+  }
+
+  /**
+   * Returns the keys of the records a snapshot read of the latest file slices of the partition gives.
+   */
+  private Set<String> readSnapshotKeys(String partition) throws Exception {
+    String latestCommitTime = metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
+    HoodieSchema tableSchema = new TableSchemaResolver(metaClient).getTableSchema();
+    Set<String> keys = new HashSet<>();
+    List<FileSlice> fileSlices;
+    try (SyncableFileSystemView fsView = getFileSystemView(metaClient.reloadActiveTimeline())) {
+      fileSlices = fsView.getLatestFileSlices(partition).collect(Collectors.toList());
+    }
+    for (FileSlice fileSlice : fileSlices) {
+      try (HoodieFileGroupReader<IndexedRecord> reader = HoodieFileGroupReader.<IndexedRecord>builder()
+          .withReaderContext(new HoodieAvroReaderContext(storageConf, metaClient.getTableConfig(), Option.empty(), Option.empty()))
+          .withHoodieTableMetaClient(metaClient).withLatestCommitTime(latestCommitTime)
+          .withPartitionPath(partition).withBaseFileOption(fileSlice.getBaseFile()).withLogFiles(fileSlice.getLogFiles())
+          .withDataSchema(tableSchema).withRequestedSchema(tableSchema).withProps(new TypedProperties()).build();
+           ClosableIterator<IndexedRecord> records = reader.getClosableIterator()) {
+        while (records.hasNext()) {
+          IndexedRecord record = records.next();
+          assertTrue(keys.add(record.get(record.getSchema().getField(HoodieRecord.RECORD_KEY_METADATA_FIELD).pos()).toString()), "Duplicate record");
+        }
+      }
+    }
+    return keys;
   }
 
   /**
@@ -303,6 +368,10 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
   }
 
   private HoodieWriteConfig buildGlobalSimpleIndexConfig(boolean updatesAsDeletesAndInserts, long smallFileSize) {
+    return buildGlobalSimpleIndexConfig(updatesAsDeletesAndInserts, smallFileSize, true);
+  }
+
+  private HoodieWriteConfig buildGlobalSimpleIndexConfig(boolean updatesAsDeletesAndInserts, long smallFileSize, boolean updatePartitionPath) {
     Properties props = new Properties();
     props.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
     props.setProperty(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), "partition_path");
@@ -310,7 +379,7 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
         .withProperties(props)
         .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
         .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(HoodieIndex.IndexType.GLOBAL_SIMPLE)
-            .withGlobalSimpleIndexUpdatePartitionPath(true).build())
+            .withGlobalSimpleIndexUpdatePartitionPath(updatePartitionPath).build())
         .withCompactionConfig(HoodieCompactionConfig.newBuilder().compactionSmallFileSize(smallFileSize).withInlineCompaction(false).build())
         .withWriteUpdatesAsDeletesAndInserts(updatesAsDeletesAndInserts)
         .build();

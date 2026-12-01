@@ -22,6 +22,7 @@ import org.apache.hudi.common.BaseFileColumnResolver;
 import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodiePairData;
+import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
@@ -75,21 +76,25 @@ public final class ReplacedFormatMetaColumns {
   }
 
   /**
-   * Sets on each located record the values of the format meta columns for the record at its location: the position of
-   * the record in the base file of the located file group, where the positional delete goes. The base file is the one
-   * of the instant of the location if the file group has it, and its latest base file otherwise.
+   * Sets on each located record whose new version the write inserts into another file group the values of the format
+   * meta columns for the record at its location: the position of the record in the base file of the located file
+   * group, where the positional delete goes. The base file is the one of the instant of the location if the file group
+   * has it, and its latest base file otherwise. A located record the write keeps as it is, as a delete, gets none.
    *
-   * @param records the deduplicated records, each with its latest location if located
-   * @param table   the table
-   * @return the same records, the located ones with the values set
+   * @param records  the deduplicated records, each with its latest location if located
+   * @param table    the table
+   * @param keptAsIs whether the write keeps a located record as it is rather than inserting a new version of it
+   * @return the same records, the located ones with a new version with the values set
    */
-  static <T> HoodieData<HoodieRecord<T>> set(HoodieData<HoodieRecord<T>> records, HoodieTable table) {
+  static <T> HoodieData<HoodieRecord<T>> set(HoodieData<HoodieRecord<T>> records, HoodieTable table,
+                                             SerializableFunction<HoodieRecord<T>, Boolean> keptAsIs) {
     List<FormatMetaColumn> columns = getFormatMetaColumns(table);
     if (columns.isEmpty()) {
       return records;
     }
+    SerializableFunction<HoodieRecord<T>, Boolean> needsValues = record -> record.isCurrentLocationKnown() && !keptAsIs.apply(record);
     Map<Pair<Pair<String, String>, String>, HoodieBaseFile> baseFiles = new HashMap<>();
-    records.filter(HoodieRecord::isCurrentLocationKnown)
+    records.filter(needsValues)
         .map(ReplacedFormatMetaColumns::location)
         .distinct()
         .collectAsList()
@@ -98,14 +103,14 @@ public final class ReplacedFormatMetaColumns {
       return records;
     }
     // Each base file is read once, for the positions of all the records located in it
-    HoodiePairData<Pair<Pair<Pair<String, String>, String>, Long>, Object[]> values = records.filter(HoodieRecord::isCurrentLocationKnown)
+    HoodiePairData<Pair<Pair<Pair<String, String>, String>, Long>, Object[]> values = records.filter(needsValues)
         .mapToPair(record -> Pair.of(location(record), Pair.of(position(record), record.getRecordKey())))
         .groupByKey()
         .map(locationAndPositions -> readValues(table, locationAndPositions.getKey(), baseFiles.get(locationAndPositions.getKey()),
             locationAndPositions.getValue()))
         .flatMap(List::iterator)
         .mapToPair(entry -> entry);
-    HoodieData<HoodieRecord<T>> located = records.filter(HoodieRecord::isCurrentLocationKnown)
+    HoodieData<HoodieRecord<T>> located = records.filter(needsValues)
         .mapToPair(record -> Pair.of(Pair.of(location(record), position(record)), record))
         .leftOuterJoin(values)
         .values()
@@ -118,7 +123,7 @@ public final class ReplacedFormatMetaColumns {
           record.seal();
           return record;
         });
-    return records.filter(record -> !record.isCurrentLocationKnown()).union(located);
+    return records.filter(record -> !needsValues.apply(record)).union(located);
   }
 
   private static Pair<Pair<String, String>, String> location(HoodieRecord<?> record) {
@@ -225,7 +230,7 @@ public final class ReplacedFormatMetaColumns {
      * @param position  position of the record in the base file, not less than the position of the previous call
      * @param recordKey key of the record
      */
-    public boolean isInFile(long position, String recordKey) {
+    private boolean isInFile(long position, String recordKey) {
       ValidationUtils.checkArgument(position >= lastPosition,
           () -> "Positions have to be read in order, got " + position + " after " + lastPosition + " in base file " + baseFile.getPath());
       lastPosition = position;

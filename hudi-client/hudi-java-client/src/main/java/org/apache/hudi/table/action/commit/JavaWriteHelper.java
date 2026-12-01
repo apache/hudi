@@ -73,7 +73,8 @@ public class JavaWriteHelper<T,R> extends BaseWriteHelper<T, List<HoodieRecord<T
     Map<HoodieKey, HoodieRecord<T>> latestByKey = new LinkedHashMap<>();
     taggedRecords.forEach(
         record -> latestByKey.merge(record.getKey(), record, JavaWriteHelper::latestLocation));
-    List<HoodieRecord<T>> latestRecords = ReplacedFormatMetaColumns.set(HoodieListData.eager(new ArrayList<>(latestByKey.values())), table).collectAsList();
+    List<HoodieRecord<T>> latestRecords = ReplacedFormatMetaColumns.set(HoodieListData.eager(new ArrayList<>(latestByKey.values())), table,
+        record -> record.isDelete(deleteContext, props)).collectAsList();
     return latestRecords.stream().flatMap(record -> {
       if (!record.isCurrentLocationKnown() || record.isDelete(deleteContext, props)) {
         return Stream.of(record);
