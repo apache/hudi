@@ -130,8 +130,8 @@ object HoodieSparkSqlWriter {
       .defaultValue(false)
 
   /**
-   * Set for a MERGE INTO that is written as an insert, which fails on a record key that more than one incoming
-   * record carries, besides the keys the duplicate key policy checks. This config is used for internal purposes.
+   * Set for a MERGE INTO that is written as an insert, which fails unless the index finds every record key the table
+   * holds. This config is used for internal purposes.
    */
   val SQL_MERGE_INTO_INSERTS: ConfigProperty[Boolean] =
     ConfigProperty.key("hoodie.internal.sql.merge.into.inserts")
@@ -1427,7 +1427,7 @@ object HoodieSparkSqlWriterInternal {
     if (mergeIntoInserts) {
       validateRecordIndexFindsEveryKey(tableMetaClient.getTableConfig, client.getConfig)
     }
-    val records = if (!isDeduplicationNeeded(operation)) {
+    if (!isDeduplicationNeeded(operation)) {
       incomingRecords
     } else if (shouldFailWhenDuplicatesFound(hoodieConfig)) {
       DataSourceUtils.failOnDuplicates(engineContext, incomingRecords, client.getConfig, instantTime, true)
@@ -1439,11 +1439,6 @@ object HoodieSparkSqlWriterInternal {
       incomingRecords
     } else {
       incomingRecords
-    }
-    if (mergeIntoInserts) {
-      DataSourceUtils.failOnRepeatedKeys(records, client.getConfig)
-    } else {
-      records
     }
   }
 }

@@ -436,6 +436,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
           OPERATION.key -> INSERT_OPERATION_OPT_VAL,
           SPARK_SQL_INSERT_INTO_OPERATION.key -> INSERT_OPERATION_OPT_VAL,
           INSERT_DUP_POLICY.key -> FAIL_INSERT_DUP_POLICY,
+          // Uncombined, a key that more than one inserted source record carries fails the duplicate policy
+          HoodieWriteConfig.COMBINE_BEFORE_INSERT.key -> "false",
           HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS.key -> "true"),
         metrics = metrics)
     }
