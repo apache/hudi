@@ -18,9 +18,10 @@
 
 package org.apache.hudi.source.split;
 
-import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.IncrementalQueryAnalyzer;
 import org.apache.hudi.common.table.timeline.CompletionTimeQueryView;
@@ -29,10 +30,8 @@ import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
-import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
-import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.IncrementalInputSplits;
 import org.apache.hudi.util.StreamerUtil;
@@ -48,19 +47,15 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.TreeSet;
-import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN_OR_EQUALS;
 import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
@@ -70,8 +65,6 @@ import static org.apache.hudi.common.table.timeline.InstantComparison.compareTim
  */
 @Slf4j
 public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover {
-  private static final TreeMap<String, long[]> EMPTY_WRITES = new TreeMap<>();
-
   private final HoodieScanContext scanContext;
   private final IncrementalInputSplits incrementalInputSplits;
   private final Configuration hadoopConf;
@@ -103,10 +96,11 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
   }
 
   @Override
-  public UndiscoveredCommits getUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
+  @Nullable
+  public Instant getOldestUndiscovered(@Nullable String offset, boolean reloadTimeline) {
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null || offset == null) {
-      return UndiscoveredCommits.EMPTY;
+      return null;
     }
     if (reloadTimeline) {
       client.reloadActiveTimeline();
@@ -122,198 +116,130 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
               && completionTime.compareTo(offset) > 0
               && (endCommit == null || compareTimestamps(completionTime, LESSER_THAN_OR_EQUALS, endCommit));
         });
-    if (candidateTimeline.empty()) {
-      return UndiscoveredCommits.EMPTY;
-    }
     HoodieTimeline timeline = IncrementalQueryAnalyzer.filterInstantsAsPerUserConfigs(
         client,
         candidateTimeline,
         scanContext.isSkipCompaction(),
         scanContext.isSkipClustering(),
         scanContext.isSkipInsertOverwrite());
-    int count = 0;
-    String oldestCompletionTime = null;
-    for (HoodieInstant instant : timeline.getInstants()) {
-      count++;
-      String completionTime = instant.getCompletionTime();
-      if (completionTime != null && (oldestCompletionTime == null || completionTime.compareTo(oldestCompletionTime) < 0)) {
-        oldestCompletionTime = completionTime;
-      }
-    }
-    if (count == 0) {
-      return UndiscoveredCommits.EMPTY;
-    }
-    ZoneId timelineZone = client.getTableConfig().getTimelineTimezone().getZoneId();
-    return new UndiscoveredCommits(count, parseCompletionTime(oldestCompletionTime, timelineZone));
+    ZoneId zone = client.getTableConfig().getTimelineTimezone().getZoneId();
+    return timeline.getInstantsAsStream().map(instant -> completionTime(instant, zone))
+        .filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
   }
 
-  /**
-   * Returns the lag info of the splits from the write stats of the commits in their exact-match ranges.
-   * A copy-on-write or append-only split only emits the records of the commits that wrote its file
-   * group, so those are its read commits. Its records are their inserts and updates, which counts a
-   * record written by several of them more than once, and its bytes are the size of the latest file
-   * written. Splits without an exact-match range read their latest commit (or change commits for CDC),
-   * with unknown estimates.
-   */
   @Override
-  public Map<String, HoodieSourceSplitLagInfo> getLagInfo(Collection<HoodieSourceSplit> splits) {
+  public Map<String, Instant> getSplitCompletionTimes(Collection<HoodieSourceSplit> splits) {
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null || splits.isEmpty()) {
-      return HoodieContinuousSplitDiscover.super.getLagInfo(splits);
+      return Collections.emptyMap();
     }
-    ZoneId timelineZone = client.getTableConfig().getTimelineTimezone().getZoneId();
-    Set<String> allInstantTimes = getRangeCommits(splits);
-    Set<String> exactMatchCommits = getExactMatchCommits(splits);
-    Map<String, Pair<HoodieInstant, HoodieTimeline>> exactMatchInstants = new HashMap<>();
-    Map<String, Instant> completionTimes = new HashMap<>();
-
-    HoodieTimeline activeTimeline = client.getCommitsTimeline().filterCompletedInstants();
-    activeTimeline.getInstantsAsStream()
-        .filter(instant -> allInstantTimes.contains(instant.requestedTime()))
-        .forEach(instant -> {
-          String requestedTime = instant.requestedTime();
-          Instant completionTime = parseCompletionTime(instant.getCompletionTime(), timelineZone);
-          if (completionTime != null) {
-            completionTimes.put(requestedTime, completionTime);
-          }
-          if (exactMatchCommits.contains(requestedTime)) {
-            exactMatchInstants.put(requestedTime, Pair.of(instant, activeTimeline));
-          }
-        });
-
-    // Only load archived commit metadata for missing exact-match incremental commits that need write stats
-    exactMatchCommits.stream()
-        .filter(instantTime -> !exactMatchInstants.containsKey(instantTime))
-        .min(String::compareTo)
-        .ifPresent(oldest -> {
-          HoodieTimeline archivedTimeline = client.getArchivedTimeline(oldest, false)
-              .getCommitsTimeline()
-              .filterCompletedInstants();
-          archivedTimeline.getInstantsAsStream()
-              .filter(instant -> allInstantTimes.contains(instant.requestedTime()))
-              .forEach(instant -> {
-                String requestedTime = instant.requestedTime();
-                if (!completionTimes.containsKey(requestedTime)) {
-                  Instant completionTime = parseCompletionTime(instant.getCompletionTime(), timelineZone);
-                  if (completionTime != null) {
-                    completionTimes.put(requestedTime, completionTime);
-                  }
-                }
-                if (exactMatchCommits.contains(requestedTime)) {
-                  exactMatchInstants.putIfAbsent(requestedTime, Pair.of(instant, archivedTimeline));
-                }
-              });
-        });
-
-    // For remaining commits (e.g. snapshot or CDC splits referencing archived commits), use the
-    // completion-time query view instead of eagerly loading archived commit metadata
-    List<String> missingCompletionTimes = allInstantTimes.stream()
-        .filter(instantTime -> !completionTimes.containsKey(instantTime))
-        .collect(Collectors.toList());
-    if (!missingCompletionTimes.isEmpty()) {
-      try (CompletionTimeQueryView completionTimeQueryView =
-               client.getTableFormat().getTimelineFactory().createCompletionTimeQueryView(client)) {
-        for (String instantTime : missingCompletionTimes) {
-          completionTimeQueryView.getCompletionTime(instantTime).ifPresent(rawCompletionTime -> {
-            Instant completionTime = parseCompletionTime(rawCompletionTime, timelineZone);
-            if (completionTime != null) {
-              completionTimes.put(instantTime, completionTime);
-            }
-          });
+    Map<HoodieSourceSplit, Collection<String>> ranges = new IdentityHashMap<>();
+    Set<Collection<String>> seenRanges = Collections.newSetFromMap(new IdentityHashMap<>());
+    Set<String> requested = new HashSet<>();
+    Set<String> needWriteStats = new HashSet<>();
+    for (HoodieSourceSplit split : splits) {
+      Collection<String> range = getRangeCommits(split);
+      ranges.put(split, range);
+      if (seenRanges.add(range)) {
+        requested.addAll(range);
+        if (range.size() > 1 && isExactMatch(split)) {
+          needWriteStats.addAll(range);
+        }
+      }
+    }
+    ZoneId zone = client.getTableConfig().getTimelineTimezone().getZoneId();
+    Map<String, Instant> times = new HashMap<>();
+    Map<HoodieFileGroupId, Set<String>> writes = new HashMap<>();
+    readTimeline(client.getCommitsTimeline(), zone, requested, needWriteStats, times, writes);
+    // Only multi-commit exact-match splits need archived write metadata.
+    needWriteStats.stream().filter(commit -> !times.containsKey(commit)).min(String::compareTo).ifPresent(oldest -> {
+      try {
+        readTimeline(client.getArchivedTimeline(oldest, false).getCommitsTimeline(), zone, requested, needWriteStats, times, writes);
+      } catch (RuntimeException e) {
+        log.warn("Failed to look up archived write metadata after {}", oldest, e);
+      }
+    });
+    requested.removeAll(times.keySet());
+    if (!requested.isEmpty()) {
+      try (CompletionTimeQueryView view = client.getTableFormat().getTimelineFactory().createCompletionTimeQueryView(client)) {
+        for (String commit : requested) {
+          view.getCompletionTime(commit).ifPresent(time -> times.put(commit, parseCompletionTime(time, zone)));
         }
       } catch (Exception e) {
-        log.warn("Failed to query completion times for {} commits", missingCompletionTimes.size(), e);
+        log.warn("Failed to look up archived split completion times", e);
       }
     }
 
-    // the writes of the exact-match commits by file id, then by instant time, so that each split only
-    // visits the commits that wrote its file group
-    Map<String, TreeMap<String, long[]>> writesByFileId = new HashMap<>();
-    Set<String> unknownCommits = new TreeSet<>();
-    for (String commit : exactMatchCommits) {
-      Pair<HoodieInstant, HoodieTimeline> instant = exactMatchInstants.get(commit);
-      if (instant == null) {
-        unknownCommits.add(commit);
+    Map<Collection<String>, Instant> oldestByRange = new IdentityHashMap<>();
+    Map<String, Instant> result = new HashMap<>();
+    ranges.forEach((split, range) -> {
+      Instant oldest = null;
+      if (range.size() > 1 && isExactMatch(split)) {
+        // A commit with unavailable metadata might also have written this file group.
+        Set<String> commits = writes.getOrDefault(new HoodieFileGroupId(split.getPartitionPath(), split.getFileId()), Collections.emptySet());
+        oldest = Stream.concat(commits.stream(), needWriteStats.stream())
+            .filter(range::contains).map(times::get).filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
+      }
+      if (oldest == null) {
+        oldest = oldestByRange.computeIfAbsent(range, r ->
+            r.stream().map(times::get).filter(Objects::nonNull).min(Instant::compareTo).orElse(null));
+      }
+      if (oldest != null) {
+        result.put(split.trackingKey(), oldest);
+      }
+    });
+    return result;
+  }
+
+  private static void readTimeline(
+      HoodieTimeline timeline, ZoneId zone, Set<String> requested, Set<String> needWriteStats,
+      Map<String, Instant> times, Map<HoodieFileGroupId, Set<String>> writes) {
+    for (HoodieInstant instant : timeline.filterCompletedInstants().getInstants()) {
+      String commit = instant.requestedTime();
+      if (!requested.contains(commit)) {
         continue;
       }
-      getWritesByFileId(instant.getLeft(), instant.getRight()).forEach(
-          (fileId, write) -> writesByFileId.computeIfAbsent(fileId, k -> new TreeMap<>()).put(commit, write));
-    }
-    Map<String, HoodieSourceSplitLagInfo> lagInfos = new HashMap<>(splits.size());
-    for (HoodieSourceSplit split : splits) {
-      lagInfos.put(HoodieSourceSplitLagInfo.splitKey(split), getLagInfo(split, completionTimes, writesByFileId, unknownCommits));
-    }
-    return lagInfos;
-  }
-
-  /**
-   * Returns the lag info of the splits from the commits of their ranges in the timeline of the last
-   * discovery, without reading the commit metadata.
-   */
-  @Override
-  public Map<String, HoodieSourceSplitLagInfo> getRangeLagInfo(Collection<HoodieSourceSplit> splits) {
-    HoodieTableMetaClient client = getOrCreateMetaClient();
-    if (client == null || splits.isEmpty()) {
-      return HoodieContinuousSplitDiscover.super.getRangeLagInfo(splits);
-    }
-    ZoneId timelineZone = client.getTableConfig().getTimelineTimezone().getZoneId();
-    Set<String> instantTimes = getRangeCommits(splits);
-    Map<String, Instant> completionTimes = new HashMap<>();
-    client.getCommitsTimeline().filterCompletedInstants().getInstantsAsStream()
-        .filter(instant -> instantTimes.contains(instant.requestedTime()))
-        .forEach(instant -> {
-          Instant completionTime = parseCompletionTime(instant.getCompletionTime(), timelineZone);
-          if (completionTime != null) {
-            completionTimes.put(instant.requestedTime(), completionTime);
-          }
-        });
-    Map<Collection<String>, HoodieSourceSplitLagInfo> lagInfoByRange = new IdentityHashMap<>();
-    Map<String, HoodieSourceSplitLagInfo> lagInfos = new HashMap<>(splits.size());
-    for (HoodieSourceSplit split : splits) {
-      Collection<String> rangeCommits = HoodieSourceSplitLagInfo.getRangeCommits(split);
-      HoodieSourceSplitLagInfo lagInfo = lagInfoByRange.computeIfAbsent(
-          rangeCommits,
-          commits -> new HoodieSourceSplitLagInfo(commits, getOldestCompletionTime(commits, completionTimes), 0L, 0L));
-      lagInfos.put(HoodieSourceSplitLagInfo.splitKey(split), lagInfo);
-    }
-    return lagInfos;
-  }
-
-  private static HoodieSourceSplitLagInfo getLagInfo(
-      HoodieSourceSplit split,
-      Map<String, Instant> completionTimes,
-      Map<String, TreeMap<String, long[]>> writesByFileId,
-      Set<String> unknownCommits) {
-    Collection<String> rangeCommits = HoodieSourceSplitLagInfo.getRangeCommits(split);
-    List<String> readCommits = new ArrayList<>();
-    long records = 0L;
-    long bytes = 0L;
-    if (isExactMatch(split)) {
-      Set<String> range = ((InstantRange.ExactMatchRange) split.getInstantRange().get()).getInstants();
-      TreeSet<String> commits = new TreeSet<>();
-      // a commit whose metadata is unknown may have written the file group
-      unknownCommits.stream().filter(range::contains).forEach(commits::add);
-      Map<String, long[]> writes = writesByFileId.getOrDefault(split.getFileId(), EMPTY_WRITES);
-      for (Map.Entry<String, long[]> write : writes.entrySet()) {
-        if (range.contains(write.getKey())) {
-          commits.add(write.getKey());
-          records += write.getValue()[0];
-          bytes = write.getValue()[1];
+      times.computeIfAbsent(commit, k -> completionTime(instant, zone));
+      if (needWriteStats.contains(commit)) {
+        try {
+          TimelineUtils.getCommitMetadata(instant, timeline).getPartitionToWriteStats().forEach((partition, stats) -> {
+            for (HoodieWriteStat stat : stats) {
+              HoodieFileGroupId group = new HoodieFileGroupId(partition, stat.getFileId());
+              writes.computeIfAbsent(group, k -> new HashSet<>()).add(commit);
+            }
+          });
+          needWriteStats.remove(commit);
+        } catch (IOException | RuntimeException e) {
+          log.warn("Failed to resolve file groups written by {}", commit, e);
         }
       }
-      readCommits.addAll(commits);
     }
-    Collection<String> lagCommits = readCommits.isEmpty() ? rangeCommits : readCommits;
-    return new HoodieSourceSplitLagInfo(lagCommits, getOldestCompletionTime(lagCommits, completionTimes), records, bytes);
+  }
+
+  private static boolean isExactMatch(HoodieSourceSplit split) {
+    return split.getInstantRange().isPresent() && split.getInstantRange().get() instanceof InstantRange.ExactMatchRange;
+  }
+
+  private static Collection<String> getRangeCommits(HoodieSourceSplit split) {
+    if (split instanceof HoodieCdcSourceSplit) {
+      HoodieCDCFileSplit[] changes = ((HoodieCdcSourceSplit) split).getChanges();
+      if (changes != null && changes.length > 0) {
+        Set<String> instants = new HashSet<>();
+        for (HoodieCDCFileSplit change : changes) {
+          instants.add(change.getInstant());
+        }
+        return instants;
+      }
+    }
+    if (isExactMatch(split)) {
+      return ((InstantRange.ExactMatchRange) split.getInstantRange().get()).getInstants();
+    }
+    return Collections.singletonList(split.getLatestCommit());
   }
 
   @Nullable
-  private static Instant getOldestCompletionTime(Collection<String> commits, Map<String, Instant> completionTimes) {
-    return commits.stream()
-        .map(completionTimes::get)
-        .filter(Objects::nonNull)
-        .min(Instant::compareTo)
-        .orElse(null);
+  private static Instant completionTime(HoodieInstant instant, ZoneId zone) {
+    return parseCompletionTime(instant.getCompletionTime(), instant.isLegacy() ? ZoneId.systemDefault() : zone);
   }
 
   @Nullable
@@ -330,58 +256,6 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
       log.warn("Invalid commit completion time: {}", completionTime);
       return null;
     }
-  }
-
-  private static Set<String> getRangeCommits(Collection<HoodieSourceSplit> splits) {
-    Set<Collection<String>> seenRanges = Collections.newSetFromMap(new IdentityHashMap<>());
-    Set<String> commits = new HashSet<>();
-    for (HoodieSourceSplit split : splits) {
-      Collection<String> rangeCommits = HoodieSourceSplitLagInfo.getRangeCommits(split);
-      if (seenRanges.add(rangeCommits)) {
-        commits.addAll(rangeCommits);
-      }
-    }
-    return commits;
-  }
-
-  private static Set<String> getExactMatchCommits(Collection<HoodieSourceSplit> splits) {
-    Set<Collection<String>> seenRanges = Collections.newSetFromMap(new IdentityHashMap<>());
-    Set<String> commits = new HashSet<>();
-    for (HoodieSourceSplit split : splits) {
-      if (isExactMatch(split)) {
-        Collection<String> rangeCommits = HoodieSourceSplitLagInfo.getRangeCommits(split);
-        if (seenRanges.add(rangeCommits)) {
-          commits.addAll(rangeCommits);
-        }
-      }
-    }
-    return commits;
-  }
-
-  private static boolean isExactMatch(HoodieSourceSplit split) {
-    return split.getInstantRange().isPresent() && split.getInstantRange().get() instanceof InstantRange.ExactMatchRange;
-  }
-
-  /**
-   * Returns the records written to each file group by the commit, inserts plus updates, and the size of
-   * the file written, keyed by file id.
-   */
-  private Map<String, long[]> getWritesByFileId(HoodieInstant commit, HoodieTimeline timeline) {
-    HoodieCommitMetadata metadata;
-    try {
-      metadata = TimelineUtils.getCommitMetadata(commit, timeline);
-    } catch (IOException e) {
-      throw new HoodieException("Failed to read the commit metadata of " + commit, e);
-    }
-    Map<String, long[]> writes = new HashMap<>();
-    for (List<HoodieWriteStat> writeStats : metadata.getPartitionToWriteStats().values()) {
-      for (HoodieWriteStat writeStat : writeStats) {
-        long[] write = writes.computeIfAbsent(writeStat.getFileId(), fileId -> new long[2]);
-        write[0] += writeStat.getNumInserts() + writeStat.getNumUpdateWrites();
-        write[1] = writeStat.getFileSizeInBytes();
-      }
-    }
-    return writes;
   }
 
   @VisibleForTesting

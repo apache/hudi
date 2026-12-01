@@ -23,7 +23,6 @@ import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
-import org.apache.hudi.source.split.HoodieSourceSplitLagInfo;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import org.apache.flink.api.connector.source.SourceReaderContext;
@@ -79,7 +78,7 @@ public class TestHoodieSourceReader {
     verify(context).sendSourceEventToCoordinator(eventCaptor.capture());
     assertEquals(Arrays.asList("split-1", "split-2"), eventCaptor.getValue().finishedSplitIds());
     assertEquals(
-        Arrays.asList(HoodieSourceSplitLagInfo.splitKey(split1), HoodieSourceSplitLagInfo.splitKey(split2)),
+        Arrays.asList(split1.trackingKey(), split2.trackingKey()),
         eventCaptor.getValue().finishedSplitKeys());
     reader.close();
   }

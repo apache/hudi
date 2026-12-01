@@ -18,13 +18,13 @@
 
 package org.apache.hudi.source.split;
 
-import lombok.Value;
 import org.apache.flink.annotation.Internal;
 
 import javax.annotation.Nullable;
 
 import java.time.Instant;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
 
 /**
@@ -36,44 +36,14 @@ public interface HoodieContinuousSplitDiscover {
   /** Discover the files appended between {@code lastInstant} and the last commit of current table */
   HoodieContinuousSplitBatch discoverSplits(String lastInstant);
 
-  /**
-   * Returns the count and earliest completion time of the completed commits in the active timeline
-   * after {@code offset}, and at or before the configured end commit if any, which the next
-   * discoveries are going to read.
-   *
-   * @param offset         the consumption offset issued so far, empty is returned if null
-   * @param reloadTimeline whether to reload the timeline, otherwise the one of the last discovery is used
-   */
-  default UndiscoveredCommits getUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
-    return UndiscoveredCommits.EMPTY;
+  /** Earliest completion of a readable commit left after this discovery offset. */
+  @Nullable
+  default Instant getOldestUndiscovered(@Nullable String offset, boolean reloadTimeline) {
+    return null;
   }
 
-  /**
-   * Returns the lag info of the splits, keyed by {@link HoodieSourceSplitLagInfo#splitKey(HoodieSourceSplit)},
-   * using the timeline of the last discovery.
-   */
-  default Map<String, HoodieSourceSplitLagInfo> getLagInfo(Collection<HoodieSourceSplit> splits) {
-    return HoodieSourceSplitLagInfo.ofSplits(splits);
-  }
-
-  /**
-   * Returns the lag info of the splits known without reading the commit metadata, keyed by
-   * {@link HoodieSourceSplitLagInfo#splitKey(HoodieSourceSplit)}, using the timeline of the last
-   * discovery: the splits read all the commits of their ranges, with unknown estimates.
-   */
-  default Map<String, HoodieSourceSplitLagInfo> getRangeLagInfo(Collection<HoodieSourceSplit> splits) {
-    return HoodieSourceSplitLagInfo.ofSplits(splits);
-  }
-
-  /**
-   * Summary of completed commits in the active timeline that have not been discovered yet.
-   */
-  @Value
-  class UndiscoveredCommits {
-    public static final UndiscoveredCommits EMPTY = new UndiscoveredCommits(0, null);
-
-    int count;
-    @Nullable
-    Instant oldestCommitCompletionTime;
+  /** Oldest known commit completion time for each split, keyed by its tracking key. */
+  default Map<String, Instant> getSplitCompletionTimes(Collection<HoodieSourceSplit> splits) {
+    return Collections.emptyMap();
   }
 }

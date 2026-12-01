@@ -25,7 +25,6 @@ import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
-import org.apache.hudi.source.split.HoodieSourceSplitLagInfo;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
@@ -92,7 +91,7 @@ public class HoodieSourceReader<T> extends
     // reader, which finishes a split on the fetcher thread while its last batches are still queued.
     finishedSplitIds.keySet().forEach(readerMetrics::finishSplit);
     Collection<String> finishedSplitKeys = finishedSplitIds.values().stream()
-        .map(HoodieSourceSplitLagInfo::splitKey)
+        .map(HoodieSourceSplit::trackingKey)
         .collect(Collectors.toList());
     requestSplit(new ArrayList<>(finishedSplitIds.keySet()), finishedSplitKeys);
   }
