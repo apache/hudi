@@ -174,11 +174,9 @@ class TestBucketStreamWriteMemoryExhaustion {
     conf.set(FlinkOptions.OPERATION, "upsert");
     conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
     conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, bucketCount);
-    if (lsmTreeLayout) {
-      conf.setString(
-          HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
-          HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
-    }
+    HoodieTableConfig.TableStorageLayout layout = lsmTreeLayout
+        ? HoodieTableConfig.TableStorageLayout.LSM_TREE : HoodieTableConfig.TableStorageLayout.DEFAULT;
+    conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), layout.configValue());
     // Leaves 1 MB for the shared RowData memory pool.
     conf.set(FlinkOptions.WRITE_TASK_MAX_SIZE, 201.0);
     conf.set(FlinkOptions.WRITE_MERGE_MAX_MEMORY, 100);

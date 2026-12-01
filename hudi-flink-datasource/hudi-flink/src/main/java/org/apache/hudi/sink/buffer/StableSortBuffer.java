@@ -20,6 +20,7 @@ package org.apache.hudi.sink.buffer;
 
 import org.apache.flink.core.memory.MemorySegment;
 import org.apache.flink.runtime.io.disk.SimpleCollectingOutputView;
+import org.apache.flink.runtime.operators.sort.QuickSort;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
 import org.apache.flink.table.runtime.generated.NormalizedKeyComputer;
@@ -42,7 +43,7 @@ import static org.apache.flink.util.Preconditions.checkArgument;
  * <p>Provides stable sorting by comparing record offsets when keys are equal,
  * preserving the original insertion order of records with equal keys.
  */
-public final class StableSortBuffer extends BinaryIndexedSortable {
+public final class StableSortBuffer extends BinaryIndexedSortable implements RowDataBinaryBuffer {
 
   private static final int MIN_REQUIRED_BUFFERS = 3;
 
@@ -92,6 +93,13 @@ public final class StableSortBuffer extends BinaryIndexedSortable {
     this.totalNumBuffers = totalNumBuffers;
   }
 
+  @Override
+  public void sortIfNeeded() throws IOException {
+    if (size() > 1) {
+      new QuickSort().sort(this);
+    }
+  }
+
   // Preserve arrival order for equal keys using the existing record offsets.
   @Override
   public int compare(int segmentNumberI, int segmentOffsetI, int segmentNumberJ, int segmentOffsetJ) {
@@ -131,10 +139,12 @@ public final class StableSortBuffer extends BinaryIndexedSortable {
     this.recordBufferSegments.clear();
   }
 
+  @Override
   public boolean isEmpty() {
     return this.numRecords == 0;
   }
 
+  @Override
   public void dispose() {
     returnToSegmentPool();
   }
@@ -156,6 +166,7 @@ public final class StableSortBuffer extends BinaryIndexedSortable {
    * @throws IOException Thrown, if an error occurred while serializing the record into the
    *     buffers.
    */
+  @Override
   public boolean write(RowData record) throws IOException {
     // check whether we need a new memory segment for the sort index
     if (!checkNextIndexOffset()) {
@@ -191,6 +202,7 @@ public final class StableSortBuffer extends BinaryIndexedSortable {
    *
    * @return An iterator returning the records in their logical order.
    */
+  @Override
   public MutableObjectIterator<BinaryRowData> getIterator() {
     return new MutableObjectIterator<BinaryRowData>() {
       private final int size = size();

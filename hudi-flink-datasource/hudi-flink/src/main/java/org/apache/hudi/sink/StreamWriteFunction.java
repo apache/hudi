@@ -35,8 +35,9 @@ import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metrics.FlinkStreamWriteMetrics;
 import org.apache.hudi.sink.buffer.PreemptiveMemorySegmentPool;
+import org.apache.hudi.sink.buffer.RowDataBinaryBuffer;
 import org.apache.hudi.sink.buffer.RowDataBucket;
-import org.apache.hudi.sink.buffer.StableSortBuffer;
+import org.apache.hudi.sink.buffer.SequentialRowDataBuffer;
 import org.apache.hudi.sink.buffer.TotalSizeTracer;
 import org.apache.hudi.sink.bulk.RowDataKeyGen;
 import org.apache.hudi.sink.bulk.RowDataKeyGens;
@@ -84,7 +85,7 @@ import static org.apache.hudi.common.util.HoodieRecordUtils.getOrderingFieldName
  *
  * <p><h2>Work Flow</h2>
  *
- * <p>The function firstly buffers the data (RowData) in a {@link StableSortBuffer}.
+ * <p>The function firstly buffers the data (RowData) in a paged {@link RowDataBinaryBuffer} per bucket.
  * It flushes(write) the records batch when the batch size exceeds the configured size {@link FlinkOptions#WRITE_BATCH_SIZE}
  * or the memory of the binary buffer is exhausted, and could not append any more data or a Flink checkpoint starts.
  * After a batch has been written successfully, the function notifies its operator coordinator {@link StreamWriteOperatorCoordinator}
@@ -355,7 +356,7 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
     boolean success = doBufferRecord(bucketID, record);
     if (!success) {
       // 2. reclaim pages. A buffer whose write returned false must never be reused because
-      // StableSortBuffer may already have changed its variable-length storage state.
+      // the failed append may have written a partial row.
       reclaimMemoryAfterFailedWrite(bucketID);
 
       // 2.1 retry once with a newly-created buffer
@@ -566,9 +567,9 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
     return statuses;
   }
 
-  private StableSortBuffer createDataBuffer() {
+  private RowDataBinaryBuffer createDataBuffer() {
     if (recordKeyComputer == null) {
-      return BufferUtils.createStableSortBuffer(rowType, preemptiveMemorySegmentPool);
+      return new SequentialRowDataBuffer(rowType, preemptiveMemorySegmentPool);
     }
     try {
       return BufferUtils.createStableSortBuffer(
@@ -585,9 +586,6 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
   }
 
   private void sortBucketIfNeeded(RowDataBucket rowDataBucket) {
-    if (recordKeyComputer == null) {
-      return;
-    }
     try {
       rowDataBucket.sort();
     } catch (IOException e) {

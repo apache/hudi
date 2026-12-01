@@ -670,7 +670,8 @@ public class TestWriteCopyOnWrite extends TestWriteBase {
     conf.set(FlinkOptions.OPERATION, "insert");
     conf.set(FlinkOptions.INSERT_CLUSTER, true);
     conf.set(FlinkOptions.WRITE_MEMORY_SEGMENT_PAGE_SIZE, 64);
-    conf.set(FlinkOptions.WRITE_TASK_MAX_SIZE, 200.0 + BUFFER_SIZE_MB);
+    // Each row fits on one page; the fourth insert must flush the first three.
+    conf.set(FlinkOptions.WRITE_TASK_MAX_SIZE, 200.0 + 3 * 64.0 / (1024 * 1024));
 
     TestWriteMergeOnRead.TestHarness.instance()
         .preparePipeline(tempFile, conf)
@@ -1123,7 +1124,7 @@ public class TestWriteCopyOnWrite extends TestWriteBase {
         (StreamWriteFunctionWrapper<RowData>) TestData.getWritePipeline(tempFile.getAbsolutePath(), conf);
     pipeline.openFunction();
     try {
-      // The record cannot fit even after flushing and resetting the 1 MB index buffer.
+      // The record cannot fit even when retried in a fresh 1 MB index buffer.
       RowData indexRow = GenericRowData.of(IndexRowUtils.RLI_TYPE,
           StringData.fromString("k".repeat(2 * 1024 * 1024)),
           StringData.fromString("par1"), StringData.fromString("file1"));
@@ -1172,6 +1173,11 @@ public class TestWriteCopyOnWrite extends TestWriteBase {
       String fileId = ((HoodieMetadataPayload) pipeline.getIndexDataBuffer().get(0).getData())
           .getRecordGlobalLocation().getFileId();
 
+      // Move the retried key within the new batch. Its latest index entry must win.
+      String movedKey = keys.get(keys.size() - 1);
+      pipeline.getIndexWriteFunction().processElement(GenericRowData.of(IndexRowUtils.RLI_TYPE,
+          StringData.fromString(movedKey), StringData.fromString("par2"), StringData.fromString(fileId)), null, null);
+
       pipeline.checkpointFunction(1);
       assertTrue(pipeline.getIndexDataBuffer().isEmpty());
       pipeline.getCoordinator().handleEventFromOperator(0, pipeline.getNextEvent());
@@ -1180,8 +1186,8 @@ public class TestWriteCopyOnWrite extends TestWriteBase {
       Map<String, HoodieRecordGlobalLocation> locations = getRecordKeyIndex(StreamerUtil.createMetaClient(conf), keys);
       assertEquals(keys.size(), locations.size());
       assertTrue(locations.keySet().containsAll(keys));
-      locations.values().forEach(location -> {
-        assertEquals("par1", location.getPartitionPath());
+      locations.forEach((key, location) -> {
+        assertEquals(key.equals(movedKey) ? "par2" : "par1", location.getPartitionPath());
         assertEquals(fileId, location.getFileId());
       });
     } finally {

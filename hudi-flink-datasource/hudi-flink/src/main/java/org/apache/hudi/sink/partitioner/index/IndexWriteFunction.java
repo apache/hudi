@@ -28,10 +28,9 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
-import org.apache.hudi.sink.buffer.StableSortBuffer;
+import org.apache.hudi.sink.buffer.SequentialRowDataBuffer;
 import org.apache.hudi.sink.common.AbstractStreamWriteFunction;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
-import org.apache.hudi.sink.utils.BufferUtils;
 import org.apache.hudi.table.HoodieFlinkTable;
 import org.apache.hudi.util.MutableIteratorWrapperIterator;
 
@@ -78,7 +77,7 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
 
   private transient MemorySegmentPool memorySegmentPool;
 
-  private transient StableSortBuffer indexDataBuffer;
+  private transient SequentialRowDataBuffer indexDataBuffer;
 
   /**
    * Hoodie Flink table.
@@ -98,9 +97,13 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
     this.memorySegmentPool = this.memorySegmentPoolFactory.createMemorySegmentPool(
         config,
         config.get(FlinkOptions.INDEX_RLI_WRITE_BUFFER_SIZE) * 1024 * 1024);
-    this.indexDataBuffer = BufferUtils.createStableSortBuffer(IndexRowUtils.INDEX_ROW_TYPE, memorySegmentPool);
+    this.indexDataBuffer = createIndexBuffer();
     this.dedupKeyExtractor = this.writeClient.getConfig().isRecordLevelIndexEnabled()
         ? IndexWriteFunction::getPartitionedDedupKey : IndexRowUtils::getRecordKey;
+  }
+
+  private SequentialRowDataBuffer createIndexBuffer() {
+    return new SequentialRowDataBuffer(IndexRowUtils.INDEX_ROW_TYPE, memorySegmentPool);
   }
 
   @Override
@@ -129,7 +132,7 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
   private void flushBuffer(boolean lastBatch, boolean endInput) {
     // in case of there is no index record during the checkpoint interval, request instant from coordinator.
     this.currentInstant = instantToWrite(true);
-    Pair<List<HoodieRecord>, Set<String>> indexRecordsAndPartitions = prepareIndexRecordsAndPartitions(this.indexDataBuffer);
+    Pair<List<HoodieRecord>, Set<String>> indexRecordsAndPartitions = prepareIndexRecordsAndPartitions();
     HoodieData<HoodieRecord> indexRecords = HoodieListData.eager(indexRecordsAndPartitions.getLeft());
     List<WriteStatus> writeStatus = this.writeClient.streamWriteToMetadataPartitions(
         flinkTable, indexRecords, indexRecordsAndPartitions.getRight(), this.currentInstant).collectAsList();
@@ -147,15 +150,16 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
     this.correspondent.sendWriteMetadataEvent(event);
     this.writeStatuses.addAll(writeStatus);
 
-    // reset buffer for reusing
-    this.indexDataBuffer.reset();
+    // A failed append may have left a partial index row; never append to the old buffer again.
+    this.indexDataBuffer.dispose();
+    this.indexDataBuffer = createIndexBuffer();
     // close the metadata writer if the current instant writing is finished.
     if (lastBatch) {
       this.writeClient.cleanResources(this.currentInstant);
     }
   }
 
-  private Pair<List<HoodieRecord>, Set<String>> prepareIndexRecordsAndPartitions(StableSortBuffer indexDataBuffer) {
+  private Pair<List<HoodieRecord>, Set<String>> prepareIndexRecordsAndPartitions() {
     BinaryRowData reusedRow = new BinaryRowData(IndexRowUtils.INDEX_ROW_TYPE.getFieldCount());
     Iterator<BinaryRowData> rowItr = new MutableIteratorWrapperIterator<>(indexDataBuffer.getIterator(), () -> reusedRow);
     Set<String> dataPartitions = new HashSet<>();
@@ -193,7 +197,7 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
   @VisibleForTesting
   @SuppressWarnings("rawtypes")
   public List<HoodieRecord> getDataBuffer() {
-    return prepareIndexRecordsAndPartitions(this.indexDataBuffer).getLeft();
+    return prepareIndexRecordsAndPartitions().getLeft();
   }
 
   @Override
