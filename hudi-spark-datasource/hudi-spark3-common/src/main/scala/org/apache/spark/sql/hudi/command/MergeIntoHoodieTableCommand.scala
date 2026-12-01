@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.hudi.command
 
-import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, SparkAdapterSupport}
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieWriterUtils, SparkAdapterSupport}
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.HoodieSchemaConversionUtils.{convertHoodieSchemaToStructType, convertStructTypeToHoodieSchema}
 import org.apache.hudi.HoodieSparkSqlWriter.CANONICALIZE_SCHEMA
@@ -962,8 +962,23 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key() -> (!StringUtils.isNullOrEmpty(orderingFieldsAsString)).toString
     )
 
-    combineOptions(hoodieCatalogTable, tableConfig, sparkSession.sessionState.conf,
+    val opts = combineOptions(hoodieCatalogTable, tableConfig, sparkSession.sessionState.conf,
       defaultOpts = Map.empty, overridingOpts = overridingOpts)
+    opts + (HoodieWriteConfig.SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY -> failsOnDuplicateInserts(opts).toString)
+  }
+
+  /**
+   * Whether the write fails when more than one record that the not-matched clauses insert has a record key. A
+   * statement without an update clause on a table with record key(s) and without an ordering field inserted its
+   * source records with the insert operation, which checks the inserted record keys under the duplicate policy of
+   * the table, so its upsert checks them the same way.
+   */
+  private def failsOnDuplicateInserts(opts: Map[String, String]): Boolean = {
+    lazy val hoodieConfig = HoodieWriterUtils.convertMapToHoodieConfig(opts)
+    hasPrimaryKey() && updatingActions.isEmpty && insertingActions.nonEmpty &&
+      StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(opts.asJava)) &&
+      (HoodieSparkSqlWriterInternal.shouldFailWhenDuplicatesFound(hoodieConfig) ||
+        HoodieSparkSqlWriterInternal.failsOnDuplicatesByDefault(hoodieConfig, hoodieCatalogTable.metaClient))
   }
 
   def validate(props: Map[String, String]): Unit = {
