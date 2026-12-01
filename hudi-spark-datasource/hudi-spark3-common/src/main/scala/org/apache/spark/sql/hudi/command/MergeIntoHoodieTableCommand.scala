@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, BoundReference, EqualTo, Expression, IsNull, Literal, NamedExpression, PredicateHelper}
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
-import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils._
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
@@ -133,14 +133,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   /**
    * Whether the write reads the records the source records match and evaluates the matched clauses on both before
    * it appends to the log files of a merge-on-read table, which a statement on a table with a record key asks for
-   * when a matched clause refers to a field of the target table in its condition or in an assigned value, or, on a
-   * table without an ordering field, when it has a matched delete clause and a not-matched insert clause but no update
-   * clause: an index that reads the keys of the base files locates a key deleted in a log file, and only the read
-   * tells that such a record takes the insert clauses.
+   * when a matched clause refers to a field of the target table in its condition or in an assigned value, or, under
+   * commit time ordering, when it has a not-matched insert clause but no update clause: an index that reads the keys
+   * of the base files locates a key deleted in a log file, and only the read tells that such a record takes the insert
+   * clauses. The read inserts such a record only under commit time ordering.
    * See [[HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY]].
    */
   private lazy val readsTargetRecordsOnWrite: Boolean = targetTableType == MOR_TABLE_TYPE_OPT_VAL && hasPrimaryKey() && (
-    (hoodieCatalogTable.orderingFields.isEmpty && updatingActions.isEmpty && deletingActions.nonEmpty && insertingActions.nonEmpty)
+    (recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING && updatingActions.isEmpty && insertingActions.nonEmpty)
       || mergeInto.matchedActions.exists { action =>
       val assignedValues = action match {
         case update: UpdateAction => update.assignments.map(_.value)
@@ -150,6 +150,23 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
         case attr: AttributeReference if mergeInto.targetTable.outputSet.contains(attr) => attr
       }.nonEmpty)
     })
+
+  /**
+   * The record merge mode of the write: the one of the table, inferred from its merge configs below table version eight.
+   */
+  private lazy val recordMergeMode: RecordMergeMode = {
+    val tableConfig = hoodieCatalogTable.tableConfig
+    if (tableConfig.getTableVersion.lesserThan(HoodieTableVersion.EIGHT)) {
+      HoodieTableConfig.inferMergingConfigsForWrites(
+        tableConfig.getRecordMergeMode,
+        tableConfig.getPayloadClass,
+        tableConfig.getRecordMergeStrategyId,
+        tableConfig.getOrderingFieldsStr.orElse(null),
+        tableConfig.getTableVersion).getLeft
+    } else {
+      tableConfig.getRecordMergeMode
+    }
+  }
 
   /**
    * Whether the write evaluates the matched clauses on the source record alone, as the append to the log files of
@@ -443,9 +460,6 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       } else {
         joined
       }
-    } else if (getOperationType(props) == INSERT_OPERATION_OPT_VAL) {
-      // Written as inserts, the source records skip the index lookup, so the ones matching the table are dropped here
-      sparkAdapter.getCatalystPlanUtils.createMITJoin(mergeInto.sourceTable, mergeInto.targetTable, LeftAnti, Some(mergeInto.mergeCondition), "NONE")
     } else {
       // For a target table with record key(s) configure, the source table is used
       mergeInto.sourceTable
@@ -643,15 +657,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   }
 
   /**
-   * A table is upserted when the statement has a matched clause. A table with record key(s) needs the
-   * index lookup to find the target record the clause applies to, and a source record matching a table
-   * without record key(s) carries the location of its target record, which only the upsert applies the
+   * A table with record key(s) is upserted, so that the index tells the source records that match the table from
+   * the new ones. A table without record key(s) is upserted when the statement has a matched clause: a source
+   * record matching the table carries the location of its target record, which only the upsert applies the
    * clause to.
    */
   private def getOperationType(parameters: Map[String, String]) = {
-    val hasMatchedClauseToApply = mergeInto.matchedActions.nonEmpty
     if (StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(parameters.asJava))
-      && !hasMatchedClauseToApply) {
+      && !hasPrimaryKey() && mergeInto.matchedActions.isEmpty) {
       INSERT_OPERATION_OPT_VAL
     } else {
       UPSERT_OPERATION_OPT_VAL
@@ -900,17 +913,6 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       classOf[SqlKeyGenerator].getCanonicalName
     }
 
-    val mergeMode = if (tableConfig.getTableVersion.lesserThan(HoodieTableVersion.EIGHT)) {
-      val inferredMergeConfigs = HoodieTableConfig.inferMergingConfigsForWrites(
-        tableConfig.getRecordMergeMode,
-        tableConfig.getPayloadClass,
-        tableConfig.getRecordMergeStrategyId,
-        tableConfig.getOrderingFieldsStr.orElse(null),
-        tableConfig.getTableVersion)
-      inferredMergeConfigs.getLeft.name()
-    } else {
-      tableConfig.getRecordMergeMode.name()
-    }
     val overridingOpts = Map(
       "path" -> path,
       RECORDKEY_FIELD.key -> tableConfig.getRawRecordKeyFieldProp,
@@ -933,7 +935,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       SqlKeyGenerator.PARTITION_SCHEMA -> partitionSchema.toDDL,
       PAYLOAD_CLASS_NAME.key -> classOf[ExpressionPayload].getCanonicalName,
       RECORD_MERGE_IMPL_CLASSES.key -> classOf[HoodieAvroRecordMerger].getName,
-      HoodieWriteConfig.RECORD_MERGE_MODE.key() -> mergeMode,
+      HoodieWriteConfig.RECORD_MERGE_MODE.key() -> recordMergeMode.name(),
       RECORD_MERGE_STRATEGY_ID.key() -> HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID,
 
       // NOTE: We have to explicitly override following configs to make sure no schema validation is performed

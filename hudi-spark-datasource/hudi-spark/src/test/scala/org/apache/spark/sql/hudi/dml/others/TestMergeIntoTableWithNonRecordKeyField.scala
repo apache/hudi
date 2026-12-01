@@ -552,21 +552,18 @@ class TestMergeIntoTableWithNonRecordKeyField extends HoodieSparkSqlTestBase wit
               checkAnswer(s"select id, name, ts, dep from $tableName order by id")(
                 Seq(2, "a2m", 20L, "d1"), Seq(3, "a3", 10L, "d1"), Seq(4, "a4", 10L, "d1"))
 
-              // A statement with a delete clause only. Without an ordering field it is written as an insert, so it
-              // deletes nothing, as before this change (#20897).
-              if (orderingField.nonEmpty) {
-                // Under event time ordering, the delete with a higher ordering value than the record deletes it, and
-                // the one with a lower value loses to it
-                spark.sql(
-                  s"""
-                     | merge into $tableName t
-                     | using (select 3 as id, 'a3m' as name, 20L as ts, 'd1' as dep union all select 4, 'a4m', 5L, 'd1') s
-                     | on t.id = s.id
-                     | when matched then delete
-                   """.stripMargin)
-                checkAnswer(s"select id, name, ts, dep from $tableName order by id")(
-                  Seq(2, "a2m", 20L, "d1"), Seq(4, "a4", 10L, "d1"))
-              }
+              // A statement with a delete clause only. Under event time ordering, the delete with a higher ordering
+              // value than the record deletes it, and the one with a lower value loses to it; without an ordering
+              // field, both delete.
+              spark.sql(
+                s"""
+                   | merge into $tableName t
+                   | using (select 3 as id, 'a3m' as name, 20L as ts, 'd1' as dep union all select 4, 'a4m', 5L, 'd1') s
+                   | on t.id = s.id
+                   | when matched then delete
+                 """.stripMargin)
+              checkAnswer(s"select id, name, ts, dep from $tableName order by id")(
+                Seq(Seq(2, "a2m", 20L, "d1")) ++ (if (orderingField.nonEmpty) Seq(Seq(4, "a4", 10L, "d1")) else Seq.empty): _*)
             }
           }
         }
