@@ -379,7 +379,15 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
     conf.set(FlinkOptions.TABLE_TYPE, tableType.name());
     metaClient = HoodieTestUtils.init(basePath, tableType);
     // The split planner only needs completed commit metadata and existing file statuses.
-    String instant = "001";
+    String olderInstant = "001";
+    StoragePath olderFile = new StoragePath(
+        FileCreateUtils.createBaseFile(metaClient, "par1", olderInstant, "file-par1", 100L));
+    HoodieCommitMetadata olderMetadata = new HoodieCommitMetadata();
+    olderMetadata.setOperationType(WriteOperationType.INSERT);
+    addFileToCommit(olderMetadata, "par1", "file-par1", olderFile);
+    writeFixtureCommit(tableType, olderInstant, olderMetadata);
+
+    String instant = "002";
     HoodieCommitMetadata metadata = new HoodieCommitMetadata();
     metadata.setOperationType(WriteOperationType.INSERT);
     for (String partition : Arrays.asList("par1", "par2")) {
@@ -387,18 +395,9 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
       StoragePath file = new StoragePath(FileCreateUtils.createBaseFile(metaClient, partition, instant, fileId, 100L));
       new HoodiePartitionMetadata(metaClient.getStorage(), instant, metaClient.getBasePath(),
           file.getParent(), Option.empty()).trySave(partition);
-      HoodieWriteStat stat = new HoodieWriteStat();
-      stat.setFileId(fileId);
-      stat.setPartitionPath(partition);
-      stat.setPath(partition + "/" + file.getName());
-      stat.setFileSizeInBytes(100L);
-      metadata.addWriteStat(partition, stat);
+      addFileToCommit(metadata, partition, fileId, file);
     }
-    if (tableType == HoodieTableType.COPY_ON_WRITE) {
-      FileCreateUtils.createCommit(metaClient, metaClient.getCommitMetadataSerDe(), instant, Option.of(metadata));
-    } else {
-      FileCreateUtils.createDeltaCommit(metaClient, metaClient.getCommitMetadataSerDe(), instant, Option.empty(), metadata);
-    }
+    writeFixtureCommit(tableType, instant, metadata);
     HoodieInstant commit = metaClient.reloadActiveTimeline().getCommitsTimeline()
         .filterCompletedInstants().lastInstant().get();
     conf.set(FlinkOptions.READ_START_COMMIT, commit.getCompletionTime());
@@ -438,10 +437,66 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
         assertTrue(metaClient.getStorage().deleteFile(file));
       }
       probes.clear();
-      assertTrue(selected.inputSplits(metaClient, false).isEmpty());
+      List<MergeOnReadInputSplit> bounded = selected.inputSplits(metaClient, false).getInputSplits();
+      assertEquals(1, bounded.size());
+      assertEquals(olderFile.getName(), new StoragePath(bounded.get(0).getBasePath().get()).getName());
       assertTrue(selected.inputSplits(metaClient, null, false).isEmpty());
       assertFalse(probes.isEmpty());
       assertTrue(probes.stream().allMatch(file -> file.getParent().getName().equals("par1")), probes::toString);
+    }
+  }
+
+  @Test
+  void testIncrementalLookupPreservesMultipleMorLogsForOneFileGroup() throws Exception {
+    String partition = "par1";
+    String fileId = "file-par1";
+    HoodieTableType tableType = HoodieTableType.MERGE_ON_READ;
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.TABLE_TYPE, tableType.name());
+    metaClient = HoodieTestUtils.init(basePath, tableType);
+    List<String> expectedNames = new ArrayList<>();
+    for (String instant : Arrays.asList("001", "002")) {
+      StoragePath log = new StoragePath(FileCreateUtils.createLogFile(metaClient, partition, instant, fileId, 1, 100));
+      new HoodiePartitionMetadata(metaClient.getStorage(), instant, metaClient.getBasePath(),
+          log.getParent(), Option.empty()).trySave(partition);
+      expectedNames.add(log.getName());
+      HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+      metadata.setOperationType(WriteOperationType.UPSERT);
+      addFileToCommit(metadata, partition, fileId, log);
+      writeFixtureCommit(tableType, instant, metadata);
+      metaClient.reloadActiveTimeline();
+    }
+    String firstCompletionTime = metaClient.getActiveTimeline().getCommitsTimeline()
+        .filterCompletedInstants().firstInstant().get().getCompletionTime();
+    conf.set(FlinkOptions.READ_START_COMMIT, firstCompletionTime);
+    IncrementalInputSplits selected = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE)
+        .partitionPruner(partitions -> Collections.singleton(partition))
+        .build();
+    for (IncrementalInputSplits.Result result :
+        Arrays.asList(selected.inputSplits(metaClient, false), selected.inputSplits(metaClient, null, false))) {
+      List<MergeOnReadInputSplit> splits = result.getInputSplits();
+      assertEquals(1, splits.size());
+      assertEquals(expectedNames.stream().sorted().collect(Collectors.toList()),
+          splits.get(0).getLogPaths().get().stream().map(path -> new StoragePath(path).getName())
+              .sorted().collect(Collectors.toList()));
+    }
+  }
+
+  private static void addFileToCommit(HoodieCommitMetadata metadata, String partition, String fileId, StoragePath file) {
+    HoodieWriteStat stat = new HoodieWriteStat();
+    stat.setFileId(fileId);
+    stat.setPartitionPath(partition);
+    stat.setPath(partition + "/" + file.getName());
+    stat.setFileSizeInBytes(100L);
+    metadata.addWriteStat(partition, stat);
+  }
+
+  private void writeFixtureCommit(HoodieTableType tableType, String instant, HoodieCommitMetadata metadata) throws Exception {
+    if (tableType == HoodieTableType.COPY_ON_WRITE) {
+      FileCreateUtils.createCommit(metaClient, metaClient.getCommitMetadataSerDe(), instant, Option.of(metadata));
+    } else {
+      FileCreateUtils.createDeltaCommit(metaClient, metaClient.getCommitMetadataSerDe(), instant, Option.empty(), metadata);
     }
   }
 
