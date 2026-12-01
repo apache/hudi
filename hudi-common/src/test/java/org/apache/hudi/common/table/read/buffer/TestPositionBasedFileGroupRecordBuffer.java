@@ -49,6 +49,7 @@ import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieKeyException;
@@ -158,6 +159,44 @@ class TestPositionBasedFileGroupRecordBuffer {
     buffer.processDataBlock(emptyBlock, Option.empty());
     assertEquals(HoodieFileGroupRecordBuffer.BufferType.KEY_BASED_MERGE, buffer.getBufferType());
     buffer.close();
+  }
+
+  /**
+   * A base record looks up the record map only at a position the log scan buffered, also when the log records
+   * spill to disk.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testBaseRecordsLookUpOnlyBufferedPositions(boolean spill) throws Exception {
+    List<ExternalSpillableMap<Serializable, BufferedRecord<IndexedRecord>>> recordMaps = new ArrayList<>();
+    HoodieReaderContext<IndexedRecord> context = readerContext(tableConfig(RecordMergeMode.COMMIT_TIME_ORDERING));
+    TypedProperties props = props(false, spill);
+    PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer = new PositionBasedFileGroupRecordBuffer<IndexedRecord>(
+        context, RecordMergeMode.COMMIT_TIME_ORDERING, Option.empty(), "001", props, Collections.emptyList(),
+        UpdateProcessor.create(new HoodieReadStats(), context, false, Option.empty(), props)) {
+      @Override
+      protected ExternalSpillableMap<Serializable, BufferedRecord<IndexedRecord>> initializeRecordsMap(String spillableMapBasePath) throws IOException {
+        ExternalSpillableMap<Serializable, BufferedRecord<IndexedRecord>> recordMap = spy(super.initializeRecordsMap(spillableMapBasePath));
+        recordMaps.add(recordMap);
+        return recordMap;
+      }
+    };
+    // k1 and k3 updated and k4 deleted by position; k0 and k2 have no log record
+    buffer.processDataBlock(dataBlock(Arrays.asList(1L, 3L), record("k1", 2), record("k3", 2)), Option.empty());
+    buffer.processDeleteBlock(deleteBlock(Collections.singletonList(4L), "k4"));
+    if (spill) {
+      assertEquals(3, recordMaps.get(0).getDiskBasedMapNumEntries());
+    }
+    assertEquals(Arrays.asList("k0:1", "k1:2", "k2:1", "k3:2"), mergeWithBase(buffer, 5));
+    ExternalSpillableMap<Serializable, BufferedRecord<IndexedRecord>> recordMap = recordMaps.get(0);
+    for (long position : new long[] {1L, 3L, 4L}) {
+      verify(recordMap).remove(position);
+    }
+    for (long position : new long[] {0L, 2L}) {
+      verify(recordMap, never()).remove(position);
+      verify(recordMap, never()).get(position);
+      verify(recordMap, never()).containsKey(position);
+    }
   }
 
   /**
