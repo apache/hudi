@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.hudi.command
 
-import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieWriterUtils, SparkAdapterSupport}
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, SparkAdapterSupport}
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.HoodieSchemaConversionUtils.{convertHoodieSchemaToStructType, convertStructTypeToHoodieSchema}
 import org.apache.hudi.HoodieSparkSqlWriter.CANONICALIZE_SCHEMA
@@ -43,7 +43,7 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.{attributeEquals, Matc
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, Coalesce, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, Cast, Coalesce, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
@@ -57,12 +57,13 @@ import org.apache.spark.sql.hudi.command.PartialAssignmentMode.PartialAssignment
 import org.apache.spark.sql.hudi.command.exception.HoodieAnalysisException
 import org.apache.spark.sql.hudi.command.payload.ExpressionPayload
 import org.apache.spark.sql.hudi.command.payload.ExpressionPayload._
-import org.apache.spark.sql.types.{BooleanType, StructField, StructType}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, IntegerType, LongType, ShortType, StructField, StructType}
 
 import java.util.Base64
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable.ListMap
+import scala.collection.mutable
 import scala.util.Try
 
 /**
@@ -118,6 +119,10 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   with PredicateHelper {
 
   private var sparkSession: SparkSession = _
+
+  // The id each range checked source key column is projected under, kept across derivations of the input plan.
+  // It is a new id, since Spark rejects an alias that reuses the id of an attribute and would drop the projection.
+  private val rangeCheckedKeyIds = mutable.Map.empty[ExprId, ExprId]
 
   /**
    * The target table schema without hoodie meta fields.
@@ -295,13 +300,16 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     // In the latter case, there are further restrictions: since cast will be dropped on the
     // target table side (since we're gonna be matching against primary-key column as is) expression
     // on the opposite side of the comparison should be cast-able to the primary-key column's data-type
-    // t/h "up-cast" (ie w/o any loss in precision)
+    // t/h "up-cast" (ie w/o any loss in precision), or be of another integral type, cast so that a
+    // value out of the range of the column's type fails the statement
     cleanedConditions.collect {
       case EqualTo(CoercedAttributeReference(attr), expr) if targetAttrs.exists(f => attributeEquals(f, attr)) =>
         if (exprUtils.canUpCast(expr.dataType, attr.dataType)) {
           // NOTE: It's critical we reference output attribute here and not the one from condition
           val targetAttr = targetAttrs.find(f => attributeEquals(f, attr)).get
           targetAttr -> castIfNeeded(expr, attr.dataType)
+        } else if (isIntegralCast(expr.dataType, attr.dataType)) {
+          targetAttrs.find(f => attributeEquals(f, attr)).get -> Cast(expr, attr.dataType, ansiEnabled = true)
         } else {
           throw new HoodieAnalysisException(s"Invalid MERGE INTO matching condition: ${expr.sql}: "
             + s"can't cast ${expr.sql} (of ${expr.dataType}) to ${attr.dataType}")
@@ -312,6 +320,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
           // NOTE: It's critical we reference output attribute here and not the one from condition
           val targetAttr = targetAttrs.find(f => attributeEquals(f, attr)).get
           targetAttr -> castIfNeeded(expr, attr.dataType)
+        } else if (isIntegralCast(expr.dataType, attr.dataType)) {
+          targetAttrs.find(f => attributeEquals(f, attr)).get -> Cast(expr, attr.dataType, ansiEnabled = true)
         } else {
           throw new HoodieAnalysisException(s"Invalid MERGE INTO matching condition: ${expr.sql}: "
             + s"can't cast ${expr.sql} (of ${expr.dataType}) to ${attr.dataType}")
@@ -605,6 +615,23 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
           else acc :+ association
         }
 
+    // The record key is rendered from the source column named after a record key field when there is one,
+    // so that column, or a source alias of it, has to be the one the merge condition matches the field on
+    if (hasPrimaryKey()) {
+      recordKeyAttributeToConditionExpression
+        .filter { case (keyAttr, _) => hoodieCatalogTable.primaryKeys.exists(resolver(_, keyAttr.name)) }
+        .foreach { case (keyAttr, expr) =>
+          inputPlanAttributes.find(attr => resolver(attr.name, keyAttr.name)).foreach { sourceAttr =>
+            stripCasts(expr) match {
+              case attr: Attribute if attr.exprId == sourceAttr.exprId || isSourceAliasOf(attr, sourceAttr) =>
+              case matchedOn =>
+                throw new HoodieAnalysisException(s"Invalid MERGE INTO matching condition: the record key field " +
+                  s"'${keyAttr.name}' is matched on ${matchedOn.sql}, while the source column '${sourceAttr.name}' supplies the record key")
+            }
+          }
+        }
+    }
+
     val (existingAttributesMap, missingAttributesMap) = requiredAttributesMap.partition {
       case (keyAttr, _) => inputPlanAttributes.exists(attr => resolver(keyAttr.name, attr.name))
     }
@@ -632,8 +659,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       existingAttributes.find(keyAttr => resolver(keyAttr.name, attr.name)) match {
         // To align the casing we just rename the attribute to match that one of the
         // target table
-        case Some(keyAttr) => attr.withName(keyAttr.name)
-        case _ => attr
+        case Some(keyAttr) => withRecordKeyRangeCheck(attr.withName(keyAttr.name))
+        case _ => withRecordKeyRangeCheck(attr)
       }
     }
 
@@ -797,6 +824,42 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       case (attr, ordinal) if attr.name == MergeIntoKeyGenerator.MOVED_RECORD_FIELD =>
         MovedRecordClauses(BoundReference(ordinal, attr.dataType, attr.nullable))
     }
+
+  /**
+   * Whether the source projects `attr` as an alias of `column`, as in `select id, id as sid`, so that both
+   * carry the same value.
+   */
+  private def isSourceAliasOf(attr: Attribute, column: Attribute): Boolean = mergeInto.sourceTable.find {
+    case Project(projectList, _) => projectList.exists {
+      case alias @ Alias(child: Attribute, _) => alias.exprId == attr.exprId && child.exprId == column.exprId
+      case _ => false
+    }
+    case _ => false
+  }.isDefined
+
+  /**
+   * A source column of a wider integral type than its record key field renders the record key from its
+   * own value. A value the record key field cannot hold must fail the statement rather than be written
+   * under a record key that differs from the stored value, so the column is projected through an ANSI cast
+   * to the key type and back, which fails on such a value. It is a projection rather than a filter so that
+   * it is not pushed below a join in the source, onto rows the join drops. This covers every record key
+   * field. The alias gets a new expression id because one that reused the source attribute's would make
+   * the projection's output identical to its child's, so the optimizer would remove it as a no-op.
+   */
+  private def withRecordKeyRangeCheck(attr: Attribute): NamedExpression = {
+    val resolver = sparkSession.sessionState.analyzer.resolver
+    val keyAttrOpt = if (!hasPrimaryKey()) {
+      None
+    } else {
+      hoodieCatalogTable.primaryKeys.find(keyField => resolver(attr.name, keyField))
+        .flatMap(keyField => mergeInto.targetTable.output.find(keyAttr => resolver(keyAttr.name, keyField)))
+        .filter(keyAttr => isWiderIntegralType(attr.dataType, keyAttr.dataType))
+    }
+    keyAttrOpt.map { keyAttr =>
+      Alias(Cast(Cast(attr, keyAttr.dataType, ansiEnabled = true), attr.dataType), attr.name)(
+        exprId = rangeCheckedKeyIds.getOrElseUpdate(attr.exprId, NamedExpression.newExprId), qualifier = attr.qualifier)
+    }.getOrElse(attr)
+  }
 
   /**
    * Execute the update and delete action. All the matched and not-matched actions will
@@ -1245,8 +1308,11 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     //       check its corresponding java-doc for more details) we have to get up-to-date list
     //       of its output attributes
     val joinedExpectedOutputAttributes = joinedExpectedOutput(props)
+    val rangeCheckedExpr = expr.transform {
+      case attr: AttributeReference if rangeCheckedKeyIds.contains(attr.exprId) => attr.withExprId(rangeCheckedKeyIds(attr.exprId))
+    }
 
-    bindReference(expr, joinedExpectedOutputAttributes, allowFailures = false)
+    bindReference(rangeCheckedExpr, joinedExpectedOutputAttributes, allowFailures = false)
   }
 
   /**
@@ -1550,7 +1616,9 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
           "primary key",
           assignments).toArray
       primaryAttributeAssociatedExpression.foreach { case (attr, expr) =>
-        validateDataTypes(attr, expr, "Primary key")
+        if (!isIntegralCast(expr.dataType, attr.dataType)) {
+          validateDataTypes(attr, expr, "Primary key")
+        }
       }
       if (isEventTimeOrdering(props)) {
         try {
@@ -1667,6 +1735,11 @@ object MergeIntoHoodieTableCommand {
     case _ => expr
   }
 
+  private def stripCasts(expr: Expression): Expression = expr match {
+    case MatchCast(child, _, _, _) => stripCasts(child)
+    case _ => expr
+  }
+
   def toStructType(attrs: Seq[Attribute]): StructType =
     StructType(attrs.map(a => StructField(a.qualifiedName.replace('.', '_'), a.dataType, a.nullable, a.metadata)))
 
@@ -1756,6 +1829,27 @@ object MergeIntoHoodieTableCommand {
       case _ => false
     }
   }
+
+  private val integralTypeSizes: Map[DataType, Int] = Map(ByteType -> 1, ShortType -> 2, IntegerType -> 4, LongType -> 8)
+
+  /**
+   * Whether a source key of type `from` can supply a target key of type `to`: both are integral
+   * types, whose values are the same in either type and render the same record key. A wider source
+   * key is cast to the key type with an ANSI cast, so that a value the key column cannot hold fails
+   * the statement; it needs Spark 3.5 or later, whose resolution of the assignments also casts an
+   * inserted value with an ANSI cast.
+   */
+  def isIntegralCast(from: DataType, to: DataType): Boolean =
+    (integralTypeSizes.get(from), integralTypeSizes.get(to)) match {
+      case (Some(fromSize), Some(toSize)) => fromSize <= toSize || HoodieSparkUtils.gteqSpark3_5
+      case _ => false
+    }
+
+  private def isWiderIntegralType(from: DataType, to: DataType): Boolean =
+    (integralTypeSizes.get(from), integralTypeSizes.get(to)) match {
+      case (Some(fromSize), Some(toSize)) => fromSize > toSize
+      case _ => false
+    }
 
   def validateDataTypes(attr: Attribute, expr: Expression, columnType: String): Unit = {
     if (attr.dataType != expr.dataType) {
