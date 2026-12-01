@@ -20,6 +20,7 @@ package org.apache.hudi.io;
 
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.FormatMetaColumn;
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
@@ -54,6 +55,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.marker.WriteMarkers;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
+import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -104,6 +106,8 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
    */
   protected final boolean isSecondaryIndexStatsStreamingWritesEnabled;
   protected List<HoodieIndexDefinition> secondaryIndexDefns = Collections.emptyList();
+  // The write config with the table format of the table, see getFileWriterConfig
+  private HoodieConfig fileWriterConfig;
 
   @Getter(AccessLevel.PROTECTED)
   private boolean closed = false;
@@ -199,6 +203,16 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
 
     return new StoragePath(path,
         FSUtils.makeBaseFileName(instantTime, writeToken, fileId, hoodieTable.getBaseFileExtension()));
+  }
+
+  /**
+   * Returns the config of the file writers of the handle, see {@link CommonClientUtils#getFileWriterConfig}.
+   */
+  protected HoodieConfig getFileWriterConfig() {
+    if (fileWriterConfig == null) {
+      fileWriterConfig = CommonClientUtils.getFileWriterConfig(config, hoodieTable.getMetaClient().getTableConfig());
+    }
+    return fileWriterConfig;
   }
 
   /**
