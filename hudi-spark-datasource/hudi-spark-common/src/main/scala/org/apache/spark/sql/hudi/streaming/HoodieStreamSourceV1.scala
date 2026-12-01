@@ -19,13 +19,12 @@
 
 package org.apache.spark.sql.hudi.streaming
 
-import org.apache.hudi.{DataSourceReadOptions, HoodieCopyOnWriteCDCHadoopFsRelationFactory, HoodieCopyOnWriteIncrementalHadoopFsRelationFactoryV1, HoodieMergeOnReadCDCHadoopFsRelationFactory, HoodieMergeOnReadIncrementalHadoopFsRelationFactoryV1, HoodieSchemaConversionUtils, HoodieSparkUtils, IncrementalRelationV1, MergeOnReadIncrementalRelationV1, SparkAdapterSupport}
+import org.apache.hudi.{DataSourceOptionsHelper, DataSourceReadOptions, HoodieCopyOnWriteCDCHadoopFsRelationFactory, HoodieCopyOnWriteIncrementalHadoopFsRelationFactoryV1, HoodieMergeOnReadCDCHadoopFsRelationFactory, HoodieMergeOnReadIncrementalHadoopFsRelationFactoryV1, HoodieSchemaConversionUtils, HoodieSparkUtils, IncrementalRelationV1, MergeOnReadIncrementalRelationV1, SparkAdapterSupport}
 import org.apache.hudi.DataSourceReadOptions.INCREMENTAL_READ_HANDLE_HOLLOW_COMMIT
 import org.apache.hudi.cdc.HoodieCDCFileIndex
 import org.apache.hudi.common.config.HoodieReaderConfig
 import org.apache.hudi.common.model.HoodieTableType
 import org.apache.hudi.common.table.{HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
-import org.apache.hudi.common.table.checkpoint.{CheckpointUtils, StreamerCheckpointV1}
 import org.apache.hudi.common.table.timeline.TimelineUtils.{handleHollowCommitIfNeeded, HollowCommitHandling}
 import org.apache.hudi.common.table.timeline.TimelineUtils.HollowCommitHandling._
 import org.apache.hudi.util.SparkConfigUtils
@@ -34,7 +33,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.execution.streaming.{Offset, Source}
+import org.apache.spark.sql.execution.streaming.Offset
 import org.apache.spark.sql.hudi.streaming.HoodieSourceOffset.INIT_OFFSET
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
@@ -53,11 +52,15 @@ class HoodieStreamSourceV1(sqlContext: SQLContext,
                            parameters: Map[String, String],
                            offsetRangeLimit: HoodieOffsetRangeLimit,
                            writeTableVersion: HoodieTableVersion)
-  extends Source with Logging with Serializable with SparkAdapterSupport {
+  extends HoodieSourceAdmissionControl with Logging with Serializable with SparkAdapterSupport {
 
   private lazy val enableFileGroupReader = SparkConfigUtils
     .getStringWithAltKeys(parameters, HoodieReaderConfig.FILE_GROUP_READER_ENABLED).toBoolean
 
+
+  // Capture flow-scoped SQLConf once; explicit reader options take precedence.
+  private val recoveryStrategy = HoodieStreamingSourceSafety.strategy(
+    DataSourceOptionsHelper.collectHoodieAndSparkHoodieConfs(sqlContext, parameters))
 
   private lazy val tableType = metaClient.getTableType
 
@@ -97,6 +100,20 @@ class HoodieStreamSourceV1(sqlContext: SQLContext,
     }
   }
 
+  override protected val admissionParameters: Map[String, String] =
+    DataSourceOptionsHelper.collectHoodieAndSparkHoodieConfs(sqlContext, parameters)
+
+  override protected def admissionInitialOffset: HoodieSourceOffset = initialOffsets
+
+  override protected def completedWriteOffsets(start: String): Seq[String] = {
+    metaClient.reloadActiveTimeline()
+    val byCompletionTime = hollowCommitHandlingMode == USE_TRANSITION_TIME
+    val timeline = handleHollowCommitIfNeeded(
+      HoodieSourceAdmissionControl.readTimeline(metaClient, parameters, start, byCompletionTime),
+      metaClient, hollowCommitHandlingMode)
+    HoodieSourceAdmissionControl.commitOffsets(timeline, byCompletionTime)
+  }
+
   override def schema: StructType = {
     if (isCDCQuery) {
       HoodieCDCFileIndex.FULL_CDC_SPARK_SCHEMA
@@ -108,10 +125,12 @@ class HoodieStreamSourceV1(sqlContext: SQLContext,
     }
   }
 
+  private var legacyEnd: Option[HoodieSourceOffset] = None
+
   private def getLatestOffset: Option[HoodieSourceOffset] = {
     metaClient.reloadActiveTimeline()
     val filteredTimeline = handleHollowCommitIfNeeded(
-      metaClient.getActiveTimeline.filterCompletedInstants(), metaClient, hollowCommitHandlingMode)
+      metaClient.getActiveTimeline.getWriteTimeline.filterCompletedInstants(), metaClient, hollowCommitHandlingMode)
     filteredTimeline match {
       case activeInstants if !activeInstants.empty() =>
         val timestamp = if (hollowCommitHandlingMode == USE_TRANSITION_TIME) {
@@ -130,69 +149,80 @@ class HoodieStreamSourceV1(sqlContext: SQLContext,
    * @return
    */
   override def getOffset: Option[Offset] = {
-    getLatestOffset
+    val latest = getLatestOffset
+    legacyEnd.filter(old => latest.forall(_.offsetCommitTime <= old.offsetCommitTime)).orElse(latest)
   }
 
   override def getBatch(start: Option[Offset], end: Offset): DataFrame = {
-    var startOffset = start.map(HoodieSourceOffset(_))
-      .getOrElse(initialOffsets)
-    var endOffset = HoodieSourceOffset(end)
+    legacyEnd = HoodieStreamingSourceSafety.legacyOffset(metaClient, HoodieSourceOffset(end),
+      completionTime = hollowCommitHandlingMode == USE_TRANSITION_TIME)
+    val batchStart = start.map(HoodieSourceOffset(_)).getOrElse(initialOffsets)
+    if (isCDCQuery) buildBatch(start, end, batchStart) else {
+      HoodieStreamingSourceSafety.deferRejection(sqlContext, schema) { buildBatch(start, end, batchStart) }
+    }
+  }
 
-    // We update the offsets here since until this point the latest offsets have been
-    // calculated no matter if it is in the expected version.
-    // We translate them here, then the rest logic should be intact.
-    startOffset = HoodieSourceOffset(translateCheckpoint(startOffset.offsetCommitTime))
-    endOffset = HoodieSourceOffset(translateCheckpoint(endOffset.offsetCommitTime))
+  private def buildBatch(start: Option[Offset], end: Offset, batchStart: HoodieSourceOffset): DataFrame = {
+    val startOffset = batchStart
+    val endOffset = HoodieSourceOffset(end)
 
-    if (startOffset == endOffset) {
-      sparkAdapter.internalCreateDataFrame(sqlContext.sparkSession,
-        sqlContext.sparkContext.emptyRDD[InternalRow].setName("empty"), schema, isStreaming = true)
-    } else {
-      if (isCDCQuery) {
-        val cdcOptions = Map(
-          DataSourceReadOptions.START_COMMIT.key()-> startCommitTime(startOffset),
-          DataSourceReadOptions.END_COMMIT.key() -> endOffset.offsetCommitTime
-        )
-        val relation = if (tableType == HoodieTableType.COPY_ON_WRITE) {
-          new HoodieCopyOnWriteCDCHadoopFsRelationFactory(
-            sqlContext, metaClient, parameters ++ cdcOptions, schemaOption, isBootstrappedTable).build()
-        } else {
-          new HoodieMergeOnReadCDCHadoopFsRelationFactory(
-            sqlContext, metaClient, parameters ++ cdcOptions, schemaOption, isBootstrappedTable).build()
-        }
-        sparkAdapter.createStreamingDataFrame(sqlContext, relation, HoodieCDCFileIndex.FULL_CDC_SPARK_SCHEMA)
+    val recovery = if (isCDCQuery) None else HoodieStreamingSourceSafety.recover(
+      sqlContext, metaClient, schema, parameters, recoveryStrategy, startOffset.offsetCommitTime,
+      endOffset.offsetCommitTime, completionTime = hollowCommitHandlingMode == USE_TRANSITION_TIME, resumed = start.isDefined)
+    recovery.getOrElse {
+      // Keep V1 boundaries in the reader time domain, including capped recovery batches.
+      if (startOffset == endOffset) {
+        sparkAdapter.internalCreateDataFrame(sqlContext.sparkSession,
+          sqlContext.sparkContext.emptyRDD[InternalRow].setName("empty"), schema, isStreaming = true)
       } else {
-        // Consume the data between (startCommitTime, endCommitTime]
-        val incParams = parameters ++ Map(
-          DataSourceReadOptions.QUERY_TYPE.key -> DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL,
-          DataSourceReadOptions.START_COMMIT.key -> startCommitTime(startOffset),
-          DataSourceReadOptions.END_COMMIT.key -> endOffset.offsetCommitTime,
-          INCREMENTAL_READ_HANDLE_HOLLOW_COMMIT.key -> hollowCommitHandlingMode.name
-        )
-        if (enableFileGroupReader) {
+        if (isCDCQuery) {
+          val cdcOptions = Map(
+            DataSourceReadOptions.START_COMMIT.key()-> startCommitTime(startOffset),
+            DataSourceReadOptions.END_COMMIT.key() -> endOffset.offsetCommitTime
+          )
           val relation = if (tableType == HoodieTableType.COPY_ON_WRITE) {
-            new HoodieCopyOnWriteIncrementalHadoopFsRelationFactoryV1(sqlContext, metaClient, incParams, Option(schema), isBootstrappedTable)
-              .build()
+            new HoodieCopyOnWriteCDCHadoopFsRelationFactory(
+              sqlContext, metaClient, parameters ++ cdcOptions, schemaOption, isBootstrappedTable).build()
           } else {
-            new HoodieMergeOnReadIncrementalHadoopFsRelationFactoryV1(sqlContext, metaClient, incParams, Option(schema), isBootstrappedTable)
-              .build()
+            new HoodieMergeOnReadCDCHadoopFsRelationFactory(
+              sqlContext, metaClient, parameters ++ cdcOptions, schemaOption, isBootstrappedTable).build()
           }
-          sparkAdapter.createStreamingDataFrame(sqlContext, relation, schema)
+          sparkAdapter.createStreamingDataFrame(sqlContext, relation, HoodieCDCFileIndex.FULL_CDC_SPARK_SCHEMA)
         } else {
-          val requiredColumns = schema.fields.map(_.name)
-          val rdd = tableType match {
-            case HoodieTableType.COPY_ON_WRITE =>
-              val serDe = HoodieSparkUtils.getCatalystRowSerDe(schema)
-              new IncrementalRelationV1(sqlContext, incParams, Some(schema), metaClient)
-                .buildScan(requiredColumns)
-                .map(serDe.serializeRow)
-            case HoodieTableType.MERGE_ON_READ =>
-              new MergeOnReadIncrementalRelationV1(sqlContext, incParams, metaClient, Some(schema))
-                .buildScan(requiredColumns, Array.empty[Filter])
-                .asInstanceOf[RDD[InternalRow]]
-            case _ => throw new IllegalArgumentException(s"UnSupport tableType: $tableType")
+          // Consume the data between (startCommitTime, endCommitTime]
+          val fallbackOptions = if (startOffset == INIT_OFFSET) Map.empty[String, String] else Map(
+            DataSourceReadOptions.INCREMENTAL_FALLBACK_TO_FULL_TABLE_SCAN.key() -> "false")
+          val incParams = parameters ++ fallbackOptions ++ Map(
+            DataSourceReadOptions.QUERY_TYPE.key -> DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL,
+            DataSourceReadOptions.START_COMMIT.key -> startCommitTime(startOffset),
+            DataSourceReadOptions.END_COMMIT.key -> endOffset.offsetCommitTime,
+            INCREMENTAL_READ_HANDLE_HOLLOW_COMMIT.key -> hollowCommitHandlingMode.name
+          )
+          if (enableFileGroupReader) {
+            val relation = if (tableType == HoodieTableType.COPY_ON_WRITE) {
+              new HoodieCopyOnWriteIncrementalHadoopFsRelationFactoryV1(sqlContext, metaClient, incParams, Option(schema), isBootstrappedTable)
+                .build()
+            } else {
+              new HoodieMergeOnReadIncrementalHadoopFsRelationFactoryV1(sqlContext, metaClient, incParams, Option(schema), isBootstrappedTable)
+                .build()
+            }
+            sparkAdapter.createStreamingDataFrame(sqlContext, relation, schema)
+          } else {
+            val requiredColumns = schema.fields.map(_.name)
+            val rdd = tableType match {
+              case HoodieTableType.COPY_ON_WRITE =>
+                val serDe = HoodieSparkUtils.getCatalystRowSerDe(schema)
+                new IncrementalRelationV1(sqlContext, incParams, Some(schema), metaClient)
+                  .buildScan(requiredColumns)
+                  .map(serDe.serializeRow)
+              case HoodieTableType.MERGE_ON_READ =>
+                new MergeOnReadIncrementalRelationV1(sqlContext, incParams, metaClient, Some(schema))
+                  .buildScan(requiredColumns, Array.empty[Filter])
+                  .asInstanceOf[RDD[InternalRow]]
+              case _ => throw new IllegalArgumentException(s"UnSupport tableType: $tableType")
+            }
+            sparkAdapter.internalCreateDataFrame(sqlContext.sparkSession,rdd, schema, isStreaming = true)
           }
-          sparkAdapter.internalCreateDataFrame(sqlContext.sparkSession,rdd, schema, isStreaming = true)
         }
       }
     }
@@ -204,15 +234,6 @@ class HoodieStreamSourceV1(sqlContext: SQLContext,
       case HoodieSourceOffset(commitTime) =>
         commitTime
       case _=> throw new IllegalStateException("UnKnow offset type.")
-    }
-  }
-
-  private def translateCheckpoint(commitTime: String): String = {
-    if (writeTableVersion.greaterThanOrEquals(HoodieTableVersion.EIGHT)) {
-      CheckpointUtils.convertToCheckpointV2ForCommitTime(
-        new StreamerCheckpointV1(commitTime), metaClient, hollowCommitHandlingMode).getCheckpointKey
-    } else {
-      commitTime
     }
   }
 

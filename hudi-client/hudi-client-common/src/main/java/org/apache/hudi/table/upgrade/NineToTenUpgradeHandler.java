@@ -25,6 +25,7 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -51,8 +52,13 @@ public class NineToTenUpgradeHandler implements UpgradeHandler {
         upgradeDowngradeHelper.getTable(config, context).getMetaClient().getTableConfig();
     // Resolves from the legacy boolean for a version 9 table, since the mode property is absent.
     MetaFieldsMode metaFieldsMode = tableConfig.getMetaFieldsMode();
-    Map<ConfigProperty, String> propertiesToUpdate = Collections.singletonMap(
-        HoodieTableConfig.META_FIELDS_MODE, metaFieldsMode.name());
+    Map<ConfigProperty, String> propertiesToUpdate = new HashMap<>();
+    propertiesToUpdate.put(HoodieTableConfig.META_FIELDS_MODE, metaFieldsMode.name());
+    if (tableConfig.isTablePartitioned() && !tableConfig.contains(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)) {
+      // A writer below version 10 truncates a TIMESTAMP partition value to whole seconds. Recording that layout
+      // keeps the upgraded table from ever taking the default of a table created at version 10.
+      propertiesToUpdate.put(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS, "false");
+    }
     return new UpgradeDowngrade.TableConfigChangeSet(propertiesToUpdate,
         Collections.singleton(HoodieTableConfig.POPULATE_META_FIELDS));
   }

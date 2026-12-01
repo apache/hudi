@@ -74,6 +74,32 @@ class TestNineToTenUpgradeHandler {
         changeSet.propertiesToUpdate().get(HoodieTableConfig.META_FIELDS_MODE));
   }
 
+  @ParameterizedTest
+  @CsvSource({
+      // partitioned, recorded, expected
+      "true,  false, false",
+      // a recorded value, kept by an earlier downgrade, stays
+      "true,  true,  ",
+      "false, false, ",
+  })
+  void upgradeRecordsThatTimestampPartitionPathsAreTruncated(boolean partitioned, boolean recorded, String expected) {
+    // A writer below version 10 truncates a TIMESTAMP partition value to whole seconds, and the upgraded table has to
+    // keep doing so: without a recorded value, initializing the table again would take a new table's default.
+    HoodieTable table = mock(HoodieTable.class, RETURNS_DEEP_STUBS);
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getMetaFieldsMode()).thenReturn(MetaFieldsMode.ALL);
+    when(tableConfig.isTablePartitioned()).thenReturn(partitioned);
+    when(tableConfig.contains(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)).thenReturn(recorded);
+    when(table.getMetaClient().getTableConfig()).thenReturn(tableConfig);
+    SupportsUpgradeDowngrade helper = mock(SupportsUpgradeDowngrade.class);
+    when(helper.getTable(any(HoodieWriteConfig.class), any(HoodieEngineContext.class))).thenReturn(table);
+
+    UpgradeDowngrade.TableConfigChangeSet changeSet = new NineToTenUpgradeHandler().upgrade(
+        mock(HoodieWriteConfig.class), mock(HoodieEngineContext.class), "001", helper);
+
+    assertEquals(expected, changeSet.propertiesToUpdate().get(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS));
+  }
+
   @Test
   void upgradeRemovesTheLegacyBoolean() {
     UpgradeDowngrade.TableConfigChangeSet changeSet = new NineToTenUpgradeHandler().upgrade(
