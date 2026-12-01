@@ -82,8 +82,8 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
 
       LogicalRelation(relation, table)
 
-    // Any other catalog table: leave the time travel to Spark
-    case TimeTravelRelation(CatalogTableRelation(), timestamp, version, parsedRelation) =>
+    // Any other catalog table, or a name only the time travel resolves: leave the time travel to Spark
+    case TimeTravelRelation(CatalogTableRelation() | _: UnresolvedRelation, timestamp, version, parsedRelation) =>
       RelationTimeTravel(parsedRelation, timestamp, version)
 
     case HoodieQuery(args) =>

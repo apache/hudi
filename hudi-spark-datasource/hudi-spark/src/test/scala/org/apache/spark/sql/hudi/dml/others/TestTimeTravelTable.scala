@@ -471,28 +471,39 @@ class TestTimeTravelTable extends HoodieSparkSqlTestBase {
       "spark.sql.session.timeZone" -> "UTC") {
       val name = generateTableName
       val table = s"time_travel_cat.ns.$name"
-      spark.sql("create namespace if not exists time_travel_cat.ns")
-      Seq("" -> 1, "v1" -> 2, "1000000" -> 3).foreach { case (suffix, id) =>
-        spark.sql(s"create table $table$suffix (id int) using parquet")
-        spark.sql(s"insert into $table$suffix values ($id)")
-      }
-
-      checkAnswer(s"select * from $table")(Seq(1))
-      checkAnswer(s"select * from $table VERSION AS OF 'v1'")(Seq(2))
-      checkAnswer(s"select * from $table TIMESTAMP AS OF '1970-01-01 00:00:01'")(Seq(3))
-      checkAnswer(
-        s"""with c as (select * from $table VERSION AS OF 'v1')
-           |select c.id from c join $table TIMESTAMP AS OF '1970-01-01 00:00:01' t on c.id + 1 = t.id
-           |""".stripMargin)(Seq(2))
-
-      // A CTE named like a table in the current namespace must not read that table's version
-      spark.sql("use time_travel_cat.ns")
+      val versionOnlyTable = s"time_travel_cat.ns.$generateTableName"
+      val tables = Seq("", "v1", "1000000").map(table + _) :+ s"${versionOnlyTable}v1"
       try {
-        intercept[AnalysisException] {
-          spark.sql(s"with $name as (select 9 as id) select * from $name VERSION AS OF 'v1'").collect()
+        spark.sql("create namespace if not exists time_travel_cat.ns")
+        Seq("" -> 1, "v1" -> 2, "1000000" -> 3).foreach { case (suffix, id) =>
+          spark.sql(s"create table $table$suffix (id int) using parquet")
+          spark.sql(s"insert into $table$suffix values ($id)")
+        }
+        spark.sql(s"create table ${versionOnlyTable}v1 (id int) using parquet")
+        spark.sql(s"insert into ${versionOnlyTable}v1 values (4)")
+
+        checkAnswer(s"select * from $table")(Seq(1))
+        checkAnswer(s"select * from $table VERSION AS OF 'v1'")(Seq(2))
+        checkAnswer(s"select * from $table TIMESTAMP AS OF '1970-01-01 00:00:01'")(Seq(3))
+        checkAnswer(
+          s"""with c as (select * from $table VERSION AS OF 'v1')
+             |select c.id from c join $table TIMESTAMP AS OF '1970-01-01 00:00:01' t on c.id + 1 = t.id
+             |""".stripMargin)(Seq(2))
+        // A version of a table with no current version
+        checkAnswer(s"select * from $versionOnlyTable VERSION AS OF 'v1'")(Seq(4))
+
+        // A CTE named like a table in the current namespace must not read that table's version
+        spark.sql("use time_travel_cat.ns")
+        try {
+          intercept[AnalysisException] {
+            spark.sql(s"with $name as (select 9 as id) select * from $name VERSION AS OF 'v1'").collect()
+          }
+        } finally {
+          spark.sql("use spark_catalog.default")
         }
       } finally {
-        spark.sql("use spark_catalog.default")
+        tables.foreach(t => spark.sql(s"drop table if exists $t"))
+        spark.sql("drop namespace if exists time_travel_cat.ns")
       }
     }
   }
