@@ -190,6 +190,53 @@ class TestMergeIntoTableWithNonRecordKeyField extends HoodieSparkSqlTestBase wit
     }
   }
 
+  test("Test MergeInto on a table with a nested record key takes the key from the source") {
+    // None leaves the optimized writes config unset, so it takes its default
+    Seq(None, Some("true"), Some("false")).foreach { sparkSqlOptimizedWrites =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  price double,
+             |  ts long,
+             |  nested struct<rk:string, tag:string>
+             |) using hudi
+             | location '${tmp.getCanonicalPath}'
+             | tblproperties (
+             |  primaryKey ='nested.rk',
+             |  preCombineField = 'ts'
+             | )
+       """.stripMargin)
+        spark.sql(
+          s"""insert into $tableName values
+             |(1, 'a1', 10, 1000, named_struct('rk', 'k1', 'tag', 't1')),
+             |(2, 'a2', 20, 1000, named_struct('rk', 'k2', 'tag', 't2'))
+             |""".stripMargin)
+
+        withSQLConf(sparkSqlOptimizedWrites.map(SPARK_SQL_OPTIMIZED_WRITES.key() -> _).toSeq: _*) {
+          // The ON condition cannot name nested.rk, so the record key of each source row is used.
+          // An update or insert clause cannot resolve a nested record key, so the merge only deletes.
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (
+               |  select 1001L as ts, named_struct('rk', 'k1', 'tag', 't1') as nested
+               |  union all
+               |  select 1001L as ts, named_struct('rk', 'k3', 'tag', 't3') as nested
+               |) s
+               |on t.nested = s.nested
+               |when matched then delete
+               |""".stripMargin)
+        }
+        checkAnswer(s"select _hoodie_record_key, id, name, price, ts from $tableName order by id")(
+          Seq("k2", 2, "a2", 20.0, 1000))
+      }
+    }
+  }
+
   test("Test pkless complex merge cond") {
     withRecordType()(withTempDir { tmp =>
       withSQLConf("hoodie.payload.combined.schema.validate" -> "true",
