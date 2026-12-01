@@ -692,8 +692,10 @@ public class HoodieIndexUtils {
    * record, both at the location and row position the index tagged, and a record none of them accepts is dropped.
    * A record whose location holds no live record with its key, as a deleted copy in a base file or the bucket of a
    * bucket index can get it tagged, is replaced with what its not-matched clauses make of it at the same location,
-   * and dropped when none of them accepts it or the write does not order records by commit time. The records of any
-   * other write are returned as they are.
+   * and dropped when none of them accepts it or the insert could lose to the deleted copy: unless the write orders
+   * records by commit time, or by event time without an ordering field and without a partial update mode of the table,
+   * where every record has the same ordering value and the newer one wins. The records of any other write are returned
+   * as they are.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeLocatedExpressionPayloadRecords(HoodieData<HoodieRecord<R>> taggedRecords,
                                                                                      HoodieWriteConfig config,
@@ -710,6 +712,10 @@ public class HoodieIndexUtils {
     TypedProperties notMatchedProps = TypedProperties.copy(config.getProps());
     notMatchedProps.setProperty(HoodiePayloadProps.PAYLOAD_IS_UPDATE_RECORD_FOR_MOR, "false");
     HoodieData<HoodieRecord<R>> locatedRecords = taggedRecords.filter(HoodieIndexUtils::isLocatedExpressionPayloadRecord);
+    boolean insertsAtLocation = config.getRecordMergeMode() == RecordMergeMode.COMMIT_TIME_ORDERING
+        || (config.getRecordMergeMode() == RecordMergeMode.EVENT_TIME_ORDERING
+        && getOrderingFieldNames(RecordMergeMode.EVENT_TIME_ORDERING, hoodieTable.getMetaClient()).isEmpty()
+        && !hoodieTable.getMetaClient().getTableConfig().getPartialUpdateMode().isPresent());
     HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys = locatedRecords
         .mapToPair(record -> {
           Set<String> recordKeys = new HashSet<>();
@@ -721,16 +727,18 @@ public class HoodieIndexUtils {
           return left;
         }, parallelism)
         .map(entry -> Pair.of(entry.getLeft(), Option.of(entry.getRight())));
-    HoodieData<HoodieRecord<R>> resolvedRecords = locatedRecords.mapToPair(record -> Pair.of(fileGroupAndRecordKey(record), record))
+    // A key is one record per partition unless the index is global
+    boolean globalIndex = hoodieTable.getIndex().isGlobal();
+    HoodieData<HoodieRecord<R>> resolvedRecords = locatedRecords.mapToPair(record -> Pair.of(recordIdentity(record, globalIndex), record))
         .groupByKey()
         .leftOuterJoin(merger.getExistingRecords(locationsAndKeys, hoodieTable)
-            .mapToPair(record -> Pair.of(fileGroupAndRecordKey(record), record)).groupByKey())
+            .mapToPair(record -> Pair.of(recordIdentity(record, globalIndex), record)).groupByKey())
         .values()
-        .flatMap(entry -> pairWithExistingRecords(entry.getLeft(), entry.getRight()).iterator())
+        .flatMap(entry -> pairWithExistingRecordsOfKey(entry.getLeft(), entry.getRight()).iterator())
         .flatMap(entry -> {
           HoodieRecord<R> incoming = entry.getLeft();
           if (!entry.getRight().isPresent()) {
-            if (config.getRecordMergeMode() != RecordMergeMode.COMMIT_TIME_ORDERING) {
+            if (!insertsAtLocation) {
               // An insert at the location could lose to the deleted copy of the key the location holds
               return Collections.emptyIterator();
             }
@@ -750,6 +758,42 @@ public class HoodieIndexUtils {
           return Collections.singletonList(tagRecord(resolved, incoming.getCurrentLocation())).iterator();
         });
     return taggedRecords.filter(record -> !isLocatedExpressionPayloadRecord(record)).union(resolvedRecords);
+  }
+
+  /**
+   * Pairs the located records of one record key with the records the file groups they are located in hold for the key,
+   * file group by file group. A copy of the key that a merge-on-read log deleted is still located through its base
+   * file, and when another file group holds the key live, that copy is left out rather than taking the not-matched
+   * clauses of the statement, which would write the key a second time. A key that no file group holds live takes
+   * them once, in one of the file groups.
+   */
+  private static <R> List<Pair<HoodieRecord<R>, Option<HoodieRecord<R>>>> pairWithExistingRecordsOfKey(
+      Iterable<HoodieRecord<R>> locatedRecords, Option<Iterable<HoodieRecord<R>>> existingRecords) {
+    Map<Pair<String, String>, List<HoodieRecord<R>>> locatedByFileGroup = new HashMap<>();
+    locatedRecords.forEach(record -> locatedByFileGroup.computeIfAbsent(partitionPathAndFileId(record), k -> new ArrayList<>()).add(record));
+    Map<Pair<String, String>, List<HoodieRecord<R>>> existingByFileGroup = new HashMap<>();
+    if (existingRecords.isPresent()) {
+      existingRecords.get().forEach(record -> existingByFileGroup.computeIfAbsent(partitionPathAndFileId(record), k -> new ArrayList<>()).add(record));
+    }
+    if (existingByFileGroup.isEmpty()) {
+      // The file group is picked by its partition path and file ID, so a recomputation picks it again
+      return pairWithExistingRecords(locatedByFileGroup.get(Collections.min(locatedByFileGroup.keySet())), Option.empty());
+    }
+    List<Pair<HoodieRecord<R>, Option<HoodieRecord<R>>>> pairs = new ArrayList<>();
+    locatedByFileGroup.forEach((fileGroup, located) -> {
+      List<HoodieRecord<R>> existing = existingByFileGroup.get(fileGroup);
+      for (Pair<HoodieRecord<R>, Option<HoodieRecord<R>>> pair
+          : pairWithExistingRecords(located, existing == null ? Option.empty() : Option.<Iterable<HoodieRecord<R>>>of(existing))) {
+        if (pair.getRight().isPresent()) {
+          pairs.add(pair);
+        }
+      }
+    });
+    return pairs;
+  }
+
+  private static Object recordIdentity(HoodieRecord<?> record, boolean globalIndex) {
+    return globalIndex ? record.getRecordKey() : Pair.of(record.getPartitionPath(), record.getRecordKey());
   }
 
   /**
@@ -791,11 +835,6 @@ public class HoodieIndexUtils {
 
   private static Pair<String, String> partitionPathAndFileId(HoodieRecord<?> record) {
     return Pair.of(record.getPartitionPath(), record.getCurrentLocation().getFileId());
-  }
-
-  // The file IDs of the bucket index can repeat across partitions
-  private static Pair<Pair<String, String>, String> fileGroupAndRecordKey(HoodieRecord<?> record) {
-    return Pair.of(partitionPathAndFileId(record), record.getRecordKey());
   }
 
   /**

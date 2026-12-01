@@ -97,6 +97,10 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
         // perform index loop up to get existing location of records
         context.setJobStatus(this.getClass().getSimpleName(), "Tagging: " + table.getConfig().getTableName());
         taggedRecords = tag(dedupedRecords, context, table);
+        // Before the located records are merged, which in the update-as-delete-insert mode keeps one record per key
+        if (table.getConfig().isSparkSqlMergeIntoFailingOnDuplicateInserts()) {
+          taggedRecords = failOnDuplicateSqlMergeIntoInserts(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
+        }
         if (table.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ
             && table.getConfig().isSparkSqlMergeIntoReadingTarget()) {
           taggedRecords = mergeLocatedSqlMergeIntoRecords(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
@@ -139,6 +143,17 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
                                               HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
     throw new HoodieNotSupportedException(
         HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY + " is not supported by " + this.getClass().getName());
+  }
+
+  /**
+   * Fails a Spark SQL MERGE INTO when more than one record that the index does not locate and that a not-matched
+   * clause accepts has a record key. A record the index locates matches a record of the table, so no not-matched
+   * clause applies to it. See {@link HoodieWriteConfig#SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY}.
+   */
+  protected I failOnDuplicateSqlMergeIntoInserts(I taggedRecords, String instantTime, HoodieEngineContext context,
+                                                 HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
+    throw new HoodieNotSupportedException(
+        HoodieWriteConfig.SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY + " is not supported by " + this.getClass().getName());
   }
 
   private boolean shouldWriteUpdatesAsDeletesAndInserts(HoodieTable<T, I, K, O> table, WriteOperationType operationType) {

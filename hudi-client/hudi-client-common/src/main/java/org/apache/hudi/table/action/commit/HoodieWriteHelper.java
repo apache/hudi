@@ -36,6 +36,7 @@ import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieDuplicateKeyException;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.table.HoodieTable;
@@ -48,6 +49,9 @@ import java.util.Collections;
 
 public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<HoodieRecord<T>>,
     HoodieData<HoodieKey>, HoodieData<WriteStatus>, R> {
+
+  private static final String DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL = "More than one inserted record has this key. "
+      + "Set hoodie.datasource.insert.dup.policy to none to keep the duplicates.";
 
   private HoodieWriteHelper() {
     super(HoodieData::deduceNumPartitions);
@@ -84,6 +88,31 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
     // A key can still be located through a deleted copy in a base file. The record then keeps its location, as an
     // insert into another file group would leave the key in two of them
     return HoodieIndexUtils.mergeLocatedExpressionPayloadRecords(recordsToMerge, table.getConfig(), table, parallelism);
+  }
+
+  @Override
+  protected HoodieData<HoodieRecord<T>> failOnDuplicateSqlMergeIntoInserts(HoodieData<HoodieRecord<T>> taggedRecords,
+                                                                          String instantTime,
+                                                                          HoodieEngineContext context,
+                                                                          HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table,
+                                                                          int configuredShuffleParallelism) {
+    HoodieWriteConfig config = table.getConfig();
+    int parallelism = deduceShuffleParallelism(taggedRecords, configuredShuffleParallelism);
+    // Both the check and the write read the tagged records
+    taggedRecords.persist(config.getTaggedRecordStorageLevel(), context, HoodieDataCacheKey.of(config.getBasePath(), instantTime));
+    HoodieSchema writeSchema = HoodieSchema.parse(config.getWriteSchema());
+    TypedProperties props = config.getProps();
+    // The records are keyed as the index keys them
+    boolean globalIndex = table.getIndex().isGlobal();
+    taggedRecords
+        // The not-matched clauses are evaluated on the records that match no record of the table only
+        .filter(record -> !record.isCurrentLocationKnown() && !record.shouldIgnore(writeSchema, props))
+        .mapToPair(record -> Pair.of(globalIndex ? (Object) record.getRecordKey() : record.getKey(), record.getRecordKey()))
+        .reduceByKey((first, second) -> {
+          throw new HoodieDuplicateKeyException(first, DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL);
+        }, parallelism)
+        .count();
+    return taggedRecords;
   }
 
   private static <T> HoodieData<HoodieRecord<T>> keepLatestLocations(HoodieData<HoodieRecord<T>> taggedRecords, int parallelism) {
