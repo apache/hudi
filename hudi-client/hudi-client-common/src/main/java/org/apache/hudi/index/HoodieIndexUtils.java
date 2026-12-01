@@ -27,6 +27,7 @@ import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
@@ -79,6 +80,7 @@ import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieIndexException;
 import org.apache.hudi.exception.HoodieMetadataIndexException;
+import org.apache.hudi.exception.HoodieMultipleMatchesException;
 import org.apache.hudi.io.HoodieKeyLocationFetchHandle;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.keygen.factory.HoodieAvroKeyGeneratorFactory;
@@ -87,6 +89,7 @@ import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.commit.BaseWriteHelper;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.IndexedRecord;
@@ -99,6 +102,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -622,6 +626,71 @@ public class HoodieIndexUtils {
   }
 
   /**
+   * Groups the incoming records that wait for a merged lookup by record key, with the file groups of the rows that
+   * more than one incoming record matches. The index pairs every incoming record with each row it locates the key at,
+   * and the rows of a key differ in file group or position, so more than one incoming record shows as more than one
+   * pair for a row, while one record located at several rows does not, and the records that wait for the merged
+   * lookup and are paired with one row are all such records of the key. A row the merged lookup reads may no longer
+   * be live (a merge-on-read log can delete it), so those file groups are checked against the existing record after
+   * the lookup. The incoming records the index already tagged count as well, as one of them and one that waits for
+   * the merged lookup can match the same row, and fail with a {@link HoodieMultipleMatchesException} right away when they are all the matches of
+   * the row. See {@link HoodieWriteConfig#UPSERT_FAIL_ON_MULTIPLE_MATCHES}.
+   */
+  private static <R> HoodieData<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>> groupLocatedRecordsWithMultipleMatches(
+      HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations, int parallelism) {
+    return incomingRecordsAndLocations
+        .filter(p -> p.getRight().isPresent() || p.getLeft().isCurrentLocationKnown())
+        .mapToPair(p -> {
+          HoodieRecord<R> record = p.getLeft();
+          boolean forMergedLookup = p.getRight().isPresent();
+          HoodieRecordLocation location = forMergedLookup ? p.getRight().get() : record.getCurrentLocation();
+          String partitionPath = forMergedLookup ? p.getRight().get().getPartitionPath() : record.getPartitionPath();
+          Pair<Pair<String, String>, Long> row = Pair.of(Pair.of(partitionPath, location.getFileId()), location.getPosition());
+          // per row: the number of matches, and whether one of them waits for the merged lookup
+          Map<Pair<Pair<String, String>, Long>, Pair<Long, Boolean>> rowMatches = new HashMap<>();
+          rowMatches.put(row, Pair.of(1L, forMergedLookup));
+          // per row: the records that wait for the merged lookup
+          Map<Pair<Pair<String, String>, Long>, List<HoodieRecord<R>>> lookupRecords = new HashMap<>();
+          if (forMergedLookup) {
+            // NOTE: the incoming record may hold an instance of [[InternalRow]] pointing into a
+            //       shared, mutable buffer, so it has to be copied before it is kept with others
+            lookupRecords.put(row, new ArrayList<>(Collections.singletonList(record.copy())));
+          }
+          return Pair.of(record.getRecordKey(), Pair.of(lookupRecords, rowMatches));
+        })
+        .reduceByKey((left, right) -> {
+          Map<Pair<Pair<String, String>, Long>, Pair<Long, Boolean>> rowMatches = new HashMap<>(left.getRight());
+          right.getRight().forEach((row, matches) -> rowMatches.merge(row, matches,
+              (a, b) -> Pair.of(a.getLeft() + b.getLeft(), a.getRight() || b.getRight())));
+          Map<Pair<Pair<String, String>, Long>, List<HoodieRecord<R>>> lookupRecords = new HashMap<>(left.getLeft());
+          right.getLeft().forEach((row, records) -> lookupRecords.merge(row, records, (a, b) -> {
+            List<HoodieRecord<R>> merged = new ArrayList<>(a);
+            merged.addAll(b);
+            return merged;
+          }));
+          return Pair.of(lookupRecords, rowMatches);
+        }, parallelism)
+        .map(p -> {
+          Set<Pair<String, String>> fileGroupsMatchedMoreThanOnce = new HashSet<>();
+          for (Map.Entry<Pair<Pair<String, String>, Long>, Pair<Long, Boolean>> rowMatches : p.getRight().getRight().entrySet()) {
+            if (rowMatches.getValue().getLeft() > 1) {
+              Pair<String, String> fileGroup = rowMatches.getKey().getLeft();
+              if (!rowMatches.getValue().getRight()) {
+                throw BaseWriteHelper.multipleMatchesException(p.getLeft(), fileGroup.getLeft(), fileGroup.getRight());
+              }
+              fileGroupsMatchedMoreThanOnce.add(fileGroup);
+            }
+          }
+          Iterator<List<HoodieRecord<R>>> lookupRecords = p.getRight().getLeft().values().iterator();
+          return lookupRecords.hasNext()
+              ? Option.of(Pair.of(lookupRecords.next(), fileGroupsMatchedMoreThanOnce))
+              : Option.<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>>empty();
+        })
+        .filter(Option::isPresent)
+        .map(Option::get);
+  }
+
+  /**
    * Merge tagged incoming records with existing records in case of partition path updated.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeForPartitionUpdatesAndDeletionsIfNeeded(HoodieData<Pair<HoodieRecord<R>,
@@ -636,8 +705,12 @@ public class HoodieIndexUtils {
     // completely new records
     HoodieData<HoodieRecord<R>> taggedNewRecords = incomingRecordsAndLocations.filter(p -> !p.getRight().isPresent()).map(Pair::getLeft);
     // the records found in existing base files
-    HoodieData<HoodieRecord<R>> untaggedUpdatingRecords = incomingRecordsAndLocations.filter(p -> p.getRight().isPresent()).map(Pair::getLeft)
-        .distinctWithKey(HoodieRecord::getRecordKey, updatedConfig.getGlobalIndexReconcileParallelism());
+    boolean failOnMultipleMatches = updatedConfig.shouldFailUpsertOnMultipleMatches() && hoodieTable.getIndex().locatesOnlyMatchingRecords();
+    HoodieData<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>> untaggedUpdatingRecords = failOnMultipleMatches
+        ? groupLocatedRecordsWithMultipleMatches(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism())
+        : incomingRecordsAndLocations.filter(p -> p.getRight().isPresent()).map(Pair::getLeft)
+            .distinctWithKey(HoodieRecord::getRecordKey, updatedConfig.getGlobalIndexReconcileParallelism())
+            .map(record -> Pair.of(Collections.singletonList(record), Collections.<Pair<String, String>>emptySet()));
     // the tagging partitions and locations
     // NOTE: The incoming records may only differ in record position, however, for the purpose of
     //       merging in case of partition updates, it is safe to ignore the record positions.
@@ -648,16 +721,32 @@ public class HoodieIndexUtils {
     // merged existing records with current locations being set
     HoodieData<HoodieRecord<R>> existingRecords =
         merger.getExistingRecords(globalLocations.map(location -> Pair.of(location, Option.empty())), hoodieTable);
-    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r))
-        .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)))
-        .values().flatMap(entry -> {
-          HoodieRecord<R> incoming = entry.getLeft();
+    if (failOnMultipleMatches) {
+      // A file group can hold a key more than once, and merged with each of those rows, the incoming record would give
+      // a record per row, which the check after tagging would take for more than one incoming record. The write of a
+      // file group keeps one record per key, so keep one existing record per file group.
+      existingRecords = existingRecords.distinctWithKey(
+          r -> Pair.of(Pair.of(r.getRecordKey(), r.getPartitionPath()), r.getCurrentLocation().getFileId()),
+          updatedConfig.getGlobalIndexReconcileParallelism());
+    }
+    HoodiePairData<String, Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> incomingAndExistingRecords =
+        untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().get(0).getRecordKey(), r))
+            .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)));
+    SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting =
+        entry -> {
+          List<HoodieRecord<R>> incomingRecords = entry.getLeft().getLeft();
+          HoodieRecord<R> incoming = incomingRecords.get(0);
           Option<HoodieRecord<R>> existingOpt = entry.getRight();
           if (!existingOpt.isPresent()) {
-            // existing record not found (e.g., due to delete log not merged to base file): tag as a new record
-            return Collections.singletonList(incoming).iterator();
+            // existing record not found (e.g., due to delete log not merged to base file): tag as a new record. With the
+            // check on, every incoming record of the key is kept, for the check after tagging to combine them
+            return incomingRecords.iterator();
           }
           HoodieRecord<R> existing = existingOpt.get();
+          Pair<String, String> existingFileGroup = Pair.of(existing.getPartitionPath(), existing.getCurrentLocation().getFileId());
+          if (incomingRecords.size() > 1 || entry.getLeft().getRight().contains(existingFileGroup)) {
+            throw BaseWriteHelper.multipleMatchesException(incoming.getRecordKey(), existingFileGroup.getLeft(), existingFileGroup.getRight());
+          }
 
           Option<HoodieRecord<R>> mergedOpt = merger.merge(incoming, existing);
           if (!mergedOpt.isPresent()) {
@@ -679,10 +768,41 @@ public class HoodieIndexUtils {
             return Arrays.asList(tagRecord(deleteRecord, existing.getCurrentLocation()), merged).iterator();
           } else {
             // merged record has a different partition path but shouldUpdatePartitionPath is false, treat as an update to the existing location
-            return Collections.singletonList(merged.newInstance(existing.getKey())).iterator();
+            return Collections.singletonList(tagRecord(merged.newInstance(existing.getKey()), existing.getCurrentLocation())).iterator();
           }
-        });
+        };
+    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = failOnMultipleMatches
+        ? incomingAndExistingRecords.groupByKey().values().flatMap(entries -> keepOneInsertPerKey(entries, mergeWithExisting))
+        : incomingAndExistingRecords.values().flatMap(mergeWithExisting);
     return taggedUpdatingRecords.union(taggedNewRecords);
+  }
+
+  /**
+   * Merges the incoming record of a key with each existing record of the key, and keeps one of the inserts that the
+   * existing records give. A key live in more than one file group gives an existing record per file group, and moved
+   * to another partition, the incoming record merged with each of them gives an insert, which the check after tagging
+   * would take for more than one incoming record. The incoming records of a key with no existing record are all kept,
+   * for the check after tagging to combine them.
+   */
+  private static <R> Iterator<HoodieRecord<R>> keepOneInsertPerKey(
+      Iterable<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> entries,
+      SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting)
+      throws Exception {
+    List<HoodieRecord<R>> records = new ArrayList<>();
+    boolean insertKept = false;
+    for (Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>> entry : entries) {
+      Iterator<HoodieRecord<R>> merged = mergeWithExisting.apply(entry);
+      while (merged.hasNext()) {
+        HoodieRecord<R> record = merged.next();
+        if (!entry.getRight().isPresent() || record.isCurrentLocationKnown()) {
+          records.add(record);
+        } else if (!insertKept) {
+          records.add(record);
+          insertKept = true;
+        }
+      }
+    }
+    return records.iterator();
   }
 
   /**
