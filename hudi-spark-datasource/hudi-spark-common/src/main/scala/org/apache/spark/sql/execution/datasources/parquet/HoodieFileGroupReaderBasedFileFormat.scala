@@ -30,6 +30,7 @@ import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.log.InstantRange
 import org.apache.hudi.common.table.read.{BufferedRecordMergerFactory, HoodieFileGroupReader, TableState}
+import org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer
 import org.apache.hudi.common.table.read.lsm.LsmReaderUtils
 import org.apache.hudi.common.table.timeline.HoodieTimeline
 import org.apache.hudi.common.util.{Option => HOption}
@@ -440,6 +441,12 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
       if (!options.contains(key)) {
         sessionConf(spark, key).foreach(readerProps.setProperty(key, _))
       }
+    }
+    // The scan drops deleted rows without looking at their keys, so a position-based merge under commit-time
+    // ordering takes the positions of a delete block from its header and skips reading the block content
+    val skipDeleteBlockContentKey = PositionBasedFileGroupRecordBuffer.SKIP_DELETE_BLOCK_CONTENT
+    if (!options.contains(skipDeleteBlockContentKey)) {
+      readerProps.setProperty(skipDeleteBlockContentKey, sessionConf(spark, skipDeleteBlockContentKey).getOrElse("true"))
     }
 
     val (baseReadRequiredSchema, readVectorColumns) = withVectorRewrite(readRequiredSchema)
