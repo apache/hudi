@@ -20,13 +20,18 @@
 package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.{DataSourceWriteOptions, HoodieSparkUtils}
-import org.apache.hudi.common.config.RecordMergeMode
+import org.apache.hudi.HoodieSparkUtils.gteqSpark3_5
+import org.apache.hudi.common.config.{HoodieMetadataConfig, RecordMergeMode}
+import org.apache.hudi.config.{HoodieCompactionConfig, HoodieIndexConfig}
 import org.apache.hudi.config.HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.slf4j.LoggerFactory
+
+import java.util.concurrent.atomic.AtomicLong
 
 class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
   private val log = LoggerFactory.getLogger(getClass)
@@ -117,6 +122,22 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
           Seq(1, "a1", 22, "2021-03-21")
         )
 
+        // Update data from a field of the target table
+        spark.sql(
+          s"""
+             | merge into $tableName as t0
+             | using (
+             |  select 1 as id, 'a1' as name, 10 as price, 1000 as ts, '2021-03-21' as dt
+             | ) as s0
+             | on t0.id = s0.id
+             | when matched and s0.id % 2 = 1 then update set id = s0.id, name = s0.name,
+             |  price = s0.price + t0.price, ts = s0.ts, dt = s0.dt
+         """.stripMargin
+        )
+        checkAnswer(s"select id,name,price,dt from $tableName")(
+          Seq(1, "a1", 32, "2021-03-21")
+        )
+
         // Delete data which matched update-condition
         spark.sql(
           s"""
@@ -134,25 +155,6 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
         checkAnswer(s"select count(1) from $tableName")(
           Seq(0)
         )
-
-        val errorMsg = if (HoodieSparkUtils.gteqSpark4_2)
-          "[INTERNAL_ERROR] Executed command failed. You hit a bug in Spark or the Spark plugins you use. Please, report this bug to the corresponding communities or vendors, and provide the full stack trace. SQLSTATE: XX000"
-        else if (HoodieSparkUtils.gteqSpark4_0)
-          "[INTERNAL_ERROR] Eagerly executed command failed. You hit a bug in Spark or the Spark plugins you use. Please, report this bug to the corresponding communities or vendors, and provide the full stack trace. SQLSTATE: XX000"
-        else
-          "assertion failed: Target table's field(price) cannot be the right-value of the update clause for MOR table."
-
-        checkException(
-          s"""
-             | merge into $tableName as t0
-             | using (
-             |  select 1 as id, 'a1' as name, 10 as price, 1000 as ts, '2021-03-21' as dt
-             | ) as s0
-             | on t0.id = s0.id
-             | when matched and s0.id % 2 = 1 then update set id = s0.id, name = s0.name,
-             |  price = s0.price + t0.price, ts = s0.ts, dt = s0.dt
-         """.stripMargin
-        )(errorMsg)
       }
     })
   }
@@ -748,7 +750,102 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     })
   }
 
-  test("Test Merge into where manually set DefaultHoodieRecordPayload") {
+  test("Test Merge Into Applies Store Assignment Policy") {
+    if (gteqSpark3_5) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  v int,
+             |  s struct<n1:int not null, n2:struct<dn1:int, dn2:int>>
+             |) using hudi
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties (primaryKey = 'id', type = 'cow', 'hoodie.table.format' = 'test-format')
+           """.stripMargin)
+        spark.sql(s"insert into $tableName select 1, 10, named_struct('n1', 1, 'n2', named_struct('dn1', 3, 'dn2', 4))")
+        spark.sql(
+          """
+            |create or replace temporary view store_assignment_source as
+            |select 1 as id, named_struct('n1', 1) as c2, 'str' as c3, named_struct('dn3', 1, 'dn1', 2) as c4,
+            |  cast(20 as bigint) as c5
+            |union all
+            |select 2, named_struct('n1', 2), 'str', named_struct('dn3', 3, 'dn1', 4), cast(30 as bigint)
+          """.stripMargin)
+        val merge = (action: String) =>
+          s"merge into $tableName t using store_assignment_source s on t.id = s.id when $action"
+
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "ansi") {
+          checkExceptionContain(merge("matched then update set t.s = s.c2"))(
+            "Cannot find data for the output column `s`.`n2`")
+          checkExceptionContain(merge("matched then update set t.s.n1 = s.c3"))(
+            "Cannot safely cast `s`.`n1` \"STRING\" to \"INT\"")
+          checkExceptionContain(merge("matched then update set t.s.n2 = s.c4"))(
+            "Cannot find data for the output column `s`.`n2`.`dn2`")
+          checkExceptionContain(merge("matched then update set t.s.n1 = null"))("value appeared in non-nullable field")
+          checkExceptionContain(merge("not matched then insert (id, v, s) values (s.id, s.c3, null)"))(
+            "Cannot safely cast `v` \"STRING\" to \"INT\"")
+          spark.sql(merge(
+            "matched then update set t.v = s.c5, t.s = named_struct('n2', named_struct('dn2', 6, 'dn1', 5), 'n1', 1)"))
+        }
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "strict") {
+          checkExceptionContain(merge("matched then update set t.v = s.c5"))("Cannot safely cast `v` \"BIGINT\" to \"INT\"")
+          checkExceptionContain(merge("matched then update set t.s.n1 = null"))(
+            "Cannot safely cast `s`.`n1` \"VOID\" to \"INT\"")
+          checkExceptionContain(merge("not matched then insert (id, v, s) values (s.id, s.c5, null)"))(
+            "Cannot safely cast `v` \"BIGINT\" to \"INT\"")
+          checkExceptionContain(merge("not matched then insert (id, v, s) values (s.id, 30, null)"))(
+            "Cannot safely cast `s` \"VOID\" to \"STRUCT<")
+          // a source of the unmatched id 2 only
+          spark.sql(s"merge into $tableName t using (select * from store_assignment_source where id = 2) s " +
+            "on t.id = s.id when not matched then insert (id, v, s) values " +
+            "(s.id, 30, named_struct('n1', 3, 'n2', named_struct('dn1', 7, 'dn2', 8)))")
+        }
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "legacy") {
+          checkExceptionContain(merge("matched then update set t.v = s.c5"))("LEGACY store assignment policy is disallowed")
+        }
+        checkAnswer(s"select id, v, s from $tableName order by id")(
+          Seq(1, 20, Row(1, Row(5, 6))),
+          Seq(2, 30, Row(3, Row(7, 8))))
+
+        // The ANSI policy wraps the cast of an ordering field value in an overflow check, which is dropped so
+        // that the command still reads the ordering field from the source column assigned to it
+        val orderedTable = generateTableName
+        spark.sql(
+          s"""
+             |create table $orderedTable (id int, v int, ts int) using hudi
+             | location '${tmp.getCanonicalPath}/$orderedTable'
+             | tblproperties (primaryKey = 'id', preCombineField = 'ts', type = 'cow',
+             |   'hoodie.table.format' = 'test-format')
+           """.stripMargin)
+        spark.sql(s"insert into $orderedTable select 1, 10, 10")
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "ansi") {
+          spark.sql(s"merge into $orderedTable t using store_assignment_source s on t.id = s.id " +
+            "when matched then update set t.v = 1, t.ts = s.c5 " +
+            "when not matched then insert (id, v, ts) values (s.id, 2, s.c5)")
+        }
+        checkAnswer(s"select id, v, ts from $orderedTable order by id")(Seq(1, 1, 20), Seq(2, 2, 30))
+
+        // A table of the native format keeps casting the values to the types of the columns
+        val nativeTable = generateTableName
+        spark.sql(
+          s"""
+             |create table $nativeTable (id int, v int) using hudi
+             | location '${tmp.getCanonicalPath}/$nativeTable'
+             | tblproperties (primaryKey = 'id', type = 'cow')
+           """.stripMargin)
+        spark.sql(s"insert into $nativeTable select 1, 10")
+        withSQLConf("spark.sql.storeAssignmentPolicy" -> "strict") {
+          spark.sql(s"merge into $nativeTable t using store_assignment_source s on t.id = s.id " +
+            "when matched then update set t.v = s.c5")
+        }
+        checkAnswer(s"select id, v from $nativeTable")(Seq(1, 20))
+      }
+    }
+  }
+
+  testWithMergeHandles("Test Merge into where manually set DefaultHoodieRecordPayload") {
     withRecordType()(withTempDir { tmp =>
       val tableName = generateTableName
       // Create a cow table with default payload class, check whether it will be overwritten by ExpressionPayload.
@@ -921,6 +1018,476 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Matched clauses that refer to fields of the target table, each with the rows it leaves in a table that holds
+   * ids 1 to 3 with dt p1 and ids 4 and 5 with dt p2. The source of the first two statements has a record
+   * without a match in p1 and only matched records in p2.
+   */
+  private val targetFieldCases: Seq[(String, String, Seq[Seq[Any]])] = Seq(
+    // id 2 fails the condition, and id 4 passes it on another field than id 1
+    ("an update condition",
+      """using (select 1 as id, 'a1m' as name, 11.0 as price, 'p1' as dt union all select 2, 'a2m', 21.0, 'p1'
+        |  union all select 4, 'a4m', 41.0, 'p2' union all select 9, 'a9', 90.0, 'p1') s
+        |on t.id = s.id
+        |when matched and (t.price < 15 or t.name = 'a4') then update set *""".stripMargin,
+      Seq(Seq(1, "a1m", 11.0, "p1"), Seq(2, "a2", 20.0, "p1"), Seq(3, "a3", 30.0, "p1"), Seq(4, "a4m", 41.0, "p2"),
+        Seq(5, "a5", 50.0, "p2"))),
+    // id 2 fails both conditions
+    ("update and delete conditions with an insert",
+      """using (select 1 as id, 'a1m' as name, 11.0 as price, 'p1' as dt union all select 2, 'a2m', 21.0, 'p1'
+        |  union all select 3, 'a3m', 31.0, 'p1' union all select 5, 'a5m', 51.0, 'p2' union all select 6, 'a6', 60.0, 'p1') s
+        |on t.id = s.id
+        |when matched and t.price < 20 then update set *
+        |when matched and t.price >= 30 then delete
+        |when not matched then insert *""".stripMargin,
+      Seq(Seq(1, "a1m", 11.0, "p1"), Seq(2, "a2", 20.0, "p1"), Seq(4, "a4", 40.0, "p2"), Seq(6, "a6", 60.0, "p1"))),
+    ("assigned values",
+      """using (select 3 as id, 1.5 as price, 'p1' as dt union all select 4, 2.5, 'p2') s
+        |on t.id = s.id
+        |when matched then update set price = t.price + s.price, name = concat(t.name, '-', t.dt)""".stripMargin,
+      Seq(Seq(1, "a1", 10.0, "p1"), Seq(2, "a2", 20.0, "p1"), Seq(3, "a3-p1", 31.5, "p1"), Seq(4, "a4-p2", 42.5, "p2"),
+        Seq(5, "a5", 50.0, "p2"))))
+
+  Seq(("SIMPLE", true, targetFieldCases), ("SIMPLE", false, targetFieldCases.slice(1, 2)),
+    ("GLOBAL_SIMPLE", true, targetFieldCases), ("RECORD_INDEX", true, targetFieldCases),
+    ("BUCKET", true, targetFieldCases.slice(1, 2))).foreach { case (indexType, partitioned, cases) =>
+    cases.foreach { case (name, clauses, rows) =>
+      test(s"Test MergeInto with target fields in $name on mor table with $indexType index"
+        + s" on a ${if (partitioned) "partitioned" else "non-partitioned"} table") {
+        withTempDir { tmp =>
+          withSQLConf("hoodie.index.type" -> indexType, "hoodie.bucket.index.num.buckets" -> "2",
+            "hoodie.metadata.global.record.level.index.enable" -> (indexType == "RECORD_INDEX").toString) {
+            val tableName = generateTableName
+            spark.sql(
+              s"""
+                 | create table $tableName (
+                 |  id int,
+                 |  name string,
+                 |  price double,
+                 |  dt string
+                 | ) using hudi
+                 | tblproperties (
+                 |  type = 'mor',
+                 |  primaryKey = 'id'
+                 | )
+                 | ${if (partitioned) "partitioned by(dt)" else ""}
+                 | location '${tmp.getCanonicalPath}'
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 'p1'), (2, 'a2', 20.0, 'p1'), (3, 'a3', 30.0, 'p1'),"
+              + " (4, 'a4', 40.0, 'p2'), (5, 'a5', 50.0, 'p2')")
+
+            spark.sql(s"merge into $tableName t $clauses")
+            checkAnswer(s"select id, name, price, dt from $tableName order by id")(rows: _*)
+
+            withSQLConf(HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1") {
+              spark.sql(s"call run_compaction(op => 'run', table => '$tableName')")
+            }
+            assertResult(1)(createMetaClient(spark, tmp.getCanonicalPath).getActiveTimeline.getCommitTimeline
+              .filterCompletedInstants.countInstants)
+            checkAnswer(s"select id, name, price, dt from $tableName order by id")(rows: _*)
+          }
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto with target fields in a condition on mor table after a delete in the log") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           | create table $tableName (
+           |  id int,
+           |  name string,
+           |  price double
+           | ) using hudi
+           | tblproperties (
+           |  type = 'mor',
+           |  primaryKey = 'id'
+           | )
+           | location '${tmp.getCanonicalPath}'
+         """.stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 10.0), (2, 'a2', 20.0)")
+      // The delete goes to a log file, so the index still locates id 1 through the base file
+      spark.sql(s"delete from $tableName where id = 1")
+      spark.sql(
+        s"""
+           | merge into $tableName t
+           | using (select 1 as id, 'a1n' as name, 11.0 as price union all select 2, 'a2n', 21.0) s
+           | on t.id = s.id
+           | when matched and t.price < 25 then update set *
+           | when not matched then insert *
+         """.stripMargin)
+      checkAnswer(s"select id, name, price from $tableName order by id")(Seq(1, "a1n", 11.0), Seq(2, "a2n", 21.0))
+    }
+  }
+
+  // Under commit time ordering a source record of a key deleted in the log is inserted at the location of the deleted
+  // row. Under event time ordering the delete has the ordering value of the source record, and such a record is not
+  // written, as the insert could lose to the deleted row, or the statement is refused with the bucket index, which
+  // also locates new keys.
+  Seq("SIMPLE", "BUCKET").foreach { indexType =>
+    Seq(true, false).foreach { commitTimeOrdering =>
+      test(s"Test MergeInto with target fields in a condition on mor table with $indexType index and "
+        + s"${if (commitTimeOrdering) "commit" else "event"} time ordering after a delete in the log") {
+        withTempDir { tmp =>
+          withSQLConf("hoodie.index.type" -> indexType, "hoodie.bucket.index.num.buckets" -> "1") {
+            val mergeMode = if (commitTimeOrdering) ", recordMergeMode = 'COMMIT_TIME_ORDERING'" else ""
+            // The statement that deletes id 1 and the ordering value of its source record
+            Seq(("merge", 50L), ("merge", 200L), ("sql", 0L)).foreach { case (delete, deleteOrdering) =>
+              val tableName = generateTableName
+              spark.sql(
+                s"""
+                   | create table $tableName (
+                   |  id int,
+                   |  name string,
+                   |  price double,
+                   |  ts long
+                   | ) using hudi
+                   | tblproperties (
+                   |  type = 'mor',
+                   |  primaryKey = 'id',
+                   |  preCombineField = 'ts'$mergeMode
+                   | )
+                   | location '${tmp.getCanonicalPath}/$tableName'
+                 """.stripMargin)
+              spark.sql(s"insert into $tableName select 1, 'a1', 10.0D, 100L union all select 2, 'a2', 20.0D, 100L")
+              if (delete == "sql") {
+                spark.sql(s"delete from $tableName where id = 1")
+              } else {
+                spark.sql(
+                  s"""
+                     | merge into $tableName t
+                     | using (select 1 as id, 'a1d' as name, 10.0D as price, ${deleteOrdering}L as ts) s
+                     | on t.id = s.id
+                     | when matched and t.price < 15 then delete
+                   """.stripMargin)
+              }
+              // Under event time ordering a delete with a lower ordering value than the row loses to it
+              val deleted = commitTimeOrdering || delete == "sql" || deleteOrdering > 100L
+              checkAnswer(s"select id, name, price from $tableName order by id")(
+                (if (deleted) Seq.empty else Seq(Seq(1, "a1", 10.0))) :+ Seq(2, "a2", 20.0): _*)
+              val reinsert =
+                s"""
+                   | merge into $tableName t
+                   | using (select 1 as id, 'a1n' as name, 5.0D as price, 50L as ts) s
+                   | on t.id = s.id
+                   | when matched and t.price < 15 then update set *
+                   | when not matched then insert *
+                 """.stripMargin
+              if (deleted && indexType == "BUCKET" && !commitTimeOrdering) {
+                checkExceptionContain(reinsert)("is only supported with commit time ordering")
+              } else if (deleted) {
+                spark.sql(reinsert)
+                val expected = (if (commitTimeOrdering) Seq(Seq(1, "a1n", 5.0)) else Seq.empty) :+ Seq(2, "a2", 20.0)
+                checkAnswer(s"select id, name, price from $tableName order by id")(expected: _*)
+                withSQLConf(HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1") {
+                  spark.sql(s"call run_compaction(op => 'run', table => '$tableName')")
+                }
+                spark.sql(s"refresh table $tableName")
+                checkAnswer(s"select id, name, price from $tableName order by id")(expected: _*)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // The read of such a record gives it the default ordering value, which has another type than the source's
+  Seq("SIMPLE", "GLOBAL_SIMPLE").foreach { indexType =>
+    Seq((", recordMergeMode = 'COMMIT_TIME_ORDERING'", "100L"), ("", "cast(null as bigint)")).foreach { case (mergeMode, existing) =>
+      test(s"Test MergeInto with target fields in a condition deletes a record read without an ordering value ($existing) on mor table"
+        + s" with $indexType index") {
+        withTempDir { tmp =>
+          withSQLConf("hoodie.index.type" -> indexType) {
+            val tableName = generateTableName
+            spark.sql(
+              s"""
+                 | create table $tableName (
+                 |  id int,
+                 |  price double,
+                 |  ts long
+                 | ) using hudi
+                 | tblproperties (
+                 |  type = 'mor',
+                 |  primaryKey = 'id',
+                 |  preCombineField = 'ts'$mergeMode
+                 | )
+                 | location '${tmp.getCanonicalPath}'
+               """.stripMargin)
+            spark.sql(s"insert into $tableName select 1, 10.0D, $existing union all select 2, 20.0D, $existing")
+            spark.sql(
+              s"""
+                 | merge into $tableName t
+                 | using (select 1 as id, 10.0D as price, 50L as ts) s
+                 | on t.id = s.id
+                 | when matched and t.price < 15 then delete
+               """.stripMargin)
+            checkAnswer(s"select id, price from $tableName")(Seq(2, 20.0))
+          }
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto with target fields and an insert clause on mor table with BUCKET index needs commit time ordering") {
+    withTempDir { tmp =>
+      withSQLConf("hoodie.index.type" -> "BUCKET", "hoodie.bucket.index.num.buckets" -> "1") {
+        Seq(true, false).foreach { commitTimeOrdering =>
+          val tableName = generateTableName
+          val mergeMode = if (commitTimeOrdering) ", recordMergeMode = 'COMMIT_TIME_ORDERING'" else ""
+          spark.sql(
+            s"""
+               | create table $tableName (
+               |  id int,
+               |  name string,
+               |  price double,
+               |  ts long
+               | ) using hudi
+               | tblproperties (
+               |  type = 'mor',
+               |  primaryKey = 'id',
+               |  preCombineField = 'ts'$mergeMode
+               | )
+               | location '${tmp.getCanonicalPath}/$tableName'
+             """.stripMargin)
+          spark.sql(s"insert into $tableName select 1, 'a1', 10.0D, 100L")
+          // id 9 is a new key in the existing bucket
+          val statement =
+            s"""
+               | merge into $tableName t
+               | using (select 1 as id, 'a1m' as name, 11.0D as price, 200L as ts union all select 9, 'a9', 90.0D, 200L) s
+               | on t.id = s.id
+               | when matched and t.price < 15 then update set *
+               | when not matched then insert *
+             """.stripMargin
+          if (commitTimeOrdering) {
+            spark.sql(statement)
+            checkAnswer(s"select id, name, price from $tableName order by id")(Seq(1, "a1m", 11.0), Seq(9, "a9", 90.0))
+          } else {
+            checkExceptionContain(statement)("is only supported with commit time ordering")
+            checkAnswer(s"select id, name, price from $tableName order by id")(Seq(1, "a1", 10.0))
+          }
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto with target fields on mor table whose partitions hold the same bucket file ID") {
+    withTempDir { tmp =>
+      // The file ID of a bucket is the same in each partition under non-blocking concurrency control
+      withSQLConf("hoodie.index.type" -> "BUCKET", "hoodie.bucket.index.num.buckets" -> "1",
+        "hoodie.write.concurrency.mode" -> "NON_BLOCKING_CONCURRENCY_CONTROL",
+        "hoodie.clean.failed.writes.policy" -> "LAZY",
+        "hoodie.write.lock.provider" -> "org.apache.hudi.client.transaction.lock.InProcessLockProvider") {
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (
+             |  id int,
+             |  price double,
+             |  dt string
+             | ) using hudi
+             | tblproperties (
+             |  type = 'mor',
+             |  primaryKey = 'id'
+             | )
+             | partitioned by(dt)
+             | location '${tmp.getCanonicalPath}'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 10.0, 'd1'), (1, 20.0, 'd2')")
+        val timeline = createMetaClient(spark, tmp.getCanonicalPath).getActiveTimeline
+        val lastInstant = timeline.getCommitsTimeline.filterCompletedInstants.lastInstant.get
+        assertResult(1)(timeline.readCommitMetadata(lastInstant).getFileIdAndRelativePaths.size)
+
+        spark.sql(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 1.0 as price, 'd1' as dt union all select 1, 2.0, 'd2') s
+             | on t.id = s.id and t.dt = s.dt
+             | when matched then update set price = t.price + s.price
+           """.stripMargin)
+        checkAnswer(s"select id, price, dt from $tableName order by dt")(Seq(1, 11.0, "d1"), Seq(1, 22.0, "d2"))
+      }
+    }
+  }
+
+  test("Test MergeInto with target fields in a condition packs inserts into small base files on mor table") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           | create table $tableName (
+           |  id int,
+           |  name string,
+           |  price double
+           | ) using hudi
+           | tblproperties (
+           |  type = 'mor',
+           |  primaryKey = 'id'
+           | )
+           | location '${tmp.getCanonicalPath}'
+         """.stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 10.0)")
+      def merge(source: String): Unit = spark.sql(
+        s"""
+           | merge into $tableName t
+           | using ($source) s
+           | on t.id = s.id
+           | when matched and t.price < 15 then update set name = concat(t.name, s.name), price = s.price
+           | when not matched then insert *
+         """.stripMargin)
+      def checkFileGroups(expected: Int): Unit =
+        checkAnswer(s"select count(distinct split(_hoodie_file_name, '_')[0]) from $tableName")(Seq(expected))
+
+      // An inline compaction would leave the file group of id 1 without log files, and take inserts again
+      withSQLConf(HoodieCompactionConfig.INLINE_COMPACT.key -> "false") {
+        (2 to 4).foreach(id => merge(s"select $id as id, 'a$id' as name, ${id * 10}.0 as price"))
+        checkFileGroups(1)
+
+        // The file group of id 1 takes an update, so id 5 goes to another one, which then takes id 6
+        merge("select 1 as id, 'm' as name, 11.0 as price union all select 5, 'a5', 50.0")
+        merge("select 6 as id, 'a6' as name, 60.0 as price")
+      }
+      checkAnswer(s"select id, name, price from $tableName order by id")(
+        Seq(1, "a1m", 11.0), Seq(2, "a2", 20.0), Seq(3, "a3", 30.0), Seq(4, "a4", 40.0), Seq(5, "a5", 50.0), Seq(6, "a6", 60.0))
+      checkAnswer(s"select count(distinct split(_hoodie_file_name, '_')[0]) from $tableName where id in (5, 6)")(Seq(1))
+      checkAnswer(s"select count(distinct split(_hoodie_file_name, '_')[0]) from $tableName where id < 5")(Seq(1))
+    }
+  }
+
+  test("Test MergeInto with target fields reads the source once and shuffles only matched rows of the table") {
+    withTempDir { tmp =>
+      // The bucket index tags without a shuffle, and without an ordering field the source rows are not combined
+      withSQLConf("hoodie.index.type" -> "BUCKET", "hoodie.bucket.index.num.buckets" -> "1") {
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (
+             |  id int,
+             |  price double
+             | ) using hudi
+             | tblproperties (
+             |  type = 'mor',
+             |  primaryKey = 'id'
+             | )
+             | location '${tmp.getCanonicalPath}'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName select cast(id as int), cast(10 as double) from range(0, 1000, 1, 1)")
+
+        val evaluated = spark.sparkContext.longAccumulator("evaluatedSourceRows")
+        spark.udf.register("count_source_row", (price: Double) => {
+          evaluated.add(1)
+          price
+        })
+        val shuffled = new AtomicLong()
+        val listener = new SparkListener {
+          override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit =
+            Option(taskEnd.taskMetrics).foreach(metrics => shuffled.addAndGet(metrics.shuffleWriteMetrics.recordsWritten))
+        }
+        spark.sparkContext.addSparkListener(listener)
+        try {
+          spark.sql(
+            s"""
+               | merge into $tableName t
+               | using (select cast(id as int) as id, count_source_row(cast(1 as double) + id * 0) as price from range(0, 10, 1, 1)) s
+               | on t.id = s.id
+               | when matched then update set price = t.price + s.price
+             """.stripMargin)
+          spark.sparkContext.listenerBus.waitUntilEmpty()
+        } finally {
+          spark.sparkContext.removeSparkListener(listener)
+        }
+        checkAnswer(s"select count(*), sum(price) from $tableName")(Seq(1000, 10010.0))
+        // The write may also probe the source for a first row
+        assert(evaluated.value < 20, s"The 10 source rows were evaluated ${evaluated.value} times")
+        assert(shuffled.get < 500, s"${shuffled.get} records were shuffled for 10 source rows")
+      }
+    }
+  }
+
+  Seq(Seq("keep", "purge"), Seq("purge", "keep")).foreach { statuses =>
+    test(s"Test MergeInto with target fields in a condition on mor table holding a key twice in one base file "
+      + s"(${statuses.mkString(", ")})") {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf("hoodie.index.type" -> "SIMPLE") {
+          spark.sql(
+            s"""
+               | create table $tableName (
+               |  id int,
+               |  status string
+               | ) using hudi
+               | tblproperties (
+               |  type = 'mor',
+               |  primaryKey = 'id'
+               | )
+               | location '${tmp.getCanonicalPath}'
+             """.stripMargin)
+          // An insert keeps both rows of id 1
+          withSQLConf("hoodie.spark.sql.insert.into.operation" -> "insert") {
+            spark.sql(s"insert into $tableName values (1, '${statuses.head}'), (1, '${statuses(1)}'), (2, 'keep')")
+          }
+          checkAnswer(s"select count(distinct _hoodie_file_name) from $tableName")(Seq(1))
+
+          // Each row of id 1 is evaluated against the clause, also once a log file holds the first update
+          Seq(("purge", "updated"), ("updated", "twice")).foreach { case (from, to) =>
+            spark.sql(
+              s"""
+                 | merge into $tableName t
+                 | using (select 1 as id) s
+                 | on t.id = s.id
+                 | when matched and t.status = '$from' then update set status = '$to'
+               """.stripMargin)
+            checkAnswer(s"select id, status from $tableName order by id, status")(
+              Seq(1, "keep"), Seq(1, to), Seq(2, "keep"))
+          }
+
+          withSQLConf(HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1") {
+            spark.sql(s"call run_compaction(op => 'run', table => '$tableName')")
+          }
+          checkAnswer(s"select id, status from $tableName order by id, status")(
+            Seq(1, "keep"), Seq(1, "twice"), Seq(2, "keep"))
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto with a matched condition on a target field refused on mor table without record key") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           | create table $tableName (
+           |  id int,
+           |  name string,
+           |  price double
+           | ) using hudi
+           | tblproperties (
+           |  type = 'mor'
+           | )
+           | location '${tmp.getCanonicalPath}'
+         """.stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 10.0), (2, 'a2', 20.0)")
+      // The source records are written with the locations the join with the table gives them, and their matched
+      // clauses are evaluated without the records they match, so the statements are refused before a commit starts
+      val instants = createMetaClient(spark, tmp.getCanonicalPath).getActiveTimeline.getInstants
+      Seq("update set *", "delete").foreach { action =>
+        checkExceptionContain(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'a1m' as name, 11.0 as price union all select 2, 'a2m', 21.0) s
+             | on t.id = s.id
+             | when matched and t.price < 15 then $action
+           """.stripMargin)(
+          "Target table's field(price) cannot be used in the condition of a WHEN MATCHED clause for MOR table without a record key")
+      }
+      assertResult(instants)(createMetaClient(spark, tmp.getCanonicalPath).getActiveTimeline.getInstants)
+      checkAnswer(s"select id, name, price from $tableName order by id")(Seq(1, "a1", 10.0), Seq(2, "a2", 20.0))
     }
   }
 
@@ -1250,7 +1817,7 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     })
   }
 
-  test("Test MergeInto with commit time/event time ordering coverage") {
+  testWithMergeHandles("Test MergeInto with commit time/event time ordering coverage") {
     Seq("cow", "mor").foreach { tableType =>
       withTempDir { tmp =>
         Seq(RecordMergeMode.COMMIT_TIME_ORDERING.name(),
@@ -1302,7 +1869,7 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
                |   CAST(49 AS INT),
                |   CAST(2 AS BIGINT)
                |) s
-               |ON t.price = s.price
+               |ON t.id = s.id
                |WHEN MATCHED THEN UPDATE SET
                |    t.id = s.id,
                |    t.name = s.name,
@@ -1323,4 +1890,679 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
       }
     }
   }
+
+  test("Test MergeInto With Nested Field Assignments") {
+    withTempDir { tmp =>
+      Seq(("cow", "primaryKey = 'id',"), ("cow", ""), ("mor", "primaryKey = 'id',")).foreach { case (tableType, keyProp) =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  s struct<c1:int, c2:struct<a:array<int>, m:map<string, string>>>
+             |) using hudi
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties ($keyProp type = '$tableType')
+           """.stripMargin)
+        spark.sql(s"insert into $tableName select 1, named_struct('c1', 2, 'c2', named_struct('a', array(1, 2), 'm', map('a', 'b')))")
+        spark.sql(s"insert into $tableName select 2, null")
+        val mergeNested =
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, -2 as c1 union all select 2, 5) src
+             |on t.id = src.id
+             |when matched then update set t.s.c1 = src.c1, t.s.c2.a = array(-1, -2)
+           """.stripMargin
+
+        if (!gteqSpark3_5) {
+          checkExceptionContain(mergeNested)("Assigning a nested field is not supported on Spark")
+        } else {
+          spark.sql(mergeNested)
+          checkAnswer(s"select id, s from $tableName order by id")(
+            Seq(1, Row(-2, Row(Seq(-1, -2), Map("a" -> "b")))),
+            Seq(2, Row(5, Row(Seq(-1, -2), null))))
+
+          // refused at analysis, whatever the table
+          if (keyProp.nonEmpty) {
+            checkExceptionContain(
+              s"""
+                 |merge into $tableName t using (select 3 as id) s on t.id = s.id
+                 |when not matched then insert (id, s.c1) values (s.id, 1)
+               """.stripMargin)("INSERT assignment keys cannot be nested fields")
+            checkExceptionContain(
+              s"""
+                 |merge into $tableName t using (select 1 as id) s on t.id = s.id
+                 |when matched then update set t.s.c1 = 1, t.s.c1 = 2
+               """.stripMargin)("Multiple assignments for 's.c1'")
+          }
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto On A MOR Table With Nested Field Assignments From The Source Only") {
+    // Every field of the struct is assigned from the source, so the rebuilt struct reads nothing from the stored
+    // record. With partial updates, v, which is not assigned, keeps its value. Without them every column is assigned.
+    Seq(
+      ("true", "t.s.c1 = src.c1, t.s.c2 = src.c2", 10, 20),
+      ("false", "t.id = src.id, t.s.c1 = src.c1, t.s.c2 = src.c2, t.v = src.v", 11, 21)
+    ).filter(_ => gteqSpark3_5).foreach { case (partialUpdates, assignments, v1, v2) =>
+      withTempDir { tmp =>
+        withSQLConf(DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key -> partialUpdates) {
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  s struct<c1:int, c2:string>,
+               |  v int
+               |) using hudi
+               | location '${tmp.getCanonicalPath}/$tableName'
+               | tblproperties (primaryKey = 'id', type = 'mor')
+             """.stripMargin)
+          spark.sql(s"insert into $tableName select 1, named_struct('c1', 1, 'c2', 'a'), 10")
+          spark.sql(s"insert into $tableName select 2, null, 20")
+
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (select 1 as id, 100 as c1, 'p' as c2, 11 as v union all select 2, 200, 'q', 21) src
+               |on t.id = src.id
+               |when matched then update set $assignments
+             """.stripMargin)
+          checkAnswer(s"select id, s, v from $tableName order by id")(
+            Seq(1, Row(100, "p"), v1),
+            Seq(2, Row(200, "q"), v2))
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto And Update Refuse Assignments To A Field Nested In An Array Or A Map") {
+    // a nested field assignment needs Spark 3.5
+    if (gteqSpark3_5) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  a array<struct<c1:int, c2:int>>,
+             |  m map<string, string>
+             |) using hudi
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties (primaryKey = 'id', type = 'cow')
+           """.stripMargin)
+        spark.sql(s"insert into $tableName select 1, array(named_struct('c1', 2, 'c2', 3)), map('k', 'v')")
+        val merge = s"merge into $tableName t using (select 1 as id, -2 as c2) s on t.id = s.id when matched then "
+
+        Seq(
+          merge + "update set t.a.c1 = s.c2",
+          merge + "update set t.a.c1 = array(-2)",
+          merge + "update set t.m.key = 'new_key'",
+          s"update $tableName set a.c1 = 1",
+          s"update $tableName set m.key = 'new_key'").foreach { statement =>
+          checkExceptionContain(statement)("Updating nested fields is only supported for StructType")
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto Of A Table Without A Record Key Into Itself Does Not Support Nested Field Assignments") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           |create table $tableName (
+           |  id int,
+           |  v int,
+           |  s struct<c1:int, c2:int>
+           |) using hudi
+           | location '${tmp.getCanonicalPath}/$tableName'
+           | tblproperties (type = 'cow')
+         """.stripMargin)
+      spark.sql(s"insert into $tableName select 1, 10, named_struct('c1', 1, 'c2', 2)")
+
+      // A nested assignment of a MERGE INTO of a table into itself is not aligned, so the command still refuses it
+      Seq(
+        s"merge into $tableName using $tableName as src on $tableName.id = src.id " +
+          s"when matched then update set $tableName.s.c1 = src.v",
+        s"merge into $tableName t using (select * from $tableName) src on t.id = src.id " +
+          "when matched then update set t.s.c1 = src.v + 1").foreach { statement =>
+        checkExceptionContain(statement)("Only assignments of the form `t.field = ...` are supported")
+      }
+      checkAnswer(s"select id, v, s from $tableName")(Seq(1, 10, Row(1, 2)))
+    }
+  }
+
+  test("Test MergeInto Refuses Conditions The Write Cannot Evaluate Per Record") {
+    withTempDir { tmp =>
+      Seq("primaryKey = 'id',", "").foreach { keyProp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  v int
+             |) using hudi
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties ($keyProp type = 'cow')
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 10), (2, 20)")
+        val source = "(select 1 as id, -1 as v union all select 3, -3)"
+
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id and rand() > 0.5 when matched then delete")(
+          "deterministic expression")
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id when matched and rand() > 0.5 then delete")(
+          "deterministic expression")
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id when not matched and rand() > 0.5 then insert *")(
+          "deterministic expression")
+        checkExceptionContain(
+          s"""
+             |merge into $tableName t using $source s on t.id = s.id
+             |when matched and t.id < (select max(id) from $source) then update set v = s.v
+           """.stripMargin)("MERGE operation contains unsupported UPDATE condition. Subqueries are not allowed")
+        checkExceptionContain(
+          s"""
+             |merge into $tableName t using $source s on t.id = s.id
+             |when not matched and s.id in (select id from $source) then insert *
+           """.stripMargin)("MERGE operation contains unsupported INSERT condition. Subqueries are not allowed")
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id when matched and sum(t.id) < 1 then delete")(
+          "MERGE operation contains unsupported DELETE condition. Aggregates are not allowed")
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id when matched and row_number() over (order by s.id) = 1 then delete")(
+          "MERGE operation contains unsupported DELETE condition. Window functions are not allowed")
+        checkExceptionContain(
+          s"merge into $tableName t using $source s on t.id = s.id when matched and row_number() = 1 then delete")(
+          "MERGE operation contains unsupported DELETE condition. Window functions are not allowed")
+        checkAnswer(s"select id, v from $tableName order by id")(Seq(1, 10), Seq(2, 20))
+      }
+    }
+  }
+
+  test("Test MergeInto refuses to reassign a partition field of a table with record key and a non-global index") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, dt string) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id')
+             | partitioned by (dt)
+             | location '${tmp.getCanonicalPath}/$tableName'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'p1'), (2, 'a2', 'p1')")
+
+        checkExceptionContain(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'a1n' as name, 'p1' as dt, 'p9' as new_dt) s
+             | on t.id = s.id
+             | when matched then update set id = s.id, name = s.name, dt = s.new_dt
+           """.stripMargin)(
+          "Detected disallowed assignment clause in MERGE INTO statement for partition field `dt`")
+        // The source value the record is looked up under can still be assigned
+        spark.sql(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'a1n' as name, 'p1' as dt) s
+             | on t.id = s.id
+             | when matched then update set *
+           """.stripMargin)
+        checkAnswer(s"select id, name, dt, _hoodie_partition_path from $tableName order by id")(
+          Seq(1, "a1n", "p1", "dt=p1"), Seq(2, "a2", "p1", "dt=p1"))
+      }
+    }
+  }
+
+  test("Test MergeInto and Update move a record across partitions of a table with a record key and a global index") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, dep string) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', 'hoodie.index.type' = 'GLOBAL_SIMPLE')
+             | partitioned by (dep)
+             | location '${tmp.getCanonicalPath}/$tableName'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'd1'), (2, 'a2', 'd1'), (3, 'a3', 'd2'), (4, 'a4', 'd2')")
+
+        // id 1 takes the partition the source names, id 2 one other than the source value it is looked up under
+        spark.sql(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'a1m' as name, 'd2' as dep, 'd2' as new_dep
+             |   union all select 2, 'a2m', 'd1', 'd3' union all select 4, 'a4m', 'd2', 'd2') s
+             | on t.id = s.id
+             | when matched and s.id = 1 then update set *
+             | when matched and s.id = 2 then update set id = s.id, name = s.name, dep = s.new_dep
+             | when matched and s.id = 4 then update set id = s.id, name = s.name, dep = s.new_dep
+           """.stripMargin)
+        spark.sql(s"update $tableName set dep = 'd1', name = 'a3u' where id = 3")
+        val expected = Seq(Seq(1, "a1m", "d2"), Seq(2, "a2m", "d3"), Seq(3, "a3u", "d1"), Seq(4, "a4m", "d2"))
+        checkPartitionedRows(tableName, "dep")(expected: _*)
+        if (tableType == "mor") {
+          compactAndCheck(tableName)
+          checkPartitionedRows(tableName, "dep")(expected: _*)
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto finds a record that Update moves across partitions through the record index") {
+    withSQLConf("hoodie.index.type" -> "RECORD_INDEX", HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true",
+      HoodieIndexConfig.RECORD_INDEX_UPDATE_PARTITION_PATH_ENABLE.key -> "true") {
+      withTempDir { tmp =>
+        Seq("cow", "mor").foreach { tableType =>
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               | create table $tableName (id int, name string, dep string) using hudi
+               | tblproperties (type = '$tableType', primaryKey = 'id')
+               | partitioned by (dep)
+               | location '${tmp.getCanonicalPath}/$tableName'
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', 'd1'), (2, 'a2', 'd1')")
+          spark.sql(s"update $tableName set dep = 'd2' where id = 1")
+          checkPartitionedRows(tableName, "dep")(Seq(1, "a1", "d2"), Seq(2, "a2", "d1"))
+
+          // The source names the partition id 1 was moved from while its clause keeps it where it is, and one id 2
+          // moves to
+          spark.sql(
+            s"""
+               | merge into $tableName t
+               | using (select 1 as id, 'a1m' as name, 'd1' as dep, 'd2' as cur_dep union all select 2, 'a2m', 'd3', 'd3') s
+               | on t.id = s.id
+               | when matched and s.id = 1 then update set id = s.id, name = s.name, dep = s.cur_dep
+               | when matched and s.id = 2 then update set *
+               | when not matched then insert *
+             """.stripMargin)
+          checkPartitionedRows(tableName, "dep")(Seq(1, "a1m", "d2"), Seq(2, "a2m", "d3"))
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto and Update refuse to move a record of a table with a record key and an index that does not move records") {
+    withTempDir { tmp =>
+      // The record index moves records only with hoodie.record.index.update.partition.path on
+      Seq("SIMPLE", "RECORD_INDEX").foreach { indexType =>
+        withSQLConf("hoodie.index.type" -> indexType,
+          HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> (indexType == "RECORD_INDEX").toString) {
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               | create table $tableName (id int, name string, dep string) using hudi
+               | tblproperties (primaryKey = 'id')
+               | partitioned by (dep)
+               | location '${tmp.getCanonicalPath}/$tableName'
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', 'd1')")
+          checkExceptionContain(
+            s"""
+               | merge into $tableName t
+               | using (select 1 as id, 'a1m' as name, 'd1' as dep, 'd9' as new_dep) s
+               | on t.id = s.id
+               | when matched then update set id = s.id, name = s.name, dep = s.new_dep
+             """.stripMargin)(
+            "Detected disallowed assignment clause in MERGE INTO statement for partition field `dep`")
+          checkExceptionContain(s"update $tableName set dep = 'd9' where id = 1")(
+            "Detected disallowed assignment clause in UPDATE statement for partition field `dep`")
+          checkPartitionedRows(tableName, "dep")(Seq(1, "a1", "d1"))
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto deletes by record key from a source without the partition field through a global index that keeps records in their partition") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           | create table $tableName (id int, name string, ts long, dep string) using hudi
+           | tblproperties (type = 'cow', primaryKey = 'id', preCombineField = 'ts', 'hoodie.index.type' = 'GLOBAL_SIMPLE',
+           |   '${HoodieIndexConfig.SIMPLE_INDEX_UPDATE_PARTITION_PATH_ENABLE.key}' = 'false')
+           | partitioned by (dep)
+           | location '${tmp.getCanonicalPath}/$tableName'
+         """.stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 10, 'd1'), (2, 'a2', 10, 'd2')")
+
+      spark.sql(
+        s"""
+           | merge into $tableName t
+           | using (select 1 as id, 20L as ts) s
+           | on t.id = s.id
+           | when matched then delete
+         """.stripMargin)
+      checkAnswer(s"select id, name, ts, dep from $tableName order by id")(Seq(2, "a2", 10L, "d2"))
+    }
+  }
+
+  test("Test MergeInto With A Merge Condition That Is Always False") {
+    withTempDir { tmp =>
+      // (record key, table type, index type, whether the index finds every key the table holds)
+      val keyProp = "primaryKey = 'id',"
+      Seq(("", "cow", "SIMPLE", true), ("", "mor", "SIMPLE", true), (keyProp, "cow", "SIMPLE", true),
+        (keyProp, "cow", "BLOOM", true), (keyProp, "mor", "RECORD_INDEX", true), (keyProp, "mor", "SIMPLE", false),
+        (keyProp, "mor", "BUCKET", false), (keyProp, "cow", "BUCKET", false)).foreach {
+        case (recordKeyProp, tableType, indexType, findsEveryKey) =>
+          withSQLConf("hoodie.index.type" -> indexType, "hoodie.bucket.index.num.buckets" -> "2",
+            "hoodie.metadata.global.record.level.index.enable" -> (indexType == "RECORD_INDEX").toString) {
+            val tableName = generateTableName
+            spark.sql(
+              s"""
+                 | create table $tableName (id int, name string, price double) using hudi
+                 | tblproperties ($recordKeyProp type = '$tableType')
+                 | location '${tmp.getCanonicalPath}/$tableName'
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 'a1', 10.0)")
+            def source(ids: Int*): String =
+              ids.map(id => s"select $id as id, 'a$id' as name, ${id * 10.0}D as price").mkString("(", " union all ", ")")
+            def insertOnly(ids: Int*): String =
+              s"merge into $tableName t using ${source(ids: _*)} s on 1 != 1 when not matched then insert *"
+
+            if (!findsEveryKey) {
+              // The index cannot tell whether the table holds a key, so the statement stays refused
+              checkExceptionContain(insertOnly(2))(
+                "Currently only equality predicates are supported in MERGE INTO statement on record key table")
+              checkAnswer(s"select id, name, price from $tableName")(Seq(1, "a1", 10.0))
+            } else {
+              // No source record matches, so the not-matched clause inserts all of them, the one with the id of the
+              // table included on a table without a record key
+              val ids = if (recordKeyProp.isEmpty) Seq(1, 2, 3) else Seq(2, 3)
+              spark.sql(
+                s"""
+                   | merge into $tableName t using ${source(ids: _*)} s on 1 != 1
+                   | when matched then update set *
+                   | when not matched then insert *
+                 """.stripMargin)
+              val inserted = Seq(1, "a1", 10.0) +: ids.map(id => Seq(id, s"a$id", id * 10.0))
+              checkAnswer(s"select id, name, price from $tableName order by id, price")(inserted: _*)
+
+              // The first not-matched clause that accepts a source record inserts it, and no clause may accept it
+              spark.sql(
+                s"""
+                   | merge into $tableName t using ${source(5, 6, 7)} s on false
+                   | when matched then delete
+                   | when not matched and s.id = 5 then insert (id, name) values (s.id, concat(s.name, '-first'))
+                   | when not matched and s.id < 7 then insert *
+                 """.stripMargin)
+              // Without a not-matched clause the statement writes nothing
+              spark.sql(s"merge into $tableName t using ${source(8)} s on false when matched then delete")
+              val afterClauses = inserted ++ Seq(Seq(5, "a5-first", null), Seq(6, "a6", 60.0))
+              checkAnswer(s"select id, name, price from $tableName order by id, price")(afterClauses: _*)
+
+              if (recordKeyProp.nonEmpty) {
+                // A key the table already holds fails the insert, whatever the duplicate key policy of an INSERT INTO
+                Seq("none", "drop").foreach { policy =>
+                  withSQLConf("hoodie.datasource.insert.dup.policy" -> policy) {
+                    checkExceptionContain(insertOnly(6, 9))("Duplicate key found for insert statement, key is: ")
+                  }
+                }
+                checkAnswer(s"select id, name, price from $tableName order by id, price")(afterClauses: _*)
+
+                // Two inserted source records with one key the table does not hold fail the insert too
+                val sameKey = s"(select 10 as id, 'new' as name, 1.0D as price union all " +
+                  "select 10 as id, 'other' as name, 2.0D as price)"
+                checkExceptionContain(s"merge into $tableName t using $sameKey s on false when not matched then insert *")(
+                  "Duplicate key found for insert statement, key is: 10")
+                checkAnswer(s"select id, name, price from $tableName order by id, price")(afterClauses: _*)
+                // A source record no clause inserts does not count
+                spark.sql(s"merge into $tableName t using $sameKey s on false when not matched and s.name = 'new' then insert *")
+                checkAnswer(s"select id, name, price from $tableName order by id, price")(
+                  afterClauses :+ Seq(10, "new", 1.0): _*)
+
+                // Another merge condition that is not an equality on the record key stays refused
+                Seq("true", "t.id > s.id").foreach { condition =>
+                  checkExceptionContain(
+                    s"merge into $tableName t using ${source(9)} s on $condition when not matched then insert *")(
+                    "Currently only equality predicates are supported in MERGE INTO statement on record key table")
+                }
+              }
+            }
+          }
+      }
+
+      // The insert clauses must assign the ordering field of an event time ordering table, as in any MERGE INTO
+      val orderedTable = generateTableName
+      spark.sql(
+        s"""
+           | create table $orderedTable (id int, name string, ts long) using hudi
+           | tblproperties (primaryKey = 'id', preCombineField = 'ts', type = 'cow')
+           | location '${tmp.getCanonicalPath}/$orderedTable'
+         """.stripMargin)
+      checkExceptionContain(s"merge into $orderedTable t using (select 1 as id, 'a1' as name, 1L as ts) s on false " +
+        "when not matched then insert (id, name) values (s.id, s.name)")(
+        "No matching assignment found for target table ordering field `ts`")
+      checkAnswer(s"select id from $orderedTable")()
+    }
+  }
+
+  test("Test MergeInto With A Merge Condition That Is Always False Resolves Partition Fields And Evaluates Clause Conditions Once") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           | create table $tableName (id int, name string, dt string) using hudi
+           | tblproperties (primaryKey = 'id', type = 'cow')
+           | partitioned by (dt)
+           | location '${tmp.getCanonicalPath}/$tableName'
+         """.stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 'p1')")
+
+      // The source has to supply the partition field, as in a merge on the record key
+      checkExceptionContain(s"merge into $tableName t using (select 2 as id, 'a2' as name) s on false " +
+        "when not matched then insert (id, name) values (s.id, s.name)")("Failed to resolve partition fields `dt`")
+      checkAnswer(s"select id, name, dt from $tableName")(Seq(1, "a1", "p1"))
+
+      // A clause condition that is not deterministic is refused, as on other tables
+      checkExceptionContain(s"merge into $tableName t using (select cast(id as int) as id, concat('a', id) as name, " +
+        "'p2' as dt from range(2, 42)) s on false when not matched and rand(7) < 0.5 then insert *")("deterministic")
+      checkAnswer(s"select id, name, dt from $tableName")(Seq(1, "a1", "p1"))
+
+      // A clause that leaves out the partition field takes it from the source, and one that assigns it keeps its value
+      spark.sql(s"merge into $tableName t using (select 60 as id, 'a60' as name, 'p3' as dt union all " +
+        "select 61 as id, 'a61' as name, 'p3' as dt) s on false " +
+        "when not matched and s.id = 60 then insert (id, name) values (s.id, s.name) " +
+        "when not matched then insert (id, name, dt) values (s.id, s.name, 'p4')")
+      checkAnswer(s"select id, name, dt, _hoodie_partition_path from $tableName where id >= 60 order by id")(
+        Seq(60, "a60", "p3", "dt=p3"), Seq(61, "a61", "p4", "dt=p4"))
+
+      // The clause is refused before the statement runs
+      if (HoodieSparkUtils.gteqSpark3_4) {
+        checkExceptionContain(s"merge into $tableName t using (select 50 as id, 'a50' as name, 'p1' as dt) s on false " +
+          "when not matched then insert * when not matched by source then delete")(
+          "WHEN NOT MATCHED BY SOURCE clause is not supported in MERGE INTO statement on a Hudi table")
+      }
+    }
+  }
+
+  test("Test MergeInto With A Merge Condition That Is Always False Checks Inserted Records By The Key They Are Written With") {
+    withTempDir { tmp =>
+      // Two records of which the key generator makes one record key, from null and from empty key fields
+      val compositeTable = generateTableName
+      spark.sql(
+        s"""
+           | create table $compositeTable (id string, part string, price double) using hudi
+           | tblproperties (primaryKey = 'id,part', type = 'cow')
+           | location '${tmp.getCanonicalPath}/$compositeTable'
+         """.stripMargin)
+      spark.sql(s"insert into $compositeTable values ('x', 'p1', 10.0)")
+      Seq(("cast(null as string)", "cast(null as string)", "id:a,part:__null__"), ("''", "'__empty__'", "id:a,part:__empty__")).foreach {
+        case (firstPart, secondPart, recordKey) =>
+          checkExceptionContain(s"merge into $compositeTable t using (select 'a' as id, $firstPart as part, 1.0D as price " +
+            s"union all select 'a', $secondPart, 2.0D) s on false when not matched then insert *")(
+            s"Duplicate key found for insert statement, key is: $recordKey")
+      }
+      checkAnswer(s"select id, part, price from $compositeTable")(Seq("x", "p1", 10.0))
+
+      // Two equal values of which the key generator makes two record keys
+      val doubleTable = generateTableName
+      spark.sql(
+        s"""
+           | create table $doubleTable (id double, name string) using hudi
+           | tblproperties (primaryKey = 'id', type = 'cow')
+           | location '${tmp.getCanonicalPath}/$doubleTable'
+         """.stripMargin)
+      spark.sql(s"insert into $doubleTable values (1.0D, 'one')")
+      spark.sql(s"merge into $doubleTable t using (select 0.0D as id, 'positive' as name union all " +
+        "select cast('-0.0' as double), 'negative') s on false when not matched then insert *")
+      checkAnswer(s"select name, _hoodie_record_key from $doubleTable order by name")(
+        Seq("negative", "-0.0"), Seq("one", "1.0"), Seq("positive", "0.0"))
+
+      // One record key in two partitions is two keys to a partition-local index and one key to a global index
+      Seq(("SIMPLE", false), ("BLOOM", false), ("GLOBAL_SIMPLE", true), ("GLOBAL_BLOOM", true),
+        ("RECORD_LEVEL_INDEX", false), ("GLOBAL_RECORD_LEVEL_INDEX", true)).foreach {
+        case (indexType, isGlobal) =>
+          withSQLConf("hoodie.index.type" -> indexType,
+            "hoodie.metadata.global.record.level.index.enable" -> (indexType == "GLOBAL_RECORD_LEVEL_INDEX").toString,
+            "hoodie.metadata.record.level.index.enable" -> (indexType == "RECORD_LEVEL_INDEX").toString) {
+            val tableName = generateTableName
+            spark.sql(
+              s"""
+                 | create table $tableName (id int, name string, dt string) using hudi
+                 | tblproperties (primaryKey = 'id', type = 'cow')
+                 | partitioned by (dt)
+                 | location '${tmp.getCanonicalPath}/$tableName'
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 'a1', 'p1')")
+            def insertBoth(firstDt: String, secondDt: String): String =
+              s"merge into $tableName t using (select 2 as id, 'a2' as name, '$firstDt' as dt " +
+                s"union all select 2, 'b2', '$secondDt') s on false when not matched then insert *"
+
+            checkExceptionContain(insertBoth("p2", "p2"))("Duplicate key found for insert statement, key is: 2")
+            checkAnswer(s"select id, name, dt from $tableName")(Seq(1, "a1", "p1"))
+            if (isGlobal) {
+              checkExceptionContain(insertBoth("p1", "p2"))("Duplicate key found for insert statement, key is: 2")
+              checkAnswer(s"select id, name, dt from $tableName")(Seq(1, "a1", "p1"))
+            } else {
+              spark.sql(insertBoth("p1", "p2"))
+              checkAnswer(s"select id, name, dt from $tableName order by id, dt")(
+                Seq(1, "a1", "p1"), Seq(2, "a2", "p1"), Seq(2, "b2", "p2"))
+            }
+          }
+      }
+    }
+  }
+
+  test("Test MergeInto With A Merge Condition That Is Always False Needs An Index That Finds Every Key") {
+    withTempDir { tmp =>
+      // Until the record level index is built, a lookup falls back to an index that reads the keys of the base files
+      Seq(("cow", true), ("mor", false)).foreach { case (tableType, findsEveryKey) =>
+        withSQLConf("hoodie.index.type" -> "RECORD_INDEX",
+          "hoodie.metadata.global.record.level.index.enable" -> "false") {
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               | create table $tableName (id int, name string, price double) using hudi
+               | tblproperties (primaryKey = 'id', type = '$tableType')
+               | location '${tmp.getCanonicalPath}/$tableName'
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', 10.0)")
+          def insertOnly(id: Int): String =
+            s"merge into $tableName t using (select $id as id, 'b$id' as name, 20.0D as price) s on false when not matched then insert *"
+          if (findsEveryKey) {
+            checkExceptionContain(insertOnly(1))("Duplicate key found for insert statement, key is: 1")
+            spark.sql(insertOnly(2))
+            checkAnswer(s"select id, name, price from $tableName order by id")(Seq(1, "a1", 10.0), Seq(2, "b2", 20.0))
+          } else {
+            Seq(1, 2).foreach { id =>
+              checkExceptionContain(insertOnly(id))(
+                "Currently only equality predicates are supported in MERGE INTO statement on record key table")
+            }
+            checkAnswer(s"select id, name, price from $tableName")(Seq(1, "a1", 10.0))
+          }
+        }
+      }
+
+      // A write that disables the metadata table drops the record level index that is built
+      withSQLConf("hoodie.index.type" -> "RECORD_INDEX", "hoodie.metadata.global.record.level.index.enable" -> "true") {
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, price double) using hudi
+             | tblproperties (primaryKey = 'id', type = 'mor')
+             | location '${tmp.getCanonicalPath}/$tableName'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10.0)")
+        // An index that can index log files writes the insert to a log file
+        withSQLConf("hoodie.index.type" -> "INMEMORY") {
+          spark.sql(s"insert into $tableName values (2, 'a2', 20.0)")
+        }
+        val insertOnly =
+          s"merge into $tableName t using (select 2 as id, 'b2' as name, 30.0D as price) s on false when not matched then insert *"
+        checkExceptionContain(insertOnly)("Duplicate key found for insert statement, key is: 2")
+        withSQLConf("hoodie.metadata.enable" -> "false") {
+          checkExceptionContain(insertOnly)(
+            "Currently only equality predicates are supported in MERGE INTO statement on record key table")
+        }
+        checkAnswer(s"select id, name, price from $tableName order by id")(Seq(1, "a1", 10.0), Seq(2, "a2", 20.0))
+      }
+
+      // A write that does not enable the record level index drops the built one when it rolls a failed write back
+      withSQLConf("hoodie.index.type" -> "RECORD_INDEX", "hoodie.metadata.global.record.level.index.enable" -> "true") {
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, price double) using hudi
+             | tblproperties (primaryKey = 'id', type = 'mor')
+             | location '${tmp.getCanonicalPath}/$tableName'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10.0)")
+        withSQLConf("hoodie.index.type" -> "INMEMORY") {
+          spark.sql(s"insert into $tableName values (2, 'a2', 20.0)")
+        }
+        val insertOnly =
+          s"merge into $tableName t using (select 2 as id, 'b2' as name, 30.0D as price) s on false when not matched then insert *"
+        withSQLConf("hoodie.metadata.global.record.level.index.enable" -> "false") {
+          Seq("Duplicate key found for insert statement, key is: 2",
+            "the record level index is not available, so the write cannot tell whether the table holds a record key",
+            "Currently only equality predicates are supported in MERGE INTO statement on record key table").foreach { error =>
+            checkExceptionContain(insertOnly)(error)
+            checkAnswer(s"select id, name, price from $tableName order by id")(Seq(1, "a1", 10.0), Seq(2, "a2", 20.0))
+          }
+        }
+      }
+
+      // Nor does a write that disables the metadata table read the record level index of a copy-on-write table
+      withSQLConf("hoodie.index.type" -> "RECORD_INDEX", "hoodie.metadata.global.record.level.index.enable" -> "true") {
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, price double) using hudi
+             | tblproperties (primaryKey = 'id', type = 'cow')
+             | location '${tmp.getCanonicalPath}/$tableName'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10.0)")
+        withSQLConf("hoodie.metadata.enable" -> "false") {
+          checkExceptionContain(
+            s"merge into $tableName t using (select 2 as id, 'b2' as name, 30.0D as price) s on false when not matched then insert *")(
+            "Currently only equality predicates are supported in MERGE INTO statement on record key table")
+        }
+        checkAnswer(s"select id, name, price from $tableName")(Seq(1, "a1", 10.0))
+      }
+
+      // An index class takes precedence over the index type
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           | create table $tableName (id int, name string, price double) using hudi
+           | tblproperties (primaryKey = 'id', type = 'cow')
+           | location '${tmp.getCanonicalPath}/$tableName'
+         """.stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 10.0)")
+      withSQLConf("hoodie.index.class" -> "org.apache.hudi.index.HoodieInMemoryHashIndex") {
+        checkExceptionContain(
+          s"merge into $tableName t using (select 2 as id, 'b2' as name, 20.0D as price) s on false when not matched then insert *")(
+          "Currently only equality predicates are supported in MERGE INTO statement on record key table")
+      }
+      checkAnswer(s"select id, name, price from $tableName")(Seq(1, "a1", 10.0))
+    }
+  }
+
 }

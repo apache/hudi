@@ -43,8 +43,7 @@ object Verdict extends PredicateHelper {
     case Op.InSet(values) => anyOf(values.toSeq.map(toLiteral).map(v => mayContain(r, v)))
     case Op.NotIn => Not(anyOf(leaf.values.map(v => onlyContains(r, v))))
 
-    // Bug #20430: checks `lo <= p AND hi >= p`, which drops a file whose min extends `p` (min 'abcd' > 'abc')
-    case Op.StartsWith => mayContain(r, single(leaf))
+    case Op.StartsWith => mayStartWith(r, single(leaf))
     case Op.NotStartsWith =>
       val prefix = single(leaf)
       Not(And(StartsWith(r.lo, prefix), StartsWith(r.hi, prefix)))
@@ -69,6 +68,12 @@ object Verdict extends PredicateHelper {
   // Some value of the file may equal `v`: lo <= v <= hi
   private def mayContain(r: TermRange, v: Expression): Expression =
     And(LessThanOrEqual(r.lo, v), GreaterThanOrEqual(r.hi, v))
+
+  // Some value of the file may start with `p`. The strings starting with `p` form one run in binary
+  // order that begins at `p`, so the file overlaps it when `hi >= p` and `lo` is below the run's end,
+  // i.e. `lo < p` or `lo` itself starts with `p`. A min such as 'abc1' sorts after 'abc' yet starts with it.
+  private def mayStartWith(r: TermRange, p: Expression): Expression =
+    And(GreaterThanOrEqual(r.hi, p), Or(LessThan(r.lo, p), StartsWith(r.lo, p)))
 
   // Every value of the file equals `v`: lo = v = hi
   private def onlyContains(r: TermRange, v: Expression): Expression =

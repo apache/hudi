@@ -65,7 +65,6 @@ import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.schema.HoodieSchema.TimePrecision;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
@@ -496,24 +495,9 @@ public class HoodieTableMetadataUtil {
     return indexDefinition.getSourceFields().stream()
         .filter(indexCol -> {
           Option<Pair<String, HoodieSchemaField>> fieldPairOpt = HoodieSchemaUtils.getNestedField(tableSchema, indexCol);
-          return fieldPairOpt.isPresent() && !isTimestampMillisField(fieldPairOpt.get().getRight().schema());
+          return fieldPairOpt.isPresent() && !HoodieSchemaUtils.isTimestampMillisField(fieldPairOpt.get().getRight().schema());
         })
         .collect(Collectors.toList());
-  }
-
-  /**
-   * Checks if a schema field is of type timestamp_millis (timestamp-millis or local-timestamp-millis).
-   *
-   * @param fieldSchema The schema of the field to check
-   * @return true if the field is of type timestamp_millis, false otherwise
-   */
-  static boolean isTimestampMillisField(HoodieSchema fieldSchema) {
-    HoodieSchema nonNullableSchema = fieldSchema.getNonNullType();
-    if (nonNullableSchema.getType() == HoodieSchemaType.TIMESTAMP) {
-      HoodieSchema.Timestamp timestampSchema = (HoodieSchema.Timestamp) nonNullableSchema;
-      return timestampSchema.getPrecision().equals(TimePrecision.MILLIS);
-    }
-    return false;
   }
 
   /**
@@ -674,9 +658,8 @@ public class HoodieTableMetadataUtil {
    * - When usePartitionInKey is false: Groups by metadata record key only
    * <p>
    * The reduce logic prefers non-deleted records over deleted ones to properly handle movements.
-   * For Record Level Index: When both records are non-deleted (indicating duplicate inserts for
-   * the same key), an exception is thrown since this represents an invalid state.
-   * For Secondary Index: When both records are non-deleted, the later record (record2) is preferred.
+   * When both records are non-deleted (the same key written twice in one write), an exception is
+   * thrown since the index holds one entry per key.
    *
    * @param metadataRecords   {@link HoodieData} of metadata table index records to be reduced by keys
    * @param parallelism       parallelism for the reduce-by operation
@@ -708,8 +691,10 @@ public class HoodieTableMetadataUtil {
         return record1;
       } else {
         // Both records are non-deleted
-        throw new HoodieIOException("Two HoodieRecord updates to the index is seen for same record key " + record2.getRecordKey() + ", record 1 : "
-            + record1 + ", record 2 : " + record2);
+        throw new HoodieMetadataException(String.format("Key %s appears more than once in this write for metadata partition %s, "
+            + "which holds one entry per key. Deduplicate the input before writing: set hoodie.combine.before.insert=true "
+            + "for insert and bulk_insert, or use upsert with hoodie.combine.before.upsert=true.",
+            record2.getRecordKey(), record2.getPartitionPath()));
       }
     }, parallelism).values();
   }

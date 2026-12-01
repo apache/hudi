@@ -205,7 +205,7 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
 
     // Can only prune partitions if the number of partition levels matches partition fields
     // Here we'll check the first selected partition to see whether the numbers match.
-    if (hiveStylePartitioningEnabled
+    if (hiveStylePartitioningEnabled && !selectedPartitionPaths.isEmpty()
         && getPathPartitionLevel(partitionFields, selectedPartitionPaths.get(0)) == partitionFields.fields().size()) {
       return selectedPartitionPaths.stream()
           .filter(p ->
