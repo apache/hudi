@@ -3325,6 +3325,14 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
           s"merge into $tableName t using ($source) s on t.id = s.match_id when matched then $updateClause")(
           "Invalid MERGE INTO matching condition")
         checkAnswer(s"select id, v from $tableName order by id")(Seq(1, 10), Seq(2, 20))
+        // a source alias of the key column carries the same key as the column
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select id, id as sid, 11 as v from (select 1 as id)) s
+             |on t.id = s.sid when matched then $updateClause
+           """.stripMargin)
+        checkAnswer(s"select id, v from $tableName order by id")(Seq(1, 11), Seq(2, 20))
       }
     }
   }

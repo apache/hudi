@@ -615,14 +615,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
         }
 
     // The record key is rendered from the source column named after a record key field when there is one,
-    // so that column has to be the one the merge condition matches the field on
+    // so that column, or a source alias of it, has to be the one the merge condition matches the field on
     if (hasPrimaryKey()) {
       recordKeyAttributeToConditionExpression
         .filter { case (keyAttr, _) => hoodieCatalogTable.primaryKeys.exists(resolver(_, keyAttr.name)) }
         .foreach { case (keyAttr, expr) =>
           inputPlanAttributes.find(attr => resolver(attr.name, keyAttr.name)).foreach { sourceAttr =>
             stripCasts(expr) match {
-              case attr: Attribute if attr.exprId == sourceAttr.exprId =>
+              case attr: Attribute if attr.exprId == sourceAttr.exprId || isSourceAliasOf(attr, sourceAttr) =>
               case matchedOn =>
                 throw new HoodieAnalysisException(s"Invalid MERGE INTO matching condition: the record key field " +
                   s"'${keyAttr.name}' is matched on ${matchedOn.sql}, while the source column '${sourceAttr.name}' supplies the record key")
@@ -823,6 +823,18 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       case (attr, ordinal) if attr.name == MergeIntoKeyGenerator.MOVED_RECORD_FIELD =>
         MovedRecordClauses(BoundReference(ordinal, attr.dataType, attr.nullable))
     }
+
+  /**
+   * Whether the source projects `attr` as an alias of `column`, as in `select id, id as sid`, so that both
+   * carry the same value.
+   */
+  private def isSourceAliasOf(attr: Attribute, column: Attribute): Boolean = mergeInto.sourceTable.find {
+    case Project(projectList, _) => projectList.exists {
+      case alias @ Alias(child: Attribute, _) => alias.exprId == attr.exprId && child.exprId == column.exprId
+      case _ => false
+    }
+    case _ => false
+  }.isDefined
 
   /**
    * A source column of a wider integral type than its record key field renders the record key from its
