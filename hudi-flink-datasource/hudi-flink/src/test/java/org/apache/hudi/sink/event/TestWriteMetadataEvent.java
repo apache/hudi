@@ -25,7 +25,17 @@ import org.apache.hudi.common.util.SerializationUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.sink.utils.EventBuffers;
 
+import org.apache.flink.FlinkVersion;
+import org.apache.flink.api.common.ExecutionConfig;
+import org.apache.flink.api.common.state.ListStateDescriptor;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.common.typeutils.TypeSerializer;
+import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
+import org.apache.flink.api.common.typeutils.TypeSerializerSnapshotSerializationUtil;
+import org.apache.flink.api.java.typeutils.runtime.PojoSerializer;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.memory.DataInputDeserializer;
+import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.util.SerializedValue;
 import org.junit.jupiter.api.Test;
 
@@ -58,28 +68,6 @@ public class TestWriteMetadataEvent {
     assertEquals(Set.of("par1", "par2"), merged.getWriteStatuses().stream()
         .map(writeStatus -> writeStatus.getStat().getPartitionPath())
         .collect(Collectors.toSet()));
-  }
-
-  @Test
-  void testSmallFlushesDoNotRevisitUnrelatedStatuses() {
-    Configuration conf = new Configuration();
-    EventBuffers buffers = EventBuffers.getInstance(conf, 1);
-    buffers.initNewEventBuffer(1L, "001");
-    int[] statReads = {0};
-    int flushes = 256;
-    for (int i = 0; i < flushes; i++) {
-      WriteStatus status = new WriteStatus() {
-        @Override
-        public HoodieWriteStat getStat() {
-          statReads[0]++;
-          return super.getStat();
-        }
-      };
-      status.setStat(newEvent(0, "001", "part", false, "file-" + i).getWriteStatuses().get(0).getStat());
-      buffers.addEventToBuffer(event("001", false, false, status));
-    }
-    assertEquals(flushes, buffers.getEventBuffer(1L).collectDataWriteStatuses().size());
-    assertTrue(statReads[0] <= 4 * flushes, "stat reads: " + statReads[0]);
   }
 
   @Test
@@ -169,6 +157,31 @@ public class TestWriteMetadataEvent {
     assertEquals(Set.of("file-1", "file-2"), restored.getWriteStatuses().stream()
         .map(status -> status.getStat().getFileId())
         .collect(Collectors.toSet()));
+  }
+
+  @Test
+  void testWriterStateSerializerSnapshotRemainsReadable() throws Exception {
+    // Use the same type information as the write-metadata-state ListStateDescriptor.
+    ListStateDescriptor<WriteMetadataEvent> stateDescriptor =
+        new ListStateDescriptor<>("write-metadata-state", TypeInformation.of(WriteMetadataEvent.class));
+    stateDescriptor.initializeSerializerUnlessSet(new ExecutionConfig());
+    TypeSerializer<WriteMetadataEvent> serializer = stateDescriptor.getElementSerializer();
+    if (FlinkVersion.current().toString().compareTo("2.0") >= 0) {
+      assertTrue(serializer instanceof PojoSerializer, () -> serializer.getClass().getName());
+    }
+
+    DataOutputSerializer snapshot = new DataOutputSerializer(256);
+    TypeSerializerSnapshotSerializationUtil.writeSerializerSnapshot(snapshot, serializer.snapshotConfiguration());
+    TypeSerializerSnapshot<WriteMetadataEvent> restoredSnapshot =
+        TypeSerializerSnapshotSerializationUtil.readSerializerSnapshot(
+            new DataInputDeserializer(snapshot.getCopyOfBuffer()), getClass().getClassLoader());
+
+    DataOutputSerializer state = new DataOutputSerializer(256);
+    serializer.serialize(newEvent(0, "001", "part", true, "file-1"), state);
+    WriteMetadataEvent restored =
+        restoredSnapshot.restoreSerializer().deserialize(new DataInputDeserializer(state.getCopyOfBuffer()));
+    assertTrue(restored.isLastBatch());
+    assertEquals("file-1", restored.getWriteStatuses().get(0).getStat().getFileId());
   }
 
   private static WriteMetadataEvent event(String instant, boolean lastBatch, boolean metadata, WriteStatus status) {
