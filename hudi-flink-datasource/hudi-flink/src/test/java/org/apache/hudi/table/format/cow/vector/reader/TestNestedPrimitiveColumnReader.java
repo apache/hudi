@@ -114,14 +114,31 @@ class TestNestedPrimitiveColumnReader {
   }
 
   @Test
-  void rejectsIncompleteNonRepeatedInt32BatchAtEmptyPage() throws IOException {
+  void readsNonRepeatedInt32AcrossEmptyPages() throws IOException {
+    IntType type = new IntType();
+    // V1 prefixes the empty definition-level stream with its length.
+    DataPage emptyV1 = new DataPageV1(BytesInput.fromInt(0), 0, Integer.BYTES, null, Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+    DataPage emptyV2 = page(null, new int[0], Encoding.PLAIN, BytesInput.empty());
     DataPage first = page(null, new int[] {2}, Encoding.PLAIN, plainInts(10));
-    DataPage empty = DataPageV2.uncompressed(0, 0, 0, BytesInput.empty(), BytesInput.empty(),
-        Encoding.PLAIN, BytesInput.empty(), null);
     DataPage second = page(null, new int[] {2}, Encoding.PLAIN, plainInts(37));
-    NestedPrimitiveColumnReader reader = reader(new IntType(), false, null, first, empty, second);
+    DataPage allNull = page(null, new int[] {1}, Encoding.PLAIN, BytesInput.empty());
+    NestedPrimitiveColumnReader reader = reader(type, false, null, emptyV1, first, emptyV2, emptyV1, second, allNull, emptyV2);
 
-    assertThrows(ParquetDecodingException.class, () -> reader.readAndNewVector(2, null));
+    assertBatch(reader, type, 2, new int[3], new int[] {2, 2, 1}, 10, 37);
+    assertBatch(reader, type, 1, new int[1], new int[] {1}, (Integer) null);
+    assertThrows(ParquetDecodingException.class, () -> reader.readAndNewVector(1, null));
+  }
+
+  @Test
+  void readsRepeatedRowSpanningEmptyPage() throws IOException {
+    IntType type = new IntType();
+    DataPage first = page(new int[] {0}, new int[] {2}, Encoding.PLAIN, plainInts(10));
+    DataPage empty = page(new int[0], new int[0], Encoding.PLAIN, BytesInput.empty());
+    DataPage second = page(new int[] {1, 0}, new int[] {2, 2}, Encoding.PLAIN, plainInts(37, 42));
+    NestedPrimitiveColumnReader reader = reader(type, true, null, first, empty, second);
+
+    assertBatch(reader, type, 1, new int[] {0, 1, 0}, new int[] {2, 2, 2}, 10, 37);
+    assertBatch(reader, type, 1, new int[] {0}, new int[] {2}, 42);
   }
 
   @ParameterizedTest

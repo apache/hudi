@@ -240,7 +240,7 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
 
   private void readInt32Batch(int count, WritableColumnVector vector, Int32Writer writer) throws IOException {
     if (isFirstRow) {
-      readNextInt32Levels();
+      advanceLevels();
       isFirstRow = false;
     }
     // The split reader requests exactly one slot per remaining row, up to the batch size.
@@ -256,49 +256,39 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
       } else {
         vector.setNullAt(i);
       }
-      readNextInt32Levels();
+      // Defer decoding the lookahead payload until its slot is written.
+      advanceLevels();
     }
   }
 
-  // Only the INT32 path defers decoding the lookahead payload until it is materialized.
-  private void readNextInt32Levels() throws IOException {
-    if (readPageIfNeed() > 0) {
-      readAndSaveRepetitionAndDefinitionLevels();
-    } else {
-      eof = true;
-    }
-  }
-
-  private boolean readValue() throws IOException {
-    int left = readPageIfNeed();
-    if (left > 0) {
-      // get the values of repetition and definitionLevel
-      readAndSaveRepetitionAndDefinitionLevels();
-      // read the data if it isn't null
-      if (definitionLevel == maxDefLevel) {
-        if (isCurrentPageDictionaryEncoded) {
-          int dictionaryId = dataColumn.readValueDictionaryId();
-          lastValue = dictionaryDecodeValue(logicalType, dictionaryId);
-        } else {
-          lastValue = readPrimitiveTypedRow(logicalType);
-        }
-      } else {
-        lastValue = null;
-      }
-      return true;
-    } else {
+  private boolean advanceLevels() throws IOException {
+    if (readPageIfNeed() <= 0) {
       eof = true;
       return false;
     }
-  }
-
-  private void readAndSaveRepetitionAndDefinitionLevels() {
-    // get the values of repetition and definitionLevel
     repetitionLevel = repetitionLevelColumn.nextInt();
     definitionLevel = definitionLevelColumn.nextInt();
     valuesRead++;
     repetitionLevelList.add(repetitionLevel);
     definitionLevelList.add(definitionLevel);
+    return true;
+  }
+
+  private boolean readValue() throws IOException {
+    if (!advanceLevels()) {
+      return false;
+    }
+    if (definitionLevel == maxDefLevel) {
+      if (isCurrentPageDictionaryEncoded) {
+        int dictionaryId = dataColumn.readValueDictionaryId();
+        lastValue = dictionaryDecodeValue(logicalType, dictionaryId);
+      } else {
+        lastValue = readPrimitiveTypedRow(logicalType);
+      }
+    } else {
+      lastValue = null;
+    }
+    return true;
   }
 
   private int readPageIfNeed() throws IOException {
@@ -553,6 +543,9 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
 
   protected void readPage() {
     DataPage page = pageReader.readPage();
+    while (page != null && page.getValueCount() == 0) {
+      page = pageReader.readPage();
+    }
 
     if (page == null) {
       return;
