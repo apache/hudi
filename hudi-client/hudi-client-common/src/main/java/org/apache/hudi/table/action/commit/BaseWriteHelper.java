@@ -114,7 +114,7 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
           taggedRecords = mergeLocatedSqlMergeIntoRecords(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
         }
         if (shouldWriteUpdatesAsDeletesAndInserts(table, operationType)) {
-          taggedRecords = updatesAsDeletesAndInserts(taggedRecords, table, configuredShuffleParallelism);
+          taggedRecords = updatesAsDeletesAndInserts(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
         }
       }
 
@@ -316,7 +316,8 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
    * untagged insert of the new version, so the insert partitioner routes the new version to a file
    * group chosen for inserts. See {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS}.
    */
-  protected I updatesAsDeletesAndInserts(I taggedRecords, HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
+  protected I updatesAsDeletesAndInserts(I taggedRecords, String instantTime, HoodieEngineContext context,
+                                         HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
     throw new HoodieNotSupportedException(
         HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " is not supported by " + this.getClass().getName());
   }

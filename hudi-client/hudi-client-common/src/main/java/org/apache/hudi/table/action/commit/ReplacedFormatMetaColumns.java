@@ -79,23 +79,23 @@ public final class ReplacedFormatMetaColumns {
    * Sets on each located record whose new version the write inserts into another file group the values of the format
    * meta columns for the record at its location: the position of the record in the base file of the located file
    * group, where the positional delete goes. The base file is the one of the instant of the location if the file group
-   * has it, and its latest base file otherwise. A located record the write keeps as it is, as a delete, gets none.
+   * has it, and its latest base file otherwise.
    *
-   * @param records  the deduplicated records, each with its latest location if located
-   * @param table    the table
-   * @param keptAsIs whether the write keeps a located record as it is rather than inserting a new version of it
-   * @return the same records, the located ones with a new version with the values set
+   * @param records each deduplicated record, with its latest location if located, and whether the write inserts a new
+   *                version of it into another file group
+   * @param table   the table
+   * @return the same records, those with a new version with the values set
    */
-  static <T> HoodieData<HoodieRecord<T>> set(HoodieData<HoodieRecord<T>> records, HoodieTable table,
-                                             SerializableFunction<HoodieRecord<T>, Boolean> keptAsIs) {
+  static <T> HoodieData<Pair<HoodieRecord<T>, Boolean>> set(HoodieData<Pair<HoodieRecord<T>, Boolean>> records, HoodieTable table) {
     List<FormatMetaColumn> columns = getFormatMetaColumns(table);
     if (columns.isEmpty()) {
       return records;
     }
-    SerializableFunction<HoodieRecord<T>, Boolean> needsValues = record -> record.isCurrentLocationKnown() && !keptAsIs.apply(record);
+    // The values are set on the records, so whether a record needs them does not depend on the values it has
+    SerializableFunction<Pair<HoodieRecord<T>, Boolean>, Boolean> needsValues = Pair::getRight;
     Map<Pair<Pair<String, String>, String>, HoodieBaseFile> baseFiles = new HashMap<>();
     records.filter(needsValues)
-        .map(ReplacedFormatMetaColumns::location)
+        .map(recordAndNewVersion -> location(recordAndNewVersion.getLeft()))
         .distinct()
         .collectAsList()
         .forEach(location -> baseFiles.put(location, baseFileOf(table, location)));
@@ -104,14 +104,20 @@ public final class ReplacedFormatMetaColumns {
     }
     // Each base file is read once, for the positions of all the records located in it
     HoodiePairData<Pair<Pair<Pair<String, String>, String>, Long>, Object[]> values = records.filter(needsValues)
-        .mapToPair(record -> Pair.of(location(record), Pair.of(position(record), record.getRecordKey())))
+        .mapToPair(recordAndNewVersion -> {
+          HoodieRecord<T> record = recordAndNewVersion.getLeft();
+          return Pair.of(location(record), Pair.of(position(record), record.getRecordKey()));
+        })
         .groupByKey()
         .map(locationAndPositions -> readValues(table, locationAndPositions.getKey(), baseFiles.get(locationAndPositions.getKey()),
             locationAndPositions.getValue()))
         .flatMap(List::iterator)
         .mapToPair(entry -> entry);
-    HoodieData<HoodieRecord<T>> located = records.filter(needsValues)
-        .mapToPair(record -> Pair.of(Pair.of(location(record), position(record)), record))
+    HoodieData<Pair<HoodieRecord<T>, Boolean>> located = records.filter(needsValues)
+        .mapToPair(recordAndNewVersion -> {
+          HoodieRecord<T> record = recordAndNewVersion.getLeft();
+          return Pair.of(Pair.of(location(record), position(record)), record);
+        })
         .leftOuterJoin(values)
         .values()
         .map(recordAndValues -> {
@@ -121,9 +127,9 @@ public final class ReplacedFormatMetaColumns {
           record.unseal();
           record.setReplacedFormatMetaColumnValues(replacedValues);
           record.seal();
-          return record;
+          return Pair.of(record, true);
         });
-    return records.filter(record -> !needsValues.apply(record)).union(located);
+    return records.filter(recordAndNewVersion -> !needsValues.apply(recordAndNewVersion)).union(located);
   }
 
   private static Pair<Pair<String, String>, String> location(HoodieRecord<?> record) {

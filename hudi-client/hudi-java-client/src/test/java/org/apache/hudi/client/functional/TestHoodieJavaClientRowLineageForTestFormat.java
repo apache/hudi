@@ -688,6 +688,39 @@ public class TestHoodieJavaClientRowLineageForTestFormat extends HoodieJavaClien
     keys(moved).forEach(key -> expectedStored.put(key, storedOnUpdate(rowLineage1.get(key))));
     assertEquals(expectedStored, new HashMap<>(readStoredRowLineage(storageConf, movedBaseFile)));
     assertUpdatedRowLineage(basePath, movedBaseFile, deriveRowLineage(storageConf, basePath, movedBaseFile), keys(moved), rowLineage1);
+    // A snapshot read, merging the positional deletes by position, gives neither the deleted key nor the moved rows in
+    // their old partition
+    assertEquals(Collections.emptySet(), readSnapshotKeys(PARTITION, updatesAsDeletesAndInserts));
+    assertEquals(keys(moved), readSnapshotKeys(OTHER_PARTITION, updatesAsDeletesAndInserts));
+  }
+
+  /**
+   * Returns the keys of the records a snapshot read of the latest file slices of the partition gives, merging the
+   * positional deletes of the log files by position if {@code usePositions}.
+   */
+  private Set<String> readSnapshotKeys(String partition, boolean usePositions) throws Exception {
+    String latestCommitTime = metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
+    HoodieSchema tableSchema = new TableSchemaResolver(metaClient).getTableSchema();
+    Set<String> keys = new HashSet<>();
+    List<FileSlice> fileSlices;
+    try (SyncableFileSystemView fsView = getFileSystemView(metaClient.reloadActiveTimeline())) {
+      fileSlices = fsView.getLatestFileSlices(partition).collect(Collectors.toList());
+    }
+    for (FileSlice fileSlice : fileSlices) {
+      try (HoodieFileGroupReader<IndexedRecord> reader = HoodieFileGroupReader.<IndexedRecord>builder()
+          .withReaderContext(new HoodieAvroReaderContext(storageConf, metaClient.getTableConfig(), Option.empty(), Option.empty()))
+          .withHoodieTableMetaClient(metaClient).withLatestCommitTime(latestCommitTime)
+          .withPartitionPath(partition).withBaseFileOption(fileSlice.getBaseFile()).withLogFiles(fileSlice.getLogFiles())
+          .withDataSchema(tableSchema).withRequestedSchema(tableSchema).withProps(new TypedProperties())
+          .withShouldUseRecordPosition(usePositions).build();
+           ClosableIterator<IndexedRecord> records = reader.getClosableIterator()) {
+        while (records.hasNext()) {
+          IndexedRecord record = records.next();
+          assertTrue(keys.add(record.get(record.getSchema().getField(HoodieRecord.RECORD_KEY_METADATA_FIELD).pos()).toString()), "Duplicate record");
+        }
+      }
+    }
+    return keys;
   }
 
   private List<String> readKeysInFileOrder(HoodieBaseFile baseFile) throws IOException {

@@ -755,8 +755,9 @@ public class HoodieIndexUtils {
    * <p>When the table format declares format meta columns, see {@link ReplacedFormatMetaColumns}, a record moved to
    * another partition keeps the values of the columns for the record it replaces: the existing records are read with
    * their positions in the base files and the values at these positions, which the new version of a moved record
-   * gets. In the update-as-delete-insert write mode of a table that populates the record key meta field, a record tagged
-   * as an update carries its position, where the write checks the record key and reads the values of the record it
+   * gets. The positions are checked against the record keys the base files store, so a table that does not populate
+   * the record key meta field gives a moved record the values on write. In the update-as-delete-insert write mode of a
+   * table that populates it, a record tagged as an update carries its position, where the write deletes the record it
    * replaces. A record tagged as a delete carries no position, which the write reads by key as for any other index.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeForPartitionUpdatesAndDeletionsIfNeeded(HoodieData<Pair<HoodieRecord<R>,
@@ -769,10 +770,10 @@ public class HoodieIndexUtils {
     ExistingRecordMerger<R> merger = new ExistingRecordMerger<>(config, hoodieTable, readerContext, writerSchema);
     HoodieWriteConfig updatedConfig = merger.updatedConfig;
     boolean hasFormatMetaColumns = !ReplacedFormatMetaColumns.getFormatMetaColumns(hoodieTable).isEmpty();
-    boolean keepReplacedValues = hasFormatMetaColumns && shouldUpdatePartitionPath;
+    boolean recordKeyPopulated = hoodieTable.getMetaClient().getTableConfig().isRecordKeyPopulated();
+    boolean keepReplacedValues = hasFormatMetaColumns && shouldUpdatePartitionPath && recordKeyPopulated;
     boolean tagPositions = hasFormatMetaColumns && config.shouldWriteUpdatesAsDeletesAndInserts()
-        && hoodieTable.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ
-        && hoodieTable.getMetaClient().getTableConfig().isRecordKeyPopulated();
+        && hoodieTable.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ && recordKeyPopulated;
     // completely new records
     HoodieData<HoodieRecord<R>> taggedNewRecords = incomingRecordsAndLocations.filter(p -> !p.getRight().isPresent()).map(Pair::getLeft);
     // the records found in existing base files

@@ -26,7 +26,6 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.function.SerializableBiFunction;
-import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodiePayloadProps;
@@ -134,6 +133,8 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
 
   @Override
   protected HoodieData<HoodieRecord<T>> updatesAsDeletesAndInserts(HoodieData<HoodieRecord<T>> taggedRecords,
+                                                                   String instantTime,
+                                                                   HoodieEngineContext context,
                                                                    HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table,
                                                                    int configuredShuffleParallelism) {
     HoodieWriteConfig config = table.getConfig();
@@ -146,11 +147,19 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
     // against the not-matched clauses on the insert path
     TypedProperties updateProps = TypedProperties.copy(props);
     updateProps.setProperty(HoodiePayloadProps.PAYLOAD_IS_UPDATE_RECORD_FOR_MOR, "true");
-    SerializableFunction<HoodieRecord<T>, Boolean> keptAsIs = record -> record.isDelete(deleteContext, updateProps)
-        || (isExpressionPayload(record) && record.shouldIgnore(schema, updateProps));
-    return ReplacedFormatMetaColumns.set(keepLatestLocations(taggedRecords, parallelism), table, keptAsIs)
-        .flatMap(record -> {
-          if (!record.isCurrentLocationKnown() || keptAsIs.apply(record)) {
+    // Whether a new version of the record goes to another file group is evaluated once per record, which evaluates the
+    // clauses of a Spark SQL MERGE INTO record
+    HoodieData<Pair<HoodieRecord<T>, Boolean>> recordsAndNewVersions = keepLatestLocations(taggedRecords, parallelism)
+        .map(record -> Pair.of(record, record.isCurrentLocationKnown() && !record.isDelete(deleteContext, updateProps)
+            && !(isExpressionPayload(record) && record.shouldIgnore(schema, updateProps))));
+    if (!ReplacedFormatMetaColumns.getFormatMetaColumns(table).isEmpty()) {
+      // Setting the values of the format meta columns reads the records more than once
+      recordsAndNewVersions.persist(config.getTaggedRecordStorageLevel(), context, HoodieDataCacheKey.of(config.getBasePath(), instantTime));
+    }
+    return ReplacedFormatMetaColumns.set(recordsAndNewVersions, table)
+        .flatMap(recordAndNewVersion -> {
+          HoodieRecord<T> record = recordAndNewVersion.getLeft();
+          if (!recordAndNewVersion.getRight()) {
             return Collections.singletonList(record).iterator();
           }
           HoodieRecord<T> insertRecord = isExpressionPayload(record)

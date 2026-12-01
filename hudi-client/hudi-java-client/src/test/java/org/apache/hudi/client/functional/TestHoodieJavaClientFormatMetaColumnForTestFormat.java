@@ -253,27 +253,30 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
 
   /**
    * Whether the delete is a delete operation rather than an upsert of a delete record, whether updates are written as
-   * deletes and inserts, and whether the update moves the records to the other partition rather than updating them in
-   * place, with the update of partition paths disabled.
+   * deletes and inserts, whether the update moves the records to the other partition rather than updating them in
+   * place, and whether the index updates partition paths, which makes it look the records up merged with their current
+   * versions.
    */
   private static Stream<Arguments> deletedDuplicateCases() {
     return Stream.of(
-        Arguments.of(false, false, true),
-        Arguments.of(true, false, true),
-        Arguments.of(true, true, true),
-        Arguments.of(true, true, false));
+        Arguments.of(false, false, true, true),
+        Arguments.of(true, false, true, true),
+        Arguments.of(true, true, true, true),
+        Arguments.of(true, true, false, true),
+        Arguments.of(true, true, false, false));
   }
 
   /**
    * A base file holds a key in its first two rows, and a delete removes the key: by key from a log file, which the file
    * group reader applies to both rows and reports once, or by position in the update-as-delete-insert write mode. The
    * rows after the key that an update then moves to the other partition, or updates in place, get the values of their
-   * own rows, and a snapshot read gives neither the deleted key nor the replaced rows.
+   * own rows, and a snapshot read gives neither the deleted key nor the replaced rows, merging the deletes by position
+   * when they are positional.
    */
   @ParameterizedTest
   @MethodSource("deletedDuplicateCases")
   void testRecordUpdatedAfterDeletedDuplicateKeepsFirstInstantTime(boolean deleteOperation, boolean updatesAsDeletesAndInserts,
-                                                                    boolean moveToOtherPartition) throws Exception {
+                                                                    boolean moveToOtherPartition, boolean updatePartitionPath) throws Exception {
     initTable(HoodieTableType.MERGE_ON_READ);
     List<HoodieRecord> inserts = new ArrayList<>(dataGen.generateInsertsForPartition("001", 5, PARTITION));
     inserts.sort(Comparator.comparing(HoodieRecord::getRecordKey));
@@ -292,7 +295,7 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
     assertEquals(Arrays.asList(duplicated.getRecordKey(), duplicated.getRecordKey()), keysInFileOrder.subList(0, 2), keysInFileOrder::toString);
     assertEquals(6, keysInFileOrder.size());
 
-    HoodieJavaWriteClient client = getHoodieWriteClient(buildGlobalSimpleIndexConfig(updatesAsDeletesAndInserts, 0L, moveToOtherPartition));
+    HoodieJavaWriteClient client = getHoodieWriteClient(buildGlobalSimpleIndexConfig(updatesAsDeletesAndInserts, 0L, updatePartitionPath));
     if (deleteOperation) {
       String deleteTime = WriteClientTestUtils.createNewInstantTime();
       WriteClientTestUtils.startCommitWithTime(client, deleteTime);
@@ -303,7 +306,7 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
       write(client, dataGen.generateDeletesFromExistingRecords(Collections.singletonList(duplicated)), true);
     }
     assertTrue(getOnlyLatestFileSlice(PARTITION).getLogFiles().findAny().isPresent(), "The delete is expected in a log file");
-    assertFalse(readSnapshotKeys(PARTITION).contains(duplicated.getRecordKey()));
+    assertFalse(readSnapshotKeys(PARTITION, updatesAsDeletesAndInserts).contains(duplicated.getRecordKey()));
 
     // The rows after the deleted duplicate are read at their own positions
     List<HoodieRecord> updated = inserts.subList(1, 5);
@@ -315,14 +318,15 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
       assertEquals(Pair.of(Long.parseLong(insertTime), Long.parseLong(updateTime)), liveValues.get(record.getRecordKey()));
     }
     Set<String> updatedKeys = updated.stream().map(HoodieRecord::getRecordKey).collect(Collectors.toSet());
-    assertEquals(moveToOtherPartition ? Collections.emptySet() : updatedKeys, readSnapshotKeys(PARTITION));
-    assertEquals(moveToOtherPartition ? updatedKeys : Collections.emptySet(), readSnapshotKeys(OTHER_PARTITION));
+    assertEquals(moveToOtherPartition ? Collections.emptySet() : updatedKeys, readSnapshotKeys(PARTITION, updatesAsDeletesAndInserts));
+    assertEquals(moveToOtherPartition ? updatedKeys : Collections.emptySet(), readSnapshotKeys(OTHER_PARTITION, updatesAsDeletesAndInserts));
   }
 
   /**
-   * Returns the keys of the records a snapshot read of the latest file slices of the partition gives.
+   * Returns the keys of the records a snapshot read of the latest file slices of the partition gives, merging the
+   * positional deletes of the log files by position if {@code usePositions}.
    */
-  private Set<String> readSnapshotKeys(String partition) throws Exception {
+  private Set<String> readSnapshotKeys(String partition, boolean usePositions) throws Exception {
     String latestCommitTime = metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
     HoodieSchema tableSchema = new TableSchemaResolver(metaClient).getTableSchema();
     Set<String> keys = new HashSet<>();
@@ -335,7 +339,8 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
           .withReaderContext(new HoodieAvroReaderContext(storageConf, metaClient.getTableConfig(), Option.empty(), Option.empty()))
           .withHoodieTableMetaClient(metaClient).withLatestCommitTime(latestCommitTime)
           .withPartitionPath(partition).withBaseFileOption(fileSlice.getBaseFile()).withLogFiles(fileSlice.getLogFiles())
-          .withDataSchema(tableSchema).withRequestedSchema(tableSchema).withProps(new TypedProperties()).build();
+          .withDataSchema(tableSchema).withRequestedSchema(tableSchema).withProps(new TypedProperties())
+          .withShouldUseRecordPosition(usePositions).build();
            ClosableIterator<IndexedRecord> records = reader.getClosableIterator()) {
         while (records.hasNext()) {
           IndexedRecord record = records.next();
