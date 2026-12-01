@@ -42,7 +42,7 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.{attributeEquals, Matc
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AssertTrue, Attribute, AttributeReference, BoundReference, CaseWhen, Coalesce, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, GetStructField, GreaterThan, GreaterThanOrEqual, If, IsNotNull, IsNull, Literal, Murmur3Hash, NamedExpression, Not, Or, PredicateHelper, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
@@ -448,6 +448,24 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   private val insertingActions: Seq[InsertAction] = mergeInto.notMatchedActions.collect { case u: InsertAction => u}
   private val deletingActions: Seq[DeleteAction] = mergeInto.matchedActions.collect { case u: DeleteAction => u}
 
+  /**
+   * Conditions and assignments of the updating actions. The payload checks every updating action
+   * before the deleting one, so an updating action written after the deleting action also requires
+   * the delete condition not to hold, as only the first matched clause that holds applies. That
+   * check comes first, so the update condition is not evaluated for a row the deleting action takes.
+   */
+  private lazy val updatingConditionsAndAssignments: Seq[(Option[Expression], Seq[Assignment])] = {
+    val deletingActionIndex = mergeInto.matchedActions.indexWhere(_.isInstanceOf[DeleteAction])
+    mergeInto.matchedActions.zipWithIndex.collect {
+      case (update: UpdateAction, index) if deletingActionIndex >= 0 && index > deletingActionIndex =>
+        val deleteCondition = deletingActions.head.condition.getOrElse(Literal.TrueLiteral)
+        val notDeleted = Not(Coalesce(Seq(deleteCondition, Literal.FalseLiteral)))
+        (Some(update.condition.map(And(notDeleted, _)).getOrElse(notDeleted)), update.assignments)
+      case (update: UpdateAction, _) =>
+        (update.condition, update.assignments)
+    }
+  }
+
   private def hasPrimaryKey(): Boolean = {
     hoodieCatalogTable.tableConfig.getRecordKeyFields.isPresent
   }
@@ -619,7 +637,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     def keepsValue(attr: Attribute, value: Expression): Boolean = value.semanticEquals(attr) ||
       equatedValues.exists(sides => sides.exists(_.semanticEquals(attr)) && sides.exists(_.semanticEquals(value)))
 
-    val conditions = updatingActions.map(_.condition.getOrElse(Literal.TrueLiteral))
+    val conditions = updatingConditionsAndAssignments.map(_._1.getOrElse(Literal.TrueLiteral))
     val changesPartition = updatingActions.map { action =>
       partitionAttrs.map(attr => updated(action, attr) -> attr)
         .collect { case (value, attr) if !keepsValue(attr, value) => Not(EqualNullSafe(value, attr)): Expression }
@@ -814,7 +832,9 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       PAYLOAD_UPDATE_CONDITION_AND_ASSIGNMENTS ->
         // NOTE: For updating clause we allow partial assignments, where only some of the fields of the target
         //       table's records are updated (w/ the missing ones keeping their existing values)
-        serializeConditionalAssignments(updatingActions.map(a => (clauseCondition(a.condition), a.assignments)),
+        serializeConditionalAssignments(updatingConditionsAndAssignments.map { case (condition, assignments) =>
+          (clauseCondition(condition), assignments)
+        },
           parameters,
           partialAssignmentMode = Some(PartialAssignmentMode.ORIGINAL_VALUE),
           keepUpdatedFieldsOnly = writePartialUpdates),
@@ -988,8 +1008,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
                                          partialAssignmentMode: Option[PartialAssignmentMode],
                                          keepUpdatedFieldsOnly: Boolean,
                                          validator: Expression => Unit): Map[Expression, Seq[Alias]] = {
-    // The payload applies the first clause whose condition holds, so the map keeps the order of the clauses
-    val boundConditionalAssignments = ListMap(
+    val boundConditionalAssignments =
       conditionalAssignments.map {
         case (condition, assignments) =>
           val boundCondition = condition.map(bindReferences(_, props)).getOrElse(Literal.create(true, BooleanType))
@@ -1014,9 +1033,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
             }
 
           boundCondition -> boundAssignmentExprs
-      }: _*)
-
-    boundConditionalAssignments
+      }
+    // The payload applies the first clause whose condition holds, so keep the clauses in the order
+    // written, keeping the first of the clauses that share a condition
+    boundConditionalAssignments.foldLeft(ListMap.empty[Expression, Seq[Alias]]) {
+      case (clauses, (condition, assignments)) =>
+        if (clauses.contains(condition)) clauses else clauses + (condition -> assignments)
+    }
   }
 
   /**

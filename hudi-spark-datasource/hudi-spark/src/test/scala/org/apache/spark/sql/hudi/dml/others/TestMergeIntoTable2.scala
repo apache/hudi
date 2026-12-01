@@ -2565,4 +2565,220 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test MergeInto applies the first matched clause that holds, in the order written") {
+    val deleteClause = "when matched and s.flag in ('both', 'delete') then delete"
+    val updateClause = "when matched and s.flag in ('both', 'update') then update set " +
+      "id = s.id, name = s.name, price = s.price, ts = s.ts"
+    for (tableType <- Seq("cow", "mor"); deleteFirst <- Seq(true, false)) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  price double,
+             |  ts long
+             |) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
+             | location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000), (2, 'a2', 20, 1000), (3, 'a3', 30, 1000)")
+        val clauses = if (deleteFirst) s"$deleteClause $updateClause" else s"$updateClause $deleteClause"
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (
+             |  select 1 as id, 'u1' as name, 11D as price, 1001L as ts, 'both' as flag
+             |  union all select 2, 'u2', 22D, 1001L, 'update'
+             |  union all select 3, 'u3', 33D, 1001L, 'delete'
+             |) s
+             |on t.id = s.id
+             |$clauses
+             |""".stripMargin)
+        val updatedFirstRow = if (deleteFirst) Seq.empty else Seq(Seq(1, "u1", 11.0, 1001))
+        checkAnswer(s"select id, name, price, ts from $tableName order by id")(
+          updatedFirstRow :+ Seq(2, "u2", 22.0, 1001): _*)
+      }
+    }
+  }
+
+  test("Test MergeInto applies the first of several matched update clauses that holds") {
+    def updateClause(condition: String, name: String): String =
+      s"when matched and $condition then update set id = s.id, name = '$name', price = s.price, ts = s.ts"
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  price double,
+             |  ts long
+             |) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
+             | location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000)")
+        val clauses = Seq(
+          updateClause("s.flag = 'a'", "c1"),
+          updateClause("s.flag = 'x'", "c2"),
+          updateClause("s.flag = 'x'", "c3"),
+          updateClause("s.price > 1", "c4"),
+          updateClause("s.price > 2", "c5"),
+          updateClause("s.price > 3", "c6"))
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 11D as price, 1001L as ts, 'x' as flag) s
+             |on t.id = s.id
+             |${clauses.mkString("\n")}
+             |""".stripMargin)
+        checkAnswer(s"select id, name, price, ts from $tableName")(Seq(1, "c2", 11.0, 1001))
+      }
+    }
+  }
+
+  test("Test MergeInto applies the delete clause written before an update clause that moves a record of a pkless table") {
+    for (tableType <- Seq("cow", "mor"); deleteFirst <- Seq(true, false)) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, dep string) using hudi
+             | tblproperties (type = '$tableType')
+             | partitioned by (dep)
+             | location '${tmp.getCanonicalPath}/$tableName'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'd1'), (2, 'a2', 'd1')")
+        val deleteClause = "when matched and s.flag = 'both' then delete"
+        val updateClause = "when matched and s.id > 0 then update set dep = 'd2'"
+        val clauses = if (deleteFirst) s"$deleteClause $updateClause" else s"$updateClause $deleteClause"
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 'both' as flag union all select 2, 'update') s
+             |on t.id = s.id
+             |$clauses
+             |""".stripMargin)
+        val movedFirstRow = if (deleteFirst) Seq.empty else Seq(Seq(1, "a1", "d2"))
+        checkPartitionedRows(tableName, "dep")(movedFirstRow :+ Seq(2, "a2", "d2"): _*)
+      }
+    }
+  }
+
+  test("Test MergeInto does not evaluate an update condition written after a delete clause that holds") {
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  price double,
+             |  ts long
+             |) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
+             | location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000), (2, 'a2', 20, 1000)")
+        // With ANSI casts the update condition throws for row 1, which the delete clause takes first
+        withSQLConf("spark.sql.ansi.enabled" -> "true") {
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (
+               |  select 1 as id, 'abc' as v, 1001L as ts, 'delete' as flag
+               |  union all select 2, '5', 1001L, 'update'
+               |) s
+               |on t.id = s.id
+               |when matched and s.flag = 'delete' then delete
+               |when matched and cast(s.v as int) > 0 then update set price = cast(s.v as int), ts = s.ts
+               |""".stripMargin)
+        }
+        checkAnswer(s"select id, name, price, ts from $tableName order by id")(Seq(2, "a2", 5.0, 1001))
+      }
+    }
+  }
+
+  test("Test MergeInto applies the unconditional update clause written after a delete clause that does not hold") {
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  price double,
+             |  ts long
+             |) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
+             | location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000), (2, 'a2', 20, 1000), (3, 'a3', 30, 1000)")
+        // The delete condition is true for row 1, false for row 2 and NULL for row 3
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (
+             |  select 1 as id, 'u1' as name, 11D as price, 1001L as ts, 'delete' as flag
+             |  union all select 2, 'u2', 22D, 1001L, 'keep'
+             |  union all select 3, 'u3', 33D, 1001L, cast(null as string)
+             |) s
+             |on t.id = s.id
+             |when matched and s.flag = 'delete' then delete
+             |when matched then update set id = s.id, name = s.name, price = s.price, ts = s.ts
+             |""".stripMargin)
+        checkAnswer(s"select id, name, price, ts from $tableName order by id")(
+          Seq(2, "u2", 22.0, 1001),
+          Seq(3, "u3", 33.0, 1001))
+      }
+    }
+  }
+
+  test("Test MergeInto applies the first of several not matched insert clauses that holds") {
+    def insertClause(condition: String, name: String): String =
+      s"when not matched and $condition then insert (id, name, price, ts) values (s.id, '$name', s.price, s.ts)"
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  price double,
+             |  ts long
+             |) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
+             | location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000)")
+        val clauses = Seq(
+          insertClause("s.flag = 'a'", "c1"),
+          insertClause("s.flag = 'x'", "c2"),
+          insertClause("s.flag = 'x'", "c3"),
+          insertClause("s.price > 1", "c4"),
+          insertClause("s.price > 2", "c5"),
+          insertClause("s.price > 3", "c6"))
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (
+             |  select 2 as id, 11D as price, 1001L as ts, 'x' as flag
+             |  union all select 3, 11D, 1001L, 'y'
+             |) s
+             |on t.id = s.id
+             |${clauses.mkString("\n")}
+             |""".stripMargin)
+        checkAnswer(s"select id, name, price, ts from $tableName order by id")(
+          Seq(1, "a1", 10.0, 1000),
+          Seq(2, "c2", 11.0, 1001),
+          Seq(3, "c4", 11.0, 1001))
+      }
+    }
+  }
 }
