@@ -68,6 +68,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -347,6 +348,45 @@ public class TestSparkUpdatesAsDeletesAndInserts extends SparkClientFunctionalTe
       assertEquals(updates.stream().map(HoodieRecord::getRecordKey).collect(Collectors.toSet()),
           records.values().stream().filter(record -> upsertTime.equals(record.get(HoodieRecord.COMMIT_TIME_METADATA_FIELD).toString()))
               .map(record -> record.get(HoodieRecord.RECORD_KEY_METADATA_FIELD).toString()).collect(Collectors.toSet()));
+    }
+  }
+
+  /**
+   * A prepped delete of a key with two rows in the base file of its file group fails, instead of writing a positional
+   * delete and, for an upsert, a new version of the record once per row.
+   */
+  @Test
+  void testPreppedDeleteOfKeyWithTwoRowsInBaseFileRejected() throws IOException {
+    Properties tableProperties = new Properties();
+    tableProperties.setProperty(HoodieTableConfig.PARTITION_FIELDS.key(), "partition_path");
+    HoodieTableMetaClient metaClient = getHoodieMetaClient(HoodieTableType.MERGE_ON_READ, tableProperties);
+    HoodieWriteConfig config = getConfigBuilder(true, HoodieIndex.IndexType.SIMPLE).withProperties(keyGenProps())
+        .withWriteUpdatesAsDeletesAndInserts(true).build();
+    HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
+      String insertTime = client.startCommit();
+      List<HoodieRecord> inserts = new ArrayList<>(dataGen.generateInserts(insertTime, 10));
+      HoodieRecord duplicated = inserts.get(0);
+      inserts.addAll(dataGen.generateUpdates(insertTime, Collections.singletonList(duplicated)));
+      writeAndCommit(client, insertTime, client.insert(jsc().parallelize(inserts, 1), insertTime));
+      HoodieTableFileSystemView fsView = HoodieTableFileSystemView.fileListingBasedFileSystemView(
+          context(), HoodieTableMetaClient.reload(metaClient), metaClient.reloadActiveTimeline().filterCompletedInstants());
+      HoodieBaseFile baseFile;
+      try {
+        baseFile = fsView.getLatestBaseFiles(duplicated.getPartitionPath()).findFirst().get();
+      } finally {
+        fsView.close();
+      }
+      assertEquals(2, readRecordKeys(config, baseFile).stream().filter(duplicated.getRecordKey()::equals).count());
+
+      String deleteTime = client.startCommit();
+      List<HoodieRecord> deletes = dataGen.generateDeletesFromExistingRecords(Collections.singletonList(duplicated)).stream()
+          .map(record -> HoodieIndexUtils.tagRecord(record, new HoodieRecordLocation(baseFile.getCommitTime(), baseFile.getFileId())))
+          .collect(Collectors.toList());
+      Exception exception = assertThrows(Exception.class,
+          () -> client.deletePrepped(jsc().parallelize(deletes, 1), deleteTime).collect());
+      assertTrue(exceptionChainContains(exception, "Record key " + duplicated.getKey() + " has more than one row in the base file of file group "
+          + baseFile.getFileId()), "a key with two rows must be refused but got: " + exception);
     }
   }
 

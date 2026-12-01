@@ -1214,6 +1214,8 @@ public class HoodieIndexUtils {
    * Sets the row position of each tagged record whose location has none, read from the latest base
    * file of the located file group the way the simple index reads it. The update-as-delete-insert write
    * mode writes the delete of a located record to the log as a positional delete against that base file.
+   * The location takes the instant of that base file, as the simple index gives it, since the instant the
+   * record was located with can name an older base file of the file group, where the position holds another row.
    */
   private static <R> HoodieData<HoodieRecord<R>> tagPositionsOfLocatedRecords(HoodieData<HoodieRecord<R>> taggedRecords,
                                                                            HoodieWriteConfig config,
@@ -1236,26 +1238,33 @@ public class HoodieIndexUtils {
     } catch (IOException e) {
       throw new HoodieIOException("Failed to create the key generator to read record keys", e);
     }
-    HoodiePairData<Pair<HoodieKey, String>, Long> positions = table.getContext().parallelize(baseFiles, baseFiles.size())
+    HoodiePairData<Pair<HoodieKey, String>, Pair<HoodieKey, HoodieRecordLocation>> baseFileRows = table.getContext()
+        .parallelize(baseFiles, baseFiles.size())
         .flatMap(baseFile -> new HoodieKeyLocationFetchHandle(config, table, baseFile, keyGeneratorOpt).locations())
         .mapToPair(entry -> {
           Pair<HoodieKey, HoodieRecordLocation> keyAndLocation = (Pair<HoodieKey, HoodieRecordLocation>) entry;
-          return Pair.of(Pair.of(keyAndLocation.getLeft(), keyAndLocation.getRight().getFileId()), keyAndLocation.getRight().getPosition());
+          return Pair.of(Pair.of(keyAndLocation.getLeft(), keyAndLocation.getRight().getFileId()), keyAndLocation);
         });
+    // A record would otherwise be written once per row of its key, so a key with more than one row fails the write
+    HoodiePairData<Pair<HoodieKey, String>, Pair<HoodieKey, HoodieRecordLocation>> baseFileLocations = baseFileRows
+        .reduceByKey((keyAndLocation, otherKeyAndLocation) -> {
+          throw new HoodieIndexException("Record key " + keyAndLocation.getLeft() + " has more than one row in the base file of file group "
+              + keyAndLocation.getRight().getFileId() + ", at positions " + keyAndLocation.getRight().getPosition() + " and "
+              + otherKeyAndLocation.getRight().getPosition());
+        }, taggedRecords.deduceNumPartitions());
     HoodieData<HoodieRecord<R>> positionedRecords = taggedRecords.filter(HoodieIndexUtils::isLocatedWithoutPosition)
         // NOTE: the record may hold an instance of [[InternalRow]] pointing into a shared, mutable buffer,
         //       so it has to be copied before the shuffle
         .mapToPair(record -> Pair.of(Pair.of(record.getKey(), record.getCurrentLocation().getFileId()), record.copy()))
-        .leftOuterJoin(positions)
+        .leftOuterJoin(baseFileLocations)
         .values()
-        .map(recordAndPosition -> {
-          HoodieRecord<R> record = recordAndPosition.getLeft();
-          HoodieRecordLocation location = record.getCurrentLocation();
-          long position = recordAndPosition.getRight().orElseThrow(() -> new HoodieIndexException(
-              "Record key " + record.getKey() + " is not in the base file of file group " + location.getFileId()));
+        .map(recordAndBaseFileLocation -> {
+          HoodieRecord<R> record = recordAndBaseFileLocation.getLeft();
+          HoodieRecordLocation baseFileLocation = recordAndBaseFileLocation.getRight().map(Pair::getRight).orElseThrow(() -> new HoodieIndexException(
+              "Record key " + record.getKey() + " is not in the base file of file group " + record.getCurrentLocation().getFileId()));
           HoodieRecord<R> positionedRecord = record.newInstance(record.getKey());
           positionedRecord.setIgnoreIndexUpdate(record.getIgnoreIndexUpdate());
-          return tagRecord(positionedRecord, new HoodieRecordLocation(location.getInstantTime(), location.getFileId(), position));
+          return tagRecord(positionedRecord, baseFileLocation);
         });
     return taggedRecords.filter(record -> !isLocatedWithoutPosition(record)).union(positionedRecords);
   }
