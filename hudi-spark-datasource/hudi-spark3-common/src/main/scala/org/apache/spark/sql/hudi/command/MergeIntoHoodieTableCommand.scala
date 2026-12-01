@@ -61,6 +61,7 @@ import org.apache.spark.sql.types.{BooleanType, StructField, StructType}
 import java.util.Base64
 
 import scala.collection.JavaConverters._
+import scala.collection.immutable.ListMap
 import scala.util.Try
 
 /**
@@ -904,7 +905,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
                                          partialAssignmentMode: Option[PartialAssignmentMode],
                                          keepUpdatedFieldsOnly: Boolean,
                                          validator: Expression => Unit): Map[Expression, Seq[Alias]] = {
-    val boundConditionalAssignments =
+    // The payload applies the first clause whose condition holds, so the map keeps the order of the clauses
+    val boundConditionalAssignments = ListMap(
       conditionalAssignments.map {
         case (condition, assignments) =>
           val boundCondition = condition.map(bindReferences(_, props)).getOrElse(Literal.create(true, BooleanType))
@@ -929,7 +931,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
             }
 
           boundCondition -> boundAssignmentExprs
-      }.toMap
+      }: _*)
 
     boundConditionalAssignments
   }

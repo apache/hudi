@@ -798,6 +798,35 @@ class TestMergeIntoTableWithNonRecordKeyField extends HoodieSparkSqlTestBase wit
     }
   }
 
+  test("Test MergeInto keeps the order of four not matched clauses when it moves a matched record of a pkless table") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           | create table $tableName (id int, name string, dep string) using hudi
+           | tblproperties (type = 'cow')
+           | partitioned by (dep)
+           | location '${tmp.getCanonicalPath}/$tableName'
+         """.stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 'd1')")
+      // The record of id 1 moves to d2, and each new id takes the first not matched clause whose condition holds
+      spark.sql(
+        s"""
+           | merge into $tableName t
+           | using (select 1 as id, 'a1m' as name, 'd2' as dep union all select 3, 'n3', 'd1'
+           |   union all select 5, 'n5', 'd1' union all select 6, 'n6', 'd1' union all select 7, 'n7', 'd1') s
+           | on t.id = s.id
+           | when matched then update set *
+           | when not matched and s.id > 4 then insert (id, name, dep) values (s.id, 'c1', s.dep)
+           | when not matched and s.id > 5 then insert (id, name, dep) values (s.id, 'c2', s.dep)
+           | when not matched and s.id > 6 then insert (id, name, dep) values (s.id, 'c3', s.dep)
+           | when not matched then insert (id, name, dep) values (s.id, 'c4', s.dep)
+         """.stripMargin)
+      checkAnswer(s"select id, name, dep from $tableName order by id")(
+        Seq(1, "a1m", "d2"), Seq(3, "c4", "d1"), Seq(5, "c1", "d1"), Seq(6, "c1", "d1"), Seq(7, "c1", "d1"))
+    }
+  }
+
   test("Test MergeInto moves a matched record of a pkless cow table with an ordering field only when its update applies") {
     withTempDir { tmp =>
       val tableName = generateTableName
