@@ -1725,6 +1725,26 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test MergeInto without update clause inserts a new key into an existing bucket under commit time ordering") {
+    withTempDir { tmp =>
+      for (tableType <- Seq("cow", "mor")) {
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, price double) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', hoodie.index.type = 'BUCKET',
+             |  hoodie.bucket.index.num.buckets = '1')
+             | location '${tmp.getCanonicalPath}/$tableName'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10.0), (2, 'a2', 20.0)")
+        // The bucket index locates the new id 7 in the bucket of ids 1 and 2, and the read tells that it is new
+        spark.sql(s"merge into $tableName t using (select 7 as id, 'n7' as name, 7.0 as price union all " +
+          "select 1, 'zz', 0.0) s on t.id = s.id when not matched then insert *")
+        checkAnswer(s"select id, name, price from $tableName")(Seq(1, "a1", 10.0), Seq(2, "a2", 20.0), Seq(7, "n7", 7.0))
+      }
+    }
+  }
+
   test("Test Merge into with RuntimeReplaceable func such as nvl") {
     withTempDir { tmp =>
       val tableName = generateTableName
