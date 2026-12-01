@@ -1046,6 +1046,7 @@ public class HoodieTableMetaClient implements Serializable {
     private String partitionValueExtractorClass;
     private String keyGeneratorType;
     private Boolean slashSeparatedDatePartitioning;
+    private Boolean timestampPartitionFractionalSeconds;
     private Boolean hiveStylePartitioningEnable;
     private Boolean urlEncodePartitioning;
     private HoodieTimelineTimeZone commitTimeZone;
@@ -1248,6 +1249,11 @@ public class HoodieTableMetaClient implements Serializable {
 
     public TableBuilder setSlashSeparatedDatePartitioning(Boolean slashSeparatedDatePartitioning) {
       this.slashSeparatedDatePartitioning = slashSeparatedDatePartitioning;
+      return this;
+    }
+
+    public TableBuilder setTimestampPartitionFractionalSeconds(Boolean timestampPartitionFractionalSeconds) {
+      this.timestampPartitionFractionalSeconds = timestampPartitionFractionalSeconds;
       return this;
     }
 
@@ -1485,6 +1491,9 @@ public class HoodieTableMetaClient implements Serializable {
       if (hoodieConfig.contains(HoodieTableConfig.SLASH_SEPARATED_DATE_PARTITIONING)) {
         setSlashSeparatedDatePartitioning(hoodieConfig.getBoolean(HoodieTableConfig.SLASH_SEPARATED_DATE_PARTITIONING));
       }
+      if (hoodieConfig.contains(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)) {
+        setTimestampPartitionFractionalSeconds(hoodieConfig.getBoolean(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS));
+      }
       if (hoodieConfig.contains(HoodieTableConfig.PARTITION_EXTRACTOR_CLASS)) {
         setPartitionValueExtractorClass(hoodieConfig.getString(HoodieTableConfig.PARTITION_EXTRACTOR_CLASS));
       }
@@ -1608,6 +1617,16 @@ public class HoodieTableMetaClient implements Serializable {
       if (null != partitionFields) {
         tableConfig.setValue(HoodieTableConfig.PARTITION_FIELDS, partitionFields);
       }
+      if (null != timestampPartitionFractionalSeconds) {
+        ValidationUtils.checkArgument(!timestampPartitionFractionalSeconds || tableVersion.greaterThanOrEquals(HoodieTableVersion.TEN),
+            () -> HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key() + "=true needs table version 10 or later, since an older "
+                + "writer truncates the fractional seconds of a TIMESTAMP partition value; the table is created at version " + tableVersion.versionCode());
+        tableConfig.setValue(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS, Boolean.toString(timestampPartitionFractionalSeconds));
+      } else if (StringUtils.nonEmpty(partitionFields)) {
+        // Recorded even when false, so a later change of the default never changes the table's layout
+        tableConfig.setValue(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS,
+            Boolean.toString(tableVersion.greaterThanOrEquals(HoodieTableVersion.TEN)));
+      }
       if (null != recordKeyFields) {
         tableConfig.setValue(HoodieTableConfig.RECORDKEY_FIELDS, recordKeyFields);
       }
@@ -1719,6 +1738,15 @@ public class HoodieTableMetaClient implements Serializable {
 
     public HoodieTableMetaClient initTable(StorageConfiguration<?> storageConf, StoragePath basePath) throws IOException {
       Properties props = build();
+      String fractionalSecondsKey = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key();
+      if (null == timestampPartitionFractionalSeconds && props.containsKey(fractionalSecondsKey)
+          && HoodieStorageUtils.getStorage(basePath, storageConf).exists(
+              new StoragePath(new StoragePath(basePath, METAFOLDER_NAME), HoodieTableConfig.HOODIE_PROPERTIES_FILE))) {
+        // Only a new table takes the default. A table that exists and records no value truncates, and has to keep
+        // doing so when it is initialized again, as ALTER TABLE RENAME does from the table's own properties. A
+        // recorded value comes back only through the properties the table is initialized from.
+        props.remove(fractionalSecondsKey);
+      }
       createTableLayoutOnStorage(storageConf, basePath, props, timelineLayoutVersion, true);
       HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder().setConf(storageConf).setBasePath(basePath)
           .setMetaserverConfig(props)

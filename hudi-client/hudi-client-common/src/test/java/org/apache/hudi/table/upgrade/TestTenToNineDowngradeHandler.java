@@ -19,17 +19,24 @@
 package org.apache.hudi.table.upgrade;
 
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.engine.HoodieLocalEngineContext;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.testutils.FileCreateUtils;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieUpgradeDowngradeException;
 import org.apache.hudi.table.HoodieTable;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -165,6 +172,70 @@ class TestTenToNineDowngradeHandler {
     assertEquals(MetaFieldsMode.COMMIT_TIME_ONLY.name(),
         up.propertiesToUpdate().get(HoodieTableConfig.META_FIELDS_MODE),
         "the retained mode must still be COMMIT_TIME_ONLY after upgrading again");
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "true,  'ts=2024-02-29 10%3A30%3A00.123456',        true",
+      "true,  '2024-02-29 10%3A30%3A00.5',                true",
+      "true,  'ts=2024-02-29 10%3A30%3A00.000001/name=a', true",
+      "true,  'name=a/ts=2024-02-29 10%3A30%3A00.12',     true",
+      // a truncating writer produces the same paths
+      "true,  'ts=2024-02-29 10%3A30%3A00',               false",
+      "true,  'ts=2024-02-29',                            false",
+      "true,  'name=v1.5',                                false",
+      // not how the SQL key generator ends a TIMESTAMP value
+      "true,  'ts=2024-02-29 10%3A30%3A00.5-a',           false",
+      "true,  'ts=2024-02-29 10%3A30%3A00.1234567',       false",
+      // the table truncates, so the path is not a TIMESTAMP value's
+      "false, 'ts=2024-02-29 10%3A30%3A00.123456',        false",
+  })
+  void downgradeIsRefusedOnlyWhenAPartitionPathKeepsFractionalSeconds(
+      boolean fractionalSeconds, String partitionPath, boolean refused, @TempDir Path basePath) throws Exception {
+    // A version 9 writer predates the property and truncates a TIMESTAMP partition value to whole seconds, so it
+    // would route an update of a row with fractional seconds to another partition path. The table has no schema:
+    // the paths decide, since the schema of a table that drops its partition columns reads them back as strings.
+    HoodieTableMetaClient metaClient = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test_table")
+        .setTableVersion(HoodieTableVersion.TEN)
+        .setRecordKeyFields("id")
+        .setPartitionFields("ts")
+        .setTimestampPartitionFractionalSeconds(fractionalSeconds)
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), basePath.toString());
+    FileCreateUtils.createPartitionMetaFile(basePath.toString(), partitionPath);
+    HoodieTable table = mock(HoodieTable.class);
+    when(table.getMetaClient()).thenReturn(metaClient);
+    SupportsUpgradeDowngrade helper = mock(SupportsUpgradeDowngrade.class);
+    when(helper.getTable(any(HoodieWriteConfig.class), any(HoodieEngineContext.class))).thenReturn(table);
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath.toString()).build();
+    HoodieEngineContext context = new HoodieLocalEngineContext(HoodieTestUtils.getDefaultStorageConf());
+
+    if (refused) {
+      HoodieUpgradeDowngradeException ex = assertThrows(HoodieUpgradeDowngradeException.class,
+          () -> TenToNineDowngradeHandler.checkDowngradable(writeConfig, context, metaClient));
+      assertTrue(ex.getMessage().contains(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key() + "=true and partition path " + partitionPath),
+          "the message must name the property and the partition path: " + ex.getMessage());
+    } else {
+      TenToNineDowngradeHandler.checkDowngradable(writeConfig, context, metaClient);
+      // A version 9 writer truncates from here on, so the downgraded table records the truncating layout
+      assertEquals(fractionalSeconds ? "false" : null, new TenToNineDowngradeHandler().downgrade(writeConfig, context, "001", helper)
+          .propertiesToUpdate().get(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS));
+    }
+  }
+
+  @Test
+  void tableCreationBelowVersionTenRefusesFractionalSecondsInTimestampPartitionPaths(@TempDir Path basePath) {
+    IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test_table")
+        .setTableVersion(HoodieTableVersion.NINE)
+        .setRecordKeyFields("id")
+        .setPartitionFields("ts")
+        .setTimestampPartitionFractionalSeconds(true)
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), basePath.toString()));
+    assertTrue(ex.getMessage().contains(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()),
+        "the message must name the property: " + ex.getMessage());
   }
 
   @Test
