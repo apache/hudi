@@ -2360,12 +2360,10 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
         "when not matched then insert (id, name) values (s.id, s.name)")("Failed to resolve partition fields `dt`")
       checkAnswer(s"select id, name, dt from $tableName")(Seq(1, "a1", "p1"))
 
-      // A clause condition that is not deterministic decides each source record once
-      spark.sql(s"merge into $tableName t using (select cast(id as int) as id, concat('a', id) as name, 'p2' as dt " +
-        "from range(2, 42)) s on false when not matched and rand(7) < 0.5 then insert *")
-      val inserted = spark.sql(s"select id, name, dt from $tableName where id > 1").collect()
-      assert(inserted.nonEmpty && inserted.length < 40, s"inserted ${inserted.length} of 40 source records")
-      assert(inserted.forall(row => row.getString(1) == s"a${row.getInt(0)}" && row.getString(2) == "p2"))
+      // A clause condition that is not deterministic is refused, as on other tables
+      checkExceptionContain(s"merge into $tableName t using (select cast(id as int) as id, concat('a', id) as name, " +
+        "'p2' as dt from range(2, 42)) s on false when not matched and rand(7) < 0.5 then insert *")("deterministic")
+      checkAnswer(s"select id, name, dt from $tableName")(Seq(1, "a1", "p1"))
 
       // A clause that leaves out the partition field takes it from the source, and one that assigns it keeps its value
       spark.sql(s"merge into $tableName t using (select 60 as id, 'a60' as name, 'p3' as dt union all " +
