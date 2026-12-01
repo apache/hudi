@@ -1197,13 +1197,14 @@ public class HoodieIndexUtils {
    * Sets the row position of each located record of an update or delete that has none, for a merge-on-read write in
    * the update-as-delete-insert write mode, which writes the delete of a located record as a positional delete. Only
    * the indexes that read the keys of base files to locate records tag their positions, so this reads them for the
-   * records a global index or the record index located.
+   * records a global index, the record index or a prepped write located.
    */
   public static <R> HoodieData<HoodieRecord<R>> tagPositionsOfLocatedRecordsIfNeeded(HoodieData<HoodieRecord<R>> taggedRecords,
                                                                                   WriteOperationType operationType,
                                                                                   HoodieWriteConfig config,
                                                                                   HoodieTable table) {
-    boolean updatesOrDeletes = operationType == WriteOperationType.UPSERT || operationType == WriteOperationType.DELETE;
+    boolean updatesOrDeletes = operationType == WriteOperationType.UPSERT || operationType == WriteOperationType.UPSERT_PREPPED
+        || operationType == WriteOperationType.DELETE || operationType == WriteOperationType.DELETE_PREPPED;
     return updatesOrDeletes && config.shouldWriteUpdatesAsDeletesAndInserts() && !table.isMetadataTable()
         && table.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ
         ? tagPositionsOfLocatedRecords(taggedRecords, config, table) : taggedRecords;

@@ -137,11 +137,30 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
                                                                    HoodieEngineContext context,
                                                                    HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table,
                                                                    int configuredShuffleParallelism) {
+    int parallelism = deduceShuffleParallelism(taggedRecords, configuredShuffleParallelism);
+    return splitLocatedRecords(keepLatestLocations(taggedRecords, parallelism), instantTime, context, table);
+  }
+
+  @Override
+  public HoodieData<HoodieRecord<T>> preppedUpdatesAsDeletesAndInserts(HoodieData<HoodieRecord<T>> positionedRecords,
+                                                                       String instantTime,
+                                                                       HoodieEngineContext context,
+                                                                       HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table) {
+    return splitLocatedRecords(positionedRecords, instantTime, context, table);
+  }
+
+  /**
+   * Rewrites each located record that is not a delete into a positional delete at its location plus an untagged
+   * insert of its new version, see {@link #updatesAsDeletesAndInserts}.
+   */
+  private static <T> HoodieData<HoodieRecord<T>> splitLocatedRecords(HoodieData<HoodieRecord<T>> locatedRecords,
+                                                                     String instantTime,
+                                                                     HoodieEngineContext context,
+                                                                     HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table) {
     HoodieWriteConfig config = table.getConfig();
     TypedProperties props = config.getProps();
     final HoodieSchema schema = HoodieSchema.parse(config.getSchema());
     DeleteContext deleteContext = DeleteContext.fromRecordSchema(props, schema);
-    int parallelism = deduceShuffleParallelism(taggedRecords, configuredShuffleParallelism);
     // A located record is resolved the way the append handle resolves an update, where a Spark SQL MERGE INTO
     // record applies its matched clauses, so its new version is inserted as evaluated rather than re-evaluated
     // against the not-matched clauses on the insert path
@@ -149,7 +168,7 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
     updateProps.setProperty(HoodiePayloadProps.PAYLOAD_IS_UPDATE_RECORD_FOR_MOR, "true");
     // Whether a new version of the record goes to another file group is evaluated once per record, which evaluates the
     // clauses of a Spark SQL MERGE INTO record
-    HoodieData<Pair<HoodieRecord<T>, Boolean>> recordsAndNewVersions = keepLatestLocations(taggedRecords, parallelism)
+    HoodieData<Pair<HoodieRecord<T>, Boolean>> recordsAndNewVersions = locatedRecords
         .map(record -> Pair.of(record, record.isCurrentLocationKnown() && !record.isDelete(deleteContext, updateProps)
             && !(isExpressionPayload(record) && record.shouldIgnore(schema, updateProps))));
     if (!ReplacedFormatMetaColumns.getFormatMetaColumns(table).isEmpty()) {
