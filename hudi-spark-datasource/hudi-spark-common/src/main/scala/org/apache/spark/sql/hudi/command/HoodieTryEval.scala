@@ -18,7 +18,7 @@
 package org.apache.spark.sql.hudi.command
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Expression, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{ConditionalExpression, Expression, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.types.DataType
@@ -27,8 +27,18 @@ import org.apache.spark.sql.types.DataType
  * Evaluates [[child]] to null when its evaluation throws, like Spark's `TryEval`. Unlike `TryEval`,
  * no optimizer rule rewrites it, so the whole of [[child]] stays guarded (e.g. `PushFoldableIntoBranches`
  * pushes `TryEval` into the branches of a CASE or IF and leaves the branch conditions unguarded).
+ *
+ * It is a [[ConditionalExpression]] without an input it always evaluates, so that subexpression elimination, which
+ * Spark 4 also runs on a filter, does not evaluate a subexpression of [[child]] ahead of it, outside of its guard.
  */
-case class HoodieTryEval(child: Expression) extends UnaryExpression {
+case class HoodieTryEval(child: Expression) extends UnaryExpression with ConditionalExpression {
+
+  override def alwaysEvaluatedInputs: Seq[Expression] = Seq.empty
+
+  override def branchGroups: Seq[Seq[Expression]] = Seq.empty
+
+  // Declared by Spark 4 only, so not an override in Spark 3
+  def withNewAlwaysEvaluatedInputs(alwaysEvaluatedInputs: Seq[Expression]): HoodieTryEval = this
 
   override def dataType: DataType = child.dataType
 
