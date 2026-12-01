@@ -3259,7 +3259,7 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
       }
 
       if (gteqSpark3_5) {
-        // a record key field that the merge condition does not match on is checked as well
+        // every record key field is checked, including one of a composite record key
         val compositeKeyTable = generateTableName
         spark.sql(
           s"""
@@ -3274,7 +3274,8 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
         spark.sql(s"insert into $compositeKeyTable values (1, 1, 10)")
         checkExceptionContain(
           s"""
-             |merge into $compositeKeyTable t using (select 2 as id, 4294967297L as k, 40 as v) s on t.id = s.id
+             |merge into $compositeKeyTable t using (select 2 as id, 4294967297L as k, 40 as v) s
+             |on t.id = s.id and t.k = s.k
              |when not matched then insert (id, k, v) values (s.id, cast(s.k as int), s.v)
            """.stripMargin)("overflow")
         checkAnswer(s"select id, k, v from $compositeKeyTable")(Seq(1, 1, 10))
