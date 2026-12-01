@@ -22,6 +22,7 @@ package org.apache.spark.sql.hudi.dml.others
 import org.apache.hudi.{DataSourceWriteOptions, HoodieSparkUtils}
 import org.apache.hudi.HoodieSparkUtils.gteqSpark3_5
 import org.apache.hudi.common.config.RecordMergeMode
+import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.config.HoodieCompactionConfig
 import org.apache.hudi.config.HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
@@ -29,6 +30,7 @@ import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.getLastCommitMetadata
 import org.slf4j.LoggerFactory
 
 import java.util.concurrent.atomic.AtomicLong
@@ -1706,8 +1708,8 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
   }
 
   // Under custom merge mode the payload decides whether an insert at the deleted copy of a key wins over the delete,
-  // and the partial update mode of a table fills the fields of such an insert from the deleted copy, so the write reads
-  // the target and inserts such a key into another file group
+  // and the partial update mode of a table fills the fields of such an insert from the deleted copy, so a statement
+  // without an update clause on such a table without an ordering field is inserted, and the insert checks its keys
   Seq(("8", "OverwriteNonDefaultsWithLatestAvroPayload", "SIMPLE"), ("8", "OverwriteNonDefaultsWithLatestAvroPayload", "BLOOM"),
     ("", "OverwriteNonDefaultsWithLatestAvroPayload", "SIMPLE"), ("", "PartialUpdateAvroPayload", "SIMPLE")).foreach {
     case (tableVersion, payload, indexType) =>
@@ -1735,6 +1737,8 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
                | $deleteClause
                | when not matched then insert *
              """.stripMargin)
+          assertResult(WriteOperationType.INSERT)(
+            getLastCommitMetadata(spark, s"${tmp.getCanonicalPath}/$tableName").getOperationType)
           checkAnswer(s"select id, name, price from $tableName")(
             Seq(1, "n1", null), Seq(2, "a2", 20.0), Seq(3, "n3", 30.0))
           withSQLConf(HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1") {
@@ -1743,18 +1747,64 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
           checkAnswer(s"select id, name, price from $tableName")(
             Seq(1, "n1", null), Seq(2, "a2", 20.0), Seq(3, "n3", 30.0))
 
-          if (deleteClause.nonEmpty) {
-            // The delete clause still deletes a live key through the read
-            spark.sql(
+          withSQLConf("hoodie.datasource.insert.dup.policy" -> DataSourceWriteOptions.FAIL_INSERT_DUP_POLICY) {
+            checkExceptionContain(
               s"""
                  | merge into $tableName t
-                 | using (select 2 as id, 'x' as name, 0.0 as price, 3 as ts) s
+                 | using (select 9 as id, 'n9' as name, 9.0 as price, 3 as ts
+                 |  union all select 9, 'm9', 9.5, 3) s
                  | on t.id = s.id
                  | $deleteClause
                  | when not matched then insert *
-               """.stripMargin)
-            checkAnswer(s"select id, name, price from $tableName")(Seq(1, "n1", null), Seq(3, "n3", 30.0))
+               """.stripMargin)("More than one inserted record has this key.")
           }
+          checkAnswer(s"select id, name, price from $tableName")(
+            Seq(1, "n1", null), Seq(2, "a2", 20.0), Seq(3, "n3", 30.0))
+        }
+      }
+    }
+  }
+
+  // The bucket index places a key in the file group of its bucket only, so a later write to a table with a partial
+  // update mode still finds one file group in the bucket of a new key that a MERGE INTO wrote
+  Seq("OverwriteNonDefaultsWithLatestAvroPayload", "PartialUpdateAvroPayload").foreach { payload =>
+    test(s"Test MergeInto keeps the bucket of a new key writable with $payload") {
+      withTempDir { tmp =>
+        Seq(
+          "when not matched then insert *",
+          "when matched and t.price > 0 then update set * when not matched then insert *").foreach { clauses =>
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               | create table $tableName (id int, name string, price double, ts int) using hudi
+               | tblproperties (type = 'mor', primaryKey = 'id', hoodie.index.type = 'BUCKET',
+               |  hoodie.bucket.index.num.buckets = '1',
+               |  'hoodie.datasource.write.payload.class' = 'org.apache.hudi.common.model.$payload')
+               | location '${tmp.getCanonicalPath}/$tableName'
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 1), (2, 'a2', 20.0, 1)")
+          val mergeInto =
+            s"""
+               | merge into $tableName t
+               | using (select 7 as id, 'n7' as name, 7.0 as price, 2 as ts) s
+               | on t.id = s.id
+               | $clauses
+             """.stripMargin
+          // The read of the target inserts a new key into its bucket under commit time ordering, while under event time
+          // ordering with a partial update mode, which could fill the insert from a deleted copy, the bucket index
+          // rejects an insert clause of a statement that reads the target
+          val insertsThroughRead = clauses.contains("update") && payload == "OverwriteNonDefaultsWithLatestAvroPayload"
+          if (clauses.contains("update") && !insertsThroughRead) {
+            checkExceptionContain(mergeInto)("is only supported with commit time ordering")
+          } else {
+            spark.sql(mergeInto)
+          }
+          spark.sql(s"insert into $tableName values (8, 'a8', 80.0, 3)")
+          // The statement without an update clause is inserted, and the insert drops a new key that the bucket index
+          // places in an existing bucket of a merge-on-read table, a known limitation
+          val newKey = if (insertsThroughRead) Seq(Seq(7, "n7", 7.0)) else Seq.empty
+          checkAnswer(s"select id, name, price from $tableName")(
+            Seq(Seq(1, "a1", 10.0), Seq(2, "a2", 20.0)) ++ newKey ++ Seq(Seq(8, "a8", 80.0)): _*)
         }
       }
     }

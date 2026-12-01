@@ -134,13 +134,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * Whether the write reads the records the source records match and evaluates the matched clauses on both before
    * it appends to the log files of a merge-on-read table, which a statement on a table with a record key asks for
    * when a matched clause refers to a field of the target table in its condition or in an assigned value, or, when
-   * the read inserts a deleted key at its location or into another file group, when it has a not-matched insert clause
-   * but no update clause: an index that reads the keys of the base files locates a key deleted in a log file, and
-   * only the read tells that such a record takes the insert clauses.
+   * it is upserted without an update clause and has a not-matched insert clause: an index that reads the keys of the
+   * base files locates a key deleted in a log file, and only the read tells that such a record takes the insert
+   * clauses.
    * See [[HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY]].
    */
   private lazy val readsTargetRecordsOnWrite: Boolean = targetTableType == MOR_TABLE_TYPE_OPT_VAL && hasPrimaryKey() && (
-    ((insertsAtDeletedKeyLocation || insertsDeletedKeyIntoOtherFileGroup) && updatingActions.isEmpty && insertingActions.nonEmpty)
+    (upsertsWithoutUpdateClause && updatingActions.isEmpty && insertingActions.nonEmpty)
       || mergeInto.matchedActions.exists { action =>
       val assignedValues = action match {
         case update: UpdateAction => update.assignments.map(_.value)
@@ -154,20 +154,21 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   /**
    * Whether the write that reads the target records inserts a record at the location of a deleted copy of its key,
    * where the insert has to win over the delete: under commit time ordering, or under event time ordering without an
-   * ordering field, where every record has the same ordering value and the newer one wins.
+   * ordering field, where every record has the same ordering value and the newer one wins, on a table without a
+   * partial update mode.
    */
   private lazy val insertsAtDeletedKeyLocation: Boolean = recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING ||
-    (recordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING && hoodieCatalogTable.orderingFields.isEmpty)
+    (recordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING && hoodieCatalogTable.orderingFields.isEmpty
+      && !hoodieCatalogTable.tableConfig.getPartialUpdateMode.isPresent)
 
   /**
-   * Whether the write that reads the target records inserts a record whose key has no live copy into a file group
-   * other than the one of a deleted copy: under custom merge mode without an ordering field, where the payload decides
-   * whether an insert at the location of the deleted copy wins. The bucket index places a key in its bucket only.
+   * Whether a statement without an update clause on a table with record key(s) is upserted, so that the index tells
+   * the source records that match the table from the new ones: where an insert at the location of a deleted copy of
+   * a key wins over the delete, on a table without a partial update mode, which would fill fields of the insert from
+   * the deleted copy. Without an ordering field, any other such statement is inserted.
    */
-  private lazy val insertsDeletedKeyIntoOtherFileGroup: Boolean = recordMergeMode == RecordMergeMode.CUSTOM &&
-    hoodieCatalogTable.orderingFields.isEmpty &&
-    !combineOptions(hoodieCatalogTable, hoodieCatalogTable.tableConfig, sparkSession.sessionState.conf, defaultOpts = Map.empty)
-      .get(HoodieIndexConfig.INDEX_TYPE.key).contains(HoodieIndex.IndexType.BUCKET.name)
+  private lazy val upsertsWithoutUpdateClause: Boolean = hasPrimaryKey() && insertsAtDeletedKeyLocation &&
+    !hoodieCatalogTable.tableConfig.getPartialUpdateMode.isPresent
 
   /**
    * The record merge mode of the write: the one of the table, inferred from its merge configs below table version eight.
@@ -675,14 +676,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   }
 
   /**
-   * A table with record key(s) is upserted, so that the index tells the source records that match the table from
-   * the new ones. A table without record key(s) is upserted when the statement has a matched clause: a source
-   * record matching the table carries the location of its target record, which only the upsert applies the
-   * clause to.
+   * A table with record key(s) is upserted when the statement has an update clause, or as
+   * [[upsertsWithoutUpdateClause]] says. A table without record key(s) is upserted when the statement has a matched
+   * clause: a source record matching the table carries the location of its target record, which only the upsert
+   * applies the clause to.
    */
   private def getOperationType(parameters: Map[String, String]) = {
-    if (StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(parameters.asJava))
-      && !hasPrimaryKey() && mergeInto.matchedActions.isEmpty) {
+    val upserts = if (hasPrimaryKey()) updatingActions.nonEmpty || upsertsWithoutUpdateClause else mergeInto.matchedActions.nonEmpty
+    if (StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(parameters.asJava)) && !upserts) {
       INSERT_OPERATION_OPT_VAL
     } else {
       UPSERT_OPERATION_OPT_VAL
@@ -981,11 +982,11 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * Whether the write fails when more than one record that the not-matched clauses insert has a record key. A
    * statement without an update clause on a table with record key(s) and without an ordering field inserted its
    * source records with the insert operation, which checks the inserted record keys under the duplicate policy of
-   * the table, so its upsert checks them the same way.
+   * the table, so its upsert checks them the same way. A statement that is still inserted is checked by the insert.
    */
   private def failsOnDuplicateInserts(opts: Map[String, String]): Boolean = {
     lazy val hoodieConfig = HoodieWriterUtils.convertMapToHoodieConfig(opts)
-    hasPrimaryKey() && updatingActions.isEmpty && insertingActions.nonEmpty &&
+    upsertsWithoutUpdateClause && updatingActions.isEmpty && insertingActions.nonEmpty &&
       StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(opts.asJava)) &&
       (HoodieSparkSqlWriterInternal.shouldFailWhenDuplicatesFound(hoodieConfig) ||
         HoodieSparkSqlWriterInternal.failsOnDuplicatesByDefault(hoodieConfig, hoodieCatalogTable.metaClient))

@@ -693,11 +693,9 @@ public class HoodieIndexUtils {
    * A record whose location holds no live record with its key, as a deleted copy in a base file or the bucket of a
    * bucket index can get it tagged, is replaced with what its not-matched clauses make of it at the same location,
    * and dropped when none of them accepts it or the insert could lose to the deleted copy: unless the write orders
-   * records by commit time, or by event time without an ordering field, where every record has the same ordering value
-   * and the newer one wins. Under custom merge mode without an ordering field, where the payload decides whether the
-   * insert wins, or with the partial update mode of the table, which fills fields of the insert from the deleted copy,
-   * the record is inserted without the location, into a file group other than the one of the deleted copy, when the
-   * index cannot index log files. The records of any other write are returned as they are.
+   * records by commit time, or by event time without an ordering field and without a partial update mode of the table,
+   * where every record has the same ordering value and the newer one wins. The records of any other write are returned
+   * as they are.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeLocatedExpressionPayloadRecords(HoodieData<HoodieRecord<R>> taggedRecords,
                                                                                      HoodieWriteConfig config,
@@ -716,12 +714,8 @@ public class HoodieIndexUtils {
     HoodieData<HoodieRecord<R>> locatedRecords = taggedRecords.filter(HoodieIndexUtils::isLocatedExpressionPayloadRecord);
     boolean insertsAtLocation = config.getRecordMergeMode() == RecordMergeMode.COMMIT_TIME_ORDERING
         || (config.getRecordMergeMode() == RecordMergeMode.EVENT_TIME_ORDERING
-        && getOrderingFieldNames(RecordMergeMode.EVENT_TIME_ORDERING, hoodieTable.getMetaClient()).isEmpty());
-    // An index that cannot index log files leaves the file groups with log files out of the small files that take inserts
-    boolean insertsIntoOtherFileGroup = !hoodieTable.getIndex().canIndexLogFiles()
-        && ((config.getRecordMergeMode() == RecordMergeMode.CUSTOM
-        && getOrderingFieldNames(RecordMergeMode.CUSTOM, hoodieTable.getMetaClient()).isEmpty())
-        || (insertsAtLocation && hoodieTable.getMetaClient().getTableConfig().getPartialUpdateMode().isPresent()));
+        && getOrderingFieldNames(RecordMergeMode.EVENT_TIME_ORDERING, hoodieTable.getMetaClient()).isEmpty()
+        && !hoodieTable.getMetaClient().getTableConfig().getPartialUpdateMode().isPresent());
     HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys = locatedRecords
         .mapToPair(record -> {
           Set<String> recordKeys = new HashSet<>();
@@ -744,7 +738,7 @@ public class HoodieIndexUtils {
         .flatMap(entry -> {
           HoodieRecord<R> incoming = entry.getLeft();
           if (!entry.getRight().isPresent()) {
-            if (!insertsAtLocation && !insertsIntoOtherFileGroup) {
+            if (!insertsAtLocation) {
               // An insert at the location could lose to the deleted copy of the key the location holds
               return Collections.emptyIterator();
             }
@@ -753,7 +747,7 @@ public class HoodieIndexUtils {
               return Collections.emptyIterator();
             }
             HoodieRecord<R> insertRecord = (HoodieRecord<R>) new HoodieAvroIndexedRecord(incoming.getKey(), inserted.get());
-            return Collections.singletonList(insertsIntoOtherFileGroup ? insertRecord : tagRecord(insertRecord, incoming.getCurrentLocation())).iterator();
+            return Collections.singletonList(tagRecord(insertRecord, incoming.getCurrentLocation())).iterator();
           }
           Option<HoodieRecord<R>> mergedOpt = merger.merge(incoming, entry.getRight().get());
           if (mergedOpt.isPresent() && mergedOpt.get().getData().equals(HoodieRecord.SENTINEL)) {
