@@ -50,10 +50,12 @@ import org.apache.hudi.util.JFunction
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{functions, Column, SaveMode}
 import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, FromUnixTime, Literal, Upper}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
+import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.hudi.command.{CreateIndexCommand, ShowIndexesCommand}
@@ -1585,20 +1587,24 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
     withTempDir { tmp =>
       val tableName = generateTableName
       val basePath = s"${tmp.getCanonicalPath}/$tableName"
-      withSQLConf("hoodie.write.table.version" -> "8", "hoodie.write.auto.upgrade" -> "false") {
+      withSQLConf("hoodie.write.table.version" -> "8", "hoodie.write.auto.upgrade" -> "false",
+        "hoodie.parquet.small.file.limit" -> "0") {
         spark.sql(
           s"""CREATE TABLE $tableName (ts TIMESTAMP, day STRING, uuid STRING, rider STRING, fare DOUBLE, city STRING) USING HUDI
              |PARTITIONED BY (city)
              |LOCATION '$basePath'
              |TBLPROPERTIES (primaryKey = 'uuid', preCombineField = 'ts', 'hoodie.write.table.version' = '8')
              |""".stripMargin)
-        // One base file per partition
+        // One base file in sao_paulo and chennai, two in san_francisco, so that pruning within a partition is seen
         spark.sql(
           s"""INSERT INTO $tableName VALUES
              |(TIMESTAMP'2023-09-19 23:40:49','2023-09-19','u1','rider-A',19.10,'san_francisco'),
-             |(TIMESTAMP'2023-09-21 16:34:26','2023-09-21','u2','rider-E',93.50,'san_francisco'),
              |(TIMESTAMP'2023-09-23 09:42:17','2023-09-23','u3','rider-F',34.15,'sao_paulo'),
              |(TIMESTAMP'2023-09-19 02:38:07','2023-09-19','u4','rider-I',41.06,'chennai')
+             |""".stripMargin)
+        spark.sql(
+          s"""INSERT INTO $tableName VALUES
+             |(TIMESTAMP'2023-09-21 16:34:26','2023-09-21','u2','rider-E',93.50,'san_francisco')
              |""".stripMargin)
         // Each index stores values of another type than its column: INT, STRING, DATE and TIMESTAMP
         spark.sql(s"CREATE INDEX ts_hour ON $tableName USING column_stats(ts) options(expr='hour')")
@@ -1614,16 +1620,23 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
         JavaConverters.asScalaSet(definitions.keySet()).toSet)
       definitions.values().forEach(definition => assertEquals(HoodieIndexVersion.V1, definition.getVersion, definition.getIndexName))
 
+      // NOTE: Strict, as the fallback mode would hide a failure of the file lookup by scanning every file
       withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true",
-        "spark.sql.adaptive.enabled" -> "false") {
-        assertScan(tableName, "hour(ts) = 16", Seq("rider-E"), expectedFiles = 1)
-        assertScan(tableName, "hour(ts) IN (16, 19)", Seq("rider-E"), expectedFiles = 1)
-        assertScan(tableName, "year(ts) = 2023", Seq("rider-A", "rider-E", "rider-F", "rider-I"), expectedFiles = 3)
-        assertScan(tableName, "year(ts) IN (2023, 2024)", Seq("rider-A", "rider-E", "rider-F", "rider-I"), expectedFiles = 3)
-        assertScan(tableName, "year(ts) = 2024", Seq.empty, expectedFiles = 0)
+        "spark.sql.adaptive.enabled" -> "false", "hoodie.fileIndex.dataSkippingFailureMode" -> "strict") {
+        assertScan(tableName, "year(ts) = 2023", Seq("rider-A", "rider-E", "rider-F", "rider-I"), expectedFiles = 4)
+        assertScan(tableName, "year(ts) IN (2022, 2024)", Seq.empty, expectedFiles = 0)
         assertScan(tableName, "date_format(ts, 'yyyy-MM-dd') = '2023-09-23'", Seq("rider-F"), expectedFiles = 1)
+        // A query on san_francisco scans one of its two files only if the file stats are read as well
+        assertScan(tableName, "hour(ts) = 16", Seq("rider-E"), expectedFiles = 1)
+        assertScan(tableName, "hour(ts) IN (2, 16)", Seq("rider-E", "rider-I"), expectedFiles = 2)
+        assertScan(tableName, "date_format(ts, 'yyyy-MM-dd') = '2023-09-21'", Seq("rider-E"), expectedFiles = 1)
         assertScan(tableName, "to_date(day) = DATE'2023-09-21'", Seq("rider-E"), expectedFiles = 1)
         assertScan(tableName, "to_timestamp(day) = TIMESTAMP'2023-09-21 00:00:00'", Seq("rider-E"), expectedFiles = 1)
+
+        // The file lookup alone gives the file counts above, so the partition lookup is checked on its own
+        assertPrunedPartitions(tableName, "hour(ts) = 16", Set("city=san_francisco"))
+        assertPrunedPartitions(tableName, "to_date(day) = DATE'2023-09-23'", Set("city=sao_paulo"))
+        assertPrunedPartitions(tableName, "to_timestamp(day) = TIMESTAMP'2023-09-19 00:00:00'", Set("city=chennai", "city=san_francisco"))
       }
     }
   }
@@ -2494,6 +2507,19 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
     assertEquals(expectedRiders, df.collect().map(_.getString(0)).sorted.toSeq, predicate)
     val scannedFiles = df.queryExecution.executedPlan.collect { case scan: FileSourceScanExec => scan.metrics("numFiles").value }.sum
     assertEquals(expectedFiles, scannedFiles, predicate)
+  }
+
+  /** Asserts the partitions that the expression indexes keep for a predicate, before any file is pruned. */
+  private def assertPrunedPartitions(tableName: String, predicate: String, expectedPartitions: Set[String]): Unit = {
+    val filter = spark.sql(s"SELECT * FROM $tableName WHERE $predicate").queryExecution.analyzed
+      .collectFirst { case f: Filter => f.condition }.get
+    val metaClient = createMetaClient(spark, spark.sessionState.catalog.getTableMetadata(TableIdentifier(tableName)).location.toString)
+    val opts = Map(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true",
+      "path" -> metaClient.getBasePath.toString)
+    val fileIndex = HoodieFileIndex(spark, metaClient, None, opts, includeLogFiles = true)
+    val exprIndexSupport = new ExpressionIndexSupport(spark, fileIndex.schema, HoodieMetadataConfig.newBuilder.enable(true).build(), metaClient)
+    val referencedColumns = HoodieFileIndex.collectReferencedColumns(spark, Seq(filter), fileIndex.schema)
+    assertEquals(Some(expectedPartitions), exprIndexSupport.prunePartitions(fileIndex, Seq(filter), referencedColumns), predicate)
   }
 
   private def verifyFilePruning(opts: Map[String, String], dataFilter: Expression, metaClient: HoodieTableMetaClient,
