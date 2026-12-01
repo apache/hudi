@@ -20,6 +20,7 @@ package org.apache.hudi.sink.event;
 
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.model.HoodieDeltaWriteStat;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.util.WriteStatusMerger;
 
@@ -28,9 +29,13 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 
+import java.io.IOException;
+import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
@@ -46,6 +51,8 @@ public class WriteMetadataEvent implements OperatorEvent {
   public static final String BOOTSTRAP_INSTANT = "";
 
   private List<WriteStatus> writeStatuses;
+  // Coordinator-only index. Checkpoints continue to store the original list representation.
+  private transient Map<String, WriteStatus> writeStatusesByFile;
   private int taskID;
   private long checkpointId;
   private String instantTime;
@@ -118,7 +125,13 @@ public class WriteMetadataEvent implements OperatorEvent {
     this.instantTime = other.instantTime;
     // true if one of the event lastBatch is true
     this.lastBatch |= other.lastBatch;
-    this.writeStatuses = mergeWriteStatuses(this.writeStatuses, other.writeStatuses);
+    List<WriteStatus> incoming = other.getWriteStatuses();
+    if (writeStatusesByFile == null) {
+      writeStatusesByFile = new HashMap<>();
+      writeStatuses.forEach(this::accumulateWriteStatus);
+      writeStatuses = null;
+    }
+    incoming.forEach(this::accumulateWriteStatus);
   }
 
   /**
@@ -132,8 +145,30 @@ public class WriteMetadataEvent implements OperatorEvent {
     this.instantTime = other.instantTime;
     // true if one of the event lastBatch is true
     this.lastBatch |= other.lastBatch;
-    this.writeStatuses = mergeWriteStatuses(this.writeStatuses, other.writeStatuses);
+    this.writeStatuses = mergeWriteStatuses(getWriteStatuses(), other.getWriteStatuses());
     return this;
+  }
+
+  public List<WriteStatus> getWriteStatuses() {
+    if (writeStatusesByFile != null) {
+      writeStatuses = new ArrayList<>(writeStatusesByFile.values());
+      writeStatusesByFile = null;
+    }
+    return writeStatuses;
+  }
+
+  public void setWriteStatuses(List<WriteStatus> writeStatuses) {
+    this.writeStatuses = writeStatuses;
+    this.writeStatusesByFile = null;
+  }
+
+  private void writeObject(ObjectOutputStream out) throws IOException {
+    getWriteStatuses();
+    out.defaultWriteObject();
+  }
+
+  private void accumulateWriteStatus(WriteStatus status) {
+    writeStatusesByFile.merge(writeStatusKey(status), status, WriteStatusMerger::merge);
   }
 
   /**
@@ -146,7 +181,7 @@ public class WriteMetadataEvent implements OperatorEvent {
   @Override
   public String toString() {
     return "WriteMetadataEvent{"
-        + "writeStatusesSize=" + writeStatuses.size()
+        + "writeStatusesSize=" + (writeStatusesByFile == null ? writeStatuses.size() : writeStatusesByFile.size())
         + ", taskID=" + taskID
         + ", checkpointId=" + checkpointId
         + ", instantTime='" + instantTime + '\''
@@ -186,16 +221,15 @@ public class WriteMetadataEvent implements OperatorEvent {
     merged.addAll(newStatuses);
     return merged
         .stream()
-        .collect(Collectors.groupingBy(writeStatus -> {
-          if (writeStatus.getStat() instanceof HoodieDeltaWriteStat) {
-            return writeStatus.getStat().getPartitionPath() + writeStatus.getStat().getPath();
-          } else {
-            return writeStatus.getStat().getPartitionPath() + writeStatus.getStat().getFileId();
-          }
-        }))
+        .collect(Collectors.groupingBy(WriteMetadataEvent::writeStatusKey))
         .values().stream()
         .map(duplicates -> duplicates.stream().reduce(WriteStatusMerger::merge).get())
         .collect(Collectors.toList());
+  }
+
+  private static String writeStatusKey(WriteStatus status) {
+    HoodieWriteStat stat = status.getStat();
+    return stat.getPartitionPath() + (stat instanceof HoodieDeltaWriteStat ? stat.getPath() : stat.getFileId());
   }
 
   // -------------------------------------------------------------------------

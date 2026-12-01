@@ -155,7 +155,11 @@ public class EventBuffers implements Serializable {
   public Map<Long, Pair<String, EventBuffer>> getAllCompletedEvents() {
     return this.eventBuffers.entrySet().stream()
         .filter(entry -> entry.getValue().getRight().allEventsReceived())
-        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+        .collect(Collectors.toMap(Map.Entry::getKey, entry -> {
+          Pair<String, EventBuffer> pair = entry.getValue();
+          pair.getRight().materializeWriteStatuses();
+          return pair;
+        }));
   }
 
   /**
@@ -186,6 +190,12 @@ public class EventBuffers implements Serializable {
       } else {
         eventBuffer[event.getTaskID()] = event;
       }
+    }
+
+    private void materializeWriteStatuses() {
+      // Kryo field serialization must only see the existing event/list representation.
+      Stream.concat(Arrays.stream(dataWriteEventBuffer), Arrays.stream(indexWriteEventBuffer))
+          .forEach(WriteMetadataEvent::getWriteStatuses);
     }
 
     public void addBootstrapEvent(WriteMetadataEvent event) {

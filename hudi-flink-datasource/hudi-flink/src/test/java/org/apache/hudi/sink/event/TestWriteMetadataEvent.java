@@ -19,15 +19,23 @@
 package org.apache.hudi.sink.event;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieWriteStat;
+import org.apache.hudi.common.util.SerializationUtils;
+import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.sink.utils.EventBuffers;
 
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.util.SerializedValue;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -50,6 +58,128 @@ public class TestWriteMetadataEvent {
     assertEquals(Set.of("par1", "par2"), merged.getWriteStatuses().stream()
         .map(writeStatus -> writeStatus.getStat().getPartitionPath())
         .collect(Collectors.toSet()));
+  }
+
+  @Test
+  void testSmallFlushesDoNotRevisitUnrelatedStatuses() {
+    Configuration conf = new Configuration();
+    EventBuffers buffers = EventBuffers.getInstance(conf, 1);
+    buffers.initNewEventBuffer(1L, "001");
+    int[] statReads = {0};
+    int flushes = 256;
+    for (int i = 0; i < flushes; i++) {
+      WriteStatus status = new WriteStatus() {
+        @Override
+        public HoodieWriteStat getStat() {
+          statReads[0]++;
+          return super.getStat();
+        }
+      };
+      status.setStat(newEvent(0, "001", "part", false, "file-" + i).getWriteStatuses().get(0).getStat());
+      buffers.addEventToBuffer(event("001", false, false, status));
+    }
+    assertEquals(flushes, buffers.getEventBuffer(1L).collectDataWriteStatuses().size());
+    assertTrue(statReads[0] <= 4 * flushes, "stat reads: " + statReads[0]);
+  }
+
+  @Test
+  void testCompletedCheckpointPreservesBothStatusBuffers() throws Exception {
+    Configuration conf = new Configuration();
+    conf.set(FlinkOptions.METADATA_ENABLED, true);
+    conf.set(FlinkOptions.INDEX_TYPE, "RECORD_LEVEL_INDEX");
+    conf.set(FlinkOptions.OPERATION, "upsert");
+    conf.set(FlinkOptions.INDEX_WRITE_TASKS, 1);
+    EventBuffers buffers = EventBuffers.getInstance(conf, 1);
+    buffers.initNewEventBuffer(1L, "001");
+
+    WriteStatus first = newEvent(0, "001", "part", false, "file").getWriteStatuses().get(0);
+    first.getStat().setPath("part/first");
+    first.setTotalRecords(2);
+    first.setTotalErrorRecords(1);
+    WriteStatus second = newEvent(0, "001", "part", false, "file").getWriteStatuses().get(0);
+    second.getStat().setPath("part/second");
+    second.setTotalRecords(3);
+    buffers.addEventToBuffer(event("001", false, false, first));
+    buffers.addEventToBuffer(event("001", true, false, second));
+    assertFalse(buffers.getEventBuffer(1L).allEventsReceived());
+
+    WriteStatus delta = new WriteStatus();
+    HoodieDeltaWriteStat stat = new HoodieDeltaWriteStat();
+    stat.setPartitionPath("metadata");
+    stat.setFileId("index-file");
+    stat.setPath("metadata/log-1");
+    stat.setLogFiles(Collections.singletonList("log-1"));
+    delta.setStat(stat);
+    delta.setTotalRecords(1);
+    WriteStatus delta2 = new WriteStatus();
+    HoodieDeltaWriteStat stat2 = new HoodieDeltaWriteStat();
+    stat2.setPartitionPath("metadata");
+    stat2.setFileId("index-file");
+    stat2.setPath("metadata/log-2");
+    stat2.setLogFiles(Collections.singletonList("log-2"));
+    delta2.setStat(stat2);
+    WriteStatus delta3 = new WriteStatus();
+    HoodieDeltaWriteStat stat3 = new HoodieDeltaWriteStat();
+    stat3.setPartitionPath("metadata");
+    stat3.setFileId("index-file");
+    stat3.setPath("metadata/log-1");
+    stat3.setLogVersion(2);
+    stat3.setLogFiles(Collections.singletonList("log-1"));
+    delta3.setStat(stat3);
+    delta3.setTotalRecords(2);
+    buffers.addEventToBuffer(event("001", false, true, delta));
+    buffers.addEventToBuffer(event("001", false, true, delta2));
+    buffers.addEventToBuffer(event("001", true, true, delta3));
+
+    byte[] checkpoint = SerializationUtils.serialize(buffers.getAllCompletedEvents());
+    EventBuffers restored = EventBuffers.getInstance(conf, 1);
+    restored.addEventsToBuffer(SerializationUtils.deserialize(checkpoint));
+    EventBuffers.EventBuffer recovered = restored.getEventBuffer(1L);
+    assertTrue(recovered.allEventsReceived());
+    List<WriteStatus> data = recovered.collectDataWriteStatuses();
+    assertEquals(1, data.size());
+    assertEquals(5, data.get(0).getTotalRecords());
+    assertEquals(1, data.get(0).getTotalErrorRecords());
+    assertEquals("part/second", data.get(0).getStat().getPath());
+    List<WriteStatus> index = recovered.collectIndexWriteStatuses();
+    assertEquals(2, index.size());
+    assertEquals(Set.of("metadata/log-1", "metadata/log-2"), index.stream()
+        .map(status -> status.getStat().getPath())
+        .collect(Collectors.toSet()));
+    WriteStatus mergedLog = index.stream().filter(status -> "metadata/log-1".equals(status.getStat().getPath())).findFirst().get();
+    assertEquals(3, mergedLog.getTotalRecords());
+    assertEquals(2, ((HoodieDeltaWriteStat) mergedLog.getStat()).getLogVersion());
+
+    WriteStatus next = newEvent(0, "001", "part", false, "file").getWriteStatuses().get(0);
+    next.setTotalRecords(7);
+    restored.addEventToBuffer(event("001", false, false, next));
+    assertEquals(12, recovered.collectDataWriteStatuses().get(0).getTotalRecords());
+    assertTrue(recovered.allEventsReceived());
+  }
+
+  @Test
+  void testFlinkSerializationPreservesMergedStatuses() throws Exception {
+    WriteMetadataEvent first = newEvent(0, "001", "part", false, "file-1");
+    first.mergeWith(newEvent(0, "001", "part", true, "file-2"));
+
+    WriteMetadataEvent restored =
+        new SerializedValue<>(first).deserializeValue(getClass().getClassLoader());
+
+    assertTrue(restored.isLastBatch());
+    assertEquals(Set.of("file-1", "file-2"), restored.getWriteStatuses().stream()
+        .map(status -> status.getStat().getFileId())
+        .collect(Collectors.toSet()));
+  }
+
+  private static WriteMetadataEvent event(String instant, boolean lastBatch, boolean metadata, WriteStatus status) {
+    return WriteMetadataEvent.builder()
+        .taskID(0)
+        .checkpointId(1L)
+        .instantTime(instant)
+        .writeStatus(Collections.singletonList(status))
+        .lastBatch(lastBatch)
+        .metadataTable(metadata)
+        .build();
   }
 
   private static WriteMetadataEvent newEvent(
