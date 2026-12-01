@@ -99,7 +99,9 @@ public class FlinkCreateHandle<T, I, K, O>
   }
 
   /**
-   * The Flink writer does not insert records that replace records of other file groups.
+   * The Flink writer does not keep the values of the format meta columns of a record it moves to another file group,
+   * as the Flink state index with {@code index.global.enabled} does with a delete and an insert, so the handle stores
+   * none.
    */
   @Override
   protected boolean mayWriteReplacingRecords() {

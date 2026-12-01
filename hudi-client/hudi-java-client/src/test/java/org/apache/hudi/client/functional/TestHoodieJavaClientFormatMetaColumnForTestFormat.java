@@ -52,6 +52,7 @@ import org.apache.parquet.example.data.Group;
 import org.apache.parquet.hadoop.ParquetReader;
 import org.apache.parquet.hadoop.example.GroupReadSupport;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -61,6 +62,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -194,25 +196,18 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
   void testRecordMovedToAnotherPartitionKeepsFirstInstantTime(HoodieTableType tableType, boolean updatesAsDeletesAndInserts,
                                                               long smallFileSize) throws Exception {
     initTable(tableType);
-    // The inserts are written with the simple index, so their base files store no format meta columns
+    // The inserts of each partition are written by a write of its own with the simple index, so their base files store
+    // no format meta columns and give the rows of each partition another first instant time
     List<HoodieRecord> inserts = new ArrayList<>(dataGen.generateInsertsForPartition("001", 3, PARTITION));
-    inserts.addAll(dataGen.generateInsertsForPartition("001", 3, OTHER_PARTITION));
     String insertTime = write(getHoodieWriteClient(buildConfig()), inserts, false);
+    List<HoodieRecord> otherInserts = dataGen.generateInsertsForPartition("001", 3, OTHER_PARTITION);
+    String otherInsertTime = write(getHoodieWriteClient(buildConfig()), otherInserts, false);
     Map<String, Pair<Long, Long>> expected = new HashMap<>();
     inserts.forEach(record -> expected.put(record.getRecordKey(), Pair.of(Long.parseLong(insertTime), Long.parseLong(insertTime))));
+    otherInserts.forEach(record -> expected.put(record.getRecordKey(), Pair.of(Long.parseLong(otherInsertTime), Long.parseLong(otherInsertTime))));
     assertEquals(expected, readLiveFirstAndInstantTimes());
 
-    Properties props = new Properties();
-    props.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
-    props.setProperty(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), "partition_path");
-    HoodieJavaWriteClient client = getHoodieWriteClient(getConfigBuilder(TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.GLOBAL_SIMPLE)
-        .withProperties(props)
-        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
-        .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(HoodieIndex.IndexType.GLOBAL_SIMPLE)
-            .withGlobalSimpleIndexUpdatePartitionPath(true).build())
-        .withCompactionConfig(HoodieCompactionConfig.newBuilder().compactionSmallFileSize(smallFileSize).withInlineCompaction(false).build())
-        .withWriteUpdatesAsDeletesAndInserts(updatesAsDeletesAndInserts)
-        .build());
+    HoodieJavaWriteClient client = getHoodieWriteClient(buildGlobalSimpleIndexConfig(updatesAsDeletesAndInserts, smallFileSize));
 
     // The replaced record derives its values from the base file of the insert
     HoodieRecord moved = inserts.get(1);
@@ -239,6 +234,78 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
         batch1.subList(0, 1), System.currentTimeMillis() + 2000, PARTITION), true);
     expected.put(moved.getRecordKey(), Pair.of(Long.parseLong(insertTime), Long.parseLong(moveTime2)));
     assertEquals(expected, readLiveFirstAndInstantTimes());
+  }
+
+  /**
+   * A base file that holds a key twice, with a delete of the key in a log file, which the file group reader applies to
+   * both rows and reports once: a record after these rows that an update moves to another partition still gets the
+   * values of its own row.
+   */
+  @Test
+  void testRecordMovedAfterDeletedDuplicateKeepsFirstInstantTime() throws Exception {
+    initTable(HoodieTableType.MERGE_ON_READ);
+    List<HoodieRecord> inserts = new ArrayList<>(dataGen.generateInsertsForPartition("001", 5, PARTITION));
+    inserts.sort(Comparator.comparing(HoodieRecord::getRecordKey));
+    HoodieRecord duplicated = inserts.get(0);
+    List<HoodieRecord> batch = new ArrayList<>(dataGen.generateUpdates("001", Collections.singletonList(duplicated)));
+    batch.addAll(inserts);
+    // A bulk insert neither combines nor reorders the batch, and the duplicated key is the first one in key order, so
+    // the base file holds the key in its first two rows
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    HoodieJavaWriteClient insertClient = getHoodieWriteClient(buildConfig());
+    WriteClientTestUtils.startCommitWithTime(insertClient, insertTime);
+    List<WriteStatus> statuses = insertClient.bulkInsert(batch, insertTime);
+    assertNoWriteErrors(statuses);
+    assertTrue(insertClient.commit(insertTime, statuses));
+    List<String> keysInFileOrder = readKeysInFileOrder(getOnlyLatestFileSlice(PARTITION).getBaseFile().get());
+    assertEquals(Arrays.asList(duplicated.getRecordKey(), duplicated.getRecordKey()), keysInFileOrder.subList(0, 2), keysInFileOrder::toString);
+    assertEquals(6, keysInFileOrder.size());
+
+    HoodieJavaWriteClient client = getHoodieWriteClient(buildGlobalSimpleIndexConfig(false, 0L));
+    write(client, dataGen.generateDeletesFromExistingRecords(Collections.singletonList(duplicated)), true);
+    assertTrue(getOnlyLatestFileSlice(PARTITION).getLogFiles().findAny().isPresent(), "The delete is expected in a log file");
+
+    // The rows after the deleted duplicate are read at their own positions
+    List<HoodieRecord> moved = inserts.subList(1, 5);
+    String moveTime = write(client, dataGen.generateUpdatesForDifferentPartition("002", moved, System.currentTimeMillis() + 1000, OTHER_PARTITION), true);
+    Map<String, Pair<Long, Long>> liveValues = readLiveFirstAndInstantTimes();
+    for (HoodieRecord record : moved) {
+      assertEquals(Pair.of(Long.parseLong(insertTime), Long.parseLong(moveTime)), liveValues.get(record.getRecordKey()));
+    }
+  }
+
+  private HoodieWriteConfig buildGlobalSimpleIndexConfig(boolean updatesAsDeletesAndInserts, long smallFileSize) {
+    Properties props = new Properties();
+    props.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
+    props.setProperty(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), "partition_path");
+    return getConfigBuilder(TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.GLOBAL_SIMPLE)
+        .withProperties(props)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(HoodieIndex.IndexType.GLOBAL_SIMPLE)
+            .withGlobalSimpleIndexUpdatePartitionPath(true).build())
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().compactionSmallFileSize(smallFileSize).withInlineCompaction(false).build())
+        .withWriteUpdatesAsDeletesAndInserts(updatesAsDeletesAndInserts)
+        .build();
+  }
+
+  private FileSlice getOnlyLatestFileSlice(String partition) throws IOException {
+    try (SyncableFileSystemView fsView = getFileSystemView(metaClient.reloadActiveTimeline())) {
+      List<FileSlice> fileSlices = fsView.getLatestFileSlices(partition).collect(Collectors.toList());
+      assertEquals(1, fileSlices.size());
+      return fileSlices.get(0);
+    }
+  }
+
+  private List<String> readKeysInFileOrder(HoodieBaseFile baseFile) throws IOException {
+    List<String> keys = new ArrayList<>();
+    try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), new Path(baseFile.getPath()))
+        .withConf(storageConf.unwrapAs(Configuration.class)).build()) {
+      Group row;
+      while ((row = reader.read()) != null) {
+        keys.add(row.getString(HoodieRecord.RECORD_KEY_METADATA_FIELD, 0));
+      }
+    }
+    return keys;
   }
 
   /**

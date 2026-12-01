@@ -683,6 +683,11 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
     }
 
     @Override
+    public void onDeletedDuplicate() {
+      this.callbacks.forEach(BaseFileUpdateCallback::onDeletedDuplicate);
+    }
+
+    @Override
     public void onFailure(String recordKey) {
       this.callbacks.forEach(callback -> callback.onFailure(recordKey));
     }

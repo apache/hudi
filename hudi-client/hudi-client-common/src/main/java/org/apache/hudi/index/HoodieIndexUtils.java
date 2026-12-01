@@ -71,6 +71,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
+import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableFilterIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
@@ -322,7 +323,7 @@ public class HoodieIndexUtils {
    */
   private static <R> HoodieData<HoodieRecord<R>> getExistingRecords(
       HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys, HoodieWriteConfig config, HoodieTable hoodieTable,
-      ReaderContextFactory<R> readerContextFactory, HoodieSchema dataSchema) {
+      ReaderContextFactory<R> readerContextFactory, HoodieSchema dataSchema, boolean withReplacedValues) {
     HoodieTableMetaClient metaClient = hoodieTable.getMetaClient();
     final Option<String> instantTime = metaClient
         .getActiveTimeline() // we need to include all actions and completed
@@ -364,11 +365,19 @@ public class HoodieIndexUtils {
       try {
         if (withRowPositions) {
           Set<String> recordKeys = locationAndKeys.getRight().get();
+          // The values of the format meta columns are read in the order of the rows, for the records with the keys
+          ReplacedFormatMetaColumns.BaseFileValues baseFileValues = withReplacedValues && fileSlice.getBaseFile().isPresent()
+              ? new ReplacedFormatMetaColumns.BaseFileValues(hoodieTable, fileSlice.getBaseFile().get()) : null;
+          ClosableIterator<HoodieRecord<R>> records = fileGroupReader.getClosableHoodieRecordIterator();
           // The records with other keys are left out after their rows are counted
-          return new CloseableFilterIterator<>(new CloseableMappingIterator<>(fileGroupReader.getClosableHoodieRecordIterator(), hoodieRecord -> {
+          return new CloseableFilterIterator<>(new CloseableMappingIterator<>(withClose(records, baseFileValues), hoodieRecord -> {
+            long position = rowPositions.next();
             hoodieRecord.unseal();
-            hoodieRecord.setCurrentLocation(
-                new HoodieRecordLocation(fileSlice.getBaseInstantTime(), fileSlice.getFileId(), rowPositions.next()));
+            hoodieRecord.setCurrentLocation(new HoodieRecordLocation(fileSlice.getBaseInstantTime(), fileSlice.getFileId(), position));
+            if (baseFileValues != null && HoodieRecordLocation.isPositionValid(position) && recordKeys.contains(hoodieRecord.getRecordKey())) {
+              // A record only the log files hold has no values yet
+              hoodieRecord.setReplacedFormatMetaColumnValues(baseFileValues.valuesAt(position, hoodieRecord.getRecordKey()));
+            }
             hoodieRecord.seal();
             return hoodieRecord;
           }), hoodieRecord -> recordKeys.contains(hoodieRecord.getRecordKey()));
@@ -387,9 +396,39 @@ public class HoodieIndexUtils {
   }
 
   /**
+   * Returns the iterator, which also closes the reader of the values of the format meta columns, if any.
+   */
+  private static <T> ClosableIterator<T> withClose(ClosableIterator<T> iterator, ReplacedFormatMetaColumns.BaseFileValues baseFileValues) {
+    if (baseFileValues == null) {
+      return iterator;
+    }
+    return new ClosableIterator<T>() {
+      @Override
+      public boolean hasNext() {
+        return iterator.hasNext();
+      }
+
+      @Override
+      public T next() {
+        return iterator.next();
+      }
+
+      @Override
+      public void close() {
+        try {
+          iterator.close();
+        } finally {
+          baseFileValues.close();
+        }
+      }
+    };
+  }
+
+  /**
    * Gives the records a file group reader returns the position of their row in the base file. The reader returns the
    * rows of the base file in order, before the records only the log files hold, and drops a deleted row after telling
-   * this callback, so a returned record's row comes after every row returned or deleted before it.
+   * this callback, as a delete or as a deleted duplicate of an earlier row with its key, so a returned record's row
+   * comes after every row returned or deleted before it.
    */
   private static class RowPositionCounter<R> implements BaseFileUpdateCallback<R> {
     private final boolean hasBaseFile;
@@ -416,6 +455,11 @@ public class HoodieIndexUtils {
       if (previousRecord != null) {
         next();
       }
+    }
+
+    @Override
+    public void onDeletedDuplicate() {
+      next();
     }
 
     @Override
@@ -600,8 +644,18 @@ public class HoodieIndexUtils {
      * @see HoodieIndexUtils#getExistingRecords
      */
     HoodieData<HoodieRecord<R>> getExistingRecords(HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys, HoodieTable hoodieTable) {
+      return getExistingRecords(locationsAndKeys, hoodieTable, false);
+    }
+
+    /**
+     * Reads the existing records, with the values of the format meta columns for the records of the base files if
+     * {@code withReplacedValues}, see {@link HoodieRecord#getReplacedFormatMetaColumnValues}, which needs the keys of
+     * the records to read with their positions.
+     */
+    HoodieData<HoodieRecord<R>> getExistingRecords(HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys, HoodieTable hoodieTable,
+                                                   boolean withReplacedValues) {
       return HoodieIndexUtils.getExistingRecords(
-          locationsAndKeys, updatedConfig, hoodieTable, readerContextFactoryForExistingRecords, writerSchemaWithMetaFields);
+          locationsAndKeys, updatedConfig, hoodieTable, readerContextFactoryForExistingRecords, writerSchemaWithMetaFields, withReplacedValues);
     }
 
     /**
@@ -694,10 +748,11 @@ public class HoodieIndexUtils {
   /**
    * Merge tagged incoming records with existing records in case of partition path updated.
    *
-   * <p>When the table format declares format meta columns, see {@link ReplacedFormatMetaColumns}, the existing records
-   * are read with their positions in the base files, which the records tagged with their locations carry, and the new
-   * version of a record moved to another partition gets the values of the columns for the record it replaces, read
-   * from the base file of the existing record at its position.
+   * <p>When the table format declares format meta columns, see {@link ReplacedFormatMetaColumns}, a record moved to
+   * another partition keeps the values of the columns for the record it replaces: the existing records are read with
+   * their positions in the base files and the values at these positions, which the new version of a moved record
+   * gets. The records tagged with their locations carry the positions in the update-as-delete-insert write mode, which
+   * reads the values at them.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeForPartitionUpdatesAndDeletionsIfNeeded(HoodieData<Pair<HoodieRecord<R>,
                                                                                              Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations,
@@ -709,7 +764,9 @@ public class HoodieIndexUtils {
     ExistingRecordMerger<R> merger = new ExistingRecordMerger<>(config, hoodieTable, readerContext, writerSchema);
     HoodieWriteConfig updatedConfig = merger.updatedConfig;
     boolean hasFormatMetaColumns = !ReplacedFormatMetaColumns.getFormatMetaColumns(hoodieTable).isEmpty();
-    boolean keepReplacedValues = shouldUpdatePartitionPath && hasFormatMetaColumns;
+    boolean keepReplacedValues = hasFormatMetaColumns && shouldUpdatePartitionPath;
+    boolean tagPositions = hasFormatMetaColumns && config.shouldWriteUpdatesAsDeletesAndInserts()
+        && hoodieTable.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ;
     // completely new records
     HoodieData<HoodieRecord<R>> taggedNewRecords = incomingRecordsAndLocations.filter(p -> !p.getRight().isPresent()).map(Pair::getLeft);
     // the records found in existing base files
@@ -719,12 +776,12 @@ public class HoodieIndexUtils {
         : incomingRecordsAndLocations.filter(p -> p.getRight().isPresent()).map(Pair::getLeft)
             .distinctWithKey(HoodieRecord::getRecordKey, updatedConfig.getGlobalIndexReconcileParallelism())
             .map(record -> Pair.of(Collections.singletonList(record), Collections.<Pair<String, String>>emptySet()));
-    // merged existing records with current locations being set, and their positions in the base files for a table
-    // format with format meta columns, whose values the update-as-delete-insert write mode and a move to another
-    // partition read at the positions of the replaced records
-    HoodieData<HoodieRecord<R>> existingRecords = merger.getExistingRecords(hasFormatMetaColumns
-        ? locationsWithRecordKeys(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism())
-        : globalLocations(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism()), hoodieTable);
+    // merged existing records with current locations being set, with their positions and the values of the format
+    // meta columns when a moved record keeps them, and with their positions when the tagged records carry them
+    HoodieData<HoodieRecord<R>> existingRecords = keepReplacedValues || tagPositions
+        ? merger.getExistingRecords(locationsWithRecordKeys(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism()),
+            hoodieTable, keepReplacedValues)
+        : merger.getExistingRecords(globalLocations(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism()), hoodieTable);
     if (failOnMultipleMatches) {
       // A file group can hold a key more than once, and merged with each of those rows, the incoming record would give
       // a record per row, which the check after tagging would take for more than one incoming record. The write of a
@@ -736,8 +793,7 @@ public class HoodieIndexUtils {
     HoodiePairData<String, Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> incomingAndExistingRecords =
         untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().get(0).getRecordKey(), r))
             .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)));
-    SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>,
-        Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>>> mergeWithExisting =
+    SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting =
         entry -> {
           List<HoodieRecord<R>> incomingRecords = entry.getLeft().getLeft();
           HoodieRecord<R> incoming = incomingRecords.get(0);
@@ -745,50 +801,68 @@ public class HoodieIndexUtils {
           if (!existingOpt.isPresent()) {
             // existing record not found (e.g., due to delete log not merged to base file): tag as a new record. With the
             // check on, every incoming record of the key is kept, for the check after tagging to combine them
-            return incomingRecords.stream().map(r -> Pair.of(r, Option.<HoodieRecordGlobalLocation>empty())).iterator();
+            return incomingRecords.iterator();
           }
           HoodieRecord<R> existing = existingOpt.get();
-          HoodieRecordLocation existingLocation = existing.getCurrentLocation();
+          Object[] replacedValues = takeReplacedFormatMetaColumnValues(existing);
+          HoodieRecordLocation existingLocation = tagPositions ? existing.getCurrentLocation() : withoutPosition(existing.getCurrentLocation());
           Pair<String, String> existingFileGroup = Pair.of(existing.getPartitionPath(), existing.getCurrentLocation().getFileId());
           if (incomingRecords.size() > 1 || entry.getLeft().getRight().contains(existingFileGroup)) {
             throw BaseWriteHelper.multipleMatchesException(incoming.getRecordKey(), existingFileGroup.getLeft(), existingFileGroup.getRight());
           }
 
           Option<HoodieRecord<R>> mergedOpt = merger.merge(incoming, existing);
-          HoodieRecord<R> result;
           if (!mergedOpt.isPresent()) {
             // merge resulted in delete: force tag the incoming to the old partition
-            result = tagRecord(incoming.newInstance(existing.getKey()), existingLocation);
-          } else if (mergedOpt.get().getData().equals(HoodieRecord.SENTINEL)) {
+            return Collections.singletonList(tagRecord(incoming.newInstance(existing.getKey()), existingLocation)).iterator();
+          }
+          HoodieRecord<R> merged = mergedOpt.get();
+          if (merged.getData().equals(HoodieRecord.SENTINEL)) {
             //if MIT update and it doesn't match any merge conditions, we omit the record
             return Collections.emptyIterator();
-          } else if (Objects.equals(mergedOpt.get().getPartitionPath(), existing.getPartitionPath())) {
+          }
+          if (Objects.equals(merged.getPartitionPath(), existing.getPartitionPath())) {
             // merged record has the same partition: route the merged result to the current location as an update
-            result = tagRecord(mergedOpt.get(), existingLocation);
+            return Collections.singletonList(tagRecord(merged, existingLocation)).iterator();
           } else if (shouldUpdatePartitionPath) {
             // merged record has a different partition: issue a delete to the old partition and insert the merged record to the new partition
             HoodieRecord<R> deleteRecord = createDeleteRecord(updatedConfig, existing.getKey());
             deleteRecord.setIgnoreIndexUpdate(true);
-            Option<HoodieRecordGlobalLocation> replacedLocation = keepReplacedValues
-                ? Option.of(HoodieRecordGlobalLocation.fromLocal(existing.getPartitionPath(), existing.getCurrentLocation()))
-                : Option.empty();
-            return Arrays.asList(Pair.of(tagRecord(deleteRecord, existingLocation), Option.<HoodieRecordGlobalLocation>empty()),
-                Pair.of(mergedOpt.get(), replacedLocation)).iterator();
+            if (replacedValues != null) {
+              // the new version keeps the values of the format meta columns of the record it replaces
+              merged.unseal();
+              merged.setReplacedFormatMetaColumnValues(replacedValues);
+              merged.seal();
+            }
+            return Arrays.asList(tagRecord(deleteRecord, existingLocation), merged).iterator();
           } else {
             // merged record has a different partition path but shouldUpdatePartitionPath is false, treat as an update to the existing location
-            result = tagRecord(mergedOpt.get().newInstance(existing.getKey()), existingLocation);
+            return Collections.singletonList(tagRecord(merged.newInstance(existing.getKey()), existing.getCurrentLocation())).iterator();
           }
-          return Collections.singletonList(Pair.of(result, Option.<HoodieRecordGlobalLocation>empty())).iterator();
         };
-    HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> taggedUpdatingRecords = failOnMultipleMatches
+    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = failOnMultipleMatches
         ? incomingAndExistingRecords.groupByKey().values().flatMap(entries -> keepOneInsertPerKey(entries, mergeWithExisting))
         : incomingAndExistingRecords.values().flatMap(mergeWithExisting);
-    if (!keepReplacedValues) {
-      return taggedUpdatingRecords.map(Pair::getLeft).union(taggedNewRecords);
+    return taggedUpdatingRecords.union(taggedNewRecords);
+  }
+
+  /**
+   * Returns the values of the format meta columns an existing record was read with, and clears them on the record,
+   * which a merge can return as is.
+   */
+  private static Object[] takeReplacedFormatMetaColumnValues(HoodieRecord<?> existing) {
+    Object[] values = existing.getReplacedFormatMetaColumnValues();
+    if (values != null) {
+      existing.unseal();
+      existing.setReplacedFormatMetaColumnValues(null);
+      existing.seal();
     }
-    HoodieData<HoodieRecord<R>> movedRecords = ReplacedFormatMetaColumns.setForMovedRecords(
-        taggedUpdatingRecords.filter(p -> p.getRight().isPresent()).map(p -> Pair.of(p.getLeft(), p.getRight().get())), hoodieTable);
-    return taggedUpdatingRecords.filter(p -> !p.getRight().isPresent()).map(Pair::getLeft).union(movedRecords).union(taggedNewRecords);
+    return values;
+  }
+
+  private static HoodieRecordLocation withoutPosition(HoodieRecordLocation location) {
+    return HoodieRecordLocation.isPositionValid(location.getPosition())
+        ? new HoodieRecordLocation(location.getInstantTime(), location.getFileId()) : location;
   }
 
   /**
@@ -827,7 +901,9 @@ public class HoodieIndexUtils {
 
   /**
    * Whether the configured index is a global index that moves a record to another partition when an update changes
-   * its partition path, see {@link #mergeForPartitionUpdatesAndDeletionsIfNeeded}.
+   * its partition path, see {@link #mergeForPartitionUpdatesAndDeletionsIfNeeded}. An index configured with
+   * {@code hoodie.index.class} is not detected, so a record such an index moves gets the values on write of the format
+   * meta columns.
    */
   public static boolean movesRecordsAcrossPartitions(HoodieWriteConfig config, HoodieTable table) {
     if (!table.isPartitioned()) {
@@ -853,18 +929,17 @@ public class HoodieIndexUtils {
    * would take for more than one incoming record. The incoming records of a key with no existing record are all kept,
    * for the check after tagging to combine them.
    */
-  private static <R> Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> keepOneInsertPerKey(
+  private static <R> Iterator<HoodieRecord<R>> keepOneInsertPerKey(
       Iterable<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> entries,
-      SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>,
-          Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>>> mergeWithExisting)
+      SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting)
       throws Exception {
-    List<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> records = new ArrayList<>();
+    List<HoodieRecord<R>> records = new ArrayList<>();
     boolean insertKept = false;
     for (Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>> entry : entries) {
-      Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> merged = mergeWithExisting.apply(entry);
+      Iterator<HoodieRecord<R>> merged = mergeWithExisting.apply(entry);
       while (merged.hasNext()) {
-        Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>> record = merged.next();
-        if (!entry.getRight().isPresent() || record.getLeft().isCurrentLocationKnown()) {
+        HoodieRecord<R> record = merged.next();
+        if (!entry.getRight().isPresent() || record.isCurrentLocationKnown()) {
           records.add(record);
         } else if (!insertKept) {
           records.add(record);
