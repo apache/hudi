@@ -48,9 +48,9 @@ benefits:
   clustering and cleaning. The result is a standard Iceberg table in the catalog, with V3 deletion vectors and row
   lineage. Hudi's storage engine stays in place, with no migration.
 
-This post shows Hudi writing two Iceberg tables on Amazon EMR. Spark, Trino 484 and DuckDB read the Merge-on-Read
-table at Iceberg format version 3. Spark, Amazon Athena and the Trino that EMR bundles read the Copy-on-Write table at
-Iceberg format version 2. Hudi publishes both tables through the AWS Glue Data Catalog.
+This post shows Hudi writing two Iceberg tables on Amazon EMR. Spark, Trino 484, DuckDB and Amazon Athena read the
+Merge-on-Read table at Iceberg format version 3. Spark, Amazon Athena and the Trino that EMR bundles read the
+Copy-on-Write table at Iceberg format version 2. Hudi publishes both tables through the AWS Glue Data Catalog.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-01-hudi-pluggable-table-format-iceberg-v3-on-aws/1-cover.png" alt="Hudi writes Iceberg V3 tables on AWS: Hudi on Amazon EMR commits every write to an Iceberg table in AWS Glue and Amazon S3, with deletion vectors and row lineage, read by Amazon Athena, Spark on EMR, Trino and DuckDB" width="720"/>
@@ -104,7 +104,7 @@ own tables:
 ## Demo overview
 
 <figure style={{ textAlign: 'center', margin: '1.5rem 0' }}>
-  <img src="/assets/images/blog/2026-12-01-hudi-pluggable-table-format-iceberg-v3-on-aws/2-architecture.png" alt="Hudi writer, table services and the Iceberg plugin run on Amazon EMR, write data files, deletion vectors and Iceberg metadata to Amazon S3, and commit every snapshot to the AWS Glue Data Catalog; Spark on EMR, Trino 484 and DuckDB read Iceberg format versions 2 and 3, while Amazon Athena and Trino 479 on EMR read Iceberg format version 2" width="1000"/>
+  <img src="/assets/images/blog/2026-12-01-hudi-pluggable-table-format-iceberg-v3-on-aws/2-architecture.png" alt="Hudi writer, table services and the Iceberg plugin run on Amazon EMR, write data files, deletion vectors and Iceberg metadata to Amazon S3, and commit every snapshot to the AWS Glue Data Catalog; Spark on EMR, Trino 484 and DuckDB 2.0.1 read Iceberg format versions 2 and 3, Amazon Athena powered by DuckDB (preview) reads Iceberg format version 3, and Amazon Athena engine version 3 and Trino 479 on EMR read Iceberg format version 2" width="1000"/>
   <figcaption style={{ fontSize: '0.9rem', color: 'var(--ifm-color-emphasis-700)' }}>The demo on AWS: one copy of the data on S3, one Iceberg table in AWS Glue</figcaption>
 </figure>
 
@@ -113,7 +113,7 @@ reads at least one of the two tables:
 
 | Table | Written with | Hudi table type | Iceberg format version | Read by |
 |:------|:-------------|:----------------|:-----------------------|:--------|
-| `trips_mor` | DataFrame API | Merge-on-Read, with deletion vectors | 3 (the default) | Spark, Trino 484, DuckDB |
+| `trips_mor` | DataFrame API | Merge-on-Read, with deletion vectors | 3 (the default) | Spark, Trino 484, DuckDB, Amazon Athena |
 | `trips_cow` | Spark SQL | Copy-on-Write | 2 | Spark, Amazon Athena, Trino on EMR |
 
 Either API can write either table type. Copy-on-Write works at Iceberg format version 2 or 3. Merge-on-Read needs
@@ -583,7 +583,7 @@ One table, two readers, the same answer: `t2` and `t5` were updated after the in
 `t6` were deleted, so neither query returns them. `t1` and `t4` keep sequence number 1, even though compaction and
 clustering rewrote the files holding both rows.
 
-### Amazon Athena (Iceberg format version 2)
+### Amazon Athena engine version 3 (Iceberg format version 2)
 
 Athena reads `trips_cow` from Glue with no setup:
 
@@ -600,7 +600,7 @@ t5   eu      erin   31.0
 t7   eu      grace  18.0
 ```
 
-Athena does not read Iceberg format version 3 yet:
+Athena engine version 3, the default engine, does not read Iceberg format version 3:
 
 ```sql
 SELECT count(*) FROM "<glue_db>"."trips_mor";
@@ -608,6 +608,51 @@ SELECT count(*) FROM "<glue_db>"."trips_mor";
 
 ```text
 GENERIC_INTERNAL_ERROR: Iceberg format version 3 is not supported
+```
+
+### Amazon Athena powered by DuckDB (preview, Iceberg format version 3)
+
+Amazon Athena powered by DuckDB (preview) reads Iceberg format version 3 tables in the Glue Data Catalog. Queries
+use DuckDB's SQL dialect. Create a workgroup on the DuckDB engine, or switch an existing workgroup to DuckDB in the
+Athena console:
+
+```shell
+aws athena create-work-group --name duckdb --configuration \
+  '{"EngineVersion": {"SelectedEngineVersion": "DuckDB"}, "ResultConfiguration": {"OutputLocation": "s3://<bucket>/<athena-results>/"}}'
+```
+
+Like DuckDB, Athena powered by DuckDB needs the field IDs in the data files, which `trips_mor` has. Query the
+Merge-on-Read table in the new workgroup, with both row lineage columns:
+
+```sql
+SELECT key, region, rider, fare, _row_id, _last_updated_sequence_number FROM <glue_db>.trips_mor ORDER BY key;
+```
+
+```text
+key  region  rider  fare  _row_id  _last_updated_sequence_number
+t1   us      alice  12.5  3        1
+t2   us      bob    22.0  4        2
+t4   eu      dave   15.0  0        1
+t5   eu      erin   31.0  1        2
+t7   eu      grace  18.0  7        2
+```
+
+Compaction and clustering left the latest snapshot without deletion vectors. Time travel to the snapshot of the delete
+reads that snapshot's deletion vectors, which drop the earlier versions of `t2` and `t5` and the deleted `t3` and `t6`.
+For `<delete_snapshot_id>`, copy the `snapshot_id` of the row with operation `delete` in the snapshot history of
+`trips_mor` above (`106757900884805991` in this run):
+
+```sql
+SELECT key, region, rider, fare, _row_id FROM <glue_db>.trips_mor AT (VERSION => <delete_snapshot_id>) ORDER BY key;
+```
+
+```text
+key  region  rider  fare  _row_id
+t1   us      alice  12.5  3
+t2   us      bob    22.0  4
+t4   eu      dave   15.0  0
+t5   eu      erin   31.0  1
+t7   eu      grace  18.0  7
 ```
 
 ### Trino on EMR (Iceberg format version 2)
@@ -699,7 +744,8 @@ $ duckdb -c "
 └─────────┴─────────┴─────────┴────────┴─────────┘
 ```
 
-Both tables end with the same five trips. On `trips_mor`, Spark, Trino 484 and DuckDB also agree on the row IDs.
+Both tables end with the same five trips. On `trips_mor`, Spark, Trino 484, DuckDB and Amazon Athena also return
+the same row IDs.
 
 ## Learn more
 
