@@ -3514,7 +3514,16 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
 
   test("Test MergeInto With Only Insert Clauses Leaves A Matched Record Out Of The Insert Condition") {
     withTempDir { tmp =>
-      Seq("cow", "mor").foreach { tableType =>
+      // A source table rather than literal rows, whose conditions the optimizer would fold away
+      val sourceTable = generateTableName
+      spark.sql(s"create table $sourceTable (id int, value string, ts long) using parquet location '${tmp.getCanonicalPath}/$sourceTable'")
+      // The CASE and IF conditions are ones the optimizer rewrites into branches
+      val insertConditions = Seq(
+        "cast(s.value as int) > 0",
+        "case cast(s.value as int) when 5 then true when 7 then true else false end",
+        "case when cast(s.value as int) > 0 then s.id > 1 else false end",
+        "if(cast(s.value as int) > 0, s.id > 1, false)")
+      for (tableType <- Seq("cow", "mor"); insertCondition <- insertConditions) {
         withSQLConf("spark.sql.ansi.enabled" -> "true") {
           val tableName = generateTableName
           spark.sql(
@@ -3524,13 +3533,16 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
                | location '${tmp.getCanonicalPath}/$tableName'
              """.stripMargin)
           spark.sql(s"insert into $tableName values (1, 'bad', 1)")
-          def mergeFrom(rows: (Int, String)*): Unit = spark.sql(
-            s"""
-               | merge into $tableName t
-               | using (${rows.map { case (id, value) => s"select $id as id, '$value' as value, 2L as ts" }.mkString(" union all ")}) s
-               | on t.id = s.id
-               | when not matched and cast(s.value as int) > 0 then insert *
-             """.stripMargin)
+          def mergeFrom(rows: (Int, String)*): Unit = {
+            spark.sql(s"insert overwrite table $sourceTable values ${rows.map { case (id, value) => s"($id, '$value', 2)" }.mkString(", ")}")
+            spark.sql(
+              s"""
+                 | merge into $tableName t
+                 | using $sourceTable s
+                 | on t.id = s.id
+                 | when not matched and $insertCondition then insert *
+               """.stripMargin)
+          }
 
           // The insert condition cannot be evaluated on the source record of id 1, which matches a record of the
           // table and so writes nothing, as no clause applies to a matched record. The ordering field makes the
