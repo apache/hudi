@@ -39,9 +39,13 @@ import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
+import org.apache.hudi.table.HoodieJavaTable;
+import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.commit.ReplacedFormatMetaColumns;
 import org.apache.hudi.tableformat.TestTableFormat;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
@@ -75,8 +79,11 @@ import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAM
 import static org.apache.hudi.tableformat.TestTableFormat.FIRST_INSTANT_TIME_COLUMN;
 import static org.apache.hudi.tableformat.TestTableFormat.INSTANT_TIME_COLUMN;
 import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -271,6 +278,27 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
     Map<String, Pair<Long, Long>> liveValues = readLiveFirstAndInstantTimes();
     for (HoodieRecord record : moved) {
       assertEquals(Pair.of(Long.parseLong(insertTime), Long.parseLong(moveTime)), liveValues.get(record.getRecordKey()));
+    }
+  }
+
+  /**
+   * The reader of the values of the format meta columns of a base file fails for a position where the file holds
+   * another record key, and gives no values for a position out of the records of the file.
+   */
+  @Test
+  void testBaseFileValuesCheckRecordKeyAtPosition() throws Exception {
+    initTable(HoodieTableType.COPY_ON_WRITE);
+    HoodieWriteConfig config = buildConfig();
+    String insertTime = write(getHoodieWriteClient(config), dataGen.generateInsertsForPartition("001", 3, PARTITION), false);
+    HoodieBaseFile baseFile = getOnlyLatestFileSlice(PARTITION).getBaseFile().get();
+    List<String> keys = readKeysInFileOrder(baseFile);
+    metaClient.reloadActiveTimeline();
+    HoodieTable table = HoodieJavaTable.create(config, context, metaClient);
+    try (ReplacedFormatMetaColumns.BaseFileValues values = new ReplacedFormatMetaColumns.BaseFileValues(table, baseFile)) {
+      assertArrayEquals(new Object[] {Long.parseLong(insertTime), Long.parseLong(insertTime)}, values.valuesAt(0, keys.get(0)));
+      HoodieUpsertException e = assertThrows(HoodieUpsertException.class, () -> values.valuesAt(1, keys.get(0)));
+      assertTrue(e.getMessage().contains("is not at position 1"), e.getMessage());
+      assertNull(values.valuesAt(3, keys.get(2)));
     }
   }
 

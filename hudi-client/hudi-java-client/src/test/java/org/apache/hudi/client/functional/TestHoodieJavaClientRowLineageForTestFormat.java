@@ -29,6 +29,7 @@ import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
+import org.apache.hudi.common.model.BaseFileRowLineage;
 import org.apache.hudi.common.model.CompactionOperation;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
@@ -54,6 +55,7 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
+import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.io.CreateHandleFactory;
@@ -72,7 +74,12 @@ import org.apache.hudi.tableformat.TestTableFormat;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
 import org.apache.avro.generic.IndexedRecord;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.hadoop.ParquetReader;
+import org.apache.parquet.hadoop.example.GroupReadSupport;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
 import org.junit.jupiter.api.AfterAll;
@@ -86,6 +93,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -127,6 +135,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class TestHoodieJavaClientRowLineageForTestFormat extends HoodieJavaClientTestHarness {
 
   private static final String PARTITION = HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH;
+  private static final String OTHER_PARTITION = HoodieTestDataGenerator.DEFAULT_SECOND_PARTITION_PATH;
 
   @Override
   protected void initMetaClient() {
@@ -621,6 +630,76 @@ public class TestHoodieJavaClientRowLineageForTestFormat extends HoodieJavaClien
     Map<String, Long> insertedRowIds = new HashMap<>();
     rowLineage1.forEach((key, rowLineage) -> insertedRowIds.put(key, rowLineage.getLeft()));
     assertEquals(insertedRowIds, rowIds);
+  }
+
+  /**
+   * A base file of a merge-on-read table holds a key in its first two rows, and a delete removes the key: by position
+   * in the update-as-delete-insert write mode, and by key otherwise, which the file group reader applies to both rows
+   * and reports once. The rows after the key that an update moves to another partition under a global index keep the
+   * row IDs of their own positions.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testRowsMovedAfterDeletedDuplicateKeepRowIds(boolean updatesAsDeletesAndInserts) throws Exception {
+    initTable(HoodieTableType.MERGE_ON_READ, HoodieTableVersion.current(), true);
+    List<HoodieRecord> inserts = new ArrayList<>(dataGen.generateInsertsForPartition("001", 5, PARTITION));
+    inserts.sort(Comparator.comparing(HoodieRecord::getRecordKey));
+    HoodieRecord duplicated = inserts.get(0);
+    List<HoodieRecord> batch = new ArrayList<>(dataGen.generateUpdates("001", Collections.singletonList(duplicated)));
+    batch.addAll(inserts);
+    // A bulk insert neither combines nor reorders the batch, and the duplicated key is the first one in key order
+    HoodieJavaWriteClient insertClient = getHoodieWriteClient(buildConfig(HoodieTableVersion.current()));
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(insertClient, insertTime);
+    List<WriteStatus> statuses = insertClient.bulkInsert(batch, insertTime);
+    assertNoWriteErrors(statuses);
+    assertTrue(insertClient.commit(insertTime, statuses));
+    HoodieBaseFile baseFile1 = getOnlyLatestBaseFile();
+    List<String> keysInFileOrder = readKeysInFileOrder(baseFile1);
+    assertEquals(Arrays.asList(duplicated.getRecordKey(), duplicated.getRecordKey()), keysInFileOrder.subList(0, 2), keysInFileOrder::toString);
+    BaseFileRowLineage baseFileRowLineage1 = TestTableFormat.getBaseFileRowLineage(basePath, baseFile1.getFileName()).get();
+    Map<String, Pair<Long, Long>> rowLineage1 = new HashMap<>();
+    for (int position = 2; position < keysInFileOrder.size(); position++) {
+      rowLineage1.put(keysInFileOrder.get(position), Pair.of(baseFileRowLineage1.getFirstRowId() + position, baseFileRowLineage1.getSequenceNumber()));
+    }
+
+    Properties props = new Properties();
+    props.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
+    props.setProperty(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), "partition_path");
+    HoodieJavaWriteClient client = getHoodieWriteClient(getConfigBuilder(TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.GLOBAL_SIMPLE)
+        .withProperties(props)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(HoodieIndex.IndexType.GLOBAL_SIMPLE)
+            .withGlobalSimpleIndexUpdatePartitionPath(true).build())
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().compactionSmallFileSize(0).withInlineCompaction(false).build())
+        .withWriteUpdatesAsDeletesAndInserts(updatesAsDeletesAndInserts)
+        .build());
+    write(client, dataGen.generateDeletesFromExistingRecords(Collections.singletonList(duplicated)), true);
+
+    List<HoodieRecord> moved = inserts.subList(1, 5);
+    write(client, dataGen.generateUpdatesForDifferentPartition("002", moved, System.currentTimeMillis() + 1000, OTHER_PARTITION), true);
+    HoodieBaseFile movedBaseFile;
+    try (SyncableFileSystemView fsView = getFileSystemView(metaClient.reloadActiveTimeline())) {
+      List<FileSlice> fileSlices = fsView.getLatestFileSlices(OTHER_PARTITION).collect(Collectors.toList());
+      assertEquals(1, fileSlices.size());
+      movedBaseFile = fileSlices.get(0).getBaseFile().get();
+    }
+    Map<String, Pair<Long, Long>> expectedStored = new HashMap<>();
+    keys(moved).forEach(key -> expectedStored.put(key, storedOnUpdate(rowLineage1.get(key))));
+    assertEquals(expectedStored, new HashMap<>(readStoredRowLineage(storageConf, movedBaseFile)));
+    assertUpdatedRowLineage(basePath, movedBaseFile, deriveRowLineage(storageConf, basePath, movedBaseFile), keys(moved), rowLineage1);
+  }
+
+  private List<String> readKeysInFileOrder(HoodieBaseFile baseFile) throws IOException {
+    List<String> keys = new ArrayList<>();
+    try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), new Path(baseFile.getPath()))
+        .withConf(storageConf.unwrapAs(Configuration.class)).build()) {
+      Group row;
+      while ((row = reader.read()) != null) {
+        keys.add(row.getString(HoodieRecord.RECORD_KEY_METADATA_FIELD, 0));
+      }
+    }
+    return keys;
   }
 
   private HoodieBaseFile getOnlyNewBaseFile(Set<String> existingFileIds) throws IOException {

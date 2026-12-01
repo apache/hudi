@@ -169,7 +169,8 @@ public final class ReplacedFormatMetaColumns {
    * Reads the values the table format resolves for records of a base file at non-decreasing positions, from the value
    * the file stores for a record and its position, see {@link BaseFileColumnResolver}. A column the file does not
    * store is null for every record. The file is opened on the first read, and read once in the order of its records,
-   * projected to the stored format meta columns and the record key meta field.
+   * projected to the stored format meta columns and, for a table that populates it, the record key meta field, which
+   * checks that a position is the one of the record.
    */
   public static final class BaseFileValues implements Closeable {
     private final HoodieTable table;
@@ -195,31 +196,18 @@ public final class ReplacedFormatMetaColumns {
     /**
      * Returns the values of the format meta columns for the record with the given key at the given position of the
      * base file, or null when the position is out of the records of the file. Fails when the file stores another key
-     * at the position, as the position would then not be the one of the record.
+     * at the position, see {@link #isInFile}.
      *
      * @param position  position of the record in the base file, not less than the position of the previous call
      * @param recordKey key of the record
      */
     public Object[] valuesAt(long position, String recordKey) {
-      ValidationUtils.checkArgument(position >= lastPosition,
-          () -> "Positions have to be read in order, got " + position + " after " + lastPosition + " in base file " + baseFile.getPath());
-      lastPosition = position;
-      if (reader == null) {
-        open();
-      }
-      if (position >= rowCount) {
+      if (!isInFile(position, recordKey)) {
         return null;
       }
-      while (rows != null && rowPosition < position) {
-        row = rows.next();
-        rowPosition++;
-      }
-      if (recordKeyPosition >= 0) {
-        Object storedKey = row.get(recordKeyPosition);
-        if (storedKey != null && !storedKey.toString().equals(recordKey)) {
-          throw new HoodieUpsertException("Record " + recordKey + " is not at position " + position + " of base file " + baseFile.getPath()
-              + ", which holds record " + storedKey);
-        }
+      if (resolvers == null) {
+        HoodieTableMetaClient metaClient = table.getMetaClient();
+        resolvers = columns.stream().map(column -> column.resolverFor(metaClient, baseFile)).collect(Collectors.toList());
       }
       Object[] values = new Object[columns.size()];
       for (int i = 0; i < columns.size(); i++) {
@@ -229,16 +217,46 @@ public final class ReplacedFormatMetaColumns {
       return values;
     }
 
+    /**
+     * Returns whether the given position is in the records of the base file. Fails when the file stores another key at
+     * the position, as the position would then not be the one of the record. A file that stores no key, or an empty
+     * one, for the record, as a table that does not populate the record key meta field, is not checked.
+     *
+     * @param position  position of the record in the base file, not less than the position of the previous call
+     * @param recordKey key of the record
+     */
+    public boolean isInFile(long position, String recordKey) {
+      ValidationUtils.checkArgument(position >= lastPosition,
+          () -> "Positions have to be read in order, got " + position + " after " + lastPosition + " in base file " + baseFile.getPath());
+      lastPosition = position;
+      if (reader == null) {
+        open();
+      }
+      if (position >= rowCount) {
+        return false;
+      }
+      while (rows != null && rowPosition < position) {
+        row = rows.next();
+        rowPosition++;
+      }
+      if (recordKeyPosition >= 0) {
+        Object storedKey = row.get(recordKeyPosition);
+        if (storedKey != null && storedKey.toString().length() > 0 && !storedKey.toString().equals(recordKey)) {
+          throw new HoodieUpsertException("Record " + recordKey + " is not at position " + position + " of base file " + baseFile.getPath()
+              + ", which holds record " + storedKey);
+        }
+      }
+      return true;
+    }
+
     private void open() {
-      HoodieTableMetaClient metaClient = table.getMetaClient();
-      resolvers = columns.stream().map(column -> column.resolverFor(metaClient, baseFile)).collect(Collectors.toList());
       try {
         reader = (HoodieAvroFileReader) HoodieIOFactory.getIOFactory(table.getStorage())
             .getReaderFactory(AVRO).getFileReader(table.getConfig(), baseFile.getStoragePath());
         HoodieSchema fileSchema = reader.getSchema();
         List<String> projectedColumns = columns.stream().map(column -> column.field().name())
             .filter(name -> fileSchema.getField(name).isPresent()).collect(Collectors.toList());
-        if (fileSchema.getField(HoodieRecord.RECORD_KEY_METADATA_FIELD).isPresent()) {
+        if (table.getMetaClient().getTableConfig().isRecordKeyPopulated() && fileSchema.getField(HoodieRecord.RECORD_KEY_METADATA_FIELD).isPresent()) {
           projectedColumns.add(HoodieRecord.RECORD_KEY_METADATA_FIELD);
         }
         rowCount = reader.getTotalRecords();

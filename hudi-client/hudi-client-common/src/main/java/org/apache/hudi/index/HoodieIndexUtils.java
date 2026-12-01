@@ -323,7 +323,7 @@ public class HoodieIndexUtils {
    */
   private static <R> HoodieData<HoodieRecord<R>> getExistingRecords(
       HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys, HoodieWriteConfig config, HoodieTable hoodieTable,
-      ReaderContextFactory<R> readerContextFactory, HoodieSchema dataSchema, boolean withReplacedValues) {
+      ReaderContextFactory<R> readerContextFactory, HoodieSchema dataSchema, boolean withReplacedValues, boolean checkPositions) {
     HoodieTableMetaClient metaClient = hoodieTable.getMetaClient();
     final Option<String> instantTime = metaClient
         .getActiveTimeline() // we need to include all actions and completed
@@ -365,19 +365,25 @@ public class HoodieIndexUtils {
       try {
         if (withRowPositions) {
           Set<String> recordKeys = locationAndKeys.getRight().get();
-          // The values of the format meta columns are read in the order of the rows, for the records with the keys
-          ReplacedFormatMetaColumns.BaseFileValues baseFileValues = withReplacedValues && fileSlice.getBaseFile().isPresent()
+          // The base file is read in the order of the rows, for the records with the keys, to check the key at each
+          // counted position and read the values of the format meta columns there
+          ReplacedFormatMetaColumns.BaseFileValues baseFileValues = (withReplacedValues || checkPositions) && fileSlice.getBaseFile().isPresent()
               ? new ReplacedFormatMetaColumns.BaseFileValues(hoodieTable, fileSlice.getBaseFile().get()) : null;
           ClosableIterator<HoodieRecord<R>> records = fileGroupReader.getClosableHoodieRecordIterator();
           // The records with other keys are left out after their rows are counted
           return new CloseableFilterIterator<>(new CloseableMappingIterator<>(withClose(records, baseFileValues), hoodieRecord -> {
             long position = rowPositions.next();
             hoodieRecord.unseal();
-            hoodieRecord.setCurrentLocation(new HoodieRecordLocation(fileSlice.getBaseInstantTime(), fileSlice.getFileId(), position));
             if (baseFileValues != null && HoodieRecordLocation.isPositionValid(position) && recordKeys.contains(hoodieRecord.getRecordKey())) {
-              // A record only the log files hold has no values yet
-              hoodieRecord.setReplacedFormatMetaColumnValues(baseFileValues.valuesAt(position, hoodieRecord.getRecordKey()));
+              String recordKey = hoodieRecord.getRecordKey();
+              Object[] replacedValues = withReplacedValues ? baseFileValues.valuesAt(position, recordKey) : null;
+              hoodieRecord.setReplacedFormatMetaColumnValues(replacedValues);
+              if (withReplacedValues ? replacedValues == null : !baseFileValues.isInFile(position, recordKey)) {
+                // A record only the log files hold has no position in the base file, nor values yet
+                position = HoodieRecordLocation.INVALID_POSITION;
+              }
             }
+            hoodieRecord.setCurrentLocation(new HoodieRecordLocation(fileSlice.getBaseInstantTime(), fileSlice.getFileId(), position));
             hoodieRecord.seal();
             return hoodieRecord;
           }), hoodieRecord -> recordKeys.contains(hoodieRecord.getRecordKey()));
@@ -644,18 +650,19 @@ public class HoodieIndexUtils {
      * @see HoodieIndexUtils#getExistingRecords
      */
     HoodieData<HoodieRecord<R>> getExistingRecords(HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys, HoodieTable hoodieTable) {
-      return getExistingRecords(locationsAndKeys, hoodieTable, false);
+      return getExistingRecords(locationsAndKeys, hoodieTable, false, false);
     }
 
     /**
      * Reads the existing records, with the values of the format meta columns for the records of the base files if
-     * {@code withReplacedValues}, see {@link HoodieRecord#getReplacedFormatMetaColumnValues}, which needs the keys of
-     * the records to read with their positions.
+     * {@code withReplacedValues}, see {@link HoodieRecord#getReplacedFormatMetaColumnValues}, and with each counted
+     * position checked against the record key the base file holds there if {@code checkPositions} or
+     * {@code withReplacedValues}. Both need the keys of the records to read with their positions.
      */
     HoodieData<HoodieRecord<R>> getExistingRecords(HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys, HoodieTable hoodieTable,
-                                                   boolean withReplacedValues) {
-      return HoodieIndexUtils.getExistingRecords(
-          locationsAndKeys, updatedConfig, hoodieTable, readerContextFactoryForExistingRecords, writerSchemaWithMetaFields, withReplacedValues);
+                                                   boolean withReplacedValues, boolean checkPositions) {
+      return HoodieIndexUtils.getExistingRecords(locationsAndKeys, updatedConfig, hoodieTable, readerContextFactoryForExistingRecords,
+          writerSchemaWithMetaFields, withReplacedValues, checkPositions);
     }
 
     /**
@@ -752,7 +759,8 @@ public class HoodieIndexUtils {
    * another partition keeps the values of the columns for the record it replaces: the existing records are read with
    * their positions in the base files and the values at these positions, which the new version of a moved record
    * gets. The records tagged with their locations carry the positions in the update-as-delete-insert write mode, which
-   * reads the values at them.
+   * reads the values at them and writes positional deletes for them, after a check of the record key the base file
+   * holds at each position.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeForPartitionUpdatesAndDeletionsIfNeeded(HoodieData<Pair<HoodieRecord<R>,
                                                                                              Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations,
@@ -780,7 +788,7 @@ public class HoodieIndexUtils {
     // meta columns when a moved record keeps them, and with their positions when the tagged records carry them
     HoodieData<HoodieRecord<R>> existingRecords = keepReplacedValues || tagPositions
         ? merger.getExistingRecords(locationsWithRecordKeys(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism()),
-            hoodieTable, keepReplacedValues)
+            hoodieTable, keepReplacedValues, tagPositions)
         : merger.getExistingRecords(globalLocations(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism()), hoodieTable);
     if (failOnMultipleMatches) {
       // A file group can hold a key more than once, and merged with each of those rows, the incoming record would give
