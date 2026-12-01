@@ -17,7 +17,9 @@
 
 package org.apache.spark.sql.hudi.common
 
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions}
 import org.apache.hudi.common.config.HoodieMetadataConfig
+import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.util.PartitionPathEncodeUtils
 
 class TestPartitionPushDownWhenListingPaths extends HoodieSparkSqlTestBase {
@@ -129,7 +131,7 @@ class TestPartitionPushDownWhenListingPaths extends HoodieSparkSqlTestBase {
              | partitioned by (p)""".stripMargin)
         Seq(sparkTable, tableName).foreach(t => spark.sql(s"insert into $t values (1, ''), (2, 'x')"))
         val clue = s"$tableType, hive style $hiveStyle, url encode $urlEncode"
-        Seq("p = ''", s"p = '$defaultPartition'", "p is null", "id = 1", "p = 'x'").foreach { filter =>
+        Seq("p = ''", "'' = p", s"p = '$defaultPartition'", s"'$defaultPartition' = p", "p is null", "id = 1", "p = 'x'").foreach { filter =>
           val expected = spark.table(sparkTable).where(filter).select("id", "p").collect()
           assertResult(expected, s"$clue, filter $filter")(
             spark.read.format("hudi").load(tablePath).where(filter).select("id", "p").collect())
@@ -139,6 +141,84 @@ class TestPartitionPushDownWhenListingPaths extends HoodieSparkSqlTestBase {
         Seq(sparkTable, tableName).foreach(t => spark.sql(s"insert overwrite table $t partition (p = '$defaultPartition') select 3 where 1 = 0"))
         assertResult(spark.table(sparkTable).select("id", "p").orderBy("id").collect(), clue)(
           spark.table(tableName).select("id", "p").orderBy("id").collect())
+      }
+    }
+  }
+
+  test("Test insert overwrite of an empty partition value replaces the default partition") {
+    withTempDir { tmp =>
+      for ((hiveStyle, urlEncode) <- Seq(("true", "false"), ("true", "true"), ("false", "false"))) {
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (id int, p string) using hudi
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties (
+             |  primaryKey = 'id',
+             |  hoodie.datasource.write.hive_style_partitioning = '$hiveStyle',
+             |  hoodie.datasource.write.partitionpath.urlencode = '$urlEncode'
+             | )
+             | partitioned by (p)""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, ''), (2, 'x')")
+        spark.sql(s"insert overwrite table $tableName partition (p = '') select 3 where 1 = 0")
+        checkAnswer(s"select id, p from $tableName order by id")(Seq(2, "x"))
+        spark.sql(s"insert overwrite table $tableName partition (p = '') select 4")
+        checkAnswer(s"select id, p from $tableName order by id")(Seq(2, "x"), Seq(4, null))
+      }
+    }
+  }
+
+  test("Test insert overwrite of the default partition of a table with no partitions") {
+    withTempDir { tmp =>
+      val defaultPartition = PartitionPathEncodeUtils.DEFAULT_PARTITION_PATH
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           |create table $tableName (id int, p string) using hudi
+           | location '${tmp.getCanonicalPath}/$tableName'
+           | tblproperties (
+           |  primaryKey = 'id',
+           |  hoodie.metadata.enable = 'true',
+           |  hoodie.datasource.write.hive_style_partitioning = 'true',
+           |  hoodie.datasource.write.partitionpath.urlencode = 'true'
+           | )
+           | partitioned by (p)""".stripMargin)
+      // a commit with no rows initializes the metadata table with no partitions
+      spark.sql(s"insert into $tableName select 1, 'x' where 1 = 0")
+      spark.sql(s"insert overwrite table $tableName partition (p = '$defaultPartition') select 2 where 1 = 0")
+      checkAnswer(s"select id, p from $tableName")()
+      spark.sql(s"insert overwrite table $tableName partition (p = '') select 3")
+      checkAnswer(s"select id, p from $tableName")(Seq(3, null))
+    }
+  }
+
+  test("Test an empty partition value with a partition value extractor reading the default partition as empty") {
+    withTempDir { tmp =>
+      withSQLConf(DataSourceReadOptions.USE_PARTITION_VALUE_EXTRACTOR_ON_READ.key -> "true") {
+        val extractor = classOf[MockEmptyDefaultPartitionValueExtractor].getName
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (id int, p string) using hudi
+             | location '$tablePath'
+             | tblproperties (
+             |  primaryKey = 'id',
+             |  hoodie.datasource.write.hive_style_partitioning = 'false',
+             |  '${DataSourceWriteOptions.PARTITION_EXTRACTOR_CLASS.key}' = '$extractor',
+             |  '${HoodieTableConfig.PARTITION_EXTRACTOR_CLASS.key}' = '$extractor'
+             | )
+             | partitioned by (p)""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, ''), (2, 'x')")
+        checkAnswer(s"select id, p from $tableName order by id")(Seq(1, ""), Seq(2, "x"))
+        Seq("p = ''", "'' = p").foreach { filter =>
+          checkAnswer(s"select id, p from $tableName where $filter")(Seq(1, ""))
+          checkAnswer(spark.read.format("hudi").load(tablePath).where(filter).select("id", "p").collect())(Seq(1, ""))
+        }
+        spark.sql(s"insert overwrite table $tableName partition (p = '') select 3 where 1 = 0")
+        checkAnswer(s"select id, p from $tableName order by id")(Seq(2, "x"))
+        spark.sql(s"insert overwrite table $tableName partition (p = '') select 4")
+        checkAnswer(s"select id, p from $tableName order by id")(Seq(2, "x"), Seq(4, ""))
       }
     }
   }

@@ -368,7 +368,7 @@ trait ProvidesHoodieConfig extends Logging {
       val staticPartitionValues = partitionSpec.filter(p => p._2.isDefined).mapValues(_.get)
       val predicates = staticPartitionValues.map { case (k, v) =>
         val partition = AttributeReference(k, partitionNameToType(k))()
-        if (v.isEmpty || v == PartitionPathEncodeUtils.DEFAULT_PARTITION_PATH) {
+        if (!fileIndex.parsesPartitionValuesWithExtractor && (v.isEmpty || v == PartitionPathEncodeUtils.DEFAULT_PARTITION_PATH)) {
           // the default partition, whose value reads back as null
           IsNull(partition)
         } else {

@@ -30,7 +30,7 @@ import org.apache.hudi.common.schema.internal.Types.RecordType
 import org.apache.hudi.common.schema.internal.utils.Conversions
 import org.apache.hudi.common.table.{HoodieTableMetaClient, TableSchemaResolver}
 import org.apache.hudi.common.table.timeline.HoodieTimeline
-import org.apache.hudi.common.util.{PartitionPathEncodeUtils, ReflectionUtils}
+import org.apache.hudi.common.util.{PartitionPathEncodeUtils, ReflectionUtils, StringUtils}
 import org.apache.hudi.common.util.ValidationUtils.checkState
 import org.apache.hudi.config.HoodieBootstrapConfig.DATA_QUERIES_ONLY
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
@@ -129,6 +129,13 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
   protected lazy val usePartitionValueExtractorOnRead = configProperties.getBoolean(
     DataSourceReadOptions.USE_PARTITION_VALUE_EXTRACTOR_ON_READ.key(),
     DataSourceReadOptions.USE_PARTITION_VALUE_EXTRACTOR_ON_READ.defaultValue().toBoolean)
+
+  /**
+   * Whether the partition values are parsed by the table's partition value extractor, which may read the default
+   * partition back as a value other than null.
+   */
+  lazy val parsesPartitionValuesWithExtractor: Boolean = usePartitionValueExtractorOnRead &&
+    !StringUtils.isNullOrEmpty(metaClient.getTableConfig.getPartitionExtractorClass.orElse(""))
 
   lazy val isPartitionListingViaCatalogEnabled: Boolean = {
     configProperties.getBoolean(FILE_INDEX_PARTITION_LISTING_VIA_CATALOG.key,
@@ -436,7 +443,7 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
   private def tryPushDownPartitionPredicates(partitionColumnNames: Seq[String], partitionColumnPredicates: Seq[Expression]): Seq[PartitionPath] = {
     // An empty value is written to the default partition, whose value reads back as null, so an equality with an
     // empty or default partition literal matches no partition
-    if (partitionColumnPredicates.exists(isEqualityWithDefaultPartitionValue)) {
+    if (!parsesPartitionValuesWithExtractor && partitionColumnPredicates.exists(isEqualityWithDefaultPartitionValue)) {
       Seq.empty
     } else {
       pushDownPartitionPredicates(partitionColumnNames, partitionColumnPredicates)
