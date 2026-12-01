@@ -273,7 +273,9 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
           })) {
             updateAssignments.find(!_.key.isInstanceOf[Attribute]).foreach { a =>
               throw new HoodieAnalysisException(
-                s"Only assignments of the form `t.field = ...` are supported at the moment (provided: `${a.sql}`)")
+                s"Nested field assignment `${a.sql}` is not supported in a MERGE INTO of a table into itself whose " +
+                  "source columns are resolved through the Dataset (e.g. `src(\"v\")`), as they read the target table. " +
+                  "Name the source columns through the source alias instead (e.g. `expr(\"src.v\")`)")
             }
           }
           validateNestedFieldAssignments(m.targetTable.output, updateAssignments)

@@ -2478,7 +2478,7 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
         val resolvedSource = spark.table(refused).filter("id = 2").as("src")
         val e = intercept[Exception](merge(resolvedSource, refused, col(s"$refused.id") === resolvedSource("id"),
           Map(s"$refused.s.c1" -> (resolvedSource("v") + 100))))
-        assert(e.getMessage.contains("Only assignments of the form `t.field = ...` are supported"), e.getMessage)
+        assert(e.getMessage.contains("Name the source columns through the source alias instead"), e.getMessage)
         checkAnswer(s"select id, v, s from $refused")(
           Seq(1, 10, Row(1, 2)), Seq(2, 20, Row(2, 4)), Seq(3, 30, Row(3, 6)))
 
