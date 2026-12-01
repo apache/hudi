@@ -19,7 +19,7 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.{DataSourceWriteOptions, HoodieSparkUtils}
 import org.apache.hudi.common.config.{HoodieMemoryConfig, HoodieReaderConfig}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer
@@ -36,6 +36,7 @@ import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.functions.{col, expr, lit}
 import org.junit.jupiter.api.{BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 
@@ -259,6 +260,7 @@ class TestVectorizedMorRead extends SparkClientFunctionalTestHarness {
   @ParameterizedTest
   @ValueSource(booleans = Array(false, true))
   def testCommitTimeReadSkipsDeleteBlockContent(vectorized: Boolean): Unit = {
+    assumeTrue(HoodieSparkUtils.gteqSpark3_5, "Position-based merging requires Spark 3.5+")
     writeTable("COMMIT_TIME_ORDERING")
     val deleteLogOpens = Call.operation("open").and(new Predicate[Call] {
       override def test(call: Call): Boolean = FSUtils.isNativeDeleteLogFile(new StoragePath(call.getPath).getName)
