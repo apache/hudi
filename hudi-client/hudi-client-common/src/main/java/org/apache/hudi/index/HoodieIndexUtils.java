@@ -628,11 +628,11 @@ public class HoodieIndexUtils {
    * Groups the incoming records that wait for a merged lookup by record key, with the file groups of the rows that
    * more than one incoming record matches. The index pairs every incoming record with each row it locates the key at,
    * and the rows of a key differ in file group or position, so more than one incoming record shows as more than one
-   * pair for a row, while one record located at several rows does not, and the records paired with one row are all
-   * the incoming records of the key. A row the merged lookup reads may no longer be live (a merge-on-read
-   * log can delete it), so those file groups are checked against the existing record after the lookup. The incoming
-   * records the index already tagged count as well, as one of them and one that waits for the merged lookup can match
-   * the same row, and fail with a {@link HoodieMultipleMatchesException} right away when they are all the matches of
+   * pair for a row, while one record located at several rows does not, and the records that wait for the merged
+   * lookup and are paired with one row are all such records of the key. A row the merged lookup reads may no longer
+   * be live (a merge-on-read log can delete it), so those file groups are checked against the existing record after
+   * the lookup. The incoming records the index already tagged count as well, as one of them and one that waits for
+   * the merged lookup can match the same row, and fail with a {@link HoodieMultipleMatchesException} right away when they are all the matches of
    * the row. See {@link HoodieWriteConfig#UPSERT_FAIL_ON_MULTIPLE_MATCHES}.
    */
   private static <R> HoodieData<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>> groupLocatedRecordsWithMultipleMatches(
