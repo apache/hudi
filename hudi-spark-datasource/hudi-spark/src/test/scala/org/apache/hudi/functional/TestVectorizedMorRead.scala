@@ -21,7 +21,12 @@ package org.apache.hudi.functional
 
 import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.common.config.{HoodieMemoryConfig, HoodieReaderConfig}
+import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer
 import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call
+import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness.getSparkSqlConf
 
@@ -33,6 +38,8 @@ import org.junit.jupiter.api.{BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+
+import java.util.function.Predicate
 
 /**
  * Merge-on-read snapshot reads that merge log records into vectorized base file batches return exactly the rows of
@@ -247,6 +254,43 @@ class TestVectorizedMorRead extends SparkClientFunctionalTestHarness {
     // Merged row by row, the read gives up the base file open that started during its log scan
     assertEquals(positionRowRead, readRows(byPosition ++ Map(vectorizedKey -> "true",
       HoodieReaderConfig.VECTORIZED_MOR_READ_MAX_LOG_RECORDS.key -> "0"), noOpts)._1)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(false, true))
+  def testCommitTimeReadSkipsDeleteBlockContent(vectorized: Boolean): Unit = {
+    writeTable("COMMIT_TIME_ORDERING")
+    val deleteLogOpens = Call.operation("open").and(new Predicate[Call] {
+      override def test(call: Call): Boolean = FSUtils.isNativeDeleteLogFile(new StoragePath(call.getPath).getName)
+    })
+    def readRows(readOpts: Map[String, String]): (Seq[String], Long) = {
+      val hadoopConf = spark.sparkContext.hadoopConfiguration
+      RecordingLocalFileSystem.register(hadoopConf)
+      RecordingLocalFileSystem.reset()
+      spark.conf.set(vectorizedKey, vectorized.toString)
+      spark.conf.set("hoodie.merge.use.record.positions", "true")
+      try {
+        val df = spark.read.format("hudi").options(readOpts).load(tablePath).select("id", "ts", "s")
+        val scan = df.queryExecution.executedPlan.collectFirst { case s: FileSourceScanExec => s }
+        assertEquals(vectorized, scan.exists(_.supportsColumnar))
+        val rows = df.collect().map(_.toString).sorted.toSeq
+        (rows, RecordingLocalFileSystem.count(deleteLogOpens))
+      } finally {
+        spark.conf.unset(vectorizedKey)
+        spark.conf.unset("hoodie.merge.use.record.positions")
+        RecordingLocalFileSystem.unregister(hadoopConf)
+      }
+    }
+
+    // Reading the delete block content gives the deletes their keys
+    val (contentRows, contentOpens) = readRows(Map(PositionBasedFileGroupRecordBuffer.SKIP_DELETE_BLOCK_CONTENT -> "false"))
+    // By default the scan takes the delete positions from the header only
+    val (headerRows, headerOpens) = readRows(Map.empty)
+    // 100 inserted, 5 deleted, 5 new keys
+    assertEquals(100, headerRows.size)
+    assertEquals(contentRows, headerRows)
+    assertTrue(headerOpens > 0, "the recorder saw no open of a delete log file")
+    assertTrue(headerOpens < contentOpens, s"delete log opens: $headerOpens with the header only, $contentOpens with the content")
   }
 
   @Test
