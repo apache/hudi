@@ -1655,11 +1655,13 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     }
   }
 
-  // A key deleted in a log file is located through the base file that still holds it. Under commit time ordering the
-  // write reads the target to tell that the key takes the insert clause, also with an ordering field; under event time
-  // ordering it does not, and on a mor table the key is treated as matched.
-  Seq(("EVENT_TIME_ORDERING", ""), ("COMMIT_TIME_ORDERING", "ts")).foreach { case (mergeMode, orderingField) =>
-    test(s"Test MergeInto with a delete and an insert clause inserts a deleted key with $mergeMode "
+  // A key deleted in a log file is located through the base file that still holds it. Under commit time ordering, or
+  // event time ordering without an ordering field, the write reads the target to tell that the key takes the insert
+  // clause; under event time ordering with an ordering field it does not, and on a mor table the key is treated as
+  // matched.
+  Seq(("EVENT_TIME_ORDERING", ""), ("COMMIT_TIME_ORDERING", "ts"), ("EVENT_TIME_ORDERING", "ts")).foreach {
+    case (mergeMode, orderingField) =>
+    test(s"Test MergeInto without update clause inserts a deleted key with $mergeMode "
       + s"and ordering field '$orderingField'") {
       withTempDir { tmp =>
         for (tableType <- Seq("cow", "mor"); indexType <- Seq("SIMPLE", "BLOOM")) {
@@ -1683,9 +1685,21 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
                | when matched and s.name = 'del' then delete
                | when not matched then insert *
              """.stripMargin)
-          val insertsDeletedKey = tableType == "cow" || mergeMode == "COMMIT_TIME_ORDERING"
+          val insertsDeletedKey = tableType == "cow" || mergeMode == "COMMIT_TIME_ORDERING" || orderingField.isEmpty
           checkAnswer(s"select id, name, price from $tableName")(
             (if (insertsDeletedKey) Seq(Seq(1, "n1", 11.0)) else Seq.empty) :+ Seq(4, "n4", 4.0): _*)
+
+          // An insert-only statement takes the deleted key the same way
+          spark.sql(s"delete from $tableName where id = 1")
+          spark.sql(
+            s"""
+               | merge into $tableName t
+               | using (select 1 as id, 'r1' as name, 12.0 as price, 300L as ts) s
+               | on t.id = s.id
+               | when not matched then insert *
+             """.stripMargin)
+          checkAnswer(s"select id, name, price from $tableName")(
+            (if (insertsDeletedKey) Seq(Seq(1, "r1", 12.0)) else Seq.empty) :+ Seq(4, "n4", 4.0): _*)
         }
       }
     }

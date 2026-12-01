@@ -133,14 +133,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   /**
    * Whether the write reads the records the source records match and evaluates the matched clauses on both before
    * it appends to the log files of a merge-on-read table, which a statement on a table with a record key asks for
-   * when a matched clause refers to a field of the target table in its condition or in an assigned value, or, under
-   * commit time ordering, when it has a not-matched insert clause but no update clause: an index that reads the keys
-   * of the base files locates a key deleted in a log file, and only the read tells that such a record takes the insert
-   * clauses. The read inserts such a record only under commit time ordering.
+   * when a matched clause refers to a field of the target table in its condition or in an assigned value, or, when
+   * the read inserts at the location of a deleted key, when it has a not-matched insert clause but no update clause:
+   * an index that reads the keys of the base files locates a key deleted in a log file, and only the read tells that
+   * such a record takes the insert clauses.
    * See [[HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY]].
    */
   private lazy val readsTargetRecordsOnWrite: Boolean = targetTableType == MOR_TABLE_TYPE_OPT_VAL && hasPrimaryKey() && (
-    (recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING && updatingActions.isEmpty && insertingActions.nonEmpty)
+    (insertsAtDeletedKeyLocation && updatingActions.isEmpty && insertingActions.nonEmpty)
       || mergeInto.matchedActions.exists { action =>
       val assignedValues = action match {
         case update: UpdateAction => update.assignments.map(_.value)
@@ -150,6 +150,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
         case attr: AttributeReference if mergeInto.targetTable.outputSet.contains(attr) => attr
       }.nonEmpty)
     })
+
+  /**
+   * Whether the write that reads the target records inserts a record at the location of a deleted copy of its key,
+   * where the insert has to win over the delete: under commit time ordering, or under event time ordering without an
+   * ordering field, where every record has the same ordering value and the newer one wins.
+   */
+  private lazy val insertsAtDeletedKeyLocation: Boolean = recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING ||
+    (recordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING && hoodieCatalogTable.orderingFields.isEmpty)
 
   /**
    * The record merge mode of the write: the one of the table, inferred from its merge configs below table version eight.
@@ -967,14 +975,15 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
 
   /**
    * A write that reads the target records cannot tell a new key that the bucket index locates in an existing bucket
-   * from a key deleted there, and writes neither unless records are ordered by commit time.
+   * from a key deleted there, and writes neither unless records are ordered by commit time, or by event time without
+   * an ordering field.
    */
   private def checkInsertsOfReadTargetStatement(props: Map[String, String]): Unit = {
-    if (readsTargetRecordsOnWrite && insertingActions.nonEmpty
-      && !props.get(HoodieWriteConfig.RECORD_MERGE_MODE.key).contains(RecordMergeMode.COMMIT_TIME_ORDERING.name)
+    if (readsTargetRecordsOnWrite && insertingActions.nonEmpty && !insertsAtDeletedKeyLocation
       && props.get(HoodieIndexConfig.INDEX_TYPE.key).contains(HoodieIndex.IndexType.BUCKET.name)) {
       throw new HoodieNotSupportedException("A WHEN NOT MATCHED clause of a MERGE INTO whose WHEN MATCHED clauses refer to "
-        + "fields of the target table is only supported with commit time ordering on a merge-on-read table with the bucket index.")
+        + "fields of the target table is only supported with commit time ordering, or event time ordering without an "
+        + "ordering field, on a merge-on-read table with the bucket index.")
     }
   }
 
