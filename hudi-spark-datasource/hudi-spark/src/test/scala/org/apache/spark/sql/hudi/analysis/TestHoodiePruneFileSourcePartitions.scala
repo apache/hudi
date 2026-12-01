@@ -55,10 +55,15 @@ class TestHoodiePruneFileSourcePartitions extends HoodieClientTestBase with Scal
    * on what wrote them, so the statistics of a plan are compared with what is on storage.
    */
   private def baseFileBytes(partitionValue: String = ""): Long = {
-    java.nio.file.Files.walk(java.nio.file.Paths.get(basePath, tableName)).iterator().asScala
-      .filter(path => path.toString.endsWith(".parquet") && !path.toString.contains("/.hoodie/")
-        && path.toString.contains(partitionValue))
-      .map(path => java.nio.file.Files.size(path)).sum
+    val paths = java.nio.file.Files.walk(java.nio.file.Paths.get(basePath, tableName))
+    try {
+      paths.iterator().asScala
+        .filter(path => path.toString.endsWith(".parquet") && !path.toString.contains("/.hoodie/")
+          && path.toString.contains(partitionValue))
+        .map(path => java.nio.file.Files.size(path)).sum
+    } finally {
+      paths.close()
+    }
   }
 
   override def getSparkSessionExtensionsInjector: org.apache.hudi.common.util.Option[Consumer[SparkSessionExtensions]] =
