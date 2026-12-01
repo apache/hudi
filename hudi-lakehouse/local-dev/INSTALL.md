@@ -311,3 +311,25 @@ kubectl --context disposable-test -n hudi-lakehouse exec -i deploy/hudi-spark-co
 # Expected nonzero: samples were intentionally modified, and are not repaired.
 ./hudi-lakehouse/local-dev/lakehouse.sh test --profile disposable-test
 ```
+
+## JupyterLab
+
+From the repository root, enable the optional notebook when starting or
+resuming the local installation. For the default profile and namespace:
+
+```bash
+./hudi-lakehouse/local-dev/lakehouse.sh up --build --notebook
+kubectl --context hudi-lakehouse -n hudi-lakehouse exec hudi-spark-connect-notebook-0 -- jupyter server list
+kubectl --context hudi-lakehouse -n hudi-lakehouse port-forward --address 127.0.0.1 svc/hudi-spark-connect-notebook 8888:8888
+```
+
+Open <http://127.0.0.1:8888/lab> with the generated token and run
+**trips.ipynb**. The kernel talks directly to the Spark Connect Service.
+The StatefulSet's PVC retains saved notebooks across Pod replacement and
+`down`. Use `--notebook-image` to select a different tag.
+
+For a standalone installation of the Spark Connect chart, set
+`notebook.enabled=true`, supply `notebook.image` and ensure the sample
+`trips` and `drivers` tables have been seeded. The local installer seeds
+them automatically. See the [notebook walkthrough](../docker/README.md#open-jupyterlab)
+for the SQL examples and data lifecycle.

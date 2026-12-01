@@ -16,7 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build and install with sample data
-        run: ./hudi-lakehouse/docker/lakehouse.sh up --build
+        run: ./hudi-lakehouse/docker/lakehouse.sh up --build --profile notebook
+      - name: Execute the packaged JupyterLab notebook
+        run: |
+          docker compose -f hudi-lakehouse/docker/compose.yaml exec -T notebook \
+            jupyter nbconvert --execute --to notebook --ExecutePreprocessor.timeout=300 \
+            --output-dir=/tmp /home/jovyan/work/trips.ipynb
       - name: Recreate services without seeding and verify persistence
         run: |
           set -euo pipefail
@@ -49,4 +54,4 @@ jobs:
           ./hudi-lakehouse/docker/lakehouse.sh logs || true
       - name: Remove disposable installation
         if: always()
-        run: docker compose -f hudi-lakehouse/docker/compose.yaml --profile local-llm down --volumes
+        run: docker compose -f hudi-lakehouse/docker/compose.yaml --profile local-llm --profile notebook down --volumes

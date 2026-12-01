@@ -85,6 +85,8 @@ class Installation:
             if args.connect_image != CONNECT_IMAGE:
                 run(['docker', 'tag', CONNECT_IMAGE, args.connect_image])
             run(['docker', 'build', '-t', args.gateway_image, ROOT.parent / 'hudi-agent-gateway'])
+            if args.notebook:
+                run(['docker', 'build', '-t', args.notebook_image, ROOT / 'images/notebook'])
         if args.pull_images:
             print('Using registry application images (IfNotPresent)', flush=True)
             return {}
@@ -123,7 +125,10 @@ class Installation:
                                  'Default application tags are not published releases.')
 
         identities = {}
-        for image in (args.connect_image, args.gateway_image):
+        images = [args.connect_image, args.gateway_image]
+        if args.notebook:
+            images.append(args.notebook_image)
+        for image in images:
             identities[image] = load_image(image, required=True)
         # Infrastructure can be pulled by Kubernetes if not present locally.
         for image, deployment in ((args.minio_image, 'minio'), (args.hms_image, 'hive-metastore')):
@@ -137,6 +142,9 @@ class Installation:
         policy = 'IfNotPresent' if args.pull_images else 'Never'
         connect = {'image': image_values(args.connect_image, policy)}
         gateway = {'image': image_values(args.gateway_image, policy)}
+        if args.notebook:
+            image_values(args.notebook_image, policy)
+            connect['notebook'] = dict(enabled=True, image=args.notebook_image, pullPolicy=policy)
         for path in (args.connect_values, args.gateway_values):
             if path and not Path(path).is_file():
                 raise ValueError('Values file does not exist: ' + path)
@@ -147,6 +155,8 @@ class Installation:
         args = self.args
         self.assert_gateway_backend()
         identities = self.images()
+        if args.notebook and args.notebook_image in identities:
+            connect['notebook']['podAnnotations'] = {'hudi.apache.org/local-image-id': identities[args.notebook_image]}
         for image, values in ((args.connect_image, connect), (args.gateway_image, gateway)):
             if image in identities:
                 values['podAnnotations'] = {'hudi.apache.org/local-image-id': identities[image]}
@@ -190,6 +200,9 @@ class Installation:
         self.verify_mcp(strict=False)
         self.chat(required=False)
         self.endpoints()
+        if args.notebook:
+            print(f'JupyterLab: kubectl --context {self.profile} -n {NS} port-forward '
+                  '--address 127.0.0.1 svc/hudi-spark-connect-notebook 8888:8888')
 
     def profile_registration(self, env):
         result = run([*self.kube, 'config', 'view', '--minify', '-o', 'json'], env=env, capture=True)
@@ -364,7 +377,7 @@ Spark Connect: kubectl --context {self.profile} -n {NS} port-forward --address 1
 MinIO console: kubectl --context {self.profile} -n {NS} port-forward --address 127.0.0.1 svc/minio 9001:9001''', flush=True)
 
     def inspect(self, diagnostics=False):
-        self.kubectl('get', 'deploy,pods,svc,pvc,jobs', '-o', 'wide')
+        self.kubectl('get', 'deploy,sts,pods,svc,pvc,jobs', '-o', 'wide')
         if diagnostics:
             self.kubectl('get', 'events', '--sort-by=.lastTimestamp', check=False)
             for deployment in ('minio', 'hive-metastore', 'hudi-spark-connect', 'hudi-agent-gateway'):
@@ -381,6 +394,8 @@ def main(argv=None):
     parser.add_argument('--profile', default=os.environ.get('HUDI_MINIKUBE_PROFILE', 'hudi-lakehouse'))
     parser.add_argument('--build', action='store_true', help='build application images from this checkout (up only)')
     parser.add_argument('--pull-images', action='store_true', help='use registry images instead of loading Docker images (up only)')
+    parser.add_argument('--notebook', action='store_true', help='enable the JupyterLab notebook client on up')
+    parser.add_argument('--notebook-image', default=os.environ.get('NOTEBOOK_IMAGE', 'hudi-lakehouse-notebook:4.1.3'))
     parser.add_argument('--connect-image', default=os.environ.get('SPARK_CONNECT_IMAGE', CONNECT_IMAGE))
     parser.add_argument('--gateway-image', default=os.environ.get('GATEWAY_IMAGE', GATEWAY_IMAGE))
     parser.add_argument('--minio-image', default=os.environ.get('MINIO_IMAGE', 'cgr.dev/chainguard/minio:latest'))

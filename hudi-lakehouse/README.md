@@ -35,6 +35,8 @@ and verifies MCP queries. No host JDK, Maven or Kubernetes is required.
 See the [Docker installation guide](docker/README.md) for chat/LLM configuration,
 persistence, published-image configuration and the current release-packaging limits.
 
+Add `--profile notebook` to open [JupyterLab with the Hudi trips notebook](docker/README.md#open-jupyterlab).
+
 ## Kubernetes quickstart (one command)
 
 Prereqs: `docker`, `minikube`, `helm`, `kubectl`, `mvn`, a JDK (11/17 for the

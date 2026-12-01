@@ -22,3 +22,6 @@ services:
   gateway:
     build:
       context: ../../hudi-agent-gateway
+  notebook:
+    build:
+      context: ../images/notebook

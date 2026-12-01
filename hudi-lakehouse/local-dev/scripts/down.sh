@@ -29,6 +29,10 @@ spark_resources="$(kubectl api-resources --api-group=spark.apache.org -o name)"
 if grep -qx 'sparkapplications.spark.apache.org' <<< "$spark_resources"; then
   kubectl -n "$NS" delete sparkapplications.spark.apache.org --all --timeout=120s
 fi
+if [[ -n "$(kubectl -n "$NS" get statefulset hudi-spark-connect-notebook --ignore-not-found -o name)" ]]; then
+  kubectl -n "$NS" scale statefulset hudi-spark-connect-notebook --replicas=0
+  kubectl -n "$NS" wait --for=delete pod -l app.kubernetes.io/name=jupyterlab --timeout=180s
+fi
 for deployment in hudi-agent-gateway hudi-spark-connect hudi-trino vllm minio hive-metastore spark-kubernetes-operator; do
   existing="$(kubectl -n "$NS" get deployment "$deployment" --ignore-not-found -o name)"
   if [[ -n "$existing" ]]; then

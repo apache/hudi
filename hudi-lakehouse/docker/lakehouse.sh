@@ -20,13 +20,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACTION=
 BUILD=0
 LOCAL_LLM=0
+NOTEBOOK=0
 CHAT_CONFIG_ERROR=
 usage() {
   cat <<'HELP'
-Usage: lakehouse.sh <up|down|status|logs|test> [--build] [--local-llm]
+Usage: lakehouse.sh <up|down|status|logs|test> [--build] [--local-llm] [--profile notebook]
   up             Start services, seed demo data, verify MCP and report chat readiness.
-  --build        Build Spark Connect and Gateway images in Docker from this checkout.
+  --build        Build enabled application images in Docker from this checkout.
   --local-llm    Start containerized Ollama and pull GATEWAY_LLM_MODEL (default qwen3:8b).
+  --profile notebook  Start JupyterLab with the Spark Connect sample notebook.
   test           Verify sample data and gateway MCP without reseeding.
   down           Remove containers/network; preserve all named data volumes.
   status|logs    Inspect this Compose installation.
@@ -46,6 +48,9 @@ while [[ $# -gt 0 ]]; do
         echo 'Specify exactly one command.' >&2; usage >&2; exit 2
       fi
       ACTION="$1" ;;
+    --profile)
+      [[ "${2:-}" == notebook ]] || { echo 'Expected --profile notebook' >&2; exit 2; }
+      NOTEBOOK=1; shift ;;
     --build) BUILD=1 ;;
     --local-llm) LOCAL_LLM=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -83,10 +88,17 @@ fi
 if [[ "$LOCAL_LLM" == 1 ]]; then
   COMPOSE+=(--profile local-llm)
 fi
+BUILD_SERVICES=(spark-connect gateway)
+START_SERVICES=(gateway)
+if [[ "$NOTEBOOK" == 1 ]]; then
+  COMPOSE+=(--profile notebook)
+  BUILD_SERVICES+=(notebook)
+  START_SERVICES+=(notebook)
+fi
 case "$ACTION" in
-  down) "${COMPOSE[@]}" --profile local-llm down; exit ;;
-  status) "${COMPOSE[@]}" --profile local-llm ps -a; exit ;;
-  logs) "${COMPOSE[@]}" --profile local-llm logs --tail=100; exit ;;
+  down) "${COMPOSE[@]}" --profile local-llm --profile notebook down; exit ;;
+  status) "${COMPOSE[@]}" --profile local-llm --profile notebook ps -a; exit ;;
+  logs) "${COMPOSE[@]}" --profile local-llm --profile notebook logs --tail=100; exit ;;
 esac
 if [[ "$ACTION" == up ]]; then
   if [[ ! "$MEMORY" =~ ^[0-9]+$ ]] || (( MEMORY < 7500000000 )); then
@@ -117,7 +129,7 @@ if [[ "$ACTION" == up ]]; then
   fi
   LLM_MODEL="${LLM_MODEL:-qwen3:8b}"
   if [[ "$BUILD" == 1 ]]; then
-    "${COMPOSE[@]}" build spark-connect gateway
+    "${COMPOSE[@]}" build "${BUILD_SERVICES[@]}"
   fi
   # Start Ollama and ensure its model exists before starting the Gateway.
   if [[ "$LOCAL_LLM" == 1 ]]; then
@@ -126,7 +138,7 @@ if [[ "$ACTION" == up ]]; then
       "${COMPOSE[@]}" exec -T ollama ollama pull "$LLM_MODEL"
     fi
   fi
-  if ! "${COMPOSE[@]}" up -d --wait --wait-timeout 900 gateway; then
+  if ! "${COMPOSE[@]}" up -d --wait --wait-timeout 900 "${START_SERVICES[@]}"; then
     "${COMPOSE[@]}" ps -a >&2
     echo 'Installation failed. Run lakehouse.sh logs; if images are unpublished, use --build.' >&2
     exit 1
@@ -156,4 +168,7 @@ printf 'Connect Claude: claude mcp add --transport http hudi http://%s/mcp/\n' "
 printf 'Spark Connect: sc://%s\n' "$CONNECT_ADDRESS"
 if [[ "$ACTION" == test ]]; then
   echo 'LLM readiness was not checked; built-in chat requires a configured LLM.'
+fi
+if [[ "$ACTION" == up && "$NOTEBOOK" == 1 ]]; then
+  printf 'JupyterLab: http://%s/lab (see the notebook guide for token access)\n' "$("${COMPOSE[@]}" port notebook 8888)"
 fi

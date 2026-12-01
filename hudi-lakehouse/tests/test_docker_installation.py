@@ -35,7 +35,7 @@ DOCKER = ROOT / 'docker'
 
 def clean_env():
     return {k: v for k, v in os.environ.items() if not k.startswith(
-        ('GATEWAY_', 'COMPOSE_', 'OPENAI_', 'ANTHROPIC_', 'MINIO_', 'SPARK_CONNECT_', 'OLLAMA_', 'HIVE_'))}
+        ('GATEWAY_', 'COMPOSE_', 'OPENAI_', 'ANTHROPIC_', 'MINIO_', 'SPARK_CONNECT_', 'NOTEBOOK_', 'OLLAMA_', 'HIVE_'))}
 
 
 @unittest.skipUnless(shutil.which('docker'), 'Docker Compose CLI required (no daemon needed)')
@@ -66,6 +66,15 @@ class ComposeContractTest(unittest.TestCase):
         self.assertEqual(env['GATEWAY_SPARK_CONNECT_CATALOG'], 'spark_catalog')
         self.assertEqual(services['seed']['image'], services['spark-connect']['image'])
         self.assertTrue(services['seed']['init'])
+
+    def test_notebook_profile_connects_after_seed_and_keeps_work(self):
+        self.assertNotIn('notebook', self.config())
+        notebook = self.config('--profile', 'notebook')['notebook']
+        self.assertEqual(notebook['depends_on']['seed']['condition'], 'service_completed_successfully')
+        self.assertEqual(notebook['environment']['SPARK_REMOTE'], 'sc://spark-connect:15002')
+        self.assertEqual(notebook['ports'][0]['host_ip'], '127.0.0.1')
+        self.assertTrue(any(v['type'] == 'volume' and v['target'] == '/home/jovyan/work'
+                            for v in notebook['volumes']))
 
     def test_images_match_existing_charts_and_build_contexts_exist(self):
         services = self.config('-f', str(DOCKER / 'compose.build.yaml'))

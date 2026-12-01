@@ -300,3 +300,30 @@ user edits/deletions and empty tables across restarts, and strict demo validatio
 rejecting modified data without changing it.
 It requires no LLM credentials. A real model chat can be tested separately through
 the UI using the sample question above.
+
+## Open JupyterLab
+
+From the repository root, start the optional notebook profile and obtain the
+generated login token locally:
+
+```bash
+./hudi-lakehouse/docker/lakehouse.sh up --build --profile notebook
+docker compose -f hudi-lakehouse/docker/compose.yaml exec notebook jupyter server list
+```
+
+Open <http://127.0.0.1:8888/lab> and use the token from the command output.
+Open **trips.ipynb** and choose **Run All Cells**. Its Python kernel connects
+directly to Spark Connect at `sc://spark-connect:15002` using `SPARK_REMOTE`.
+The server resolves tables through its catalog. Notebook writes bypass the
+read-only agent gateway and work independently of a chat model.
+
+The example joins completed trips with drivers, then creates a uniquely named
+Hudi table to demonstrate upserts, time travel, incremental reads and secondary
+index file pruning. The last cell drops that run's scratch table. After an
+interrupted run, its name is in the output of the table creation cell.
+
+`NOTEBOOK_PORT` overrides the localhost port and `NOTEBOOK_IMAGE` selects the
+image. The default tag is for local builds. The named volume `notebook-work`
+keeps saved notebooks across container recreation and `lakehouse.sh down`.
+The example is copied into the workspace only when missing. The image also
+contains the shipped version at `/home/jovyan/examples/trips.ipynb`.
