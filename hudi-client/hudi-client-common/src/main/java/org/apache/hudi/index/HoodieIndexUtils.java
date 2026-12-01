@@ -101,6 +101,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -624,17 +625,17 @@ public class HoodieIndexUtils {
   }
 
   /**
-   * Keeps one incoming record per record key of the ones that wait for a merged lookup, as
-   * {@link HoodieData#distinctWithKey} does, with the file groups of the rows that more than one incoming record
-   * matches. The index pairs every incoming record with each row it locates the key at, and the rows of a key differ
-   * in file group or position, so more than one incoming record shows as more than one pair for a row, while one
-   * record located at several rows does not. A row the merged lookup reads may no longer be live (a merge-on-read
+   * Groups the incoming records that wait for a merged lookup by record key, with the file groups of the rows that
+   * more than one incoming record matches. The index pairs every incoming record with each row it locates the key at,
+   * and the rows of a key differ in file group or position, so more than one incoming record shows as more than one
+   * pair for a row, while one record located at several rows does not, and the records paired with one row are all
+   * the incoming records of the key. A row the merged lookup reads may no longer be live (a merge-on-read
    * log can delete it), so those file groups are checked against the existing record after the lookup. The incoming
    * records the index already tagged count as well, as one of them and one that waits for the merged lookup can match
    * the same row, and fail with a {@link HoodieMultipleMatchesException} right away when they are all the matches of
    * the row. See {@link HoodieWriteConfig#UPSERT_FAIL_ON_MULTIPLE_MATCHES}.
    */
-  private static <R> HoodieData<Pair<HoodieRecord<R>, Set<Pair<String, String>>>> distinctLocatedRecordsWithMultipleMatches(
+  private static <R> HoodieData<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>> groupLocatedRecordsWithMultipleMatches(
       HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations, int parallelism) {
     return incomingRecordsAndLocations
         .filter(p -> p.getRight().isPresent() || p.getLeft().isCurrentLocationKnown())
@@ -643,16 +644,30 @@ public class HoodieIndexUtils {
           boolean forMergedLookup = p.getRight().isPresent();
           HoodieRecordLocation location = forMergedLookup ? p.getRight().get() : record.getCurrentLocation();
           String partitionPath = forMergedLookup ? p.getRight().get().getPartitionPath() : record.getPartitionPath();
+          Pair<Pair<String, String>, Long> row = Pair.of(Pair.of(partitionPath, location.getFileId()), location.getPosition());
           // per row: the number of matches, and whether one of them waits for the merged lookup
           Map<Pair<Pair<String, String>, Long>, Pair<Long, Boolean>> rowMatches = new HashMap<>();
-          rowMatches.put(Pair.of(Pair.of(partitionPath, location.getFileId()), location.getPosition()), Pair.of(1L, forMergedLookup));
-          return Pair.of(record.getRecordKey(), Pair.of(forMergedLookup ? Option.of(record) : Option.<HoodieRecord<R>>empty(), rowMatches));
+          rowMatches.put(row, Pair.of(1L, forMergedLookup));
+          // per row: the records that wait for the merged lookup
+          Map<Pair<Pair<String, String>, Long>, List<HoodieRecord<R>>> lookupRecords = new HashMap<>();
+          if (forMergedLookup) {
+            // NOTE: the incoming record may hold an instance of [[InternalRow]] pointing into a
+            //       shared, mutable buffer, so it has to be copied before it is kept with others
+            lookupRecords.put(row, new ArrayList<>(Collections.singletonList(record.copy())));
+          }
+          return Pair.of(record.getRecordKey(), Pair.of(lookupRecords, rowMatches));
         })
         .reduceByKey((left, right) -> {
           Map<Pair<Pair<String, String>, Long>, Pair<Long, Boolean>> rowMatches = new HashMap<>(left.getRight());
           right.getRight().forEach((row, matches) -> rowMatches.merge(row, matches,
               (a, b) -> Pair.of(a.getLeft() + b.getLeft(), a.getRight() || b.getRight())));
-          return Pair.of(left.getLeft().isPresent() ? left.getLeft() : right.getLeft(), rowMatches);
+          Map<Pair<Pair<String, String>, Long>, List<HoodieRecord<R>>> lookupRecords = new HashMap<>(left.getLeft());
+          right.getLeft().forEach((row, records) -> lookupRecords.merge(row, records, (a, b) -> {
+            List<HoodieRecord<R>> merged = new ArrayList<>(a);
+            merged.addAll(b);
+            return merged;
+          }));
+          return Pair.of(lookupRecords, rowMatches);
         }, parallelism)
         .map(p -> {
           Set<Pair<String, String>> fileGroupsMatchedMoreThanOnce = new HashSet<>();
@@ -665,7 +680,10 @@ public class HoodieIndexUtils {
               fileGroupsMatchedMoreThanOnce.add(fileGroup);
             }
           }
-          return p.getRight().getLeft().map(record -> Pair.of(record, fileGroupsMatchedMoreThanOnce));
+          Iterator<List<HoodieRecord<R>>> lookupRecords = p.getRight().getLeft().values().iterator();
+          return lookupRecords.hasNext()
+              ? Option.of(Pair.of(lookupRecords.next(), fileGroupsMatchedMoreThanOnce))
+              : Option.<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>>empty();
         })
         .filter(Option::isPresent)
         .map(Option::get);
@@ -687,11 +705,11 @@ public class HoodieIndexUtils {
     HoodieData<HoodieRecord<R>> taggedNewRecords = incomingRecordsAndLocations.filter(p -> !p.getRight().isPresent()).map(Pair::getLeft);
     // the records found in existing base files
     boolean failOnMultipleMatches = updatedConfig.shouldFailUpsertOnMultipleMatches() && hoodieTable.getIndex().locatesOnlyMatchingRecords();
-    HoodieData<Pair<HoodieRecord<R>, Set<Pair<String, String>>>> untaggedUpdatingRecords = failOnMultipleMatches
-        ? distinctLocatedRecordsWithMultipleMatches(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism())
+    HoodieData<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>> untaggedUpdatingRecords = failOnMultipleMatches
+        ? groupLocatedRecordsWithMultipleMatches(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism())
         : incomingRecordsAndLocations.filter(p -> p.getRight().isPresent()).map(Pair::getLeft)
             .distinctWithKey(HoodieRecord::getRecordKey, updatedConfig.getGlobalIndexReconcileParallelism())
-            .map(record -> Pair.of(record, Collections.<Pair<String, String>>emptySet()));
+            .map(record -> Pair.of(Collections.singletonList(record), Collections.<Pair<String, String>>emptySet()));
     // the tagging partitions and locations
     // NOTE: The incoming records may only differ in record position, however, for the purpose of
     //       merging in case of partition updates, it is safe to ignore the record positions.
@@ -702,18 +720,28 @@ public class HoodieIndexUtils {
     // merged existing records with current locations being set
     HoodieData<HoodieRecord<R>> existingRecords =
         merger.getExistingRecords(globalLocations.map(location -> Pair.of(location, Option.empty())), hoodieTable);
-    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().getRecordKey(), r))
+    if (failOnMultipleMatches) {
+      // A file group can hold a key more than once, and merged with each of those rows, the incoming record would give
+      // a record per row, which the check after tagging would take for more than one incoming record. The write of a
+      // file group keeps one record per key, so keep one existing record per file group.
+      existingRecords = existingRecords.distinctWithKey(
+          r -> Pair.of(Pair.of(r.getRecordKey(), r.getPartitionPath()), r.getCurrentLocation().getFileId()),
+          updatedConfig.getGlobalIndexReconcileParallelism());
+    }
+    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().get(0).getRecordKey(), r))
         .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)))
         .values().flatMap(entry -> {
-          HoodieRecord<R> incoming = entry.getLeft().getLeft();
+          List<HoodieRecord<R>> incomingRecords = entry.getLeft().getLeft();
+          HoodieRecord<R> incoming = incomingRecords.get(0);
           Option<HoodieRecord<R>> existingOpt = entry.getRight();
           if (!existingOpt.isPresent()) {
-            // existing record not found (e.g., due to delete log not merged to base file): tag as a new record
-            return Collections.singletonList(incoming).iterator();
+            // existing record not found (e.g., due to delete log not merged to base file): tag as a new record. With the
+            // check on, every incoming record of the key is kept, for the check after tagging to combine them
+            return incomingRecords.iterator();
           }
           HoodieRecord<R> existing = existingOpt.get();
           Pair<String, String> existingFileGroup = Pair.of(existing.getPartitionPath(), existing.getCurrentLocation().getFileId());
-          if (entry.getLeft().getRight().contains(existingFileGroup)) {
+          if (incomingRecords.size() > 1 || entry.getLeft().getRight().contains(existingFileGroup)) {
             throw BaseWriteHelper.multipleMatchesException(incoming.getRecordKey(), existingFileGroup.getLeft(), existingFileGroup.getRight());
           }
 
@@ -740,14 +768,6 @@ public class HoodieIndexUtils {
             return Collections.singletonList(merged.newInstance(existing.getKey())).iterator();
           }
         });
-    if (failOnMultipleMatches) {
-      // The check leaves one incoming record per key. Merged with each row of a key that a file group holds more
-      // than once, it gives a record per row, which the check after tagging would take for more than one incoming
-      // record. The write of a file group keeps one record per key, so keep one per file group.
-      taggedUpdatingRecords = taggedUpdatingRecords.distinctWithKey(
-          r -> Pair.of(Pair.of(r.getRecordKey(), r.getPartitionPath()), r.isCurrentLocationKnown() ? r.getCurrentLocation().getFileId() : ""),
-          updatedConfig.getGlobalIndexReconcileParallelism());
-    }
     return taggedUpdatingRecords.union(taggedNewRecords);
   }
 
