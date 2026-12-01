@@ -2639,4 +2639,32 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
       }
     }
   }
+
+  test("Test MergeInto applies the delete clause written before an update clause that moves a record of a pkless table") {
+    for (tableType <- Seq("cow", "mor"); deleteFirst <- Seq(true, false)) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, dep string) using hudi
+             | tblproperties (type = '$tableType')
+             | partitioned by (dep)
+             | location '${tmp.getCanonicalPath}/$tableName'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'd1'), (2, 'a2', 'd1')")
+        val deleteClause = "when matched and s.flag = 'both' then delete"
+        val updateClause = "when matched and s.id > 0 then update set dep = 'd2'"
+        val clauses = if (deleteFirst) s"$deleteClause $updateClause" else s"$updateClause $deleteClause"
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 'both' as flag union all select 2, 'update') s
+             |on t.id = s.id
+             |$clauses
+             |""".stripMargin)
+        val movedFirstRow = if (deleteFirst) Seq.empty else Seq(Seq(1, "a1", "d2"))
+        checkPartitionedRows(tableName, "dep")(movedFirstRow :+ Seq(2, "a2", "d2"): _*)
+      }
+    }
+  }
 }

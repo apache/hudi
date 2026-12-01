@@ -636,7 +636,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     def keepsValue(attr: Attribute, value: Expression): Boolean = value.semanticEquals(attr) ||
       equatedValues.exists(sides => sides.exists(_.semanticEquals(attr)) && sides.exists(_.semanticEquals(value)))
 
-    val conditions = updatingActions.map(_.condition.getOrElse(Literal.TrueLiteral))
+    val conditions = updatingConditionsAndAssignments.map(_._1.getOrElse(Literal.TrueLiteral))
     val changesPartition = updatingActions.map { action =>
       partitionAttrs.map(attr => updated(action, attr) -> attr)
         .collect { case (value, attr) if !keepsValue(attr, value) => Not(EqualNullSafe(value, attr)): Expression }
