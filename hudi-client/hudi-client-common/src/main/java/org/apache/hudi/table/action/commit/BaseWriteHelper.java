@@ -101,12 +101,13 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
         // perform index loop up to get existing location of records
         context.setJobStatus(this.getClass().getSimpleName(), "Tagging: " + table.getConfig().getTableName());
         taggedRecords = tag(dedupedRecords, context, table);
-        if (failOnMultipleMatches) {
-          taggedRecords = failOnMultipleMatches(taggedRecords, shouldCombine, table);
-        }
-        // Before the located records are merged, which in the update-as-delete-insert mode keeps one record per key
+        // Before the located records are merged, which in the update-as-delete-insert mode keeps one record per key,
+        // and before the cardinality check combines the records of a key the table does not hold
         if (table.getConfig().isSparkSqlMergeIntoFailingOnDuplicateInserts()) {
           taggedRecords = failOnDuplicateSqlMergeIntoInserts(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
+        }
+        if (failOnMultipleMatches) {
+          taggedRecords = failOnMultipleMatches(taggedRecords, shouldCombine, table);
         }
         if (table.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ
             && table.getConfig().isSparkSqlMergeIntoReadingTarget()) {

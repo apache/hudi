@@ -573,6 +573,28 @@ class TestMergeIntoCardinalityCheck extends HoodieSparkSqlTestBase {
     }
   }
 
+  Seq("cow", "mor").foreach { tableType =>
+    test(s"Test MERGE INTO cardinality check with source rows of a new key that the duplicate policy fails ($tableType)") {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        // A table of a non-native table format runs the check and fails on duplicate inserts by default
+        createTable(tableName, tmp.getCanonicalPath, tableType, "primaryKey = 'id'", "'hoodie.table.format' = 'test-format'")
+        spark.sql(s"insert into $tableName values (1, 'a1', 1000)")
+        def mergeStatement(id: Int): String =
+          s"""
+             |merge into $tableName t
+             |using (select $id as id, 'x' as name, 1001 as ts union all select $id, 'y', 1002) s on t.id = s.id
+             |when matched and s.name = 'del' then delete
+             |when not matched then insert *
+           """.stripMargin
+        checkExceptionContain(mergeStatement(7))(
+          "Duplicate key found for insert statement, key is: 7. More than one inserted record has this key.")
+        assertCardinalityViolation(mergeStatement(1))
+        checkAnswer(s"select id, name, ts from $tableName")(Seq(1, "a1", 1000))
+      }
+    }
+  }
+
   private def createTable(tableName: String, path: String, tableType: String, properties: String*): Unit = {
     spark.sql(
       s"""
