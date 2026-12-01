@@ -54,6 +54,7 @@ import org.apache.hudi.common.table.read.HoodieReadStats;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.MappingIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.exception.HoodieException;
@@ -364,10 +365,27 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
 
     if (logFileStreamOpt.isPresent()) {
       fileGroupBuilder.withLogFiles(logFileStreamOpt.get());
+    } else if (formatMetaColumnHandler.isPresent()) {
+      fileGroupBuilder.withRecordIterator(withReplacedValues(incomingRecordsItr, formatMetaColumnHandler.get()));
     } else {
       fileGroupBuilder.withRecordIterator(incomingRecordsItr);
     }
     return fileGroupBuilder.build();
+  }
+
+  /**
+   * Gives the handler of the format meta columns the values resolved for the record of another file group that an
+   * incoming record replaces, see {@link HoodieRecord#getReplacedFormatMetaColumnValues}. The file group reader reads
+   * all the incoming records before it returns the first record to write.
+   */
+  private static <T> Iterator<HoodieRecord<T>> withReplacedValues(Iterator<HoodieRecord<T>> records, FormatMetaColumnHandler<T> handler) {
+    return new MappingIterator<>(records, record -> {
+      Object[] replacedValues = record.getReplacedFormatMetaColumnValues();
+      if (replacedValues != null) {
+        handler.putReplacedValues(record.getRecordKey(), replacedValues);
+      }
+      return record;
+    });
   }
 
   @Override

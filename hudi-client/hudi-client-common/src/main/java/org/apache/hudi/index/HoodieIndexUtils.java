@@ -90,6 +90,7 @@ import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.commit.BaseWriteHelper;
+import org.apache.hudi.table.action.commit.ReplacedFormatMetaColumns;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.IndexedRecord;
@@ -692,6 +693,11 @@ public class HoodieIndexUtils {
 
   /**
    * Merge tagged incoming records with existing records in case of partition path updated.
+   *
+   * <p>When the table format declares format meta columns, see {@link ReplacedFormatMetaColumns}, the existing records
+   * are read with their positions in the base files, which the records tagged with their locations carry, and the new
+   * version of a record moved to another partition gets the values of the columns for the record it replaces, read
+   * from the base file of the existing record at its position.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeForPartitionUpdatesAndDeletionsIfNeeded(HoodieData<Pair<HoodieRecord<R>,
                                                                                              Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations,
@@ -702,6 +708,8 @@ public class HoodieIndexUtils {
                                                                                              HoodieSchema writerSchema) {
     ExistingRecordMerger<R> merger = new ExistingRecordMerger<>(config, hoodieTable, readerContext, writerSchema);
     HoodieWriteConfig updatedConfig = merger.updatedConfig;
+    boolean hasFormatMetaColumns = !ReplacedFormatMetaColumns.getFormatMetaColumns(hoodieTable).isEmpty();
+    boolean keepReplacedValues = shouldUpdatePartitionPath && hasFormatMetaColumns;
     // completely new records
     HoodieData<HoodieRecord<R>> taggedNewRecords = incomingRecordsAndLocations.filter(p -> !p.getRight().isPresent()).map(Pair::getLeft);
     // the records found in existing base files
@@ -711,16 +719,12 @@ public class HoodieIndexUtils {
         : incomingRecordsAndLocations.filter(p -> p.getRight().isPresent()).map(Pair::getLeft)
             .distinctWithKey(HoodieRecord::getRecordKey, updatedConfig.getGlobalIndexReconcileParallelism())
             .map(record -> Pair.of(Collections.singletonList(record), Collections.<Pair<String, String>>emptySet()));
-    // the tagging partitions and locations
-    // NOTE: The incoming records may only differ in record position, however, for the purpose of
-    //       merging in case of partition updates, it is safe to ignore the record positions.
-    HoodieData<Pair<String, String>> globalLocations = incomingRecordsAndLocations
-        .filter(p -> p.getRight().isPresent())
-        .map(p -> Pair.of(p.getRight().get().getPartitionPath(), p.getRight().get().getFileId()))
-        .distinct(updatedConfig.getGlobalIndexReconcileParallelism());
-    // merged existing records with current locations being set
-    HoodieData<HoodieRecord<R>> existingRecords =
-        merger.getExistingRecords(globalLocations.map(location -> Pair.of(location, Option.empty())), hoodieTable);
+    // merged existing records with current locations being set, and their positions in the base files for a table
+    // format with format meta columns, whose values the update-as-delete-insert write mode and a move to another
+    // partition read at the positions of the replaced records
+    HoodieData<HoodieRecord<R>> existingRecords = merger.getExistingRecords(hasFormatMetaColumns
+        ? locationsWithRecordKeys(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism())
+        : globalLocations(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism()), hoodieTable);
     if (failOnMultipleMatches) {
       // A file group can hold a key more than once, and merged with each of those rows, the incoming record would give
       // a record per row, which the check after tagging would take for more than one incoming record. The write of a
@@ -732,7 +736,8 @@ public class HoodieIndexUtils {
     HoodiePairData<String, Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> incomingAndExistingRecords =
         untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().get(0).getRecordKey(), r))
             .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)));
-    SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting =
+    SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>,
+        Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>>> mergeWithExisting =
         entry -> {
           List<HoodieRecord<R>> incomingRecords = entry.getLeft().getLeft();
           HoodieRecord<R> incoming = incomingRecords.get(0);
@@ -740,41 +745,105 @@ public class HoodieIndexUtils {
           if (!existingOpt.isPresent()) {
             // existing record not found (e.g., due to delete log not merged to base file): tag as a new record. With the
             // check on, every incoming record of the key is kept, for the check after tagging to combine them
-            return incomingRecords.iterator();
+            return incomingRecords.stream().map(r -> Pair.of(r, Option.<HoodieRecordGlobalLocation>empty())).iterator();
           }
           HoodieRecord<R> existing = existingOpt.get();
+          HoodieRecordLocation existingLocation = existing.getCurrentLocation();
           Pair<String, String> existingFileGroup = Pair.of(existing.getPartitionPath(), existing.getCurrentLocation().getFileId());
           if (incomingRecords.size() > 1 || entry.getLeft().getRight().contains(existingFileGroup)) {
             throw BaseWriteHelper.multipleMatchesException(incoming.getRecordKey(), existingFileGroup.getLeft(), existingFileGroup.getRight());
           }
 
           Option<HoodieRecord<R>> mergedOpt = merger.merge(incoming, existing);
+          HoodieRecord<R> result;
           if (!mergedOpt.isPresent()) {
             // merge resulted in delete: force tag the incoming to the old partition
-            return Collections.singletonList(tagRecord(incoming.newInstance(existing.getKey()), existing.getCurrentLocation())).iterator();
-          }
-          HoodieRecord<R> merged = mergedOpt.get();
-          if (merged.getData().equals(HoodieRecord.SENTINEL)) {
+            result = tagRecord(incoming.newInstance(existing.getKey()), existingLocation);
+          } else if (mergedOpt.get().getData().equals(HoodieRecord.SENTINEL)) {
             //if MIT update and it doesn't match any merge conditions, we omit the record
             return Collections.emptyIterator();
-          }
-          if (Objects.equals(merged.getPartitionPath(), existing.getPartitionPath())) {
+          } else if (Objects.equals(mergedOpt.get().getPartitionPath(), existing.getPartitionPath())) {
             // merged record has the same partition: route the merged result to the current location as an update
-            return Collections.singletonList(tagRecord(merged, existing.getCurrentLocation())).iterator();
+            result = tagRecord(mergedOpt.get(), existingLocation);
           } else if (shouldUpdatePartitionPath) {
             // merged record has a different partition: issue a delete to the old partition and insert the merged record to the new partition
             HoodieRecord<R> deleteRecord = createDeleteRecord(updatedConfig, existing.getKey());
             deleteRecord.setIgnoreIndexUpdate(true);
-            return Arrays.asList(tagRecord(deleteRecord, existing.getCurrentLocation()), merged).iterator();
+            Option<HoodieRecordGlobalLocation> replacedLocation = keepReplacedValues
+                ? Option.of(HoodieRecordGlobalLocation.fromLocal(existing.getPartitionPath(), existing.getCurrentLocation()))
+                : Option.empty();
+            return Arrays.asList(Pair.of(tagRecord(deleteRecord, existingLocation), Option.<HoodieRecordGlobalLocation>empty()),
+                Pair.of(mergedOpt.get(), replacedLocation)).iterator();
           } else {
             // merged record has a different partition path but shouldUpdatePartitionPath is false, treat as an update to the existing location
-            return Collections.singletonList(tagRecord(merged.newInstance(existing.getKey()), existing.getCurrentLocation())).iterator();
+            result = tagRecord(mergedOpt.get().newInstance(existing.getKey()), existingLocation);
           }
+          return Collections.singletonList(Pair.of(result, Option.<HoodieRecordGlobalLocation>empty())).iterator();
         };
-    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = failOnMultipleMatches
+    HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> taggedUpdatingRecords = failOnMultipleMatches
         ? incomingAndExistingRecords.groupByKey().values().flatMap(entries -> keepOneInsertPerKey(entries, mergeWithExisting))
         : incomingAndExistingRecords.values().flatMap(mergeWithExisting);
-    return taggedUpdatingRecords.union(taggedNewRecords);
+    if (!keepReplacedValues) {
+      return taggedUpdatingRecords.map(Pair::getLeft).union(taggedNewRecords);
+    }
+    HoodieData<HoodieRecord<R>> movedRecords = ReplacedFormatMetaColumns.setForMovedRecords(
+        taggedUpdatingRecords.filter(p -> p.getRight().isPresent()).map(p -> Pair.of(p.getLeft(), p.getRight().get())), hoodieTable);
+    return taggedUpdatingRecords.filter(p -> !p.getRight().isPresent()).map(Pair::getLeft).union(movedRecords).union(taggedNewRecords);
+  }
+
+  /**
+   * Returns the file groups the incoming records are located in, to read their existing records from.
+   */
+  private static <R> HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> globalLocations(
+      HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations, int parallelism) {
+    // NOTE: The incoming records may only differ in record position, however, for the purpose of
+    //       merging in case of partition updates, it is safe to ignore the record positions.
+    return incomingRecordsAndLocations
+        .filter(p -> p.getRight().isPresent())
+        .map(p -> Pair.of(p.getRight().get().getPartitionPath(), p.getRight().get().getFileId()))
+        .distinct(parallelism)
+        .map(location -> Pair.of(location, Option.<Set<String>>empty()));
+  }
+
+  /**
+   * Returns the file groups the incoming records are located in with the keys of the records located in each, to read
+   * their existing records from with their positions in the base files.
+   */
+  private static <R> HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsWithRecordKeys(
+      HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations, int parallelism) {
+    return incomingRecordsAndLocations
+        .filter(p -> p.getRight().isPresent())
+        .mapToPair(p -> {
+          Set<String> recordKeys = new HashSet<>();
+          recordKeys.add(p.getLeft().getRecordKey());
+          return Pair.of(Pair.of(p.getRight().get().getPartitionPath(), p.getRight().get().getFileId()), recordKeys);
+        })
+        .reduceByKey((left, right) -> {
+          left.addAll(right);
+          return left;
+        }, parallelism)
+        .map(entry -> Pair.of(entry.getLeft(), Option.of(entry.getRight())));
+  }
+
+  /**
+   * Whether the configured index is a global index that moves a record to another partition when an update changes
+   * its partition path, see {@link #mergeForPartitionUpdatesAndDeletionsIfNeeded}.
+   */
+  public static boolean movesRecordsAcrossPartitions(HoodieWriteConfig config, HoodieTable table) {
+    if (!table.isPartitioned()) {
+      return false;
+    }
+    switch (config.getIndexType()) {
+      case GLOBAL_SIMPLE:
+        return config.getGlobalSimpleIndexUpdatePartitionPath();
+      case GLOBAL_BLOOM:
+        return config.getGlobalBloomIndexUpdatePartitionPath();
+      case RECORD_INDEX:
+      case GLOBAL_RECORD_LEVEL_INDEX:
+        return config.getRecordIndexUpdatePartitionPath();
+      default:
+        return false;
+    }
   }
 
   /**
@@ -784,17 +853,18 @@ public class HoodieIndexUtils {
    * would take for more than one incoming record. The incoming records of a key with no existing record are all kept,
    * for the check after tagging to combine them.
    */
-  private static <R> Iterator<HoodieRecord<R>> keepOneInsertPerKey(
+  private static <R> Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> keepOneInsertPerKey(
       Iterable<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> entries,
-      SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting)
+      SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>,
+          Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>>> mergeWithExisting)
       throws Exception {
-    List<HoodieRecord<R>> records = new ArrayList<>();
+    List<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> records = new ArrayList<>();
     boolean insertKept = false;
     for (Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>> entry : entries) {
-      Iterator<HoodieRecord<R>> merged = mergeWithExisting.apply(entry);
+      Iterator<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> merged = mergeWithExisting.apply(entry);
       while (merged.hasNext()) {
-        HoodieRecord<R> record = merged.next();
-        if (!entry.getRight().isPresent() || record.isCurrentLocationKnown()) {
+        Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>> record = merged.next();
+        if (!entry.getRight().isPresent() || record.getLeft().isCurrentLocationKnown()) {
           records.add(record);
         } else if (!insertKept) {
           records.add(record);

@@ -32,11 +32,11 @@ import java.io.Serializable;
  * <p>A rewrite of a base file stores the column after the columns of the table and follows the rule of the Hudi
  * meta fields: a record carried over unchanged from the base file keeps its value, resolved by
  * {@link #resolverFor}, a record that replaces a record of the base file with a changed version gets
- * {@link #valueOnUpdate}, and any other record written as new or changed gets {@link #valueOnWrite}. In the
- * update-as-delete-insert write mode, the new version of an updated record, written to another file group, also gets
- * {@link #valueOnUpdate} for the record it replaces. The column is
- * not a column of the table: it is not in the table schema, the commit metadata schema or the records a reader
- * returns.
+ * {@link #valueOnUpdate}, and any other record written as new or changed gets {@link #valueOnWrite}. The new
+ * version of an updated record that a write puts into another file group, as the update-as-delete-insert write mode
+ * does and a global index does for a record moved to another partition, also gets {@link #valueOnUpdate} for the
+ * record it replaces. The column is not a column of the table: it is not in the table schema, the commit metadata
+ * schema or the records a reader returns.
  */
 public interface FormatMetaColumn extends Serializable {
 
@@ -57,7 +57,7 @@ public interface FormatMetaColumn extends Serializable {
    * Returns the value of the column for a record that a write with the given instant writes into a base file as a
    * changed version of a record of the base file being rewritten, such as an update merged with the record it
    * updates, or of a record in another file group that the write deletes, as the update-as-delete-insert write mode
-   * does. Returns {@link #valueOnWrite} unless the table format overrides it, for example to keep the value of the
+   * and a global index that moves a record to another partition do. Returns {@link #valueOnWrite} unless the table format overrides it, for example to keep the value of the
    * replaced record. A row lineage format returns {@code replacedValue} for the row ID, so an updated row keeps
    * its identity, and null for the last updated sequence number, so the row gets the one of the commit that adds the
    * new base file.

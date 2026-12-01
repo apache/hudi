@@ -34,10 +34,13 @@ import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
+import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.tableformat.TestTableFormat;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
@@ -50,7 +53,9 @@ import org.apache.parquet.hadoop.ParquetReader;
 import org.apache.parquet.hadoop.example.GroupReadSupport;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -62,6 +67,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
 import static org.apache.hudi.tableformat.TestTableFormat.FIRST_INSTANT_TIME_COLUMN;
@@ -82,6 +88,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJavaClientTestHarness {
 
   private static final String PARTITION = HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH;
+  private static final String OTHER_PARTITION = HoodieTestDataGenerator.DEFAULT_SECOND_PARTITION_PATH;
 
   @Override
   protected void initMetaClient() {
@@ -157,6 +164,122 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
     assertFalse(schemaResolver.getTableSchemaFromDataFile().getField(INSTANT_TIME_COLUMN).isPresent());
     assertFalse(schemaResolver.getTableSchema().getField(INSTANT_TIME_COLUMN).isPresent());
     assertFalse(schemaResolver.getTableSchema().getField(FIRST_INSTANT_TIME_COLUMN).isPresent());
+  }
+
+  /**
+   * Table type, whether updates are written as deletes and inserts, and the small file size, which routes the records
+   * inserted into a partition to its existing base file when it is not 0.
+   */
+  private static Stream<Arguments> partitionMoveCases() {
+    long smallFileSize = 1024 * 1024 * 1024L;
+    return Stream.of(
+        // A move into a new file group of the other partition, through the create handle
+        Arguments.of(HoodieTableType.COPY_ON_WRITE, false, 0L),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, false, 0L),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, true, 0L),
+        // A move into the existing base file of the other partition, through its merge handle
+        Arguments.of(HoodieTableType.COPY_ON_WRITE, false, smallFileSize),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, false, smallFileSize));
+  }
+
+  /**
+   * A record that an update moves to another partition under the global simple index keeps the first instant time of the
+   * record it replaces and gets the instant time of the write, whether the replaced record derives its values from its
+   * base file or stores them, also when the batch updates it twice and when a second write moves it back before any
+   * compaction. So does a record updated in its partition, and a new record gets the instant time of its write in both
+   * columns.
+   */
+  @ParameterizedTest
+  @MethodSource("partitionMoveCases")
+  void testRecordMovedToAnotherPartitionKeepsFirstInstantTime(HoodieTableType tableType, boolean updatesAsDeletesAndInserts,
+                                                              long smallFileSize) throws Exception {
+    initTable(tableType);
+    // The inserts are written with the simple index, so their base files store no format meta columns
+    List<HoodieRecord> inserts = new ArrayList<>(dataGen.generateInsertsForPartition("001", 3, PARTITION));
+    inserts.addAll(dataGen.generateInsertsForPartition("001", 3, OTHER_PARTITION));
+    String insertTime = write(getHoodieWriteClient(buildConfig()), inserts, false);
+    Map<String, Pair<Long, Long>> expected = new HashMap<>();
+    inserts.forEach(record -> expected.put(record.getRecordKey(), Pair.of(Long.parseLong(insertTime), Long.parseLong(insertTime))));
+    assertEquals(expected, readLiveFirstAndInstantTimes());
+
+    Properties props = new Properties();
+    props.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
+    props.setProperty(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), "partition_path");
+    HoodieJavaWriteClient client = getHoodieWriteClient(getConfigBuilder(TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.GLOBAL_SIMPLE)
+        .withProperties(props)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(HoodieIndex.IndexType.GLOBAL_SIMPLE)
+            .withGlobalSimpleIndexUpdatePartitionPath(true).build())
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().compactionSmallFileSize(smallFileSize).withInlineCompaction(false).build())
+        .withWriteUpdatesAsDeletesAndInserts(updatesAsDeletesAndInserts)
+        .build());
+
+    // The replaced record derives its values from the base file of the insert
+    HoodieRecord moved = inserts.get(1);
+    List<HoodieRecord> batch1 = new ArrayList<>(dataGen.generateUpdatesForDifferentPartition("002",
+        Arrays.asList(moved, moved), System.currentTimeMillis() + 1000, OTHER_PARTITION));
+    List<HoodieRecord> newInserts = dataGen.generateInsertsForPartition("002", 1, PARTITION);
+    batch1.addAll(newInserts);
+    // An update in place goes to a base file unless a merge-on-read table appends it to a log file
+    HoodieRecord updated = inserts.get(0);
+    boolean updateInBaseFile = tableType == HoodieTableType.COPY_ON_WRITE || updatesAsDeletesAndInserts;
+    if (updateInBaseFile) {
+      batch1.addAll(dataGen.generateUpdatesWithTimestamp("002", Collections.singletonList(updated), System.currentTimeMillis() + 1000));
+    }
+    String moveTime1 = write(client, batch1, true);
+    expected.put(moved.getRecordKey(), Pair.of(Long.parseLong(insertTime), Long.parseLong(moveTime1)));
+    if (updateInBaseFile) {
+      expected.put(updated.getRecordKey(), Pair.of(Long.parseLong(insertTime), Long.parseLong(moveTime1)));
+    }
+    expected.put(newInserts.get(0).getRecordKey(), Pair.of(Long.parseLong(moveTime1), Long.parseLong(moveTime1)));
+    assertEquals(expected, readLiveFirstAndInstantTimes());
+
+    // The replaced record stores its values in the base file of the first move
+    String moveTime2 = write(client, dataGen.generateUpdatesForDifferentPartition("003",
+        batch1.subList(0, 1), System.currentTimeMillis() + 2000, PARTITION), true);
+    expected.put(moved.getRecordKey(), Pair.of(Long.parseLong(insertTime), Long.parseLong(moveTime2)));
+    assertEquals(expected, readLiveFirstAndInstantTimes());
+  }
+
+  /**
+   * Returns the first instant time and the instant time of the live copy of each record of the latest base files of
+   * both partitions, which is the copy with the latest commit time when a merge-on-read table keeps older copies that
+   * log files delete. A base file that stores no value for a record gives the instant time of the file, as the table
+   * format resolves it.
+   */
+  private Map<String, Pair<Long, Long>> readLiveFirstAndInstantTimes() throws IOException {
+    Map<String, Pair<String, Pair<Long, Long>>> liveCopies = new HashMap<>();
+    try (SyncableFileSystemView fsView = getFileSystemView(metaClient.reloadActiveTimeline())) {
+      for (String partition : Arrays.asList(PARTITION, OTHER_PARTITION)) {
+        for (FileSlice fileSlice : fsView.getLatestFileSlices(partition).collect(Collectors.toList())) {
+          HoodieBaseFile baseFile = fileSlice.getBaseFile().get();
+          Map<String, Long> firstInstantTimes = readColumn(baseFile, FIRST_INSTANT_TIME_COLUMN);
+          Map<String, Long> instantTimes = readColumn(baseFile, INSTANT_TIME_COLUMN);
+          Map<String, String> commitTimes = readCommitTimes(baseFile);
+          Long baseFileInstantTime = Long.parseLong(baseFile.getCommitTime());
+          commitTimes.forEach((key, commitTime) -> liveCopies.merge(key,
+              Pair.of(commitTime, Pair.of(orElse(firstInstantTimes.get(key), baseFileInstantTime), orElse(instantTimes.get(key), baseFileInstantTime))),
+              (copy1, copy2) -> copy1.getLeft().compareTo(copy2.getLeft()) >= 0 ? copy1 : copy2));
+        }
+      }
+    }
+    return liveCopies.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().getRight()));
+  }
+
+  private static Long orElse(Long value, Long defaultValue) {
+    return value != null ? value : defaultValue;
+  }
+
+  private Map<String, String> readCommitTimes(HoodieBaseFile baseFile) throws IOException {
+    Map<String, String> commitTimes = new HashMap<>();
+    try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), new Path(baseFile.getPath()))
+        .withConf(storageConf.unwrapAs(Configuration.class)).build()) {
+      Group row;
+      while ((row = reader.read()) != null) {
+        commitTimes.put(row.getString(HoodieRecord.RECORD_KEY_METADATA_FIELD, 0), row.getString(HoodieRecord.COMMIT_TIME_METADATA_FIELD, 0));
+      }
+    }
+    return commitTimes;
   }
 
   private void initTable(HoodieTableType tableType) throws IOException {

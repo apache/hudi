@@ -98,6 +98,14 @@ public class FlinkCreateHandle<T, I, K, O>
     }
   }
 
+  /**
+   * The Flink writer does not insert records that replace records of other file groups.
+   */
+  @Override
+  protected boolean mayWriteReplacingRecords() {
+    return false;
+  }
+
   @Override
   protected void createMarkerFile(String partitionPath, String dataFileName) {
     WriteMarkers writeMarkers = WriteMarkersFactory.get(config.getMarkersType(), hoodieTable, instantTime);

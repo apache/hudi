@@ -24,6 +24,7 @@ import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
@@ -54,11 +55,19 @@ import static org.apache.hudi.common.model.HoodieRecord.HoodieRecordType.AVRO;
  * Sets the values of the format meta columns of the table format, see {@link FormatMetaColumn}, for the records an
  * update replaces in another file group, see {@link HoodieRecord#setReplacedFormatMetaColumnValues}. The
  * update-as-delete-insert write mode writes a positional delete for the located record and inserts its new version
- * into another file group, which gives the new version the values on update of the columns.
+ * into another file group, and a global index that updates partition paths deletes the record from its partition and
+ * inserts its new version into another one, which gives the new version the values on update of the columns.
  */
-final class ReplacedFormatMetaColumns {
+public final class ReplacedFormatMetaColumns {
 
   private ReplacedFormatMetaColumns() {
+  }
+
+  /**
+   * Returns the format meta columns the table format declares, none for the metadata table.
+   */
+  public static List<FormatMetaColumn> getFormatMetaColumns(HoodieTable<?, ?, ?, ?> table) {
+    return table.isMetadataTable() ? Collections.emptyList() : table.getMetaClient().getTableFormat().getFormatMetaColumns();
   }
 
   /**
@@ -71,8 +80,7 @@ final class ReplacedFormatMetaColumns {
    * @return the same records, the located ones with the values set
    */
   static <T> HoodieData<HoodieRecord<T>> set(HoodieData<HoodieRecord<T>> records, HoodieTable table) {
-    List<FormatMetaColumn> columns = table.isMetadataTable()
-        ? Collections.emptyList() : table.getMetaClient().getTableFormat().getFormatMetaColumns();
+    List<FormatMetaColumn> columns = getFormatMetaColumns(table);
     if (columns.isEmpty()) {
       return records;
     }
@@ -85,13 +93,16 @@ final class ReplacedFormatMetaColumns {
     if (baseFiles.isEmpty()) {
       return records;
     }
-    HoodieTableMetaClient metaClient = table.getMetaClient();
     // Each base file is read once, for the positions of all the records located in it
     HoodiePairData<Pair<Pair<Pair<String, String>, String>, Long>, Object[]> values = records.filter(HoodieRecord::isCurrentLocationKnown)
         .mapToPair(record -> Pair.of(location(record), position(record)))
         .groupByKey()
-        .map(locationAndPositions -> readValues(table, metaClient, columns, locationAndPositions.getKey(),
-            baseFiles.get(locationAndPositions.getKey()), locationAndPositions.getValue()))
+        .map(locationAndPositions -> {
+          Pair<Pair<String, String>, String> location = locationAndPositions.getKey();
+          return readValues(table, columns, baseFiles.get(location), locationAndPositions.getValue(), false).entrySet().stream()
+              .map(positionAndValues -> Pair.of(Pair.of(location, positionAndValues.getKey()), positionAndValues.getValue()))
+              .collect(Collectors.toList());
+        })
         .flatMap(List::iterator)
         .mapToPair(entry -> entry);
     HoodieData<HoodieRecord<T>> located = records.filter(HoodieRecord::isCurrentLocationKnown)
@@ -102,12 +113,52 @@ final class ReplacedFormatMetaColumns {
           HoodieRecord<T> record = recordAndValues.getLeft();
           Object[] replacedValues = recordAndValues.getRight().orElseThrow(() -> new HoodieUpsertException(
               "No format meta column values for record " + record.getKey() + " at " + record.getCurrentLocation()));
-          record.unseal();
-          record.setReplacedFormatMetaColumnValues(replacedValues);
-          record.seal();
-          return record;
+          return withReplacedValues(record, replacedValues);
         });
     return records.filter(record -> !record.isCurrentLocationKnown()).union(located);
+  }
+
+  /**
+   * Sets on the new version of each record that a global index moves to another partition the values of the format
+   * meta columns for the record it replaces, which the merged lookup of the index read at the given location and
+   * position in the base file of its file group. One task per file group reads them for all the records it moves, from
+   * the base file of the instant of the location. A replaced record without a position in that base file, as a record
+   * only a log file holds, has no values yet, so its new version gets the values on write.
+   *
+   * @param movedRecords the new version of each moved record, which is not located, with the location of the record it
+   *                     replaces
+   * @param table        the table, whose table format declares format meta columns
+   * @return the new versions, with the values set
+   */
+  public static <T> HoodieData<HoodieRecord<T>> setForMovedRecords(HoodieData<Pair<HoodieRecord<T>, HoodieRecordGlobalLocation>> movedRecords,
+                                                                   HoodieTable table) {
+    List<FormatMetaColumn> columns = getFormatMetaColumns(table);
+    return movedRecords
+        .mapToPair(recordAndLocation -> {
+          HoodieRecordGlobalLocation replaced = recordAndLocation.getRight();
+          return Pair.of(Pair.of(Pair.of(replaced.getPartitionPath(), replaced.getFileId()), replaced.getInstantTime()), recordAndLocation);
+        })
+        .groupByKey()
+        .map(locationAndRecords -> {
+          List<Pair<HoodieRecord<T>, HoodieRecordGlobalLocation>> records = new ArrayList<>();
+          locationAndRecords.getValue().forEach(records::add);
+          List<Long> positions = records.stream().map(recordAndLocation -> recordAndLocation.getRight().getPosition())
+              .filter(HoodieRecordLocation::isPositionValid).collect(Collectors.toList());
+          Map<Long, Object[]> values = positions.isEmpty()
+              ? Collections.emptyMap() : readValues(table, columns, baseFileOf(table, locationAndRecords.getKey()), positions, true);
+          return records.stream().map(recordAndLocation -> {
+            Object[] replacedValues = values.get(recordAndLocation.getRight().getPosition());
+            return replacedValues == null ? recordAndLocation.getLeft() : withReplacedValues(recordAndLocation.getLeft(), replacedValues);
+          }).collect(Collectors.toList());
+        })
+        .flatMap(List::iterator);
+  }
+
+  private static <T> HoodieRecord<T> withReplacedValues(HoodieRecord<T> record, Object[] replacedValues) {
+    record.unseal();
+    record.setReplacedFormatMetaColumnValues(replacedValues);
+    record.seal();
+    return record;
   }
 
   private static Pair<Pair<String, String>, String> location(HoodieRecord<?> record) {
@@ -135,14 +186,15 @@ final class ReplacedFormatMetaColumns {
    * the file stores for a record and its position, see {@link BaseFileColumnResolver}. A column the file does not
    * store is null for every record.
    *
-   * @return the values for each position, in the order of the columns, keyed by the location and the position
+   * @param skipPositionsOutOfFile whether a position out of the records of the file gets no values, rather than fails
+   * @return the values for each position, in the order of the columns
    */
-  private static List<Pair<Pair<Pair<Pair<String, String>, String>, Long>, Object[]>> readValues(
-      HoodieTable table, HoodieTableMetaClient metaClient, List<FormatMetaColumn> columns, Pair<Pair<String, String>, String> location,
-      HoodieBaseFile baseFile, Iterable<Long> positions) {
-    List<Long> sortedPositions = StreamSupport.stream(positions.spliterator(), false).sorted().collect(Collectors.toList());
+  private static Map<Long, Object[]> readValues(HoodieTable table, List<FormatMetaColumn> columns, HoodieBaseFile baseFile,
+                                                Iterable<Long> positions, boolean skipPositionsOutOfFile) {
+    List<Long> sortedPositions = StreamSupport.stream(positions.spliterator(), false).sorted().distinct().collect(Collectors.toList());
+    HoodieTableMetaClient metaClient = table.getMetaClient();
     List<BaseFileColumnResolver> resolvers = columns.stream().map(column -> column.resolverFor(metaClient, baseFile)).collect(Collectors.toList());
-    List<Pair<Pair<Pair<Pair<String, String>, String>, Long>, Object[]>> result = new ArrayList<>(sortedPositions.size());
+    Map<Long, Object[]> result = new HashMap<>();
     try (HoodieAvroFileReader reader = (HoodieAvroFileReader) HoodieIOFactory.getIOFactory(table.getStorage())
         .getReaderFactory(AVRO).getFileReader(table.getConfig(), baseFile.getStoragePath())) {
       HoodieSchema fileSchema = reader.getSchema();
@@ -156,6 +208,9 @@ final class ReplacedFormatMetaColumns {
         IndexedRecord row = null;
         for (long target : sortedPositions) {
           if (target >= rowCount) {
+            if (skipPositionsOutOfFile) {
+              break;
+            }
             throw new HoodieUpsertException("Position " + target + " is out of the " + rowCount + " records of base file " + baseFile.getPath());
           }
           while (rows != null && position < target) {
@@ -168,7 +223,7 @@ final class ReplacedFormatMetaColumns {
             Object storedValue = row == null || !storedColumns.contains(name) ? null : row.get(row.getSchema().getField(name).pos());
             values[i] = resolvers.get(i).valueAt(target, storedValue);
           }
-          result.add(Pair.of(Pair.of(location, target), values));
+          result.put(target, values);
         }
       } finally {
         if (rows != null) {
