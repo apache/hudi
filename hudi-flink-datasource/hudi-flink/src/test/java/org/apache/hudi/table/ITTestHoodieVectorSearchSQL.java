@@ -48,6 +48,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -68,6 +69,15 @@ class ITTestHoodieVectorSearchSQL {
               DataTypes.FIELD("ts", DataTypes.BIGINT()),
               DataTypes.FIELD("partition", DataTypes.STRING()),
               DataTypes.FIELD("id", DataTypes.INT()),
+              DataTypes.FIELD("embedding", DataTypes.ARRAY(DataTypes.FLOAT())))
+          .notNull();
+
+  private static final DataType QUERY_DATA_TYPE =
+      DataTypes.ROW(
+              DataTypes.FIELD("uuid", DataTypes.STRING().notNull()),
+              DataTypes.FIELD("ts", DataTypes.BIGINT()),
+              DataTypes.FIELD("partition", DataTypes.STRING()),
+              DataTypes.FIELD("query_id", DataTypes.INT()),
               DataTypes.FIELD("embedding", DataTypes.ARRAY(DataTypes.FLOAT())))
           .notNull();
 
@@ -155,6 +165,110 @@ class ITTestHoodieVectorSearchSQL {
     assertTrue((double) remaining.getField(1) < 0.1d);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"COPY_ON_WRITE", "MERGE_ON_READ"})
+  void testCorrelatedVectorSearchWithoutAlias(String tableType) throws Exception {
+    assumeTrue(vectorSearchApiAvailable(), "Flink 2.2 vector search API is not available");
+
+    String docsPath = tempFile.toURI().toString();
+    org.apache.flink.configuration.Configuration docsConf =
+        TestConfigurations.getDefaultConf(docsPath, TABLE_DATA_TYPE);
+    docsConf.set(FlinkOptions.TABLE_TYPE, tableType);
+    if ("MERGE_ON_READ".equals(tableType)) {
+      docsConf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
+      docsConf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    }
+    TestData.writeData(
+        Arrays.asList(
+            row(RowKind.INSERT, "id1", 1L, 1, 0.0f, 1.0f),
+            row(RowKind.INSERT, "id2", 1L, 2, 0.0f, 1.0f),
+            row(RowKind.INSERT, "id3", 1L, 3, 0.9f, 0.1f)),
+        docsConf);
+    TestData.writeData(
+        Arrays.asList(
+            row(RowKind.UPDATE_BEFORE, "id2", 2L, 2, 0.0f, 1.0f),
+            row(RowKind.UPDATE_AFTER, "id2", 3L, 2, 1.0f, 0.0f),
+            row(RowKind.DELETE, "id3", 4L, 3, 0.9f, 0.1f)),
+        docsConf);
+
+    String queriesPath = new File(tempFile, "queries").toURI().toString();
+    org.apache.flink.configuration.Configuration queriesConf =
+        TestConfigurations.getDefaultConf(queriesPath, QUERY_DATA_TYPE);
+    queriesConf.set(FlinkOptions.TABLE_TYPE, tableType);
+    if ("MERGE_ON_READ".equals(tableType)) {
+      queriesConf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
+      queriesConf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    }
+    TestData.writeData(
+        Arrays.asList(
+            queryRow("q1", 1L, 1, 1.0f, 0.0f),
+            queryRow("q2", 1L, 2, 0.0f, 1.0f)),
+        queriesConf);
+
+    TableEnvironment tableEnv = TestTableEnvs.getBatchTableEnv();
+    tableEnv.executeSql(
+        String.format(
+            "CREATE TABLE docs (\n"
+                + "  uuid STRING,\n"
+                + "  ts BIGINT,\n"
+                + "  `partition` STRING,\n"
+                + "  id INT,\n"
+                + "  embedding ARRAY<FLOAT>,\n"
+                + "  PRIMARY KEY (uuid) NOT ENFORCED\n"
+                + ") WITH (\n"
+                + "  'connector' = 'hudi',\n"
+                + "  'path' = '%s',\n"
+                + "  'table.type' = '%s',\n"
+                + "  'read.streaming.enabled' = 'false'\n"
+                + ")",
+            docsPath, tableType));
+    tableEnv.executeSql(
+        String.format(
+            "CREATE TABLE queries (\n"
+                + "  uuid STRING,\n"
+                + "  ts BIGINT,\n"
+                + "  `partition` STRING,\n"
+                + "  query_id INT,\n"
+                + "  embedding ARRAY<FLOAT>,\n"
+                + "  PRIMARY KEY (uuid) NOT ENFORCED\n"
+                + ") WITH (\n"
+                + "  'connector' = 'hudi',\n"
+                + "  'path' = '%s',\n"
+                + "  'table.type' = '%s',\n"
+                + "  'read.streaming.enabled' = 'false'\n"
+                + ")",
+            queriesPath, tableType));
+
+    // Do not add an alias after LATERAL TABLE(): Flink 2.2.1 decorrelates the call and
+    // fails with CannotPlanException when the alias is present.
+    TableResult result =
+        tableEnv.executeSql(
+            "SELECT q.query_id, id, score\n"
+                + "FROM queries AS q,\n"
+                + "LATERAL TABLE(\n"
+                + "  VECTOR_SEARCH(TABLE docs, DESCRIPTOR(embedding), q.embedding, 10)\n"
+                + ")");
+
+    List<Row> rows = CollectionUtil.iteratorToList(result.collect());
+    assertEquals(4, rows.size());
+    for (int queryId = 1; queryId <= 2; queryId++) {
+      final int id = queryId;
+      List<Row> hits =
+          rows.stream()
+              .filter(row -> Integer.valueOf(id).equals(row.getField(0)))
+              .sorted(
+                  (left, right) ->
+                      Double.compare(
+                          (double) right.getField(2), (double) left.getField(2)))
+              .collect(Collectors.toList());
+      assertEquals(2, hits.size());
+      assertEquals(queryId == 1 ? 2 : 1, hits.get(0).getField(1));
+      assertTrue((double) hits.get(0).getField(2) > 0.9d);
+      assertTrue((double) hits.get(1).getField(2) < 0.1d);
+      assertTrue(hits.stream().noneMatch(hit -> Integer.valueOf(3).equals(hit.getField(1))));
+    }
+  }
+
   private static boolean vectorSearchApiAvailable() {
     try {
       Class.forName("org.apache.flink.table.connector.source.VectorSearchTableSource");
@@ -183,5 +297,14 @@ class ITTestHoodieVectorSearchSQL {
             new GenericArrayData(embedding));
     row.setRowKind(kind);
     return row;
+  }
+
+  private static RowData queryRow(String uuid, long ts, int queryId, float... embedding) {
+    return GenericRowData.of(
+        StringData.fromString(uuid),
+        ts,
+        StringData.fromString("par1"),
+        queryId,
+        new GenericArrayData(embedding));
   }
 }
