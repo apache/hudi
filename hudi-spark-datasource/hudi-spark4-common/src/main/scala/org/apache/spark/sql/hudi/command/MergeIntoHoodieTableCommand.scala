@@ -451,7 +451,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   /**
    * Conditions and assignments of the updating actions. The payload checks every updating action
    * before the deleting one, so an updating action written after the deleting action also requires
-   * the delete condition not to hold, as only the first matched clause that holds applies.
+   * the delete condition not to hold, as only the first matched clause that holds applies. That
+   * check comes first, so the update condition is not evaluated for a row the deleting action takes.
    */
   private lazy val updatingConditionsAndAssignments: Seq[(Option[Expression], Seq[Assignment])] = {
     val deletingActionIndex = mergeInto.matchedActions.indexWhere(_.isInstanceOf[DeleteAction])
@@ -459,7 +460,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       case (update: UpdateAction, index) if deletingActionIndex >= 0 && index > deletingActionIndex =>
         val deleteCondition = deletingActions.head.condition.getOrElse(Literal.TrueLiteral)
         val notDeleted = Not(Coalesce(Seq(deleteCondition, Literal.FalseLiteral)))
-        (Some(update.condition.map(And(_, notDeleted)).getOrElse(notDeleted)), update.assignments)
+        (Some(update.condition.map(And(notDeleted, _)).getOrElse(notDeleted)), update.assignments)
       case (update: UpdateAction, _) =>
         (update.condition, update.assignments)
     }
