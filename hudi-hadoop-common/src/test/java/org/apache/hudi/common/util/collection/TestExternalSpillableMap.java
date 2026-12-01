@@ -36,6 +36,7 @@ import org.apache.hudi.common.util.DefaultSizeEstimator;
 import org.apache.hudi.common.util.HoodieRecordSizeEstimator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.SizeEstimator;
+import org.apache.hudi.exception.HoodieException;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
@@ -49,21 +50,31 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 /**
  * Tests external spillable map {@link ExternalSpillableMap}.
@@ -442,6 +453,193 @@ public class TestExternalSpillableMap extends HoodieCommonTestHarness {
 
       assertEquals(records.size(), 101);
     }
+  }
+
+  /**
+   * Each entry is estimated at 10 bytes and the in-memory budget is 40 bytes (50 * 0.8), so exactly four keys fit in memory.
+   */
+  private ExternalSpillableMap<String, String> newFixedSizeMap(ExternalSpillableMap.DiskMapType diskMapType) throws IOException {
+    SizeEstimator<String> fiveBytes = s -> 5L;
+    return new ExternalSpillableMap<>(50L, basePath, fiveBytes, fiveBytes, diskMapType, new DefaultSerializer<>(), false, TEST_LOGGING_CONTEXT);
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = ExternalSpillableMap.DiskMapType.class, names = {"BITCASK", "ROCKS_DB"})
+  void testReplaceInMemoryKeyKeepsSizeAccounting(ExternalSpillableMap.DiskMapType diskMapType) throws IOException {
+    try (ExternalSpillableMap<String, String> map = newFixedSizeMap(diskMapType)) {
+      map.put("k0", "v0");
+      map.put("k1", "v1");
+      map.put("k2", null);
+      assertEquals(30L, map.getCurrentInMemoryMapSize());
+
+      map.put("k0", "v0-new");
+      map.put("k1", "v1-new");
+      map.put("k2", "v2");
+      assertEquals(30L, map.getCurrentInMemoryMapSize());
+      assertEquals(3, map.getInMemoryMapNumEntries());
+      assertEquals(0, map.getDiskBasedMapNumEntries());
+      assertEquals("v0-new", map.get("k0"));
+      assertEquals("v1-new", map.get("k1"));
+      assertEquals("v2", map.get("k2"));
+
+      map.put("k2", null);
+      assertEquals(30L, map.getCurrentInMemoryMapSize());
+      assertTrue(map.containsKey("k2"));
+      assertNull(map.get("k2"));
+
+      // The fourth key fills the budget; replacing an in-memory key past the budget keeps it in memory
+      map.put("k3", "v3");
+      assertEquals(40L, map.getCurrentInMemoryMapSize());
+      map.put("k0", "v0-newer");
+      assertEquals(40L, map.getCurrentInMemoryMapSize());
+      assertEquals(4, map.getInMemoryMapNumEntries());
+      assertEquals(0, map.getDiskBasedMapNumEntries());
+      assertEquals("v0-newer", map.get("k0"));
+    }
+  }
+
+  @Test
+  void testPayloadSizeReEstimationCountsNewKeysOnly() throws IOException {
+    AtomicInteger estimates = new AtomicInteger();
+    SizeEstimator<String> keyEstimator = s -> {
+      estimates.incrementAndGet();
+      return 5L;
+    };
+    SizeEstimator<String> valueEstimator = s -> s.startsWith("large") ? 25L : 5L;
+    try (ExternalSpillableMap<String, String> map = new ExternalSpillableMap<>(1_000_000L, basePath, keyEstimator, valueEstimator,
+        ExternalSpillableMap.DiskMapType.BITCASK, new DefaultSerializer<>(), false, TEST_LOGGING_CONTEXT)) {
+      for (int i = 0; i < 100; i++) {
+        map.put("k" + i, "small" + i);
+      }
+      assertEquals(1, estimates.get());
+      assertEquals(1000L, map.getCurrentInMemoryMapSize());
+
+      // Replacing keys never estimates or charges a payload
+      for (int i = 0; i < 100; i++) {
+        map.put("k" + i, "large" + i);
+      }
+      assertEquals(1, estimates.get());
+      assertEquals(1000L, map.getCurrentInMemoryMapSize());
+
+      // The 101st key re-estimates the payload as 0.9 * 10 + 0.1 * 30 = 12 and resizes the map to 100 * 12 + 12
+      map.put("k100", "large100");
+      assertEquals(2, estimates.get());
+      assertEquals(1212L, map.getCurrentInMemoryMapSize());
+      map.put("k101", "large101");
+      assertEquals(2, estimates.get());
+      assertEquals(1224L, map.getCurrentInMemoryMapSize());
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = ExternalSpillableMap.DiskMapType.class, names = {"BITCASK", "ROCKS_DB"})
+  void testGetAndReplaceKeyOnDisk(ExternalSpillableMap.DiskMapType diskMapType) throws IOException {
+    try (ExternalSpillableMap<String, String> map = newFixedSizeMap(diskMapType)) {
+      for (int i = 0; i < 6; i++) {
+        map.put("k" + i, "v" + i);
+      }
+      assertEquals(4, map.getInMemoryMapNumEntries());
+      assertEquals(2, map.getDiskBasedMapNumEntries());
+      assertEquals("v4", map.get("k4"));
+      assertEquals("v5", map.get("k5"));
+      assertNull(map.get("missing"));
+
+      // Past the budget, a key on disk is replaced on disk
+      map.put("k4", "v4-new");
+      assertEquals(4, map.getInMemoryMapNumEntries());
+      assertEquals(2, map.getDiskBasedMapNumEntries());
+      assertEquals("v4-new", map.get("k4"));
+      assertEquals(40L, map.getCurrentInMemoryMapSize());
+
+      // Under the budget again, a key on disk moves to memory and leaves the disk map
+      map.remove("k0");
+      assertEquals(30L, map.getCurrentInMemoryMapSize());
+      map.put("k5", "v5-new");
+      assertEquals(40L, map.getCurrentInMemoryMapSize());
+      assertEquals(4, map.getInMemoryMapNumEntries());
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      assertEquals(5, map.size());
+      assertEquals("v5-new", map.get("k5"));
+      assertEquals("v4-new", map.get("k4"));
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = ExternalSpillableMap.DiskMapType.class, names = {"BITCASK", "ROCKS_DB"})
+  void testFailedSizeEstimateLeavesMapUnchanged(ExternalSpillableMap.DiskMapType diskMapType) throws IOException {
+    AtomicBoolean failNextEstimate = new AtomicBoolean(true);
+    SizeEstimator<String> keyEstimator = s -> {
+      if (failNextEstimate.getAndSet(false)) {
+        throw new IllegalStateException("estimate failed");
+      }
+      return 5L;
+    };
+    SizeEstimator<String> fiveBytes = s -> 5L;
+    // A 10 byte budget (13 * 0.8) holds one key in memory
+    try (ExternalSpillableMap<String, String> map = new ExternalSpillableMap<>(13L, basePath, keyEstimator, fiveBytes,
+        diskMapType, new DefaultSerializer<>(), false, TEST_LOGGING_CONTEXT)) {
+      assertThrows(IllegalStateException.class, () -> map.put("k0", "v0"));
+      assertEquals(0, map.size());
+      assertEquals(0L, map.getCurrentInMemoryMapSize());
+      map.put("k0", "v0");
+      assertEquals(10L, map.getCurrentInMemoryMapSize());
+
+      // k1 spills, then the budget frees up and the next new key in memory re-estimates the payload size
+      map.put("k1", "v1");
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      map.remove("k0");
+      failNextEstimate.set(true);
+      assertThrows(IllegalStateException.class, () -> map.put("k1", "v1-new"));
+      assertEquals(0, map.getInMemoryMapNumEntries());
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      assertEquals("v1", map.get("k1"));
+
+      map.put("k1", "v1-new");
+      assertEquals(1, map.getInMemoryMapNumEntries());
+      assertEquals(0, map.getDiskBasedMapNumEntries());
+      assertEquals(1, map.size());
+      assertEquals(10L, map.getCurrentInMemoryMapSize());
+      assertEquals(Collections.singletonList("v1-new"), new ArrayList<>(map.values()));
+    }
+  }
+
+  @Test
+  void testFailedDiskDeleteKeepsKeyOnDisk() throws Exception {
+    try (ExternalSpillableMap<String, String> map = newFixedSizeMap(ExternalSpillableMap.DiskMapType.ROCKS_DB)) {
+      for (int i = 0; i < 5; i++) {
+        map.put("k" + i, "v" + i);
+      }
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      map.remove("k0");
+
+      // Fail the next RocksDB delete, which the put of k4 into memory issues to drop the copy on disk
+      Object diskMap = readField(map, ExternalSpillableMap.class, "diskBasedMap");
+      RocksDBDAO dao = spy((RocksDBDAO) readField(diskMap, RocksDbDiskMap.class, "rocksDb"));
+      doThrow(new HoodieException("delete failed")).doCallRealMethod().when(dao).delete(anyString(), any(Serializable.class));
+      writeField(diskMap, RocksDbDiskMap.class, "rocksDb", dao);
+
+      assertThrows(HoodieException.class, () -> map.put("k4", "v4-new"));
+      assertEquals(4, map.size());
+      assertEquals(1, map.getDiskBasedMapNumEntries());
+      assertEquals("v4", map.get("k4"));
+
+      map.put("k4", "v4-new");
+      assertEquals(4, map.size());
+      assertEquals(0, map.getDiskBasedMapNumEntries());
+      assertEquals(Arrays.asList("v1", "v2", "v3", "v4-new"), map.values().stream().sorted().collect(Collectors.toList()));
+    }
+  }
+
+  private static Object readField(Object target, Class<?> declaringClass, String name) throws ReflectiveOperationException {
+    Field field = declaringClass.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(target);
+  }
+
+  private static void writeField(Object target, Class<?> declaringClass, String name, Object value) throws ReflectiveOperationException {
+    Field field = declaringClass.getDeclaredField(name);
+    field.setAccessible(true);
+    field.set(target, value);
   }
 
   @ParameterizedTest

@@ -39,6 +39,19 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
     initQueryIndexConf()
   }
 
+  /**
+   * Runs `check` with data skipping off, as the caller's session conf has it, then again with data
+   * skipping on in the session conf and the table properties.
+   */
+  private def checkWithAndWithoutDataSkipping(tableName: String)(check: => Unit): Unit = {
+    check
+    withSQLConf("hoodie.enable.data.skipping" -> "true") {
+      spark.sql(s"alter table $tableName set tblproperties ('hoodie.enable.data.skipping' = 'true')")
+      spark.catalog.refreshTable(tableName)
+      check
+    }
+  }
+
   test("Test the data skipping query involves conditions " +
     "that cover both columns supported by column stats and those that are not supported.") {
     Seq("cow", "mor").foreach { tableType =>
@@ -361,6 +374,56 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Data skipping keeps files for terms that are not order-preserving in the column") {
+    // With partition stats on, PartitionStatsIndexSupport.filterNonSqlExpressions drops the date_add,
+    // date_sub and shiftright(a, a) filters before translation (it matches DateAdd, DateSub and the cast
+    // of the shift amount to int), so only the two | filters and datediff exercise partition stats
+    Seq(false, true).foreach { partitionStats =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          "hoodie.metadata.index.partition.stats.enable" -> partitionStats.toString,
+          "hoodie.metadata.index.column.stats.column.list" -> "a,d",
+          "hoodie.enable.data.skipping" -> "false",
+          "hoodie.fileIndex.dataSkippingFailureMode" -> "strict"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (id int, a bigint, d date, ts long, dt string) using hudi
+               | tblproperties (primaryKey = 'id', orderingFields = 'ts', type = 'cow')
+               | partitioned by (dt)
+               | location '${tmp.getCanonicalPath}'
+               |""".stripMargin)
+          // One file per partition, so that each file's min and max come from two rows
+          spark.sql(s"insert into $tableName values (1, 1, date'2024-01-31', 1, 'par1'), " +
+            "(2, 2, date'2024-02-01', 1, 'par1')")
+          spark.sql(s"insert into $tableName values (3, 64, date'2024-05-10', 1, 'par2'), " +
+            "(4, 65, date'2024-05-11', 1, 'par2')")
+          assert(spark.sql(s"select input_file_name() from $tableName").collect().map(_.getString(0)).toSet.size == 2)
+          // Each term maps the min of its file above the max: 1 | 2 = 3 > 2 | 2 = 2, a bigint shifts by
+          // the low 6 bits of the amount (64 >> 64 = 64 > 65 >> 65 = 32), and dayofmonth drops from 31 to
+          // 1 at the end of January
+          val queries = Seq(
+            "(a | 2) = 3" -> 1,
+            "(2 | a) = 3" -> 1,
+            "shiftright(a, a) = 64" -> 3,
+            "date_add(d, dayofmonth(d)) = date'2024-03-02'" -> 1,
+            "date_sub(d, -dayofmonth(d)) = date'2024-03-02'" -> 1,
+            "datediff(d, trunc(d, 'MM')) = 30" -> 1)
+          checkWithAndWithoutDataSkipping(tableName) {
+            queries.foreach { case (filter, id) =>
+              withClue(s"$filter: ") {
+                checkAnswer(s"select id from $tableName where $filter")(Seq(id))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("Partition statistics survive MOR delete-only inline log appends") {
     withTempDir { tmp =>
       val tableName = generateTableName
@@ -582,6 +645,48 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
               Seq(2, "a2", 20.0),
               Seq(22, "c2", 220.0)
             )
+          }
+        }
+      }
+    }
+  }
+
+  test("Test data skipping keeps files whose every value starts with a LIKE prefix") {
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          "hoodie.metadata.index.partition.stats.enable" -> "true",
+          "hoodie.fileIndex.dataSkippingFailureMode" -> "strict",
+          "hoodie.enable.data.skipping" -> "false"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  s string,
+               |  ts long,
+               |  dt string
+               |) using hudi
+               | tblproperties (primaryKey = 'id', orderingFields = 'ts', type = '$tableType')
+               | partitioned by (dt)
+               | location '${tmp.getCanonicalPath}'
+               |""".stripMargin)
+          // Every value of partition p1 starts with 'abc', so its file's and its partition's min sorts after 'abc'
+          spark.sql(s"insert into $tableName values (1, 'abc1', 1, 'p1'), (2, 'abc9', 1, 'p1')")
+          spark.sql(s"insert into $tableName values (3, 'xyz', 1, 'p2')")
+          // The update writes a new base file (COW) or a log file (MOR) holding only 'abc5'
+          spark.sql(s"update $tableName set s = 'abc5', ts = 2 where id = 3")
+
+          checkWithAndWithoutDataSkipping(tableName) {
+            checkAnswer(s"select id, s from $tableName where s like 'abc%' order by id")(
+              Seq(1, "abc1"),
+              Seq(2, "abc9"),
+              Seq(3, "abc5")
+            )
+            checkAnswer(s"select id from $tableName where s like 'abd%'")()
           }
         }
       }
