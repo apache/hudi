@@ -134,13 +134,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * Whether the write reads the records the source records match and evaluates the matched clauses on both before
    * it appends to the log files of a merge-on-read table, which a statement on a table with a record key asks for
    * when a matched clause refers to a field of the target table in its condition or in an assigned value, or, when
-   * the read inserts at the location of a deleted key, when it has a not-matched insert clause but no update clause:
-   * an index that reads the keys of the base files locates a key deleted in a log file, and only the read tells that
-   * such a record takes the insert clauses.
+   * the read inserts a deleted key at its location or into another file group, when it has a not-matched insert clause
+   * but no update clause: an index that reads the keys of the base files locates a key deleted in a log file, and
+   * only the read tells that such a record takes the insert clauses.
    * See [[HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY]].
    */
   private lazy val readsTargetRecordsOnWrite: Boolean = targetTableType == MOR_TABLE_TYPE_OPT_VAL && hasPrimaryKey() && (
-    (insertsAtDeletedKeyLocation && updatingActions.isEmpty && insertingActions.nonEmpty)
+    ((insertsAtDeletedKeyLocation || insertsDeletedKeyIntoOtherFileGroup) && updatingActions.isEmpty && insertingActions.nonEmpty)
       || mergeInto.matchedActions.exists { action =>
       val assignedValues = action match {
         case update: UpdateAction => update.assignments.map(_.value)
@@ -158,6 +158,16 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    */
   private lazy val insertsAtDeletedKeyLocation: Boolean = recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING ||
     (recordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING && hoodieCatalogTable.orderingFields.isEmpty)
+
+  /**
+   * Whether the write that reads the target records inserts a record whose key has no live copy into a file group
+   * other than the one of a deleted copy: under custom merge mode without an ordering field, where the payload decides
+   * whether an insert at the location of the deleted copy wins. The bucket index places a key in its bucket only.
+   */
+  private lazy val insertsDeletedKeyIntoOtherFileGroup: Boolean = recordMergeMode == RecordMergeMode.CUSTOM &&
+    hoodieCatalogTable.orderingFields.isEmpty &&
+    !combineOptions(hoodieCatalogTable, hoodieCatalogTable.tableConfig, sparkSession.sessionState.conf, defaultOpts = Map.empty)
+      .get(HoodieIndexConfig.INDEX_TYPE.key).contains(HoodieIndex.IndexType.BUCKET.name)
 
   /**
    * The record merge mode of the write: the one of the table, inferred from its merge configs below table version eight.
