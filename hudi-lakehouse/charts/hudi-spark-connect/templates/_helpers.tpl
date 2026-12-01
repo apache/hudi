@@ -16,6 +16,16 @@ limitations under the License.
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "hudi-spark-connect.image" -}}
+{{- if eq .Values.bundle "standard" -}}
+{{- printf "%s:%s" .Values.image.repository .Values.image.tag -}}
+{{- else if eq .Values.bundle "native" -}}
+{{- printf "%s:%s" .Values.image.repository (required "image.nativeTag is required for bundle: native" .Values.image.nativeTag) -}}
+{{- else -}}
+{{- fail "bundle must be standard or native" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "hudi-spark-connect.master" -}}
 {{- default (printf "local[%v]" .Values.spark.cores) .Values.spark.master -}}
 {{- end -}}

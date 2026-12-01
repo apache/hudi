@@ -19,13 +19,15 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACTION=
 BUILD=0
+NATIVE_BUNDLE=0
 LOCAL_LLM=0
 CHAT_CONFIG_ERROR=
 usage() {
   cat <<'HELP'
-Usage: lakehouse.sh <up|down|status|logs|test> [--build] [--local-llm]
+Usage: lakehouse.sh <up|down|status|logs|test> [--build | --native-bundle] [--local-llm]
   up             Start services, seed demo data, verify MCP and report chat readiness.
   --build        Build Spark Connect and Gateway images in Docker from this checkout.
+  --native-bundle  Use the prebuilt native Spark Connect image (up only).
   --local-llm    Start containerized Ollama and pull GATEWAY_LLM_MODEL (default qwen3:8b).
   test           Verify sample data and gateway MCP without reseeding.
   down           Remove containers/network; preserve all named data volumes.
@@ -47,6 +49,7 @@ while [[ $# -gt 0 ]]; do
       fi
       ACTION="$1" ;;
     --build) BUILD=1 ;;
+    --native-bundle) NATIVE_BUNDLE=1 ;;
     --local-llm) LOCAL_LLM=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -56,6 +59,10 @@ done
 if [[ -z "$ACTION" ]]; then
   echo 'Specify a command, for example: lakehouse.sh up' >&2
   usage >&2
+  exit 2
+fi
+if [[ "$NATIVE_BUNDLE" == 1 && ( "$ACTION" != up || "$BUILD" == 1 ) ]]; then
+  echo '--native-bundle requires up and a prebuilt image. Omit --build.' >&2
   exit 2
 fi
 command -v docker >/dev/null || { echo 'Install Docker with Compose 2.27.2 or newer first.' >&2; exit 1; }
@@ -74,6 +81,31 @@ MEMORY="$(docker info --format '{{.MemTotal}}')" || {
   echo 'Docker is not running or is inaccessible. Start Docker and retry.' >&2; exit 1;
 }
 COMPOSE=(docker compose --project-directory "$HERE" -f "$HERE/compose.yaml")
+if [[ "$NATIVE_BUNDLE" == 1 ]]; then
+  # Keep installation defaults and user overrides in separate Compose env files.
+  # The generated file contains only Spark settings, shared by all native runs.
+  mkdir -p "$HERE/.native"
+  native_env="$(mktemp "$HERE/.native/.env.XXXXXX")"
+  trap 'rm -f "$native_env"' EXIT
+  native_settings=(
+    spark.plugins=org.apache.spark.CometPlugin
+    spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension,org.apache.comet.CometSparkSessionExtensions
+    spark.shuffle.manager=org.apache.spark.sql.comet.execution.shuffle.CometShuffleManager
+    spark.memory.offHeap.enabled=true
+    spark.comet.enabled=true
+    spark.comet.exec.enabled=true
+    spark.comet.scan.hudi.enabled=true
+    spark.comet.nativeLoadRequired=true
+    spark.comet.convert.parquet.enabled=true
+  )
+  {
+    printf 'HUDI_COMET_ARGS="'
+    printf ' --conf %s' "${native_settings[@]}"
+    printf '"\n'
+  } > "$native_env"
+  mv "$native_env" "$HERE/.native/.env"
+  COMPOSE+=(-f "$HERE/compose.native.yaml" --env-file "$HERE/.native/.env")
+fi
 if [[ -f "$HERE/.env" ]]; then
   COMPOSE+=(--env-file "$HERE/.env")
 fi
@@ -128,7 +160,7 @@ if [[ "$ACTION" == up ]]; then
   fi
   if ! "${COMPOSE[@]}" up -d --wait --wait-timeout 900 gateway; then
     "${COMPOSE[@]}" ps -a >&2
-    echo 'Installation failed. Run lakehouse.sh logs; if images are unpublished, use --build.' >&2
+    echo 'Installation failed. Run lakehouse.sh logs and verify that the selected images are available.' >&2
     exit 1
   fi
 fi

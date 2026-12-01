@@ -23,7 +23,7 @@ def main():
     from pyspark.sql import SparkSession
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['modify', 'verify'])
+    parser.add_argument('action', choices=['version', 'modify', 'verify'])
     args = parser.parse_args()
     signal.alarm(180)
     spark = SparkSession.builder.remote('sc://spark-connect:15002').getOrCreate()
@@ -33,7 +33,17 @@ def main():
 
     try:
         assert spark.table('default.trips').schema['ts'].dataType.simpleString() == 'bigint'
+        for table in ('trips', 'drivers'):
+            properties = dict(sql(f"CALL show_table_properties(table => 'default.{table}', limit => 1000)"))
+            assert properties['hoodie.table.version'] == '10', properties['hoodie.table.version']
+        if args.action == 'version':
+            print('PASS: both sample tables use version 10', flush=True)
+            return
         if args.action == 'modify':
+            # This phase runs on the native server against the original v10 data.
+            assert spark.conf.get('spark.comet.scan.hudi.enabled') == 'true'
+            plan = sql('EXPLAIN FORMATTED SELECT trip_id, fare_amount FROM default.trips')[0][0]
+            assert 'HoodieFileIndex' in plan and 'CometHudiNativeScan' not in plan, plan
             sql("UPDATE default.trips SET fare_amount = 123.45 WHERE trip_id = 'trip_0'")
             sql("DELETE FROM default.trips WHERE trip_id = 'trip_1'")
             sql('DELETE FROM default.drivers')
