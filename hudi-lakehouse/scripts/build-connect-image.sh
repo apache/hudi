@@ -15,25 +15,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Uses pinned release artifacts, independently of the Spark 3.5 writer build.
+# Build the Spark Connect image from the checkout.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REGISTRY=""
 PUSH=0
+TARGET=standard
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --registry)
       [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "--registry requires a prefix" >&2; exit 1; }
       REGISTRY="${2%/}/"; shift 2 ;;
     --push) PUSH=1; shift ;;
+    --native-bundle)
+      TARGET=native; shift ;;
     *) echo "unknown arg: $1" >&2; exit 1 ;;
   esac
 done
 if [[ "$PUSH" == 1 && -z "$REGISTRY" ]]; then
   echo "--push requires --registry" >&2; exit 1
 fi
-IMAGE="${REGISTRY}hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0"
-docker build -t "$IMAGE" "$HERE/images/spark-connect"
+IMAGE="${REGISTRY}hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT"
+if [[ "$TARGET" == native ]]; then
+  IMAGE="$IMAGE-native"
+fi
+docker build -t "$IMAGE" -f "$HERE/images/spark-connect/Dockerfile" --target "$TARGET" "$HERE/.."
 if [[ "$PUSH" == 1 ]]; then
   docker push "$IMAGE"
 fi

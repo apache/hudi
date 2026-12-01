@@ -56,6 +56,35 @@ For subsequent starts, reuse the existing images without rebuilding:
 
 Use `--build` again after changing image contents or removing the local images.
 
+## Use the native Spark bundle
+
+From the checkout, run `./hudi-lakehouse/docker/lakehouse.sh up --native-bundle`.
+This selects the prebuilt native Connect image for the server and seed client.
+The default experimental tag is `hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT-native`.
+Prepare this image using the [native image build instructions](../charts/hudi-spark-connect/README.md#experimental-native-bundle)
+or set `SPARK_CONNECT_NATIVE_IMAGE` in the installation's `.env` to an available image.
+The gateway image must also be available. On Apple silicon, if Compose tries to pull
+a locally loaded arm64 image, set `DOCKER_DEFAULT_PLATFORM=linux/arm64`.
+
+Pass the flag on each native `up`. The installer writes Comet startup options
+to `.native/.env` and loads the installation's own `.env` last. The server
+uses the shared catalog and storage settings in `conf/spark-defaults.conf`.
+Both Connect images use Hudi 1.3.0-SNAPSHOT from the same checkout. The native
+image also includes Comet 1.1.0.
+Hudi scans run on the JVM and eligible SQL operators run in Comet. Switch between
+the two images in the same Compose project to reuse its HMS and MinIO volumes.
+
+Native mode configures 1 GiB of Spark off-heap memory in addition to the
+2 GiB driver heap. Set `SPARK_NATIVE_OFFHEAP_SIZE` to change the off-heap
+budget. Allow additional Docker memory for the metastore, gateway and any
+local model. On Docker Desktop (Linux/arm64, about 10 GiB available),
+the Spark Connect container peaked at 1.37 GiB with the standard bundle and
+1.82 GiB with the native bundle during startup, sample seeding and MCP checks.
+Both runs used Spark 4.1.3, the same Hudi 1.3.0-SNAPSHOT build and fresh
+project volumes. These are per-container cgroup peaks for the sample workload.
+Allow at least the observed additional 0.45 GiB of headroom for that workload
+and measure larger queries separately.
+
 ## Query with MCP
 
 The MCP endpoint is `http://localhost:8000/mcp/` (Streamable HTTP).
@@ -295,8 +324,8 @@ docker compose -f hudi-lakehouse/docker/compose.yaml up -d --force-recreate --wa
 
 The opt-in `Hudi Lakehouse Docker live acceptance` GitHub Actions workflow builds
 the images, starts a clean installation, checks MCP, and recreates containers without
-reseeding to check persistence. It also checks repeat installation, preservation of
-user edits/deletions and empty tables across restarts, and strict demo validation
-rejecting modified data without changing it.
+reseeding to check persistence. It creates tables in standard mode, updates and
+deletes data in native mode, then switches back to standard to verify the rows
+and table versions. It also checks repeat installation and strict demo validation.
 It requires no LLM credentials. A real model chat can be tested separately through
 the UI using the sample question above.

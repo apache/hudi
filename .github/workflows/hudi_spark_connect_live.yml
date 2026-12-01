@@ -30,7 +30,7 @@ jobs:
           kind create cluster --name hudi-connect-ci --kubeconfig "$KUBECONFIG" \
             --image kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0 --wait 120s
           ./hudi-lakehouse/scripts/build-connect-image.sh
-          kind load docker-image hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0 --name hudi-connect-ci
+          kind load docker-image hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT --name hudi-connect-ci
       - name: Deploy local lakehouse
         run: ./hudi-lakehouse/local-dev/scripts/up.sh --spark-connect
       - name: Install ADBC client

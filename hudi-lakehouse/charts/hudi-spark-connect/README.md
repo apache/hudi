@@ -18,7 +18,7 @@ limitations under the License.
 
 # Hudi Spark Connect endpoint
 
-Deploys Spark Connect 4.1.3 with Hudi 1.2.0, Scala 2.13, and Java 17.
+Deploys Spark Connect 4.1.3 with Hudi 1.3.0-SNAPSHOT, Scala 2.13, and Java 17.
 Tables use an external Hive Metastore and S3-compatible storage.
 See the [Dockerfile](../../images/spark-connect/Dockerfile) for dependency versions.
 The delivery scope is interactive SQL reads and writes, not general Spark job
@@ -100,6 +100,51 @@ any client that can connect can read and write using the server's storage creden
 In Kubernetes executor mode, this trust also extends to the driver's ServiceAccount
 permissions, including creating executor pods through the Kubernetes API.
 
+## Experimental native bundle
+
+Build both images from the same checkout. Docker compiles the standard and
+native Spark 4.1 bundles in one Maven reactor and caches that stage for the
+second image. Each image contains one Hudi bundle. Both use Hudi 1.3.0-SNAPSHOT,
+Spark 4.1.3, Scala 2.13 and Java 17.
+
+```bash
+./hudi-lakehouse/scripts/build-connect-image.sh
+./hudi-lakehouse/scripts/build-connect-image.sh --native-bundle
+```
+
+Set `bundle: native` and make the image available to the cluster. The chart
+uses the tag `4.1.3-hudi1.3.0-SNAPSHOT-native` by default. Override `image.nativeTag`
+when using another prebuilt native image. The same image is used for
+executors unless explicitly overridden. The chart enables Comet and reserves
+`native.offHeapSize` (default `1g`); size the container and executor memory
+for heap, off-heap and other native memory. The existing local-dev memory limits
+were set for the standard image and have not been sized for native workloads.
+
+The current bundle reads Hudi through the JVM reader and can accelerate
+supported operators above that scan. Unsupported operators fall back to Spark.
+Check the query plan for Comet operators; correct rows alone do not establish
+that native execution occurred. Native Hudi scan is not included in this build.
+See `packaging/hudi-spark-native-bundle/README.md` for runtime and fallback details.
+
+To compare two disposable Connect servers built from the **same Hudi version**,
+run the following from a Python environment with the matching `pyspark-client`
+and its Connect dependencies. Each root must be writable by the corresponding
+server; a `file:///tmp` root is suitable only for a local-mode server. The probe
+disables adaptive execution in its own sessions for the plan check.
+
+```bash
+python hudi-lakehouse/scripts/validate-native-connect.py \
+  --standard sc://standard-host:15002 --native sc://native-host:15002 \
+  --standard-root file:///tmp --native-root file:///tmp
+```
+
+The script writes isolated COW and MOR tables, updates MOR rows, and compares every
+selected row and a join/aggregate result. For both table types, the native plan
+must contain `CometSortMergeJoin` and `CometHashAggregate`. The standard plan
+fails validation if either operator appears. The script prints a unique run ID and leaves its
+test tables under the supplied roots for inspection and manual cleanup. Use
+disposable storage; this is not an installation, compatibility or benchmark test.
+
 ## Hudi writer defaults and table services
 
 The generic chart does not pin a table version. The local-dev values set:
@@ -111,8 +156,8 @@ hudi:
     hoodie.write.auto.upgrade: "false"
 ```
 
-This keeps new tables compatible with the local-dev Trino reader. Hudi 1.2.0
-otherwise defaults to table version 9. These are defaults, not enforcement:
+This keeps new tables compatible with the local-dev Trino reader. Hudi 1.3.0-SNAPSHOT
+otherwise defaults to table version 10. These are defaults, not enforcement:
 explicit session/table settings can override them. Changing them does not downgrade
 existing tables. Verify the versions supported by every reader before changing the pin.
 The smoke test deliberately does not repeat the pin in `CREATE TABLE`.
@@ -149,8 +194,8 @@ changing such values. This differs from Spark's Java-properties escaping.
 
 The endpoint does not schedule separate table-service jobs. Services enabled on a
 SQL writer run according to Hudi's configuration in the shared Spark application.
-In Hudi 1.2.0 inline compaction and inline clustering default to **off**; automatic
-cleaning is enabled by default. Enabling inline compaction/clustering adds work to
+By default, Hudi disables inline compaction and inline clustering and enables
+automatic cleaning. Enabling inline compaction/clustering adds work to
 the write path and can affect interactive-query latency. For example, a MoR writer
 can set `hoodie.compact.inline=true` and `hoodie.compact.inline.max.delta.commits=2`.
 For externally managed compaction/clustering, the operator must arrange both

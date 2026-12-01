@@ -51,7 +51,7 @@ spec:
         fsGroup: 185
       containers:
         - name: spark-connect
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "hudi-spark-connect.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- if hasPrefix "k8s://" (include "hudi-spark-connect.master" .) }}
           # In client mode executors connect directly to this driver pod.

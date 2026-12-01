@@ -18,7 +18,9 @@
 services:
   spark-connect:
     build:
-      context: ../images/spark-connect
+      context: ../..
+      dockerfile: hudi-lakehouse/images/spark-connect/Dockerfile
+      target: standard
   gateway:
     build:
       context: ../../hudi-agent-gateway

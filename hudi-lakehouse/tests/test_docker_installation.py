@@ -75,7 +75,8 @@ class ComposeContractTest(unittest.TestCase):
             repo = re.search(r'^  repository: (.+)$', values, re.M)[1]
             tag = re.search(r'^  tag: "(.+)"$', values, re.M)[1]
             self.assertEqual(services[service]['image'], f'{repo}:{tag}')
-            self.assertTrue((Path(services[service]['build']['context']) / 'Dockerfile').is_file())
+            build = services[service]['build']
+            self.assertTrue((Path(build['context']) / build.get('dockerfile', 'Dockerfile')).is_file())
 
     def test_persistent_hms_and_storage(self):
         services = self.config()
@@ -123,6 +124,11 @@ if 'config' in args and '--environment' in args:
             stream.write(json.dumps(['resolved-config', resolved['name'],
                 gateway['ports'][0]['published'],
                 gateway['environment']['GATEWAY_LLM_PROVIDER']]) + '\\n')
+        if any(a.endswith('/compose.native.yaml') for a in args):
+            server = resolved['services']['spark-connect']
+            with open(os.environ['CALLS'], 'a') as stream:
+                stream.write(json.dumps(['native-config', server['image'],
+                    resolved['services']['seed']['image'], server['command']]) + '\\n')
         sys.exit(subprocess.run([os.environ['REAL_DOCKER'], *args]).returncode)
     for key in ('GATEWAY_LLM_PROVIDER', 'GATEWAY_LLM_MODEL'):
         if key in os.environ: print(key + '=' + os.environ[key])
@@ -165,6 +171,25 @@ if 'port' in args:
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn('Usage: lakehouse.sh', result.stderr)
                 self.assertEqual(calls, [])
+
+    def test_native_bundle_selects_prebuilt_image(self):
+        image = 'my-registry/connect:test-native'
+        result, calls = self.run_installer(['up', '--native-bundle'],
+                                           env_file=f'SPARK_CONNECT_NATIVE_IMAGE={image}\nSPARK_NATIVE_OFFHEAP_SIZE=512m\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        up = next(call for call in calls if 'up' in call)
+        self.assertTrue(any(arg.endswith('/compose.native.yaml') for arg in up))
+        self.assertTrue(any(arg.endswith('/.native/.env') for arg in up))
+        self.assertFalse(any('build' in call for call in calls))
+        if shutil.which('docker'):
+            _, server, seed, command = next(call for call in calls if call[0] == 'native-config')
+            self.assertEqual((server, seed), (image, image))
+            self.assertIn('spark.memory.offHeap.size=512m', command)
+            self.assertIn('spark.plugins=org.apache.spark.CometPlugin', command)
+        for args in (['up', '--native-bundle', '--build'], ['down', '--native-bundle']):
+            result, calls = self.run_installer(args)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(calls, [])
 
     def test_compose_version_gate(self):
         for version, supported in (

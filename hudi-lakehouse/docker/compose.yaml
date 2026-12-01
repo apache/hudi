@@ -80,7 +80,7 @@ services:
   # Executes SQL with an HMS-backed HoodieCatalog and reads/writes Hudi data in
   # MinIO. Runs local[2]; external Connect clients use localhost:15002 by default.
   spark-connect:
-    image: ${SPARK_CONNECT_IMAGE:-hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0}
+    image: ${SPARK_CONNECT_IMAGE:-hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT}
     depends_on:
       hive-metastore:
         condition: service_healthy
@@ -104,7 +104,7 @@ services:
   # One-shot Python Connect client: create and verify missing demo tables, leaving
   # existing tables untouched. Reuses the Spark image without another Spark server.
   seed:
-    image: ${SPARK_CONNECT_IMAGE:-hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0}
+    image: ${SPARK_CONNECT_IMAGE:-hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT}
     init: true # Keep Python out of PID 1 so its SIGALRM timeout can terminate it.
     depends_on:
       spark-connect:
