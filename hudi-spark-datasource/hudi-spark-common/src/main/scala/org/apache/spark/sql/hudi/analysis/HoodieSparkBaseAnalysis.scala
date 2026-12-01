@@ -22,7 +22,7 @@ import org.apache.hudi.storage.StoragePath
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.BaseHoodieCatalystPlanUtils.MatchResolvedTable
-import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, NamedRelation, RelationTimeTravel, ResolvedFieldName, UnresolvedAttribute, UnresolvedFieldName, UnresolvedPartitionSpec, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{DeduplicateRelations, EliminateSubqueryAliases, NamedRelation, RelationTimeTravel, ResolvedFieldName, UnresolvedAttribute, UnresolvedFieldName, UnresolvedPartitionSpec, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer.resolveExpressionByPlanChildren
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, GetStructField, SubqueryExpression}
@@ -190,7 +190,10 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
       }
 
       val sourceTable = if (sourceTableO.resolved) sourceTableO else analyzer.execute(sourceTableO)
-      val m = mO.asInstanceOf[MergeIntoTable].copy(targetTable = targetTable, sourceTable = sourceTable)
+      // Resolved apart, a source reading the target table shares its attributes, so `t.id = s.id`
+      // would compare the target with itself: give the source its own, as Spark does.
+      val m = DeduplicateRelations(mO.asInstanceOf[MergeIntoTable].copy(targetTable = targetTable, sourceTable = sourceTable))
+        .asInstanceOf[MergeIntoTable]
       // END: custom Hudi change
       // If the source table still has unresolved references (e.g. a non-existent
       // column in the source query, or a missing source table), return the
@@ -260,13 +263,19 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
             case o => o
           }
           val updateAssignments = newMatchedActions.flatMap(catalystPlanUtils.unapplyUpdateAction(_).map(_._2).getOrElse(Nil))
-          // In a MERGE INTO of a table into itself, the source and the target share attributes here, so the source
-          // fields of a nested assignment cannot be told apart from the target fields once Spark 4.1 and later
-          // deduplicate the source without remapping the resolved expressions
-          if (targetTable.outputSet.intersect(sourceTable.outputSet).nonEmpty) {
+          // A source column already resolved when the merge comes in, as `Dataset.mergeInto` of a table into itself
+          // passes it, has an attribute of the target, which Spark 4.1 and later keep through the deduplication
+          // above, so it reads the target: the source fields of a nested assignment cannot be told apart from the
+          // target fields
+          if (targetTable.outputSet.intersect(sourceTable.outputSet).nonEmpty && mO.expressions.exists(_.exists {
+            case a: Attribute => a.resolved && targetTable.outputSet.contains(a)
+            case _ => false
+          })) {
             updateAssignments.find(!_.key.isInstanceOf[Attribute]).foreach { a =>
               throw new HoodieAnalysisException(
-                s"Only assignments of the form `t.field = ...` are supported at the moment (provided: `${a.sql}`)")
+                s"Nested field assignment `${a.sql}` is not supported in a MERGE INTO of a table into itself whose " +
+                  "source columns are resolved through the Dataset (e.g. `src(\"v\")`), as they read the target table. " +
+                  "Name the source columns through the source alias instead (e.g. `expr(\"src.v\")`)")
             }
           }
           validateNestedFieldAssignments(m.targetTable.output, updateAssignments)

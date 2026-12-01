@@ -28,11 +28,13 @@ import org.apache.hudi.config.HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATE
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{Column, DataFrame, Row}
+import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.getLastCommitMetadata
 import org.slf4j.LoggerFactory
 
+import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.atomic.AtomicLong
 
 class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
@@ -2381,30 +2383,112 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     }
   }
 
-  test("Test MergeInto Of A Table Without A Record Key Into Itself Does Not Support Nested Field Assignments") {
+  test("Test MergeInto Of A Table Into Itself With Nested Field Assignments") {
     withTempDir { tmp =>
-      val tableName = generateTableName
-      spark.sql(
-        s"""
-           |create table $tableName (
-           |  id int,
-           |  v int,
-           |  s struct<c1:int, c2:int>
-           |) using hudi
-           | location '${tmp.getCanonicalPath}/$tableName'
-           | tblproperties (type = 'cow')
-         """.stripMargin)
-      spark.sql(s"insert into $tableName select 1, 10, named_struct('c1', 1, 'c2', 2)")
+      Seq(("cow", ""), ("cow", "primaryKey = 'id',"), ("mor", "primaryKey = 'id',")).foreach { case (tableType, keyProp) =>
+        def createTable(): String = {
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  v int,
+               |  s struct<c1:int, c2:int>,
+               |  a array<struct<c1:int, c2:int>>,
+               |  m map<string, string>
+               |) using hudi
+               | location '${tmp.getCanonicalPath}/$tableName'
+               | tblproperties ($keyProp type = '$tableType')
+             """.stripMargin)
+          spark.sql(
+            s"""
+               |insert into $tableName
+               |select id, id * 10, named_struct('c1', id, 'c2', id * 2), array(named_struct('c1', id, 'c2', id)), map('k', 'v')
+               |from (select explode(array(1, 2, 3)) as id)
+             """.stripMargin)
+          tableName
+        }
 
-      // A nested assignment of a MERGE INTO of a table into itself is not aligned, so the command still refuses it
-      Seq(
-        s"merge into $tableName using $tableName as src on $tableName.id = src.id " +
-          s"when matched then update set $tableName.s.c1 = src.v",
-        s"merge into $tableName t using (select * from $tableName) src on t.id = src.id " +
-          "when matched then update set t.s.c1 = src.v + 1").foreach { statement =>
-        checkExceptionContain(statement)("Only assignments of the form `t.field = ...` are supported")
+        // Each source row must update only the target row it matches, so a filtered source changes only row 2
+        val allRowsUpdated = Seq(Seq(1, 10, Row(110, 2)), Seq(2, 20, Row(120, 4)), Seq(3, 30, Row(130, 6)))
+        Seq(
+          (t: String) => (s"merge into $t t using $t src on t.id = src.id", "t", allRowsUpdated),
+          (t: String) => (s"merge into $t using $t as src on $t.id = src.id", t, allRowsUpdated),
+          (t: String) => (s"merge into $t t using (select * from $t where id = 2) src on t.id = src.id", "t",
+            Seq(Seq(1, 10, Row(1, 2)), Seq(2, 20, Row(120, 4)), Seq(3, 30, Row(3, 6))))
+        ).foreach { statementAndExpected =>
+          val tableName = createTable()
+          val (merge, target, expected) = statementAndExpected(tableName)
+          val statement = s"$merge when matched then update set $target.s.c1 = src.v + 100"
+          withClue(s"$tableType $keyProp $statement") {
+            if (!gteqSpark3_5) {
+              checkExceptionContain(statement)("Assigning a nested field is not supported on Spark")
+            } else {
+              spark.sql(statement)
+              checkAnswer(s"select id, v, s from $tableName")(expected: _*)
+            }
+          }
+        }
+
+        // a nested assignment needs Spark 3.5
+        if (gteqSpark3_5) {
+          val tableName = createTable()
+          Seq("t.a.c1 = src.v", "t.m.key = 'new_key'").foreach { assignment =>
+            checkExceptionContain(s"merge into $tableName t using $tableName src on t.id = src.id " +
+              s"when matched then update set $assignment")("Updating nested fields is only supported for StructType")
+          }
+          checkAnswer(s"select id, v, s from $tableName")(
+            Seq(1, 10, Row(1, 2)), Seq(2, 20, Row(2, 4)), Seq(3, 30, Row(3, 6)))
+        }
       }
-      checkAnswer(s"select id, v, s from $tableName")(Seq(1, 10, Row(1, 2)))
+    }
+  }
+
+  test("Test DataFrame MergeInto Of A Table Into Itself With A Nested Field Assignment") {
+    // Dataset.mergeInto is a Spark 4.0 API, so it is called by reflection: this suite also builds against Spark 3
+    def merge(source: DataFrame, table: String, condition: Column, assignments: Map[String, Column]): Unit = {
+      def call(target: AnyRef, method: String, args: AnyRef*): AnyRef =
+        try {
+          target.getClass.getMethods.find(m => m.getName == method && m.getParameterCount == args.length).get
+            .invoke(target, args: _*)
+        } catch {
+          case e: InvocationTargetException => throw e.getCause
+        }
+      call(call(call(call(source, "mergeInto", table, condition), "whenMatched"), "update", assignments), "merge")
+    }
+
+    if (HoodieSparkUtils.gteqSpark4_0) {
+      withTempDir { tmp =>
+        def createTable(): String = {
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               |create table $tableName (id int, v int, s struct<c1:int, c2:int>) using hudi
+               | location '${tmp.getCanonicalPath}/$tableName'
+               | tblproperties (type = 'cow')
+             """.stripMargin)
+          spark.sql(s"insert into $tableName select id, id * 10, named_struct('c1', id, 'c2', id * 2) " +
+            "from (select explode(array(1, 2, 3)) as id)")
+          tableName
+        }
+
+        // A source column resolved before the merge has an attribute of the target, which Spark 4.1 and later keep
+        // through the deduplication of the source, so the nested assignment is refused rather than updating every row
+        val refused = createTable()
+        val resolvedSource = spark.table(refused).filter("id = 2").as("src")
+        val e = intercept[Exception](merge(resolvedSource, refused, col(s"$refused.id") === resolvedSource("id"),
+          Map(s"$refused.s.c1" -> (resolvedSource("v") + 100))))
+        assert(e.getMessage.contains("Name the source columns through the source alias instead"), e.getMessage)
+        checkAnswer(s"select id, v, s from $refused")(
+          Seq(1, 10, Row(1, 2)), Seq(2, 20, Row(2, 4)), Seq(3, 30, Row(3, 6)))
+
+        // Columns named through the alias of the source resolve against the source, so only the matched row changes
+        val updated = createTable()
+        merge(spark.table(updated).filter("id = 2").as("src"), updated, expr(s"$updated.id = src.id"),
+          Map(s"$updated.s.c1" -> expr("src.v + 100")))
+        checkAnswer(s"select id, v, s from $updated")(
+          Seq(1, 10, Row(1, 2)), Seq(2, 20, Row(120, 4)), Seq(3, 30, Row(3, 6)))
+      }
     }
   }
 
@@ -3336,5 +3420,76 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
         checkAnswer(s"select id, v from $tableName order by id")(Seq(1, 11), Seq(2, 20))
       }
     }
+  }
+
+  Seq(("cow", true), ("cow", false), ("mor", true), ("mor", false)).foreach {
+    case (tableType, keyed) =>
+      test(s"Test MergeInto with the target table as source on $tableType table with record key $keyed") {
+        withTempDir { tmp =>
+          Seq(false, true).foreach { cached =>
+            val tableName = generateTableName
+            val keyProp = if (keyed) ", primaryKey = 'id'" else ""
+            spark.sql(
+              s"""
+                 | create table $tableName (id int, v string) using hudi
+                 | tblproperties (type = '$tableType' $keyProp)
+                 | location '${tmp.getCanonicalPath}/$tableName'
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 'v1'), (2, 'v2')")
+            if (cached) {
+              spark.sql(s"cache table $tableName")
+            }
+            spark.sql(
+              s"""
+                 | merge into $tableName t
+                 | using $tableName s
+                 | on t.id = s.id
+                 | when matched and s.id = 1 then update set id = s.id, v = 'x'
+                 | when not matched then insert *
+               """.stripMargin)
+            checkAnswer(s"select id, v from $tableName order by id")(Seq(1, "x"), Seq(2, "v2"))
+            if (cached) {
+              spark.sql(s"uncache table $tableName")
+            }
+          }
+        }
+      }
+
+      test(s"Test MergeInto with a filtered or shifted read of the target table as source on $tableType table"
+        + s" with record key $keyed") {
+        withTempDir { tmp =>
+          type Case = (String => String, Seq[Seq[Any]])
+          val cases = Seq[Case](
+            (t => s"(select * from $t where id = 2) s on t.id = s.id when matched then update set v = s.v + 100",
+              Seq(Seq(1, 10), Seq(2, 120), Seq(3, 30))),
+            (t => s"(select id + 1 as id, v from $t where id < 3) s on t.id = s.id when matched then update set v = s.v",
+              Seq(Seq(1, 10), Seq(2, 10), Seq(3, 20))),
+            (t => s"(select id + 1 as id, v from $t where id = 3) s on t.id = s.id when not matched then insert *",
+              Seq(Seq(1, 10), Seq(2, 20), Seq(3, 30), Seq(4, 30)))) ++
+            // Only a table without a record key takes an expression of the source in the ON condition
+            (if (keyed) {
+              Nil
+            } else {
+              Seq[Case](
+                (t => s"(select * from $t where id < 3) s on t.id = s.id + 1 when matched then update set v = s.v",
+                  Seq(Seq(1, 10), Seq(2, 10), Seq(3, 20))))
+            })
+          cases.foreach { case (sourceAndClauses, expected) =>
+            val tableName = generateTableName
+            val keyProp = if (keyed) ", primaryKey = 'id'" else ""
+            spark.sql(
+              s"""
+                 | create table $tableName (id int, v int) using hudi
+                 | tblproperties (type = '$tableType' $keyProp)
+                 | location '${tmp.getCanonicalPath}/$tableName'
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 10), (2, 20), (3, 30)")
+            withClue(sourceAndClauses("target")) {
+              spark.sql(s"merge into $tableName t using ${sourceAndClauses(tableName)}")
+              checkAnswer(s"select id, v from $tableName")(expected: _*)
+            }
+          }
+        }
+      }
   }
 }
