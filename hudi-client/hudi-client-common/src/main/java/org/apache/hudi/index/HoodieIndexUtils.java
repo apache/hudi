@@ -27,6 +27,7 @@ import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
@@ -728,9 +729,11 @@ public class HoodieIndexUtils {
           r -> Pair.of(Pair.of(r.getRecordKey(), r.getPartitionPath()), r.getCurrentLocation().getFileId()),
           updatedConfig.getGlobalIndexReconcileParallelism());
     }
-    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().get(0).getRecordKey(), r))
-        .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)))
-        .values().flatMap(entry -> {
+    HoodiePairData<String, Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> incomingAndExistingRecords =
+        untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().get(0).getRecordKey(), r))
+            .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)));
+    SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting =
+        entry -> {
           List<HoodieRecord<R>> incomingRecords = entry.getLeft().getLeft();
           HoodieRecord<R> incoming = incomingRecords.get(0);
           Option<HoodieRecord<R>> existingOpt = entry.getRight();
@@ -765,10 +768,41 @@ public class HoodieIndexUtils {
             return Arrays.asList(tagRecord(deleteRecord, existing.getCurrentLocation()), merged).iterator();
           } else {
             // merged record has a different partition path but shouldUpdatePartitionPath is false, treat as an update to the existing location
-            return Collections.singletonList(merged.newInstance(existing.getKey())).iterator();
+            return Collections.singletonList(tagRecord(merged.newInstance(existing.getKey()), existing.getCurrentLocation())).iterator();
           }
-        });
+        };
+    HoodieData<HoodieRecord<R>> taggedUpdatingRecords = failOnMultipleMatches
+        ? incomingAndExistingRecords.groupByKey().values().flatMap(entries -> keepOneInsertPerKey(entries, mergeWithExisting))
+        : incomingAndExistingRecords.values().flatMap(mergeWithExisting);
     return taggedUpdatingRecords.union(taggedNewRecords);
+  }
+
+  /**
+   * Merges the incoming record of a key with each existing record of the key, and keeps one of the inserts that the
+   * existing records give. A key live in more than one file group gives an existing record per file group, and moved
+   * to another partition, the incoming record merged with each of them gives an insert, which the check after tagging
+   * would take for more than one incoming record. The incoming records of a key with no existing record are all kept,
+   * for the check after tagging to combine them.
+   */
+  private static <R> Iterator<HoodieRecord<R>> keepOneInsertPerKey(
+      Iterable<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> entries,
+      SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting)
+      throws Exception {
+    List<HoodieRecord<R>> records = new ArrayList<>();
+    boolean insertKept = false;
+    for (Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>> entry : entries) {
+      Iterator<HoodieRecord<R>> merged = mergeWithExisting.apply(entry);
+      while (merged.hasNext()) {
+        HoodieRecord<R> record = merged.next();
+        if (!entry.getRight().isPresent() || record.isCurrentLocationKnown()) {
+          records.add(record);
+        } else if (!insertKept) {
+          records.add(record);
+          insertKept = true;
+        }
+      }
+    }
+    return records.iterator();
   }
 
   /**

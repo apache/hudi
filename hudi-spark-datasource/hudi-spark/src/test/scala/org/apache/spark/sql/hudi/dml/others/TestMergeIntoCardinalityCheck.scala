@@ -231,6 +231,49 @@ class TestMergeIntoCardinalityCheck extends HoodieSparkSqlTestBase {
     }
   }
 
+  // (table type, whether the index updates the partition of a record)
+  Seq(("cow", true), ("mor", true), ("cow", false), ("mor", false)).foreach { case (tableType, updatePartitionPath) =>
+    test(s"Test MERGE INTO with one source row for a key live in two partitions ($tableType, "
+      + s"update partition path $updatePartitionPath)") {
+      // Without the partition update, the statement with the check off updates each copy in place as well
+      (if (updatePartitionPath) Seq("true") else Seq("true", "false")).foreach { check =>
+        withTempDir { tmp =>
+          val tableName = generateTableName
+          withSQLConf("hoodie.index.type" -> "GLOBAL_SIMPLE", "hoodie.parquet.small.file.limit" -> "0",
+            "hoodie.simple.index.update.partition.path" -> updatePartitionPath.toString,
+            MERGE_INTO_CARDINALITY_CHECK.key -> check) {
+            spark.sql(
+              s"""
+                 |create table $tableName (
+                 |  id int,
+                 |  name string,
+                 |  ts int,
+                 |  dt string
+                 |) using hudi
+                 | partitioned by (dt)
+                 | location '${tmp.getCanonicalPath}/$tableName'
+                 | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 'a1', 1, 'p1'), (2, 'a2', 1, 'p1')")
+            // An insert does not look up the key, so id 1 is live in both partitions
+            spark.sql(s"insert into $tableName values (1, 'b1', 2, 'p2')")
+            // The source row matches both target rows of id 1 and moves them to another partition
+            spark.sql(
+              s"""
+                 |merge into $tableName t
+                 |using (select 1 as id, 'm3' as name, 5 as ts, 'p3' as dt) s on t.id = s.id
+                 |when matched then update set *
+                 |when not matched then insert *
+               """.stripMargin)
+            val idOneRows = if (updatePartitionPath) Seq(Seq(1, "m3", 5, "p3")) else Seq(Seq(1, "m3", 5, "p1"), Seq(1, "m3", 5, "p2"))
+            checkAnswer(s"select id, name, ts, dt from $tableName order by id, dt")(
+              idOneRows ++ Seq(Seq(2, "a2", 1, "p1")): _*)
+          }
+        }
+      }
+    }
+  }
+
   // The table format as configured: unset, or a name the table loads as the native format
   Seq(None, Some("NATIVE")).foreach { tableFormat =>
     test(s"Test MERGE INTO cardinality check default on a native table (table format ${tableFormat.getOrElse("unset")})") {
