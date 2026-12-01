@@ -17,16 +17,16 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
+import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieSchemaConversionUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.cdc.{CDCFileGroupIterator, HoodieCDCFileGroupSplit, HoodieCDCFileIndex}
 import org.apache.hudi.common.config.{HoodieReaderConfig, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.HoodieRecord
+import org.apache.hudi.common.model.{FileSlice, HoodieRecord}
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.common.table.ParquetTableSchemaResolver
 import org.apache.hudi.common.table.log.InstantRange
-import org.apache.hudi.common.table.read.{HoodieFileGroupReader, HoodieRecordReader, TableState}
+import org.apache.hudi.common.table.read.{BatchSupport, HoodieFileGroupReader, HoodieRecordReader, TableState}
 import org.apache.hudi.common.table.read.lsm.{HoodieLsmFileGroupReader, LsmReaderUtils}
 import org.apache.hudi.common.util.{ConfigUtils, Option => HOption}
 import org.apache.hudi.common.util.collection.{ClosableIterator, CloseableFilterIterator}
@@ -34,6 +34,7 @@ import org.apache.hudi.data.CloseableIteratorListener
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.io.storage.HoodieSparkParquetReader.ENABLE_LOGICAL_TIMESTAMP_REPAIR
 import org.apache.hudi.io.storage.VectorConversionUtils
+import org.apache.hudi.sql.vectorized.RowBatchWriter
 import org.apache.hudi.storage.StorageConfiguration
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration
 
@@ -56,7 +57,7 @@ import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.function.{Predicate => JPredicate}
 
-import scala.collection.JavaConverters.mapAsJavaMapConverter
+import scala.collection.JavaConverters.{mapAsJavaMapConverter, seqAsJavaListConverter}
 import scala.reflect.ClassTag
 
 /**
@@ -152,95 +153,15 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
         val fileGroupName = FSUtils.getFileIdFromFilePath(sparkAdapter
           .getSparkPartitionedFileUtils.getPathFromPartitionedFile(file))
         fileSliceMapping.getSlice(fileGroupName) match {
-          case Some(fileSlice) if !state.isCount && (state.requiredSchema.nonEmpty || fileSlice.getLogFiles.findAny().isPresent) =>
-            val tableConfig = state.tableState.getTableConfig
-            // For an incremental read of a MOR file group that needs merging, the commit-time filter in
-            // requiredFilters must not be pushed into the file reads: it would drop the base-file row of a
-            // record whose latest version is outside the window before the merge, which breaks partial
-            // updates (unchanged columns come from the base file) and event-time ordering. The full file
-            // group is merged with inputs bounded to the window end, and the merged rows are then filtered
-            // by commit time.
-            val windowCommitTimes =
-              if (state.isIncremental && fileSlice.getLogFiles.findAny().isPresent) {
-                incrementalWindowCommitTimes(state.requiredFilters)
-              } else {
-                Set.empty[String]
-              }
-            val postMergeCommitTimeFilter =
-              if (windowCommitTimes.isEmpty) {
-                None
-              } else {
-                state.projectionInputSchema.getFieldIndex(HoodieRecord.COMMIT_TIME_METADATA_FIELD)
-                  .map(idx => commitTimeRowFilter(idx, windowCommitTimes))
-              }
-            val (readFilters, instantRangeOpt) =
-              if (postMergeCommitTimeFilter.isDefined) {
-                (Seq.empty[Filter], HOption.of(InstantRange.builder()
-                  .rangeType(InstantRange.RangeType.CLOSED_CLOSED).nullableBoundary(true)
-                  .endInstant(windowCommitTimes.max).build()))
-              } else {
-                (state.requiredFilters, state.instantRangeOpt)
-              }
-            // requiredFilters preserve Spark's row-level filtering semantics, while instantRangeOpt
-            // keeps out-of-range records from participating in the file-group merge itself.
-            val readerContext = new SparkFileFormatInternalRowReaderContext(
-              fileGroupBaseFileReader.value, state.filters, readFilters, conf, tableConfig,
-              sparkRequiredSchema = Some(state.requiredSchema), instantRangeOpt = instantRangeOpt)
-            readerContext.enableLogicalTimestampFieldRepair(conf.getBoolean(ENABLE_LOGICAL_TIMESTAMP_REPAIR, true))
-            // The merger factory writes the payload class into the props it is given, so each file gets its own copy
-            val props = TypedProperties.copy(state.readerProps)
-            val baseFileLength = if (fileSlice.getBaseFile.isPresent) {
-              fileSlice.getBaseFile.get.getFileSize
+          case Some(fileSlice) if scanReturnsBatch(state) =>
+            if (fileSlice.getLogFiles.findAny().isPresent) {
+              readFileSliceBatches(file, fileSlice, fileSliceMapping, state, conf)
             } else {
-              0
+              readBaseFile(file, state, conf)
             }
-            val reader: HoodieRecordReader[InternalRow] =
-              if (LsmReaderUtils.shouldUseLsmReader(
-                tableConfig,
-                ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true))) {
-                HoodieLsmFileGroupReader.builder[InternalRow]()
-                  .withReaderContext(readerContext)
-                  .withTableState(state.tableState)
-                  .withLatestCommitTime(state.queryTimestamp)
-                  .withBaseFileOption(fileSlice.getBaseFile)
-                  .withLogFiles(fileSlice.getLogFiles)
-                  .withPartitionPath(fileSlice.getPartitionPath)
-                  .withDataSchema(state.dataSchema)
-                  .withRequestedSchema(state.requestedSchema)
-                  .withInternalSchemaOpt(state.internalSchemaOpt)
-                  .withProps(props)
-                  .withStart(file.start)
-                  .withLength(baseFileLength)
-                  .build()
-              } else {
-                HoodieFileGroupReader.builder[InternalRow]()
-                  .withReaderContext(readerContext)
-                  .withTableState(state.tableState)
-                  .withLatestCommitTime(state.queryTimestamp)
-                  .withBaseFileOption(fileSlice.getBaseFile)
-                  .withLogFiles(fileSlice.getLogFiles)
-                  .withPartitionPath(fileSlice.getPartitionPath)
-                  .withDataSchema(state.dataSchema)
-                  .withRequestedSchema(state.requestedSchema)
-                  .withInternalSchemaOpt(state.internalSchemaOpt)
-                  .withProps(props)
-                  .withStart(file.start)
-                  .withLength(baseFileLength)
-                  .withShouldUseRecordPosition(state.shouldUseRecordPosition)
-                  .build()
-              }
-            // Append partition values to rows and project to output schema
-            val mergedIter: ClosableIterator[InternalRow] = postMergeCommitTimeFilter match {
-              case Some(predicate) => new CloseableFilterIterator[InternalRow](reader.getClosableIterator, predicate)
-              case None => reader.getClosableIterator
-            }
-            appendPartitionAndProject(
-              mergedIter,
-              state.projectionInputSchema,
-              state.remainingPartitionSchema,
-              state.outputSchema,
-              fileSliceMapping.getPartitionValues,
-              state.fixedPartitionIndexes)
+
+          case Some(fileSlice) if !state.isCount && (state.requiredSchema.nonEmpty || fileSlice.getLogFiles.findAny().isPresent) =>
+            readFileSliceRows(file, fileSlice, fileSliceMapping, state, conf)
 
           case _ =>
             readBaseFile(file, state, conf)
@@ -262,6 +183,167 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
         readBaseFile(file, state, conf)
     }
     CloseableIteratorListener.addListener(iter)
+  }
+
+  private def scanReturnsBatch(state: HoodieFileGroupReadState): Boolean =
+    state.readerProps.getBoolean(SCAN_RETURNS_BATCH_KEY, false)
+
+  private def newReaderContext(state: HoodieFileGroupReadState,
+                               conf: StorageConfiguration[Configuration],
+                               requiredFilters: Seq[Filter],
+                               instantRangeOpt: HOption[InstantRange]): SparkFileFormatInternalRowReaderContext = {
+    // requiredFilters preserve Spark's row-level filtering semantics, while instantRangeOpt
+    // keeps out-of-range records from participating in the file-group merge itself.
+    val readerContext = new SparkFileFormatInternalRowReaderContext(
+      fileGroupBaseFileReader.value, state.filters, requiredFilters, conf, state.tableState.getTableConfig,
+      sparkRequiredSchema = Some(state.requiredSchema), instantRangeOpt = instantRangeOpt)
+    readerContext.enableLogicalTimestampFieldRepair(conf.getBoolean(ENABLE_LOGICAL_TIMESTAMP_REPAIR, true))
+    readerContext
+  }
+
+  /**
+   * Merges a file slice row by row and returns rows in the scan's output schema.
+   */
+  private def readFileSliceRows(file: PartitionedFile,
+                                fileSlice: FileSlice,
+                                fileSliceMapping: HoodiePartitionFileSliceMapping,
+                                state: HoodieFileGroupReadState,
+                                conf: StorageConfiguration[Configuration]): Iterator[InternalRow] = {
+    val tableConfig = state.tableState.getTableConfig
+    // For an incremental read of a MOR file group that needs merging, the commit-time filter in
+    // requiredFilters must not be pushed into the file reads: it would drop the base-file row of a
+    // record whose latest version is outside the window before the merge, which breaks partial
+    // updates (unchanged columns come from the base file) and event-time ordering. The full file
+    // group is merged with inputs bounded to the window end, and the merged rows are then filtered
+    // by commit time.
+    val windowCommitTimes =
+      if (state.isIncremental && fileSlice.getLogFiles.findAny().isPresent) {
+        incrementalWindowCommitTimes(state.requiredFilters)
+      } else {
+        Set.empty[String]
+      }
+    val postMergeCommitTimeFilter =
+      if (windowCommitTimes.isEmpty) {
+        None
+      } else {
+        state.projectionInputSchema.getFieldIndex(HoodieRecord.COMMIT_TIME_METADATA_FIELD)
+          .map(idx => commitTimeRowFilter(idx, windowCommitTimes))
+      }
+    val (readFilters, instantRangeOpt) =
+      if (postMergeCommitTimeFilter.isDefined) {
+        (Seq.empty[Filter], HOption.of(InstantRange.builder()
+          .rangeType(InstantRange.RangeType.CLOSED_CLOSED).nullableBoundary(true)
+          .endInstant(windowCommitTimes.max).build()))
+      } else {
+        (state.requiredFilters, state.instantRangeOpt)
+      }
+    val readerContext = newReaderContext(state, conf, readFilters, instantRangeOpt)
+    // The merger factory writes the payload class into the props it is given, so each file gets its own copy
+    val props = TypedProperties.copy(state.readerProps)
+    val baseFileLength = if (fileSlice.getBaseFile.isPresent) {
+      fileSlice.getBaseFile.get.getFileSize
+    } else {
+      0
+    }
+    val reader: HoodieRecordReader[InternalRow] =
+      if (LsmReaderUtils.shouldUseLsmReader(
+        tableConfig,
+        ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true))) {
+        HoodieLsmFileGroupReader.builder[InternalRow]()
+          .withReaderContext(readerContext)
+          .withTableState(state.tableState)
+          .withLatestCommitTime(state.queryTimestamp)
+          .withBaseFileOption(fileSlice.getBaseFile)
+          .withLogFiles(fileSlice.getLogFiles)
+          .withPartitionPath(fileSlice.getPartitionPath)
+          .withDataSchema(state.dataSchema)
+          .withRequestedSchema(state.requestedSchema)
+          .withInternalSchemaOpt(state.internalSchemaOpt)
+          .withProps(props)
+          .withStart(file.start)
+          .withLength(baseFileLength)
+          .build()
+      } else {
+        HoodieFileGroupReader.builder[InternalRow]()
+          .withReaderContext(readerContext)
+          .withTableState(state.tableState)
+          .withLatestCommitTime(state.queryTimestamp)
+          .withBaseFileOption(fileSlice.getBaseFile)
+          .withLogFiles(fileSlice.getLogFiles)
+          .withPartitionPath(fileSlice.getPartitionPath)
+          .withDataSchema(state.dataSchema)
+          .withRequestedSchema(state.requestedSchema)
+          .withInternalSchemaOpt(state.internalSchemaOpt)
+          .withProps(props)
+          .withStart(file.start)
+          .withLength(baseFileLength)
+          .withShouldUseRecordPosition(state.shouldUseRecordPosition)
+          .build()
+      }
+    // Append partition values to rows and project to output schema
+    val mergedIter: ClosableIterator[InternalRow] = postMergeCommitTimeFilter match {
+      case Some(predicate) => new CloseableFilterIterator[InternalRow](reader.getClosableIterator, predicate)
+      case None => reader.getClosableIterator
+    }
+    appendPartitionAndProject(
+      mergedIter,
+      state.projectionInputSchema,
+      state.remainingPartitionSchema,
+      state.outputSchema,
+      fileSliceMapping.getPartitionValues,
+      state.fixedPartitionIndexes)
+  }
+
+  /**
+   * Reads a file slice with log files as columnar batches, for a scan that returns batches. The file group reader
+   * merges the log records into the vectorized base file batches where it can (see
+   * [[HoodieFileGroupReader#getClosableBatchIterator]]), and returns the rows of its row-based merge as batches
+   * otherwise.
+   */
+  private def readFileSliceBatches(file: PartitionedFile,
+                                   fileSlice: FileSlice,
+                                   fileSliceMapping: HoodiePartitionFileSliceMapping,
+                                   state: HoodieFileGroupReadState,
+                                   conf: StorageConfiguration[Configuration]): Iterator[InternalRow] = {
+    val tableConfig = state.tableState.getTableConfig
+    val props = TypedProperties.copy(state.readerProps)
+    val mergeType = ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true)
+    // The batches of the file group reader hold the requested columns followed by the partition values
+    val batchesMatchOutput = state.projectionInputSchema.fieldNames.sameElements(state.requiredSchema.fieldNames) &&
+      state.remainingPartitionSchema == state.partitionSchema
+    if (!batchesMatchOutput || LsmReaderUtils.shouldUseLsmReader(tableConfig, mergeType)) {
+      toBatches(readFileSliceRows(file, fileSlice, fileSliceMapping, state, conf), state.outputSchema)
+    } else {
+      val readerContext = newReaderContext(state, conf, state.requiredFilters, state.instantRangeOpt)
+      val dataFields = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(state.dataSchema).fields
+      val fieldsByName = (dataFields ++ state.requiredSchema.fields).map(field => field.name -> field).toMap
+      readerContext.setBatchSupport(HOption.of[BatchSupport[InternalRow, _]](new SparkColumnarBatchSupport(baseFileReader.value, file, fieldsByName,
+        state, conf, fileSliceMapping.getPartitionValues, state.outputSchema)))
+      val baseFileLength = if (fileSlice.getBaseFile.isPresent) fileSlice.getBaseFile.get.getFileSize else 0L
+      val reader = HoodieFileGroupReader.builder[InternalRow]()
+        .withReaderContext(readerContext)
+        .withTableState(state.tableState)
+        .withLatestCommitTime(state.queryTimestamp)
+        .withBaseFileOption(fileSlice.getBaseFile)
+        .withLogFiles(fileSlice.getLogFiles)
+        .withPartitionPath(fileSlice.getPartitionPath)
+        .withDataSchema(state.dataSchema)
+        .withRequestedSchema(state.requestedSchema)
+        .withInternalSchemaOpt(state.internalSchemaOpt)
+        .withProps(props)
+        .withStart(file.start)
+        .withLength(baseFileLength)
+        .withShouldUseRecordPosition(state.shouldUseRecordPosition)
+        .build()
+      val batches = reader.getClosableBatchIterator[ColumnarBatch]()
+      new Iterator[ColumnarBatch] with Closeable {
+        override def hasNext: Boolean = batches.hasNext
+
+        override def next(): ColumnarBatch = batches.next()
+
+        override def close(): Unit = batches.close()
+      }.asInstanceOf[Iterator[InternalRow]]
+    }
   }
 
   private def readBaseFile(file: PartitionedFile,
@@ -334,6 +416,35 @@ private[parquet] object HoodieFileGroupReaderFunction {
       override def test(row: InternalRow): Boolean =
         !row.isNullAt(commitTimeIdx) && allowed.contains(row.getUTF8String(commitTimeIdx))
     }
+  }
+
+  /**
+   * Set by the planner in the reader props when the scan returns columnar batches, so every file slice of the scan
+   * must be returned as batches.
+   */
+  val SCAN_RETURNS_BATCH_KEY = "hoodie.read.mor.vectorized.scan.returns.batch"
+
+  private val ROWS_PER_BATCH = 4096
+
+  /**
+   * Splits rows already in the scan's output schema into batches, for slices the file group reader does not read as
+   * batches in a scan that returns batches.
+   */
+  private def toBatches(rows: Iterator[InternalRow], outputSchema: StructType): Iterator[InternalRow] = {
+    // The rows may reuse one object, so each is copied before the next one is read
+    val batches = rows.map(_.copy()).grouped(ROWS_PER_BATCH).map { group =>
+      SparkAdapterSupport.sparkAdapter.makeColumnarBatch(RowBatchWriter.write(outputSchema, group.asJava), group.size)
+    }
+    new Iterator[ColumnarBatch] with Closeable {
+      override def hasNext: Boolean = batches.hasNext
+
+      override def next(): ColumnarBatch = batches.next()
+
+      override def close(): Unit = rows match {
+        case closeable: Closeable => closeable.close()
+        case _ =>
+      }
+    }.asInstanceOf[Iterator[InternalRow]]
   }
 
   private def appendPartitionAndProject(iter: ClosableIterator[InternalRow],

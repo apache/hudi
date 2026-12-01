@@ -19,6 +19,8 @@
 package org.apache.hudi.io;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.FormatMetaColumn;
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
@@ -53,6 +55,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.marker.WriteMarkers;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
+import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -81,6 +84,8 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
    */
   protected final HoodieSchema writeSchema;
   protected final HoodieSchema writeSchemaWithMetaFields;
+  // The format meta columns that follow the columns of the table in writeSchemaWithMetaFields
+  protected final List<FormatMetaColumn> formatMetaColumns;
   protected final HoodieRecordMerger recordMerger;
   protected final DeleteContext deleteContext;
 
@@ -101,6 +106,8 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
    */
   protected final boolean isSecondaryIndexStatsStreamingWritesEnabled;
   protected List<HoodieIndexDefinition> secondaryIndexDefns = Collections.emptyList();
+  // The write config with the table format of the table, see getFileWriterConfig
+  private HoodieConfig fileWriterConfig;
 
   @Getter(AccessLevel.PROTECTED)
   private boolean closed = false;
@@ -121,13 +128,15 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
     this.partitionPath = partitionPath;
     this.fileId = fileId;
     this.writeSchema = HoodieSchemaCache.intern(overriddenSchema.orElseGet(() -> getWriteSchema(config)));
-    this.writeSchemaWithMetaFields = HoodieSchemaCache.intern(HoodieSchemaUtils.addMetadataFields(writeSchema, config.allowOperationMetadataField()));
+    this.preserveMetadata = preserveMetadata;
+    this.formatMetaColumns = getFormatMetaColumns();
+    this.writeSchemaWithMetaFields = HoodieSchemaCache.intern(HoodieSchemaUtils.addMetadataFields(
+        HoodieSchemaUtils.appendFormatMetaColumns(writeSchema, formatMetaColumns), config.allowOperationMetadataField()));
     this.timer = HoodieTimer.start();
     this.newRecordLocation = new HoodieRecordLocation(instantTime, fileId);
     this.taskContextSupplier = taskContextSupplier;
     this.writeToken = makeWriteToken();
     this.schemaOnReadEnabled = !isNullOrEmpty(hoodieTable.getConfig().getInternalSchema());
-    this.preserveMetadata = preserveMetadata;
     this.recordMerger = config.getRecordMerger();
     this.writeStatus = (WriteStatus) ReflectionUtils.loadClass(config.getWriteStatusClassName(),
         hoodieTable.shouldTrackSuccessRecords(), config.getWriteStatusFailureFraction(), hoodieTable.isMetadataTable());
@@ -167,6 +176,15 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
   }
 
   /**
+   * Returns the format meta columns this handle stores in the file it writes, after the columns of the table,
+   * see {@link org.apache.hudi.common.HoodieTableFormat#getFormatMetaColumns()}. There are none unless the
+   * handle carries them over from an existing base file to that file. Called from the constructor.
+   */
+  protected List<FormatMetaColumn> getFormatMetaColumns() {
+    return Collections.emptyList();
+  }
+
+  /**
    * Generate a write token based on the currently running spark task and its place in the spark dag.
    */
   private String makeWriteToken() {
@@ -185,6 +203,16 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
 
     return new StoragePath(path,
         FSUtils.makeBaseFileName(instantTime, writeToken, fileId, hoodieTable.getBaseFileExtension()));
+  }
+
+  /**
+   * Returns the config of the file writers of the handle, see {@link CommonClientUtils#getFileWriterConfig}.
+   */
+  protected HoodieConfig getFileWriterConfig() {
+    if (fileWriterConfig == null) {
+      fileWriterConfig = CommonClientUtils.getFileWriterConfig(config, hoodieTable.getMetaClient().getTableConfig());
+    }
+    return fileWriterConfig;
   }
 
   /**

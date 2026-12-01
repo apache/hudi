@@ -103,6 +103,14 @@ public class FlinkOptions extends HoodieConfig {
       .noDefaultValue()
       .withDescription("Table name to register to Hive metastore");
 
+  public static final ConfigOption<String> UID_SUFFIX = ConfigOptions
+      .key("uid-suffix")
+      .stringType()
+      .noDefaultValue()
+      .withDescription("Overrides the automatic counter in operator UIDs for this source or sink. "
+          + "When restoring a savepoint, use an empty string to match an unnumbered UID or the original number "
+          + "to match a numbered UID. Use distinct suffixes for repeated uses of the same table in one job.");
+
   public static final String TABLE_TYPE_COPY_ON_WRITE = HoodieTableType.COPY_ON_WRITE.name();
   public static final String TABLE_TYPE_MERGE_ON_READ = HoodieTableType.MERGE_ON_READ.name();
   public static final ConfigOption<String> TABLE_TYPE = ConfigOptions
@@ -1510,11 +1518,13 @@ public class FlinkOptions extends HoodieConfig {
           .defaultValue(false)
           .withDescription("Whether to enable async lookup join.");
 
+  /** @deprecated Async lookup uses one worker per function. */
+  @Deprecated
   public static final ConfigOption<Integer> LOOKUP_ASYNC_THREAD_NUMBER =
       key("lookup.async-thread-number")
           .intType()
-          .defaultValue(16)
-          .withDescription("The thread number for lookup async.");
+          .defaultValue(1)
+          .withDescription("Deprecated. Async lookup uses one worker per function and ignores this option.");
 
   public static final ConfigOption<String> LOOKUP_JOIN_CACHE_TYPE =
       key("lookup.join.cache.type")

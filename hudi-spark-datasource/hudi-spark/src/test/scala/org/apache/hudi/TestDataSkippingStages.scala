@@ -125,8 +125,8 @@ class TestDataSkippingStages {
       verdict(Op.In, ten, one))
     assertEquals(Not(Or(And(EqualTo(lo, ten), EqualTo(hi, ten)), And(EqualTo(lo, one), EqualTo(hi, one)))),
       verdict(Op.NotIn, ten, one))
-    // Bug #20430, pinned as is: STARTS WITH checks lo <= p <= hi
-    assertEquals(And(LessThanOrEqual(lo, prefix), GreaterThanOrEqual(hi, prefix)), verdict(Op.StartsWith, prefix))
+    assertEquals(And(GreaterThanOrEqual(hi, prefix), Or(LessThan(lo, prefix), StartsWith(lo, prefix))),
+      verdict(Op.StartsWith, prefix))
     assertEquals(Not(And(StartsWith(lo, prefix), StartsWith(hi, prefix))), verdict(Op.NotStartsWith, prefix))
     assertEquals(Or(IsNull(nulls), GreaterThan(nulls, Literal(0))), verdict(Op.IsNull))
     assertEquals(Or(Or(IsNull(nulls), IsNull(rows)), LessThan(nulls, rows)), verdict(Op.IsNotNull))
