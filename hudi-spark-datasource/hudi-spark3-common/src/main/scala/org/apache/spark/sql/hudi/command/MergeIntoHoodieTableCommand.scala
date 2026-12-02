@@ -46,6 +46,8 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeRef
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils._
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig.{combineOptions, getPartitionPathFieldWriteConfig, validateUpdatesAsDeletesAndInserts}
@@ -115,6 +117,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   with PredicateHelper {
 
   private var sparkSession: SparkSession = _
+
+  override lazy val metrics: Map[String, SQLMetric] = HoodieCommandMetrics.metrics
 
   /**
    * The target table schema without hoodie meta fields.
@@ -353,6 +357,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     val processedInputDf: DataFrame = getProcessedInputDf(props)
     // Do the upsert
     executeUpsert(processedInputDf, props)
+    val sc = sparkSession.sparkContext
+    SQLMetrics.postDriverMetricUpdates(sc, sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY), metrics.values.toSeq)
     // Refresh the table in the catalog
     sparkSession.catalog.refreshTable(hoodieCatalogTable.table.qualifiedName)
 

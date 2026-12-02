@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.hudi.analysis
 
-import org.apache.hudi.{HoodieSchemaUtils, HoodieSparkUtils, SparkAdapterSupport}
+import org.apache.hudi.{DefaultSource, HoodieSchemaUtils, HoodieSparkUtils, SparkAdapterSupport}
 import org.apache.hudi.HoodieWriterUtils.{mappingSparkDatasourceConfigsToTableConfigs, validateTableConfig}
 import org.apache.hudi.common.util.ReflectionUtils.loadClass
 import org.apache.hudi.common.util.ValidationUtils
@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.command._
-import org.apache.spark.sql.execution.datasources.{CreateTable, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.{CreateTable, LogicalRelation, SaveIntoDataSourceCommand}
 import org.apache.spark.sql.hudi.HoodieOptionConfig.mapSqlOptionsToDataSourceWriteConfigs
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.{isMetaField, makePathQualified, removeMetaFields}
 import org.apache.spark.sql.hudi.analysis.HoodieAnalysis.{sparkAdapter, MatchCreateIndex, MatchCreateTableLike, MatchDropIndex, MatchInsertIntoStatement, MatchMergeIntoTable, MatchRefreshIndex, MatchShowIndexes, ResolvesToHudiTable}
@@ -642,6 +642,9 @@ case class ResolveImplementations(sparkSession: SparkSession) extends Rule[Logic
 case class HoodiePostAnalysisRule(sparkSession: SparkSession) extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     plan match {
+      // Rewrite df.write.format("hudi") into a DataWritingCommand so the source plan and metrics show in the UI
+      case SaveIntoDataSourceCommand(query, dataSource: DefaultSource, options, mode) if query.resolved =>
+        HoodieSaveIntoDataSourceCommand(query, dataSource, options, mode)
       // Rewrite the CreateDataSourceTableCommand to CreateHoodieTableCommand
       case CreateDataSourceTableCommand(table, ignoreIfExists)
         if sparkAdapter.isHoodieTable(table) =>
