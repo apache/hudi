@@ -243,6 +243,13 @@ public class HoodieTableSource extends FileIndexReader implements
    * @return the configured DataStream
    */
   private DataStream<RowData> produceNewSourceDataStream(StreamExecutionEnvironment execEnv) {
+    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      String queryType = conf.get(FlinkOptions.QUERY_TYPE);
+      if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(queryType) && !FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(queryType)) {
+        throw new HoodieException(String.format("Invalid query type : '%s', options ['%s', '%s'] are supported now", queryType,
+            FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_INCREMENTAL));
+      }
+    }
     HoodieSource<RowData> hoodieSource = createHoodieSource();
     DataStreamSource<RowData> source = execEnv.fromSource(
         hoodieSource, WatermarkStrategy.noWatermarks(), "hudi_source");
