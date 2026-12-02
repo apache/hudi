@@ -346,14 +346,14 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
    * write mode, the merged lookup of a global index tags the update of the record without a position, as no row of the
    * base file holds it, whether or not the lookup reads the values of the format meta columns, and the new version it
    * moves to the other partition gets no such values. A record of the base file updated in place is tagged with the
-   * position of its row.
+   * position of its row, and carries the values the lookup read at it, which the write then does not read again.
    */
   @ParameterizedTest
   @MethodSource("recordOnlyInLogFileCases")
   void testMergedLookupTagsRecordOnlyInLogFileWithoutPosition(boolean updatePartitionPath, boolean moveToOtherPartition) throws Exception {
     initTable(HoodieTableType.MERGE_ON_READ);
     List<HoodieRecord> inserts = dataGen.generateInsertsForPartition("001", 3, PARTITION);
-    write(getHoodieWriteClient(buildConfig()), inserts, false);
+    String insertTime = write(getHoodieWriteClient(buildConfig()), inserts, false);
     FileSlice insertedFileSlice = getOnlyLatestFileSlice(PARTITION);
     // A new record tagged with the file group is appended to its log file
     HoodieRecord logOnly = dataGen.generateInsertsForPartition("002", 1, PARTITION).get(0);
@@ -412,6 +412,8 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
     assertEquals(1, taggedInPlace.size());
     assertEquals(fileSlice.getFileId(), taggedInPlace.get(0).getCurrentLocation().getFileId());
     assertEquals(keysInFileOrder.indexOf(updatedInPlace.getRecordKey()), taggedInPlace.get(0).getCurrentLocation().getPosition());
+    assertArrayEquals(updatePartitionPath ? new Object[] {Long.parseLong(insertTime), Long.parseLong(insertTime)} : null,
+        taggedInPlace.get(0).getReplacedFormatMetaColumnValues());
   }
 
   /**

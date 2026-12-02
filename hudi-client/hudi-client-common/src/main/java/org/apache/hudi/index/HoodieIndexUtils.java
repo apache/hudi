@@ -761,7 +761,8 @@ public class HoodieIndexUtils {
    * gets. The positions are checked against the record keys the base files store, so a table that does not populate
    * the record key meta field gives a moved record the values on write. In the update-as-delete-insert write mode of a
    * table that populates it, a record tagged as an update carries its position, where the write deletes the record it
-   * replaces. A record tagged as a delete carries no position, which the write reads by key as for any other index.
+   * replaces, and the values read at it, if any. A record tagged as a delete carries no position, which the write reads
+   * by key as for any other index.
    */
   public static <R> HoodieData<HoodieRecord<R>> mergeForPartitionUpdatesAndDeletionsIfNeeded(HoodieData<Pair<HoodieRecord<R>,
                                                                                              Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations,
@@ -833,6 +834,12 @@ public class HoodieIndexUtils {
           }
           if (Objects.equals(merged.getPartitionPath(), existing.getPartitionPath())) {
             // merged record has the same partition: route the merged result to the current location as an update
+            if (tagPositions && replacedValues != null) {
+              // the update-as-delete-insert write mode inserts the new version with the values read here
+              merged.unseal();
+              merged.setReplacedFormatMetaColumnValues(replacedValues);
+              merged.seal();
+            }
             return Collections.singletonList(tagRecord(merged, tagPositions ? existing.getCurrentLocation() : existingLocation)).iterator();
           } else if (shouldUpdatePartitionPath) {
             // merged record has a different partition: issue a delete to the old partition and insert the merged record to the new partition

@@ -79,7 +79,8 @@ public final class ReplacedFormatMetaColumns {
    * Sets on each located record whose new version the write inserts into another file group the values of the format
    * meta columns for the record at its location: the position of the record in the base file of the located file
    * group, where the positional delete goes. The base file is the one of the instant of the location if the file group
-   * has it, and its latest base file otherwise.
+   * has it, and its latest base file otherwise. A record that carries the values already, as the merged lookup of a
+   * global index reads them with the record at the location, keeps them, and its base file is not read for it again.
    *
    * @param records each deduplicated record, with its latest location if located, and whether the write inserts a new
    *                version of it into another file group
@@ -93,8 +94,11 @@ public final class ReplacedFormatMetaColumns {
     }
     // The values are set on the records, so whether a record needs them does not depend on the values it has
     SerializableFunction<Pair<HoodieRecord<T>, Boolean>, Boolean> needsValues = Pair::getRight;
+    // A record that carries the values already is not read for them. This is evaluated before any value is set below
+    SerializableFunction<Pair<HoodieRecord<T>, Boolean>, Boolean> readsValues = recordAndNewVersion ->
+        recordAndNewVersion.getRight() && recordAndNewVersion.getLeft().getReplacedFormatMetaColumnValues() == null;
     Map<Pair<Pair<String, String>, String>, HoodieBaseFile> baseFiles = new HashMap<>();
-    records.filter(needsValues)
+    records.filter(readsValues)
         .map(recordAndNewVersion -> location(recordAndNewVersion.getLeft()))
         .distinct()
         .collectAsList()
@@ -103,7 +107,7 @@ public final class ReplacedFormatMetaColumns {
       return records;
     }
     // Each base file is read once, for the positions of all the records located in it
-    HoodiePairData<Pair<Pair<Pair<String, String>, String>, Long>, Object[]> values = records.filter(needsValues)
+    HoodiePairData<Pair<Pair<Pair<String, String>, String>, Long>, Object[]> values = records.filter(readsValues)
         .mapToPair(recordAndNewVersion -> {
           HoodieRecord<T> record = recordAndNewVersion.getLeft();
           return Pair.of(location(record), Pair.of(position(record), record.getRecordKey()));
@@ -122,6 +126,9 @@ public final class ReplacedFormatMetaColumns {
         .values()
         .map(recordAndValues -> {
           HoodieRecord<T> record = recordAndValues.getLeft();
+          if (record.getReplacedFormatMetaColumnValues() != null) {
+            return Pair.of(record, true);
+          }
           Object[] replacedValues = recordAndValues.getRight().orElseThrow(() -> new HoodieUpsertException(
               "No format meta column values for record " + record.getKey() + " at " + record.getCurrentLocation()));
           record.unseal();
