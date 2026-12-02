@@ -83,6 +83,15 @@ public class TestSpillableMapBasedFileSystemView extends TestHoodieTableFileSyst
 
     fsView.removeReplacedFileIdsAtInstants(Collections.singleton("002"));
     assertFalse(fsView.hasReplacedFilesInPartition("p2"));
+
+    // A file group re-replaced at a later instant survives removal of the earlier one.
+    fsView.resetReplacedFileGroups(replacedAtInstant1);
+    fsView.addReplacedFileGroups(Collections.singletonMap(fileGroup1, replace2));
+    fsView.removeReplacedFileIdsAtInstants(Collections.singleton("001"));
+    assertTrue(fsView.hasReplacedFilesInPartition("p1"));
+    assertTrue(fsView.getReplaceInstant(fileGroup1).isPresent());
+    fsView.removeReplacedFileIdsAtInstants(Collections.singleton("002"));
+    assertFalse(fsView.hasReplacedFilesInPartition("p1"));
     fsView.close();
   }
 }

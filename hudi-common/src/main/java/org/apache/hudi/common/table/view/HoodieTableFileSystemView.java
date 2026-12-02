@@ -420,11 +420,12 @@ public class HoodieTableFileSystemView extends IncrementalTimelineSyncFileSystem
 
   @Override
   protected void resetReplacedFileGroups(final Map<HoodieFileGroupId, HoodieInstant> replacedFileGroups) {
-    fgIdToReplaceInstants = createFileIdToReplaceInstantMap(replacedFileGroups);
-    // Fill before publishing: hasReplacedFilesInPartition is read without the view lock.
+    // Publish the filled counts before the map: hasReplacedFilesInPartition is read without the view lock,
+    // so a racing reader may over-report a partition (costing a scan) but never under-report one.
     Map<String, Integer> counts = new ConcurrentHashMap<>();
     replacedFileGroups.keySet().forEach(fileGroupId -> counts.merge(fileGroupId.getPartitionPath(), 1, Integer::sum));
     partitionToReplacedFileGroupCount = counts;
+    fgIdToReplaceInstants = createFileIdToReplaceInstantMap(replacedFileGroups);
   }
 
   @Override
@@ -445,8 +446,9 @@ public class HoodieTableFileSystemView extends IncrementalTimelineSyncFileSystem
         .map(Map.Entry::getKey)
         .collect(Collectors.toList());
     fileGroupIdsToRemove.forEach(fileGroupId -> {
-      fgIdToReplaceInstants.remove(fileGroupId);
-      partitionToReplacedFileGroupCount.computeIfPresent(fileGroupId.getPartitionPath(), (partition, count) -> count > 1 ? count - 1 : null);
+      if (fgIdToReplaceInstants.remove(fileGroupId) != null) {
+        partitionToReplacedFileGroupCount.computeIfPresent(fileGroupId.getPartitionPath(), (partition, count) -> count > 1 ? count - 1 : null);
+      }
     });
   }
 
