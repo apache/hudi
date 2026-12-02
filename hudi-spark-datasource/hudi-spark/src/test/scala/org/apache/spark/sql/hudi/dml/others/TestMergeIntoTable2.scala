@@ -2743,6 +2743,33 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test a DataFrame upsert by path takes the index a pluggable-format table is created with") {
+    // The upsert names no index, so a key stays in its partition only under the index of the table properties
+    Seq(("'hoodie.index.type' = 'SIMPLE', ", Seq(Seq(1, "a1", "d1"), Seq(1, "a1u", "d2"))),
+      ("", Seq(Seq(1, "a1u", "d2")))).foreach { case (index, expected) =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, dep string) using hudi
+             | tblproperties (primaryKey = 'id', $index'hoodie.table.format' = 'test-format',
+             |   'hoodie.table.format.test.metadata.table.enabled' = 'true')
+             | partitioned by (dep)
+             | location '$tablePath'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'd1')")
+
+        spark.createDataFrame(Seq((1, "a1u", "d2"))).toDF("id", "name", "dep")
+          .write.format("hudi").mode("append").save(s"file:$tablePath")
+        spark.sql(s"refresh table $tableName")
+        withClue(s"table properties: $index") {
+          checkAnswer(s"select id, name, dep from $tableName order by id, dep")(expected: _*)
+        }
+      }
+    }
+  }
+
   test("Test MergeInto and Update refuse to move a record of a table with a record key and an index that does not move records") {
     withTempDir { tmp =>
       // The record index moves records only with hoodie.record.index.update.partition.path on
