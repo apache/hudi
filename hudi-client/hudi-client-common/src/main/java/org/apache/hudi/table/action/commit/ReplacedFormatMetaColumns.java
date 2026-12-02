@@ -297,11 +297,14 @@ public final class ReplacedFormatMetaColumns {
 
     @Override
     public void close() {
-      if (rows != null) {
-        rows.close();
-      }
-      if (reader != null) {
-        reader.close();
+      try {
+        if (rows != null) {
+          rows.close();
+        }
+      } finally {
+        if (reader != null) {
+          reader.close();
+        }
       }
     }
   }
