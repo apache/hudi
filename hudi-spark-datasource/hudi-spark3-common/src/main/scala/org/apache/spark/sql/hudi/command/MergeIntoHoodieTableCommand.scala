@@ -145,10 +145,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * it is upserted without an update clause and has a not-matched insert clause: an index that reads the keys of the
    * base files locates a key deleted in a log file, and only the read tells that such a record takes the insert
    * clauses.
+   * It also asks for the read when partial updates are on and the update clauses assign different fields, see
+   * [[updatesNeedTargetRecordsForPartialUpdates]].
    * See [[HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY]].
    */
   private lazy val readsTargetRecordsOnWrite: Boolean = targetTableType == MOR_TABLE_TYPE_OPT_VAL && hasPrimaryKey() && (
     (upsertsWithoutUpdateClause && updatingActions.isEmpty && insertingActions.nonEmpty)
+      || updatesNeedTargetRecordsForPartialUpdates
       || mergeInto.matchedActions.exists { action =>
       val assignedValues = action match {
         case update: UpdateAction => update.assignments.map(_.value)
@@ -194,6 +197,22 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       tableConfig.getRecordMergeMode
     }
   }
+
+  /**
+   * Whether the update clauses assign different sets of fields of the target table.
+   */
+  private lazy val updateClausesAssignDifferentFields: Boolean =
+    updatingActions.map(action => getOrderedUpdatedFields(getUpdatedFields(Seq(action.assignments)))).distinct.size > 1
+
+  /**
+   * Whether the statement asks for partial updates, which write the fields the update clauses assign to the log
+   * files of a merge-on-read table, but the write has to read the target records to apply them. A partial update
+   * writes every record with one schema, the one of all the fields any update clause assigns, and the append to the
+   * log files evaluates the clauses on the source record alone. A clause that assigns only some of these fields
+   * would write a value for the others, which it can only take from the target record.
+   */
+  private lazy val updatesNeedTargetRecordsForPartialUpdates: Boolean =
+    updatingActions.nonEmpty && updateClausesAssignDifferentFields && partialUpdatesRequested(baseMergeIntoConfig)
 
   /**
    * Whether the write evaluates the matched clauses on the source record alone, as the append to the log files of
@@ -1091,8 +1110,15 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       Seq(HoodieIndex.IndexType.SIMPLE, HoodieIndex.IndexType.BLOOM).exists(
         _.name == parameters.getOrElse(HoodieIndexConfig.INDEX_TYPE.key, HoodieIndex.IndexType.SIMPLE.name))
 
-  private def isPartialUpdateActionForMOR(parameters: Map[String, String]) = {
-    (evaluatesMatchedClausesOnSourceOnly
+  private def isPartialUpdateActionForMOR(parameters: Map[String, String]) =
+    evaluatesMatchedClausesOnSourceOnly && partialUpdatesRequested(parameters)
+
+  /**
+   * Whether the statement and the table config ask for partial updates of a merge-on-read table, which the write
+   * applies when the matched clauses are evaluated on the source record alone and not all fields are updated.
+   */
+  private def partialUpdatesRequested(parameters: Map[String, String]) = {
+    (targetTableType == MOR_TABLE_TYPE_OPT_VAL
       && UPSERT_OPERATION_OPT_VAL == getOperationType(parameters)
       && parameters.getOrElse(
       ENABLE_MERGE_INTO_PARTIAL_UPDATES.key,
@@ -1361,7 +1387,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   /**
    * Create the config for hoodie writer.
    */
-  private def buildMergeIntoConfig(hoodieCatalogTable: HoodieCatalogTable): Map[String, String] = {
+  private def buildMergeIntoConfig(hoodieCatalogTable: HoodieCatalogTable): Map[String, String] =
+    baseMergeIntoConfig + (HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY -> readsTargetRecordsOnWrite.toString)
+
+  /**
+   * The config for hoodie writer without [[HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY]], which
+   * [[readsTargetRecordsOnWrite]] decides from this config.
+   */
+  private lazy val baseMergeIntoConfig: Map[String, String] = {
     val tableId = hoodieCatalogTable.table.identifier
     val targetTableDb = tableId.database.getOrElse("default")
     val targetTableName = tableId.identifier
@@ -1421,7 +1454,6 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       HoodieSparkSqlWriter.SQL_MERGE_INTO_WRITES.key -> "true",
       // Only primary keyless table requires prepped keys and upsert
       HoodieWriteConfig.SPARK_SQL_MERGE_INTO_PREPPED_KEY -> isPrimaryKeylessTable.toString,
-      HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY -> readsTargetRecordsOnWrite.toString,
       HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key() -> (!StringUtils.isNullOrEmpty(orderingFieldsAsString)).toString
     )
 
@@ -1449,9 +1481,23 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     checkInsertingActions(insertingActions, props)
     checkDeletingActions(deletingActions, props)
     checkMatchedConditions()
+    checkPartialUpdatesOfPrimaryKeylessTable(props)
     checkInsertsOfReadTargetStatement(props)
     checkPartitionAssignments(props)
     checkCardinalityCheckSupported(props)
+  }
+
+  /**
+   * Partial updates write the records with one schema, so update clauses that assign different fields need the
+   * write to read the target records, which a table without record key(s) does not support. Failing the statement
+   * is better than writing nulls for the fields a clause does not assign, or no update at all.
+   */
+  private def checkPartialUpdatesOfPrimaryKeylessTable(props: Map[String, String]): Unit = {
+    if (!hasPrimaryKey() && updateClausesAssignDifferentFields && isPartialUpdateActionForMOR(props)) {
+      throw new HoodieNotSupportedException(
+        "The WHEN MATCHED clauses of this MERGE INTO assign different fields, which partial updates do not support " +
+          "on a MOR table without a record key. " + userGuideString)
+    }
   }
 
   /**
