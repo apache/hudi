@@ -75,7 +75,7 @@ cs	d IN (0:date, null:date)	(((d_minValue <= 0:date) AND (d_maxValue >= 0:date))
 cs	NOT d IN (0:date)	NOT ((d_minValue = 0:date) AND (d_maxValue = 0:date))
 cs	startswith(d, 'ab')	true:boolean
 cs	NOT startswith(d, 'ab')	true:boolean
-cs	d INSET (0:date)	((d_minValue <= 0:int) AND (d_maxValue >= 0:int))
+cs	d INSET (0:date)	((d_minValue <= 0:date) AND (d_maxValue >= 0:date))
 cs	d IS NULL	(d_nullCount IS NULL OR (d_nullCount > 0:int))
 cs	d IS NOT NULL	((d_nullCount IS NULL OR valueCount IS NULL) OR (d_nullCount < valueCount))
 cs	NOT d IS NULL	true:boolean
@@ -91,7 +91,7 @@ cs	ts IN (0:timestamp, null:timestamp)	(((ts_minValue <= 0:timestamp) AND (ts_ma
 cs	NOT ts IN (0:timestamp)	NOT ((ts_minValue = 0:timestamp) AND (ts_maxValue = 0:timestamp))
 cs	startswith(ts, 'ab')	true:boolean
 cs	NOT startswith(ts, 'ab')	true:boolean
-cs	ts INSET (0:timestamp)	((ts_minValue <= 0:bigint) AND (ts_maxValue >= 0:bigint))
+cs	ts INSET (0:timestamp)	((ts_minValue <= 0:timestamp) AND (ts_maxValue >= 0:timestamp))
 cs	ts IS NULL	(ts_nullCount IS NULL OR (ts_nullCount > 0:int))
 cs	ts IS NOT NULL	((ts_nullCount IS NULL OR valueCount IS NULL) OR (ts_nullCount < valueCount))
 cs	NOT ts IS NULL	true:boolean
