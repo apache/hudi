@@ -60,7 +60,7 @@ public class RowDataBucket {
   /**
    * Prepares the buffer for iteration, sorting by record key for layouts that require it.
    */
-  public void sort() throws IOException {
+  public void sort() {
     dataBuffer.sortIfNeeded();
   }
 

@@ -28,9 +28,8 @@ import java.io.IOException;
 public interface RowDataBinaryBuffer {
   /**
    * Appends a row, returning false if the buffer runs out of pages.
-   * A failed append may leave a partial row, so the caller must not write to this buffer again.
-   * Previously appended rows remain available for sorting and iteration. Dispose of this buffer
-   * and retry the failed row in a fresh buffer.
+   * A failed append may leave a partial row. Only previously appended rows may be read.
+   * Do not write again until the buffer has been fully reset or replaced.
    */
   boolean write(RowData row) throws IOException;
 
@@ -38,9 +37,16 @@ public interface RowDataBinaryBuffer {
 
   MutableObjectIterator<BinaryRowData> getIterator();
 
-  default void sortIfNeeded() throws IOException {
+  default void sortIfNeeded() {
     // Sequential buffers already have the required iteration order.
   }
 
+  /**
+   * Discards all rows, including any partial last row, and leaves the buffer ready for a new batch.
+   * Existing iterators and rows backed by the buffer's pages must no longer be used.
+   */
+  void reset();
+
+  /** Returns all pages to the pool. The buffer must not be used afterwards. */
   void dispose();
 }

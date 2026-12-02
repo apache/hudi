@@ -91,7 +91,18 @@ public final class SequentialRowDataBuffer implements RowDataBinaryBuffer {
   }
 
   @Override
+  public void reset() {
+    returnPages();
+    numRecords = 0;
+    output.reset();
+  }
+
+  @Override
   public void dispose() {
+    returnPages();
+  }
+
+  private void returnPages() {
     pool.returnAll(pages);
     pages.clear();
   }

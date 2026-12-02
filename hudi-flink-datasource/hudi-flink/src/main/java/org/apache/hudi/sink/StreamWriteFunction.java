@@ -553,7 +553,7 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
       RowDataBucket rowDataBucket) {
     writeMetrics.startFileFlush();
 
-    sortBucketIfNeeded(rowDataBucket);
+    rowDataBucket.sort();
     Iterator<BinaryRowData> rowItr =
         new MutableIteratorWrapperIterator<>(
             rowDataBucket.getDataIterator(), () -> new BinaryRowData(rowType.getFieldCount()));
@@ -582,14 +582,6 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
       throw e;
     } catch (Exception e) {
       throw new HoodieException("Failed to create RowData record-key sort buffer for LSM storage layout.", e);
-    }
-  }
-
-  private void sortBucketIfNeeded(RowDataBucket rowDataBucket) {
-    try {
-      rowDataBucket.sort();
-    } catch (IOException e) {
-      throw new HoodieException("Failed to sort buffered RowData records by record key.", e);
     }
   }
 

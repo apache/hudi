@@ -28,6 +28,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
+import org.apache.hudi.sink.buffer.RowDataBinaryBuffer;
 import org.apache.hudi.sink.buffer.SequentialRowDataBuffer;
 import org.apache.hudi.sink.common.AbstractStreamWriteFunction;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
@@ -77,7 +78,7 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
 
   private transient MemorySegmentPool memorySegmentPool;
 
-  private transient SequentialRowDataBuffer indexDataBuffer;
+  private transient RowDataBinaryBuffer indexDataBuffer;
 
   /**
    * Hoodie Flink table.
@@ -97,13 +98,9 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
     this.memorySegmentPool = this.memorySegmentPoolFactory.createMemorySegmentPool(
         config,
         config.get(FlinkOptions.INDEX_RLI_WRITE_BUFFER_SIZE) * 1024 * 1024);
-    this.indexDataBuffer = createIndexBuffer();
+    this.indexDataBuffer = new SequentialRowDataBuffer(IndexRowUtils.INDEX_ROW_TYPE, memorySegmentPool);
     this.dedupKeyExtractor = this.writeClient.getConfig().isRecordLevelIndexEnabled()
         ? IndexWriteFunction::getPartitionedDedupKey : IndexRowUtils::getRecordKey;
-  }
-
-  private SequentialRowDataBuffer createIndexBuffer() {
-    return new SequentialRowDataBuffer(IndexRowUtils.INDEX_ROW_TYPE, memorySegmentPool);
   }
 
   @Override
@@ -150,9 +147,7 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
     this.correspondent.sendWriteMetadataEvent(event);
     this.writeStatuses.addAll(writeStatus);
 
-    // A failed append may have left a partial index row; never append to the old buffer again.
-    this.indexDataBuffer.dispose();
-    this.indexDataBuffer = createIndexBuffer();
+    this.indexDataBuffer.reset();
     // close the metadata writer if the current instant writing is finished.
     if (lastBatch) {
       this.writeClient.cleanResources(this.currentInstant);

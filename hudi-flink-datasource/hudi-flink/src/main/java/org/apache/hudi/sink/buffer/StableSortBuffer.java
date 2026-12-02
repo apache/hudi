@@ -94,7 +94,7 @@ public final class StableSortBuffer extends BinaryIndexedSortable implements Row
   }
 
   @Override
-  public void sortIfNeeded() throws IOException {
+  public void sortIfNeeded() {
     if (size() > 1) {
       new QuickSort().sort(this);
     }
@@ -114,9 +114,7 @@ public final class StableSortBuffer extends BinaryIndexedSortable implements Row
         sortIndex.get(segmentNumberJ).getLong(segmentOffsetJ));
   }
 
-  /**
-   * Resets the sort buffer back to the state where it is empty. All contained data is discarded.
-   */
+  @Override
   public void reset() {
     // reset all offsets
     this.numRecords = 0;

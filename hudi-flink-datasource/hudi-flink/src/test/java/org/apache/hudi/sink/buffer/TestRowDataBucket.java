@@ -226,11 +226,7 @@ class TestRowDataBucket {
         DataTypes.FIELD("arrival", DataTypes.INT())).getLogicalType();
     HeapMemorySegmentPool pool = new HeapMemorySegmentPool(32 * 1024, 1024 * 1024);
     int initialFreePages = pool.freePages();
-    SortOperatorGen generator = new SortOperatorGen(rowType, new String[] {"key"});
-    ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
-    StableSortBuffer buffer = BufferUtils.createStableSortBuffer(rowType, pool,
-        generator.generateNormalizedKeyComputer("ResetKeyComputer").newInstance(classLoader),
-        generator.generateRecordComparator("ResetComparator").newInstance(classLoader));
+    StableSortBuffer buffer = createSortBuffer(rowType, pool);
     int emptyBufferFreePages = pool.freePages();
     try {
       assertEquals((long) initialFreePages * pool.pageSize(), buffer.getCapacity());
@@ -270,7 +266,7 @@ class TestRowDataBucket {
     RowType rowType = (RowType) DataTypes.ROW(DataTypes.FIELD("key", DataTypes.INT())).getLogicalType();
     HeapMemorySegmentPool pool = new HeapMemorySegmentPool(32 * 1024, 64 * 1024);
     int initialFreePages = pool.freePages();
-    assertThrows(MemoryPagesExhaustedException.class, () -> BufferUtils.createStableSortBuffer(rowType, pool));
+    assertThrows(MemoryPagesExhaustedException.class, () -> createSortBuffer(rowType, pool));
     assertEquals(initialFreePages, pool.freePages());
   }
 
@@ -286,7 +282,7 @@ class TestRowDataBucket {
     int initialFreePages = pool.freePages();
     RowDataBucket bucket = new RowDataBucket(
         "bucket-0",
-        sequential ? new SequentialRowDataBuffer(rowType, pool) : BufferUtils.createStableSortBuffer(rowType, pool),
+        sequential ? new SequentialRowDataBuffer(rowType, pool) : createSortBuffer(rowType, pool),
         new BucketInfo(BucketType.INSERT, "file-0", "partition-0"),
         256.0);
 
@@ -379,6 +375,45 @@ class TestRowDataBucket {
     } finally {
       manager.shutdown();
     }
+  }
+
+  @Test
+  void testSequentialResetAfterPartialAppend() throws Exception {
+    RowType rowType = (RowType) DataTypes.ROW(DataTypes.STRING()).getLogicalType();
+    int pageSize = 128;
+    HeapMemorySegmentPool pool = new HeapMemorySegmentPool(pageSize, 3 * pageSize);
+    SequentialRowDataBuffer buffer = new SequentialRowDataBuffer(rowType, pool);
+    BinaryRowData reuse = new BinaryRowData(1);
+    StringData first = StringData.fromString(repeat('a', 200));
+    StringData retry = StringData.fromString(repeat('b', 200));
+    try {
+      buffer.reset(); // Empty checkpoint.
+      assertTrue(buffer.write(GenericRowData.of(first)));
+      assertFalse(buffer.write(GenericRowData.of(retry)));
+      assertEquals(0, pool.freePages());
+      MutableObjectIterator<BinaryRowData> rows = buffer.getIterator();
+      assertEquals(first, rows.next(reuse).getString(0));
+      assertNull(rows.next(reuse));
+
+      buffer.reset();
+      assertTrue(buffer.isEmpty());
+      assertEquals(2, pool.freePages()); // Only the first page of the new batch is held.
+      assertTrue(buffer.write(GenericRowData.of(retry)));
+      rows = buffer.getIterator();
+      assertEquals(retry, rows.next(reuse).getString(0));
+      assertNull(rows.next(reuse));
+    } finally {
+      buffer.dispose();
+    }
+    assertEquals(3, pool.freePages());
+  }
+
+  private static StableSortBuffer createSortBuffer(RowType rowType, HeapMemorySegmentPool pool) {
+    SortOperatorGen generator = new SortOperatorGen(rowType, new String[] {rowType.getFieldNames().get(0)});
+    ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+    return BufferUtils.createStableSortBuffer(rowType, pool,
+        generator.generateNormalizedKeyComputer("TestKeyComputer").newInstance(classLoader),
+        generator.generateRecordComparator("TestComparator").newInstance(classLoader));
   }
 
   private static String repeat(char value, int count) {

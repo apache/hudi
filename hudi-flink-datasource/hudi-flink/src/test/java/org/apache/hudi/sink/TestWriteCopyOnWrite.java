@@ -1124,7 +1124,7 @@ public class TestWriteCopyOnWrite extends TestWriteBase {
         (StreamWriteFunctionWrapper<RowData>) TestData.getWritePipeline(tempFile.getAbsolutePath(), conf);
     pipeline.openFunction();
     try {
-      // The record cannot fit even when retried in a fresh 1 MB index buffer.
+      // The record cannot fit even after resetting the 1 MB index buffer.
       RowData indexRow = GenericRowData.of(IndexRowUtils.RLI_TYPE,
           StringData.fromString("k".repeat(2 * 1024 * 1024)),
           StringData.fromString("par1"), StringData.fromString("file1"));

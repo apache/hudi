@@ -19,6 +19,7 @@
 package org.apache.hudi.sink.partitioner.index;
 
 import org.apache.hudi.client.HoodieFlinkWriteClient;
+import org.apache.hudi.sink.buffer.RowDataBinaryBuffer;
 import org.apache.hudi.sink.buffer.SequentialRowDataBuffer;
 
 import org.apache.flink.configuration.Configuration;
@@ -68,7 +69,7 @@ class TestIndexWriteFunction {
   void testCloseContinuesAfterCleanupFailure(boolean bufferFails) throws Exception {
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
     IndexWriteFunction function = new TestFunction(writeClient);
-    SequentialRowDataBuffer buffer = mock(SequentialRowDataBuffer.class);
+    RowDataBinaryBuffer buffer = mock(RowDataBinaryBuffer.class);
     CloseableMemorySegmentPool pool = mock(CloseableMemorySegmentPool.class);
     setField(function, "indexDataBuffer", buffer);
     setField(function, "memorySegmentPool", pool);
