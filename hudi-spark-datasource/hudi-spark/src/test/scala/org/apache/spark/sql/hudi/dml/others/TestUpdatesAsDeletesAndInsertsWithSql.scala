@@ -382,6 +382,23 @@ class TestUpdatesAsDeletesAndInsertsWithSql extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test UPDATE moving a row across partitions of a table without a primary key of a format with format meta "
+    + "columns writing updates as deletes and inserts") {
+    withTable("SIMPLE", partitioned = true, keyed = false, rowLineage = true) { (tableName, tablePath) =>
+      // The test table format keeps its timeline and row lineage by the base path the writer gives the table
+      val basePath = s"file:$tablePath"
+      val rowIds = rowIdsByRecordKey(basePath)
+      spark.sql(s"update $tableName set dt = 'p2' where id = 1")
+      checkAnswer(s"select id, name, price, dt, _hoodie_partition_path from $tableName order by id")(
+        Seq(1, "a1", 10.0, "p2", "dt=p2"), Seq(2, "a2", 20.0, "p1", "dt=p1"), Seq(3, "a3", 30.0, "p1", "dt=p1"),
+        Seq(4, "a4", 40.0, "p2", "dt=p2"), Seq(5, "a5", 50.0, "p2", "dt=p2"))
+      assertEquals(Seq(1), positionallyDeletedIds(basePath))
+      // The new version of the row keeps its row ID in the partition it moves to
+      val recordKey = recordKeyOf(tableName, 1)
+      assertEquals(rowIds(recordKey), rowIdsByRecordKey(basePath, latestDeltaCommit(basePath))(recordKey))
+    }
+  }
+
   test("Test UPDATE and DELETE of rows updated in log files before writing updates as deletes and inserts "
     + "on a table without a primary key") {
     withTempDir { tmp =>

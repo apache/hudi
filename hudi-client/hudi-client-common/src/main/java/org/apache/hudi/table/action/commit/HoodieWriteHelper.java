@@ -182,7 +182,7 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
       // Setting the values of the format meta columns reads the records more than once
       recordsAndNewVersions.persist(config.getTaggedRecordStorageLevel(), context, HoodieDataCacheKey.of(config.getBasePath(), instantTime));
     }
-    return ReplacedFormatMetaColumns.set(recordsAndNewVersions, table)
+    return ReplacedFormatMetaColumns.setOnMovedRecords(ReplacedFormatMetaColumns.set(recordsAndNewVersions, table), recordsAndNewVersions, table)
         .flatMap(recordAndNewVersion -> {
           HoodieRecord<T> record = recordAndNewVersion.getLeft();
           if (!recordAndNewVersion.getRight()) {

@@ -139,6 +139,55 @@ public final class ReplacedFormatMetaColumns {
     return records.filter(recordAndNewVersion -> !needsValues.apply(recordAndNewVersion)).union(located);
   }
 
+  /**
+   * Sets on each record without a location that a Spark SQL UPDATE of a table without a primary key writes for a row
+   * it moves to another partition the values for the record at the location of the row, see {@link #set}. The
+   * statement writes a moved row as a record at its location, which deletes it, and a record without a location with
+   * the same generated record key, which inserts the new version into the partition of its values, so the new version
+   * gets the values on update for the row it replaces. The record at the location has no new version, so the values
+   * are read for it here.
+   *
+   * @param recordsWithValues the records with the values set, see {@link #set}
+   * @param records           the same records before the values are set
+   * @param table             the table
+   * @return the records with the values set, the new versions of the moved rows included
+   */
+  static <T> HoodieData<Pair<HoodieRecord<T>, Boolean>> setOnMovedRecords(HoodieData<Pair<HoodieRecord<T>, Boolean>> recordsWithValues,
+                                                                         HoodieData<Pair<HoodieRecord<T>, Boolean>> records,
+                                                                         HoodieTable table) {
+    if (getFormatMetaColumns(table).isEmpty() || BaseWriteHelper.hasRecordKeyFields(table.getMetaClient().getTableConfig())) {
+      return recordsWithValues;
+    }
+    // A generated record key is the key of one row, so only a moved row has a record with and one without a location
+    HoodiePairData<String, Boolean> unlocatedKeys = records.filter(recordAndNewVersion -> !recordAndNewVersion.getLeft().isCurrentLocationKnown())
+        .mapToPair(recordAndNewVersion -> Pair.of(recordAndNewVersion.getLeft().getRecordKey(), Boolean.TRUE));
+    HoodiePairData<String, Object[]> movedValues = set(records
+        .filter(recordAndNewVersion -> recordAndNewVersion.getLeft().isCurrentLocationKnown() && !recordAndNewVersion.getRight())
+        .mapToPair(recordAndNewVersion -> Pair.of(recordAndNewVersion.getLeft().getRecordKey(), recordAndNewVersion.getLeft()))
+        .join(unlocatedKeys)
+        // The values are read for the record at the location of a moved row as for a record with a new version
+        .map(recordAndKey -> Pair.of(recordAndKey.getRight().getLeft(), true)), table)
+        .mapToPair(recordAndNewVersion -> Pair.of(recordAndNewVersion.getLeft().getRecordKey(),
+            recordAndNewVersion.getLeft().getReplacedFormatMetaColumnValues()));
+    HoodieData<Pair<HoodieRecord<T>, Boolean>> unlocatedRecords = records
+        .filter(recordAndNewVersion -> !recordAndNewVersion.getLeft().isCurrentLocationKnown())
+        // NOTE: the record may hold an instance of [[InternalRow]] pointing into a shared, mutable buffer,
+        //       so it has to be copied before the shuffle
+        .mapToPair(recordAndNewVersion -> Pair.of(recordAndNewVersion.getLeft().getRecordKey(), recordAndNewVersion.getLeft().copy()))
+        .leftOuterJoin(movedValues)
+        .values()
+        .map(recordAndValues -> {
+          HoodieRecord<T> record = recordAndValues.getLeft();
+          if (recordAndValues.getRight().isPresent()) {
+            record.unseal();
+            record.setReplacedFormatMetaColumnValues(recordAndValues.getRight().get());
+            record.seal();
+          }
+          return Pair.of(record, false);
+        });
+    return recordsWithValues.filter(recordAndNewVersion -> recordAndNewVersion.getLeft().isCurrentLocationKnown()).union(unlocatedRecords);
+  }
+
   private static Pair<Pair<String, String>, String> location(HoodieRecord<?> record) {
     return Pair.of(Pair.of(record.getPartitionPath(), record.getCurrentLocation().getFileId()), record.getCurrentLocation().getInstantTime());
   }
