@@ -294,7 +294,7 @@ public final class VectorIndexMdtSearchUtils {
    * dropped and only counted. Callers apply the mode-specific action:
    *
    * <ul>
-   *   <li>Approximate mode: keep {@link #serve()}, discard {@link #stale()} and deleted.</li>
+   *   <li>Approximate mode: keep {@link #serve()} and {@link #stale()}, discard deleted.</li>
    *   <li>Exact mode: positional-fetch {@link #serve()}, key-fallback-fetch {@link #stale()}
    *       (or throw under {@code stale.policy=fail}), discard deleted.</li>
    * </ul>

@@ -18,13 +18,12 @@
 
 package org.apache.spark.sql.hudi.analysis
 
-import org.apache.hudi.common.index.vector.{ScoredVectorPostingMatch, VectorIndexArbiter, VectorIndexMdtSearchUtils, VectorIndexOptions, VectorPostingMatch, VectorStalePolicy}
-import org.apache.hudi.common.model.HoodieRecordGlobalLocation
+import org.apache.hudi.common.index.vector.{VectorIndexOptions, VectorStalePolicy}
 import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
 import org.apache.hudi.common.table.timeline.versioning.DefaultInstantGenerator
 import org.apache.hudi.common.testutils.MockHoodieTimeline
 
-import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertSame, assertTrue}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.api.Test
 
 import scala.collection.JavaConverters._
@@ -36,22 +35,6 @@ class TestIvfRaBitQMdtSearchAlgorithm {
     // Covers both log-resident rows and base rows whose non-vector columns were updated in a log.
     assertTrue(IvfRaBitQMdtSearchAlgorithm.requiresMergedRead(sliceHasLogs = true))
     assertFalse(IvfRaBitQMdtSearchAlgorithm.requiresMergedRead(sliceHasLogs = false))
-  }
-
-  @Test
-  def testApproximateArbitrationPreservesDeltaOverlayAndRejectsStalePackedCandidate(): Unit = {
-    val refreshedLocation = new HoodieRecordGlobalLocation("new-partition", "002", "new-file", 17L)
-    val delta = scoredCandidate("key", isDelta = true, approxDistance = 0.125f)
-      .withArbiterVerdict(VectorIndexArbiter.Decision.STALE, refreshedLocation)
-    val packed = scoredCandidate("key", isDelta = false, approxDistance = 9.0f)
-      .withArbiterVerdict(VectorIndexArbiter.Decision.STALE, refreshedLocation)
-
-    val accepted = IvfRaBitQMdtSearchAlgorithm.approximateArbitratedCandidate(delta)
-    assertTrue(accepted.isDefined)
-    assertSame(delta, accepted.get)
-    assertSame(refreshedLocation, accepted.get.getLocation)
-    assertEquals(0.125f, accepted.get.getApproxDistance)
-    assertTrue(IvfRaBitQMdtSearchAlgorithm.approximateArbitratedCandidate(packed).isEmpty)
   }
 
   @Test
@@ -122,24 +105,5 @@ class TestIvfRaBitQMdtSearchAlgorithm {
     assertEquals("002", lag.firstUnmarkedInstant)
     assertEquals(2, lag.lagCount)
     assertEquals(None, IvfRaBitQMdtSearchAlgorithm.freshnessLag(Seq("001"), Some("001")))
-  }
-
-  private def scoredCandidate(
-      recordKey: String,
-      isDelta: Boolean,
-      approxDistance: Float): ScoredVectorPostingMatch = {
-    val matchCandidate = if (isDelta) {
-      VectorPostingMatch.delta(
-        recordKey, 1, 0, "old-file", "old-partition", "001", 3L,
-        Array[Byte](1), Array[Byte](2), null, null, null)
-    } else {
-      new VectorPostingMatch(
-        recordKey, 1, 0, "old-file", "old-partition", "001", 3L,
-        Array[Byte](1), Array[Byte](2), null, null, null)
-    }
-    new ScoredVectorPostingMatch(
-      matchCandidate,
-      approxDistance,
-      new HoodieRecordGlobalLocation("old-partition", "001", "old-file", 3L))
   }
 }

@@ -276,8 +276,8 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
    * Table services and rewrites before or after the index is built. Every step keeps the embeddings,
    * so the true neighbours never change. The record index keeps the insert instant across in-place
    * rewrites (COW upsert, compaction), so the arbiter must not need it to match a posting's base
-   * instant; clustering before the index is built moves rows to new file groups. Approximate search
-   * must match brute force, and exact rerank must too, by key where the slice changed.
+   * instant; clustering moves rows to new file groups. Approximate search must match brute force,
+   * and exact rerank must too, by key where the slice changed.
    */
   @ParameterizedTest
   @CsvSource(Array(
@@ -289,7 +289,9 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
     "mor, upsert schedule_compaction index",
     "mor, upsert schedule_compaction index execute_compaction",
     "cow, cluster index",
-    "mor, upsert cluster index"))
+    "cow, index cluster",
+    "mor, upsert cluster index",
+    "mor, index upsert cluster"))
   def testSearchAfterTableHistory(tableType: String, steps: String): Unit = {
     val (tableName, tablePath) = createTableWithRows(
       s"history_${tableType}_${steps.replace(' ', '_')}", GlobalRecordIndex, tableType = tableType)

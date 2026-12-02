@@ -21,7 +21,7 @@ import org.apache.hudi.SparkAdapterSupport
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.config.TypedProperties
-import org.apache.hudi.common.index.vector.{ScoredVectorPostingMatch, VectorDistanceMetric, VectorIndexArbiter, VectorIndexMdtSearchUtils, VectorIndexMetadataCache, VectorIndexOptions, VectorPostingMatch, VectorStalePolicy}
+import org.apache.hudi.common.index.vector.{VectorDistanceMetric, VectorIndexMdtSearchUtils, VectorIndexMetadataCache, VectorIndexOptions, VectorPostingMatch, VectorStalePolicy}
 import org.apache.hudi.common.model.{FileSlice, HoodieIndexDefinition, HoodieRecord}
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableMetaClient, TableSchemaResolver}
@@ -71,16 +71,6 @@ object IvfRaBitQMdtSearchAlgorithm extends VectorSearchAlgorithm with SparkAdapt
    * force returns, so every candidate in such a slice takes that path.
    */
   private[analysis] def requiresMergedRead(sliceHasLogs: Boolean): Boolean = sliceHasLogs
-
-  private[analysis] def approximateArbitratedCandidate(
-      candidate: ScoredVectorPostingMatch): Option[ScoredVectorPostingMatch] =
-    candidate.getArbiterDecision match {
-      case VectorIndexArbiter.Decision.SERVE => Some(candidate)
-      // A delta carries the updated vector code. Refreshing only its locator is safe and preserves
-      // the new score; a stale packed-block row carries old code and must never be resurrected.
-      case VectorIndexArbiter.Decision.STALE if candidate.isDelta => Some(candidate)
-      case _ => None
-    }
 
   private[analysis] case class FreshnessLag(firstUnmarkedInstant: String, lagCount: Int)
 
@@ -383,16 +373,14 @@ object IvfRaBitQMdtSearchAlgorithm extends VectorSearchAlgorithm with SparkAdapt
     } finally {
       topCandidates.unpersistWithDependencies()
     }
-    // RFC-109 RLI finalist arbiter, mandatory for correctness: exclude STALE (rewritten/moved) and
-    // DELETED finalists so approximate search never serves a posting that no longer faithfully
-    // represents a live row.
+    // RFC-109 RLI finalist arbiter, mandatory for correctness: drop DELETED finalists, and serve
+    // STALE (moved) ones at their refreshed RLI location (RFC-109 §6.3: moved keys are re-resolved).
     val arb = VectorIndexMdtSearchUtils.arbitrateMaterializedFinalists(
       ctx.metadataTable, finalists, isPartitionedRecordIndex(ctx))
-    val kept = (arb.serve.asScala ++ arb.stale.asScala).flatMap(approximateArbitratedCandidate)
-    val staleDropped = arb.staleCount - kept.count(_.getArbiterDecision == VectorIndexArbiter.Decision.STALE)
-    if (staleDropped > 0L || arb.deletedCount > 0L) {
-      LOG.info(s"[vector_search][approximate][arbiter] arbiterExclusions{stale=$staleDropped, " +
-        s"deleted=${arb.deletedCount}} kept=${kept.size}")
+    val kept = arb.serve.asScala ++ arb.stale.asScala
+    if (arb.staleCount > 0L || arb.deletedCount > 0L) {
+      LOG.info(s"[vector_search][approximate][arbiter] moved=${arb.staleCount} " +
+        s"arbiterExclusions{deleted=${arb.deletedCount}} kept=${kept.size}")
     }
     val resultRows = kept
       .sortBy(c => (c.getApproxDistance.toDouble, c.getRecordKey))
