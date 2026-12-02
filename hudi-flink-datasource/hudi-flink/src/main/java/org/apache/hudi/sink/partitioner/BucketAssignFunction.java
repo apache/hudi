@@ -218,7 +218,7 @@ public class BucketAssignFunction
         if (globalIndex) {
           // if partition path changes, emit a delete record for old partition path,
           // then update the index state using location with new partition path.
-          RowData row = record.getRowData();
+          RowData row = record.rowData();
           RowKind orginalRowKind = row.getRowKind();
           row.setRowKind(RowKind.DELETE);
           // the operationType field is used as the index operation type, and only 'I' and 'D' index operation will be written to the metadata table.

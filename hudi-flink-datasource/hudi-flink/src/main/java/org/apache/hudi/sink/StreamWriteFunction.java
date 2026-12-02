@@ -326,7 +326,7 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
 
       this.preemptiveMemorySegmentPool.setCurrentOwner(bucketID);
       try {
-        return bucket.writeRow(record.getRowData());
+        return bucket.writeRow(record.rowData());
       } finally {
         this.preemptiveMemorySegmentPool.clearCurrentOwner();
       }

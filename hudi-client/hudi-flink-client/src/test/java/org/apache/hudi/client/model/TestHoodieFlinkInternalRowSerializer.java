@@ -24,17 +24,24 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.table.runtime.typeutils.StringDataSerializer;
 import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Arrays;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -66,12 +73,29 @@ class TestHoodieFlinkInternalRowSerializer {
 
     HoodieFlinkInternalRow copied = serializer.copy(original);
     assertNotSame(original, copied);
-    assertNotSame(original.getRowData(), copied.getRowData());
+    assertNotSame(original.rowData(), copied.rowData());
     assertDataRecord(copied);
 
     DataOutputSerializer copiedOutput = new DataOutputSerializer(128);
     serializer.copy(new DataInputDeserializer(output.getCopyOfBuffer()), copiedOutput);
     assertDataRecord(serializer.deserialize(new DataInputDeserializer(copiedOutput.getCopyOfBuffer())));
+  }
+
+  @Test
+  void testIndexRecordObjectCopy() {
+    HoodieFlinkInternalRowSerializer serializer = new HoodieFlinkInternalRowSerializer(ROW_TYPE);
+    HoodieFlinkInternalRow indexRecord = new HoodieFlinkInternalRow("key", "partition", "file", "instant");
+    indexRecord.setOperationType("D");
+
+    HoodieFlinkInternalRow copied = serializer.copy(indexRecord);
+    assertNotSame(indexRecord, copied);
+    assertTrue(copied.isIndexRecord());
+    assertNull(copied.rowData());
+    assertEquals("key", copied.getRecordKey());
+    assertEquals("partition", copied.getPartitionPath());
+    assertEquals("file", copied.getFileId());
+    assertEquals("instant", copied.getInstantTime());
+    assertEquals("D", copied.getOperationType());
   }
 
   @Test
@@ -108,6 +132,72 @@ class TestHoodieFlinkInternalRowSerializer {
     assertThrows(UnsupportedOperationException.class, serializer::snapshotConfiguration);
   }
 
+  @Test
+  void testLegacyDataRecordCompatibilityAfterInputReuseAndSetters() throws IOException {
+    HoodieFlinkInternalRowSerializer serializer = new HoodieFlinkInternalRowSerializer(ROW_TYPE);
+    GenericRowData payload = GenericRowData.of(StringData.fromString("alice"), null, null, null);
+    HoodieFlinkInternalRow row = new HoodieFlinkInternalRow("null", "分区/🌍", "", "", "I", false, payload);
+    byte[] legacy = legacyBytes(false, payload, "null", "分区/🌍", "", "", "I");
+    DataOutputSerializer output = new DataOutputSerializer(128);
+    serializer.serialize(row, output);
+    assertArrayEquals(legacy, output.getCopyOfBuffer());
+
+    DataInputDeserializer input = new DataInputDeserializer(legacy);
+    HoodieFlinkInternalRow restored = serializer.deserialize(input);
+    Arrays.fill(legacy, (byte) 0);
+    input.setBuffer(legacyBytes(false, payload, "k2", "p2", "f2", "t2", "I"));
+    assertEquals("k2", serializer.deserialize(restored, input).getRecordKey());
+    assertFalse(restored.isIndexRecord());
+    assertEquals("null", restored.getRecordKey());
+    assertEquals("分区/🌍", restored.getPartitionPath());
+    assertEquals("", restored.getFileId());
+    assertEquals("", restored.getInstantTime());
+    assertEquals("I", restored.getOperationType());
+    assertEquals("alice", restored.rowData().getString(0).toString());
+
+    restored.setFileId("文件");
+    restored.setInstantTime("U");
+    restored.setOperationType("");
+    output.clear();
+    serializer.serialize(restored, output);
+    assertArrayEquals(legacyBytes(false, payload, "null", "分区/🌍", "文件", "U", ""), output.getCopyOfBuffer());
+  }
+
+  @Test
+  void testLegacyIndexRecordCompatibility() throws IOException {
+    HoodieFlinkInternalRowSerializer serializer = new HoodieFlinkInternalRowSerializer(ROW_TYPE);
+    HoodieFlinkInternalRow index = new HoodieFlinkInternalRow("键", "", "文件", "001");
+    index.setOperationType("D");
+    byte[] legacy = legacyBytes(true, null, "键", "", "文件", "001", "D");
+    DataOutputSerializer output = new DataOutputSerializer(128);
+    serializer.serialize(index, output);
+    assertArrayEquals(legacy, output.getCopyOfBuffer());
+
+    DataInputDeserializer input = new DataInputDeserializer(legacy);
+    HoodieFlinkInternalRow restored = serializer.deserialize(input);
+    assertEquals(0, input.available());
+    assertTrue(restored.isIndexRecord());
+    assertNull(restored.rowData());
+    assertEquals("键", restored.getRecordKey());
+    assertEquals("", restored.getPartitionPath());
+    assertEquals("文件", restored.getFileId());
+    assertEquals("001", restored.getInstantTime());
+    assertEquals("", restored.getOperationType());
+  }
+
+  // Build the legacy wire representation independently of HoodieFlinkInternalRowSerializer.
+  private static byte[] legacyBytes(boolean isIndexRecord, RowData payload, String... metadataFields) throws IOException {
+    DataOutputSerializer output = new DataOutputSerializer(128);
+    output.writeBoolean(isIndexRecord);
+    for (String field : metadataFields) {
+      StringDataSerializer.INSTANCE.serialize(StringData.fromString(field), output);
+    }
+    if (!isIndexRecord) {
+      new RowDataSerializer(ROW_TYPE).serialize(payload, output);
+    }
+    return output.getCopyOfBuffer();
+  }
+
   private static void assertDataRecord(HoodieFlinkInternalRow record) {
     assertFalse(record.isIndexRecord());
     assertEquals("key", record.getRecordKey());
@@ -115,11 +205,11 @@ class TestHoodieFlinkInternalRowSerializer {
     assertEquals("file", record.getFileId());
     assertEquals("instant", record.getInstantTime());
     assertEquals("I", record.getOperationType());
-    assertEquals("alice", record.getRowData().getString(0).toString());
-    assertEquals(new BigDecimal("12.34"), record.getRowData().getDecimal(1, 10, 2).toBigDecimal());
+    assertEquals("alice", record.rowData().getString(0).toString());
+    assertEquals(new BigDecimal("12.34"), record.rowData().getDecimal(1, 10, 2).toBigDecimal());
     assertEquals(Instant.parse("2025-02-03T04:05:06.123456Z"),
-        record.getRowData().getTimestamp(2, 6).toInstant());
-    assertEquals("x", record.getRowData().getArray(3).getString(0).toString());
-    assertTrue(record.getRowData().getArray(3).isNullAt(1));
+        record.rowData().getTimestamp(2, 6).toInstant());
+    assertEquals("x", record.rowData().getArray(3).getString(0).toString());
+    assertTrue(record.rowData().getArray(3).isNullAt(1));
   }
 }

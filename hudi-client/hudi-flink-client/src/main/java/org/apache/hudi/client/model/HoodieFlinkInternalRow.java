@@ -21,10 +21,13 @@ package org.apache.hudi.client.model;
 import org.apache.hudi.common.model.HoodieOperation;
 
 import lombok.Getter;
+import lombok.experimental.Accessors;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.types.BooleanValue;
+
+import javax.annotation.Nonnull;
 
 import java.io.Serializable;
 
@@ -33,6 +36,8 @@ import java.io.Serializable;
  * For serialization/deserialization {@code HoodieFlinkInternalRowTypeInfo} and {@link HoodieFlinkInternalRowSerializer} are used
  * to optimize serialization/deserialization costs.
  */
+@Getter
+@Accessors(fluent = true)
 public class HoodieFlinkInternalRow implements Serializable {
 
   private static final long serialVersionUID = 1L;
@@ -56,34 +61,42 @@ public class HoodieFlinkInternalRow implements Serializable {
   // there is no rowData for index record
   private final BooleanValue isIndexRecord;
 
-  @Getter
   private final RowData rowData;
 
-  public HoodieFlinkInternalRow(String recordKey, String partitionPath, RowData rowData) {
+  public HoodieFlinkInternalRow(@Nonnull String recordKey, @Nonnull String partitionPath, RowData rowData) {
     this(recordKey, partitionPath, "", "", "", false, rowData);
   }
 
-  public HoodieFlinkInternalRow(String recordKey, String partitionPath, String operationType, RowData rowData) {
-    this(recordKey, partitionPath, "", "", operationType, false, rowData);
-  }
-
   // constructor for index records without row data
-  public HoodieFlinkInternalRow(String recordKey, String partitionPath, String fileId, String instantTime) {
+  public HoodieFlinkInternalRow(@Nonnull String recordKey, @Nonnull String partitionPath,
+                                @Nonnull String fileId, @Nonnull String instantTime) {
     this(recordKey, partitionPath, fileId, instantTime, "", true, null);
   }
 
-  public HoodieFlinkInternalRow(String recordKey,
-                                String partitionPath,
-                                String fileId,
-                                String instantTime,
-                                String operationType,
+  public HoodieFlinkInternalRow(@Nonnull String recordKey,
+                                @Nonnull String partitionPath,
+                                @Nonnull String fileId,
+                                @Nonnull String instantTime,
+                                @Nonnull String operationType,
                                 boolean isIndexRecord,
                                 RowData rowData) {
-    this.recordKey = StringData.fromString(recordKey);
-    this.partitionPath = StringData.fromString(partitionPath);
-    this.fileId = StringData.fromString(fileId);
-    this.instantTime = StringData.fromString(instantTime);
-    this.operationType = StringData.fromString(operationType);
+    this(isIndexRecord, StringData.fromString(recordKey), StringData.fromString(partitionPath),
+        StringData.fromString(fileId), StringData.fromString(instantTime), StringData.fromString(operationType), rowData);
+  }
+
+  // Takes ownership of the strings. StringDataSerializer.deserialize gives each field its own bytes.
+  HoodieFlinkInternalRow(boolean isIndexRecord,
+                         @Nonnull StringData recordKey,
+                         @Nonnull StringData partitionPath,
+                         @Nonnull StringData fileId,
+                         @Nonnull StringData instantTime,
+                         @Nonnull StringData operationType,
+                         RowData rowData) {
+    this.recordKey = recordKey;
+    this.partitionPath = partitionPath;
+    this.fileId = fileId;
+    this.instantTime = instantTime;
+    this.operationType = operationType;
     this.isIndexRecord = new BooleanValue(isIndexRecord);
     this.rowData = rowData;
   }
@@ -96,7 +109,7 @@ public class HoodieFlinkInternalRow implements Serializable {
     return String.valueOf(partitionPath);
   }
 
-  public void setFileId(String fileId) {
+  public void setFileId(@Nonnull String fileId) {
     this.fileId = StringData.fromString(fileId);
   }
 
@@ -104,7 +117,7 @@ public class HoodieFlinkInternalRow implements Serializable {
     return String.valueOf(fileId);
   }
 
-  public void setInstantTime(String instantTime) {
+  public void setInstantTime(@Nonnull String instantTime) {
     this.instantTime = StringData.fromString(instantTime);
   }
 
@@ -112,7 +125,7 @@ public class HoodieFlinkInternalRow implements Serializable {
     return String.valueOf(instantTime);
   }
 
-  public void setOperationType(String operationType) {
+  public void setOperationType(@Nonnull String operationType) {
     this.operationType = StringData.fromString(operationType);
   }
 
@@ -125,13 +138,14 @@ public class HoodieFlinkInternalRow implements Serializable {
   }
 
   public HoodieFlinkInternalRow copy(RowDataSerializer rowDataSerializer) {
+    boolean indexRecord = this.isIndexRecord.getValue();
     return new HoodieFlinkInternalRow(
         this.recordKey.toString(),
         this.partitionPath.toString(),
         this.fileId.toString(),
         this.instantTime.toString(),
         this.operationType.toString(),
-        this.isIndexRecord.getValue(),
-        rowDataSerializer.copy(this.rowData));
+        indexRecord,
+        indexRecord ? null : rowDataSerializer.copy(this.rowData));
   }
 }
