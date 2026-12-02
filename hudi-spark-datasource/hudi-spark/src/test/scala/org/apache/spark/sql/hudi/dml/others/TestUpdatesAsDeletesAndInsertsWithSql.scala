@@ -323,33 +323,35 @@ class TestUpdatesAsDeletesAndInsertsWithSql extends HoodieSparkSqlTestBase {
     }
   }
 
-  test("Test MERGE INTO of more than one source row for a target row writing updates as deletes and inserts "
-    + "on a table without a primary key") {
-    withTempDir { tmp =>
-      val tableName = generateTableName
-      val tablePath = s"${tmp.getCanonicalPath}/$tableName"
-      withSQLConf(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() -> "true") {
-        spark.sql(
-          s"""
-             |create table $tableName (id int, name string, price double, ts int, dt string) using hudi
-             | partitioned by (dt)
-             | location '$tablePath'
-             | tblproperties (type = 'mor', preCombineField = 'ts', 'hoodie.record.merge.mode' = 'COMMIT_TIME_ORDERING')
-           """.stripMargin)
-        spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 100, 'p1'), (2, 'a2', 20.0, 100, 'p1')")
-        // Both source rows of id 1 match its row and are combined into one update, which stays located at the row
-        spark.sql(
-          s"""
-             |merge into $tableName t
-             |using (select 1 as id, 'a1m' as name, 11.0 as price, 200 as ts, 'p1' as dt
-             |  union all select 1, 'a1m', 11.0, 200, 'p1' union all select 3, 'a3', 30.0, 100, 'p1') s
-             |on t.id = s.id
-             |when matched then update set *
-             |when not matched then insert *
-           """.stripMargin)
-        checkAnswer(s"select id, name, price, ts, dt from $tableName order by id")(
-          Seq(1, "a1m", 11.0, 200, "p1"), Seq(2, "a2", 20.0, 100, "p1"), Seq(3, "a3", 30.0, 100, "p1"))
-        checkAnswer(s"select count(distinct _hoodie_record_key) from $tableName")(Seq(3))
+  Seq(true, false).foreach { updatesAsDeletesAndInserts =>
+    test(s"Test MERGE INTO of more than one source row for a target row on a table without a primary key with "
+      + s"${HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key()} $updatesAsDeletesAndInserts") {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        withSQLConf(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() -> updatesAsDeletesAndInserts.toString) {
+          spark.sql(
+            s"""
+               |create table $tableName (id int, name string, price double, ts int, dt string) using hudi
+               | partitioned by (dt)
+               | location '$tablePath'
+               | tblproperties (type = 'mor', preCombineField = 'ts', 'hoodie.record.merge.mode' = 'COMMIT_TIME_ORDERING')
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 100, 'p1'), (2, 'a2', 20.0, 100, 'p1')")
+          // Both source rows of id 1 match its row and are combined into one update, which stays located at the row
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (select 1 as id, 'a1m' as name, 11.0 as price, 200 as ts, 'p1' as dt
+               |  union all select 1, 'a1m', 11.0, 200, 'p1' union all select 3, 'a3', 30.0, 100, 'p1') s
+               |on t.id = s.id
+               |when matched then update set *
+               |when not matched then insert *
+             """.stripMargin)
+          checkAnswer(s"select id, name, price, ts, dt from $tableName order by id")(
+            Seq(1, "a1m", 11.0, 200, "p1"), Seq(2, "a2", 20.0, 100, "p1"), Seq(3, "a3", 30.0, 100, "p1"))
+          checkAnswer(s"select count(distinct _hoodie_record_key) from $tableName")(Seq(3))
+        }
       }
     }
   }
