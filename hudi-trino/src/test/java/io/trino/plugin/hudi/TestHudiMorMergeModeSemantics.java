@@ -48,7 +48,8 @@ public class TestHudiMorMergeModeSemantics
         return HudiQueryRunner.builder()
                 .setDataLoader(new CompositeHudiTablesInitializer(
                         new EventTimeDeletesHudiTablesInitializer(),
-                        new CommitTimeOrderingHudiTablesInitializer()))
+                        new CommitTimeOrderingHudiTablesInitializer(),
+                        CommitTimeOrderingHudiTablesInitializer.spillingEveryLogRecord()))
                 .addConnectorProperties(connectorProperties())
                 .build();
     }

@@ -62,4 +62,13 @@ public class TestHudiMorMergeModeSemanticsVectorizedRead
                     .containsExactlyInAnyOrderElementsOf(expected.getMaterializedRows());
         }
     }
+
+    @Test
+    public void testSpilledLogRecordsFallBackToTheMergeRead()
+    {
+        // The split's log records spill, so the load hands the split to the merge read, which reads them again
+        String sql = "SELECT key, name, value FROM " + CommitTimeOrderingHudiTablesInitializer.SPILLING_RT_TABLE_NAME;
+        assertThat(connectorMetric(getQueryRunner(), getSession(), sql, HudiVectorizedMorPageSource.VECTORIZED_MOR_SPLITS)).isZero();
+        assertQuery(sql, "VALUES ('k1', 'k1_updated', CAST(11 AS BIGINT)), ('k3', 'k3_base', 30)");
+    }
 }
