@@ -1211,6 +1211,16 @@ public class HoodieIndexUtils {
   }
 
   /**
+   * Sets the row position of each located record that has none, see {@link #tagPositionsOfLocatedRecords}, for a write
+   * that splits each located record that is not a delete into a positional delete and an insert after this.
+   */
+  public static <R> HoodieData<HoodieRecord<R>> tagPositionsOfLocatedUpdates(HoodieData<HoodieRecord<R>> taggedRecords,
+                                                                          HoodieWriteConfig config,
+                                                                          HoodieTable table) {
+    return tagPositionsOfLocatedRecords(taggedRecords, true, config, table);
+  }
+
+  /**
    * Sets the row position of each tagged record whose location has none, read from the latest base
    * file of the located file group the way the simple index reads it. The update-as-delete-insert write
    * mode writes the delete of a located record to the log as a positional delete against that base file.

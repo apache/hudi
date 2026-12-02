@@ -138,7 +138,14 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
                                                                    HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table,
                                                                    int configuredShuffleParallelism) {
     int parallelism = deduceShuffleParallelism(taggedRecords, configuredShuffleParallelism);
-    return splitLocatedRecords(keepLatestLocations(taggedRecords, parallelism), instantTime, context, table);
+    HoodieData<HoodieRecord<T>> latestRecords = keepLatestLocations(taggedRecords, parallelism);
+    if (!ReplacedFormatMetaColumns.getFormatMetaColumns(table).isEmpty()) {
+      // The values of the format meta columns are read at the position of each located record, which a record located
+      // through its meta fields, as a Spark SQL MERGE INTO of a table without a primary key locates the rows it
+      // matches, does not have yet
+      latestRecords = HoodieIndexUtils.tagPositionsOfLocatedUpdates(latestRecords, table.getConfig(), table);
+    }
+    return splitLocatedRecords(latestRecords, instantTime, context, table);
   }
 
   @Override

@@ -20,16 +20,19 @@ package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.DataSourceWriteOptions.{OPERATION, SPARK_SQL_INSERT_INTO_OPERATION, SPARK_SQL_OPTIMIZED_WRITES, UPSERT_OPERATION_OPT_VAL}
 import org.apache.hudi.common.config.HoodieMetadataConfig
+import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.table.TableSchemaResolver
 import org.apache.hudi.common.table.log.HoodieLogFormat
 import org.apache.hudi.common.table.log.block.HoodieDeleteBlock
-import org.apache.hudi.common.testutils.HoodieTestUtils
+import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.common.testutils.{HoodieTestUtils, RowLineageTestUtils}
 import org.apache.hudi.common.util.ConfigUtils.DEFAULT_HUDI_CONFIG_FOR_READER
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieWriteConfig}
 import org.apache.hudi.core.io.storage.HoodieIOFactory
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.table.action.commit.BaseWriteHelper
+import org.apache.hudi.tableformat.TestTableFormat
 
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.functions.lit
@@ -356,6 +359,29 @@ class TestUpdatesAsDeletesAndInsertsWithSql extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test MERGE INTO matching rows of a table without a primary key of a format with format meta columns "
+    + "writing updates as deletes and inserts") {
+    withTable("SIMPLE", partitioned = true, keyed = false, rowLineage = true) { (tableName, tablePath) =>
+      // The test table format keeps its timeline and row lineage by the base path the writer gives the table
+      val basePath = s"file:$tablePath"
+      val rowIds = rowIdsByRecordKey(basePath)
+      spark.sql(
+        s"""
+           |merge into $tableName t
+           |using (select 1 as id, 'a1m' as name, 11.0 as price, 'p1' as dt) s
+           |on t.id = s.id
+           |when matched then update set *
+         """.stripMargin)
+      checkAnswer(s"select id, name, price, dt from $tableName order by id")(
+        Seq(1, "a1m", 11.0, "p1"), Seq(2, "a2", 20.0, "p1"), Seq(3, "a3", 30.0, "p1"),
+        Seq(4, "a4", 40.0, "p2"), Seq(5, "a5", 50.0, "p2"))
+      assertEquals(Seq(1), positionallyDeletedIds(basePath))
+      // The new version of the row keeps its row ID
+      val recordKey = recordKeyOf(tableName, 1)
+      assertEquals(rowIds(recordKey), rowIdsByRecordKey(basePath, latestDeltaCommit(basePath))(recordKey))
+    }
+  }
+
   test("Test UPDATE and DELETE of rows updated in log files before writing updates as deletes and inserts "
     + "on a table without a primary key") {
     withTempDir { tmp =>
@@ -470,12 +496,18 @@ class TestUpdatesAsDeletesAndInsertsWithSql extends HoodieSparkSqlTestBase {
   private def withTable(indexType: String)(f: (String, String) => Unit): Unit =
     withTable(indexType, partitioned = true, keyed = true)(f)
 
-  private def withTable(indexType: String, partitioned: Boolean, keyed: Boolean)(f: (String, String) => Unit): Unit = {
+  /**
+   * With `rowLineage`, the table is of the test table format with its row lineage columns, see [[TestTableFormat]].
+   */
+  private def withTable(indexType: String, partitioned: Boolean, keyed: Boolean, rowLineage: Boolean = false)
+                       (f: (String, String) => Unit): Unit = {
     withTempDir { tmp =>
       val tableName = generateTableName
       val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+      // The test table format has no metadata table to prune partitions with
       withSQLConf(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() -> "true", "hoodie.index.type" -> indexType,
-        HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> String.valueOf(indexType == "RECORD_INDEX")) {
+        HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> String.valueOf(indexType == "RECORD_INDEX"),
+        HoodieMetadataConfig.ENABLE.key -> String.valueOf(!rowLineage)) {
         spark.sql(
           s"""
              |create table $tableName (
@@ -489,9 +521,14 @@ class TestUpdatesAsDeletesAndInsertsWithSql extends HoodieSparkSqlTestBase {
              | tblproperties (
              |  type = 'mor',
              |  ${if (keyed) "primaryKey = 'id'," else ""}
+             |  ${if (rowLineage) "'hoodie.table.format' = 'test-format'," else ""}
              |  'hoodie.record.merge.mode' = 'COMMIT_TIME_ORDERING'
              | )
            """.stripMargin)
+        if (rowLineage) {
+          TestTableFormat.setTableFormatConfigs(HoodieTestUtils.createMetaClient(HoodieTestUtils.getDefaultStorageConf, tablePath),
+            Map(TestTableFormat.ROW_LINEAGE_ENABLED -> "true").asJava)
+        }
         spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 'p1'), (2, 'a2', 20.0, 'p1'), (3, 'a3', 30.0, 'p1'),"
           + " (4, 'a4', 40.0, 'p2'), (5, 'a5', 50.0, 'p2')")
         f(tableName, tablePath)
@@ -514,6 +551,34 @@ class TestUpdatesAsDeletesAndInsertsWithSql extends HoodieSparkSqlTestBase {
       .map(row => row.getString(0) -> row.getInt(1)).toMap
     positionalDeletes(tablePath, partitioned).map(idsByRecordKey).sorted
   }
+
+  /**
+   * The row ID of each row of the latest base files of a partitioned table of [[withTable]] with row lineage by record
+   * key, of the base files the given instant writes if any, see [[RowLineageTestUtils.deriveRowLineage]]. The base
+   * files of a write that inserted each row once hold every record key once.
+   */
+  private def rowIdsByRecordKey(basePath: String, instant: Option[String] = None): Map[String, Long] = {
+    val storageConf = HoodieTestUtils.getDefaultStorageConf
+    val metaClient = HoodieTestUtils.createMetaClient(storageConf, basePath)
+    val fsView = HoodieTableFileSystemView.fileListingBasedFileSystemView(
+      new HoodieLocalEngineContext(storageConf), metaClient, metaClient.getActiveTimeline.filterCompletedInstants)
+    val baseFiles = try {
+      partitions(true).flatMap(fsView.getLatestBaseFiles(_).iterator().asScala).filter(baseFile => instant.forall(_ == baseFile.getCommitTime))
+    } finally {
+      fsView.close()
+    }
+    baseFiles.flatMap(RowLineageTestUtils.deriveRowLineage(storageConf, basePath, _).asScala)
+      .map { case (recordKey, rowLineage) => recordKey -> rowLineage.getLeft.longValue() }.toMap
+  }
+
+  private def latestDeltaCommit(basePath: String): Option[String] =
+    Some(HoodieTestUtils.createMetaClient(HoodieTestUtils.getDefaultStorageConf, basePath).getActiveTimeline
+      .getDeltaCommitTimeline.filterCompletedInstants.lastInstant.get.requestedTime)
+
+  private def recordKeyOf(tableName: String, id: Int): String =
+    spark.sql(s"select _hoodie_record_key from $tableName where id = $id").collect().map(_.getString(0)).toSeq match {
+      case Seq(recordKey) => recordKey
+    }
 
   private def partitions(partitioned: Boolean): Seq[String] = if (partitioned) Seq("dt=p1", "dt=p2") else Seq("")
 
