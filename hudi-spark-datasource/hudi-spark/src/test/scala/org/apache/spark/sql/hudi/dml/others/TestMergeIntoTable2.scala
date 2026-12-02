@@ -2630,6 +2630,44 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test MergeInto and Update move a record across partitions of a pluggable-format table with a record key") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, dep string) using hudi
+             | tblproperties (type = '$tableType', primaryKey = 'id', 'hoodie.table.format' = 'test-format',
+             |   'hoodie.table.format.test.metadata.table.enabled' = 'true')
+             | partitioned by (dep)
+             | location '$tablePath'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'd1'), (2, 'a2', 'd1'), (3, 'a3', 'd2'), (4, 'a4', 'd2')")
+
+        // id 1 takes the partition the source names, id 2 one other than the source value it is looked up under
+        spark.sql(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'a1m' as name, 'd2' as dep, 'd2' as new_dep
+             |   union all select 2, 'a2m', 'd1', 'd3' union all select 4, 'a4m', 'd2', 'd2') s
+             | on t.id = s.id
+             | when matched and s.id = 1 then update set *
+             | when matched and s.id = 2 then update set id = s.id, name = s.name, dep = s.new_dep
+             | when matched and s.id = 4 then update set id = s.id, name = s.name, dep = s.new_dep
+           """.stripMargin)
+        spark.sql(s"update $tableName set dep = 'd1', name = 'a3u' where id = 3")
+        checkPartitionedRows(tableName, "dep")(
+          Seq(1, "a1m", "d2"), Seq(2, "a2m", "d3"), Seq(3, "a3u", "d1"), Seq(4, "a4m", "d2"))
+        if (tableType == "mor") {
+          compactAndCheck(tableName)
+          checkPartitionedRows(tableName, "dep")(
+            Seq(1, "a1m", "d2"), Seq(2, "a2m", "d3"), Seq(3, "a3u", "d1"), Seq(4, "a4m", "d2"))
+        }
+      }
+    }
+  }
+
   test("Test MergeInto finds a record that Update moves across partitions through the record index") {
     withSQLConf("hoodie.index.type" -> "RECORD_INDEX", HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true",
       HoodieIndexConfig.RECORD_INDEX_UPDATE_PARTITION_PATH_ENABLE.key -> "true") {
@@ -2659,6 +2697,74 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
                | when not matched then insert *
              """.stripMargin)
           checkPartitionedRows(tableName, "dep")(Seq(1, "a1m", "d2"), Seq(2, "a2m", "d3"))
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto and Update refuse to move a record of a table whose index is not global") {
+    // A pluggable-format table with SIMPLE set in its table properties or in the session, and a native table, whose
+    // default index stays non-global
+    val pluggableFormat = "'hoodie.table.format' = 'test-format', 'hoodie.table.format.test.metadata.table.enabled' = 'true'"
+    Seq(
+      ("table properties", s"$pluggableFormat, 'hoodie.index.type' = 'SIMPLE'", Seq.empty[(String, String)]),
+      ("session", pluggableFormat, Seq("hoodie.index.type" -> "SIMPLE")),
+      ("native default", "'hoodie.metadata.enable' = 'true'", Seq.empty[(String, String)])).foreach {
+      case (setup, properties, sessionConf) =>
+        withTempDir { tmp =>
+          Seq("cow", "mor").foreach { tableType =>
+            withSQLConf(sessionConf: _*) {
+              val tableName = generateTableName
+              val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+              spark.sql(
+                s"""
+                   | create table $tableName (id int, name string, dep string) using hudi
+                   | tblproperties (type = '$tableType', primaryKey = 'id', $properties)
+                   | partitioned by (dep)
+                   | location '$tablePath'
+                 """.stripMargin)
+              spark.sql(s"insert into $tableName values (1, 'a1', 'd1')")
+              withClue(s"$setup, $tableType: ") {
+                checkExceptionContain(
+                  s"""
+                     | merge into $tableName t
+                     | using (select 1 as id, 'a1m' as name, 'd1' as dep, 'd9' as new_dep) s
+                     | on t.id = s.id
+                     | when matched then update set id = s.id, name = s.name, dep = s.new_dep
+                   """.stripMargin)(
+                  "Detected disallowed assignment clause in MERGE INTO statement for partition field `dep`")
+                checkExceptionContain(s"update $tableName set dep = 'd9' where id = 1")(
+                  "Detected disallowed assignment clause in UPDATE statement for partition field `dep`")
+                checkPartitionedRows(tableName, "dep")(Seq(1, "a1", "d1"))
+              }
+            }
+          }
+        }
+    }
+  }
+
+  test("Test a DataFrame upsert by path takes the index a pluggable-format table is created with") {
+    // The upsert names no index, so a key stays in its partition only under the index of the table properties
+    Seq(("'hoodie.index.type' = 'SIMPLE', ", Seq(Seq(1, "a1", "d1"), Seq(1, "a1u", "d2"))),
+      ("", Seq(Seq(1, "a1u", "d2")))).foreach { case (index, expected) =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             | create table $tableName (id int, name string, dep string) using hudi
+             | tblproperties (primaryKey = 'id', $index'hoodie.table.format' = 'test-format',
+             |   'hoodie.table.format.test.metadata.table.enabled' = 'true')
+             | partitioned by (dep)
+             | location '$tablePath'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'd1')")
+
+        spark.createDataFrame(Seq((1, "a1u", "d2"))).toDF("id", "name", "dep")
+          .write.format("hudi").mode("append").save(s"file:$tablePath")
+        spark.sql(s"refresh table $tableName")
+        withClue(s"table properties: $index") {
+          checkAnswer(s"select id, name, dep from $tableName order by id, dep")(expected: _*)
         }
       }
     }
