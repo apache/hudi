@@ -111,11 +111,22 @@ object HoodieWriterUtils {
     if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(tableFormat)
       && !isSet(HoodieIndexConfig.INDEX_TYPE.key, HoodieIndexConfig.INDEX_CLASS_NAME.key)
       && isSet(HoodieTableConfig.RECORDKEY_FIELDS.key, RECORDKEY_FIELD.key)
-      && isSet(HoodieTableConfig.PARTITION_FIELDS.key, PARTITIONPATH_FIELD.key)) {
+      && isSet(HoodieTableConfig.PARTITION_FIELDS.key, PARTITIONPATH_FIELD.key)
+      && partitionsByKeyGenerator(parameters)) {
       parameters + (HoodieIndexConfig.INDEX_TYPE.key -> HoodieIndex.IndexType.GLOBAL_SIMPLE.name)
     } else {
       parameters
     }
+  }
+
+  /**
+   * Whether the key generator the parameters name, if any, writes the table by its partition fields, which a
+   * non-partitioned key generator ignores.
+   */
+  private def partitionsByKeyGenerator(parameters: Map[String, String]): Boolean = {
+    val keyGenClass = getOriginKeyGenerator(parameters)
+    isNullOrEmpty(keyGenClass) ||
+      !isNullOrEmpty(SparkKeyGenUtils.getPartitionColumns(Option(keyGenClass), TypedProperties.fromMap(parameters.asJava)))
   }
 
   /**

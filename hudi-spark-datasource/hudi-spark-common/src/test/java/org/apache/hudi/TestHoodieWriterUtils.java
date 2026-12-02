@@ -86,6 +86,24 @@ class TestHoodieWriterUtils extends HoodieClientTestBase {
     assertEquals(expectedIndexType, defaulted.isDefined() ? defaulted.get() : null);
   }
 
+  @ParameterizedTest
+  @CsvSource({
+      // key generator class, expected index type: a non-partitioned key generator ignores the partition field
+      "org.apache.hudi.keygen.NonpartitionedKeyGenerator,",
+      "org.apache.hudi.keygen.SimpleKeyGenerator,GLOBAL_SIMPLE",
+      "org.apache.hudi.keygen.ComplexKeyGenerator,GLOBAL_SIMPLE"})
+  void testDefaultIndexOfTableFormatWithKeyGenerator(String keyGeneratorClass, String expectedIndexType) {
+    Properties properties = new Properties();
+    properties.put(HoodieTableConfig.TABLE_FORMAT.key(), "test-format");
+    properties.put(DataSourceWriteOptions.RECORDKEY_FIELD().key(), "id");
+    properties.put(DataSourceWriteOptions.PARTITIONPATH_FIELD().key(), "dep");
+    properties.put(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME().key(), keyGeneratorClass);
+
+    Option<String> defaulted = HoodieWriterUtils.withDefaultIndexOfTableFormat(JavaScalaConverters.convertJavaPropertiesToScalaMap(properties))
+        .get(HoodieIndexConfig.INDEX_TYPE.key());
+    assertEquals(expectedIndexType, defaulted.isDefined() ? defaulted.get() : null);
+  }
+
   private static void putIfNotNull(Properties properties, String key, String value) {
     if (value != null) {
       properties.put(key, value);
