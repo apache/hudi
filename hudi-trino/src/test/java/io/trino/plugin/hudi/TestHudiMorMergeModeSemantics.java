@@ -20,6 +20,8 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -47,7 +49,16 @@ public class TestHudiMorMergeModeSemantics
                 .setDataLoader(new CompositeHudiTablesInitializer(
                         new EventTimeDeletesHudiTablesInitializer(),
                         new CommitTimeOrderingHudiTablesInitializer()))
+                .addConnectorProperties(connectorProperties())
                 .build();
+    }
+
+    /**
+     * Catalog properties of the query runner, on top of the defaults.
+     */
+    protected Map<String, String> connectorProperties()
+    {
+        return Map.of();
     }
 
     @Test
