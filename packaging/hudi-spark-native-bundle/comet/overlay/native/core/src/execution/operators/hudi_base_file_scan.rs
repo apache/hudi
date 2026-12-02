@@ -30,7 +30,10 @@
 //! first, a few files ahead of the read, through the cache the Parquet scan
 //! reads it from again. A file that stores a required column as another type,
 //! or lacks a required column that is not a table data column, goes to the
-//! hudi-rs reader along with the slices that have log files.
+//! hudi-rs reader along with the slices that have log files. The hudi-rs
+//! reader does not rebase dates and timestamps a writer stored in the hybrid
+//! Julian calendar, so for such a file the route rebases those columns of the
+//! reader's output by the file's own policy, as Spark's Parquet reader does.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -38,7 +41,7 @@ use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
@@ -46,6 +49,7 @@ use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanC
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
@@ -58,9 +62,12 @@ use datafusion::physical_plan::{
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use parquet::arrow::parquet_to_arrow_schema;
-use parquet::file::metadata::PageIndexPolicy;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 
 use super::hudi_scan::HudiFileSliceSpec;
+use crate::parquet::datetime_rebase::{
+    resolve_file_rebase_policies, stamp_int96_leaves, wrap_datetime_rebase, SessionRebaseModes,
+};
 
 /// Bytes read from the end of a base file to load its footer in one request.
 /// A Hudi base file keeps its bloom filter in the footer, which takes the
@@ -95,6 +102,16 @@ pub struct HudiBaseFileSlices {
     /// The table's data columns, without its partition columns, lowercased
     /// unless `case_sensitive`. A base file may lack only these.
     pub table_data_columns: Arc<HashSet<String>>,
+    /// The read modes for files whose footer does not name the calendar.
+    pub(crate) rebase_modes: SessionRebaseModes,
+}
+
+/// What reads a base file.
+enum BaseFileRoute {
+    Parquet,
+    /// The hudi-rs reader, with the expressions that replace the column at
+    /// each index of its output with the column rebased by the file's calendar.
+    HudiReader(Vec<(usize, Arc<dyn PhysicalExpr>)>),
 }
 
 pub struct HudiBaseFileRouteExec {
@@ -226,14 +243,15 @@ fn stores_required_types(
 /// Loads the base file's footer and page index into the cache Comet's Parquet
 /// scan reads them from, with the request that scan would issue, and checks
 /// the file's schema against the required one.
-async fn is_plain_parquet_read(
+async fn base_file_route(
     store: Arc<dyn ObjectStore>,
     metadata_cache: Arc<FileMetadataCache>,
     file: &PartitionedFile,
     required: &Schema,
     case_sensitive: bool,
     table_data_columns: &HashSet<String>,
-) -> DFResult<bool> {
+    rebase_modes: SessionRebaseModes,
+) -> DFResult<BaseFileRoute> {
     let metadata = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
         .with_file_metadata_cache(Some(metadata_cache))
         .with_page_index_policy(Some(PageIndexPolicy::Optional))
@@ -242,15 +260,113 @@ async fn is_plain_parquet_read(
         .await?;
     // The schema as the Parquet types give it, without the arrow schema a
     // writer may have embedded in the footer.
-    match parquet_to_arrow_schema(metadata.file_metadata().schema_descr(), None) {
-        Ok(file_schema) => Ok(stores_required_types(
-            &file_schema,
-            required,
-            case_sensitive,
-            table_data_columns,
-        )),
-        Err(_) => Ok(false),
+    let plain = match parquet_to_arrow_schema(metadata.file_metadata().schema_descr(), None) {
+        Ok(file_schema) => {
+            stores_required_types(&file_schema, required, case_sensitive, table_data_columns)
+        }
+        Err(_) => false,
+    };
+    if plain {
+        Ok(BaseFileRoute::Parquet)
+    } else {
+        calendar_rebase(&metadata, required, case_sensitive, rebase_modes)
+            .map(BaseFileRoute::HudiReader)
     }
+}
+
+fn is_date_or_timestamp(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Date32 | DataType::Timestamp(_, _))
+}
+
+fn index_of(schema: &Schema, name: &str, case_sensitive: bool) -> Option<usize> {
+    schema.fields().iter().position(|field| {
+        if case_sensitive {
+            field.name() == name
+        } else {
+            field.name().eq_ignore_ascii_case(name)
+        }
+    })
+}
+
+/// For each required date or timestamp column the file stores in a calendar
+/// Spark's Parquet reader would rebase, the column's index in the required
+/// schema and the expression that rebases it there, with the per-file policy
+/// Comet's Parquet scan resolves from the same footer.
+fn calendar_rebase(
+    metadata: &ParquetMetaData,
+    required: &Schema,
+    case_sensitive: bool,
+    rebase_modes: SessionRebaseModes,
+) -> DFResult<Vec<(usize, Arc<dyn PhysicalExpr>)>> {
+    if !required
+        .fields()
+        .iter()
+        .any(|f| is_date_or_timestamp(f.data_type()))
+    {
+        return Ok(vec![]);
+    }
+    let stamped = stamp_int96_leaves(metadata);
+    let file_metadata = stamped.as_ref().unwrap_or(metadata).file_metadata();
+    let physical: SchemaRef = Arc::new(parquet_to_arrow_schema(
+        file_metadata.schema_descr(),
+        file_metadata.key_value_metadata(),
+    )?);
+    let policies = resolve_file_rebase_policies(&physical, rebase_modes);
+    if !policies.any_rebase_needed() {
+        return Ok(vec![]);
+    }
+    let requested: Vec<Option<&DataType>> = physical
+        .fields()
+        .iter()
+        .map(|field| {
+            index_of(required, field.name(), case_sensitive).map(|i| required.field(i).data_type())
+        })
+        .collect();
+    let policies = policies.restrict_to_requested(&physical, &requested, case_sensitive, false);
+    let mut rebase = Vec::new();
+    for (index, field) in required.fields().iter().enumerate() {
+        if !is_date_or_timestamp(field.data_type()) {
+            continue;
+        }
+        let Some(physical_index) = index_of(&physical, field.name(), case_sensitive) else {
+            continue;
+        };
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), physical_index));
+        let wrapped = wrap_datetime_rebase(Arc::clone(&column), &physical, &policies)?;
+        if Arc::ptr_eq(&wrapped, &column) {
+            continue;
+        }
+        // The policy follows the column's place in the file; the reader's
+        // output holds the column at its place in the required schema.
+        let wrapped = wrapped
+            .transform(|e| match e.downcast_ref::<Column>() {
+                Some(c) => Ok(Transformed::yes(
+                    Arc::new(Column::new(c.name(), index)) as Arc<dyn PhysicalExpr>
+                )),
+                None => Ok(Transformed::no(e)),
+            })?
+            .data;
+        rebase.push((index, wrapped));
+    }
+    Ok(rebase)
+}
+
+/// Replaces each rebased column of `batch`.
+fn rebase_columns(
+    batch: RecordBatch,
+    rebase: &[(usize, Arc<dyn PhysicalExpr>)],
+) -> DFResult<RecordBatch> {
+    let num_rows = batch.num_rows();
+    let mut columns = batch.columns().to_vec();
+    for (index, expr) in rebase {
+        columns[*index] = expr.evaluate(&batch)?.into_array(num_rows)?;
+    }
+    RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )
+    .map_err(|e| DataFusionError::Execution(format!("Hudi base file rebase failed: {e}")))
 }
 
 /// The Parquet scan over `files` only.
@@ -332,7 +448,8 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
         let hudi_scan = Arc::clone(&self.hudi_scan);
         let context_for_merged = Arc::clone(&context);
         let baseline = BaselineMetrics::new(&self.metrics, 0);
-        let parquet_slices = MetricBuilder::new(&self.metrics).global_counter(PARQUET_SLICES_METRIC);
+        let parquet_slices =
+            MetricBuilder::new(&self.metrics).global_counter(PARQUET_SLICES_METRIC);
         let hudi_reader_slices =
             MetricBuilder::new(&self.metrics).global_counter(HUDI_READER_SLICES_METRIC);
         let hudi_reader_slices_for_base = hudi_reader_slices.clone();
@@ -360,6 +477,7 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
                     metadata_cache,
                     case_sensitive,
                     table_data_columns,
+                    rebase_modes,
                 } = base_files;
                 let hudi_scan = Arc::clone(&self.hudi_scan);
                 let hudi_reader_slices = hudi_reader_slices_for_base.clone();
@@ -382,7 +500,7 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
                         let parquet_slices = parquet_slices.clone();
                         let hudi_reader_slices = hudi_reader_slices.clone();
                         async move {
-                            let checked: Vec<(HudiFileSliceSpec, PartitionedFile, bool)> =
+                            let checked: Vec<(HudiFileSliceSpec, PartitionedFile, BaseFileRoute)> =
                                 futures::future::try_join_all(window.into_iter().map(
                                     |(slice, file)| {
                                         let object_store = Arc::clone(&object_store);
@@ -390,13 +508,14 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
                                         let required = Arc::clone(&required);
                                         let table_data_columns = Arc::clone(&table_data_columns);
                                         async move {
-                                            let plain = is_plain_parquet_read(
+                                            let route = base_file_route(
                                                 object_store,
                                                 metadata_cache,
                                                 &file,
                                                 required.as_ref(),
                                                 case_sensitive,
                                                 table_data_columns.as_ref(),
+                                                rebase_modes,
                                             )
                                             .await
                                             .map_err(|e| {
@@ -405,23 +524,29 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
                                                     slice.base_file_path
                                                 ))
                                             })?;
-                                            Ok::<_, DataFusionError>((slice, file, plain))
+                                            Ok::<_, DataFusionError>((slice, file, route))
                                         }
                                     },
                                 ))
                                 .await?;
                             let mut parquet_files = Vec::new();
                             let mut other_slices = Vec::new();
-                            for (slice, file, plain) in checked {
-                                if plain {
-                                    parquet_files.push(file);
-                                } else {
-                                    other_slices.push(slice);
+                            let mut rebased_slices = Vec::new();
+                            for (slice, file, route) in checked {
+                                match route {
+                                    BaseFileRoute::Parquet => parquet_files.push(file),
+                                    BaseFileRoute::HudiReader(rebase) if rebase.is_empty() => {
+                                        other_slices.push(slice)
+                                    }
+                                    BaseFileRoute::HudiReader(rebase) => {
+                                        rebased_slices.push((slice, rebase))
+                                    }
                                 }
                             }
                             parquet_slices.add(parquet_files.len());
-                            hudi_reader_slices.add(other_slices.len());
-                            let mut streams: Vec<SendableRecordBatchStream> = Vec::with_capacity(2);
+                            hudi_reader_slices.add(other_slices.len() + rebased_slices.len());
+                            let mut streams: Vec<SendableRecordBatchStream> =
+                                Vec::with_capacity(2 + rebased_slices.len());
                             if !parquet_files.is_empty() {
                                 streams.push(
                                     with_files(&parquet_scan, parquet_files)?
@@ -429,7 +554,19 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
                                 );
                             }
                             if !other_slices.is_empty() {
-                                streams.push(hudi_scan(other_slices).execute(0, context)?);
+                                streams.push(
+                                    hudi_scan(other_slices).execute(0, Arc::clone(&context))?,
+                                );
+                            }
+                            // Each slice whose file needs rebasing is read alone, so every
+                            // batch of the stream comes from that file.
+                            for (slice, rebase) in rebased_slices {
+                                let stream = hudi_scan(vec![slice]).execute(0, Arc::clone(&context))?;
+                                let schema = stream.schema();
+                                streams.push(Box::pin(RecordBatchStreamAdapter::new(
+                                    schema,
+                                    stream.map(move |batch| rebase_columns(batch?, &rebase)),
+                                )));
                             }
                             Ok::<_, DataFusionError>(futures::stream::iter(streams).flatten())
                         }
@@ -438,13 +575,11 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
                     .boxed()
             }
         };
-        let batches = base_files
-            .chain(merged)
-            .map(move |batch| {
-                let batch = with_output_schema(batch?, &schema)?;
-                baseline.record_output(batch.num_rows());
-                Ok(batch)
-            });
+        let batches = base_files.chain(merged).map(move |batch| {
+            let batch = with_output_schema(batch?, &schema)?;
+            baseline.record_output(batch.num_rows());
+            Ok(batch)
+        });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.output_schema),
@@ -454,5 +589,169 @@ impl ExecutionPlan for HudiBaseFileRouteExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parquet::datetime_rebase::RebaseReadMode;
+    use arrow::array::{Array, Date32Array, Int64Array};
+    use arrow::datatypes::Field;
+    use bytes::Bytes;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
+    use parquet::file::properties::WriterProperties;
+
+    /// Days from 1970-01-01 to a proleptic Gregorian civil date.
+    fn proleptic_days(year: i64, month: i64, day: i64) -> i32 {
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = (month + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        (era * 146_097 + doe - 719_468) as i32
+    }
+
+    /// A one-row-group file with an `id` and a `d` column, whose footer carries `key_values`.
+    fn file_metadata(days: i32, key_values: Vec<KeyValue>) -> ParquetMetaData {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d", DataType::Date32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Date32Array::from(vec![days])),
+            ],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(key_values))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        ParquetMetaDataReader::new()
+            .parse_and_finish(&Bytes::from(bytes))
+            .unwrap()
+    }
+
+    fn spark_writer(version: &str, legacy: bool) -> Vec<KeyValue> {
+        let mut key_values = vec![KeyValue::new(
+            "org.apache.spark.version".to_string(),
+            version.to_string(),
+        )];
+        if legacy {
+            key_values.push(KeyValue::new(
+                "org.apache.spark.legacyDateTime".to_string(),
+                String::new(),
+            ));
+        }
+        key_values
+    }
+
+    /// The required schema a reader output holds `d` in, at another index than the file.
+    fn required() -> Schema {
+        Schema::new(vec![
+            Field::new("d", DataType::Date32, true),
+            Field::new("cnt", DataType::Int64, true),
+        ])
+    }
+
+    fn rebased_day(metadata: &ParquetMetaData, stored: i32, modes: SessionRebaseModes) -> i32 {
+        let rebase = calendar_rebase(metadata, &required(), false, modes).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(required()),
+            vec![
+                Arc::new(Date32Array::from(vec![stored])),
+                Arc::new(Int64Array::from(vec![7])),
+            ],
+        )
+        .unwrap();
+        let rebased = rebase_columns(batch, &rebase).unwrap();
+        assert_eq!(
+            rebased.column(1).as_ref(),
+            &Int64Array::from(vec![7]) as &dyn Array
+        );
+        rebased
+            .column(0)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    #[test]
+    fn rebases_dates_a_legacy_writer_stored() {
+        // A legacy writer stores 1500-01-01 as the Julian calendar's day count, which the
+        // proleptic Gregorian calendar reads as 1500-01-10.
+        let gregorian = proleptic_days(1500, 1, 1);
+        let julian = proleptic_days(1500, 1, 10);
+        let modes = SessionRebaseModes::default();
+        let legacy = file_metadata(julian, spark_writer("3.5.5", true));
+        assert_eq!(rebased_day(&legacy, julian, modes), gregorian);
+        let spark2 = file_metadata(julian, spark_writer("2.4.8", false));
+        assert_eq!(rebased_day(&spark2, julian, modes), gregorian);
+        // Modern dates are the same in both calendars.
+        let modern = proleptic_days(2024, 2, 29);
+        assert_eq!(rebased_day(&legacy, modern, modes), modern);
+    }
+
+    #[test]
+    fn follows_the_read_mode_without_spark_writer_metadata() {
+        let julian = proleptic_days(1500, 1, 10);
+        let metadata = file_metadata(julian, vec![]);
+        let legacy = SessionRebaseModes {
+            datetime: RebaseReadMode::Legacy,
+            int96: RebaseReadMode::Legacy,
+        };
+        assert_eq!(
+            rebased_day(&metadata, julian, legacy),
+            proleptic_days(1500, 1, 1)
+        );
+        let corrected = SessionRebaseModes {
+            datetime: RebaseReadMode::Corrected,
+            int96: RebaseReadMode::Corrected,
+        };
+        assert!(calendar_rebase(&metadata, &required(), false, corrected)
+            .unwrap()
+            .is_empty());
+        // Spark refuses an ancient date under EXCEPTION instead of guessing its calendar.
+        let rebase =
+            calendar_rebase(&metadata, &required(), false, SessionRebaseModes::default()).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(required()),
+            vec![
+                Arc::new(Date32Array::from(vec![julian])),
+                Arc::new(Int64Array::from(vec![7])),
+            ],
+        )
+        .unwrap();
+        assert!(rebase_columns(batch, &rebase).is_err());
+    }
+
+    #[test]
+    fn leaves_files_without_legacy_dates_alone() {
+        let julian = proleptic_days(1500, 1, 10);
+        let corrected = file_metadata(julian, spark_writer("3.5.5", false));
+        assert!(calendar_rebase(
+            &corrected,
+            &required(),
+            false,
+            SessionRebaseModes::default()
+        )
+        .unwrap()
+        .is_empty());
+        let legacy = file_metadata(julian, spark_writer("3.5.5", true));
+        let no_dates = Schema::new(vec![Field::new("cnt", DataType::Int64, true)]);
+        assert!(
+            calendar_rebase(&legacy, &no_dates, false, SessionRebaseModes::default())
+                .unwrap()
+                .is_empty()
+        );
     }
 }

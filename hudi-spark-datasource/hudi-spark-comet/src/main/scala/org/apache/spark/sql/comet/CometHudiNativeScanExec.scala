@@ -56,7 +56,7 @@ case class CometHudiNativeScanExec(
     @transient canonicalScan: SparkPlan,
     scanHashCode: Int,
     commonBytes: Array[Byte],
-    isMor: Boolean,
+    readsLogFiles: Boolean,
     runtimeFilters: Seq[Expression])
     extends CometLeafExec
     with CometScanWithPlanData {
@@ -113,7 +113,7 @@ case class CometHudiNativeScanExec(
       unsupported("a null partition value")
     }
     val bytes = HudiCometScanProvider
-      .planPartitions(session, partitions, tableBaseUri, isMor)
+      .planPartitions(session, partitions, tableBaseUri, readsLogFiles)
       .getOrElse(unsupported("a file slice"))
     metrics("numPartitions").set(partitions.size.toLong)
     metrics("numFiles").set(partitions.map(_.files.size.toLong).sum)

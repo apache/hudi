@@ -35,18 +35,19 @@ hudi-rs.
   unmodified Central artifact can never satisfy the dependency by accident).
   Until the Comet fixes the bundle relies on are merged upstream, the pin is a
   commit on a fork that adds them to Comet 1.2.0. The hudi-rs revision is pinned
-  in `overlay/native/Cargo.toml` and locked in `overlay/native/Cargo.lock`. Because the
-  overlay replaces Comet's own `Cargo.toml`, it also carries the fork commit's
-  `[patch.crates-io]` entries for DataFusion.
-- `overlay/` - full copies of every Comet file the integration changes or adds,
-  mirroring Comet's tree. Applied by copying over a clean checkout of the
-  pinned commit.
-- `OVERLAY_MANIFEST` - for each overlaid file, the upstream blob SHA it was
-  written against (or `new` for added files). `build_comet.sh` verifies the
-  manifest before overlaying, so bumping `COMET_COMMIT` fails loudly on any
-  file where upstream moved instead of silently discarding the upstream change.
-- `build_comet.sh` - clone at the pin, verify, overlay, build (cargo release
-  plus Maven), and install to the local Maven repository.
+  by the patches to `native/Cargo.toml` and locked by the patch to `native/Cargo.lock`.
+- `patches/` - one patch per Comet file the integration changes, at the file's
+  path in Comet's tree plus `.patch`, applied with `git apply` to a clean
+  checkout of the pinned commit.
+- `overlay/` - full copies of the Comet files the integration adds, mirroring
+  Comet's tree.
+- `OVERLAY_MANIFEST` - for each patched file, the upstream blob SHA its patch
+  was written against (or `new` for added files). `build_comet.sh` verifies the
+  manifest before applying anything, so bumping `COMET_COMMIT` fails loudly on
+  any file where upstream moved instead of silently discarding the upstream
+  change, and fails on a patch or added file the manifest does not list.
+- `build_comet.sh` - clone at the pin, verify, patch and overlay, build (cargo
+  release plus Maven), and install to the local Maven repository.
 
 ## Building
 
@@ -67,7 +68,7 @@ The bundle then builds against the result with:
 
 ```bash
 mvn clean package -DskipTests -Dspark3.5 \
-  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-3 \
+  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-4 \
   -pl packaging/hudi-spark-native-bundle -am
 ```
 
@@ -80,11 +81,13 @@ exactly like one built against the published Comet.
 ## Changing the integration
 
 Edit a checkout of Comet at the pinned commit (or let `build_comet.sh` create
-one), then copy the changed files back into `overlay/` and refresh
-`OVERLAY_MANIFEST`:
+one), then write each changed file's patch and copy each added file back, and
+refresh `OVERLAY_MANIFEST`. A patch keeps the license header above its first
+`diff --git` line, which `git apply` skips:
 
 ```bash
-git -C <checkout> rev-parse <commit>:<path>   # blob SHA for a modified file
+git -C <checkout> diff <commit> -- <path>     # body of patches/<path>.patch
+git -C <checkout> rev-parse <commit>:<path>   # blob SHA for a changed file
 ```
 
 Bumping `COMET_COMMIT` or the hudi-rs version requires re-running the native

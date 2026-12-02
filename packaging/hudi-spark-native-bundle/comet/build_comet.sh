@@ -15,11 +15,12 @@
 # limitations under the License.
 
 # Builds Apache DataFusion Comet from the commit pinned in COMET_PIN, with the
-# Hudi overlay applied, and installs the artifact into the local Maven
-# repository as COMET_VERSION. The overlay holds full copies of every changed
-# or added Comet file; OVERLAY_MANIFEST records the upstream blob SHA of each
-# changed file so a pin bump that touches an overlaid file fails loudly here
-# instead of silently discarding the upstream change.
+# Hudi changes applied, and installs the artifact into the local Maven
+# repository as COMET_VERSION. patches/ holds a patch for each changed Comet
+# file and overlay/ a full copy of each added one; OVERLAY_MANIFEST lists every
+# file with the upstream blob SHA its patch was written against (or `new`), so
+# a pin bump that touches a patched file fails loudly here instead of
+# silently discarding the upstream change.
 #
 # Requirements: git, a Rust toolchain (rustup honors Comet's
 # rust-toolchain.toml), and JAVA_HOME pointing at JDK 17.
@@ -51,31 +52,45 @@ git -C "$BUILD_DIR" checkout --quiet --force "$COMET_COMMIT"
 git -C "$BUILD_DIR" clean -qfd
 
 failed=0
-while read -r sha path; do
+listed=()
+while read -r sha file; do
   case "$sha" in ''|'#'*) continue ;; esac
   if [ "$sha" = "new" ]; then
-    if git -C "$BUILD_DIR" rev-parse -q --verify "$COMET_COMMIT:$path" > /dev/null 2>&1; then
-      echo "ERROR: $path is marked new in OVERLAY_MANIFEST but exists upstream at $COMET_COMMIT" >&2
+    listed+=("overlay/$file")
+    if git -C "$BUILD_DIR" rev-parse -q --verify "$COMET_COMMIT:$file" > /dev/null 2>&1; then
+      echo "ERROR: $file is marked new in OVERLAY_MANIFEST but exists upstream at $COMET_COMMIT" >&2
       failed=1
     fi
   else
-    actual="$(git -C "$BUILD_DIR" rev-parse -q --verify "$COMET_COMMIT:$path" 2>/dev/null || true)"
+    listed+=("patches/$file.patch")
+    actual="$(git -C "$BUILD_DIR" rev-parse -q --verify "$COMET_COMMIT:$file" 2>/dev/null || true)"
     if [ "$actual" != "$sha" ]; then
-      echo "ERROR: upstream $path changed (expected blob $sha, found ${actual:-missing})." >&2
-      echo "       Re-merge the overlay copy onto the new upstream content and update OVERLAY_MANIFEST." >&2
+      echo "ERROR: upstream $file changed (expected blob $sha, found ${actual:-missing})." >&2
+      echo "       Rebase its patch onto the new upstream content and update OVERLAY_MANIFEST." >&2
       failed=1
     fi
   fi
 done < "$DIR/OVERLAY_MANIFEST"
+# Every patch and added file must be listed, so none is skipped.
+while read -r f; do
+  if ! printf '%s\n' "${listed[@]}" | grep -qxF "$f"; then
+    echo "ERROR: $f is not listed in OVERLAY_MANIFEST" >&2
+    failed=1
+  fi
+done < <(cd "$DIR" && find overlay patches -type f)
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
 
-(cd "$DIR/overlay" && find . -type f | while read -r f; do
-  f="${f#./}"
-  mkdir -p "$BUILD_DIR/$(dirname "$f")"
-  cp "$f" "$BUILD_DIR/$f"
-done)
+while read -r sha file; do
+  case "$sha" in ''|'#'*) continue ;; esac
+  if [ "$sha" = "new" ]; then
+    mkdir -p "$BUILD_DIR/$(dirname "$file")"
+    cp "$DIR/overlay/$file" "$BUILD_DIR/$file"
+  else
+    git -C "$BUILD_DIR" apply "$DIR/patches/$file.patch"
+  fi
+done < "$DIR/OVERLAY_MANIFEST"
 
 cd "$BUILD_DIR"
 ./mvnw -q -B versions:set -DnewVersion="$COMET_VERSION" -DgenerateBackupPoms=false -P"$SPARK_PROFILE"

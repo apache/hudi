@@ -90,7 +90,7 @@ probe("mor", morLeft, morRight)
 if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   var failures = 0
   var checksRun = 0
-  val expectedChecks = 84
+  val expectedChecks = 96
   def check(label: String, condition: Boolean, detail: => String): Unit = {
     checksRun += 1
     if (condition) {
@@ -662,21 +662,54 @@ if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   routed("table partitioned on a nested field", 300, "does not read its slices as plain Parquet")(
     _.asParquet == 0)(
     hudi(nestedPartitioned).selectExpr("uuid", "nested_record.level as level", "fare"))
-  // Dates before 1582 written with the legacy calendar read the same as the JVM read.
+  // Dates before 1582 written with the legacy calendar read the same as the JVM read. The Hudi
+  // reader does not rebase them, so a read it would serve stays on the JVM, except a base file
+  // Comet's Parquet scan hands to it, which the native route rebases by the file's footer.
   val legacyDates = "native_scan_cow_legacy_dates_v8"
+  val legacyMorDates = "native_scan_mor_legacy_dates_v8"
+  val legacyWidenedDates = "native_scan_cow_legacy_widened_dates_v8"
+  def legacyDateRows(from: Int, to: Int, offset: Int = 0) = rows(from, to, offset).selectExpr(
+    "uuid", "partitionpath", "fare", "ts", "cast(ts % 1000 as int) as cnt",
+    "date_add(date'1500-01-01', cast(ts % 1000 as int)) as d",
+    "cast(concat(cast(date_add(date'1500-01-01', cast(ts % 1000 as int)) as string), " +
+      "' 12:34:56.789') as timestamp) as t")
   try {
     spark.conf.set("spark.sql.parquet.datetimeRebaseModeInWrite", "LEGACY")
     spark.conf.set("spark.sql.parquet.datetimeRebaseModeInRead", "LEGACY")
-    val legacyPath = writeV8(legacyDates, "COPY_ON_WRITE", Overwrite,
-      rows(0, 30).selectExpr("uuid", "partitionpath", "fare", "ts",
-        "date_add(date'1500-01-01', cast(ts as int)) as d"), "upsert")
+    val legacyPath = writeV8(legacyDates, "COPY_ON_WRITE", Overwrite, legacyDateRows(0, 30), "upsert")
     routed("dates before 1582", 30, "reads its slices through the native Parquet scan")(
       r => r.scans == 1 && r.asParquet > 0)(
       hudi(legacyPath).selectExpr("uuid", "d"))
+    // Rebasing a legacy timestamp needs its writer's zone, which these Avro-written files lack.
+    routed("timestamps before 1582 in legacy read mode", 30, "scan is left on the JVM")(_.scans == 0)(
+      hudi(legacyPath).selectExpr("uuid", "t"))
+    spark.conf.set("spark.comet.scan.hudi.baseFilesAsParquet.enabled", "false")
+    routed("dates before 1582 with base files as Parquet disabled", 30, "scan is left on the JVM")(
+      _.scans == 0)(
+      hudi(legacyPath).selectExpr("uuid", "d"))
+    spark.conf.unset("spark.comet.scan.hudi.baseFilesAsParquet.enabled")
+    val legacyInstant = hudi(legacyPath).selectExpr("min(_hoodie_commit_time)").head.getString(0)
+    routed("dates before 1582 with time travel", 30, "scan is left on the JVM")(_.scans == 0)(
+      spark.read.format("hudi").option("as.of.instant", legacyInstant).load(legacyPath).selectExpr("uuid", "d"))
+    val legacyMorPath = writeV8(legacyMorDates, "MERGE_ON_READ", Overwrite, legacyDateRows(0, 30), "upsert")
+    // Half of the slice's rows stay as the base file stores them, so the merge reads them too.
+    writeV8(legacyMorDates, "MERGE_ON_READ", Append,
+      legacyDateRows(0, 15, 500).where("partitionpath = '0'"), "upsert")
+    routed("dates before 1582 over log files", 30, "scan is left on the JVM")(_.scans == 0)(
+      hudi(legacyMorPath).selectExpr("uuid", "fare", "d"))
+    // The update widens cnt, so the older base files store it as int and go to the Hudi reader.
+    val legacyWidenedPath = writeV8(legacyWidenedDates, "COPY_ON_WRITE", Overwrite,
+      legacyDateRows(0, 30), "upsert")
+    writeV8(legacyWidenedDates, "COPY_ON_WRITE", Append,
+      legacyDateRows(0, 30, 500).where("partitionpath = '0'").
+        withColumn("cnt", org.apache.spark.sql.functions.expr("ts * 100000")), "upsert")
+    routed("dates before 1582 in base files written before a column widened", 30,
+        "rebases the base files the Hudi reader reads")(
+      r => r.scans == 1 && r.asParquet > 0 && r.byHudiReader > 0)(
+      hudi(legacyWidenedPath).selectExpr("uuid", "cnt", "d"))
   } catch {
     case e: Throwable =>
-      check("dates before 1582 rows match Spark with Comet off", false, e.toString)
-      check("dates before 1582 reads its slices through the native Parquet scan", false, "")
+      check("dates before 1582 probes ran", false, e.toString)
   } finally {
     spark.conf.unset("spark.sql.parquet.datetimeRebaseModeInWrite")
     spark.conf.unset("spark.sql.parquet.datetimeRebaseModeInRead")
@@ -688,6 +721,29 @@ if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   routed("time travel", 300, "keeps every slice on the Hudi reader")(
     r => r.scans == 1 && r.asParquet == 0)(
     spark.read.format("hudi").option("as.of.instant", firstInstant).load(nativeCow).selectExpr("uuid", "fare", "ts"))
+  // A time-travel read resolves the schema at the requested instant, while the Hudi reader
+  // merges with the latest one: a column dropped later is read on the JVM from a slice whose log
+  // file still holds it.
+  try {
+    val droppedColumn = "native_scan_mor_dropped_column_v8"
+    val droppedPath = writeV8(droppedColumn, "MERGE_ON_READ", Overwrite,
+      rows(0, 300).withColumn("extra", org.apache.spark.sql.functions.expr("concat('base-', uuid)")), "upsert")
+    writeV8(droppedColumn, "MERGE_ON_READ", Append,
+      updatedRows(0, 300).where("partitionpath = '0'").
+        withColumn("extra", org.apache.spark.sql.functions.expr("concat('log-', uuid)")), "upsert")
+    val beforeDrop = hudi(droppedPath).selectExpr("max(_hoodie_commit_time)").head.getString(0)
+    writeV8(droppedColumn, "MERGE_ON_READ", Append, updatedRows(0, 300).where("partitionpath = '1'"), "upsert",
+      Map("hoodie.datasource.write.schema.allow.auto.evolution.column.drop" -> "true"))
+    routed("time travel to before a column was dropped", 300, "scan is left on the JVM")(_.scans == 0)(
+      spark.read.format("hudi").option("as.of.instant", beforeDrop).load(droppedPath).
+        selectExpr("uuid", "fare", "extra"))
+  } catch {
+    case e: Throwable =>
+      check("time travel to before a column was dropped probe ran", false, e.toString)
+  } finally {
+    spark.conf.set("spark.comet.scan.hudi.enabled", "false")
+    spark.conf.set("spark.comet.enabled", "true")
+  }
 
   if (failures > 0 || checksRun != expectedChecks) {
     println(s"::error::native hudi scan probes: failures=$failures checksRun=$checksRun expected=$expectedChecks")

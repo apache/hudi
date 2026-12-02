@@ -23,6 +23,7 @@ import org.apache.hudi.{DataSourceReadOptions, HoodieFileIndex, HoodiePartitionC
 import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieReaderConfig, RecordMergeMode}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{HoodieFileFormat, HoodieLogFile}
+import org.apache.hudi.common.table.TableSchemaResolver
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.comet.CometConf
@@ -40,7 +41,8 @@ import org.apache.spark.sql.comet.{CometHudiNativeScanExec, SerializedPlan}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.{FileFormat, FilePartition, PartitionDirectory, PartitionedFile}
 import org.apache.spark.sql.execution.datasources.parquet.{HoodieFileGroupReaderBasedFileFormat, ParquetOptions}
-import org.apache.spark.sql.types.{ArrayType, BooleanType, ByteType, DataType, DateType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampNTZType}
+import org.apache.spark.sql.internal.LegacyBehaviorPolicy
+import org.apache.spark.sql.types.{ArrayType, BooleanType, ByteType, DataType, DateType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampNTZType, TimestampType}
 
 import java.lang.ref.WeakReference
 import java.util.IdentityHashMap
@@ -168,6 +170,16 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
         return None
       }
     }
+    // A time-travel read resolves the table schema at the requested instant, while hudi-rs reads
+    // and merges every slice with the latest table schema.
+    val timeTravelInstant = readOption(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key)
+    if (timeTravelInstant.isDefined) {
+      val schemaResolver = new TableSchemaResolver(fileIndex.metaClient)
+      if (schemaResolver.getTableSchema(format.getQueryTimestamp(fileIndex.metaClient)) !=
+        schemaResolver.getTableSchema) {
+        return None
+      }
+    }
     val baseUri = fileIndex.metaClient.getBasePath.toString
     // The native scan reads through object_store, which resolves only these
     // schemes; any other would fail at task time instead of falling back.
@@ -220,12 +232,32 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
       }
     }
 
+    // Spark's Parquet reader rebases dates and timestamps a writer stored in the hybrid Julian
+    // calendar, as each file's footer says, and hudi-rs does not. A scan that outputs or merges
+    // on such a column runs only through Comet's Parquet scan, which rebases them, also in a base
+    // file it hands to hudi-rs; one with a slice with log files stays on the JVM.
+    val readsCalendarColumns =
+      scanExec.output.exists(attr => HudiCometScanProvider.isCalendarType(attr.dataType)) ||
+        (format.isMORTable && tableConfig.getOrderingFields.asScala.exists(field =>
+          relation.dataSchema.exists(f =>
+            conf.resolver(f.name, field) && HudiCometScanProvider.isCalendarType(f.dataType))))
+    val readsLogFiles = format.isMORTable && !readsCalendarColumns
+    // Rebasing a legacy timestamp needs the zone its writer used, which a base file Hudi writes
+    // through Avro does not record, so a legacy-mode read of a timestamp stays on the JVM.
+    val parquetOptions = new ParquetOptions(relation.options, scanExec.conf)
+    val legacy = LegacyBehaviorPolicy.LEGACY.toString
+    if ((parquetOptions.datetimeRebaseModeInRead == legacy ||
+        parquetOptions.int96RebaseModeInRead == legacy) &&
+      scanExec.output.exists(_.dataType == TimestampType)) {
+      return None
+    }
+
     // The tasks are planned when the scan executes, over the partitions it lists then, so
     // listing runs inside the query's stages as Spark's own scan does. Here every slice of a
     // listing without data filters, a superset of what the scan reads, is only checked.
     if (!HudiCometScanProvider.canPlan(
         session, HudiCometScanProvider.eligibilityListing(scanExec, fileIndex), baseUri,
-        format.isMORTable)) {
+        readsLogFiles)) {
       return None
     }
 
@@ -289,26 +321,31 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
     val baseFilesAsParquet = session.conf
       .getOption(HudiCometScanProvider.BASE_FILES_AS_PARQUET_ENABLED_KEY)
       .forall(_.toBoolean) &&
-      readOption(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key).isEmpty &&
+      timeTravelInstant.isEmpty &&
       !format.hasTimestampMillisField &&
       !partitionColumns.exists(_.contains(".")) &&
       !tableConfig.getPartitionFields.orElse(Array.empty[String]).exists(_.contains("."))
-    if (baseFilesAsParquet) {
+    val parquetScan = if (baseFilesAsParquet) {
       HudiBaseFileScanSerde.nativeScanCommon(
         s"HudiScan $baseUri",
         scanExec.output,
         scanExec.dataFilters,
         objectStoreOptions,
         hadoopConf,
-        conf).foreach { parquetScan =>
-        val parquetOptions = new ParquetOptions(relation.options, scanExec.conf)
-        commonBuilder
-          .setParquetScan(parquetScan)
-          .addAllTableDataColumns(
-            relation.dataSchema.fieldNames.filterNot(partitionColumns.contains).toSeq.asJava)
-          .setDatetimeRebaseModeInRead(parquetOptions.datetimeRebaseModeInRead)
-          .setInt96RebaseModeInRead(parquetOptions.int96RebaseModeInRead)
-      }
+        conf)
+    } else {
+      None
+    }
+    if (readsCalendarColumns && parquetScan.isEmpty) {
+      return None
+    }
+    parquetScan.foreach { parquetScan =>
+      commonBuilder
+        .setParquetScan(parquetScan)
+        .addAllTableDataColumns(
+          relation.dataSchema.fieldNames.filterNot(partitionColumns.contains).toSeq.asJava)
+        .setDatetimeRebaseModeInRead(parquetOptions.datetimeRebaseModeInRead)
+        .setInt96RebaseModeInRead(parquetOptions.int96RebaseModeInRead)
     }
     for (attr <- scanExec.output) {
       val field = OperatorOuterClass.SparkStructField
@@ -350,7 +387,7 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
         canonicalScan,
         scanHashCode,
         commonBytes,
-        format.isMORTable,
+        readsLogFiles,
         runtimeFilters))
   }
 }
@@ -435,6 +472,10 @@ object HudiCometScanProvider extends SparkAdapterSupport {
   val PATH_ROUND_TRIP_PARTITION_TYPES: Set[DataType] =
     Set(StringType, IntegerType, LongType, ShortType, ByteType, DateType, BooleanType)
 
+  /** Types whose values Spark's Parquet reader rebases from the hybrid Julian calendar. */
+  def isCalendarType(dataType: DataType): Boolean =
+    dataType == DateType || dataType == TimestampType
+
   /** URI schemes the object_store crate behind the native scan resolves. */
   val SUPPORTED_SCHEMES: Set[String] =
     Set("file", "s3", "s3a", "gs", "abfs", "abfss", "az", "adl", "azure")
@@ -444,8 +485,8 @@ object HudiCometScanProvider extends SparkAdapterSupport {
       session: SparkSession,
       partitions: Seq[PartitionDirectory],
       baseUri: String,
-      isMor: Boolean): Boolean =
-    planTasks(session, partitions, baseUri, isMor).isDefined
+      readsLogFiles: Boolean): Boolean =
+    planTasks(session, partitions, baseUri, readsLogFiles).isDefined
 
   /**
    * The serialized file slices of each task over `partitions`, or None when a partition holds a
@@ -455,8 +496,8 @@ object HudiCometScanProvider extends SparkAdapterSupport {
       session: SparkSession,
       partitions: Seq[PartitionDirectory],
       baseUri: String,
-      isMor: Boolean): Option[Array[Array[Byte]]] =
-    planTasks(session, partitions, baseUri, isMor).map(_.map { slices =>
+      readsLogFiles: Boolean): Option[Array[Array[Byte]]] =
+    planTasks(session, partitions, baseUri, readsLogFiles).map(_.map { slices =>
       val builder = OperatorOuterClass.HudiScan.newBuilder()
       for (slice <- slices) {
         val sliceBuilder = OperatorOuterClass.HudiFileSlice
@@ -488,8 +529,8 @@ object HudiCometScanProvider extends SparkAdapterSupport {
 
   /**
    * The file slices of each task, or None when any partition holds a shape the native reader
-   * does not take: CDC file groups, a slice with no base file, a file outside the table base
-   * path.
+   * does not take: CDC file groups, a slice with no base file, a slice with log files unless
+   * `readsLogFiles`, a file outside the table base path.
    *
    * Slices are packed into tasks the way Spark's file scan packs its files, by base file size up
    * to the same split size, so small files share a task. A base file larger than the split size
@@ -499,7 +540,7 @@ object HudiCometScanProvider extends SparkAdapterSupport {
       session: SparkSession,
       partitions: Seq[PartitionDirectory],
       baseUri: String,
-      isMor: Boolean): Option[Seq[Seq[PlannedSlice]]] = {
+      readsLogFiles: Boolean): Option[Seq[Seq[PlannedSlice]]] = {
     val basePrefix =
       if (baseUri.endsWith(StoragePath.SEPARATOR)) baseUri else baseUri + StoragePath.SEPARATOR
     def relativize(path: String): Option[String] = {
@@ -527,9 +568,9 @@ object HudiCometScanProvider extends SparkAdapterSupport {
                 if (!fileSlice.getBaseFile.isPresent) {
                   return None
                 }
-                // A log-bearing slice outside a merge-on-read snapshot read
-                // (e.g. a read-optimized query) must not be merged natively.
-                if (!isMor && fileSlice.getLogFiles.findAny().isPresent) {
+                // A log-bearing slice is merged natively only in a merge-on-read
+                // snapshot read (not e.g. a read-optimized query) that allows it.
+                if (!readsLogFiles && fileSlice.getLogFiles.findAny().isPresent) {
                   return None
                 }
                 val base = relativize(fileSlice.getBaseFile.get().getPath) match {
