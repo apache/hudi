@@ -265,7 +265,7 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
       // snapshot read passes the latest completed instant, a time-travel read
       // the requested one. Base files need no bound: the driver's listing only
       // names base files from admitted commits.
-      .putOptions("hoodie.read.as.of.timestamp", format.getQueryTimestamp)
+      .putOptions("hoodie.read.as.of.timestamp", format.getQueryTimestamp(fileIndex.metaClient))
       // Hudi merges a slice's log records into its base file by row position when
       // the log blocks carry positions, which is on by default; hudi-rs defaults it
       // off, so the effective value is passed along.
@@ -380,7 +380,7 @@ object HudiCometScanProvider extends SparkAdapterSupport {
       fileIndex: HoodieFileIndex): Seq[PartitionDirectory] = {
     val unfiltered = scanExec.copy(dataFilters = Nil)
     val queryTimestamp = scanExec.relation.fileFormat match {
-      case format: HoodieFileGroupReaderBasedFileFormat => format.getQueryTimestamp
+      case format: HoodieFileGroupReaderBasedFileFormat => format.getQueryTimestamp(fileIndex.metaClient)
       case _ => return selectedPartitionDirectories(unfiltered)
     }
     // Timelines compare by identity, and the file index lists from the one its meta client holds.
