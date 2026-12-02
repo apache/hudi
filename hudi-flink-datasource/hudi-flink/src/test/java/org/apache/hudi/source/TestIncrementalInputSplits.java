@@ -385,6 +385,10 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
     HoodieCommitMetadata olderMetadata = new HoodieCommitMetadata();
     olderMetadata.setOperationType(WriteOperationType.INSERT);
     addFileToCommit(olderMetadata, "par1", "file-par1", olderFile);
+    String untouchedFileId = "file-par1-untouched";
+    StoragePath untouchedFile = new StoragePath(
+        FileCreateUtils.createBaseFile(metaClient, "par1", olderInstant, untouchedFileId, 100L));
+    addFileToCommit(olderMetadata, "par1", untouchedFileId, untouchedFile);
     writeFixtureCommit(tableType, olderInstant, olderMetadata);
 
     String instant = "002";
@@ -417,8 +421,10 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
         return invocation.callRealMethod();
       });
 
-      assertEquals(Arrays.asList("par1", "par2"), getFilteredPartitions(all.inputSplits(metaClient, false)));
-      assertEquals(Arrays.asList("par1", "par2"), getFilteredPartitions(all.inputSplits(metaClient, null, false)));
+      assertEquals(Arrays.asList("par1", "par2"), getFilteredPartitions(all.inputSplits(metaClient, false))
+          .stream().sorted().collect(Collectors.toList()));
+      assertEquals(Arrays.asList("par1", "par2"), getFilteredPartitions(all.inputSplits(metaClient, null, false))
+          .stream().sorted().collect(Collectors.toList()));
       List<StoragePath> excludedFiles = probes.stream().distinct()
           .filter(file -> file.getParent().getName().equals("par2")).collect(Collectors.toList());
       assertFalse(excludedFiles.isEmpty());
@@ -438,8 +444,8 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
       }
       probes.clear();
       List<MergeOnReadInputSplit> bounded = selected.inputSplits(metaClient, false).getInputSplits();
-      assertEquals(1, bounded.size());
-      assertEquals(olderFile.getName(), new StoragePath(bounded.get(0).getBasePath().get()).getName());
+      assertEquals(Stream.of(olderFile.getName(), untouchedFile.getName()).sorted().collect(Collectors.toList()),
+          bounded.stream().map(split -> new StoragePath(split.getBasePath().get()).getName()).sorted().collect(Collectors.toList()));
       assertTrue(selected.inputSplits(metaClient, null, false).isEmpty());
       assertFalse(probes.isEmpty());
       assertTrue(probes.stream().allMatch(file -> file.getParent().getName().equals("par1")), probes::toString);

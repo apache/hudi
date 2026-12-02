@@ -47,7 +47,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -121,11 +120,11 @@ public class WriteProfiles {
       List<HoodieCommitMetadata> metadataList,
       HoodieTableType tableType,
       boolean ignoreMissingFiles) {
-    return getFilesFromMetadata(basePath, hadoopConf, metadataList, tableType, ignoreMissingFiles, null);
+    return getFilesFromMetadata(basePath, hadoopConf, metadataList, tableType, ignoreMissingFiles, partition -> true);
   }
 
   /**
-   * Looks up files only in selected partitions; a null set keeps all partitions.
+   * Looks up files only in partitions accepted by the filter.
    */
   @Nullable
   public static List<StoragePathInfo> getFilesFromMetadata(
@@ -134,8 +133,7 @@ public class WriteProfiles {
       List<HoodieCommitMetadata> metadataList,
       HoodieTableType tableType,
       boolean ignoreMissingFiles,
-      @Nullable Set<String> selectedPartitions) {
-    Predicate<String> partitionFilter = selectedPartitions == null ? partition -> true : selectedPartitions::contains;
+      Predicate<String> partitionFilter) {
     HoodieStorage storage = HoodieStorageUtils.getStorage(basePath.toString(), HadoopFSUtils.getStorageConf(hadoopConf));
     Map<String, StoragePathInfo> uniqueIdToInfoMap = new HashMap<>();
     // If a file has been touched multiple times in the given commits, the return value should keep the one
