@@ -432,18 +432,20 @@ public class HoodieIndexUtils {
    * Gives the records a file group reader returns the position of their row in the base file. The reader returns the
    * rows of the base file in order, before the records only the log files hold, and drops a deleted row after telling
    * this callback, as a delete or as a deleted duplicate of an earlier row with its key, so a returned record's row
-   * comes after every row returned or deleted before it.
+   * comes after every row returned or deleted before it. A record only the log files hold is reported to this callback
+   * as an insert before it is returned, and has no position.
    */
   private static class RowPositionCounter<R> implements BaseFileUpdateCallback<R> {
     private final boolean hasBaseFile;
     private long nextPosition = 0L;
+    private boolean pastBaseFile = false;
 
     RowPositionCounter(boolean hasBaseFile) {
       this.hasBaseFile = hasBaseFile;
     }
 
     long next() {
-      return hasBaseFile ? nextPosition++ : HoodieRecordLocation.INVALID_POSITION;
+      return hasBaseFile && !pastBaseFile ? nextPosition++ : HoodieRecordLocation.INVALID_POSITION;
     }
 
     @Override
@@ -452,6 +454,7 @@ public class HoodieIndexUtils {
 
     @Override
     public void onInsert(String recordKey, BufferedRecord<R> newRecord) {
+      pastBaseFile = true;
     }
 
     @Override

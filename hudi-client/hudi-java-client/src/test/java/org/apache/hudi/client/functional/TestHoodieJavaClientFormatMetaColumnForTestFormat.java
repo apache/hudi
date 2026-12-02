@@ -26,9 +26,14 @@ import org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionSt
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.data.HoodieListData;
+import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
+import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
@@ -46,6 +51,7 @@ import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.table.HoodieJavaTable;
 import org.apache.hudi.table.HoodieTable;
@@ -320,6 +326,92 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
     Set<String> updatedKeys = updated.stream().map(HoodieRecord::getRecordKey).collect(Collectors.toSet());
     assertEquals(moveToOtherPartition ? Collections.emptySet() : updatedKeys, readSnapshotKeys(PARTITION, updatesAsDeletesAndInserts));
     assertEquals(moveToOtherPartition ? updatedKeys : Collections.emptySet(), readSnapshotKeys(OTHER_PARTITION, updatesAsDeletesAndInserts));
+  }
+
+  /**
+   * Whether the index updates partition paths, which makes the merged lookup read the values of the format meta
+   * columns with the existing records, and whether the update of the record that only a log file holds moves it to
+   * the other partition.
+   */
+  private static Stream<Arguments> recordOnlyInLogFileCases() {
+    return Stream.of(
+        Arguments.of(false, false),
+        Arguments.of(true, false),
+        Arguments.of(true, true));
+  }
+
+  /**
+   * A file group holds a record only in a log file, next to the rows of its base file, as a writer that indexes log
+   * files leaves it, and the record index is the one index that locates such a record. In the update-as-delete-insert
+   * write mode, the merged lookup of a global index tags the update of the record without a position, as no row of the
+   * base file holds it, whether or not the lookup reads the values of the format meta columns, and the new version it
+   * moves to the other partition gets no such values. A record of the base file updated in place is tagged with the
+   * position of its row.
+   */
+  @ParameterizedTest
+  @MethodSource("recordOnlyInLogFileCases")
+  void testMergedLookupTagsRecordOnlyInLogFileWithoutPosition(boolean updatePartitionPath, boolean moveToOtherPartition) throws Exception {
+    initTable(HoodieTableType.MERGE_ON_READ);
+    List<HoodieRecord> inserts = dataGen.generateInsertsForPartition("001", 3, PARTITION);
+    write(getHoodieWriteClient(buildConfig()), inserts, false);
+    FileSlice insertedFileSlice = getOnlyLatestFileSlice(PARTITION);
+    // A new record tagged with the file group is appended to its log file
+    HoodieRecord logOnly = dataGen.generateInsertsForPartition("002", 1, PARTITION).get(0);
+    HoodieIndexUtils.tagRecord(logOnly, new HoodieRecordLocation(insertedFileSlice.getBaseInstantTime(), insertedFileSlice.getFileId()));
+    HoodieJavaWriteClient appendClient = getHoodieWriteClient(buildConfig());
+    String appendTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(appendClient, appendTime);
+    // The merge-on-read prepped executor expects the caller to move the instant to inflight
+    appendClient.transitionInflight(appendTime);
+    List<WriteStatus> statuses = appendClient.upsertPreppedRecords(Collections.singletonList(logOnly), appendTime);
+    assertNoWriteErrors(statuses);
+    assertTrue(appendClient.commit(appendTime, statuses));
+    FileSlice fileSlice = getOnlyLatestFileSlice(PARTITION);
+    assertTrue(fileSlice.getLogFiles().findAny().isPresent(), "The record is expected in a log file");
+    List<String> keysInFileOrder = readKeysInFileOrder(fileSlice.getBaseFile().get());
+    assertEquals(3, keysInFileOrder.size());
+    assertFalse(keysInFileOrder.contains(logOnly.getRecordKey()));
+
+    HoodieWriteConfig config = buildGlobalSimpleIndexConfig(true, 0L, updatePartitionPath);
+    metaClient.reloadActiveTimeline();
+    HoodieTable table = HoodieJavaTable.create(config, context, metaClient);
+    HoodieReaderContext readerContext = context.getReaderContextFactoryForWrite(
+        metaClient, config.getRecordMerger().getRecordType(), config.getProps()).getContext();
+    readerContext.initRecordMergerForIngestion(config.getProps());
+    // The global simple index reads the keys of base files, so the record is located here as the record index would
+    HoodieRecord updatedInPlace = inserts.get(1);
+    long timestamp = System.currentTimeMillis() + 1000;
+    List<HoodieRecord> updates = new ArrayList<>(dataGen.generateUpdatesWithTimestamp("003", Collections.singletonList(updatedInPlace), timestamp));
+    updates.addAll(moveToOtherPartition
+        ? dataGen.generateUpdatesForDifferentPartition("003", Collections.singletonList(logOnly), timestamp, OTHER_PARTITION)
+        : dataGen.generateUpdatesWithTimestamp("003", Collections.singletonList(logOnly), timestamp));
+    HoodieRecordGlobalLocation location = new HoodieRecordGlobalLocation(PARTITION, fileSlice.getBaseInstantTime(), fileSlice.getFileId());
+    List<Pair<HoodieRecord, Option<HoodieRecordGlobalLocation>>> updatesAndLocations = updates.stream()
+        .map(update -> Pair.of(update, Option.of(location))).collect(Collectors.toList());
+    List<HoodieRecord> tagged = HoodieIndexUtils.mergeForPartitionUpdatesAndDeletionsIfNeeded(
+        (HoodieData) HoodieListData.eager(updatesAndLocations), updatePartitionPath, config, table, readerContext,
+        HoodieSchema.parse(config.getWriteSchema())).collectAsList();
+
+    List<HoodieRecord> taggedLogOnly = tagged.stream()
+        .filter(record -> record.getRecordKey().equals(logOnly.getRecordKey())).collect(Collectors.toList());
+    assertEquals(moveToOtherPartition ? 2 : 1, taggedLogOnly.size());
+    for (HoodieRecord record : taggedLogOnly) {
+      if (record.isCurrentLocationKnown()) {
+        assertEquals(PARTITION, record.getPartitionPath());
+        assertEquals(fileSlice.getFileId(), record.getCurrentLocation().getFileId());
+        assertFalse(HoodieRecordLocation.isPositionValid(record.getCurrentLocation().getPosition()),
+            () -> "The record no row of the base file holds is tagged with " + record.getCurrentLocation());
+      } else {
+        assertEquals(OTHER_PARTITION, record.getPartitionPath());
+      }
+      assertNull(record.getReplacedFormatMetaColumnValues());
+    }
+    assertEquals(moveToOtherPartition ? 1 : 0, taggedLogOnly.stream().filter(record -> !record.isCurrentLocationKnown()).count());
+    List<HoodieRecord> taggedInPlace = tagged.stream()
+        .filter(record -> record.getRecordKey().equals(updatedInPlace.getRecordKey())).collect(Collectors.toList());
+    assertEquals(1, taggedInPlace.size());
+    assertEquals(fileSlice.getFileId(), taggedInPlace.get(0).getCurrentLocation().getFileId());
+    assertEquals(keysInFileOrder.indexOf(updatedInPlace.getRecordKey()), taggedInPlace.get(0).getCurrentLocation().getPosition());
   }
 
   /**
