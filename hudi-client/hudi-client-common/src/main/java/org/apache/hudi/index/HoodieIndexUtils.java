@@ -377,7 +377,7 @@ public class HoodieIndexUtils {
               Object[] replacedValues = baseFileValues.valuesAt(position, hoodieRecord.getRecordKey());
               hoodieRecord.setReplacedFormatMetaColumnValues(replacedValues);
               if (replacedValues == null) {
-                // A record only the log files hold has no position in the base file, nor values yet
+                // A position past the rows of the base file is not the one of the record, which then has no values
                 position = HoodieRecordLocation.INVALID_POSITION;
               }
             }
