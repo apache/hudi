@@ -314,7 +314,13 @@ class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
     assertTrue(stayingCount < recordCount)
 
     val movedDf = df.withColumn("partition", org.apache.spark.sql.functions.lit(HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH))
-    HoodieSparkSqlWriter.write(sqlContext, SaveMode.Append, tableOpts, movedDf)
+    // The default index of the upsert follows from the table format, record key and partition field the table stores
+    val upsertOpts = if (defaultIndex) {
+      tableOpts -- Seq(HoodieTableConfig.TABLE_FORMAT.key, DataSourceWriteOptions.RECORDKEY_FIELD.key, DataSourceWriteOptions.PARTITIONPATH_FIELD.key)
+    } else {
+      tableOpts
+    }
+    HoodieSparkSqlWriter.write(sqlContext, SaveMode.Append, upsertOpts, movedDf)
 
     val partitionPaths = spark.read.format("hudi").load(tablePath).select("_hoodie_partition_path").collect().map(_.getString(0))
     if (defaultIndex) {
