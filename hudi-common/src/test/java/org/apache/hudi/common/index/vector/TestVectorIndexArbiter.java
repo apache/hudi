@@ -76,15 +76,16 @@ class TestVectorIndexArbiter {
   void hitAndLocationMatchesServes() {
     HoodieRecordGlobalLocation current = loc("2024/01", "t100", "fg-1");
     assertEquals(Decision.SERVE,
-        VectorIndexArbiter.classify("2024/01", "fg-1", "t100", current));
+        VectorIndexArbiter.classify("2024/01", "fg-1", current));
   }
 
   @Test
-  void hitButDifferentInstantIsStale() {
-    // Same file group + partition, newer base instant (e.g. compaction rewrote the slice).
-    HoodieRecordGlobalLocation current = loc("2024/01", "t200", "fg-1");
-    assertEquals(Decision.STALE,
-        VectorIndexArbiter.classify("2024/01", "fg-1", "t100", current));
+  void rewriteInPlaceServes() {
+    // RLI keeps the insert instant when the record is rewritten in place (update, compaction), so
+    // it never equals the base instant of a later slice. The record is still live in the file group.
+    HoodieRecordGlobalLocation current = loc("2024/01", "t050", "fg-1");
+    assertEquals(Decision.SERVE,
+        VectorIndexArbiter.classify("2024/01", "fg-1", current));
   }
 
   @Test
@@ -92,28 +93,20 @@ class TestVectorIndexArbiter {
     // The cluster-move case: record was updated and now lives in a different file group.
     HoodieRecordGlobalLocation current = loc("2024/01", "t200", "fg-9");
     assertEquals(Decision.STALE,
-        VectorIndexArbiter.classify("2024/01", "fg-1", "t100", current));
+        VectorIndexArbiter.classify("2024/01", "fg-1", current));
   }
 
   @Test
   void hitButDifferentPartitionIsStale() {
     HoodieRecordGlobalLocation current = loc("2024/02", "t100", "fg-1");
     assertEquals(Decision.STALE,
-        VectorIndexArbiter.classify("2024/01", "fg-1", "t100", current));
+        VectorIndexArbiter.classify("2024/01", "fg-1", current));
   }
 
   @Test
   void rliMissIsDeleted() {
     assertEquals(Decision.DELETED,
-        VectorIndexArbiter.classify("2024/01", "fg-1", "t100", null));
-  }
-
-  @Test
-  void nullPostingInstantAgainstRealLocationIsStale() {
-    // A locator missing its base instant cannot claim positional trust; it is not a delete.
-    HoodieRecordGlobalLocation current = loc("2024/01", "t100", "fg-1");
-    assertEquals(Decision.STALE,
-        VectorIndexArbiter.classify("2024/01", "fg-1", null, current));
+        VectorIndexArbiter.classify("2024/01", "fg-1", null));
   }
 
   @Test

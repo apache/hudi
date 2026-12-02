@@ -49,11 +49,11 @@ public final class VectorIndexArbiter {
    * Verdict for a single finalist posting.
    *
    * <ul>
-   *   <li>{@code SERVE}: RLI hit and the current location matches the posting locator. The posting
-   *       faithfully represents the live record; positional trust is preserved (subject to the
-   *       positional validity gate for {@code rowPosition >= 0}).</li>
-   *   <li>{@code STALE}: RLI hit but the current location differs. The record was rewritten or
-   *       moved; this posting's locator (and, for updates, its code) is no longer authoritative.</li>
+   *   <li>{@code SERVE}: RLI hit in the posting's partition and file group. The posting still
+   *       represents the live record. Whether its row position is still valid is a separate
+   *       question, answered by the exact planner against the live file slice.</li>
+   *   <li>{@code STALE}: RLI hit in a different partition or file group. The record moved; this
+   *       posting's locator is no longer authoritative.</li>
    *   <li>{@code DELETED}: RLI miss. The record no longer exists in the table.</li>
    * </ul>
    */
@@ -69,23 +69,24 @@ public final class VectorIndexArbiter {
   /**
    * Classify a single finalist posting against the record's current RLI location.
    *
+   * <p>Only partition and file group are compared. The RLI instant is the commit that put the
+   * record into its file group and is not refreshed when the record is rewritten in place
+   * (update, compaction), so it is not comparable with the posting's base instant.
+   *
    * @param postingPartitionPath  partition path stored in the posting locator (may be null)
    * @param postingFileGroupId    file group id stored in the posting locator (may be null)
-   * @param postingBaseInstantTime base instant time stored in the posting locator (may be null)
    * @param currentLocation       current RLI location for the record key, or {@code null} for an
    *                              RLI miss (deleted)
    * @return the arbiter verdict
    */
   public static Decision classify(String postingPartitionPath,
                                   String postingFileGroupId,
-                                  String postingBaseInstantTime,
                                   HoodieRecordGlobalLocation currentLocation) {
     if (currentLocation == null) {
       return Decision.DELETED;
     }
     boolean matches = Objects.equals(postingPartitionPath, currentLocation.getPartitionPath())
-        && Objects.equals(postingFileGroupId, currentLocation.getFileId())
-        && Objects.equals(postingBaseInstantTime, currentLocation.getInstantTime());
+        && Objects.equals(postingFileGroupId, currentLocation.getFileId());
     return matches ? Decision.SERVE : Decision.STALE;
   }
 

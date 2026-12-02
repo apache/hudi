@@ -110,7 +110,6 @@ final class VectorIndexRliArbitrator {
     VectorIndexArbiter.Decision decision = VectorIndexArbiter.classify(
         candidate.getPartitionPath(),
         candidate.getFileGroupId(),
-        candidate.getBaseInstantTime(),
         current);
     HoodieRecordGlobalLocation resolved;
     switch (decision) {

@@ -24,7 +24,7 @@ import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.WriteConcurrencyMode
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.testutils.HoodieTestUtils
-import org.apache.hudi.config.{HoodieIndexConfig, HoodieLockConfig, HoodieWriteConfig}
+import org.apache.hudi.config.{HoodieCompactionConfig, HoodieIndexConfig, HoodieLockConfig, HoodieWriteConfig}
 import org.apache.hudi.core.index.record.HoodieRecordIndex
 import org.apache.hudi.exception.HoodieMetadataIndexException
 import org.apache.hudi.index.HoodieIndex
@@ -272,6 +272,74 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
     assertEquals(Seq("updated"), exact.find(_.getString(0) == "right-1").get.getSeq[String](5))
   }
 
+  /**
+   * Table services and rewrites before or after the index is built. Every step keeps the embeddings,
+   * so the true neighbours never change. The record index keeps the insert instant across in-place
+   * rewrites (COW upsert, compaction), so the arbiter must not need it to match a posting's base
+   * instant; clustering before the index is built moves rows to new file groups. Approximate search
+   * must match brute force, and exact rerank must too, by key where the slice changed.
+   */
+  @ParameterizedTest
+  @CsvSource(Array(
+    // table type, steps in order ("index" builds the vector index)
+    "cow, upsert index",
+    "cow, index upsert",
+    "mor, upsert compact index",
+    "mor, index upsert compact",
+    "mor, upsert schedule_compaction index",
+    "mor, upsert schedule_compaction index execute_compaction",
+    "cow, cluster index",
+    "mor, upsert cluster index"))
+  def testSearchAfterTableHistory(tableType: String, steps: String): Unit = {
+    val (tableName, tablePath) = createTableWithRows(
+      s"history_${tableType}_${steps.replace(' ', '_')}", GlobalRecordIndex, tableType = tableType)
+    def timeline = HoodieTestUtils.createMetaClient(storageConf, tablePath).getActiveTimeline
+    def completedCompactions = timeline.getCommitTimeline.filterCompletedInstants.countInstants
+    def pendingCompactions = timeline.filterPendingCompactionTimeline.countInstants
+    // The procedure honours the inline trigger, which waits for five delta commits by default.
+    def compaction(op: String): Unit = spark.sql(s"CALL run_compaction(op => '$op', table => '$tableName', " +
+      s"options => '${HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key}=1')").collect()
+    var ts = 1L
+    val stepList = steps.split(" ").toSeq
+    stepList.foreach {
+      case "index" => createIndex(tableName, Map("vector.metric" -> "l2", "vector.rabitq.bits" -> "4"))
+      case "upsert" =>
+        // Same embeddings at a newer ordering value: COW writes a new base file, MOR a log file.
+        ts += 1
+        val before = baseFileInstants(tablePath).size
+        writeFixtureRows(tableName, tablePath, ts, tableType, GlobalRecordIndex)
+        if (tableType == "cow") {
+          assertTrue(baseFileInstants(tablePath).size > before, "upsert must rewrite the base file")
+        }
+      case "compact" =>
+        val before = completedCompactions
+        compaction("scheduleandexecute")
+        assertTrue(completedCompactions > before, "compaction must complete")
+      case "schedule_compaction" =>
+        compaction("schedule")
+        assertEquals(1, pendingCompactions, "compaction must be pending")
+      case "execute_compaction" =>
+        compaction("execute")
+        assertEquals(0, pendingCompactions, "pending compaction must complete")
+      case "cluster" =>
+        val before = baseFileIds(tablePath, "")
+        spark.sql(s"CALL run_clustering(table => '$tableName', order => 'id')").collect()
+        assertEquals(1, timeline.getCompletedReplaceTimeline.countInstants, "clustering must complete")
+        assertTrue((baseFileIds(tablePath, "") -- before).nonEmpty, "clustering must move the rows to a new file group")
+    }
+
+    val freshness = if (stepList.last == "index") "" else ",vector.freshness.policy=warn"
+    Seq(Array(10.0, 10.0), Array(-10.0, -10.0)).foreach { query =>
+      val bruteForce = search(tableName, query, 6, "l2", "brute_force", "")
+      val exact = search(tableName, query, 6, "l2", "ivf_rabitq_mdt",
+        s"vector.query.nprobes=$NumClusters,vector.query.mode=exact_rerank$freshness")
+      assertEquals(bruteForce.map(_._1), exact.map(_._1))
+      val approximate = search(tableName, query, 3, "l2", "ivf_rabitq_mdt",
+        s"vector.query.nprobes=$NumClusters,vector.query.mode=approximate$freshness")
+      assertEquals(bruteForce.take(3).map(_._1).toSet, approximate.map(_._1).toSet)
+    }
+  }
+
   @Test
   def testCreateIndexRequiresRecordIndex(): Unit = {
     val (tableName, tablePath) = createTableWithRows("no_record_index", NoRecordIndex)
@@ -313,6 +381,18 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
          |LOCATION '$tablePath'
          |""".stripMargin)
 
+    val partitionOptions = if (partitioned) Map(PARTITIONPATH_FIELD.key -> "label") else Map.empty[String, String]
+    writeFixtureRows(tableName, tablePath, 1L, tableType, tableOptions ++ partitionOptions ++ writeOptions)
+    (tableName, tablePath)
+  }
+
+  /** Writes the six fixture rows with ordering value `ts`; the embeddings never change. */
+  private def writeFixtureRows(
+      tableName: String,
+      tablePath: String,
+      ts: Long,
+      tableType: String,
+      options: Map[String, String]): Unit = {
     val metadata = new MetadataBuilder().putString(HoodieSchema.TYPE_METADATA_FIELD, "VECTOR(2)").build()
     val schema = StructType(Seq(
       StructField("id", StringType, nullable = false),
@@ -320,13 +400,12 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
       StructField("embedding", ArrayType(FloatType, containsNull = false), nullable = true, metadata),
       StructField("label", StringType, nullable = false)))
     val rows = Seq(
-      Row("left-1", 1L, Seq(-10.2f, -10.1f), "left"),
-      Row("left-2", 1L, Seq(-10.0f, -9.6f), "left"),
-      Row("left-3", 1L, Seq(-9.5f, -10.0f), "left"),
-      Row("right-1", 1L, Seq(10.0f, 9.7f), "right"),
-      Row("right-2", 1L, Seq(9.4f, 10.0f), "right"),
-      Row("right-3", 1L, Seq(10.6f, 10.3f), "right"))
-    val partitionOptions = if (partitioned) Map(PARTITIONPATH_FIELD.key -> "label") else Map.empty[String, String]
+      Row("left-1", ts, Seq(-10.2f, -10.1f), "left"),
+      Row("left-2", ts, Seq(-10.0f, -9.6f), "left"),
+      Row("left-3", ts, Seq(-9.5f, -10.0f), "left"),
+      Row("right-1", ts, Seq(10.0f, 9.7f), "right"),
+      Row("right-2", ts, Seq(9.4f, 10.0f), "right"),
+      Row("right-3", ts, Seq(10.6f, 10.3f), "right"))
     val writeTableType = if (tableType == "mor") MOR_TABLE_TYPE_OPT_VAL else COW_TABLE_TYPE_OPT_VAL
     spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)
       .write.format("hudi")
@@ -335,10 +414,9 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
       .option(RECORDKEY_FIELD.key, "id")
       .option(PRECOMBINE_FIELD.key, "ts")
       .option(HoodieMetadataConfig.ENABLE.key, "true")
-      .options(tableOptions ++ partitionOptions ++ writeOptions)
+      .options(options)
       .mode(SaveMode.Append)
       .save(tablePath)
-    (tableName, tablePath)
   }
 
   private def createIndex(tableName: String, options: Map[String, String]): Unit = {
@@ -375,8 +453,14 @@ class TestHoodieVectorIndexBootstrapSearch extends HoodieSparkClientTestBase {
   }
 
   private def baseFileIds(tablePath: String, partition: String): Set[String] =
+    baseFileNames(tablePath, partition).map(FSUtils.getFileId).toSet
+
+  private def baseFileInstants(tablePath: String): Set[String] =
+    baseFileNames(tablePath, "").map(FSUtils.getCommitTime).toSet
+
+  private def baseFileNames(tablePath: String, partition: String): Seq[String] =
     Option(new File(s"${tablePath.stripPrefix("file:")}/$partition").listFiles()).toSeq.flatten
-      .map(_.getName).filter(_.endsWith(".parquet")).map(FSUtils.getFileId).toSet
+      .map(_.getName).filter(_.endsWith(".parquet"))
 
   private def metadataPartitions(tablePath: String): Set[String] =
     HoodieTestUtils.createMetaClient(storageConf, tablePath).getTableConfig.getMetadataPartitions.asScala.toSet
