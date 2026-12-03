@@ -15,6 +15,10 @@ tags:
 - apache spark
 ---
 
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-01-hudi-pluggable-table-format-iceberg-v3-on-aws/1-cover.png" alt="Hudi writes Iceberg V3 tables on AWS: Hudi on Amazon EMR commits every write to an Iceberg table in AWS Glue and Amazon S3, with deletion vectors and row lineage, read by Amazon Athena, Spark on EMR, Trino and DuckDB" width="720"/>
+</div>
+
 Teams choose the Apache Hudi [storage engine](/docs/hudi_stack#storage-engine) for fast record-level upserts and
 deletes through [indexes](/docs/indexes), [incremental processing](/docs/table_types#incremental-queries) and
 automatic [table services](/docs/hudi_stack#table-services). The tables Hudi writes are rarely read by a single query
@@ -51,10 +55,6 @@ benefits:
 This post shows Hudi writing two Iceberg tables on Amazon EMR. Spark, Trino 484, DuckDB and Amazon Athena read the
 Merge-on-Read table at Iceberg format version 3. Spark, Amazon Athena and the Trino that EMR bundles read the
 Copy-on-Write table at Iceberg format version 2. Hudi publishes both tables through the AWS Glue Data Catalog.
-
-<div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-01-hudi-pluggable-table-format-iceberg-v3-on-aws/1-cover.png" alt="Hudi writes Iceberg V3 tables on AWS: Hudi on Amazon EMR commits every write to an Iceberg table in AWS Glue and Amazon S3, with deletion vectors and row lineage, read by Amazon Athena, Spark on EMR, Trino and DuckDB" width="720"/>
-</div>
 
 <!--truncate-->
 
