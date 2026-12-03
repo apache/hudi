@@ -115,6 +115,20 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
     testPartialUpdateIncrementalAfterCompaction("avro")
   }
 
+  test("Test partial update incremental query merges a log file on a compacted base file with skip_compact") {
+    testPartialUpdateIncrementalAfterCompaction("avro",
+      Map(DataSourceReadOptions.INCREMENTAL_READ_SKIP_COMPACT.key -> "true"))
+  }
+
+  test("Test partial update incremental query through the legacy read path") {
+    testPartialUpdateIncrementalAfterCompaction("avro",
+      Map(HoodieReaderConfig.FILE_GROUP_READER_ENABLED.key -> "false"))
+  }
+
+  test("Test partial update incremental query excludes a commit completed after the window end") {
+    testPartialUpdateIncrementalExcludesLateCompletion("avro")
+  }
+
   test("Test partial update incremental query merges a compaction scheduled in the window and run after it") {
     testPartialUpdateIncrementalCompactionAfterWindow("avro")
   }
@@ -581,7 +595,8 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
    * correctly in an incremental query: the value carried into the compacted base file is retained
    * and the later partial update is applied on top.
    */
-  def testPartialUpdateIncrementalAfterCompaction(logDataBlockFormat: String): Unit = {
+  def testPartialUpdateIncrementalAfterCompaction(logDataBlockFormat: String,
+                                                  readOptions: Map[String, String] = Map.empty): Unit = {
     withTempDir { tmp =>
       val tableName = generateTableName
       val basePath = tmp.getCanonicalPath + "/" + tableName
@@ -614,8 +629,58 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
 
         // Incremental over the last commit merges the log file with the compacted base: price 11
         // (from the compacted base), description d1v2 (from the log), name retained.
-        checkAnswer(readIncremental(basePath, afterCompaction, "id", "name", "price", "_ts", "description"))(
+        checkAnswer(readIncrementalWithOptions(basePath, afterCompaction, readOptions,
+          "id", "name", "price", "_ts", "description"))(
           Seq(1, "a1", 11.0, 1002, "d1v2")
+        )
+      }
+    }
+  }
+
+  /**
+   * A delta commit requested before the last instant of the window but completed after the window end
+   * (concurrent writers) must not take part in the merge: the window returns the in-window update on
+   * top of the data that was complete at the window end.
+   */
+  def testPartialUpdateIncrementalExcludesLateCompletion(logDataBlockFormat: String): Unit = {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val basePath = tmp.getCanonicalPath + "/" + tableName
+      withSQLConf(
+        HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key() -> "0",
+        DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key() -> "true",
+        HoodieStorageConfig.LOGFILE_DATA_BLOCK_FORMAT.key() -> logDataBlockFormat,
+        HoodieReaderConfig.FILE_GROUP_READER_ENABLED.key() -> "true") {
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, price double, _ts int, description string)
+             |using hudi
+             |tblproperties(type ='mor', primaryKey = 'id', recordMergeMode = '${RecordMergeMode.COMMIT_TIME_ORDERING.name()}')
+             |location '$basePath'
+        """.stripMargin)
+        val storage = HoodieTestUtils.getStorage(new StoragePath(basePath))
+
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000, 'd1')")
+        val insertCompletionTime = DataSourceTestUtils.latestCommitCompletionTime(storage, basePath)
+        spark.sql(s"merge into $tableName t0 using (select 1 as id, 11.0 as price, 1001 as ts) s0 " +
+          "on t0.id = s0.id when matched then update set price = s0.price, _ts = s0.ts")
+        val lateInstant = HoodieTableMetaClient.builder().setConf(HoodieTestUtils.getDefaultStorageConf)
+          .setBasePath(basePath).build().getActiveTimeline.getDeltaCommitTimeline.filterCompletedInstants.lastInstant.get
+        spark.sql(s"merge into $tableName t0 using (select 1 as id, 'd1v2' as descr, 1002 as ts) s0 " +
+          "on t0.id = s0.id when matched then update set description = s0.descr, _ts = s0.ts")
+        val windowEndCompletionTime = DataSourceTestUtils.latestCommitCompletionTime(storage, basePath)
+
+        // Move the completion of the price update past the window end, as if its writer had started
+        // before the description update and finished after it.
+        val timelinePath = new StoragePath(basePath, ".hoodie/timeline")
+        val completedFileName = s"${lateInstant.requestedTime}_${lateInstant.getCompletionTime}.deltacommit"
+        val lateCompletionTime = (windowEndCompletionTime.toLong + 1000).toString
+        assertTrue(storage.rename(new StoragePath(timelinePath, completedFileName),
+          new StoragePath(timelinePath, s"${lateInstant.requestedTime}_$lateCompletionTime.deltacommit")))
+
+        checkAnswer(readIncrementalBounded(basePath, insertCompletionTime, windowEndCompletionTime,
+          "id", "name", "price", "_ts", "description"))(
+          Seq(1, "a1", 10.0, 1002, "d1v2")
         )
       }
     }
@@ -716,10 +781,15 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
       .collect()
   }
 
-  private def readIncremental(basePath: String, startCompletionTime: String, cols: String*): Array[org.apache.spark.sql.Row] = {
+  private def readIncremental(basePath: String, startCompletionTime: String, cols: String*): Array[org.apache.spark.sql.Row] =
+    readIncrementalWithOptions(basePath, startCompletionTime, Map.empty, cols: _*)
+
+  private def readIncrementalWithOptions(basePath: String, startCompletionTime: String, options: Map[String, String],
+                                         cols: String*): Array[org.apache.spark.sql.Row] = {
     spark.read.format("org.apache.hudi")
       .option(DataSourceReadOptions.QUERY_TYPE.key, DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL)
       .option(DataSourceReadOptions.START_COMMIT.key, startCompletionTime)
+      .options(options)
       .load(basePath)
       .select(cols.head, cols.tail: _*)
       .orderBy("id")
