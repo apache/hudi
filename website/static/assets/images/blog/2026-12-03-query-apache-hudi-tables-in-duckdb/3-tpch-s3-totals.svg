@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 372" width="960" height="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">TPC-H on Amazon S3, cold and warm: hudi_scan vs read_parquet on the same files</title>
+<desc id="d">Total seconds for the 22 TPC-H queries on DuckDB 2.0.1, hudi_scan vs read_parquet. Cold, each query in a fresh process: SF1 14.63 vs 14.25, SF10 34.10 vs 33.26, SF100 172.81 vs 167.58. Warm, in one session after a first run: SF1 4.83 vs 5.25, SF10 16.28 vs 17.08, SF100 129.68 vs 131.34.</desc>
+<rect width="960" height="372" fill="#ffffff"/>
+<text x="24" y="34" font-size="20" font-weight="600" fill="#191919">TPC-H on Amazon S3: seconds for all 22 queries (lower is better)</text>
+<text x="24" y="58" font-size="13" fill="#666666">Cold: each query in a fresh process. Warm: one session, after a first run. Same GZIP Parquet files for both readers. DuckDB 2.0.1 on c6id.4xlarge.</text>
+<text x="24" y="76" font-size="13" fill="#666666">Ratio: hudi_scan time ÷ read_parquet time.</text>
+<rect x="24" y="96" width="14" height="14" rx="2" fill="#848e9b"/>
+<text x="44" y="108" font-size="14" fill="#191919">cold read_parquet</text>
+<rect x="199.2" y="96" width="14" height="14" rx="2" fill="#257de0"/>
+<text x="219.2" y="108" font-size="14" fill="#191919">cold hudi_scan</text>
+<rect x="351.59999999999997" y="96" width="14" height="14" rx="2" fill="#b8bfc8"/>
+<text x="371.59999999999997" y="108" font-size="14" fill="#191919">warm read_parquet</text>
+<rect x="526.8" y="96" width="14" height="14" rx="2" fill="#ee9f33"/>
+<text x="546.8" y="108" font-size="14" fill="#191919">warm hudi_scan</text>
+<text x="180.0" y="164" font-size="14" font-weight="600" text-anchor="middle" fill="#191919">SF1<tspan font-weight="400" fill="#666666">  ·  cold 1.03x  ·  warm 0.92x</tspan></text>
+<rect x="68.0" y="197.3" width="50" height="122.7" rx="4" fill="#848e9b"/>
+<rect x="68.0" y="316.0" width="50" height="4.0" fill="#848e9b"/>
+<text x="93.0" y="191.3" font-size="12.5" text-anchor="middle" fill="#191919">14.25</text>
+<rect x="122.0" y="194.0" width="50" height="126.0" rx="4" fill="#257de0"/>
+<rect x="122.0" y="316.0" width="50" height="4.0" fill="#257de0"/>
+<text x="147.0" y="188.0" font-size="12.5" text-anchor="middle" fill="#191919">14.63</text>
+<rect x="188.0" y="274.8" width="50" height="45.2" rx="4" fill="#b8bfc8"/>
+<rect x="188.0" y="316.0" width="50" height="4.0" fill="#b8bfc8"/>
+<text x="213.0" y="268.8" font-size="12.5" text-anchor="middle" fill="#191919">5.25</text>
+<rect x="242.0" y="278.4" width="50" height="41.6" rx="4" fill="#ee9f33"/>
+<rect x="242.0" y="316.0" width="50" height="4.0" fill="#ee9f33"/>
+<text x="267.0" y="272.4" font-size="12.5" text-anchor="middle" fill="#191919">4.83</text>
+<line x1="40" y1="320" x2="320" y2="320" stroke="#e6e6e6" stroke-width="1"/>
+<text x="120.0" y="338" font-size="12" text-anchor="middle" fill="#666666">cold</text>
+<text x="240.0" y="338" font-size="12" text-anchor="middle" fill="#666666">warm</text>
+<text x="480.0" y="164" font-size="14" font-weight="600" text-anchor="middle" fill="#191919">SF10<tspan font-weight="400" fill="#666666">  ·  cold 1.03x  ·  warm 0.95x</tspan></text>
+<rect x="368.0" y="197.1" width="50" height="122.9" rx="4" fill="#848e9b"/>
+<rect x="368.0" y="316.0" width="50" height="4.0" fill="#848e9b"/>
+<text x="393.0" y="191.1" font-size="12.5" text-anchor="middle" fill="#191919">33.26</text>
+<rect x="422.0" y="194.0" width="50" height="126.0" rx="4" fill="#257de0"/>
+<rect x="422.0" y="316.0" width="50" height="4.0" fill="#257de0"/>
+<text x="447.0" y="188.0" font-size="12.5" text-anchor="middle" fill="#191919">34.10</text>
+<rect x="488.0" y="256.9" width="50" height="63.1" rx="4" fill="#b8bfc8"/>
+<rect x="488.0" y="316.0" width="50" height="4.0" fill="#b8bfc8"/>
+<text x="513.0" y="250.9" font-size="12.5" text-anchor="middle" fill="#191919">17.08</text>
+<rect x="542.0" y="259.8" width="50" height="60.2" rx="4" fill="#ee9f33"/>
+<rect x="542.0" y="316.0" width="50" height="4.0" fill="#ee9f33"/>
+<text x="567.0" y="253.8" font-size="12.5" text-anchor="middle" fill="#191919">16.28</text>
+<line x1="340" y1="320" x2="620" y2="320" stroke="#e6e6e6" stroke-width="1"/>
+<text x="420.0" y="338" font-size="12" text-anchor="middle" fill="#666666">cold</text>
+<text x="540.0" y="338" font-size="12" text-anchor="middle" fill="#666666">warm</text>
+<text x="780.0" y="164" font-size="14" font-weight="600" text-anchor="middle" fill="#191919">SF100<tspan font-weight="400" fill="#666666">  ·  cold 1.03x  ·  warm 0.99x</tspan></text>
+<rect x="668.0" y="197.8" width="50" height="122.2" rx="4" fill="#848e9b"/>
+<rect x="668.0" y="316.0" width="50" height="4.0" fill="#848e9b"/>
+<text x="693.0" y="191.8" font-size="12.5" text-anchor="middle" fill="#191919">167.58</text>
+<rect x="722.0" y="194.0" width="50" height="126.0" rx="4" fill="#257de0"/>
+<rect x="722.0" y="316.0" width="50" height="4.0" fill="#257de0"/>
+<text x="747.0" y="188.0" font-size="12.5" text-anchor="middle" fill="#191919">172.81</text>
+<rect x="788.0" y="224.2" width="50" height="95.8" rx="4" fill="#b8bfc8"/>
+<rect x="788.0" y="316.0" width="50" height="4.0" fill="#b8bfc8"/>
+<text x="813.0" y="218.2" font-size="12.5" text-anchor="middle" fill="#191919">131.34</text>
+<rect x="842.0" y="225.4" width="50" height="94.6" rx="4" fill="#ee9f33"/>
+<rect x="842.0" y="316.0" width="50" height="4.0" fill="#ee9f33"/>
+<text x="867.0" y="219.4" font-size="12.5" text-anchor="middle" fill="#191919">129.68</text>
+<line x1="640" y1="320" x2="920" y2="320" stroke="#e6e6e6" stroke-width="1"/>
+<text x="720.0" y="338" font-size="12" text-anchor="middle" fill="#666666">cold</text>
+<text x="840.0" y="338" font-size="12" text-anchor="middle" fill="#666666">warm</text>
+<text x="24" y="360" font-size="11.5" fill="#666666">Values in seconds. Each panel has its own scale.</text>
+</svg>
