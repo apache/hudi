@@ -1,0 +1,336 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.hudi.sink.partitioner.profile;
+
+import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.HoodieWriteStat;
+import org.apache.hudi.common.util.HoodieStorageUtils;
+import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathFilter;
+import org.apache.hudi.storage.StoragePathInfo;
+
+import org.apache.flink.core.fs.Path;
+import org.apache.hadoop.conf.Configuration;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+
+/**
+ * Tests for {@link WriteProfiles#getFilesFromMetadata}.
+ */
+public class TestWriteProfiles {
+
+  @TempDir
+  File tempDir;
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 2})
+  void testKeepsLatestVersionOfEachFile(int listThreshold) throws IOException {
+    createFiles("par1/f1_1-0-1_001.parquet", "par1/f1_1-0-1_002.parquet", "par1/f2_1-0-1_001.parquet",
+        "par2/f3_1-0-1_002.parquet");
+    List<HoodieCommitMetadata> metadataList = Arrays.asList(
+        commit(stat("par1", "f1", "f1_1-0-1_001.parquet"), stat("par1", "f2", "f2_1-0-1_001.parquet")),
+        commit(stat("par1", "f1", "f1_1-0-1_002.parquet"), stat("par2", "f3", "f3_1-0-1_002.parquet")));
+
+    List<StoragePathInfo> files = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, true, partition -> true, listThreshold, 2);
+
+    assertEquals(Arrays.asList("par1/f1_1-0-1_002.parquet", "par1/f2_1-0-1_001.parquet", "par2/f3_1-0-1_002.parquet"),
+        relativePaths(files));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 2})
+  void testPartitionFilterSkipsPrunedPartitionsBeforeExistenceCheck(int listThreshold) throws IOException {
+    createFiles("par1/f1_1-0-1_001.parquet", "par1/f2_1-0-1_001.parquet");
+    // par2 files are missing, but par2 is pruned by partitionFilter so bounded read must not return null.
+    List<HoodieCommitMetadata> metadataList = Collections.singletonList(
+        commit(
+            stat("par1", "f1", "f1_1-0-1_001.parquet"),
+            stat("par1", "f2", "f2_1-0-1_001.parquet"),
+            stat("par2", "f3", "f3_1-0-1_001.parquet"),
+            stat("par2", "f4", "f4_1-0-1_001.parquet")));
+
+    List<StoragePathInfo> files = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, false, "par1"::equals, listThreshold, 2);
+
+    assertEquals(Arrays.asList("par1/f1_1-0-1_001.parquet", "par1/f2_1-0-1_001.parquet"),
+        relativePaths(files));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 2})
+  void testNewestPresentAndOlderMissingDoesNotTriggerFallback(int listThreshold) throws IOException {
+    // Only the latest version of f1 exists; its older version was cleaned.
+    createFiles("par1/f1_1-0-1_002.parquet", "par1/f2_1-0-1_002.parquet");
+    List<HoodieCommitMetadata> metadataList = Arrays.asList(
+        commit(stat("par1", "f1", "f1_1-0-1_001.parquet"), stat("par1", "f2", "f2_1-0-1_001.parquet")),
+        commit(stat("par1", "f1", "f1_1-0-1_002.parquet"), stat("par1", "f2", "f2_1-0-1_002.parquet")));
+
+    List<StoragePathInfo> streamingFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, true, partition -> true, listThreshold, 2);
+    List<StoragePathInfo> batchFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, false, partition -> true, listThreshold, 2);
+
+    List<String> expected = Arrays.asList("par1/f1_1-0-1_002.parquet", "par1/f2_1-0-1_002.parquet");
+    assertEquals(expected, relativePaths(streamingFiles));
+    assertEquals(expected, relativePaths(batchFiles));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 2})
+  void testNewestMissingAndOlderPresentRespectsIgnoreMissingFilesMode(int listThreshold) throws IOException {
+    // f1_002 is missing while older f1_001 still exists; f2_002 exists so par1 meets listThreshold.
+    createFiles("par1/f1_1-0-1_001.parquet", "par1/f2_1-0-1_002.parquet");
+    List<HoodieCommitMetadata> metadataList = Arrays.asList(
+        commit(stat("par1", "f1", "f1_1-0-1_001.parquet")),
+        commit(stat("par1", "f1", "f1_1-0-1_002.parquet"), stat("par1", "f2", "f2_1-0-1_002.parquet")));
+
+    List<StoragePathInfo> streamingFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, true, partition -> true, listThreshold, 2);
+    assertEquals(Arrays.asList("par1/f1_1-0-1_001.parquet", "par1/f2_1-0-1_002.parquet"),
+        relativePaths(streamingFiles));
+
+    List<StoragePathInfo> batchFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, false, partition -> true, listThreshold, 2);
+    assertNull(batchFiles);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 2})
+  void testRemovedDirectoryRespectsIgnoreMissingFilesMode(int listThreshold) throws IOException {
+    // par1 does not exist at all; par2 exists.
+    createFiles("par2/f3_1-0-1_001.parquet", "par2/f4_1-0-1_001.parquet");
+    List<HoodieCommitMetadata> metadataList = Collections.singletonList(
+        commit(
+            stat("par1", "f1", "f1_1-0-1_001.parquet"),
+            stat("par1", "f2", "f2_1-0-1_001.parquet"),
+            stat("par2", "f3", "f3_1-0-1_001.parquet"),
+            stat("par2", "f4", "f4_1-0-1_001.parquet")));
+
+    List<StoragePathInfo> streamingFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, true, partition -> true, listThreshold, 2);
+    assertEquals(Arrays.asList("par2/f3_1-0-1_001.parquet", "par2/f4_1-0-1_001.parquet"),
+        relativePaths(streamingFiles));
+
+    List<StoragePathInfo> batchFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.COPY_ON_WRITE, false, partition -> true, listThreshold, 2);
+    assertNull(batchFiles);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 2})
+  void testMergeOnReadBaseAndLogFiles(int listThreshold) throws IOException {
+    createFiles(
+        "par1/f1_1-0-1_001.parquet",
+        "par1/.f1_001.log.1_1-0-1",
+        "par1/.f1_001.log.2_1-0-1");
+    List<HoodieCommitMetadata> metadataList = Arrays.asList(
+        commit(
+            stat("par1", "f1", "f1_1-0-1_001.parquet"),
+            stat("par1", "f1", ".f1_001.log.1_1-0-1")),
+        commit(
+            stat("par1", "f1", ".f1_001.log.2_1-0-1"),
+            stat("par1", "f1", ".f1_001.log.3_1-0-1")));
+
+    List<StoragePathInfo> streamingFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.MERGE_ON_READ, true, partition -> true, listThreshold, 2);
+    assertEquals(
+        Arrays.asList("par1/.f1_001.log.1_1-0-1", "par1/.f1_001.log.2_1-0-1", "par1/f1_1-0-1_001.parquet"),
+        relativePaths(streamingFiles));
+
+    List<StoragePathInfo> batchFiles = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
+        HoodieTableType.MERGE_ON_READ, false, partition -> true, listThreshold, 2);
+    assertNull(batchFiles);
+  }
+
+  @Test
+  void testEmptyMetadataReturnsEmptyList() {
+    List<StoragePathInfo> files = WriteProfiles.getFilesFromMetadata(
+        new Path(tempDir.getAbsolutePath()), new Configuration(), Collections.emptyList(),
+        HoodieTableType.COPY_ON_WRITE, true, partition -> true, 2, 2);
+    assertEquals(Collections.emptyList(), files);
+  }
+
+  @Test
+  void testDoesNotProbeObsoleteCowVersionWhenNewestExistsBelowThreshold() throws IOException {
+    createFiles("par1/f1_1-0-1_002.parquet");
+    List<HoodieCommitMetadata> metadataList = Arrays.asList(
+        commit(stat("par1", "f1", "f1_1-0-1_001.parquet")),
+        commit(stat("par1", "f1", "f1_1-0-1_002.parquet")));
+
+    Configuration hadoopConf = new Configuration();
+    HoodieStorage spyStorage = Mockito.spy(
+        HoodieStorageUtils.getStorage(tempDir.getAbsolutePath(), HadoopFSUtils.getStorageConf(hadoopConf)));
+    StoragePath obsoletePath = new StoragePath(
+        new Path(tempDir.getAbsolutePath()).toString(), "par1/f1_1-0-1_001.parquet");
+    doThrow(new IOException("I/O error on obsolete file")).when(spyStorage).exists(obsoletePath);
+
+    try (MockedStatic<HoodieStorageUtils> storageUtils = mockStatic(HoodieStorageUtils.class)) {
+      storageUtils.when(() -> HoodieStorageUtils.getStorage(anyString(), any())).thenReturn(spyStorage);
+      List<StoragePathInfo> files = WriteProfiles.getFilesFromMetadata(
+          new Path(tempDir.getAbsolutePath()), hadoopConf, metadataList,
+          HoodieTableType.COPY_ON_WRITE, true, partition -> true, 5, 2);
+
+      assertEquals(Collections.singletonList("par1/f1_1-0-1_002.parquet"), relativePaths(files));
+      verify(spyStorage, never()).exists(obsoletePath);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 5})
+  void testBoundedReadProcessesMissingFileAndIOExceptionInCommitOrder(int listThreshold) throws IOException {
+    // Commit 1 (older) has f2 in par2 whose check throws IOException; commit 2 (newer) has missing f1 in par1.
+    List<HoodieCommitMetadata> missingFirstMetadata = Arrays.asList(
+        commit(stat("par2", "f2", "f2_1-0-1_001.parquet")),
+        commit(stat("par1", "f1", "f1_1-0-1_002.parquet")));
+    // Reverse: commit 2 (newer) has failing f2 in par2; commit 1 (older) has missing f1 in par1.
+    List<HoodieCommitMetadata> errorFirstMetadata = Arrays.asList(
+        commit(stat("par1", "f1", "f1_1-0-1_001.parquet")),
+        commit(stat("par2", "f2", "f2_1-0-1_002.parquet")));
+
+    Configuration hadoopConf = new Configuration();
+    HoodieStorage spyStorage = Mockito.spy(
+        HoodieStorageUtils.getStorage(tempDir.getAbsolutePath(), HadoopFSUtils.getStorageConf(hadoopConf)));
+    StoragePath par2Dir = new StoragePath(new Path(tempDir.getAbsolutePath()).toString(), "par2");
+    StoragePath failingPath1 = new StoragePath(par2Dir, "f2_1-0-1_001.parquet");
+    StoragePath failingPath2 = new StoragePath(par2Dir, "f2_1-0-1_002.parquet");
+    doThrow(new IOException("Listing error")).when(spyStorage)
+        .listDirectEntries(eq(par2Dir), any(StoragePathFilter.class));
+    doThrow(new IOException("Exists error")).when(spyStorage).exists(failingPath1);
+    doThrow(new IOException("Exists error")).when(spyStorage).exists(failingPath2);
+
+    try (MockedStatic<HoodieStorageUtils> storageUtils = mockStatic(HoodieStorageUtils.class)) {
+      storageUtils.when(() -> HoodieStorageUtils.getStorage(anyString(), any())).thenReturn(spyStorage);
+      assertNull(WriteProfiles.getFilesFromMetadata(
+          new Path(tempDir.getAbsolutePath()), hadoopConf, missingFirstMetadata,
+          HoodieTableType.COPY_ON_WRITE, false, partition -> true, listThreshold, 2));
+      assertThrows(HoodieException.class, () -> WriteProfiles.getFilesFromMetadata(
+          new Path(tempDir.getAbsolutePath()), hadoopConf, errorFirstMetadata,
+          HoodieTableType.COPY_ON_WRITE, false, partition -> true, listThreshold, 2));
+    }
+  }
+
+  @Test
+  void testStreamingCowFallbackListsDirectoryOnceAcrossRounds() throws IOException {
+    // Only older versions exist in par1; both newest versions were cleaned.
+    createFiles("par1/a_1-0-1_001.parquet", "par1/b_1-0-1_001.parquet");
+    // par2 exists but all four versions were cleaned -> empty listing is cached too.
+    new File(tempDir, "par2").mkdirs();
+
+    List<HoodieCommitMetadata> metadataList = Arrays.asList(
+        commit(
+            stat("par1", "a", "a_1-0-1_001.parquet"),
+            stat("par1", "b", "b_1-0-1_001.parquet"),
+            stat("par2", "c", "c_1-0-1_001.parquet"),
+            stat("par2", "d", "d_1-0-1_001.parquet")),
+        commit(
+            stat("par1", "a", "a_1-0-1_002.parquet"),
+            stat("par1", "b", "b_1-0-1_002.parquet"),
+            stat("par2", "c", "c_1-0-1_002.parquet"),
+            stat("par2", "d", "d_1-0-1_002.parquet")));
+
+    Configuration hadoopConf = new Configuration();
+    HoodieStorage spyStorage = Mockito.spy(
+        HoodieStorageUtils.getStorage(tempDir.getAbsolutePath(), HadoopFSUtils.getStorageConf(hadoopConf)));
+    StoragePath par1Dir = new StoragePath(new Path(tempDir.getAbsolutePath()).toString(), "par1");
+    StoragePath par2Dir = new StoragePath(new Path(tempDir.getAbsolutePath()).toString(), "par2");
+
+    try (MockedStatic<HoodieStorageUtils> storageUtils = mockStatic(HoodieStorageUtils.class)) {
+      storageUtils.when(() -> HoodieStorageUtils.getStorage(anyString(), any())).thenReturn(spyStorage);
+      List<StoragePathInfo> files = WriteProfiles.getFilesFromMetadata(
+          new Path(tempDir.getAbsolutePath()), hadoopConf, metadataList,
+          HoodieTableType.COPY_ON_WRITE, true, partition -> true, 2, 2);
+
+      assertEquals(Arrays.asList("par1/a_1-0-1_001.parquet", "par1/b_1-0-1_001.parquet"), relativePaths(files));
+      verify(spyStorage, times(1)).listDirectEntries(eq(par1Dir), any(StoragePathFilter.class));
+      verify(spyStorage, times(1)).listDirectEntries(eq(par2Dir), any(StoragePathFilter.class));
+      verify(spyStorage, never()).exists(any(StoragePath.class));
+    }
+  }
+
+  private void createFiles(String... relativePaths) throws IOException {
+    for (String relativePath : relativePaths) {
+      File file = new File(tempDir, relativePath);
+      file.getParentFile().mkdirs();
+      file.createNewFile();
+    }
+  }
+
+  private static HoodieCommitMetadata commit(HoodieWriteStat... stats) {
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    for (HoodieWriteStat stat : stats) {
+      metadata.addWriteStat(stat.getPartitionPath(), stat);
+    }
+    return metadata;
+  }
+
+  private static HoodieWriteStat stat(String partition, String fileId, String fileName) {
+    HoodieWriteStat stat = new HoodieWriteStat();
+    stat.setPartitionPath(partition);
+    stat.setFileId(fileId);
+    stat.setPath(partition + "/" + fileName);
+    stat.setFileSizeInBytes(100);
+    return stat;
+  }
+
+  private List<String> relativePaths(List<StoragePathInfo> files) {
+    String basePath = new Path(tempDir.getAbsolutePath()).toUri().getPath() + "/";
+    return files.stream()
+        .map(file -> file.getPath().toUri().getPath().substring(basePath.length()))
+        .sorted()
+        .collect(Collectors.toList());
+  }
+}
