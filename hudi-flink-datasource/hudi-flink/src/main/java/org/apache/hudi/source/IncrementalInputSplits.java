@@ -211,7 +211,9 @@ public class IncrementalInputSplits implements Serializable {
       }
       List<StoragePathInfo> files = WriteProfiles.getFilesFromMetadata(
           path, (org.apache.hadoop.conf.Configuration) metaClient.getStorageConf().unwrap(),
-          metadataList, metaClient.getTableType(), false, readPartitions::contains);
+          metadataList, metaClient.getTableType(), false, readPartitions::contains,
+          OptionsResolver.getFileExistenceCheckListThreshold(conf),
+          conf.get(FlinkOptions.READ_FILE_EXISTENCE_CHECK_PARALLELISM));
       if (files == null) {
         log.warn("Found deleted files in metadata, falling back to full table scan.");
         // fallback to full table scan
@@ -393,7 +395,9 @@ public class IncrementalInputSplits implements Serializable {
       return Collections.emptyList();
     }
     List<StoragePathInfo> pathInfoList = WriteProfiles.getFilesFromMetadata(
-        path, hadoopConf, metadataList, metaClient.getTableType(), true, readPartitions::contains);
+        path, hadoopConf, metadataList, metaClient.getTableType(), true, readPartitions::contains,
+        OptionsResolver.getFileExistenceCheckListThreshold(conf),
+        conf.get(FlinkOptions.READ_FILE_EXISTENCE_CHECK_PARALLELISM));
     List<FileSlice> fileSlices = getFileSlices(metaClient, commitTimeline, readPartitions, pathInfoList, queryContext.getMaxCompletionTime(), skipCompaction);
 
     if (fileSlices.isEmpty()) {

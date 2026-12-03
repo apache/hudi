@@ -30,7 +30,9 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
+import org.apache.hudi.util.FileExistenceChecker;
 import org.apache.hudi.util.StreamerUtil;
 
 import lombok.AccessLevel;
@@ -43,10 +45,16 @@ import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -152,6 +160,152 @@ public class WriteProfiles {
       }
     }
     return new ArrayList<>(uniqueIdToInfoMap.values());
+  }
+
+  /**
+   * Returns all the incremental write file statuses with the given commits metadata.
+   *
+   * @param basePath                  Table base path
+   * @param hadoopConf                The hadoop conf
+   * @param metadataList              The commit metadata list (should in ascending order)
+   * @param tableType                 The table type
+   * @param ignoreMissingFiles        Whether to ignore the missing files from filesystem
+   * @param partitionFilter           Predicate accepting partitions to check
+   * @param listThreshold             Minimum distinct candidate paths per directory to trigger directory listing,
+   *                                  or {@code <= 0} to always check files individually
+   * @param existenceCheckParallelism Parallelism of directory-batched existence checks when {@code listThreshold > 0}
+   * @return the file status array or null if any file is missing with ignoreMissingFiles as false
+   */
+  @Nullable
+  public static List<StoragePathInfo> getFilesFromMetadata(
+      Path basePath,
+      Configuration hadoopConf,
+      List<HoodieCommitMetadata> metadataList,
+      HoodieTableType tableType,
+      boolean ignoreMissingFiles,
+      Predicate<String> partitionFilter,
+      int listThreshold,
+      int existenceCheckParallelism) {
+    if (listThreshold <= 0) {
+      return getFilesFromMetadata(basePath, hadoopConf, metadataList, tableType, ignoreMissingFiles, partitionFilter);
+    }
+
+    HoodieStorage storage = HoodieStorageUtils.getStorage(basePath.toString(), HadoopFSUtils.getStorageConf(hadoopConf));
+    // Keep the newest candidate per key directly and allocate a fallback deque only when
+    // ignoreMissingFiles is enabled and a second distinct version arrives for the same key.
+    Map<String, StoragePathInfo> latestByKey = new LinkedHashMap<>();
+    Map<String, Deque<StoragePathInfo>> fallbacksByKey = null;
+    for (int i = metadataList.size() - 1; i >= 0; i--) {
+      for (Map.Entry<String, StoragePathInfo> entry : getFilesToRead(
+          storage, metadataList.get(i), basePath.toString(), tableType, partitionFilter).entrySet()) {
+        StoragePathInfo fileInfo = entry.getValue();
+        if (!StreamerUtil.isValidFile(fileInfo)) {
+          continue;
+        }
+        String key = entry.getKey();
+        StoragePathInfo existing = latestByKey.putIfAbsent(key, fileInfo);
+        if (existing != null && ignoreMissingFiles) {
+          Deque<StoragePathInfo> fallbacks = fallbacksByKey != null ? fallbacksByKey.get(key) : null;
+          StoragePath lastPath = fallbacks != null ? fallbacks.peekLast().getPath() : existing.getPath();
+          if (!lastPath.equals(fileInfo.getPath())) {
+            if (fallbacksByKey == null) {
+              fallbacksByKey = new HashMap<>();
+            }
+            if (fallbacks == null) {
+              fallbacks = new ArrayDeque<>();
+              fallbacksByKey.put(key, fallbacks);
+            }
+            fallbacks.add(fileInfo);
+          }
+        }
+      }
+    }
+    if (latestByKey.isEmpty()) {
+      return new ArrayList<>();
+    }
+
+    long startMs = System.currentTimeMillis();
+    FileExistenceChecker checker = new FileExistenceChecker(
+        storage, listThreshold, existenceCheckParallelism);
+    if (!ignoreMissingFiles) {
+      List<StoragePathInfo> orderedFiles = new ArrayList<>(latestByKey.values());
+      List<StoragePath> orderedPaths = new ArrayList<>(orderedFiles.size());
+      for (StoragePathInfo fileInfo : orderedFiles) {
+        orderedPaths.add(fileInfo.getPath());
+      }
+      StoragePath missingPath = checker.findFirstMissing(orderedPaths);
+      if (missingPath != null) {
+        log.info("File {} written by the commits to read under {} is missing", missingPath, basePath);
+        return null;
+      }
+      log.info("Checked existence of {} files for {} commits under {} in {} ms with {} directory listings "
+              + "({} matched entries) and {} single file checks, 0 files missing",
+          orderedFiles.size(), metadataList.size(), basePath, System.currentTimeMillis() - startMs,
+          checker.getDirectoryListings(), checker.getMatchedListedEntries(), checker.getSingleFileChecks());
+      return orderedFiles;
+    }
+
+    List<StoragePathInfo> existingFiles = new ArrayList<>(latestByKey.size());
+    int checkedFiles = 0;
+    int missingFiles = 0;
+    Map<String, StoragePathInfo> currentRound = latestByKey;
+    while (!currentRound.isEmpty()) {
+      List<StoragePath> batchPaths = new ArrayList<>(currentRound.size());
+      for (StoragePathInfo fileInfo : currentRound.values()) {
+        batchPaths.add(fileInfo.getPath());
+      }
+      if (fallbacksByKey == null || fallbacksByKey.isEmpty()) {
+        checker.check(batchPaths);
+      } else {
+        Map<String, Deque<StoragePathInfo>> remainingFallbacks = fallbacksByKey;
+        checker.check(batchPaths, listedDirs -> collectPrefetchPaths(remainingFallbacks, listedDirs));
+      }
+      checkedFiles += batchPaths.size();
+
+      Map<String, StoragePathInfo> nextRound = null;
+      for (Map.Entry<String, StoragePathInfo> entry : currentRound.entrySet()) {
+        StoragePathInfo candidate = entry.getValue();
+        if (checker.exists(candidate.getPath())) {
+          existingFiles.add(candidate);
+          if (fallbacksByKey != null) {
+            fallbacksByKey.remove(entry.getKey());
+          }
+        } else {
+          missingFiles++;
+          Deque<StoragePathInfo> remaining = fallbacksByKey != null ? fallbacksByKey.get(entry.getKey()) : null;
+          if (remaining != null && !remaining.isEmpty()) {
+            if (nextRound == null) {
+              nextRound = new LinkedHashMap<>();
+            }
+            nextRound.put(entry.getKey(), remaining.pollFirst());
+            if (remaining.isEmpty()) {
+              fallbacksByKey.remove(entry.getKey());
+            }
+          }
+        }
+      }
+      currentRound = nextRound != null ? nextRound : Collections.emptyMap();
+    }
+    log.info("Checked existence of {} files for {} commits under {} in {} ms with {} directory listings "
+            + "({} matched entries) and {} single file checks, {} files missing",
+        checkedFiles, metadataList.size(), basePath, System.currentTimeMillis() - startMs,
+        checker.getDirectoryListings(), checker.getMatchedListedEntries(), checker.getSingleFileChecks(), missingFiles);
+    return existingFiles;
+  }
+
+  private static Collection<StoragePath> collectPrefetchPaths(
+      Map<String, Deque<StoragePathInfo>> fallbacksByKey,
+      Set<StoragePath> listedDirectories) {
+    List<StoragePath> prefetchPaths = new ArrayList<>();
+    for (Deque<StoragePathInfo> versions : fallbacksByKey.values()) {
+      for (StoragePathInfo version : versions) {
+        StoragePath path = version.getPath();
+        if (listedDirectories.contains(path.getParent())) {
+          prefetchPaths.add(path);
+        }
+      }
+    }
+    return prefetchPaths;
   }
 
   private static Map<String, StoragePathInfo> getFilesToRead(
