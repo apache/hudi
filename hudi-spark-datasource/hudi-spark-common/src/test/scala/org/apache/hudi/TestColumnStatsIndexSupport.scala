@@ -47,10 +47,10 @@ class TestColumnStatsIndexSupport {
       200L -> Seq(0 -> "id", 2 -> "other"),
       300L -> Seq(0 -> "id", 2 -> "other", 3 -> "value"))
 
-    assertEquals(Map("value" -> 300L), getStatsValidFromInstants(schemas, None))
+    assertEquals(Map("value" -> "300"), getStatsValidFromInstants(schemas, None))
     // A query as of an instant reads with the version in effect then
-    assertEquals(Map.empty, getStatsValidFromInstants(schemas, Some(250L)))
-    assertEquals(Map("value" -> 300L), getStatsValidFromInstants(schemas, Some(300L)))
+    assertEquals(Map.empty, getStatsValidFromInstants(schemas, Some("250")))
+    assertEquals(Map("value" -> "300"), getStatsValidFromInstants(schemas, Some("300")))
   }
 
   @Test
@@ -60,7 +60,32 @@ class TestColumnStatsIndexSupport {
       200L -> Seq(0 -> "id", 1 -> "old_value"),
       300L -> Seq(0 -> "id", 1 -> "old_value", 2 -> "value"))
 
-    assertEquals(Map("old_value" -> 200L, "value" -> 300L), getStatsValidFromInstants(schemas, None))
+    // "old_value" was only absent before, so no earlier file holds statistics under it
+    assertEquals(Map("value" -> "300"), getStatsValidFromInstants(schemas, None))
+  }
+
+  @Test
+  def testColumnAddedOrRenamedBackNeedsNoCutoff(): Unit = {
+    val schemas = history(
+      100L -> Seq(0 -> "id", 1 -> "value"),
+      200L -> Seq(0 -> "id", 1 -> "tmp", 2 -> "added"),
+      300L -> Seq(0 -> "id", 1 -> "value", 2 -> "added"))
+
+    // "value" is the same column throughout, and "added" was absent before
+    assertEquals(Map.empty, getStatsValidFromInstants(schemas, None))
+  }
+
+  @Test
+  def testQueryInstantInSecondsAmongVersionsInMillis(): Unit = {
+    val schemas = history(
+      20261203100000000L -> Seq(0 -> "id", 1 -> "value"),
+      20261203110000000L -> Seq(0 -> "id"),
+      20261203120000000L -> Seq(0 -> "id", 2 -> "value"))
+
+    // A query instant in seconds orders among version ids in milliseconds the way the timeline orders them
+    assertEquals(Map("value" -> "20261203120000000"), getStatsValidFromInstants(schemas, Some("20261203130000")))
+    assertEquals(Map.empty, getStatsValidFromInstants(schemas, Some("20261203113000")))
+    assertEquals(Map.empty, getStatsValidFromInstants(schemas, Some("20261203090000")))
   }
 
   @Test
@@ -73,8 +98,8 @@ class TestColumnStatsIndexSupport {
       500L -> Seq(0 -> "id", 3 -> "extra"),
       600L -> Seq(0 -> "id", 3 -> "extra", 4 -> "value"))
 
-    assertEquals(Map("value" -> 600L, "extra" -> 400L), getStatsValidFromInstants(schemas, None))
-    assertEquals(Map("value" -> 300L, "extra" -> 400L), getStatsValidFromInstants(schemas, Some(450L)))
+    assertEquals(Map("value" -> "600"), getStatsValidFromInstants(schemas, None))
+    assertEquals(Map("value" -> "300"), getStatsValidFromInstants(schemas, Some("450")))
   }
 
   @Test
@@ -82,6 +107,6 @@ class TestColumnStatsIndexSupport {
     assertEquals(Map.empty, getStatsValidFromInstants(history(), None))
     assertEquals(Map.empty, getStatsValidFromInstants(history(100L -> Seq(0 -> "id", 1 -> "value")), None))
     // A query as of an instant before the first version has no version to read with
-    assertEquals(Map.empty, getStatsValidFromInstants(history(100L -> Seq(0 -> "id", 1 -> "value")), Some(50L)))
+    assertEquals(Map.empty, getStatsValidFromInstants(history(100L -> Seq(0 -> "id", 1 -> "value")), Some("050")))
   }
 }

@@ -31,6 +31,7 @@ import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager
 import org.apache.hudi.common.schema.internal.utils.SerDeHelper
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.timeline.InstantComparison.{compareTimestamps, GREATER_THAN_OR_EQUALS, LESSER_THAN_OR_EQUALS}
 import org.apache.hudi.common.util.BinaryUtil.toBytes
 import org.apache.hudi.common.util.StringUtils
 import org.apache.hudi.common.util.ValidationUtils.checkState
@@ -75,7 +76,7 @@ class ColumnStatsIndexSupport(spark: SparkSession,
   @transient private lazy val cachedColumnStatsIndexViews: ParHashMap[Seq[String], DataFrame] = ParHashMap()
 
   // Computed on first use and dropped by [[invalidateCaches]], since a later schema change can reuse a column name
-  private var cachedStatsValidFromInstants: Option[Map[String, Long]] = None
+  private var cachedStatsValidFromInstants: Option[Map[String, String]] = None
 
   // NOTE: Since [[metadataConfig]] is transient this has to be eagerly persisted, before this will be passed
   //       on to the executor
@@ -124,19 +125,19 @@ class ColumnStatsIndexSupport(spark: SparkSession,
   }
 
   /**
-   * Returns, for the columns of the query schema whose name belonged to another column or to none in an earlier
-   * schema version, the instant from which files hold statistics of the query's column under that name. Empty
+   * Returns, for the columns of the query schema whose name belonged to another column in an earlier schema
+   * version, the instant from which files hold statistics of the query's column under that name. Empty
    * unless the query matches file columns to its own by field id (schema-on-read), as only then can the statistics
    * a file holds under a column name describe a different column. See [[getStatsValidFromInstants]].
    */
-  private def statsValidFromInstants: Map[String, Long] = {
+  private def statsValidFromInstants: Map[String, String] = {
     if (cachedStatsValidFromInstants.isEmpty) {
       cachedStatsValidFromInstants = Some(if (resolveColumnsById) {
         val historyStr = new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr
         if (StringUtils.isNullOrEmpty(historyStr)) {
           Map.empty
         } else {
-          getStatsValidFromInstants(SerDeHelper.parseSchemas(historyStr), queryInstant.map(_.toLong))
+          getStatsValidFromInstants(SerDeHelper.parseSchemas(historyStr), queryInstant)
         }
       } else {
         Map.empty
@@ -431,8 +432,10 @@ object ColumnStatsIndexSupport {
   val INDEX_NAME = "COLUMN_STATS"
 
   /**
-   * Returns, for each column of the query schema whose name belonged to another column or to none in an earlier
-   * schema version, the first version since which the name has belonged to the query's column.
+   * Returns, for each column of the query schema whose name belonged to another column in an earlier schema
+   * version, the first version since which the name has belonged to the query's column. A name that was only
+   * absent before, as for a column added or renamed under a new name, needs no cutoff: no earlier file holds
+   * statistics under it.
    *
    * Under schema-on-read a file is read with the schema version its commit wrote it with, the latest version at or
    * before the commit's instant, and its columns are matched to the query's by field id. The column stats index keys
@@ -441,21 +444,35 @@ object ColumnStatsIndexSupport {
    * although the new column reads as null in them. Statistics under such a name only describe the query's column
    * for files committed at or after the returned version.
    *
+   * Instants are compared as strings, the way the timeline orders them, so that a query instant in seconds
+   * (yyyyMMddHHmmss) is placed correctly among version ids in milliseconds (yyyyMMddHHmmssSSS).
+   *
    * @param historySchemas schema versions keyed by version id, the instant of the commit that wrote each version
    * @param queryInstant   instant the query reads the table as of, if not the latest
    */
   private[hudi] def getStatsValidFromInstants(historySchemas: java.util.TreeMap[java.lang.Long, InternalSchema],
-                                              queryInstant: Option[Long]): Map[String, Long] = {
-    // Newest version first, up to the one the query reads with
-    val versions = queryInstant.map(instant => historySchemas.headMap(instant, true)).getOrElse(historySchemas)
-      .descendingMap().entrySet().asScala.toSeq
-    versions.headOption.map(_.getValue) match {
+                                              queryInstant: Option[String]): Map[String, String] = {
+    // Newest version first, from the one the query reads with
+    val versions = historySchemas.descendingMap().entrySet().asScala.toSeq
+      .map(e => (e.getKey.toString, e.getValue))
+      .dropWhile { case (versionId, _) =>
+        queryInstant.exists(instant => !compareTimestamps(versionId, LESSER_THAN_OR_EQUALS, instant))
+      }
+    versions.headOption.map(_._2) match {
       case None => Map.empty
       case Some(querySchema) =>
         querySchema.getAllColsFullName.asScala.flatMap { name =>
           val id = querySchema.findIdByName(name)
-          val (sameColumn, earlier) = versions.span(_.getValue.findIdByName(name) == id)
-          if (earlier.isEmpty) None else Some(name -> sameColumn.last.getKey.longValue())
+          val (sameColumn, earlier) = versions.span(_._2.findIdByName(name) == id)
+          val reusedName = earlier.exists { case (_, schema) =>
+            val earlierId = schema.findIdByName(name)
+            earlierId != -1 && earlierId != id
+          }
+          if (reusedName) {
+            Some(name -> sameColumn.last._1)
+          } else {
+            None
+          }
         }.toMap
     }
   }
@@ -464,8 +481,10 @@ object ColumnStatsIndexSupport {
    * Whether the commit that wrote `fileName` is at or after `instant`. A file whose commit cannot be told from its
    * name is taken to be earlier, so its statistics are not used.
    */
-  private def isWrittenSince(fileName: String, instant: Long): Boolean =
-    Try(FSUtils.getCommitTime(fileName).toLong).toOption.exists(_ >= instant)
+  private def isWrittenSince(fileName: String, instant: String): Boolean =
+    Try(FSUtils.getCommitTime(fileName)).toOption
+      .filter(commitTime => commitTime.nonEmpty && commitTime.forall(Character.isDigit))
+      .exists(compareTimestamps(_, GREATER_THAN_OR_EQUALS, instant))
 
   private val expectedAvroSchemaValues = Set("BooleanWrapper", "IntWrapper", "LongWrapper", "FloatWrapper", "DoubleWrapper",
     "BytesWrapper", "StringWrapper", "DateWrapper", "DecimalWrapper", "TimeMicrosWrapper", "TimestampMicrosWrapper")

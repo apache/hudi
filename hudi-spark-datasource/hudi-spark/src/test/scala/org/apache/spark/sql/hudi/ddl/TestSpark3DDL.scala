@@ -38,6 +38,9 @@ import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.apache.spark.sql.types.{DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 import org.junit.jupiter.api.Assertions.assertEquals
 
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
 import scala.collection.JavaConverters._
 
 class TestSpark3DDL extends HoodieSparkSqlTestBase {
@@ -759,6 +762,14 @@ class TestSpark3DDL extends HoodieSparkSqlTestBase {
             assertEquals(2, candidateFileSliceCount("id > 0"))
             assertEquals(1, candidateFileSliceCount("value is null"))
             assertEquals(1, candidateFileSliceCount("value = 'zzz'"))
+
+            // A time-travel instant in seconds is ordered among the schema version ids in milliseconds the way
+            // the timeline orders it, so the query reading with the latest schema still leaves out the stale stats
+            val secondsFormat = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+            val lastInstant = createMetaClient(spark, tablePath).getActiveTimeline.getCommitsTimeline
+              .filterCompletedInstants.lastInstant.get.requestedTime
+            val instantInSeconds = LocalDateTime.parse(lastInstant.take(14), secondsFormat).plusSeconds(1).format(secondsFormat)
+            checkAnswer(s"select id from $tableName timestamp as of '$instantInSeconds' where value is null")(Seq(1))
           }
         }
       }
