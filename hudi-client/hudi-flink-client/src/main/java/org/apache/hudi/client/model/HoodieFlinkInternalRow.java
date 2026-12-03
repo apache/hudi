@@ -20,14 +20,15 @@ package org.apache.hudi.client.model;
 
 import org.apache.hudi.common.model.HoodieOperation;
 
-import lombok.AccessLevel;
 import lombok.Getter;
-import lombok.experimental.Accessors;
+import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.table.runtime.typeutils.StringDataSerializer;
 import org.apache.flink.types.BooleanValue;
 
+import java.io.IOException;
 import java.io.Serializable;
 
 /**
@@ -35,8 +36,6 @@ import java.io.Serializable;
  * For serialization/deserialization {@code HoodieFlinkInternalRowTypeInfo} and {@link HoodieFlinkInternalRowSerializer} are used
  * to optimize serialization/deserialization costs.
  */
-@Getter(AccessLevel.PACKAGE)
-@Accessors(fluent = true)
 public class HoodieFlinkInternalRow implements Serializable {
 
   private static final long serialVersionUID = 1L;
@@ -61,7 +60,6 @@ public class HoodieFlinkInternalRow implements Serializable {
   private final BooleanValue isIndexRecord;
 
   @Getter
-  @Accessors(fluent = false)
   private final RowData rowData;
 
   public HoodieFlinkInternalRow(String recordKey, String partitionPath, RowData rowData) {
@@ -84,11 +82,11 @@ public class HoodieFlinkInternalRow implements Serializable {
                                 String operationType,
                                 boolean isIndexRecord,
                                 RowData rowData) {
-    this(isIndexRecord, toStringData(recordKey), toStringData(partitionPath),
-        toStringData(fileId), toStringData(instantTime), toStringData(operationType), rowData);
+    this(isIndexRecord, StringData.fromString(recordKey), StringData.fromString(partitionPath),
+        StringData.fromString(fileId), StringData.fromString(instantTime), StringData.fromString(operationType), rowData);
   }
 
-  // Takes ownership of the strings. StringDataSerializer.deserialize gives each field its own bytes.
+  // Non-empty strings from StringDataSerializer.deserialize own their bytes.
   HoodieFlinkInternalRow(boolean isIndexRecord,
                          StringData recordKey,
                          StringData partitionPath,
@@ -105,9 +103,17 @@ public class HoodieFlinkInternalRow implements Serializable {
     this.rowData = rowData;
   }
 
-  private static StringData toStringData(String value) {
-    // The legacy serializer wrote the four-character string "null" for Java null inputs.
-    return StringData.fromString(String.valueOf(value));
+  void writeMetadata(StringDataSerializer serializer, DataOutputView target) throws IOException {
+    serializer.serialize(metadataForWrite(recordKey), target);
+    serializer.serialize(metadataForWrite(partitionPath), target);
+    serializer.serialize(metadataForWrite(fileId), target);
+    serializer.serialize(metadataForWrite(instantTime), target);
+    serializer.serialize(metadataForWrite(operationType), target);
+  }
+
+  private static StringData metadataForWrite(StringData value) {
+    // The legacy String getters wrote Java null as the four-character string "null".
+    return value == null ? StringData.fromString("null") : value;
   }
 
   public String getRecordKey() {
@@ -119,7 +125,7 @@ public class HoodieFlinkInternalRow implements Serializable {
   }
 
   public void setFileId(String fileId) {
-    this.fileId = toStringData(fileId);
+    this.fileId = StringData.fromString(fileId);
   }
 
   public String getFileId() {
@@ -127,7 +133,7 @@ public class HoodieFlinkInternalRow implements Serializable {
   }
 
   public void setInstantTime(String instantTime) {
-    this.instantTime = toStringData(instantTime);
+    this.instantTime = StringData.fromString(instantTime);
   }
 
   public String getInstantTime() {
@@ -135,7 +141,7 @@ public class HoodieFlinkInternalRow implements Serializable {
   }
 
   public void setOperationType(String operationType) {
-    this.operationType = toStringData(operationType);
+    this.operationType = StringData.fromString(operationType);
   }
 
   public String getOperationType() {
@@ -149,11 +155,11 @@ public class HoodieFlinkInternalRow implements Serializable {
   public HoodieFlinkInternalRow copy(RowDataSerializer rowDataSerializer) {
     boolean indexRecord = this.isIndexRecord.getValue();
     return new HoodieFlinkInternalRow(
-        this.recordKey.toString(),
-        this.partitionPath.toString(),
-        this.fileId.toString(),
-        this.instantTime.toString(),
-        this.operationType.toString(),
+        getRecordKey(),
+        getPartitionPath(),
+        getFileId(),
+        getInstantTime(),
+        getOperationType(),
         indexRecord,
         indexRecord ? null : rowDataSerializer.copy(this.rowData));
   }

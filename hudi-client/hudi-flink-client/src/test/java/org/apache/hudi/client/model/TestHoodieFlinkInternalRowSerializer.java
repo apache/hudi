@@ -27,6 +27,7 @@ import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.runtime.typeutils.StringDataSerializer;
 import org.apache.flink.table.types.logical.RowType;
@@ -42,9 +43,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 class TestHoodieFlinkInternalRowSerializer {
 
@@ -179,6 +183,9 @@ class TestHoodieFlinkInternalRowSerializer {
       DataOutputSerializer output = new DataOutputSerializer(128);
       serializer.serialize(row, output);
       assertArrayEquals(legacy, output.getCopyOfBuffer());
+      output.clear();
+      serializer.serialize(serializer.copy(row), output);
+      assertArrayEquals(legacy, output.getCopyOfBuffer());
       HoodieFlinkInternalRow restored = serializer.deserialize(new DataInputDeserializer(output.getCopyOfBuffer()));
       assertEquals("null", restored.getRecordKey());
       assertEquals("null", restored.getPartitionPath());
@@ -196,9 +203,11 @@ class TestHoodieFlinkInternalRowSerializer {
     HoodieFlinkInternalRow first = serializer.deserialize(new DataInputDeserializer(bytes));
     HoodieFlinkInternalRow second = serializer.deserialize(new DataInputDeserializer(bytes));
 
-    assertSame(first.fileId(), first.instantTime());
-    assertSame(first.fileId(), first.operationType());
-    assertSame(first.fileId(), second.fileId());
+    StringDataSerializer metadataSerializer = mock(StringDataSerializer.class);
+    DataOutputSerializer output = new DataOutputSerializer(128);
+    first.writeMetadata(metadataSerializer, output);
+    second.writeMetadata(metadataSerializer, output);
+    verify(metadataSerializer, times(6)).serialize(same(BinaryStringData.EMPTY_UTF8), same(output));
     first.setFileId("file");
     assertEquals("", second.getFileId());
   }

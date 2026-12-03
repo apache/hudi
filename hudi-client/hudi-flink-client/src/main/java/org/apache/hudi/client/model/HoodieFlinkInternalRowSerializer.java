@@ -86,11 +86,7 @@ public class HoodieFlinkInternalRowSerializer extends TypeSerializer<HoodieFlink
   public void serialize(HoodieFlinkInternalRow record, DataOutputView target) throws IOException {
     boolean isIndexRecord = record.isIndexRecord();
     target.writeBoolean(isIndexRecord);
-    stringDataSerializer.serialize(record.recordKey(), target);
-    stringDataSerializer.serialize(record.partitionPath(), target);
-    stringDataSerializer.serialize(record.fileId(), target);
-    stringDataSerializer.serialize(record.instantTime(), target);
-    stringDataSerializer.serialize(record.operationType(), target);
+    record.writeMetadata(stringDataSerializer, target);
     if (!isIndexRecord) {
       rowDataSerializer.serialize(record.getRowData(), target);
     }
