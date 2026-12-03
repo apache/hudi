@@ -535,7 +535,7 @@ spark.sql(f"SELECT key, region, rider, fare FROM glue.<glue_db>.trips_mor VERSIO
 +---+------+-----+----+
 ```
 
-### Live rows inserted or updated since the first snapshot
+#### Live rows inserted or updated since the first snapshot
 
 Incremental processing is where Hudi started. A Hudi [incremental query](/docs/table_types#incremental-queries)
 returns only the rows of the commits that completed after a given time. Here the start time is the commit time of the
