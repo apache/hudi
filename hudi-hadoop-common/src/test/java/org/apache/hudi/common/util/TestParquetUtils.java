@@ -125,6 +125,29 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
   }
 
   @Test
+  void testReadColumnStatsAndCodecs() throws Exception {
+    String filePath = Paths.get(basePath, "codecs.parquet").toUri().toString();
+    writeParquetFile(BloomFilterTypeCode.SIMPLE.name(), filePath, Arrays.asList("a", "b", "c"));
+    HoodieStorage storage = HoodieTestUtils.getStorage(filePath);
+    Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> statsAndCodecs = parquetUtils.readColumnStatsAndCodecs(
+        storage, new StoragePath(filePath), HoodieRecord.RECORD_KEY_METADATA_FIELD, V1);
+    assertEquals(Collections.singleton("GZIP"), statsAndCodecs.getRight());
+    assertEquals(1, statsAndCodecs.getLeft().size());
+    HoodieColumnRangeMetadata<Comparable> keyStats = statsAndCodecs.getLeft().get(0);
+    assertEquals(HoodieRecord.RECORD_KEY_METADATA_FIELD, keyStats.getColumnName());
+    assertEquals("a", keyStats.getMinValue().toString());
+    assertEquals("c", keyStats.getMaxValue().toString());
+    assertEquals(3, keyStats.getValueCount());
+    // the stats match those read on their own
+    assertEquals(parquetUtils.readColumnStatsFromMetadata(storage, new StoragePath(filePath),
+        Collections.singletonList(HoodieRecord.RECORD_KEY_METADATA_FIELD), V1), statsAndCodecs.getLeft());
+    Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> missing = parquetUtils.readColumnStatsAndCodecs(
+        storage, new StoragePath(filePath), "missing_column", V1);
+    assertTrue(missing.getLeft().isEmpty());
+    assertTrue(missing.getRight().isEmpty());
+  }
+
+  @Test
   public void testReadRowKeysFromFileWithoutRecordKeys() throws Exception {
     // a file written outside Hudi has no record key column, so each row is keyed by the relative file path and row position
     List<String> rowKeys = Arrays.asList("a", "b", "c");

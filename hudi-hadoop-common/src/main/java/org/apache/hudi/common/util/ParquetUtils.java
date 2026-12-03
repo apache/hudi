@@ -81,6 +81,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -411,6 +412,20 @@ public class ParquetUtils extends FileFormatUtils {
                                                                                  HoodieIndexVersion indexVersion) {
     ParquetMetadata metadata = readMetadata(storage, filePath);
     return readColumnStatsFromMetadata(metadata, filePath.getName(), Option.of(columnList), indexVersion);
+  }
+
+  @Override
+  public Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> readColumnStatsAndCodecs(HoodieStorage storage,
+                                                                                                StoragePath filePath,
+                                                                                                String column,
+                                                                                                HoodieIndexVersion indexVersion) {
+    ParquetMetadata metadata = readMetadata(storage, filePath);
+    Set<String> codecs = metadata.getBlocks().stream()
+        .flatMap(blockMetaData -> blockMetaData.getColumns().stream())
+        .filter(columnChunkMetaData -> column.equals(columnChunkMetaData.getPath().toDotString()))
+        .map(columnChunkMetaData -> columnChunkMetaData.getCodec().name())
+        .collect(Collectors.toSet());
+    return Pair.of(readColumnStatsFromMetadata(metadata, filePath.getName(), Option.of(Collections.singletonList(column)), indexVersion), codecs);
   }
 
   public List<HoodieColumnRangeMetadata<Comparable>> readColumnStatsFromMetadata(ParquetMetadata metadata, String filePath, Option<List<String>> columnList, HoodieIndexVersion indexVersion) {

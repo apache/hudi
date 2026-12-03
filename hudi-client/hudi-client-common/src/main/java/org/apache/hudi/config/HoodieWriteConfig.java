@@ -3005,6 +3005,10 @@ public class HoodieWriteConfig extends HoodieConfig {
     return metadataConfig.getRecordIndexGrowthFactor();
   }
 
+  public Option<Integer> getIndexEntrySizeBytes() {
+    return metadataConfig.getIndexEntrySizeBytes();
+  }
+
   public long getRecordIndexMaxFileGroupSizeBytes() {
     return metadataConfig.getRecordIndexMaxFileGroupSizeBytes();
   }

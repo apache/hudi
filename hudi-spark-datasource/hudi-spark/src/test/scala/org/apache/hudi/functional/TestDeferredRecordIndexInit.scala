@@ -68,6 +68,7 @@ class TestDeferredRecordIndexInit extends RecordLevelIndexTestBase with SparkDat
     HoodieMetadataConfig.RECORD_LEVEL_INDEX_MAX_FILE_GROUP_COUNT_PROP.key -> "1000",
     // 9600 bytes / 48 bytes per entry = 200 entries per file group.
     HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key -> "9600",
+    HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key -> "48",
     HoodieMetadataConfig.DEFER_RLI_INIT_FOR_FRESH_TABLE.key -> "true",
     HoodieCompactionConfig.INLINE_COMPACT.key -> "false",
     HoodieIndexConfig.INDEX_TYPE.key -> (if (testCase.partitioned) "RECORD_LEVEL_INDEX" else "GLOBAL_RECORD_LEVEL_INDEX"))
@@ -265,6 +266,7 @@ class TestDeferredRecordIndexInit extends RecordLevelIndexTestBase with SparkDat
          |  hoodie.index.type = '$indexType',
          |  ${HoodieMetadataConfig.DEFER_RLI_INIT_FOR_FRESH_TABLE.key} = 'true',
          |  ${HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key} = '9600',
+         |  ${HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key} = '48',
          |  $minFileGroupProp = '1',
          |  $maxFileGroupProp = '1000'
          | )
@@ -307,6 +309,7 @@ class TestDeferredRecordIndexInit extends RecordLevelIndexTestBase with SparkDat
     assertRecordIndexBuilt(tablePath, storageConf, testCase.partitioned)
     assertRecordIndexSizedFrom(tablePath, storageConf, toProperties(Map(
       HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key -> "9600",
+      HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key -> "48",
       minFileGroupProp -> "1",
       maxFileGroupProp -> "1000")), testCase.partitioned, rowsBeforeBuild)
     val idsAfterBuild = (0 until 300) ++ (350 until 4000)

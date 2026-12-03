@@ -1865,6 +1865,13 @@ public class HoodieTableMetadataUtil {
   }
 
   /**
+   * Returns whether the file group count bounds ask for a fixed number of file groups, so that no estimate is needed.
+   */
+  public static boolean isFixedFileGroupCount(int minFileGroupCount, int maxFileGroupCount) {
+    return minFileGroupCount == maxFileGroupCount && minFileGroupCount != 0;
+  }
+
+  /**
    * Estimates the file group count to use for a MDT partition.
    *
    * @param partitionType         Type of the partition for which the file group count is to be estimated.
@@ -1881,15 +1888,14 @@ public class HoodieTableMetadataUtil {
     int fileGroupCount;
 
     long recordCount = -1;
-    // If a fixed number of file groups are desired
-    if ((minFileGroupCount == maxFileGroupCount) && (minFileGroupCount != 0)) {
+    if (isFixedFileGroupCount(minFileGroupCount, maxFileGroupCount)) {
       fileGroupCount = minFileGroupCount;
     } else {
       recordCount = recordCountSupplier.get();
       // Number of records to estimate for
       final long expectedNumRecords = (long) Math.ceil((float) recordCount * growthFactor);
       // Maximum records that should be written to each file group so that it does not go over the size limit required
-      final long maxRecordsPerFileGroup = maxFileGroupSizeBytes / Math.max(averageRecordSize, 1L);
+      final long maxRecordsPerFileGroup = Math.max(1L, maxFileGroupSizeBytes / Math.max(averageRecordSize, 1L));
       final long estimatedFileGroupCount = expectedNumRecords / maxRecordsPerFileGroup;
 
       if (estimatedFileGroupCount >= maxFileGroupCount) {
