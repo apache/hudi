@@ -237,6 +237,48 @@ public class TestRecordLevelIndexBackend {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testActivePartitionCanClaimMemoryAfterCheckpoint(boolean bootstrapNewKey) throws Exception {
+    conf.set(FlinkOptions.INDEX_RLI_CACHE_CONCURRENT_PARTITIONS_NUM, 1);
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.onCheckpoint(1L);
+      backend.update("A", "key", "file-a");
+      backend.onCheckpoint(2L);
+      backend.update("B", "spilled", "file-b");
+      RecordLevelIndexBackend.BucketCache cache = backend.getPartitionBucketCaches().get("B");
+      ExternalSpillableMap<String, Integer> diskOnlyMap = cache.getRecordKeyToFileGroupIdCode();
+      assertEquals(1, diskOnlyMap.getDiskBasedMapNumEntries());
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.singletonMap(1L, "001")), 1L);
+      backend.update("B", "also-spilled", "file-b");
+      assertEquals(2, cache.getRecordKeyToFileGroupIdCode().getDiskBasedMapNumEntries());
+      assertEquals("file-a", backend.get("A", "key"));
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.emptyMap()), 2L);
+      if (bootstrapNewKey) {
+        backend.bootstrap("B", "resident", "file-c");
+      } else {
+        backend.update("B", "resident", "file-c");
+      }
+      assertEquals(1, cache.getRecordKeyToFileGroupIdCode().getInMemoryMapNumEntries());
+      assertFalse(backend.getPartitionBucketCaches().containsKey("A"));
+      assertEquals("file-b", backend.get("B", "also-spilled"));
+      assertEquals("file-c", backend.get("B", "resident"));
+
+      backend.update("B", "spilled", "file-c");
+      assertEquals("file-c", backend.get("B", "spilled"));
+      assertEquals(3, cache.size());
+      assertEquals(2, diskOnlyMap.getDiskBasedMapNumEntries());
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.emptyMap()), 3L);
+      backend.update("C", "other", "file-d");
+      assertFalse(backend.getPartitionBucketCaches().containsKey("B"));
+      assertEquals(0, diskOnlyMap.getDiskBasedMapNumEntries());
+      assertEquals(0, cache.getRecordKeyToFileGroupIdCode().getInMemoryMapNumEntries());
+    }
+  }
+
   @Test
   public void testSpillWhenFileIdDictionaryConsumesTaskBudgetUntilCheckpointAllowsEviction() throws Exception {
     try (RecordLevelIndexBackend backend = createBackend()) {
