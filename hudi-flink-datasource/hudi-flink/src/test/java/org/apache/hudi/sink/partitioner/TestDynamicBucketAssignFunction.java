@@ -275,9 +275,7 @@ class TestDynamicBucketAssignFunction {
   }
 
   private static HoodieFlinkInternalRow record(String recordKey, String partitionPath, String operationType) {
-    HoodieFlinkInternalRow row = new HoodieFlinkInternalRow(recordKey, partitionPath, new GenericRowData(0));
-    row.setOperationType(operationType);
-    return row;
+    return new HoodieFlinkInternalRow(recordKey, partitionPath, operationType, new GenericRowData(0));
   }
 
   private static Collector<HoodieFlinkInternalRow> collector(List<HoodieFlinkInternalRow> output) {

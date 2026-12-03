@@ -24,6 +24,7 @@ import org.apache.flink.core.memory.DataInputView;
 import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.runtime.typeutils.StringDataSerializer;
 import org.apache.flink.table.types.logical.RowType;
@@ -91,24 +92,30 @@ public class HoodieFlinkInternalRowSerializer extends TypeSerializer<HoodieFlink
     stringDataSerializer.serialize(record.instantTime(), target);
     stringDataSerializer.serialize(record.operationType(), target);
     if (!isIndexRecord) {
-      rowDataSerializer.serialize(record.rowData(), target);
+      rowDataSerializer.serialize(record.getRowData(), target);
     }
   }
 
   @Override
   public HoodieFlinkInternalRow deserialize(DataInputView source) throws IOException {
     boolean isIndexRecord = source.readBoolean();
-    StringData recordKey = stringDataSerializer.deserialize(source);
-    StringData partition = stringDataSerializer.deserialize(source);
-    StringData fileId = stringDataSerializer.deserialize(source);
-    StringData instantTime = stringDataSerializer.deserialize(source);
-    StringData operationType = stringDataSerializer.deserialize(source);
+    StringData recordKey = readMetadataField(source);
+    StringData partition = readMetadataField(source);
+    StringData fileId = readMetadataField(source);
+    StringData instantTime = readMetadataField(source);
+    StringData operationType = readMetadataField(source);
     // Index records consume the operation field on the wire but always restore an empty operation.
     if (isIndexRecord) {
-      return new HoodieFlinkInternalRow(true, recordKey, partition, fileId, instantTime, StringData.fromString(""), null);
+      return new HoodieFlinkInternalRow(true, recordKey, partition, fileId, instantTime, BinaryStringData.EMPTY_UTF8, null);
     }
     RowData rowData = rowDataSerializer.deserialize(source);
     return new HoodieFlinkInternalRow(false, recordKey, partition, fileId, instantTime, operationType, rowData);
+  }
+
+  private StringData readMetadataField(DataInputView source) throws IOException {
+    StringData value = stringDataSerializer.deserialize(source);
+    // Buffered rows need not retain a separate memory segment for each empty field.
+    return BinaryStringData.EMPTY_UTF8.equals(value) ? BinaryStringData.EMPTY_UTF8 : value;
   }
 
   @Override

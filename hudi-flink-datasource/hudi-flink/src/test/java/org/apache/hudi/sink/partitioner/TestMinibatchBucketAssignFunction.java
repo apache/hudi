@@ -87,8 +87,10 @@ public class TestMinibatchBucketAssignFunction {
   @Test
   public void testProcessElementWithBufferData() throws Exception {
     // Create test records
-    HoodieFlinkInternalRow record1 = insertRecord("id1", "par1", 1);
-    HoodieFlinkInternalRow record2 = insertRecord("id2", "par1", "Stephen", 33, 2);
+    HoodieFlinkInternalRow record1 = new HoodieFlinkInternalRow("id1", "par1", "I",
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
+    HoodieFlinkInternalRow record2 = new HoodieFlinkInternalRow("id2", "par1", "I",
+        insertRow(StringData.fromString("id2"), StringData.fromString("Stephen"), 33, TimestampData.fromEpochMillis(2), StringData.fromString("par1")));
 
     // Process first two records - they should be buffered
     testHarness.processElement(new StreamRecord<>(record1));
@@ -101,7 +103,8 @@ public class TestMinibatchBucketAssignFunction {
     for (int i = 0; i < 1000; i++) {
       // Process third record - this should trigger processing of the first two buffered records
       String recordKey = "new_key_" + i;
-      HoodieFlinkInternalRow record = insertRecord(recordKey, "par5", "Julian", 53, 3);
+      HoodieFlinkInternalRow record = new HoodieFlinkInternalRow(recordKey, "par5", "I",
+          insertRow(StringData.fromString(recordKey), StringData.fromString("Julian"), 53, TimestampData.fromEpochMillis(3), StringData.fromString("par5")));
       testHarness.processElement(new StreamRecord<>(record));
     }
 
@@ -136,7 +139,8 @@ public class TestMinibatchBucketAssignFunction {
     for (int i = 0; i < 500; i++) {
       // Process third record - this should trigger processing of the first two buffered records
       String recordKey = "new_key_" + i;
-      HoodieFlinkInternalRow record = insertRecord(recordKey, "par5", "Julian", 53, 3);
+      HoodieFlinkInternalRow record = new HoodieFlinkInternalRow(recordKey, "par5", "I",
+          insertRow(StringData.fromString(recordKey), StringData.fromString("Julian"), 53, TimestampData.fromEpochMillis(3), StringData.fromString("par5")));
       testHarness.processElement(new StreamRecord<>(record));
     }
 
@@ -148,7 +152,8 @@ public class TestMinibatchBucketAssignFunction {
     for (int i = 0; i < 500; i++) {
       // Process third record - this should trigger processing of the first two buffered records
       String recordKey = "new_key_" + i;
-      HoodieFlinkInternalRow record = insertRecord(recordKey, "par5", "Julian", 53, 3);
+      HoodieFlinkInternalRow record = new HoodieFlinkInternalRow(recordKey, "par5", "I",
+          insertRow(StringData.fromString(recordKey), StringData.fromString("Julian"), 53, TimestampData.fromEpochMillis(3), StringData.fromString("par5")));
       testHarness.processElement(new StreamRecord<>(record));
     }
 
@@ -160,7 +165,8 @@ public class TestMinibatchBucketAssignFunction {
   @Test
   public void testEndInputProcessesRemainingRecords() throws Exception {
     // Create and process one record
-    HoodieFlinkInternalRow record = insertRecord("id1", "par1", 1);
+    HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
     testHarness.processElement(new StreamRecord<>(record));
     
     // At this point, record should be buffered (since batch size is 2)
@@ -181,7 +187,8 @@ public class TestMinibatchBucketAssignFunction {
   @Test
   public void testPrepareSnapshotPreBarrier() throws Exception {
     // Create and process one record
-    HoodieFlinkInternalRow record = insertRecord("id1", "par1", 1);
+    HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
     testHarness.processElement(new StreamRecord<>(record));
     
     // At this point, record should be buffered
@@ -203,7 +210,8 @@ public class TestMinibatchBucketAssignFunction {
   @Test
   public void testGlobalIndexUpdate() throws Exception {
     // Create test records change the partition of record key 'id1'.
-    HoodieFlinkInternalRow record1 = insertRecord("id1", "par2", 1);
+    HoodieFlinkInternalRow record1 = new HoodieFlinkInternalRow("id1", "par2", "I",
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par2")));
 
     // Process first two records - they should be buffered
     testHarness.processElement(new StreamRecord<>(record1));
@@ -307,7 +315,8 @@ public class TestMinibatchBucketAssignFunction {
   @Test
   public void testCloseFunction() throws Exception {
     // Test that close doesn't throw exceptions
-    HoodieFlinkInternalRow record = insertRecord("id1", "par1", 1);
+    HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
     testHarness.processElement(new StreamRecord<>(record));
 
     // Close should not throw any exceptions
@@ -327,7 +336,9 @@ public class TestMinibatchBucketAssignFunction {
     try {
       for (int i = 0; i < 3; i++) {
         String key = "ins_key_" + i;
-        HoodieFlinkInternalRow record = insertRecord(key, "par9", "Name", 30, 1);
+        HoodieFlinkInternalRow record = new HoodieFlinkInternalRow(key, "par9", "I",
+            insertRow(StringData.fromString(key), StringData.fromString("Name"), 30,
+                TimestampData.fromEpochMillis(1), StringData.fromString("par9")));
         insertHarness.processElement(new StreamRecord<>(record));
       }
 
@@ -359,8 +370,12 @@ public class TestMinibatchBucketAssignFunction {
   @Test
   public void testMultipleCheckpointFlushes() throws Exception {
     // Each prepareSnapshotPreBarrier call should flush only the records buffered since the last flush.
-    HoodieFlinkInternalRow record1 = insertRecord("id1", "par1", 1);
-    HoodieFlinkInternalRow record2 = insertRecord("id2", "par1", "Stephen", 33, 2);
+    HoodieFlinkInternalRow record1 = new HoodieFlinkInternalRow("id1", "par1", "I",
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23,
+            TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
+    HoodieFlinkInternalRow record2 = new HoodieFlinkInternalRow("id2", "par1", "I",
+        insertRow(StringData.fromString("id2"), StringData.fromString("Stephen"), 33,
+            TimestampData.fromEpochMillis(2), StringData.fromString("par1")));
 
     // First checkpoint cycle.
     testHarness.processElement(new StreamRecord<>(record1));
@@ -407,7 +422,9 @@ public class TestMinibatchBucketAssignFunction {
     // Processing exactly miniBatchSize records triggers one automatic flush, recording one buffering sample.
     for (int i = 0; i < FlinkOptions.INDEX_RLI_LOOKUP_MINIBATCH_SIZE.defaultValue(); i++) {
       String key = "batch_key_" + i;
-      HoodieFlinkInternalRow record = insertRecord(key, "par5", "Name", 25, 1);
+      HoodieFlinkInternalRow record = new HoodieFlinkInternalRow(key, "par5", "I",
+          insertRow(StringData.fromString(key), StringData.fromString("Name"), 25,
+              TimestampData.fromEpochMillis(1), StringData.fromString("par5")));
       testHarness.processElement(new StreamRecord<>(record));
     }
     assertEquals(1, function.getDelegateMetrics().getRecordBufferingCount(),
@@ -417,7 +434,9 @@ public class TestMinibatchBucketAssignFunction {
   @Test
   public void testBufferingMetricIncrementedAfterCheckpointFlush() throws Exception {
     // A partial buffer flushed by a checkpoint barrier records one buffering sample.
-    HoodieFlinkInternalRow record = insertRecord("id1", "par1", 1);
+    HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23,
+            TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
     testHarness.processElement(new StreamRecord<>(record));
     testHarness.prepareSnapshotPreBarrier(1L);
     assertEquals(1, function.getDelegateMetrics().getRecordBufferingCount(),
@@ -453,14 +472,8 @@ public class TestMinibatchBucketAssignFunction {
   }
 
   private static HoodieFlinkInternalRow insertRecord(String recordKey, String partitionPath, long ts) {
-    return insertRecord(recordKey, partitionPath, "Danny", 23, ts);
-  }
-
-  private static HoodieFlinkInternalRow insertRecord(String recordKey, String partitionPath, String name, int age, long ts) {
-    HoodieFlinkInternalRow row = new HoodieFlinkInternalRow(recordKey, partitionPath,
-        insertRow(StringData.fromString(recordKey), StringData.fromString(name), age,
+    return new HoodieFlinkInternalRow(recordKey, partitionPath, "I",
+        insertRow(StringData.fromString(recordKey), StringData.fromString("Danny"), 23,
             TimestampData.fromEpochMillis(ts), StringData.fromString(partitionPath)));
-    row.setOperationType("I");
-    return row;
   }
 }

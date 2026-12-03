@@ -97,8 +97,8 @@ class TestIndexRowUtils {
   }
 
   private static HoodieFlinkInternalRow internalRow(String operation, String fileId) {
-    HoodieFlinkInternalRow row = new HoodieFlinkInternalRow("key-1", "partition-1", new GenericRowData(0));
-    row.setOperationType(operation);
+    HoodieFlinkInternalRow row =
+        new HoodieFlinkInternalRow("key-1", "partition-1", operation, new GenericRowData(0));
     row.setFileId(fileId);
     return row;
   }

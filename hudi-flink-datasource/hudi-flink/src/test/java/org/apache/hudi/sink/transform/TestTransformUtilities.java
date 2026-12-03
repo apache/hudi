@@ -77,7 +77,7 @@ class TestTransformUtilities {
     HoodieFlinkInternalRow result = regular.map(row);
     assertEquals("id-1", result.getRecordKey());
     assertEquals("p1", result.getPartitionPath());
-    assertSame(row, result.rowData());
+    assertSame(row, result.getRowData());
 
     conf.set(FlinkOptions.WRITE_RATE_LIMIT, 10L);
     assertInstanceOf(RowDataToHoodieFunctionWithRateLimit.class,
