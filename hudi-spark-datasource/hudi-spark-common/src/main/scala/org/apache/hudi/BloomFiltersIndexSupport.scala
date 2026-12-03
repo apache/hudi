@@ -29,8 +29,6 @@ import org.apache.hudi.metadata.HoodieTableMetadataUtil
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.Expression
 
-import scala.collection.JavaConverters._
-
 class BloomFiltersIndexSupport(spark: SparkSession,
                                metadataConfig: HoodieMetadataConfig,
                                metaClient: HoodieTableMetaClient) extends SparkBaseIndexSupport(spark, metadataConfig, metaClient) {
@@ -50,19 +48,19 @@ class BloomFiltersIndexSupport(spark: SparkSession,
       val candidateFileNames = prunedPartitionsAndFileSlices.flatMap { case (partition, fileSlices) =>
         val partitionPath = partition.map(_.getPath).getOrElse("")
         fileSlices.flatMap { slice =>
-          if (slice.hasLogFiles) {
-            // Logs may introduce keys absent from the base bloom. A log filename retains the entire slice.
-            slice.getLogFiles.iterator().asScala.map(_.getFileName).toSeq
-          } else {
+          // Logs may introduce keys absent from the base bloom. One log filename retains the entire slice.
+          toScalaOption(slice.getLatestLogFile).map(_.getFileName).orElse {
             toScalaOption(slice.getBaseFile).filter { baseFile =>
               // A missing bloom cannot rule out a match.
               toScalaOption(metadataTable.getBloomFilter(partitionPath, baseFile.getFileName))
                 .forall(bloom => recordKeys.exists(bloom.mightContain))
-            }.map(_.getFileName).toSeq
+            }.map(_.getFileName)
           }
         }
-      }.toSet
-      Some(candidateFileNames)
+      }
+      // Each retained slice contributes one filename. Let the next index try if all slices survived.
+      val sliceCount = prunedPartitionsAndFileSlices.iterator.map(_._2.size).sum
+      if (candidateFileNames.size < sliceCount) Some(candidateFileNames.toSet) else None
     }
   }
 
