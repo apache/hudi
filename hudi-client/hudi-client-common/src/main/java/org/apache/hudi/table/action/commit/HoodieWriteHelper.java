@@ -137,11 +137,37 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
                                                                    HoodieEngineContext context,
                                                                    HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table,
                                                                    int configuredShuffleParallelism) {
+    int parallelism = deduceShuffleParallelism(taggedRecords, configuredShuffleParallelism);
+    HoodieData<HoodieRecord<T>> latestRecords = keepLatestLocations(taggedRecords, parallelism);
+    if (!ReplacedFormatMetaColumns.getFormatMetaColumns(table).isEmpty()) {
+      // The values of the format meta columns are read at the position of each located record, which a record located
+      // through its meta fields, as a Spark SQL MERGE INTO of a table without a primary key locates the rows it
+      // matches, does not have yet
+      latestRecords = HoodieIndexUtils.tagPositionsOfLocatedUpdates(latestRecords, table.getConfig(), table);
+    }
+    return splitLocatedRecords(latestRecords, instantTime, context, table);
+  }
+
+  @Override
+  public HoodieData<HoodieRecord<T>> preppedUpdatesAsDeletesAndInserts(HoodieData<HoodieRecord<T>> positionedRecords,
+                                                                       String instantTime,
+                                                                       HoodieEngineContext context,
+                                                                       HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table) {
+    return splitLocatedRecords(positionedRecords, instantTime, context, table);
+  }
+
+  /**
+   * Rewrites each located record that is not a delete into a positional delete at its location plus an untagged
+   * insert of its new version, see {@link #updatesAsDeletesAndInserts}.
+   */
+  private static <T> HoodieData<HoodieRecord<T>> splitLocatedRecords(HoodieData<HoodieRecord<T>> locatedRecords,
+                                                                     String instantTime,
+                                                                     HoodieEngineContext context,
+                                                                     HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table) {
     HoodieWriteConfig config = table.getConfig();
     TypedProperties props = config.getProps();
     final HoodieSchema schema = HoodieSchema.parse(config.getSchema());
     DeleteContext deleteContext = DeleteContext.fromRecordSchema(props, schema);
-    int parallelism = deduceShuffleParallelism(taggedRecords, configuredShuffleParallelism);
     // A located record is resolved the way the append handle resolves an update, where a Spark SQL MERGE INTO
     // record applies its matched clauses, so its new version is inserted as evaluated rather than re-evaluated
     // against the not-matched clauses on the insert path
@@ -149,14 +175,14 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
     updateProps.setProperty(HoodiePayloadProps.PAYLOAD_IS_UPDATE_RECORD_FOR_MOR, "true");
     // Whether a new version of the record goes to another file group is evaluated once per record, which evaluates the
     // clauses of a Spark SQL MERGE INTO record
-    HoodieData<Pair<HoodieRecord<T>, Boolean>> recordsAndNewVersions = keepLatestLocations(taggedRecords, parallelism)
+    HoodieData<Pair<HoodieRecord<T>, Boolean>> recordsAndNewVersions = locatedRecords
         .map(record -> Pair.of(record, record.isCurrentLocationKnown() && !record.isDelete(deleteContext, updateProps)
             && !(isExpressionPayload(record) && record.shouldIgnore(schema, updateProps))));
     if (!ReplacedFormatMetaColumns.getFormatMetaColumns(table).isEmpty()) {
       // Setting the values of the format meta columns reads the records more than once
       recordsAndNewVersions.persist(config.getTaggedRecordStorageLevel(), context, HoodieDataCacheKey.of(config.getBasePath(), instantTime));
     }
-    return ReplacedFormatMetaColumns.set(recordsAndNewVersions, table)
+    return ReplacedFormatMetaColumns.setOnMovedRecords(ReplacedFormatMetaColumns.set(recordsAndNewVersions, table), recordsAndNewVersions, table)
         .flatMap(recordAndNewVersion -> {
           HoodieRecord<T> record = recordAndNewVersion.getLeft();
           if (!recordAndNewVersion.getRight()) {
