@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * The reader implementation of Hoodie Source.
@@ -80,7 +81,7 @@ public class HoodieSourceReader<T> extends
     // We request a split only if we did not get splits during the checkpoint restore.
     // Otherwise, reader restarts will keep requesting more and more splits.
     if (getNumberOfCurrentlyAssignedSplits() == 0) {
-      requestSplit(Collections.emptyList());
+      requestSplit(Collections.emptyList(), Collections.emptyList());
     }
   }
 
@@ -89,7 +90,10 @@ public class HoodieSourceReader<T> extends
     // Called on the task thread after all records of the splits are emitted, unlike the split
     // reader, which finishes a split on the fetcher thread while its last batches are still queued.
     finishedSplitIds.keySet().forEach(readerMetrics::finishSplit);
-    requestSplit(new ArrayList<>(finishedSplitIds.keySet()));
+    Collection<String> finishedSplitKeys = finishedSplitIds.values().stream()
+        .map(HoodieSourceSplit::trackingKey)
+        .collect(Collectors.toList());
+    requestSplit(new ArrayList<>(finishedSplitIds.keySet()), finishedSplitKeys);
   }
 
   @Override
@@ -102,7 +106,7 @@ public class HoodieSourceReader<T> extends
     return hoodieSourceSplit;
   }
 
-  private void requestSplit(Collection<String> finishedSplitIds) {
-    context.sendSourceEventToCoordinator(new SplitRequestEvent(finishedSplitIds));
+  private void requestSplit(Collection<String> finishedSplitIds, Collection<String> finishedSplitKeys) {
+    context.sendSourceEventToCoordinator(new SplitRequestEvent(finishedSplitIds, finishedSplitKeys, null));
   }
 }

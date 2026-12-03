@@ -30,13 +30,15 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-import static org.mockito.ArgumentMatchers.any;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -62,15 +64,22 @@ public class TestHoodieSourceReader {
         context,
         () -> Mockito.mock(SplitReaderFunction.class),
         null);
+    HoodieSourceSplit split1 = createSplit(1);
+    HoodieSourceSplit split2 = createSplit(2);
     Map<String, HoodieSourceSplit> finishedSplits = new LinkedHashMap<>();
-    finishedSplits.put("split-1", createSplit(1));
-    finishedSplits.put("split-2", createSplit(2));
+    finishedSplits.put("split-1", split1);
+    finishedSplits.put("split-2", split2);
 
     reader.onSplitFinished(finishedSplits);
 
     verify(metrics).finishSplit("split-1");
     verify(metrics).finishSplit("split-2");
-    verify(context).sendSourceEventToCoordinator(any(SplitRequestEvent.class));
+    ArgumentCaptor<SplitRequestEvent> eventCaptor = ArgumentCaptor.forClass(SplitRequestEvent.class);
+    verify(context).sendSourceEventToCoordinator(eventCaptor.capture());
+    assertEquals(Arrays.asList("split-1", "split-2"), eventCaptor.getValue().finishedSplitIds());
+    assertEquals(
+        Arrays.asList(split1.trackingKey(), split2.trackingKey()),
+        eventCaptor.getValue().finishedSplitKeys());
     reader.close();
   }
 

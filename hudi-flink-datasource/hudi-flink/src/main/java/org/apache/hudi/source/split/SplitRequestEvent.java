@@ -32,6 +32,7 @@ public class SplitRequestEvent implements SourceEvent {
   private static final long serialVersionUID = 1L;
 
   private final Collection<String> finishedSplitIds;
+  private final Collection<String> finishedSplitKeys;
   private final String requesterHostname;
 
   public SplitRequestEvent() {
@@ -39,16 +40,28 @@ public class SplitRequestEvent implements SourceEvent {
   }
 
   public SplitRequestEvent(Collection<String> finishedSplitIds) {
-    this(finishedSplitIds, null);
+    this(finishedSplitIds, finishedSplitIds, null);
   }
 
   public SplitRequestEvent(Collection<String> finishedSplitIds, String requesterHostname) {
+    this(finishedSplitIds, finishedSplitIds, requesterHostname);
+  }
+
+  public SplitRequestEvent(
+      Collection<String> finishedSplitIds,
+      Collection<String> finishedSplitKeys,
+      String requesterHostname) {
     this.finishedSplitIds = finishedSplitIds;
+    this.finishedSplitKeys = finishedSplitKeys;
     this.requesterHostname = requesterHostname;
   }
 
   public Collection<String> finishedSplitIds() {
     return finishedSplitIds;
+  }
+
+  public Collection<String> finishedSplitKeys() {
+    return finishedSplitKeys;
   }
 
   public String requesterHostname() {
