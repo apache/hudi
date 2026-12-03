@@ -194,7 +194,11 @@ The full suite still runs on ASF runners before anything lands, through the [mer
 
 #### One-time setup
 
-1. In your fork of Hudi, open the **Actions** tab and enable workflows.
+1. In your fork of Hudi, open the **Actions** tab and enable workflows by clicking
+   **I understand my workflows, go ahead and enable them**.
+
+   ![Enable workflows on a fork](/assets/images/contributing/fork_enable_actions.png)
+
 2. Sync your fork and rebase your branch onto the latest upstream `master`, so that it carries the current CI workflows.
 3. Push to your branch. Each push that changes more than docs and images now runs `Java CI` on your fork.
 
