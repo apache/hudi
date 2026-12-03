@@ -328,8 +328,8 @@ public class FlinkOptions extends HoodieConfig {
       .intType()
       .defaultValue(2)
       .withDescription("Expected number of partitions whose partitioned RLI caches are updated concurrently. "
-          + "The task cache budget divided by this number sets the minimum initial size estimate for each "
-          + "partition cache. All partitions share the task memory budget.");
+          + "Used with the number of live partitions and their observed usage to divide remaining memory "
+          + "among partition caches.");
 
   @AdvancedConfig
   public static final ConfigOption<Integer> INDEX_RLI_LOOKUP_MINIBATCH_SIZE = ConfigOptions

@@ -273,8 +273,8 @@ public class TestRecordLevelIndexBackend {
 
       backend.update("recent", "key", "updated-file");
       assertEquals("updated-file", backend.get("recent", "key"));
-      assertEquals(1, recent.getInMemoryMapNumEntries());
-      assertEquals(0, recent.getDiskBasedMapNumEntries());
+      assertEquals(0, recent.getInMemoryMapNumEntries());
+      assertEquals(1, recent.getDiskBasedMapNumEntries());
     }
   }
 
@@ -419,7 +419,7 @@ public class TestRecordLevelIndexBackend {
     when(recordKeyToFileGroupIdCode.get(Mockito.anyString()))
         .thenAnswer(invocation -> storage.get(invocation.getArgument(0)));
     doAnswer(invocation -> storage.put(invocation.getArgument(0), invocation.getArgument(1)))
-        .when(recordKeyToFileGroupIdCode).put(Mockito.anyString(), Mockito.anyInt(), Mockito.anyBoolean());
+        .when(recordKeyToFileGroupIdCode).put(Mockito.anyString(), Mockito.anyInt());
     return recordKeyToFileGroupIdCode;
   }
 

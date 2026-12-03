@@ -60,8 +60,6 @@ import java.util.stream.Stream;
 @Slf4j
 public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R>, Serializable, Closeable, KeyFilteringIterable<T, R> {
 
-  private static final long serialVersionUID = -3504519550060978942L;
-
   // Find the actual estimated payload size after inserting N records
   private static final int NUMBER_OF_RECORDS_TO_ESTIMATE_PAYLOAD_SIZE = 100;
   // Tells a key that is absent from the in-memory map apart from one mapped to null, in one lookup
@@ -216,15 +214,7 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
 
   @Override
   public R put(T key, R value) {
-    return put(key, value, true);
-  }
-
-  /**
-   * Puts a mapping, optionally allowing the in-memory map to grow. Callers sharing a memory
-   * budget across maps can spill new entries while still updating existing entries in place.
-   */
-  public R put(T key, R value, boolean allowInMemoryGrowth) {
-    if (allowInMemoryGrowth && this.currentInMemoryMapSize < this.maxInMemorySizeInBytes) {
+    if (this.currentInMemoryMapSize < this.maxInMemorySizeInBytes) {
       // put returns null for both a new key and a key mapped to null, so a size change marks a new key
       int sizeBefore = this.inMemoryMap.size();
       this.inMemoryMap.put(key, value);
@@ -260,8 +250,7 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
       this.inMemoryMap.put(key, value);
     } else {
       if (diskBasedMap == null) {
-        log.info("{} : Initializing disk based map (estimated in-memory size {}, map limit {})",
-            loggingContext, currentInMemoryMapSize, maxInMemorySizeInBytes);
+        log.info("{} : Initializing disk based map as max memory threshold {} is reached", loggingContext, maxInMemorySizeInBytes);
         initDiskBasedMap();
       }
       diskBasedMap.put(key, value);
