@@ -74,12 +74,15 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
   private final HoodieWriteConfig writeConfig;
   private final HoodieTableMetaClient metaClient;
   private final long maxCacheSizeInBytes;
+  private final long partitionCacheShare;
   private final BootstrapFilter bootstrapFilter;
   private HoodieTableMetadata metadataTable;
   private FlinkPartitionedIndexBackendMetrics metrics;
 
   @Getter
   private final Map<String, BucketCache> partitionBucketCaches = new LinkedHashMap<>(16, 0.75f, true);
+  // Estimated record-map and dictionary bytes across all live partition caches.
+  private long currentHeapSize;
   private long currentCheckpointId = -1L;
   private long minRetainedCheckpointId = Long.MIN_VALUE;
   private final SamplingActionExecutor cleanExecutor = new SamplingActionExecutor();
@@ -98,6 +101,7 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
     this.writeConfig = FlinkWriteClients.getHoodieClientConfig(conf, false, false);
     this.metaClient = StreamerUtil.createMetaClient(conf);
     this.maxCacheSizeInBytes = conf.get(FlinkOptions.INDEX_RLI_CACHE_SIZE) * 1024 * 1024;
+    this.partitionCacheShare = maxCacheSizeInBytes / conf.get(FlinkOptions.INDEX_RLI_CACHE_CONCURRENT_PARTITIONS_NUM);
     this.bootstrapFilter = bootstrapFilter;
     reloadMetadataTable();
   }
@@ -118,7 +122,8 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
   public void update(String partitionPath, String recordKey, String fileId) {
     BucketCache cache = getOrBootstrapPartition(partitionPath);
     cache.putRecordKey(recordKey, fileId);
-    cleanExecutor.runIfNecessary(() -> cleanIfNecessary(0L, partitionPath));
+    // At the limit, new entries already spill. Reclaim space even if usage stops growing.
+    cleanExecutor.runIfNecessary(() -> cleanIfNecessary(1L, partitionPath));
   }
 
   @Override
@@ -229,14 +234,14 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
   }
 
   private BucketCache createBucketCache(String partitionPath) {
-    long inferredCacheSize = inferMemorySizeForCache();
-    cleanIfNecessary(inferredCacheSize, partitionPath);
-    return newBucketCache(createSpillableMap(partitionPath, inferredCacheSize), Long.MIN_VALUE);
+    long averageCacheSize = partitionBucketCaches.isEmpty() ? 0L : currentHeapSize / partitionBucketCaches.size();
+    cleanIfNecessary(averageCacheSize, partitionPath);
+    // A small previous partition should not force a new, potentially hot partition to spill.
+    long mapBudget = Math.max(partitionCacheShare, averageCacheSize);
+    return newBucketCache(createSpillableMap(partitionPath, mapBudget), Long.MIN_VALUE);
   }
 
-  private ExternalSpillableMap<String, Integer> createSpillableMap(String partitionPath, long inferredCacheSize) {
-    // preserve some memory for fileId dict, assuming the average file group number as Short.MAX_VALUE, then the size will be about 1MB.
-    long maxInMemorySizeInBytes = Math.max(inferredCacheSize - BucketCache.FILE_ID_DICT_ENTRY_SIZE * Short.MAX_VALUE, 1);
+  private ExternalSpillableMap<String, Integer> createSpillableMap(String partitionPath, long maxInMemorySizeInBytes) {
     try {
       return new ExternalSpillableMap<>(
           maxInMemorySizeInBytes,
@@ -269,28 +274,7 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
   }
 
   @VisibleForTesting
-  long inferMemorySizeForCache() {
-    int concurrentPartitionsNum = conf.get(FlinkOptions.INDEX_RLI_CACHE_CONCURRENT_PARTITIONS_NUM);
-    if (partitionBucketCaches.isEmpty()) {
-      return maxCacheSizeInBytes / concurrentPartitionsNum;
-    }
-    long averageMemorySize = getCurrentHeapSize() / partitionBucketCaches.size();
-    if (averageMemorySize <= 0) {
-      return maxCacheSizeInBytes / concurrentPartitionsNum;
-    }
-    return averageMemorySize;
-  }
-
-  private long getCurrentHeapSize() {
-    return partitionBucketCaches.values().stream()
-        .map(BucketCache::getHeapSize)
-        .reduce(Long::sum)
-        .orElse(0L);
-  }
-
-  @VisibleForTesting
   void cleanIfNecessary(long nextCacheSize, String protectedPartitionPath) {
-    long currentHeapSize = getCurrentHeapSize();
     Iterator<Map.Entry<String, BucketCache>> iterator = partitionBucketCaches.entrySet().iterator();
     while (currentHeapSize + nextCacheSize > maxCacheSizeInBytes && iterator.hasNext()) {
       Map.Entry<String, BucketCache> entry = iterator.next();
@@ -299,7 +283,6 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
       }
       BucketCache cache = entry.getValue();
       if (cache.lastUpdatedCheckpoint < minRetainedCheckpointId) {
-        currentHeapSize -= cache.getHeapSize();
         cache.close();
         iterator.remove();
         log.info("Evict partitioned RLI cache for partition {}", entry.getKey());
@@ -369,6 +352,7 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
       this.fileGroupIdToDictId = new HashMap<>();
       this.dictIdToFileGroupId = new ArrayList<>();
       this.lastUpdatedCheckpoint = lastUpdatedCheckpoint;
+      currentHeapSize += recordKeyToFileGroupIdCode.getCurrentInMemoryMapSize();
     }
 
     /**
@@ -394,7 +378,7 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
      * Adds a record key mapping from incoming new records.
      */
     void putRecordKey(String recordKey, String fileGroupId) {
-      this.recordKeyToFileGroupIdCode.put(recordKey, getOrCreateFileGroupIdCode(fileGroupId));
+      cacheRecordKey(recordKey, fileGroupId);
       this.lastUpdatedCheckpoint = currentCheckpointId;
     }
 
@@ -402,7 +386,14 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
      * Bootstrap a record key mapping from the RLI data.
      */
     void bootstrapRecordKey(String recordKey, String fileGroupId) {
-      this.recordKeyToFileGroupIdCode.put(recordKey, getOrCreateFileGroupIdCode(fileGroupId));
+      cacheRecordKey(recordKey, fileGroupId);
+    }
+
+    private void cacheRecordKey(String recordKey, String fileGroupId) {
+      int code = getOrCreateFileGroupIdCode(fileGroupId);
+      long previousMapSize = recordKeyToFileGroupIdCode.getCurrentInMemoryMapSize();
+      recordKeyToFileGroupIdCode.put(recordKey, code, currentHeapSize < maxCacheSizeInBytes);
+      currentHeapSize += recordKeyToFileGroupIdCode.getCurrentInMemoryMapSize() - previousMapSize;
     }
 
     private int getOrCreateFileGroupIdCode(String fileGroupId) {
@@ -415,6 +406,7 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
       int newCode = dictIdToFileGroupId.size();
       fileGroupIdToDictId.put(fileGroupId, newCode);
       dictIdToFileGroupId.add(fileGroupId);
+      currentHeapSize += FILE_ID_DICT_ENTRY_SIZE;
       return newCode;
     }
 
@@ -424,9 +416,11 @@ public class RecordLevelIndexBackend implements PartitionedIndexBackend {
 
     @Override
     public void close() {
+      long releasedHeapSize = getHeapSize();
       this.recordKeyToFileGroupIdCode.close();
       this.fileGroupIdToDictId.clear();
       this.dictIdToFileGroupId.clear();
+      currentHeapSize -= releasedHeapSize;
     }
   }
 }
