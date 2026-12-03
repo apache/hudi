@@ -140,11 +140,11 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     }
     List<HoodieSourceSplit> added = lagMetrics.addSplits(splits);
     if (!added.isEmpty()) {
-      enumeratorContext.callAsync(() -> splitDiscover.getSplitCompletionTimes(added), (times, error) -> {
+      enumeratorContext.callAsync(() -> splitDiscover.getSplitLagInfo(added), (lagInfos, error) -> {
         if (error != null) {
-          log.warn("Failed to resolve split completion times", error);
+          log.warn("Failed to resolve split lag info", error);
         } else {
-          lagMetrics.resolveCompletionTimes(times);
+          lagMetrics.resolveSplits(lagInfos);
         }
       });
     }
@@ -172,12 +172,12 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     }
     String offset = position.get().getIssuedOffset().orElse(null);
     long refresh = ++nextRefresh;
-    enumeratorContext.callAsync(() -> splitDiscover.getOldestUndiscovered(offset, paused), (time, error) -> {
+    enumeratorContext.callAsync(() -> splitDiscover.getUndiscoveredCommits(offset, paused), (undiscovered, error) -> {
       if (error != null) {
-        log.warn("Failed to get the oldest undiscovered commit after {}", offset, error);
+        log.warn("Failed to get the undiscovered commits after {}", offset, error);
       } else if (refresh > appliedRefresh) {
         appliedRefresh = refresh;
-        lagMetrics.setOldestUndiscovered(time);
+        lagMetrics.setUndiscoveredCommits(undiscovered);
       }
     });
   }

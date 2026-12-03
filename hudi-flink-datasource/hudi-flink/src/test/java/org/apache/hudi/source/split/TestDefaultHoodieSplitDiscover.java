@@ -43,6 +43,8 @@ import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.source.HoodieScanContext;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.SplitLagInfo;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCommits;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.util.FlinkWriteClients;
 import org.apache.hudi.utils.TestConfigurations;
@@ -376,13 +378,17 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
     Collection<HoodieSourceSplit> splits = discover.discoverSplits(commits.get(0).getCompletionTime()).getSplits();
 
-    Map<String, Instant> lagInfos = discover.getSplitCompletionTimes(splits);
+    Map<String, SplitLagInfo> lagInfos = discover.getSplitLagInfo(splits);
 
     assertFalse(splits.isEmpty());
     for (HoodieSourceSplit split : splits) {
-      Instant lagInfo = lagInfos.get(split.trackingKey());
+      SplitLagInfo lagInfo = lagInfos.get(split.trackingKey());
       boolean par1 = split.getPartitionPath().equals("par1");
-      assertEquals(toInstant((par1 ? commits.get(1) : commits.get(2)).getCompletionTime()), lagInfo);
+      assertEquals(toInstant((par1 ? commits.get(1) : commits.get(2)).getCompletionTime()), lagInfo.getOldestCompletionTime());
+      Set<String> expectedCommits = par1
+          ? new HashSet<>(Arrays.asList(commits.get(1).requestedTime(), commits.get(2).requestedTime()))
+          : Collections.singleton(commits.get(2).requestedTime());
+      assertEquals(expectedCommits, lagInfo.getCommits());
     }
   }
 
@@ -402,13 +408,17 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     List<HoodieSourceSplit> splits = new ArrayList<>(firstBatch.getSplits());
     splits.addAll(secondBatch.getSplits());
 
-    Map<String, Instant> lagInfos = discover.getSplitCompletionTimes(splits);
+    Map<String, SplitLagInfo> lagInfos = discover.getSplitLagInfo(splits);
 
     for (HoodieSourceSplit split : firstBatch.getSplits()) {
-      assertEquals(toInstant(commits.get(1).getCompletionTime()), lagInfos.get(split.trackingKey()));
+      assertEquals(
+          new SplitLagInfo(Collections.singleton(commits.get(1).requestedTime()), toInstant(commits.get(1).getCompletionTime())),
+          lagInfos.get(split.trackingKey()));
     }
     for (HoodieSourceSplit split : secondBatch.getSplits()) {
-      assertEquals(toInstant(commits.get(2).getCompletionTime()), lagInfos.get(split.trackingKey()));
+      assertEquals(
+          new SplitLagInfo(Collections.singleton(commits.get(2).requestedTime()), toInstant(commits.get(2).getCompletionTime())),
+          lagInfos.get(split.trackingKey()));
     }
   }
 
@@ -423,12 +433,12 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
     Collection<HoodieSourceSplit> splits = discover.discoverSplits(null).getSplits();
 
-    Map<String, Instant> lagInfos = discover.getSplitCompletionTimes(splits);
+    Map<String, SplitLagInfo> lagInfos = discover.getSplitLagInfo(splits);
 
     assertFalse(splits.isEmpty());
     for (HoodieSourceSplit split : splits) {
       assertEquals(
-          toInstant(commit.getCompletionTime()),
+          new SplitLagInfo(Collections.singleton(commit.requestedTime()), toInstant(commit.getCompletionTime())),
           lagInfos.get(split.trackingKey()));
     }
   }
@@ -446,11 +456,11 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
     HoodieContinuousSplitBatch result = discover.discoverSplits(commits.get(0).getCompletionTime());
 
-    Instant undiscovered = discover.getOldestUndiscovered(result.getOffset(), false);
+    UndiscoveredCommits undiscovered = discover.getUndiscoveredCommits(result.getOffset(), false);
 
     assertEquals(commits.get(1).getCompletionTime(), result.getOffset());
     assertEquals(
-        toInstant(commits.get(2).getCompletionTime()),
+        new UndiscoveredCommits(1, toInstant(commits.get(2).getCompletionTime())),
         undiscovered);
   }
 
@@ -466,10 +476,10 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
     List<HoodieInstant> commits = getCompletedCommits();
 
-    Instant undiscovered = discover.getOldestUndiscovered(offset, true);
+    UndiscoveredCommits undiscovered = discover.getUndiscoveredCommits(offset, true);
 
     assertEquals(
-        toInstant(commits.get(1).getCompletionTime()),
+        new UndiscoveredCommits(2, toInstant(commits.get(1).getCompletionTime())),
         undiscovered);
   }
 
@@ -486,11 +496,11 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
 
     assertEquals(
-        toInstant(commits.get(1).getCompletionTime()),
-        discover.getOldestUndiscovered(commits.get(0).getCompletionTime(), true));
+        new UndiscoveredCommits(1, toInstant(commits.get(1).getCompletionTime())),
+        discover.getUndiscoveredCommits(commits.get(0).getCompletionTime(), true));
     assertEquals(
-        null,
-        discover.getOldestUndiscovered(commits.get(1).getCompletionTime(), false),
+        UndiscoveredCommits.EMPTY,
+        discover.getUndiscoveredCommits(commits.get(1).getCompletionTime(), false),
         "the commits after the end commit are never read");
   }
 
@@ -513,9 +523,10 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
         discovered.getTablePath(), discovered.getPartitionPath(), discovered.getMergeType(), discovered.getLatestCommit(),
         discovered.getFileId(), Option.of(new InstantRange.ExactMatchRange(range)));
 
-    Instant lagInfo = discover.getSplitCompletionTimes(Collections.singletonList(split)).get(split.trackingKey());
+    SplitLagInfo lagInfo = discover.getSplitLagInfo(Collections.singletonList(split)).get(split.trackingKey());
 
-    assertEquals(toInstant(commits.get(1).getCompletionTime()), lagInfo);
+    assertEquals(toInstant(commits.get(1).getCompletionTime()), lagInfo.getOldestCompletionTime());
+    assertEquals(range, lagInfo.getCommits());
   }
 
   @Test
@@ -538,16 +549,16 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
       TestData.writeData(TestData.DATA_SET_INSERT, conf);
       List<HoodieInstant> commits = getCompletedCommits();
 
-      Instant undiscovered =
-          discover.getOldestUndiscovered(commits.get(0).getCompletionTime(), true);
+      UndiscoveredCommits undiscovered =
+          discover.getUndiscoveredCommits(commits.get(0).getCompletionTime(), true);
       Instant expectedUtc = toInstant(commits.get(1).getCompletionTime(), HoodieTimelineTimeZone.UTC.getZoneId());
-      assertEquals(expectedUtc, undiscovered);
+      assertEquals(new UndiscoveredCommits(1, expectedUtc), undiscovered);
 
       Collection<HoodieSourceSplit> splits = discover.discoverSplits(commits.get(0).getCompletionTime()).getSplits();
-      Map<String, Instant> lagInfos = discover.getSplitCompletionTimes(splits);
+      Map<String, SplitLagInfo> lagInfos = discover.getSplitLagInfo(splits);
       assertFalse(splits.isEmpty());
       for (HoodieSourceSplit split : splits) {
-        assertEquals(expectedUtc, lagInfos.get(split.trackingKey()));
+        assertEquals(new SplitLagInfo(Collections.singleton(commits.get(1).requestedTime()), expectedUtc), lagInfos.get(split.trackingKey()));
       }
     } finally {
       TimeZone.setDefault(defaultZone);
@@ -572,10 +583,14 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
         1, basePath, 1024L, "file-1", "par1", changes, "read_optimized", commits.get(1).requestedTime());
 
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
-    Instant lagInfo =
-        discover.getSplitCompletionTimes(Collections.singletonList(cdcSplit)).get(cdcSplit.trackingKey());
+    SplitLagInfo lagInfo =
+        discover.getSplitLagInfo(Collections.singletonList(cdcSplit)).get(cdcSplit.trackingKey());
 
-    assertEquals(toInstant(commits.get(0).getCompletionTime()), lagInfo);
+    assertEquals(
+        new SplitLagInfo(
+            new HashSet<>(Arrays.asList(commits.get(0).requestedTime(), commits.get(1).requestedTime())),
+            toInstant(commits.get(0).getCompletionTime())),
+        lagInfo);
   }
 
   @Test
@@ -615,10 +630,11 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
         0, "base.parquet", Option.empty(), basePath, "par1", "read_optimized",
         firstCommit.requestedTime(), firstFileId, Option.empty());
 
-    Instant snapshotLagInfo =
-        discover.getSplitCompletionTimes(Collections.singletonList(snapshotSplit)).get(snapshotSplit.trackingKey());
+    SplitLagInfo snapshotLagInfo =
+        discover.getSplitLagInfo(Collections.singletonList(snapshotSplit)).get(snapshotSplit.trackingKey());
 
-    assertEquals(toInstant(firstCommit.getCompletionTime()), snapshotLagInfo);
+    SplitLagInfo expected = new SplitLagInfo(Collections.singleton(firstCommit.requestedTime()), toInstant(firstCommit.getCompletionTime()));
+    assertEquals(expected, snapshotLagInfo);
     verify(spyMetaClient, never()).getArchivedTimeline(anyString(), anyBoolean());
 
     // A single-commit range also needs only the completion time.
@@ -627,10 +643,10 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
         firstCommit.requestedTime(), firstFileId,
         Option.of(new InstantRange.ExactMatchRange(Collections.singleton(firstCommit.requestedTime()))));
 
-    Instant incrementalLagInfo =
-        discover.getSplitCompletionTimes(Collections.singletonList(incrementalSplit)).get(incrementalSplit.trackingKey());
+    SplitLagInfo incrementalLagInfo =
+        discover.getSplitLagInfo(Collections.singletonList(incrementalSplit)).get(incrementalSplit.trackingKey());
 
-    assertEquals(toInstant(firstCommit.getCompletionTime()), incrementalLagInfo);
+    assertEquals(expected, incrementalLagInfo);
     verify(spyMetaClient, never()).getArchivedTimeline(anyString(), anyBoolean());
   }
 
@@ -642,9 +658,9 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
 
-    Instant undiscovered = discover.getOldestUndiscovered(null, true);
+    UndiscoveredCommits undiscovered = discover.getUndiscoveredCommits(null, true);
 
-    assertEquals(null, undiscovered);
+    assertEquals(UndiscoveredCommits.EMPTY, undiscovered);
   }
 
   @Test
@@ -674,12 +690,49 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(
         createScanContextWithSkipOptions(conf, false, true, true));
 
-    Instant undiscovered =
-        discover.getOldestUndiscovered(commits.get(0).getCompletionTime(), true);
+    UndiscoveredCommits undiscovered =
+        discover.getUndiscoveredCommits(commits.get(0).getCompletionTime(), true);
 
     assertEquals(
-        toInstant(commits.get(1).getCompletionTime()),
+        new UndiscoveredCommits(1, toInstant(commits.get(1).getCompletionTime())),
         undiscovered);
+  }
+
+  @Test
+  void testGetUndiscoveredCommitsHandlesLegacyAndModernInstants() throws Exception {
+    TimeZone defaultZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+    try {
+      Properties properties = new Properties();
+      properties.setProperty(HoodieTableConfig.TIMELINE_TIMEZONE.key(), HoodieTimelineTimeZone.UTC.name());
+      metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE, properties);
+      Configuration conf = TestConfigurations.getDefaultConf(basePath);
+      conf.set(FlinkOptions.READ_AS_STREAMING, true);
+
+      // Legacy commit filename (no completion-time suffix) uses file mtime formatted in the JVM timezone (20:00+08 == 12:00Z).
+      Instant legacyMtime = Instant.parse("2026-11-09T12:00:00Z");
+      File legacyFile = new File(metaClient.getTimelinePath().toUri().getPath(), "20261109120000000.commit");
+      assertTrue(legacyFile.createNewFile());
+      assertTrue(legacyFile.setLastModified(legacyMtime.toEpochMilli()));
+
+      // Modern commit filename encodes UTC completion time (13:00Z), which is later than 12:00Z even though "1300" < "2000".
+      File modernFile = new File(metaClient.getTimelinePath().toUri().getPath(), "20261109130000000_20261109130000000.commit");
+      assertTrue(modernFile.createNewFile());
+
+      DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
+      UndiscoveredCommits undiscovered = discover.getUndiscoveredCommits("20261109110000000", true);
+
+      assertEquals(new UndiscoveredCommits(2, legacyMtime), undiscovered);
+    } finally {
+      TimeZone.setDefault(defaultZone);
+    }
+  }
+
+  @Test
+  void testDiscoverInterfaceDefaultsReturnEmpty() {
+    HoodieContinuousSplitDiscover minimal = lastInstant -> HoodieContinuousSplitBatch.EMPTY;
+    assertEquals(UndiscoveredCommits.EMPTY, minimal.getUndiscoveredCommits("20261109110000000", false));
+    assertEquals(Collections.emptyMap(), minimal.getSplitLagInfo(Collections.emptyList()));
   }
 
   // Helper methods
