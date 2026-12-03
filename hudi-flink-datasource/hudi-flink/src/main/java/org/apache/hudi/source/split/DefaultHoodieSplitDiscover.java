@@ -30,7 +30,6 @@ import org.apache.hadoop.conf.Configuration;
 
 import javax.annotation.Nullable;
 
-import java.time.Instant;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
@@ -70,25 +69,24 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
   }
 
   @Override
-  @Nullable
-  public Instant getOldestUndiscovered(@Nullable String offset, boolean reloadTimeline) {
+  public UndiscoveredCommits getUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null || offset == null) {
-      return null;
+      return UndiscoveredCommits.EMPTY;
     }
     if (reloadTimeline) {
       client.reloadActiveTimeline();
     }
-    return SplitReadLagUtils.getOldestUndiscovered(client, scanContext, offset);
+    return SplitReadLagUtils.getUndiscoveredCommits(client, scanContext, offset);
   }
 
   @Override
-  public Map<String, Instant> getSplitCompletionTimes(Collection<HoodieSourceSplit> splits) {
+  public Map<String, SplitLagInfo> getSplitLagInfo(Collection<HoodieSourceSplit> splits) {
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null || splits.isEmpty()) {
       return Collections.emptyMap();
     }
-    return SplitReadLagUtils.getSplitCompletionTimes(client, splits);
+    return SplitReadLagUtils.getSplitLagInfo(client, splits);
   }
 
   @VisibleForTesting

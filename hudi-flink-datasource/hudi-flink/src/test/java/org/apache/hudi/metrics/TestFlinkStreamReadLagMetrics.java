@@ -19,6 +19,8 @@
 package org.apache.hudi.metrics;
 
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.SplitLagInfo;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCommits;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 
 import org.apache.flink.metrics.Gauge;
@@ -62,28 +64,85 @@ class TestFlinkStreamReadLagMetrics {
 
   @Test
   void testLagFollowsTheOldestUnfinishedSplitOrUndiscoveredCommit() {
-    assertEquals(new HashSet<>(Arrays.asList("readLagSeconds", "pendingSplits")), metricGroup.gauges.keySet());
+    assertEquals(new HashSet<>(Arrays.asList("readLagSeconds", "pendingCommits", "pendingSplits")), metricGroup.gauges.keySet());
     HoodieSourceSplit first = split(1);
     HoodieSourceSplit second = split(2);
     assertEquals(0L, gauge("readLagSeconds"));
+    assertEquals(0L, gauge("pendingCommits"));
     assertEquals(0L, gauge("pendingSplits"));
     assertEquals(Arrays.asList(first, second), metrics.addSplits(Arrays.asList(first, second, first)));
     assertEquals(2L, gauge("pendingSplits"));
+    assertEquals(0L, gauge("pendingCommits"));
 
-    metrics.resolveCompletionTimes(Collections.singletonMap(first.trackingKey(), COMPLETION_1));
-    metrics.resolveCompletionTimes(Collections.singletonMap(second.trackingKey(), COMPLETION_2));
-    metrics.setOldestUndiscovered(COMPLETION_2.plusSeconds(300));
+    metrics.resolveSplits(Collections.singletonMap(first.trackingKey(), new SplitLagInfo(Collections.singleton("001"), COMPLETION_1)));
+    metrics.resolveSplits(Collections.singletonMap(second.trackingKey(), new SplitLagInfo(Collections.singleton("002"), COMPLETION_2)));
+    metrics.setUndiscoveredCommits(new UndiscoveredCommits(2, COMPLETION_2.plusSeconds(300)));
     assertEquals(7200L, gauge("readLagSeconds"));
+    assertEquals(4L, gauge("pendingCommits"));
     clock.advance(Duration.ofSeconds(30));
     assertEquals(7230L, gauge("readLagSeconds"));
 
     metrics.finishSplits(Collections.singleton(first.trackingKey()));
     assertEquals(3630L, gauge("readLagSeconds"));
+    assertEquals(3L, gauge("pendingCommits"));
     metrics.finishSplits(Collections.singleton(second.trackingKey()));
     assertEquals(3330L, gauge("readLagSeconds"));
+    assertEquals(2L, gauge("pendingCommits"));
     assertEquals(0L, gauge("pendingSplits"));
-    metrics.setOldestUndiscovered(null);
+    metrics.setUndiscoveredCommits(UndiscoveredCommits.EMPTY);
     assertEquals(0L, gauge("readLagSeconds"));
+    assertEquals(0L, gauge("pendingCommits"));
+    metrics.setUndiscoveredCommits(null);
+    assertEquals(0L, gauge("readLagSeconds"));
+    assertEquals(0L, gauge("pendingCommits"));
+  }
+
+  @Test
+  void testPendingCommitsDropsOnlyWhenLastSplitOfCommitFinishes() {
+    HoodieSourceSplit split1 = split(1);
+    HoodieSourceSplit split2 = split(2);
+    HoodieSourceSplit split3 = split(3);
+    metrics.addSplits(Arrays.asList(split1, split2, split3));
+
+    SplitLagInfo commit1And2 = new SplitLagInfo(new HashSet<>(Arrays.asList("001", "002")), COMPLETION_1);
+    SplitLagInfo commit2Only = new SplitLagInfo(Collections.singleton("002"), COMPLETION_2);
+    Map<String, SplitLagInfo> resolved = new HashMap<>();
+    resolved.put(split1.trackingKey(), commit1And2);
+    resolved.put(split2.trackingKey(), commit1And2);
+    resolved.put(split3.trackingKey(), commit2Only);
+    metrics.resolveSplits(resolved);
+    // Duplicate resolution must not double-count.
+    metrics.resolveSplits(resolved);
+
+    assertEquals(3L, gauge("pendingSplits"));
+    assertEquals(2L, gauge("pendingCommits"));
+    assertEquals(7200L, gauge("readLagSeconds"));
+
+    // Finish both splits that read commit 001 in one call; commit 002 stays pending via split3.
+    metrics.finishSplits(Arrays.asList(split1.trackingKey(), split2.trackingKey()));
+    assertEquals(1L, gauge("pendingSplits"));
+    assertEquals(1L, gauge("pendingCommits"));
+    assertEquals(3600L, gauge("readLagSeconds"));
+
+    metrics.finishSplits(Collections.singleton(split3.trackingKey()));
+    assertEquals(0L, gauge("pendingSplits"));
+    assertEquals(0L, gauge("pendingCommits"));
+    assertEquals(0L, gauge("readLagSeconds"));
+  }
+
+  @Test
+  void testSplitWithUnknownCompletionTimeStillCountsInPendingCommits() {
+    HoodieSourceSplit split = split(1);
+    metrics.addSplits(Collections.singleton(split));
+    metrics.resolveSplits(Collections.singletonMap(split.trackingKey(), new SplitLagInfo(Collections.singleton("001"), null)));
+
+    assertEquals(1L, gauge("pendingSplits"));
+    assertEquals(1L, gauge("pendingCommits"));
+    assertEquals(0L, gauge("readLagSeconds"));
+
+    metrics.finishSplits(Collections.singleton(split.trackingKey()));
+    assertEquals(0L, gauge("pendingSplits"));
+    assertEquals(0L, gauge("pendingCommits"));
   }
 
   @Test
@@ -91,8 +150,9 @@ class TestFlinkStreamReadLagMetrics {
     HoodieSourceSplit split = split(1);
     metrics.addSplits(Collections.singleton(split));
     metrics.finishSplits(Collections.singleton(split.trackingKey()));
-    metrics.resolveCompletionTimes(Collections.singletonMap(split.trackingKey(), COMPLETION_1));
+    metrics.resolveSplits(Collections.singletonMap(split.trackingKey(), new SplitLagInfo(Collections.singleton("001"), COMPLETION_1)));
     assertEquals(0L, gauge("pendingSplits"));
+    assertEquals(0L, gauge("pendingCommits"));
     assertEquals(0L, gauge("readLagSeconds"));
   }
 

@@ -18,6 +18,7 @@
 
 package org.apache.hudi.source.split;
 
+import lombok.Value;
 import org.apache.flink.annotation.Internal;
 
 import javax.annotation.Nullable;
@@ -26,6 +27,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Interface for continuously discover new splits from active timeline.
@@ -36,14 +38,31 @@ public interface HoodieContinuousSplitDiscover {
   /** Discover the files appended between {@code lastInstant} and the last commit of current table */
   HoodieContinuousSplitBatch discoverSplits(String lastInstant);
 
-  /** Earliest completion of a readable commit left after this discovery offset. */
-  @Nullable
-  default Instant getOldestUndiscovered(@Nullable String offset, boolean reloadTimeline) {
-    return null;
+  /** Eligible completed commits left after this discovery offset. */
+  default UndiscoveredCommits getUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
+    return UndiscoveredCommits.EMPTY;
   }
 
-  /** Oldest known commit completion time for each split, keyed by its tracking key. */
-  default Map<String, Instant> getSplitCompletionTimes(Collection<HoodieSourceSplit> splits) {
+  /** Resolved commits and oldest known completion time for each split, keyed by its tracking key. */
+  default Map<String, SplitLagInfo> getSplitLagInfo(Collection<HoodieSourceSplit> splits) {
     return Collections.emptyMap();
+  }
+
+  /** Summary of eligible completed commits in the active timeline not yet discovered. */
+  @Value
+  class UndiscoveredCommits {
+    public static final UndiscoveredCommits EMPTY = new UndiscoveredCommits(0, null);
+
+    int count;
+    @Nullable
+    Instant oldestCompletionTime;
+  }
+
+  /** Commits read by a split and the oldest known completion time among them. */
+  @Value
+  class SplitLagInfo {
+    Set<String> commits;
+    @Nullable
+    Instant oldestCompletionTime;
   }
 }
