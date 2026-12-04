@@ -704,7 +704,7 @@ object HoodieFileIndex extends Logging {
               case Literal(value, dataType) if dataType.isInstanceOf[StringType] =>
                 try {
                   val converted = outDateFormat.format(inDateFormat.parse(value.toString))
-                  Literal(UTF8String.fromString(converted), StringType)
+                  Literal(UTF8String.fromString(converted), dataType)
                 } catch {
                   case _: java.text.ParseException =>
                     try {
@@ -712,7 +712,7 @@ object HoodieFileIndex extends Logging {
                     } catch {
                       case e: Exception => throw new HoodieException("Partition filter for TimestampKeyGenerator cannot be converted to format " + outDateFormat.toString, e)
                     }
-                    Literal(UTF8String.fromString(value.toString), StringType)
+                    Literal(UTF8String.fromString(value.toString), dataType)
                 }
             }
           }

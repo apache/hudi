@@ -956,6 +956,47 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
   }
 
   /**
+   * The partition filters of a table with the timestamp key generator are rewritten into its output format, and the
+   * rewritten literals keep their collation: under UTF8_LCASE, '2021-jan-01' matches the partition '2021-Jan-01'
+   */
+  @Test
+  def testTimestampKeyGeneratorFilterKeepsCollation(): Unit = {
+    assumeTrue(HoodieSparkUtils.gteqSpark4_0, "Collations only exist on Spark 4")
+    val _spark = spark
+    import _spark.implicits._
+    Seq((1, "2021-01-01"), (2, "2021-02-01")).toDF("id", "dt")
+      .write.format("hudi")
+      .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test")
+      .option(RECORDKEY_FIELD.key, "id")
+      .option(PARTITIONPATH_FIELD.key, "dt")
+      .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+      .option(KEYGENERATOR_CLASS_NAME.key, "org.apache.hudi.keygen.TimestampBasedKeyGenerator")
+      .option(TIMESTAMP_TYPE_FIELD.key, TimestampType.DATE_STRING.name())
+      .option(TIMESTAMP_INPUT_DATE_FORMAT.key, "yyyy-MM-dd")
+      .option(TIMESTAMP_OUTPUT_DATE_FORMAT.key, "yyyy-MMM-dd")
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val collated = DataType.fromDDL("STRING COLLATE UTF8_LCASE")
+    def filterOn(value: String): Expression =
+      EqualTo(Literal.create(UTF8String.fromString(value), collated), AttributeReference("dt", collated)())
+    // '2021-01-01' is converted from the input format, '2021-jan-01' only parses in the output format and is kept
+    Seq("2021-01-01" -> "2021-Jan-01", "2021-jan-01" -> "2021-jan-01").foreach { case (value, converted) =>
+      val literals = HoodieFileIndex.convertFilterForTimestampKeyGenerator(metaClient, Seq(filterOn(value)))
+        .flatMap(_.collect { case literal: Literal => literal })
+      assertEquals(Seq((UTF8String.fromString(converted), collated)), literals.map(l => (l.value, l.dataType)))
+    }
+
+    // NOTE: The literal comes first so that the comparison takes its collation. Filters are only converted for a file
+    //       index that embeds file slices, as the one of a Spark query does
+    val fileIndex = HoodieFileIndex(spark, metaClient, None,
+      queryOpts + (DataSourceReadOptions.FILE_INDEX_LISTING_MODE_OVERRIDE.key -> FILE_INDEX_LISTING_MODE_LAZY),
+      shouldEmbedFileSlices = true)
+    assertEquals(Set("2021-Jan-01"), fileIndex.listFiles(Seq(filterOn("2021-jan-01")), Seq.empty).map(_.values.getString(0)).toSet)
+  }
+
+  /**
    * Returns the result of `f` with the number of Spark jobs it launched. Marker jobs before and after
    * delimit them, since the listener bus delivers events asynchronously but in order.
    */
