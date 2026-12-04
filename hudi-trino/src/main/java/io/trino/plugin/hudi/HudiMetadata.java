@@ -87,7 +87,6 @@ import static io.trino.plugin.hive.util.HiveUtil.isHudiTable;
 import static io.trino.plugin.hudi.HudiSessionProperties.getColumnsToHide;
 import static io.trino.plugin.hudi.HudiSessionProperties.isHudiMetadataTableEnabled;
 import static io.trino.plugin.hudi.HudiSessionProperties.isQueryPartitionFilterRequired;
-import static io.trino.plugin.hudi.HudiSessionProperties.isResolveColumnNameCasingEnabled;
 import static io.trino.plugin.hudi.HudiSessionProperties.isTableStatisticsEnabled;
 import static io.trino.plugin.hudi.HudiTableProperties.LOCATION_PROPERTY;
 import static io.trino.plugin.hudi.HudiTableProperties.PARTITIONED_BY_PROPERTY;
@@ -166,8 +165,9 @@ public class HudiMetadata
         String inputFormat = table.getStorage().getStorageFormat().getInputFormat();
         HoodieTableType hoodieTableType = HudiTableTypeUtils.fromInputFormat(inputFormat);
         Lazy<HoodieTableMetaClient> lazyMetaClient = Lazy.lazily(() -> buildTableMetaClient(fileSystem, tableName.toString(), basePath));
-        Optional<Lazy<HoodieSchema>> hudiTableSchema = isResolveColumnNameCasingEnabled(session) ?
-                Optional.of(Lazy.lazily(() -> getLatestTableSchema(lazyMetaClient.get(), tableName.getTableName()))) : Optional.empty();
+        // Always carried in the handle (tableSchemaStr), so workers merge with the schema the planner resolved instead
+        // of resolving it again per split
+        Lazy<HoodieSchema> hudiTableSchema = Lazy.lazily(() -> getLatestTableSchema(lazyMetaClient.get(), tableName.getTableName()));
 
         return new HudiTableHandle(
                 table,
@@ -182,7 +182,7 @@ public class HudiMetadata
                 TupleDomain.all(),
                 TupleDomain.all(),
                 OptionalLong.empty(),
-                hudiTableSchema);
+                Optional.of(hudiTableSchema));
     }
 
     @Override
