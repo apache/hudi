@@ -79,6 +79,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.table.timeline.HoodieTimeline.CLUSTERING_ACTION;
 import static org.apache.hudi.common.table.timeline.HoodieTimeline.REPLACE_COMMIT_ACTION;
@@ -344,6 +345,33 @@ public class UpgradeDowngradeUtils {
       log.info("Dropping from MDT partitions for {}: {}", operationType, mdtPartitions);
       if (!mdtPartitions.isEmpty()) {
         writeClient.dropIndex(mdtPartitions);
+      }
+    }
+  }
+
+  /**
+   * Returns the column stats and partition stats partitions of the metadata table of the data table, completed or
+   * inflight.
+   */
+  static List<String> getColumnStatsAndPartitionStats(HoodieTableMetaClient metaClient) {
+    if (metaClient.isMetadataTable()) {
+      return Collections.emptyList();
+    }
+    HoodieTableConfig tableConfig = metaClient.getTableConfig();
+    return Stream.of(HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS, HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS)
+        .filter(partition -> tableConfig.getMetadataPartitions().contains(partition) || tableConfig.getMetadataPartitionsInflight().contains(partition))
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * Drops the given partitions of the metadata table with their index definitions. A writer with the indexes enabled
+   * initializes them again from the latest files on its next commit, as for an index enabled on an existing table.
+   */
+  static void dropMetadataPartitions(HoodieEngineContext context, HoodieTableMetaClient metaClient, List<String> partitions) {
+    for (String partition : partitions) {
+      HoodieTableMetadataUtil.deleteMetadataTablePartition(metaClient, context, partition, false);
+      if (metaClient.getIndexForMetadataPartition(partition).isPresent()) {
+        metaClient.deleteIndexDefinition(partition);
       }
     }
   }

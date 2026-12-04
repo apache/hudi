@@ -19,18 +19,35 @@
 package org.apache.hudi.table.upgrade;
 
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.engine.HoodieLocalEngineContext;
+import org.apache.hudi.common.model.HoodieIndexDefinition;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.testutils.FileCreateUtils;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.metadata.HoodieIndexVersion;
+import org.apache.hudi.metadata.HoodieTableMetadata;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS;
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_FILES;
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -98,6 +115,80 @@ class TestNineToTenUpgradeHandler {
         mock(HoodieWriteConfig.class), mock(HoodieEngineContext.class), "001", helper);
 
     assertEquals(expected, changeSet.propertiesToUpdate().get(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      // indexed columns, dropped
+      "'_hoodie_commit_time,_hoodie_record_key,id,l', false",
+      "'_hoodie_record_key,id,d',                     true",
+      "'id,s',                                        true",
+  })
+  void upgradeDropsColumnStatsAndPartitionStatsThatIndexAColumnWithUnreliableStats(String indexedColumns, boolean dropped,
+                                                                                   @TempDir Path basePath) throws Exception {
+    // Writers below version 10 can have stored wrong statistics for FLOAT, DOUBLE, string and binary columns, which
+    // readers trust from version 10 on: such indexes are dropped for the next write to rebuild them
+    HoodieTableMetaClient metaClient = tableWithColumnStatsAndPartitionStats(basePath, HoodieTableVersion.NINE, Arrays.asList(indexedColumns.split(",")));
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath.toString()).build();
+    new NineToTenUpgradeHandler().upgrade(writeConfig, new HoodieLocalEngineContext(metaClient.getStorageConf()), "002", helperFor(metaClient));
+
+    assertColumnStatsAndPartitionStats(!dropped, metaClient);
+  }
+
+  /**
+   * Returns a table at the given version with a completed commit, the files, column stats and partition stats
+   * partitions in its metadata table, and a column stats index definition with the given columns. Its schema has
+   * an INT column id, a LONG column l, a DOUBLE column d and a STRING column s.
+   */
+  static HoodieTableMetaClient tableWithColumnStatsAndPartitionStats(Path basePath, HoodieTableVersion tableVersion,
+                                                                    List<String> indexedColumns) throws IOException {
+    HoodieTableMetaClient metaClient = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test_table")
+        .setTableVersion(tableVersion)
+        .setRecordKeyFields("id")
+        .setTableCreateSchema("{\"type\":\"record\",\"name\":\"rec\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},"
+            + "{\"name\":\"l\",\"type\":\"long\"},{\"name\":\"d\",\"type\":[\"null\",\"double\"],\"default\":null},"
+            + "{\"name\":\"s\",\"type\":[\"null\",\"string\"],\"default\":null}]}")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), basePath.toString());
+    FileCreateUtils.createCommit(metaClient, "001");
+    for (String partition : Arrays.asList(PARTITION_NAME_FILES, PARTITION_NAME_COLUMN_STATS, PARTITION_NAME_PARTITION_STATS)) {
+      metaClient.getStorage().createDirectory(new StoragePath(HoodieTableMetadata.getMetadataTableBasePath(metaClient.getBasePath()), partition));
+      metaClient.getTableConfig().setMetadataPartitionState(metaClient, partition, true);
+    }
+    metaClient.buildIndexDefinition(HoodieIndexDefinition.newBuilder()
+        .withIndexName(PARTITION_NAME_COLUMN_STATS)
+        .withIndexType(PARTITION_NAME_COLUMN_STATS)
+        .withIndexFunction(PARTITION_NAME_COLUMN_STATS)
+        .withSourceFields(indexedColumns)
+        .withVersion(HoodieIndexVersion.V2)
+        .withIndexOptions(Collections.emptyMap())
+        .build());
+    return HoodieTableMetaClient.reload(metaClient);
+  }
+
+  static SupportsUpgradeDowngrade helperFor(HoodieTableMetaClient metaClient) {
+    HoodieTable table = mock(HoodieTable.class);
+    when(table.getMetaClient()).thenReturn(metaClient);
+    SupportsUpgradeDowngrade helper = mock(SupportsUpgradeDowngrade.class);
+    when(helper.getTable(any(HoodieWriteConfig.class), any(HoodieEngineContext.class))).thenReturn(table);
+    return helper;
+  }
+
+  /**
+   * Asserts whether the column stats and partition stats partitions, and the column stats index definition, are there,
+   * while the files partition is kept.
+   */
+  static void assertColumnStatsAndPartitionStats(boolean present, HoodieTableMetaClient metaClient) throws IOException {
+    HoodieTableMetaClient reloaded = HoodieTableMetaClient.reload(metaClient);
+    StoragePath metadataBasePath = HoodieTableMetadata.getMetadataTableBasePath(reloaded.getBasePath());
+    for (String partition : Arrays.asList(PARTITION_NAME_COLUMN_STATS, PARTITION_NAME_PARTITION_STATS)) {
+      assertEquals(present, reloaded.getTableConfig().getMetadataPartitions().contains(partition), partition);
+      assertEquals(present, reloaded.getStorage().exists(new StoragePath(metadataBasePath, partition)), partition);
+    }
+    assertEquals(present, reloaded.getIndexForMetadataPartition(PARTITION_NAME_COLUMN_STATS).isPresent());
+    assertTrue(reloaded.getTableConfig().getMetadataPartitions().contains(PARTITION_NAME_FILES));
+    assertTrue(reloaded.getStorage().exists(new StoragePath(metadataBasePath, PARTITION_NAME_FILES)));
   }
 
   @Test
