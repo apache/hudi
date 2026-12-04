@@ -238,6 +238,38 @@ public class TestColumnStatsIndex {
   }
 
   @Test
+  void testCandidateFilesWithStringWithoutColumnStats() throws Exception {
+    final String path = tempFile.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    conf.set(FlinkOptions.TABLE_TYPE, "COPY_ON_WRITE");
+    conf.set(FlinkOptions.METADATA_ENABLED, true);
+    conf.set(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true);
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), "false");
+    conf.setString(HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key(), "name");
+
+    // Parquet writes no statistics for a chunk whose min and max reach 4 KB together
+    TestData.writeData(Arrays.asList(
+        TestData.insertRow(StringData.fromString("id1"), StringData.fromString("alice"), 25,
+            TimestampData.fromEpochMillis(1), StringData.fromString("par1")),
+        TestData.insertRow(StringData.fromString("id2"), StringData.fromString(String.join("", Collections.nCopies(4096, "b"))), 30,
+            TimestampData.fromEpochMillis(2), StringData.fromString("par1"))), conf);
+
+    try (FileStatsIndex index = new FileStatsIndex(path, TestConfigurations.ROW_TYPE, conf, StreamerUtil.createMetaClient(conf))) {
+      List<RowData> stats = index.readColumnStatsIndexByColumns(new String[] {"name"}, Collections.emptyList());
+      assertEquals(1, stats.size());
+      String file = stats.get(0).getString(ColumnStatsSchemas.ORD_FILE_NAME).toString();
+
+      CallExpression nameFilter = CallExpression.permanent(
+          BuiltInFunctionDefinitions.EQUALS,
+          Arrays.asList(new FieldReferenceExpression("name", DataTypes.STRING(), 0, 1), new ValueLiteralExpression("alice")),
+          DataTypes.BOOLEAN());
+      assertEquals(Collections.singleton(file), index.computeCandidateFiles(
+          ColumnStatsProbe.newInstance(Collections.singletonList(nameFilter)), new ArrayList<>(Collections.singletonList(file)), Collections.emptyList()));
+    }
+  }
+
+  @Test
   void testCandidatePartitionsWithMissingColumnStatsAfterIndexExpansion() throws Exception {
     final String path = tempFile.getAbsolutePath();
     Configuration conf = TestConfigurations.getDefaultConf(path);
