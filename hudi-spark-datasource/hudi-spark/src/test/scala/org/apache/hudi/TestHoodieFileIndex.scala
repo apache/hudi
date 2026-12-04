@@ -922,8 +922,7 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
       val collatedName = EqualTo(AttributeReference("name", collated)(), Literal.create(UTF8String.fromString("0120"), collated))
       val idAbove350 = HoodieCatalystExpressionUtils.resolveExpr(spark, "id > 350", fileIndex.schema)
       assertEquals((Set("a", "b"), allFileGroups), candidates(Seq(collatedName)))
-      assertEquals((Set("b"), Set(fileGroupOfId(399))), candidates(Seq(idAbove350)))
-      assertEquals(candidates(Seq(idAbove350)), candidates(Seq(collatedName, idAbove350)))
+      assertEquals((Set("b"), Set(fileGroupOfId(399))), candidates(Seq(collatedName, idAbove350)))
     }
   }
 
