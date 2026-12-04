@@ -372,13 +372,7 @@ case class HoodieFileIndex(spark: SparkSession,
             expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
           }
           if (exprIndexPrunedPartitionsOpt.nonEmpty) {
-            try {
-              (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
-            } catch {
-              // If the partition values cannot be parsed by [[convertToPartitionPath]],
-              // fall back to listing all partitions
-              case _: HoodieException => (false, listMatchingPartitionPaths(Seq.empty))
-            }
+            (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
           } else {
             // Cannot use expression index for pruning partitions,
             // fall back to listing all partitions

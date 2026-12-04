@@ -722,7 +722,8 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
           checkAnswer(query)(Seq("u2", "rider-E", "texas"))
         }
         withSQLConf(readConfs :+ ("hoodie.fileIndex.dataSkippingFailureMode" -> "strict"): _*) {
-          // the error of the corrupted index read surfaces as is
+          // The error of the corrupted index read surfaces as is. NOTE: For the expression index, file pruning reads
+          // the same corrupted partition, so only the partition stats case pins that partition pruning rethrows
           checkExceptionContain(new Runnable {
             override def run(): Unit = spark.sql(query).collect()
           })(corruptedPartition)
