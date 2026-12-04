@@ -30,11 +30,11 @@ import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.metadata.{HoodieBackedTableMetadata, MetadataPartitionType}
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.{getPartitionStatsIndexKey, PARTITION_NAME_EXPRESSION_INDEX_PREFIX}
-import org.apache.hudi.metadata.MetadataPartitionType.PARTITION_STATS
+import org.apache.hudi.metadata.MetadataPartitionType.{COLUMN_STATS, PARTITION_STATS}
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 import org.apache.hudi.util.JFunction
 
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Expression, GreaterThan, IsNotNull, LessThan, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, EqualTo, Expression, GreaterThan, IsNotNull, LessThan, Literal, Or, Upper}
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.apache.spark.sql.types.{IntegerType, StringType}
 import org.junit.jupiter.api.{BeforeAll, Tag}
@@ -677,13 +677,18 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
     }
   }
 
-  test("Test partition pruning failure falls back to listing all partitions") {
+  test("Test index read failure honors the data skipping failure mode") {
+    val rider = AttributeReference("rider", StringType)()
     Seq(
-      // partition stats prune `rider > ...`, so corrupting them fails that lookup
-      (PARTITION_STATS.getPartitionPath, "rider > 'rider-D'", false),
-      // partition stats skip `upper(rider) = ...`, which the expression index prunes instead
-      (s"${PARTITION_NAME_EXPRESSION_INDEX_PREFIX}idx_upper_rider", "upper(rider) = 'RIDER-E'", true)
-    ).foreach { case (corruptedPartition, filter, withExpressionIndex) =>
+      // partition stats prune `rider > ...`, so corrupting them fails partition pruning
+      (PARTITION_STATS.getPartitionPath, "rider > 'rider-D'", GreaterThan(rider, Literal("rider-D")), false, true),
+      // partition stats skip `upper(rider) = ...`, which the expression index prunes instead. File pruning reads the
+      // same corrupted partition, so partition pruning is also checked on its own below
+      (s"${PARTITION_NAME_EXPRESSION_INDEX_PREFIX}idx_upper_rider", "upper(rider) = 'RIDER-E'",
+        EqualTo(Upper(rider), Literal("RIDER-E")), true, true),
+      // partition stats are intact, so partition pruning succeeds and file pruning fails on the column stats read
+      (COLUMN_STATS.getPartitionPath, "rider > 'rider-D'", GreaterThan(rider, Literal("rider-D")), false, false)
+    ).foreach { case (corruptedPartition, filter, dataFilter, withExpressionIndex, failsPartitionPruning) =>
       withTempDir { tmp =>
         val tableName = generateTableName
         val tablePath = s"${tmp.getCanonicalPath}/$tableName"
@@ -720,28 +725,47 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
         indexFiles.foreach(f => Files.write(f.toPath, "not an index file".getBytes(StandardCharsets.UTF_8)))
 
         val query = s"select uuid, rider, state from $tableName where $filter"
+        // Runs the query, and when the corrupted index fails partition pruning, partition pruning on its own
+        val failingRuns = Seq[() => Unit](() => spark.sql(query).collect()) ++
+          (if (failsPartitionPruning) Seq[() => Unit](() => prunePartitions(tablePath, dataFilter)) else Seq.empty)
         val readConfs = Seq("hoodie.metadata.enable" -> "true", "hoodie.enable.data.skipping" -> "true")
-        withSQLConf(readConfs :+ ("hoodie.fileIndex.dataSkippingFailureMode" -> "fallback"): _*) {
+        withSQLConf(readConfs :+ (DataSkippingFailureMode.configName -> "fallback"): _*) {
           checkAnswer(query)(Seq("u2", "rider-E", "texas"))
+          // Partition pruning lists all partitions if the corrupted index fails it, and prunes to texas otherwise
+          val (isPruned, prunedPartitions) = prunePartitions(tablePath, dataFilter)
+          assertResult(!failsPartitionPruning)(isPruned)
+          assertResult(if (failsPartitionPruning) 2 else 1)(prunedPartitions.size)
         }
         // The mode is matched case-insensitively
         Seq("strict", "STRICT").foreach { strictMode =>
           withSQLConf(readConfs :+ (DataSkippingFailureMode.configName -> strictMode): _*) {
-            // The error of the corrupted index read surfaces as is. NOTE: For the expression index, file pruning reads
-            // the same corrupted partition, so only the partition stats case pins that partition pruning rethrows
-            checkExceptionContain(new Runnable {
-              override def run(): Unit = spark.sql(query).collect()
-            })(corruptedPartition)
+            // The error of the corrupted index read surfaces as is
+            failingRuns.foreach(failingRun => checkExceptionContain(new Runnable {
+              override def run(): Unit = failingRun()
+            })(corruptedPartition))
           }
         }
         withSQLConf(readConfs :+ (DataSkippingFailureMode.configName -> "unknown"): _*) {
           // An unknown mode names the config and keeps the error of the corrupted index read as the cause
-          val e = intercept[HoodieException](spark.sql(query).collect())
-          assertTrue(e.getMessage.contains(
-            s"Invalid value 'unknown' for ${DataSkippingFailureMode.configName}, expected one of: fallback, strict"), e.getMessage)
-          assertTrue(HoodieTestUtils.getRootCause(e).getMessage.contains(corruptedPartition), e.getMessage)
+          failingRuns.foreach { failingRun =>
+            val e = intercept[HoodieException](failingRun())
+            assertTrue(e.getMessage.contains(
+              s"Invalid value 'unknown' for ${DataSkippingFailureMode.configName}, expected one of: fallback, strict"), e.getMessage)
+            assertTrue(HoodieTestUtils.getRootCause(e).getMessage.contains(corruptedPartition), e.getMessage)
+          }
         }
       }
+    }
+  }
+
+  private def prunePartitions(tablePath: String, dataFilter: Expression): (Boolean, Seq[_]) = {
+    val opts = Map("path" -> tablePath, DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true",
+      HoodieMetadataConfig.ENABLE.key -> "true")
+    val fileIndex = HoodieFileIndex(spark, createMetaClient(spark, tablePath), None, opts, includeLogFiles = true)
+    try {
+      fileIndex.prunePartitionsAndGetFileSlices(Seq(dataFilter), Seq.empty)
+    } finally {
+      fileIndex.close()
     }
   }
 
