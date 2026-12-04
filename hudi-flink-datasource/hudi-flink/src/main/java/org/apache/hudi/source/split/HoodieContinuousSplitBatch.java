@@ -19,11 +19,16 @@
 package org.apache.hudi.source.split;
 
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.source.IncrementalInputSplits;
 import org.apache.hudi.table.format.cdc.CdcInputSplit;
 
+import lombok.AccessLevel;
 import lombok.Getter;
+import lombok.Setter;
+
+import javax.annotation.Nullable;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -39,6 +44,10 @@ public class HoodieContinuousSplitBatch {
   private final Collection<HoodieSourceSplit> splits;
   private final String endInstant; // end instant to consume to
   private final String offset;     // monotonic increasing consumption offset
+  // Set by discovery before publishing a nonempty batch to the enumerator.
+  @Nullable
+  @Setter(AccessLevel.PACKAGE)
+  private TableState readerTableState;
 
   /**
    * @param splits should never be null. But it can be an empty collection

@@ -18,12 +18,16 @@
 
 package org.apache.hudi.source.enumerator;
 
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.source.split.DefaultHoodieSplitProvider;
 import org.apache.hudi.source.split.GlobalHoodieSplitProvider;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
 import org.apache.hudi.source.split.assign.HoodieSplitNumberAssigner;
+import org.apache.hudi.storage.StoragePath;
 
 import lombok.Getter;
 import org.apache.flink.api.connector.source.ReaderInfo;
@@ -44,6 +48,7 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.function.BiConsumer;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -155,6 +160,82 @@ public class TestHoodieStaticSplitEnumerator {
     HoodieSplitEnumeratorState state = enumerator.snapshotState(1L);
 
     assertNotNull(state, "Snapshot state should not be null");
+  }
+
+  @Test
+  void retireSnapshotOnlyAfterCheckpointCoversEveryFinishedSplit() throws Exception {
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    context.registerReader(new ReaderInfo(1, "localhost"));
+    discover("one", split1, split2);
+    long id = split1.getSnapshotId();
+    assertEquals(id, split2.getSnapshotId());
+    enumerator.handleSplitRequest(0, "localhost");
+    enumerator.handleSplitRequest(1, "localhost");
+    finished(1, split1);
+    enumerator.snapshotState(1);
+    finished(0, split2);
+    enumerator.notifyCheckpointComplete(1); // split2 was still active at the barrier
+    assertTrue(enumerator.snapshotState(2).getSnapshots().containsKey(id));
+    enumerator.notifyCheckpointAborted(2);
+    assertTrue(enumerator.snapshotState(3).getSnapshots().containsKey(id));
+
+    discover("one", split3); // same snapshot is needed again while checkpoint 3 is in flight
+    assertEquals(id, split3.getSnapshotId());
+    enumerator.notifyCheckpointComplete(3);
+    enumerator.handleSplitRequest(1, "localhost");
+    finished(1, split3);
+    HoodieSplitEnumeratorState beforeRetirement = enumerator.snapshotState(4);
+    enumerator.notifyCheckpointComplete(4);
+    assertTrue(enumerator.snapshotState(5).getSnapshots().isEmpty());
+    assertTrue(beforeRetirement.getSnapshots().containsKey(id)); // previous checkpoints own their copy
+    discover("one", split1);
+    assertEquals(id, split1.getSnapshotId());
+  }
+
+  @Test
+  void localResetCanRequestFinishedSplitBeforeAnotherCheckpointCompletes() throws Exception {
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    discover("old", split2);
+    enumerator.handleSplitRequest(0, "localhost");
+    long id = split2.getSnapshotId();
+    byte[] old = enumerator.snapshotState(1).getSnapshots().get(id);
+    enumerator.notifyCheckpointComplete(1);
+    finished(0, split2);
+    discover("new", split1);
+    enumerator.snapshotState(2);
+    enumerator.addSplitsBack(Collections.emptyList(), 0); // reader will restore split2 itself
+    enumerator.notifyCheckpointAborted(2);
+    enumerator.snapshotState(3);
+    enumerator.notifyCheckpointComplete(3); // ownership is still unknown
+    enumerator.handleSourceEvent(0, new TableStateEvent.Request(Map.of(id, List.of(split2.trackingKey())), Collections.emptyList()));
+    assertArrayEquals(old, ((TableStateEvent) context.events.get(0)).getPayload());
+    finished(0, split2);
+    assertEquals(2, enumerator.snapshotState(4).getSnapshots().size());
+    enumerator.notifyCheckpointComplete(4);
+    assertEquals(Collections.singleton(split1.getSnapshotId()), enumerator.snapshotState(5).getSnapshots().keySet());
+  }
+
+  @Test
+  void returnedAssignmentCanRequestItsSnapshotWithoutACompletedCheckpoint() {
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    discover("old", split2);
+    enumerator.handleSplitRequest(0, "localhost");
+    finished(0, split2);
+    discover("new", split1);
+    enumerator.addSplitsBack(List.of(split2), 0);
+    enumerator.handleSplitRequest(0, "localhost");
+    enumerator.handleSourceEvent(0, new TableStateEvent.Request(Map.of(split2.getSnapshotId(), List.of(split2.trackingKey())), Collections.emptyList()));
+    assertEquals(split2.getSnapshotId(), ((TableStateEvent) context.events.get(0)).getSnapshotId());
+  }
+
+  private void discover(String version, HoodieSourceSplit... splits) {
+    HoodieTableConfig config = new HoodieTableConfig();
+    config.getProps().setProperty("version", version);
+    enumerator.addDiscoveredSplits(Arrays.asList(splits), TableState.of(new StoragePath("/table"), config, Option.empty(), Option.empty()));
+  }
+
+  private void finished(int subtask, HoodieSourceSplit split) {
+    enumerator.handleSourceEvent(subtask, new SplitRequestEvent(List.of(split.splitId()), List.of(split.trackingKey()), "localhost"));
   }
 
   @Test
@@ -356,6 +437,7 @@ public class TestHoodieStaticSplitEnumerator {
    */
   private static class MockSplitEnumeratorContext implements SplitEnumeratorContext<HoodieSourceSplit> {
     private final Map<Integer, ReaderInfo> registeredReaders = new HashMap<>();
+    private final List<SourceEvent> events = new ArrayList<>();
     @Getter
     private final Map<Integer, List<HoodieSourceSplit>> assignedSplits = new HashMap<>();
     @Getter
@@ -385,8 +467,8 @@ public class TestHoodieStaticSplitEnumerator {
     }
 
     @Override
-    public void sendEventToSourceReader(int subtaskId, org.apache.flink.api.connector.source.SourceEvent event) {
-      // No-op for testing
+    public void sendEventToSourceReader(int subtaskId, SourceEvent event) {
+      events.add(event);
     }
 
     @Override

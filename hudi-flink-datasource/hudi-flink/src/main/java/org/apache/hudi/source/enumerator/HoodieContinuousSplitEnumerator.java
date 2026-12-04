@@ -68,7 +68,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       HoodieContinuousSplitDiscover splitDiscover,
       HoodieScanContext scanContext,
       Option<HoodieSplitEnumeratorState> enumStateOpt) {
-    super(tableName, enumeratorContext, splitProvider);
+    super(tableName, enumeratorContext, splitProvider, enumStateOpt.orElse(null));
     this.enumeratorContext = enumeratorContext;
     this.splitDiscover = splitDiscover;
     this.scanContext = scanContext;
@@ -111,7 +111,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
 
   @Override
   public HoodieSplitEnumeratorState snapshotState(long checkpointId) throws Exception {
-    return new HoodieSplitEnumeratorState(splitProvider.state(), position.get().getIssuedInstant(), position.get().getIssuedOffset());
+    return snapshotState(checkpointId, position.get().getIssuedInstant(), position.get().getIssuedOffset());
   }
 
   @Override
@@ -183,7 +183,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       return;
     }
     if (!result.getSplits().isEmpty()) {
-      splitProvider.onDiscoveredSplits(result.getSplits());
+      addDiscoveredSplits(result.getSplits(), result.getReaderTableState());
       if (enumeratorMetrics != null) {
         position.get().getIssuedInstant().ifPresent(enumeratorMetrics::setIssuedInstant);
       }

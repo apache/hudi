@@ -33,14 +33,16 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Serializer of Hoodie enumerator state.
  */
 @Internal
 public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerializer<HoodieSplitEnumeratorState> {
-  private static final int VERSION = 1;
+  private static final int VERSION = 2;
   private final HoodieSourceSplitSerializer splitSerializer = new HoodieSourceSplitSerializer();
 
   @Override
@@ -75,6 +77,12 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
         out.writeUTF(obj.getLastEnumeratedInstantOffset().get());
       }
 
+      out.writeInt(obj.getSnapshots().size());
+      for (Map.Entry<Long, byte[]> entry : obj.getSnapshots().entrySet()) {
+        out.writeLong(entry.getKey());
+        out.writeInt(entry.getValue().length);
+        out.write(entry.getValue());
+      }
       out.flush();
       return baos.toByteArray();
     }
@@ -82,6 +90,9 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
 
   @Override
   public HoodieSplitEnumeratorState deserialize(int version, byte[] serialized) throws IOException {
+    if (version != 1 && version != VERSION) {
+      throw new IOException("Unsupported enumerator version: " + version);
+    }
     try (ByteArrayInputStream bais = new ByteArrayInputStream(serialized);
          DataInputStream in = new DataInputStream(bais)) {
 
@@ -114,7 +125,17 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
         lastEnumeratedInstantOffset = Option.empty();
       }
 
-      return new HoodieSplitEnumeratorState(splitStates, lastEnumeratedInstant, lastEnumeratedInstantOffset);
+      Map<Long, byte[]> snapshots = new HashMap<>();
+      if (version >= 2) {
+        int count = in.readInt();
+        for (int i = 0; i < count; i++) {
+          long id = in.readLong();
+          byte[] payload = new byte[in.readInt()];
+          in.readFully(payload);
+          snapshots.put(id, payload);
+        }
+      }
+      return new HoodieSplitEnumeratorState(splitStates, lastEnumeratedInstant, lastEnumeratedInstantOffset, snapshots);
     }
   }
 }
