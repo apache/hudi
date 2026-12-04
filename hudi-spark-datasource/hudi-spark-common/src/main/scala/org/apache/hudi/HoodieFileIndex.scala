@@ -262,9 +262,8 @@ case class HoodieFileIndex(spark: SparkSession,
                        isPartitionPruneOnly: Boolean = false)
   : Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])] = {
     // NOTE: Index stats are byte-ordered and index keys are the values' bytes, so a filter over a string of a
-    //       non-binary collation (Spark 4, for ex "a" = "A" under UTF8_LCASE) can not use any index. Spark still
-    //       applies it to the rows read
-    val indexableDataFilters = dataFilters.filterNot(_.find(e => sparkAdapter.hasNonBinaryCollation(e.dataType)).isDefined)
+    //       non-binary collation can not use any index. Spark still applies it to the rows read
+    val indexableDataFilters = dataFilters.filterNot(hasNonBinaryCollation)
 
     val (isPruned, prunedPartitionsAndFileSlices) =
       prunePartitionsAndGetFileSlices(indexableDataFilters, partitionFilters)

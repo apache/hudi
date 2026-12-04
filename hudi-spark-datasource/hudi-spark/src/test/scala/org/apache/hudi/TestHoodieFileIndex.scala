@@ -54,6 +54,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{Arguments, CsvSource, EnumSource, MethodSource, ValueSource}
 
@@ -833,61 +834,6 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
     }
   }
 
-  @Test
-  def testNonBinaryCollationDetection(): Unit = {
-    assertFalse(sparkAdapter.hasNonBinaryCollation(StringType))
-    assertFalse(sparkAdapter.hasNonBinaryCollation(IntegerType))
-    if (HoodieSparkUtils.gteqSpark4_0) {
-      assertFalse(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("STRING COLLATE UTF8_BINARY")))
-      assertTrue(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("STRING COLLATE UTF8_LCASE")))
-      assertTrue(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("ARRAY<STRING COLLATE UNICODE>")))
-      assertTrue(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("MAP<STRING, STRUCT<f: STRING COLLATE UTF8_LCASE>>")))
-    }
-  }
-
-  /**
-   * Index stats are byte-ordered, so a filter on a string of a non-binary collation must not prune with them:
-   * under UTF8_LCASE, `str = 'k0001'` also matches 'K0001', which byte-ordered bounds do not account for
-   */
-  @Test
-  def testDataSkippingIgnoresFiltersOnNonBinaryCollations(): Unit = {
-    val _spark = spark
-    import _spark.implicits._
-    val inputDF = (1 to 1000).map(i => (i, f"k$i%04d")).toDF("id", "str")
-
-    spark.sqlContext.setConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Strict.value)
-    inputDF.repartitionByRange(4, $"id")
-      .write
-      .format("hudi")
-      .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test")
-      .option(RECORDKEY_FIELD.key, "id")
-      .option(HoodieTableConfig.ORDERING_FIELDS.key(), "id")
-      .option(HoodieMetadataConfig.ENABLE.key, "true")
-      .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key, "true")
-      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.BULK_INSERT_OPERATION_OPT_VAL)
-      .mode(SaveMode.Overwrite)
-      .save(basePath)
-    metaClient = HoodieTableMetaClient.reload(metaClient)
-
-    val fileIndex = HoodieFileIndex(spark, metaClient, Option.empty, Map(
-      "path" -> basePath,
-      QUERY_TYPE.key -> QUERY_TYPE_SNAPSHOT_OPT_VAL,
-      HoodieMetadataConfig.ENABLE.key -> "true",
-      HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "true",
-      DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true"), NoopCache)
-    def candidateFiles(dataType: DataType): Int = {
-      val filter = EqualTo(AttributeReference("str", dataType)(), Literal.create(UTF8String.fromString("k0001"), dataType))
-      fileIndex.filterFileSlices(Seq(filter), Seq.empty).map(_._2.size).sum
-    }
-
-    val allFiles = fileIndex.filterFileSlices(Seq.empty, Seq.empty).map(_._2.size).sum
-    assertTrue(allFiles > 1, s"expected several files, got $allFiles")
-    assertEquals(1, candidateFiles(StringType))
-    if (HoodieSparkUtils.gteqSpark4_0) {
-      assertEquals(allFiles, candidateFiles(DataType.fromDDL("STRING COLLATE UTF8_LCASE")))
-    }
-  }
-
   /**
    * Data skipping on column and partition stats must keep exactly the partitions and file
    * groups holding a matching row. An index read in memory must be evaluated on the driver without launching
@@ -960,6 +906,54 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
         }
       }
     }
+
+    // Index stats are byte-ordered, so a filter on a string of a non-binary collation (Spark 4) keeps every
+    // partition and file group, while the other conjuncts still prune
+    if (HoodieSparkUtils.gteqSpark4_0) {
+      val collated = DataType.fromDDL("STRING COLLATE UTF8_LCASE")
+      val fileIndex = HoodieFileIndex(spark, metaClient, Option.empty, queryOpts ++ Map(
+        HoodieMetadataConfig.ENABLE.key -> "true",
+        DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true"), NoopCache,
+        includeLogFiles = tableType == HoodieTableType.MERGE_ON_READ)
+      def candidates(filters: Seq[Expression]): (Set[String], Set[String]) = {
+        val slices = fileIndex.filterFileSlices(filters, Seq.empty)
+        (slices.map(_._1.get.getPath).toSet, slices.flatMap(_._2).map(_.getFileId).toSet)
+      }
+      val collatedName = EqualTo(AttributeReference("name", collated)(), Literal.create(UTF8String.fromString("0120"), collated))
+      val idAbove350 = HoodieCatalystExpressionUtils.resolveExpr(spark, "id > 350", fileIndex.schema)
+      assertEquals((Set("a", "b"), allFileGroups), candidates(Seq(collatedName)))
+      assertEquals((Set("b"), Set(fileGroupOfId(399))), candidates(Seq(idAbove350)))
+      assertEquals(candidates(Seq(idAbove350)), candidates(Seq(collatedName, idAbove350)))
+    }
+  }
+
+  /**
+   * Partition paths are matched by their bytes, so a partition predicate on a string of a non-binary collation must
+   * not narrow the listing to the partition path its literal spells: under UNICODE_AI, 'cafe' also matches 'cafe'
+   * with an accent
+   */
+  @Test
+  def testPartitionListingIgnoresPredicatesOnNonBinaryCollations(): Unit = {
+    assumeTrue(HoodieSparkUtils.gteqSpark4_0, "Collations only exist on Spark 4")
+    val _spark = spark
+    import _spark.implicits._
+    Seq((1, "cafe"), (2, "caf\u00e9"), (3, "tea")).toDF("id", "p")
+      .write.format("hudi")
+      .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test")
+      .option(RECORDKEY_FIELD.key, "id")
+      .option(PARTITIONPATH_FIELD.key, "p")
+      .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val collated = DataType.fromDDL("STRING COLLATE UNICODE_AI")
+    // NOTE: The literal comes first so that the comparison takes its collation: the table's partition column is a
+    //       plain string, since Hudi does not write collated columns yet
+    val filter = EqualTo(Literal.create(UTF8String.fromString("cafe"), collated), AttributeReference("p", collated)())
+    val fileIndex = HoodieFileIndex(spark, metaClient, None,
+      queryOpts + (DataSourceReadOptions.FILE_INDEX_LISTING_MODE_OVERRIDE.key -> FILE_INDEX_LISTING_MODE_LAZY))
+    assertEquals(Set("cafe", "caf\u00e9"), fileIndex.listFiles(Seq(filter), Seq.empty).map(_.values.getString(0)).toSet)
   }
 
   /**
