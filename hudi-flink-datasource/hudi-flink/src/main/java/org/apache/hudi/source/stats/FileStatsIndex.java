@@ -24,6 +24,7 @@ import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.Pair;
@@ -53,6 +54,8 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -86,6 +89,8 @@ public class FileStatsIndex implements ColumnStatsIndex {
   private final Configuration conf;
   protected HoodieTableMetaClient metaClient;
   private HoodieTableMetadata metadataTable;
+  // Columns whose statistics are left out below table version 10 that a warning named already
+  private final Set<String> loggedUnreliableStatsColumns = ConcurrentHashMap.newKeySet();
 
   public FileStatsIndex(
       String basePath,
@@ -270,11 +275,16 @@ public class FileStatsIndex implements ColumnStatsIndex {
         .filter(indexedColumns::contains)
         .collect(Collectors.toCollection(TreeSet::new));
 
+    Set<String> unreliableStatsColumns = getUnreliableStatsColumns(sortedTargetColumns.stream()
+        .filter(column -> isTypeWithUnreliableStats(column, tableFieldTypeMap.get(column)))
+        .collect(Collectors.toList()));
+
     final Map<LogicalType, AvroToRowDataConverters.AvroToRowDataConverter> converters = new ConcurrentHashMap<>();
     Map<StringData, List<RowData>> fileNameToRows = colStats.stream().parallel()
         .filter(row -> sortedTargetColumns.contains(row.getString(ORD_COL_NAME).toString()))
-        // Statistics without min / max for non-null values are left out, so the file has none for the column
-        .filter(row -> !hasUnknownValues(row))
+        // Statistics without min / max for non-null values, whose values are unknown, and those that can be wrong are
+        // left out, so the file has none for the column
+        .filter(row -> !hasUnknownValues(row) && !unreliableStatsColumns.contains(row.getString(ORD_COL_NAME).toString()))
         .map(row -> {
           if (row.isNullAt(ORD_MIN_VAL) && row.isNullAt(ORD_MAX_VAL)) {
             // Corresponding row could be null in either of the 2 cases
@@ -289,6 +299,54 @@ public class FileStatsIndex implements ColumnStatsIndex {
         }).collect(Collectors.groupingBy(rowData -> rowData.getString(ORD_FILE_NAME)));
 
     return Pair.of(foldRowsByFiles(sortedTargetColumns, fileNameToRows), sortedTargetColumns.toArray(new String[0]));
+  }
+
+  /**
+   * Returns the given columns if the table is below version 10, whose writers can have stored wrong statistics for
+   * them, see {@link HoodieColumnRangeMetadata#hasReliableStatsOfAllTypes}: their statistics are left out.
+   */
+  private Set<String> getUnreliableStatsColumns(List<String> columnsOfUnreliableTypes) {
+    if (columnsOfUnreliableTypes.isEmpty()) {
+      return Collections.emptySet();
+    }
+    HoodieTableVersion tableVersion = getMetaClient().getTableConfig().getTableVersion();
+    if (HoodieColumnRangeMetadata.hasReliableStatsOfAllTypes(tableVersion)) {
+      return Collections.emptySet();
+    }
+    List<String> newColumns = columnsOfUnreliableTypes.stream()
+        .filter(column -> !loggedUnreliableStatsColumns.contains(column))
+        .collect(Collectors.toList());
+    if (!newColumns.isEmpty()) {
+      log.warn("Ignoring {} of columns {} of {}: the table is at version {}, whose writers may have stored wrong statistics for FLOAT, "
+          + "DOUBLE, string and binary columns. Upgrading the table to version 10 rebuilds column_stats and partition_stats and restores "
+          + "data skipping on these columns.",
+          getIndexPartitionName(), newColumns, basePath, tableVersion.versionCode());
+      loggedUnreliableStatsColumns.addAll(newColumns);
+    }
+    return new HashSet<>(columnsOfUnreliableTypes);
+  }
+
+  /**
+   * Whether writers below table version 10 can have stored wrong statistics for the column, of the given type: FLOAT,
+   * DOUBLE, string and binary columns other than the meta columns, see
+   * {@link HoodieColumnRangeMetadata#isTypeWithUnreliableStats}.
+   */
+  @VisibleForTesting
+  static boolean isTypeWithUnreliableStats(String column, @Nullable LogicalType colType) {
+    if (colType == null || HoodieRecord.HOODIE_META_COLUMNS.contains(column)) {
+      return false;
+    }
+    switch (colType.getTypeRoot()) {
+      case FLOAT:
+      case DOUBLE:
+      case CHAR:
+      case VARCHAR:
+      case BINARY:
+      case VARBINARY:
+        return true;
+      default:
+        return false;
+    }
   }
 
   /**
