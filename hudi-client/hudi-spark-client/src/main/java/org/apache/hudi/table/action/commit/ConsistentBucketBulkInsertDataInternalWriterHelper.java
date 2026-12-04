@@ -88,8 +88,8 @@ public class ConsistentBucketBulkInsertDataInternalWriterHelper extends BucketBu
         "Consistent Hashing bulk_insert only support write to new file group");
 
     // Always create new base file for bulk_insert
-    return new HoodieRowCreateHandle(hoodieTable, writeConfig, partitionPath, fileId,
-        instantTime, taskPartitionId, taskId, taskEpochId, structType, shouldPreserveHoodieMetadata);
+    return trackHandle(new HoodieRowCreateHandle(hoodieTable, writeConfig, partitionPath, fileId,
+        instantTime, taskPartitionId, taskId, taskEpochId, structType, shouldPreserveHoodieMetadata));
   }
 
   private ConsistentBucketIdentifier getBucketIdentifier(String partition) {
@@ -107,7 +107,7 @@ public class ConsistentBucketBulkInsertDataInternalWriterHelper extends BucketBu
   }
 
   @Override
-  public void close() throws IOException {
+  protected void closeOpenHandles() throws IOException {
     if (handle != null) {
       log.info("Closing bulk insert file {}", handle.getFileName());
       writeStatusList.add(handle.close());

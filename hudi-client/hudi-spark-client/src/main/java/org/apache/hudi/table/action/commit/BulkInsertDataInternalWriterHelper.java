@@ -22,11 +22,14 @@ import org.apache.hudi.HoodieDatasetBulkInsertHelper;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.io.storage.row.HoodieRowCreateHandle;
 import org.apache.hudi.keygen.BuiltinKeyGenerator;
 import org.apache.hudi.keygen.SimpleKeyGenerator;
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.util.JavaScalaConverters;
 
@@ -84,6 +87,10 @@ public class BulkInsertDataInternalWriterHelper {
   protected UTF8String lastKnownPartitionPath = null;
   protected HoodieRowCreateHandle handle;
   protected int numFilesWritten = 0;
+  // Every handle this task attempt created, open or closed, so that abort() can remove all of the
+  // attempt's files, including those already closed on a partition change or a size roll-over.
+  private final List<HoodieRowCreateHandle> createdHandles = new ArrayList<>();
+  private boolean aborted = false;
 
   public BulkInsertDataInternalWriterHelper(HoodieTable hoodieTable, HoodieWriteConfig writeConfig,
                                             String instantTime, int taskPartitionId, long taskId, long taskEpochId, StructType structType,
@@ -185,14 +192,66 @@ public class BulkInsertDataInternalWriterHelper {
   }
 
   public List<WriteStatus> getWriteStatuses() throws IOException {
+    ValidationUtils.checkState(!aborted, "Write statuses of an aborted bulk insert task attempt must not be used");
     close();
     return writeStatusList;
   }
 
+  /**
+   * Discards everything this task attempt wrote: open files are closed and deleted, and files the
+   * attempt already closed are deleted too. Spark does not use the results of a failed, killed or
+   * superseded attempt, so its files are not in the commit's write stats; left on storage, they
+   * would be read as data of the instant by a storage listing. A later {@link #close()} is a no-op.
+   *
+   * <p>Marker-based reconciliation at commit cannot cover this: it only deletes files that are on
+   * storage when it runs, and on object stores an open file is only published when it is closed,
+   * which for an attempt that is still running can happen after the commit completed.
+   *
+   * @throws HoodieIOException if some of the attempt's files could not be deleted; they are logged
+   *                           as orphans so they can be removed.
+   */
   public void abort() {
+    if (aborted) {
+      return;
+    }
+    aborted = true;
+    handle = null;
+    writeStatusList.clear();
+    List<StoragePath> undeleted = new ArrayList<>();
+    for (HoodieRowCreateHandle createdHandle : createdHandles) {
+      if (!createdHandle.abort()) {
+        undeleted.add(createdHandle.getPath());
+      }
+    }
+    createdHandles.clear();
+    if (!undeleted.isEmpty()) {
+      log.error("Aborted bulk insert task attempt for instant {} could not delete its files {}. They are not part of any "
+          + "commit but a storage listing would read them as data of the instant; delete them manually.", instantTime, undeleted);
+      throw new HoodieIOException("Failed to delete files of aborted bulk insert task attempt: " + undeleted);
+    }
   }
 
-  public void close() throws IOException {
+  /**
+   * Closes the open files of this task attempt and collects their write statuses. A no-op once the
+   * attempt has been {@link #abort() aborted}, so that discarded files are never published.
+   */
+  public final void close() throws IOException {
+    if (aborted) {
+      return;
+    }
+    closeOpenHandles();
+  }
+
+  /**
+   * Registers a newly created handle so that {@link #abort()} can discard its file. Every handle the
+   * helper or a subclass creates must go through here.
+   */
+  protected HoodieRowCreateHandle trackHandle(HoodieRowCreateHandle rowCreateHandle) {
+    createdHandles.add(rowCreateHandle);
+    return rowCreateHandle;
+  }
+
+  protected void closeOpenHandles() throws IOException {
     for (HoodieRowCreateHandle rowCreateHandle : handles.values()) {
       log.info("Closing bulk insert file {}", rowCreateHandle.getFileName());
       writeStatusList.add(rowCreateHandle.close());
@@ -238,8 +297,8 @@ public class BulkInsertDataInternalWriterHelper {
   }
 
   private HoodieRowCreateHandle createHandle(String partitionPath) {
-    return new HoodieRowCreateHandle(hoodieTable, writeConfig, partitionPath, getNextFileId(),
-        instantTime, taskPartitionId, taskId, taskEpochId, structType, shouldPreserveHoodieMetadata);
+    return trackHandle(new HoodieRowCreateHandle(hoodieTable, writeConfig, partitionPath, getNextFileId(),
+        instantTime, taskPartitionId, taskId, taskEpochId, structType, shouldPreserveHoodieMetadata));
   }
 
   protected String getNextFileId() {
