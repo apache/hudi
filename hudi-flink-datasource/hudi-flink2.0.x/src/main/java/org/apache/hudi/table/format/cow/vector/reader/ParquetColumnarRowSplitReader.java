@@ -79,6 +79,8 @@ public class ParquetColumnarRowSplitReader implements Closeable {
   private final LogicalType[] requestedTypes;
 
   private final MessageType requestedSchema;
+  private final List<ColumnDescriptor> requestedColumns;
+  private final Map<String, List<ColumnDescriptor>> primitiveColumns;
 
   /**
    * {@link ParquetField} tree per top-level requested column, used by
@@ -153,6 +155,8 @@ public class ParquetColumnarRowSplitReader implements Closeable {
 
     this.requestedTypes = Arrays.stream(requestedIndices).mapToObj(i -> selectedTypes[i]).toArray(LogicalType[]::new);
     this.requestedSchema = Types.buildMessage().addFields(readTypes).named("flink-parquet");
+    this.requestedColumns = requestedSchema.getColumns();
+    this.primitiveColumns = indexPrimitiveColumns(requestedColumns);
     this.reader = new ParquetFileReader(
         conf, footer.getFileMetaData(), path, blocks, requestedSchema.getColumns());
 
@@ -236,10 +240,27 @@ public class ParquetColumnarRowSplitReader implements Closeable {
     return types;
   }
 
+  private static Map<String, List<ColumnDescriptor>> indexPrimitiveColumns(List<ColumnDescriptor> columns) {
+    Map<String, List<ColumnDescriptor>> primitives = new HashMap<>();
+    for (ColumnDescriptor column : columns) {
+      String[] path = column.getPath();
+      if (path.length == 1) {
+        primitives.computeIfAbsent(path[0], name -> new ArrayList<>()).add(column);
+      }
+    }
+    return primitives;
+  }
+
+  private List<ColumnDescriptor> descriptorsFor(Type parquetType) {
+    if (parquetType.isPrimitive()) {
+      return primitiveColumns.getOrDefault(parquetType.getName(), requestedColumns);
+    }
+    return requestedColumns;
+  }
+
   private WritableColumnVector[] createWritableVectors() {
     WritableColumnVector[] columns = new WritableColumnVector[requestedTypes.length];
     List<Type> types = requestedSchema.getFields();
-    List<ColumnDescriptor> descriptors = requestedSchema.getColumns();
     for (int i = 0; i < requestedTypes.length; i++) {
       try {
         columns[i] = createWritableColumnVector(
@@ -247,7 +268,7 @@ public class ParquetColumnarRowSplitReader implements Closeable {
                 requestedTypes[i],
                 types.get(i),
                 requestedSchema.getName(),
-                descriptors);
+                descriptorsFor(types.get(i)));
       } catch (IllegalArgumentException e) {
         String fieldName = requestedSchema.getFieldName(i);
         String message = e.getMessage() + " Field name: " + fieldName;
@@ -363,14 +384,13 @@ public class ParquetColumnarRowSplitReader implements Closeable {
           + rowsReturned + " out of " + totalRowCount);
     }
     List<Type> types = requestedSchema.getFields();
-    List<ColumnDescriptor> columns = requestedSchema.getColumns();
     columnReaders = new ColumnReader[types.size()];
     for (int i = 0; i < types.size(); ++i) {
       columnReaders[i] = ParquetSplitReaderUtil.createColumnReader(
           utcTimestamp,
           requestedTypes[i],
           types.get(i),
-          columns,
+          descriptorsFor(types.get(i)),
           pages,
           requestedFields.get(i));
     }
