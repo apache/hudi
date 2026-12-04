@@ -77,7 +77,6 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
       String fileId,
       RowData record) throws IOException {
     if ((lastFileId == null) || !lastFileId.equals(fileId)) {
-      log.info("Creating new file for partition path {}", partitionPath);
       handle = getRowCreateHandle(partitionPath, fileId);
       lastFileId = fileId;
     }
@@ -90,6 +89,7 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
         // if records are sorted, we can close all existing handles
         close();
       }
+      log.info("Creating new file for partition path {}", partitionPath);
       HoodieRowDataCreateHandle rowCreateHandle = new HoodieRowDataCreateHandle(hoodieTable, writeConfig, partitionPath, fileId,
           instantTime, taskPartitionId, totalSubtaskNum, taskEpochId, writerSchema, preserveHoodieMetadata, isAppendMode && !populateMetaFields);
       handles.put(fileId, rowCreateHandle);
