@@ -36,14 +36,22 @@ import io.trino.plugin.hive.avro.AvroHiveFileUtils;
 import io.trino.plugin.hive.util.HiveTypeTranslator;
 import io.trino.plugin.hudi.storage.HudiTrinoStorage;
 import io.trino.plugin.hudi.storage.TrinoStorageConfiguration;
+import io.trino.plugin.hudi.util.TrinoTypeMapper;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.UuidType;
 import io.trino.spi.type.VarcharType;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
@@ -109,6 +117,9 @@ import static io.trino.plugin.hudi.HudiErrorCode.HUDI_FILESYSTEM_ERROR;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_META_CLIENT_ERROR;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_SCHEMA_ERROR;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_UNSUPPORTED_FILE_FORMAT;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampType.createTimestampType;
 import static java.lang.Math.toIntExact;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_DEPRECATED_WRITE_CONFIG_KEY;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY;
@@ -129,6 +140,8 @@ public final class HudiUtil
     private static final Logger log = Logger.get(HudiUtil.class);
     // Maps Avro schemas (incl. logical types) to Trino types for toColumnHandle. Stateless, so shared.
     private static final NativeLogicalTypesAvroTypeBlockHandler AVRO_TYPE_HANDLER = new NativeLogicalTypesAvroTypeBlockHandler();
+    // Only builds the map types toMetadataHiveType translates and throws away, so no shared instance is needed
+    private static final TypeOperators METADATA_TYPE_OPERATORS = new TypeOperators();
     private static final Cache<Schema, Map<String, Schema.Field>> SCHEMA_FIELD_CACHE =
             EvictableCacheBuilder.newBuilder()
                     .maximumWeight(10L * 1000L * 1024L) // 10MB
@@ -403,6 +416,69 @@ public final class HudiUtil
                 Optional.empty(),
                 HiveColumnHandle.ColumnType.REGULAR,
                 Optional.empty());
+    }
+
+    /**
+     * Builds a {@link HiveColumnHandle} for a table-schema field, typed with {@link TrinoTypeMapper}. Used for the
+     * fields of the archived timeline, which {@link io.trino.plugin.hudi.util.HoodieSchemaAvroSerializer} converts
+     * from these types. The merge path still types its handles with {@link #toColumnHandle}.
+     * <p>
+     * The handle's {@code hiveColumnIndex} is a placeholder: page sources built from these handles resolve
+     * parquet columns by name, so the ordinal is never used to locate data.
+     * <p>
+     * The Hive type is metadata only: the category matters for predicate pushdown
+     * ({@code ParquetPageSourceFactory.getParquetTupleDomain} skips non-primitive categories), the Trino type
+     * drives decoding. See {@link #toMetadataHiveType}.
+     */
+    public static HiveColumnHandle toSchemaTypedColumnHandle(HoodieSchemaField field, TrinoTypeMapper typeMapper)
+    {
+        Type trinoType = typeMapper.toTypeSystem(field.schema());
+        return new HiveColumnHandle(
+                field.name(),
+                0,
+                toMetadataHiveType(trinoType),
+                trinoType,
+                Optional.empty(),
+                HiveColumnHandle.ColumnType.REGULAR,
+                Optional.empty());
+    }
+
+    /**
+     * The Hive type a schema-typed handle carries when no metastore column supplies one. Trino types Hive cannot
+     * declare are replaced, at any depth, by a primitive Hive type of the same category: timestamp with time zone by
+     * timestamp, time(3) by int, time(6) by bigint, as a Hive sync declares them, and uuid by string, as a sync from
+     * the parquet schema declares the text Hudi stores (one from the Hudi schema declares binary since #14344).
+     * Metadata only: the category matters for predicate pushdown, the Trino type drives decoding.
+     */
+    @VisibleForTesting
+    static HiveType toMetadataHiveType(Type type)
+    {
+        return HiveTypeTranslator.toHiveType(toHiveDeclarableType(type));
+    }
+
+    private static Type toHiveDeclarableType(Type type)
+    {
+        if (type instanceof TimestampWithTimeZoneType timestampWithTimeZoneType) {
+            return createTimestampType(timestampWithTimeZoneType.getPrecision());
+        }
+        if (type instanceof TimeType timeType) {
+            return timeType.getPrecision() <= 3 ? INTEGER : BIGINT;
+        }
+        if (type instanceof UuidType) {
+            return VarcharType.VARCHAR;
+        }
+        if (type instanceof ArrayType arrayType) {
+            return new ArrayType(toHiveDeclarableType(arrayType.getElementType()));
+        }
+        if (type instanceof MapType mapType) {
+            return new MapType(toHiveDeclarableType(mapType.getKeyType()), toHiveDeclarableType(mapType.getValueType()), METADATA_TYPE_OPERATORS);
+        }
+        if (type instanceof RowType rowType) {
+            return RowType.from(rowType.getFields().stream()
+                    .map(field -> new RowType.Field(field.getName(), toHiveDeclarableType(field.getType())))
+                    .toList());
+        }
+        return type;
     }
 
     /**
