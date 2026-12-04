@@ -20,11 +20,14 @@
 package org.apache.hudi.functional
 
 import org.apache.hudi.{DataSourceReadOptions, HoodieFileIndex}
+import org.apache.hudi.HoodieFileIndex.DataSkippingFailureMode
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.model.{FileSlice, WriteOperationType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.common.testutils.HoodieTestUtils
+import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.metadata.{HoodieBackedTableMetadata, MetadataPartitionType}
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.{getPartitionStatsIndexKey, PARTITION_NAME_EXPRESSION_INDEX_PREFIX}
 import org.apache.hudi.metadata.MetadataPartitionType.PARTITION_STATS
@@ -721,12 +724,22 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
         withSQLConf(readConfs :+ ("hoodie.fileIndex.dataSkippingFailureMode" -> "fallback"): _*) {
           checkAnswer(query)(Seq("u2", "rider-E", "texas"))
         }
-        withSQLConf(readConfs :+ ("hoodie.fileIndex.dataSkippingFailureMode" -> "strict"): _*) {
-          // The error of the corrupted index read surfaces as is. NOTE: For the expression index, file pruning reads
-          // the same corrupted partition, so only the partition stats case pins that partition pruning rethrows
-          checkExceptionContain(new Runnable {
-            override def run(): Unit = spark.sql(query).collect()
-          })(corruptedPartition)
+        // The mode is matched case-insensitively
+        Seq("strict", "STRICT").foreach { strictMode =>
+          withSQLConf(readConfs :+ (DataSkippingFailureMode.configName -> strictMode): _*) {
+            // The error of the corrupted index read surfaces as is. NOTE: For the expression index, file pruning reads
+            // the same corrupted partition, so only the partition stats case pins that partition pruning rethrows
+            checkExceptionContain(new Runnable {
+              override def run(): Unit = spark.sql(query).collect()
+            })(corruptedPartition)
+          }
+        }
+        withSQLConf(readConfs :+ (DataSkippingFailureMode.configName -> "unknown"): _*) {
+          // An unknown mode names the config and keeps the error of the corrupted index read as the cause
+          val e = intercept[HoodieException](spark.sql(query).collect())
+          assertTrue(e.getMessage.contains(
+            s"Invalid value 'unknown' for ${DataSkippingFailureMode.configName}, expected one of: fallback, strict"), e.getMessage)
+          assertTrue(HoodieTestUtils.getRootCause(e).getMessage.contains(corruptedPartition), e.getMessage)
         }
       }
     }

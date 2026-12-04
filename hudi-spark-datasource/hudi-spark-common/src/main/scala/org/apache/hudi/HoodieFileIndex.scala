@@ -282,9 +282,9 @@ case class HoodieFileIndex(spark: SparkSession,
         case Failure(e) =>
           logError("Failed to lookup candidate files in File Index", e)
 
-          spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
-            case DataSkippingFailureMode.Fallback.value => Option.empty
-            case DataSkippingFailureMode.Strict.value => throw new HoodieException(e);
+          DataSkippingFailureMode.fromConf(spark, e) match {
+            case DataSkippingFailureMode.Fallback => Option.empty
+            case DataSkippingFailureMode.Strict => throw new HoodieException(e);
           }
       }
 
@@ -404,14 +404,14 @@ case class HoodieFileIndex(spark: SparkSession,
       prune
     } catch {
       case NonFatal(e) =>
-        spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
-          case DataSkippingFailureMode.Fallback.value =>
+        DataSkippingFailureMode.fromConf(spark, e) match {
+          case DataSkippingFailureMode.Fallback =>
             // NOTE: Partitions are pruned at planning and again when listing files, so the stack trace is
             //       logged at debug level only
             logWarning(s"Failed to prune partitions with the $indexName index, listing all partitions: $e")
             logDebug(s"Failed to prune partitions with the $indexName index", e)
             Option.empty
-          case DataSkippingFailureMode.Strict.value => throw e
+          case DataSkippingFailureMode.Strict => throw e
         }
     }
   }
@@ -563,6 +563,16 @@ object HoodieFileIndex extends Logging {
 
     val Fallback: Val = Val("fallback")
     val Strict: Val   = Val("strict")
+
+    /**
+     * Returns the failure mode set in the session, matched case-insensitively. An unknown value fails with
+     * `indexError`, the error of the failed index lookup, as the cause
+     */
+    def fromConf(spark: SparkSession, indexError: Throwable): DataSkippingFailureMode = {
+      val mode = spark.sqlContext.getConf(configName, Fallback.value)
+      values.find(_.toString.equalsIgnoreCase(mode)).getOrElse(throw new HoodieException(
+        s"Invalid value '$mode' for $configName, expected one of: ${values.mkString(", ")}", indexError))
+    }
   }
 
   /**
