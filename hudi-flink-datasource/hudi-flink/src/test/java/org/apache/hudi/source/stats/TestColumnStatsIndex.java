@@ -48,6 +48,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.CoreMatchers.is;
@@ -253,19 +254,25 @@ public class TestColumnStatsIndex {
         TestData.insertRow(StringData.fromString("id1"), StringData.fromString("alice"), 25,
             TimestampData.fromEpochMillis(1), StringData.fromString("par1")),
         TestData.insertRow(StringData.fromString("id2"), StringData.fromString(String.join("", Collections.nCopies(4096, "b"))), 30,
-            TimestampData.fromEpochMillis(2), StringData.fromString("par1"))), conf);
+            TimestampData.fromEpochMillis(2), StringData.fromString("par1")),
+        TestData.insertRow(StringData.fromString("id3"), StringData.fromString("carol"), 35,
+            TimestampData.fromEpochMillis(3), StringData.fromString("par2"))), conf);
 
     try (FileStatsIndex index = new FileStatsIndex(path, TestConfigurations.ROW_TYPE, conf, StreamerUtil.createMetaClient(conf))) {
       List<RowData> stats = index.readColumnStatsIndexByColumns(new String[] {"name"}, Collections.emptyList());
-      assertEquals(1, stats.size());
-      String file = stats.get(0).getString(ColumnStatsSchemas.ORD_FILE_NAME).toString();
+      assertEquals(2, stats.size());
+      // The file in par1 holds no statistics for name: no min / max
+      Map<Boolean, String> fileByHasStats = stats.stream().collect(Collectors.toMap(
+          row -> !row.isNullAt(ColumnStatsSchemas.ORD_MIN_VAL), row -> row.getString(ColumnStatsSchemas.ORD_FILE_NAME).toString()));
+      assertEquals(2, fileByHasStats.size());
 
       CallExpression nameFilter = CallExpression.permanent(
           BuiltInFunctionDefinitions.EQUALS,
           Arrays.asList(new FieldReferenceExpression("name", DataTypes.STRING(), 0, 1), new ValueLiteralExpression("alice")),
           DataTypes.BOOLEAN());
-      assertEquals(Collections.singleton(file), index.computeCandidateFiles(
-          ColumnStatsProbe.newInstance(Collections.singletonList(nameFilter)), new ArrayList<>(Collections.singletonList(file)), Collections.emptyList()));
+      // The file without statistics is kept, the bounds of the file in par2 prune it
+      assertEquals(Collections.singleton(fileByHasStats.get(false)), index.computeCandidateFiles(
+          ColumnStatsProbe.newInstance(Collections.singletonList(nameFilter)), new ArrayList<>(fileByHasStats.values()), Collections.emptyList()));
     }
   }
 
