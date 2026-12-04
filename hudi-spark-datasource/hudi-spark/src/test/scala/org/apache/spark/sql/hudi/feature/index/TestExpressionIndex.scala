@@ -51,9 +51,9 @@ import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{functions, Column, SaveMode}
 import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{Analyzer, UnresolvedAttribute}
+import org.apache.spark.sql.catalyst.analysis.Analyzer
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, FromUnixTime, Literal, Upper}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal, Upper}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.execution.FileSourceScanExec
@@ -2268,22 +2268,18 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
     val metaClient = createMetaClient(spark, basePath)
     // verify file pruning with filter on from_unixtime(ts, 'yyyy-MM-dd') = 2020-09-26
     val opts = Map.apply(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true")
-    val dataFilter = {
-      val tsColumn = UnresolvedAttribute("ts")
-
-      // Define the format "yyyy-MM-dd" as a literal
-      val format = Literal("yyyy-MM-dd")
-
-      // Create the from_unixtime(ts, 'yyyy-MM-dd') expression
-      val fromUnixTimeExpr = FromUnixTime(tsColumn, format)
-
-      // Define the date to compare against as a literal
-      val targetDate = Literal("2024-03-26")
-
-      // Create the equality expression from_unixtime(ts, 'yyyy-MM-dd') = '2024-03-26'
-      EqualTo(fromUnixTimeExpr, targetDate)
-    }
-    verifyFilePruning(opts, dataFilter, metaClient)
+    val tableSchema: StructType =
+      StructType(
+        Seq(
+          StructField("id", IntegerType),
+          StructField("name", StringType),
+          StructField("ts", LongType),
+          StructField("price", IntegerType)
+        )
+      )
+    val fromUnixTimeExpr = resolveExpr(spark, sparkAdapter.getExpressionFromColumn(functions.from_unixtime(functions.col("ts"), "yyyy-MM-dd")), tableSchema)
+    val dataFilter = EqualTo(fromUnixTimeExpr, Literal.create("2020-09-26"))
+    verifyFilePruning(opts, dataFilter, metaClient, isDataSkippingExpected = true)
 
     // do the operation
     if (isDelete) {
