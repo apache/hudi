@@ -394,9 +394,9 @@ public class TestBucketAssigner {
   }
 
   @Test
-  public void testWriteProfileMetadataCache() throws Exception {
+  public void testWriteProfileCommitSizeCache() throws Exception {
     WriteProfile writeProfile = new WriteProfile(writeConfig, context);
-    assertTrue(writeProfile.getMetadataCache().isEmpty(), "Empty table should no have any instant metadata");
+    assertTrue(writeProfile.getCachedCommitInstants().isEmpty(), "Empty table should no have any instant metadata");
 
     // write 3 instants of data
     for (int i = 0; i < 3; i++) {
@@ -405,11 +405,11 @@ public class TestBucketAssigner {
     // the record profile triggers the metadata loading
     writeProfile.reload(1);
     assertThat("Metadata cache should have same number entries as timeline instants",
-        writeProfile.getMetadataCache().size(), is(3));
+        writeProfile.getCachedCommitInstants().size(), is(3));
 
     writeProfile.getSmallFiles("par1");
     assertThat("The metadata should be reused",
-        writeProfile.getMetadataCache().size(), is(3));
+        writeProfile.getCachedCommitInstants().size(), is(3));
   }
 
   @Test
@@ -437,8 +437,9 @@ public class TestBucketAssigner {
     writeConfig = FlinkWriteClients.getHoodieClientConfig(conf);
     WriteProfile writeProfile = new WriteProfile(writeConfig, context);
     String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    assertTrue(writeProfile.getCachedCommitInstants().contains(latestInstant));
+    HoodieTimeline timeline = writeProfile.getMetaClient().getCommitTimeline().filterCompletedInstants();
+    HoodieCommitMetadata commitMetadata = timeline.readCommitMetadata(timeline.lastInstant().get());
     long expectedAvgSize = (long) Math.ceil(
         1.0 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
@@ -488,8 +489,9 @@ public class TestBucketAssigner {
 
     DeltaWriteProfile writeProfile = new DeltaWriteProfile(morWriteConfig, morContext);
     String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    assertTrue(writeProfile.getCachedCommitInstants().contains(latestInstant));
+    HoodieTimeline timeline = writeProfile.getMetaClient().getCommitTimeline().filterCompletedInstants();
+    HoodieCommitMetadata commitMetadata = timeline.readCommitMetadata(timeline.lastInstant().get());
     long expectedAvgSize = (long) Math.ceil(
         0.5 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
@@ -520,8 +522,9 @@ public class TestBucketAssigner {
 
     DeltaWriteProfile writeProfile = new DeltaWriteProfile(morWriteConfig, morContext);
     String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    assertTrue(writeProfile.getCachedCommitInstants().contains(latestInstant));
+    HoodieTimeline timeline = writeProfile.getMetaClient().getCommitTimeline().filterCompletedInstants();
+    HoodieCommitMetadata commitMetadata = timeline.readCommitMetadata(timeline.lastInstant().get());
     long expectedAvgSize = (long) Math.ceil(
         1.0 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
@@ -551,8 +554,9 @@ public class TestBucketAssigner {
 
     DeltaWriteProfile writeProfile = new DeltaWriteProfile(morWriteConfig, morContext);
     String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    assertTrue(writeProfile.getCachedCommitInstants().contains(latestInstant));
+    HoodieTimeline timeline = writeProfile.getMetaClient().getCommitTimeline().filterCompletedInstants();
+    HoodieCommitMetadata commitMetadata = timeline.readCommitMetadata(timeline.lastInstant().get());
     long expectedAvgSize = (long) Math.ceil(
         1.0 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
