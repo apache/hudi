@@ -261,14 +261,17 @@ case class HoodieFileIndex(spark: SparkSession,
   def filterFileSlices(dataFilters: Seq[Expression], partitionFilters: Seq[Expression],
                        isPartitionPruneOnly: Boolean = false)
   : Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])] = {
+    // NOTE: Index stats are byte-ordered and index keys are the values' bytes, so a filter over a string of a
+    //       non-binary collation can not use any index. Spark still applies it to the rows read
+    val indexableDataFilters = dataFilters.filterNot(hasNonBinaryCollation)
 
     val (isPruned, prunedPartitionsAndFileSlices) =
-      prunePartitionsAndGetFileSlices(dataFilters, partitionFilters)
+      prunePartitionsAndGetFileSlices(indexableDataFilters, partitionFilters)
     hasPushedDownPartitionPredicates = true
 
     // Skip data skipping when: no file slices, no data filters, or partition-prune-only mode
     // (planning phase — data skipping runs later during execution).
-    if (prunedPartitionsAndFileSlices.isEmpty || dataFilters.isEmpty || isPartitionPruneOnly) {
+    if (prunedPartitionsAndFileSlices.isEmpty || indexableDataFilters.isEmpty || isPartitionPruneOnly) {
       prunedPartitionsAndFileSlices
     } else {
       // Look up candidate files names in the col-stats or record level index, if all of the following conditions are true
@@ -277,7 +280,7 @@ case class HoodieFileIndex(spark: SparkSession,
       //    - Record-level Index is present
       //    - List of predicates (filters) is present
       val candidateFilesNamesOpt: Option[Set[String]] =
-        lookupCandidateFilesInMetadataTable(dataFilters, prunedPartitionsAndFileSlices, isPruned) match {
+        lookupCandidateFilesInMetadataTable(indexableDataFilters, prunedPartitionsAndFileSlices, isPruned) match {
         case Success(opt) => opt
         case Failure(e) =>
           logError("Failed to lookup candidate files in File Index", e)
@@ -737,7 +740,7 @@ object HoodieFileIndex extends Logging {
               case Literal(value, dataType) if dataType.isInstanceOf[StringType] =>
                 try {
                   val converted = outDateFormat.format(inDateFormat.parse(value.toString))
-                  Literal(UTF8String.fromString(converted), StringType)
+                  Literal(UTF8String.fromString(converted), dataType)
                 } catch {
                   case _: java.text.ParseException =>
                     try {
@@ -745,7 +748,7 @@ object HoodieFileIndex extends Logging {
                     } catch {
                       case e: Exception => throw new HoodieException("Partition filter for TimestampKeyGenerator cannot be converted to format " + outDateFormat.toString, e)
                     }
-                    Literal(UTF8String.fromString(value.toString), StringType)
+                    Literal(UTF8String.fromString(value.toString), dataType)
                 }
             }
           }
