@@ -19,6 +19,7 @@
 package org.apache.hudi.source.split;
 
 import org.apache.hudi.common.table.log.InstantRange;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 
 import lombok.EqualsAndHashCode;
@@ -68,6 +69,12 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
   // for streaming reader to record the consumed offset,
   // which is the start of next round reading.
   private long consumed = NUM_NO_CONSUMPTION;
+
+  // Attached by the reader for this attempt and omitted from split checkpoints.
+  @Setter
+  @Nullable
+  @ToString.Exclude
+  private transient TableState readerTableState;
 
   // for failure recovering
   private int fileOffset;

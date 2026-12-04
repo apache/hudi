@@ -18,10 +18,19 @@
 
 package org.apache.hudi.source;
 
+import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.table.read.CommittedInstants;
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.util.StreamerUtil;
 
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -58,6 +67,8 @@ public class HoodieScanContext implements Serializable {
   private final boolean skipInsertOverwrite;
   // cdc enabled
   private final boolean cdcEnabled;
+  // Whether the reader has a nonempty internal query schema and will resolve file/log schema versions.
+  private final boolean resolvesSchemaVersions;
   // is streaming mode
   private final boolean isStreaming;
   // Partition pruner
@@ -70,6 +81,23 @@ public class HoodieScanContext implements Serializable {
 
   public Duration getScanInterval() {
     return Duration.ofSeconds(conf.get(FlinkOptions.READ_STREAMING_CHECK_INTERVAL));
+  }
+
+  /** A restored reader may own splits even when discovery has no new work or the enumerator's pool is empty. */
+  public TableState loadCurrentReaderTableState() {
+    return captureReaderTableState(StreamerUtil.createMetaClient(path.toString(), HadoopConfigurations.getHadoopConf(conf)));
+  }
+
+  public TableState captureReaderTableState(HoodieTableMetaClient metaClient) {
+    // A refresh can serve earlier pending or restored log splits as well as the batch just discovered.
+    boolean needsCommittedInstants = metaClient.getTableConfig().getTableVersion().lesserThan(HoodieTableVersion.EIGHT)
+        && (metaClient.getTableType() == HoodieTableType.MERGE_ON_READ || cdcEnabled);
+    // Commit visibility is independent of the incremental range and skip filters on the splits.
+    Option<CommittedInstants> committed = needsCommittedInstants
+        ? Option.of(CommittedInstants.fromCommitsTimeline(metaClient.getCommitsTimeline())) : Option.empty();
+    Option<String> schemaHistory = resolvesSchemaVersions
+        ? Option.of(new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr()) : Option.empty();
+    return TableState.of(metaClient.getBasePath(), metaClient.getTableConfig(), committed, schemaHistory);
   }
 
 }

@@ -18,6 +18,8 @@
 
 package org.apache.hudi.source.reader;
 
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.HoodieScanContext;
@@ -26,6 +28,8 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
 import org.apache.hudi.source.split.HoodieSourceSplitSerializer;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
+import org.apache.hudi.storage.StoragePath;
 
 import org.apache.flink.api.common.eventtime.TimestampAssigner;
 import org.apache.flink.api.common.eventtime.Watermark;
@@ -34,7 +38,6 @@ import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceOutput;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.configuration.Configuration;
-import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.core.io.InputStatus;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.junit.jupiter.api.Test;
@@ -57,6 +60,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -69,18 +73,12 @@ public class TestHoodieSourceReader {
       .<String>forBoundedOutOfOrderness(Duration.ofMillis(10))
       .withTimestampAssigner((record, ts) -> Long.parseLong(record.substring(record.indexOf('@') + 1)));
 
+  private final FlinkStreamReadMetrics metrics = Mockito.mock(FlinkStreamReadMetrics.class);
+  private final SourceReaderContext context = createContext();
+
   @Test
-  @SuppressWarnings("unchecked")
   public void testMetricsFinishSplitsOnceTheirRecordsAreEmitted() throws Exception {
-    FlinkStreamReadMetrics metrics = Mockito.mock(FlinkStreamReadMetrics.class);
-    SourceReaderContext context = createContext();
-    HoodieSourceReader<String> reader = new HoodieSourceReader<>(
-        metrics,
-        Mockito.mock(RecordEmitter.class),
-        createScanContext(),
-        context,
-        () -> Mockito.mock(SplitReaderFunction.class),
-        null);
+    HoodieSourceReader<String> reader = createReader();
     HoodieSourceSplit split1 = createSplit(1);
     HoodieSourceSplit split2 = createSplit(2);
     Map<String, HoodieSourceSplit> finishedSplits = new LinkedHashMap<>();
@@ -126,6 +124,7 @@ public class TestHoodieSourceReader {
       reader.addSplits(restored);
       reader.start();
     }
+    reader.handleSourceEvents(tableStateEvent("/table"));
     reader.addSplits(Collections.singletonList(commit2));
     reader.addSplits(Collections.singletonList(commit3));
     reader.addSplits(Collections.singletonList(commit10));
@@ -143,6 +142,23 @@ public class TestHoodieSourceReader {
     assertEquals(Collections.emptyList(), output.splitWatermarks, "No watermark may go through a split output");
   }
 
+  @Test
+  void testLaterAssignmentReleasesWatermarkAfterWaitingForSnapshot() throws Exception {
+    Map<String, List<String>> records = new HashMap<>();
+    HoodieSourceSplit first = createCommitSplit(1, records, "a@100");
+    HoodieSourceSplit second = createCommitSplit(2, records, "b@200");
+    try (HoodieSourceReader<String> reader = createWatermarkReader(records)) {
+      reader.addSplits(Collections.singletonList(first));
+      reader.start();
+      reader.addSplits(Collections.singletonList(second));
+      reader.notifyNoMoreSplits();
+      reader.handleSourceEvents(tableStateEvent("/table"));
+      RecordingReaderOutput output = new RecordingReaderOutput();
+      pollUntilEndOfInput(reader, output);
+      assertEquals(Arrays.asList("a@100 ts=100", "watermark=89", "b@200 ts=200"), output.events);
+    }
+  }
+
   /**
    * Gives {@code splits} to a reader, checkpoints it before it reads them, and returns the splits
    * of the checkpoint after a round trip through the split serializer, by split number.
@@ -150,6 +166,7 @@ public class TestHoodieSourceReader {
   private static List<HoodieSourceSplit> checkpointAndRestore(
       Map<String, List<String>> records, HoodieSourceSplit... splits) throws Exception {
     HoodieSourceReader<String> reader = createWatermarkReader(records);
+    reader.handleSourceEvents(tableStateEvent("/table"));
     reader.addSplits(Arrays.asList(splits));
     List<HoodieSourceSplit> state = new ArrayList<>(reader.snapshotState(1L));
     reader.close();
@@ -194,6 +211,37 @@ public class TestHoodieSourceReader {
         .conf(new Configuration())
         .limit(RecordLimiter.NO_LIMIT)
         .build();
+  }
+
+  @Test
+  void restoredSplitsWaitForStateAndLaterPushesOnlyAffectNewAssignments() throws Exception {
+    try (HoodieSourceReader<String> reader = createReader()) {
+      HoodieSourceSplit restored = createSplit(1);
+      reader.addSplits(Collections.singletonList(restored));
+      reader.start();
+      assertEquals(0, reader.getNumberOfCurrentlyAssignedSplits());
+      assertEquals(Collections.singletonList(restored), reader.snapshotState(1));
+      Mockito.verify(context, Mockito.never()).sendSourceEventToCoordinator(Mockito.any());
+
+      reader.handleSourceEvents(tableStateEvent("/first"));
+      HoodieSourceSplit next = createSplit(2);
+      reader.addSplits(Collections.singletonList(next));
+      assertSame(restored.getReaderTableState(), next.getReaderTableState());
+      reader.handleSourceEvents(tableStateEvent("/second"));
+      HoodieSourceSplit refreshed = createSplit(3);
+      reader.addSplits(Collections.singletonList(refreshed));
+      assertEquals(new StoragePath("/first"), restored.getReaderTableState().getBasePath());
+      assertEquals(new StoragePath("/second"), refreshed.getReaderTableState().getBasePath());
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private HoodieSourceReader<String> createReader() {
+    return new HoodieSourceReader<>(metrics, new HoodieRecordEmitter<>(), createScanContext(), context, () -> Mockito.mock(SplitReaderFunction.class), null);
+  }
+
+  private static TableStateEvent tableStateEvent(String path) {
+    return new TableStateEvent(TableState.of(new StoragePath(path), new HoodieTableConfig(), Option.empty(), Option.empty()));
   }
 
   private static HoodieSourceSplit createSplit(int splitNum) {

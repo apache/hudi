@@ -18,11 +18,14 @@
 
 package org.apache.hudi.source.enumerator;
 
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
+import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSplitProvider;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.connector.source.ReaderInfo;
@@ -34,12 +37,16 @@ import org.apache.flink.api.connector.source.SupportsHandleExecutionAttemptSourc
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -63,10 +70,18 @@ abstract class AbstractHoodieSplitEnumerator
   // Completable future for signal of new split readiness
   private final AtomicReference<CompletableFuture<Void>> availableFuture;
 
+  protected final HoodieScanContext scanContext;
+  private final boolean restored;
+  // A key means this subtask was sent state; its set tracks which attempts have the current version.
+  private final Map<Integer, Set<Integer>> attemptsWithTableState = new HashMap<>();
+  private TableStateEvent currentTableState;
+
   AbstractHoodieSplitEnumerator(
       String tableName,
       SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext,
-      HoodieSplitProvider splitProvider) {
+      HoodieSplitProvider splitProvider, @Nullable HoodieScanContext scanContext, boolean restored) {
+    this.scanContext = scanContext;
+    this.restored = restored;
     this.tableName = tableName;
     this.enumeratorContext = enumeratorContext;
     // Use LinkedHashMap to make sure split request are handled in request order
@@ -82,6 +97,21 @@ abstract class AbstractHoodieSplitEnumerator
     } else {
       // Some test or runtime contexts can omit the metrics group.
       enumeratorMetrics = null;
+    }
+  }
+
+  public void addDiscoveredSplits(Collection<HoodieSourceSplit> splits, @Nullable TableState state) {
+    if (state != null) {
+      updateTableState(state);
+    }
+    splitProvider.onDiscoveredSplits(splits);
+  }
+
+  private void updateTableState(TableState state) {
+    TableStateEvent event = new TableStateEvent(state);
+    if (!event.equals(currentTableState)) {
+      currentTableState = event;
+      attemptsWithTableState.values().forEach(Set::clear);
     }
   }
 
@@ -142,6 +172,14 @@ abstract class AbstractHoodieSplitEnumerator
   public void addReader(int subtaskId) {
     // A reader that replaces a failed attempt must request its own split.
     readersAwaitingSplit.remove(subtaskId);
+    boolean replacement = attemptsWithTableState.remove(subtaskId) != null;
+    if (restored || replacement) {
+      // Flink may have restored splits directly to this reader. There may be no new assignment to trigger a push.
+      if ((replacement || currentTableState == null) && scanContext != null) {
+        updateTableState(scanContext.loadCurrentReaderTableState());
+      }
+      sendTableStateToReaders(subtaskId);
+    }
     log.info("Add reader for subtask {}", subtaskId);
   }
 
@@ -157,6 +195,10 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public void handleSourceEvent(int subTaskId, int attemptNumber, SourceEvent sourceEvent) {
+    // Flink can replay cached assignments to a speculative attempt without invoking addReader or assignSplit.
+    if (sourceEvent instanceof SplitRequestEvent && attemptsWithTableState.containsKey(subTaskId)) {
+      sendTableState(subTaskId, attemptNumber);
+    }
     handleSourceEvent(subTaskId, sourceEvent);
   }
 
@@ -212,7 +254,21 @@ abstract class AbstractHoodieSplitEnumerator
 
   private void assignSplit(int subtaskId, HoodieSourceSplit split) {
     log.info("Assign split to subtask {}: {}", subtaskId, split);
+    sendTableStateToReaders(subtaskId);
     enumeratorContext.assignSplit(split, subtaskId);
+  }
+
+  private void sendTableStateToReaders(int subtaskId) {
+    if (currentTableState != null) {
+      // Flink delivers each assignment to all registered attempts of this subtask.
+      enumeratorContext.registeredReadersOfAttempts().get(subtaskId).keySet().forEach(attempt -> sendTableState(subtaskId, attempt));
+    }
+  }
+
+  private void sendTableState(int subtaskId, int attemptNumber) {
+    if (currentTableState != null && attemptsWithTableState.computeIfAbsent(subtaskId, key -> new HashSet<>()).add(attemptNumber)) {
+      enumeratorContext.sendEventToSourceReader(subtaskId, attemptNumber, currentTableState);
+    }
   }
 
   /** Returns true if this call subscribed to the provider. */

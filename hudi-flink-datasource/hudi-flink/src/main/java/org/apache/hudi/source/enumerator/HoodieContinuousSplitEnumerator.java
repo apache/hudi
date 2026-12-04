@@ -48,7 +48,6 @@ import java.util.stream.Collectors;
 public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerator {
   private final SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext;
   private final HoodieContinuousSplitDiscover splitDiscover;
-  private final HoodieScanContext scanContext;
 
   /**
    * Instant for the last enumerated commit. Next incremental enumeration should be based off
@@ -75,10 +74,11 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       HoodieContinuousSplitDiscover splitDiscover,
       HoodieScanContext scanContext,
       Option<HoodieSplitEnumeratorState> enumStateOpt) {
-    super(tableName, enumeratorContext, splitProvider);
+    // A checkpoint taken before the table exists has no discovery position or splits to resume.
+    super(tableName, enumeratorContext, splitProvider, scanContext, enumStateOpt.map(state ->
+        state.getLastEnumeratedInstantOffset().isPresent() || !state.getPendingSplitStates().isEmpty()).orElse(false));
     this.enumeratorContext = enumeratorContext;
     this.splitDiscover = splitDiscover;
-    this.scanContext = scanContext;
     this.position = new AtomicReference<>();
 
     if (enumStateOpt.isPresent()) {
@@ -198,7 +198,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       }
       HoodieContinuousSplitBatch batch = result.batch;
       if (!batch.getSplits().isEmpty()) {
-        splitProvider.onDiscoveredSplits(batch.getSplits());
+        addDiscoveredSplits(batch.getSplits(), batch.getReaderTableState());
         if (enumeratorMetrics != null) {
           position.get().getIssuedInstant().ifPresent(enumeratorMetrics::setIssuedInstant);
         }
