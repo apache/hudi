@@ -833,6 +833,61 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
     }
   }
 
+  @Test
+  def testNonBinaryCollationDetection(): Unit = {
+    assertFalse(sparkAdapter.hasNonBinaryCollation(StringType))
+    assertFalse(sparkAdapter.hasNonBinaryCollation(IntegerType))
+    if (HoodieSparkUtils.gteqSpark4_0) {
+      assertFalse(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("STRING COLLATE UTF8_BINARY")))
+      assertTrue(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("STRING COLLATE UTF8_LCASE")))
+      assertTrue(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("ARRAY<STRING COLLATE UNICODE>")))
+      assertTrue(sparkAdapter.hasNonBinaryCollation(DataType.fromDDL("MAP<STRING, STRUCT<f: STRING COLLATE UTF8_LCASE>>")))
+    }
+  }
+
+  /**
+   * Index stats are byte-ordered, so a filter on a string of a non-binary collation must not prune with them:
+   * under UTF8_LCASE, `str = 'k0001'` also matches 'K0001', which byte-ordered bounds do not account for
+   */
+  @Test
+  def testDataSkippingIgnoresFiltersOnNonBinaryCollations(): Unit = {
+    val _spark = spark
+    import _spark.implicits._
+    val inputDF = (1 to 1000).map(i => (i, f"k$i%04d")).toDF("id", "str")
+
+    spark.sqlContext.setConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Strict.value)
+    inputDF.repartitionByRange(4, $"id")
+      .write
+      .format("hudi")
+      .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test")
+      .option(RECORDKEY_FIELD.key, "id")
+      .option(HoodieTableConfig.ORDERING_FIELDS.key(), "id")
+      .option(HoodieMetadataConfig.ENABLE.key, "true")
+      .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key, "true")
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.BULK_INSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val fileIndex = HoodieFileIndex(spark, metaClient, Option.empty, Map(
+      "path" -> basePath,
+      QUERY_TYPE.key -> QUERY_TYPE_SNAPSHOT_OPT_VAL,
+      HoodieMetadataConfig.ENABLE.key -> "true",
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "true",
+      DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true"), NoopCache)
+    def candidateFiles(dataType: DataType): Int = {
+      val filter = EqualTo(AttributeReference("str", dataType)(), Literal.create(UTF8String.fromString("k0001"), dataType))
+      fileIndex.filterFileSlices(Seq(filter), Seq.empty).map(_._2.size).sum
+    }
+
+    val allFiles = fileIndex.filterFileSlices(Seq.empty, Seq.empty).map(_._2.size).sum
+    assertTrue(allFiles > 1, s"expected several files, got $allFiles")
+    assertEquals(1, candidateFiles(StringType))
+    if (HoodieSparkUtils.gteqSpark4_0) {
+      assertEquals(allFiles, candidateFiles(DataType.fromDDL("STRING COLLATE UTF8_LCASE")))
+    }
+  }
+
   /**
    * Data skipping on column and partition stats must keep exactly the partitions and file
    * groups holding a matching row. An index read in memory must be evaluated on the driver without launching

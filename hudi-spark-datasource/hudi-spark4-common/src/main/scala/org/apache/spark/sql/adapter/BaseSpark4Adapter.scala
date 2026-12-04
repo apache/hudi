@@ -53,7 +53,7 @@ import org.apache.spark.sql.execution.datasources.parquet.{HoodieFormatTrait, Pa
 import org.apache.spark.sql.hudi.SparkAdapter
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, Filter}
-import org.apache.spark.sql.types.{BinaryType, DataType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.types.variant.Variant
@@ -442,5 +442,13 @@ abstract class BaseSpark4Adapter extends SparkAdapter with Logging {
     val violation = QueryExecutionErrors.mergeCardinalityViolationError()
     violation.addSuppressed(multipleMatches)
     violation
+  }
+
+  override def hasNonBinaryCollation(dataType: DataType): Boolean = dataType match {
+    case s: StringType => !(s.supportsBinaryEquality && s.supportsBinaryOrdering)
+    case ArrayType(elementType, _) => hasNonBinaryCollation(elementType)
+    case MapType(keyType, valueType, _) => hasNonBinaryCollation(keyType) || hasNonBinaryCollation(valueType)
+    case StructType(fields) => fields.exists(f => hasNonBinaryCollation(f.dataType))
+    case _ => false
   }
 }
