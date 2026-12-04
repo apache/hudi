@@ -18,6 +18,7 @@
 
 package org.apache.hudi.metadata.stats;
 
+import org.apache.hudi.avro.model.DoubleWrapper;
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
@@ -95,5 +96,38 @@ public class TestHoodieColumnRangeMetadata {
         .map(record -> ((HoodieMetadataPayload) record.getData()).getColumnStatMetadata().get())
         .findFirst().get();
     assertNull(partitionStats.getNullCount());
+  }
+
+  @Test
+  public void testColumnStatsRecordWithNullBoundsForNonNullValues() {
+    // No min / max while some values are not null, for ex for INT96: the values are unknown
+    for (HoodieMetadataColumnStats stats : Arrays.asList(columnStats(null, null, 2L, 5L), columnStats(null, null, 0L, 5L))) {
+      assertTrue(HoodieColumnRangeMetadata.hasUnknownValues(stats));
+      HoodieColumnRangeMetadata<Comparable> range = HoodieColumnRangeMetadata.fromColumnStats(stats);
+      assertFalse(range.hasStats());
+      assertNull(range.getMinValue());
+      assertEquals(5L, range.getValueCount());
+    }
+    // Every value null, an empty file, bounded values, or a null count already unknown
+    assertFalse(HoodieColumnRangeMetadata.hasUnknownValues(columnStats(null, null, 5L, 5L)));
+    assertTrue(HoodieColumnRangeMetadata.fromColumnStats(columnStats(null, null, 5L, 5L)).hasStats());
+    assertFalse(HoodieColumnRangeMetadata.hasUnknownValues(columnStats(null, null, 0L, 0L)));
+    assertFalse(HoodieColumnRangeMetadata.hasUnknownValues(columnStats(1.0, 2.0, 2L, 5L)));
+    assertTrue(HoodieColumnRangeMetadata.fromColumnStats(columnStats(1.0, 2.0, 2L, 5L)).hasStats());
+    assertFalse(HoodieColumnRangeMetadata.hasUnknownValues(columnStats(null, null, null, 5L)));
+  }
+
+  private static HoodieMetadataColumnStats columnStats(Double min, Double max, Long nullCount, Long valueCount) {
+    return HoodieMetadataColumnStats.newBuilder()
+        .setFileName("f.parquet")
+        .setColumnName(COL)
+        .setMinValue(min == null ? null : DoubleWrapper.newBuilder().setValue(min).build())
+        .setMaxValue(max == null ? null : DoubleWrapper.newBuilder().setValue(max).build())
+        .setNullCount(nullCount)
+        .setValueCount(valueCount)
+        .setTotalSize(1L)
+        .setTotalUncompressedSize(2L)
+        .setIsDeleted(false)
+        .build();
   }
 }

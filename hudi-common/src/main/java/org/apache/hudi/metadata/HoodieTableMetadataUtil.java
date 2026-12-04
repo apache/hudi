@@ -2343,9 +2343,10 @@ public class HoodieTableMetadataUtil {
     ValueMetadata prevValueMetadata = getValueMetadata(prevColumnStats.getValueType());
     ValueMetadata newValueMetadata = getValueMetadata(newColumnStats.getValueType());
 
-    // A null null count marks missing statistics (see HoodieColumnRangeMetadata#hasStats): the values
-    // of that side are unknown, so are those of the merged stats
-    boolean hasStats = prevColumnStats.getNullCount() != null && newColumnStats.getNullCount() != null;
+    // A null null count, or no min / max for non-null values, marks missing statistics (see
+    // HoodieColumnRangeMetadata#hasStats): the values of that side are unknown, so are those of the merged stats
+    boolean hasStats = prevColumnStats.getNullCount() != null && newColumnStats.getNullCount() != null
+        && !HoodieColumnRangeMetadata.hasUnknownValues(prevColumnStats) && !HoodieColumnRangeMetadata.hasUnknownValues(newColumnStats);
 
     Comparable minValue = !hasStats ? null : newValueMetadata.standardizeJavaTypeAndPromote(
         (Comparable) Stream.of((Comparable) prevValueMetadata.unwrapValue(prevColumnStats.getMinValue()),

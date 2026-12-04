@@ -859,6 +859,31 @@ class TestHoodieTableMetadataUtil {
     }
   }
 
+  @Test
+  void testMergeColumnStatsRecordsWithNullBoundsForNonNullValues() {
+    Map<String, HoodieSchema> columns = Collections.singletonMap("name", HoodieSchema.create(HoodieSchemaType.STRING));
+    HoodieMetadataColumnStats bounded = partitionStatsRecord(partitionStatsRange("p1", "name", "bob", 0, columns));
+    HoodieMetadataColumnStats withoutStats = partitionStatsRecord(HoodieColumnRangeMetadata.createWithoutStats("p1", "name", 2, 1, 1,
+        org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata(columns.get("name"), HoodieIndexVersion.V1)));
+    // No min / max while some values are not null, as older writers stored for ex for INT96: the values are unknown
+    HoodieMetadataColumnStats nullBounds = HoodieMetadataColumnStats.newBuilder(withoutStats).setNullCount(1L).build();
+    for (HoodieMetadataColumnStats merged : Arrays.asList(
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(bounded, nullBounds),
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(nullBounds, bounded))) {
+      assertNull(merged.getNullCount());
+      assertNull(merged.getMinValue());
+      assertNull(merged.getMaxValue());
+      assertEquals(3L, merged.getValueCount());
+    }
+
+    // Every value null: the bounds of the other side hold
+    HoodieMetadataColumnStats allNull = HoodieMetadataColumnStats.newBuilder(withoutStats).setNullCount(2L).build();
+    HoodieMetadataColumnStats merged = HoodieTableMetadataUtil.mergeColumnStatsRecords(bounded, allNull);
+    assertEquals(2L, merged.getNullCount());
+    assertEquals(bounded.getMinValue(), merged.getMinValue());
+    assertEquals(bounded.getMaxValue(), merged.getMaxValue());
+  }
+
   // Not a tight bound, so that merging combines it with the previous record
   private static HoodieMetadataColumnStats partitionStatsRecord(HoodieColumnRangeMetadata<Comparable> range) {
     return HoodieMetadataPayload.createPartitionStatsRecords("p1", Collections.singletonList(range), false, false, Option.empty())

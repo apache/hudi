@@ -112,20 +112,40 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
   }
 
   /**
-   * Converts instance of {@link HoodieMetadataColumnStats} to {@link HoodieColumnRangeMetadata}
+   * Converts instance of {@link HoodieMetadataColumnStats} to {@link HoodieColumnRangeMetadata}. Statistics with a
+   * null null count, or with {@link #hasUnknownValues unknown values}, give a range without statistics.
    */
   public static HoodieColumnRangeMetadata<Comparable> fromColumnStats(HoodieMetadataColumnStats columnStats) {
     ValueMetadata valueMetadata = ValueMetadata.getValueMetadata(columnStats.getValueType());
+    boolean hasStats = columnStats.getNullCount() != null && !hasUnknownValues(columnStats);
     return HoodieColumnRangeMetadata.<Comparable>create(
         columnStats.getFileName(),
         columnStats.getColumnName(),
         valueMetadata.unwrapValue(columnStats.getMinValue()),
         valueMetadata.unwrapValue(columnStats.getMaxValue()),
-        columnStats.getNullCount() == null ? UNKNOWN_NULL_COUNT : columnStats.getNullCount(),
+        hasStats ? columnStats.getNullCount() : UNKNOWN_NULL_COUNT,
         columnStats.getValueCount(),
         columnStats.getTotalSize(),
         columnStats.getTotalUncompressedSize(),
         valueMetadata);
+  }
+
+  /**
+   * Whether a column stats record holds no min / max while some values are not null. Writers stored such records
+   * for column chunks Parquet gives no min / max for, for ex INT96 and other types without a column order, or
+   * legacy binary statistics Parquet drops as corrupt. The values are then unknown, the same as for a record with a
+   * null null count, whatever the null count says.
+   */
+  public static boolean hasUnknownValues(HoodieMetadataColumnStats columnStats) {
+    return columnStats.getMinValue() == null && columnStats.getMaxValue() == null
+        && hasUnknownValues(columnStats.getNullCount(), columnStats.getValueCount());
+  }
+
+  /**
+   * Same as {@link #hasUnknownValues(HoodieMetadataColumnStats)} for a record without min / max.
+   */
+  public static boolean hasUnknownValues(@Nullable Long nullCount, @Nullable Long valueCount) {
+    return nullCount != null && valueCount != null && nullCount >= 0 && nullCount < valueCount;
   }
 
   @SuppressWarnings("rawtype")
