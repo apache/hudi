@@ -251,7 +251,8 @@ public class HudiColumnStatsIndexSupport
 
     static Domain getDomainFromColumnStats(String colName, Type type, HoodieMetadataColumnStats statistics)
     {
-        if (statistics == null) {
+        // A null null count marks a column the file holds no statistics for
+        if (statistics == null || statistics.getNullCount() == null || statistics.getValueCount() == null) {
             return Domain.all(type);
         }
         boolean hasNullValue = statistics.getNullCount() != 0L;

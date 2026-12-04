@@ -65,7 +65,8 @@ public class TableMetadataReader
                             long totalUncompressedSize = 0L;
                             for (HoodieMetadataColumnStats stats : e.getValue()) {
                                 valueCount += stats.getValueCount();
-                                nullCount += stats.getNullCount();
+                                // A null null count marks a column the file holds no statistics for
+                                nullCount += stats.getNullCount() == null ? 0L : stats.getNullCount();
                                 totalSize += stats.getTotalSize();
                                 totalUncompressedSize += stats.getTotalUncompressedSize();
                             }
