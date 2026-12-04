@@ -37,6 +37,10 @@ import org.apache.spark.sql.types.{IntegerType, StringType}
 import org.junit.jupiter.api.{BeforeAll, Tag}
 import org.junit.jupiter.api.Assertions.{assertFalse, assertTrue}
 
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+
 import scala.collection.JavaConverters._
 
 @Tag("functional")
@@ -685,6 +689,61 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
       assertTrue(filesCountWithNoSkipping == latestDataFilesCount)
     } finally {
       fileIndex.close()
+    }
+  }
+
+  test("Test partition stats pruning failure falls back to listing all partitions") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+      spark.sql(
+        s"""
+           | create table $tableName (
+           |    ts BIGINT,
+           |    uuid STRING,
+           |    rider STRING,
+           |    state STRING
+           |) using hudi
+           | options(
+           |    type = 'cow',
+           |    primaryKey ='uuid',
+           |    orderingFields = 'ts',
+           |    hoodie.metadata.index.partition.stats.enable = 'true',
+           |    hoodie.metadata.index.column.stats.enable = 'true',
+           |    hoodie.metadata.index.column.stats.column.list = 'rider'
+           |)
+           |PARTITIONED BY (state)
+           |location '$tablePath'
+       """.stripMargin
+      )
+      spark.sql(s"INSERT INTO $tableName VALUES (1, 'u1', 'rider-A', 'california'), (2, 'u2', 'rider-E', 'texas')")
+      val metaClient = HoodieTableMetaClient.builder()
+        .setBasePath(tablePath)
+        .setConf(HoodieTestUtils.getDefaultStorageConf)
+        .build()
+      assertTrue(metaClient.getTableConfig.getMetadataPartitions.contains(PARTITION_STATS.getPartitionPath))
+
+      // Corrupt the partition stats index so that reading it fails
+      val partitionStatsDir = new File(s"$tablePath/.hoodie/metadata/${PARTITION_STATS.getPartitionPath}")
+      val indexFiles = partitionStatsDir.listFiles().filter(f => f.isFile && !f.getName.startsWith("."))
+      assertTrue(indexFiles.nonEmpty)
+      indexFiles.foreach(f => Files.write(f.toPath, "not an index file".getBytes(StandardCharsets.UTF_8)))
+
+      val query = s"select uuid, rider, state from $tableName where rider > 'rider-D'"
+      withSQLConf(
+        "hoodie.metadata.enable" -> "true",
+        "hoodie.enable.data.skipping" -> "true",
+        "hoodie.fileIndex.dataSkippingFailureMode" -> "fallback"
+      ) {
+        checkAnswer(query)(Seq("u2", "rider-E", "texas"))
+      }
+      withSQLConf(
+        "hoodie.metadata.enable" -> "true",
+        "hoodie.enable.data.skipping" -> "true",
+        "hoodie.fileIndex.dataSkippingFailureMode" -> "strict"
+      ) {
+        assertThrows[Exception](spark.sql(query).collect())
+      }
     }
   }
 

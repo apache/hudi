@@ -354,7 +354,9 @@ case class HoodieFileIndex(spark: SparkSession,
         }
       } else if (isPartitionedTable && isDataSkippingEnabled && partitionStatsIndexSupport.supportsQueryType(options)) {
         // Both PARTITION_STATS and the expression index fallback use latest-snapshot partition statistics.
-        val prunedPartitionPaths = partitionStatsIndexSupport.prunePartitions(this, dataFilters)
+        val prunedPartitionPaths = pruneWithFailureMode("partition stats") {
+          partitionStatsIndexSupport.prunePartitions(this, dataFilters)
+        }
         if (prunedPartitionPaths.nonEmpty) {
           try {
             (true, prunedPartitionPaths.get.map(e => convertToPartitionPath(e)).toSeq)
@@ -366,7 +368,9 @@ case class HoodieFileIndex(spark: SparkSession,
         } else if (isExpressionIndexEnabled) {
           val expressionIndexSupport = getExpressionIndexSupport
           lazy val filterReferencedColumns = collectReferencedColumns(spark, dataFilters, schema)
-          val exprIndexPrunedPartitionsOpt = expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
+          val exprIndexPrunedPartitionsOpt = pruneWithFailureMode("expression index") {
+            expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
+          }
           if (exprIndexPrunedPartitionsOpt.nonEmpty) {
             (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
           } else {
@@ -388,6 +392,25 @@ case class HoodieFileIndex(spark: SparkSession,
     (prunedPartitionsTuple._1, getInputFileSlices(prunedPartitionsTuple._2: _*).asScala.map(
       { case (partition, fileSlices) =>
         (Option.apply(partition), fileSlices.asScala.map(f => f.withLogFiles(includeLogFiles)).toSeq) }).toSeq)
+  }
+
+  /**
+   * Applies [[DataSkippingFailureMode]] to partition pruning, as [[SparkBaseIndexSupport.computeCandidateIsStrict]]
+   * does to file pruning: on a failure, no pruning (all partitions are listed) in fallback mode, and the
+   * error in strict mode
+   */
+  private def pruneWithFailureMode(indexName: String)(prune: => Option[Set[String]]): Option[Set[String]] = {
+    try {
+      prune
+    } catch {
+      case NonFatal(e) =>
+        spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
+          case DataSkippingFailureMode.Fallback.value =>
+            logWarning(s"Failed to prune partitions with the $indexName index, listing all partitions", e)
+            Option.empty
+          case DataSkippingFailureMode.Strict.value => throw e
+        }
+    }
   }
 
   private def getExpressionIndexSupport: ExpressionIndexSupport = {
