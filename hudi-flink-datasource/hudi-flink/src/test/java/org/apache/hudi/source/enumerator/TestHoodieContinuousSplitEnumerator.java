@@ -253,6 +253,36 @@ public class TestHoodieContinuousSplitEnumerator {
   }
 
   @Test
+  public void testCopyReaderRegistryOnlyWhenWorkIsAvailable() {
+    List<Runnable> coordinatorCallbacks = new ArrayList<>();
+    context = Mockito.spy(new MockSplitEnumeratorContext() {
+      @Override
+      public void runInCoordinatorThread(Runnable runnable) {
+        coordinatorCallbacks.add(runnable);
+      }
+    });
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    for (int reader = 0; reader < 3; reader++) {
+      context.registerReader(new ReaderInfo(reader, "localhost"));
+      enumerator.handleSourceEvent(reader,
+          new SplitRequestEvent(Collections.emptyList(), Collections.emptyList(), "localhost"));
+    }
+    Mockito.verify(context, Mockito.never()).registeredReaders();
+    assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
+
+    context.unregisterReader(1);
+    splitProvider.onDiscoveredSplits(Collections.singletonList(split1));
+    assertEquals(1, coordinatorCallbacks.size());
+    coordinatorCallbacks.get(0).run();
+
+    Mockito.verify(context).registeredReaders();
+    assertEquals(Collections.singletonMap(0, Collections.singletonList(split1)), context.getAssignedSplits());
+    assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
+  }
+
+  @Test
   public void testAddSplitsBack() {
     enumerator = new HoodieContinuousSplitEnumerator(
             TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
