@@ -60,6 +60,7 @@ import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecordMerger;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
@@ -484,7 +485,7 @@ public final class HudiUtil
      * Returns {@code projection} extended with a handle for every {@code dataSchema} field it does not
      * already carry (matched case-insensitively), typed from the field's Avro schema via
      * {@link #toColumnHandle}. Projection handles keep their order and instances; missing fields are
-     * appended in schema order.
+     * appended in schema order. Fields that can only hold null are left out ({@link #isNullOnly}).
      */
     public static List<HiveColumnHandle> appendMissingSchemaColumns(HoodieSchema dataSchema, List<HiveColumnHandle> projection)
     {
@@ -494,11 +495,23 @@ public final class HudiUtil
 
         List<HiveColumnHandle> columns = new ArrayList<>(projection);
         for (HoodieSchemaField field : dataSchema.getFields()) {
-            if (existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
+            if (!isNullOnly(field) && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
                 columns.add(toColumnHandle(field));
             }
         }
         return columns;
+    }
+
+    /**
+     * Whether a field can only hold null: {@code "null"}, or a union of nothing but {@code "null"}. Such a field has no
+     * Trino type and no column: the Parquet writer does not write it and Hive sync does not register it. The file-group
+     * reader fills it with null, its only value, so readers leave it out rather than ask for a type it does not have.
+     */
+    public static boolean isNullOnly(HoodieSchemaField field)
+    {
+        HoodieSchema schema = field.schema();
+        return schema.isSchemaNull()
+                || (schema.getType() == HoodieSchemaType.UNION && schema.getTypes().stream().allMatch(HoodieSchema::isSchemaNull));
     }
 
     public static List<HiveColumnHandle> prependHudiMetaAndMergeRequiredColumns(HudiTableHandle tableHandle, List<HiveColumnHandle> dataColumns)
@@ -716,7 +729,7 @@ public final class HudiUtil
         List<HiveColumnHandle> columns = new ArrayList<>(projection);
         for (String name : requiredNames) {
             HoodieSchemaField field = schemaFields.get(name.toLowerCase(Locale.ROOT));
-            if (field != null && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
+            if (field != null && !isNullOnly(field) && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
                 columns.add(toColumnHandle(field));
             }
         }

@@ -76,7 +76,11 @@ public class NonProjectionCompatibleMergerHudiTablesInitializer
                 new Schema.Field("name", Schema.create(Schema.Type.STRING)),
                 new Schema.Field("value", Schema.create(Schema.Type.LONG)),
                 new Schema.Field(RANK_FIELD, Schema.create(Schema.Type.LONG)),
-                new Schema.Field(ORDERING_FIELD, Schema.create(Schema.Type.LONG)));
+                new Schema.Field(ORDERING_FIELD, Schema.create(Schema.Type.LONG)),
+                // Always null, as schema inference gives a column that is null in every row. Hive sync does not
+                // register it, so dataColumns() leaves it out; the full-schema read this table's merger forces must
+                // skip it instead of failing to type it
+                new Schema.Field("always_null", Schema.create(Schema.Type.NULL), null, Schema.Field.NULL_DEFAULT_VALUE));
         return Schema.createRecord(TABLE_NAME, null, null, false, new ArrayList<>(fields));
     }
 

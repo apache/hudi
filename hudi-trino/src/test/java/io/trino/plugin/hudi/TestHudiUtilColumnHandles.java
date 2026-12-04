@@ -156,6 +156,23 @@ class TestHudiUtilColumnHandles
     }
 
     @Test
+    public void testAppendMissingSchemaColumnsSkipsNullOnlyFields()
+    {
+        HoodieSchema dataSchema = HoodieSchema.fromAvroSchema(SchemaBuilder.record("rec").fields()
+                .requiredString("col_a")
+                .name("always_null").type().nullType().noDefault()
+                .name("null_union").type(Schema.createUnion(Schema.create(Schema.Type.NULL))).noDefault()
+                .optionalLong("col_b")
+                .endRecord());
+
+        // A field that can only hold null has no Trino type and no column in the files; it is left out, not typed.
+        // A nullable field is not null-only
+        assertThat(appendMissingSchemaColumns(dataSchema, List.of()))
+                .extracting(HiveColumnHandle::getName)
+                .containsExactly("col_a", "col_b");
+    }
+
+    @Test
     public void testAppendMissingSchemaColumnsMatchesCaseInsensitively()
     {
         HoodieSchema dataSchema = HoodieSchema.fromAvroSchema(SchemaBuilder.record("rec").fields()
