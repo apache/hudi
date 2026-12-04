@@ -56,6 +56,10 @@ class TestHudiColumnStatsIndexSupport
                 Arguments.of(null, null, null, 2L, Domain.all(VARCHAR)),
                 // Every value null: no bounds, the domain keeps every value
                 Arguments.of(null, null, 2L, 2L, Domain.create(ValueSet.all(VARCHAR), true)),
+                // No bounds for non-null values, for ex for a type without a column order: the values are unknown,
+                // whatever the null count says
+                Arguments.of(null, null, 0L, 2L, Domain.all(VARCHAR)),
+                Arguments.of(null, null, 1L, 2L, Domain.all(VARCHAR)),
                 Arguments.of("alice", "bob", 0L, 2L, ALICE_TO_BOB),
                 Arguments.of("alice", "bob", 1L, 3L, ALICE_TO_BOB.union(Domain.onlyNull(VARCHAR))));
     }
