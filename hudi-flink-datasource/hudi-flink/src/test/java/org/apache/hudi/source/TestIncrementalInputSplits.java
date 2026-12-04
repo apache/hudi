@@ -96,6 +96,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
@@ -908,14 +909,21 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
     Configuration conf = TestConfigurations.getDefaultConf(basePath);
     conf.set(FlinkOptions.READ_START_COMMIT, last.getCompletionTime());
 
+    // Return the same metadata instance so mutations during extraction remain visible to the caller.
+    String metadataBeforePlanning = replace.toJsonString();
+    HoodieActiveTimeline timeline = spy(metaClient.getActiveTimeline());
+    doReturn(replace).when(timeline).readReplaceCommitMetadata(last);
     HoodieStorage storage = spy(metaClient.getStorage());
     metaClient = spy(metaClient);
     doReturn(storage).when(metaClient).getStorage();
+    doReturn(timeline).when(metaClient).getActiveTimeline();
     IncrementalInputSplits planner = IncrementalInputSplits.builder()
         .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE)
         .partitionPruner(PartitionPruners.builder().candidatePartitions(candidates).build())
         .build();
     IncrementalInputSplits.Result result = planner.inputSplits(metaClient, true);
+    verify(timeline, atLeastOnce()).readReplaceCommitMetadata(last);
+    assertEquals(metadataBeforePlanning, replace.toJsonString());
     assertEquals(last.requestedTime(), result.getEndInstant());
     Map<String, HoodieCDCInferenceCase> changes = new HashMap<>();
     for (MergeOnReadInputSplit split : result.getInputSplits()) {
