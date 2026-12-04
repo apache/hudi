@@ -54,6 +54,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.StorageLevel
+import org.slf4j.LoggerFactory
 
 import java.nio.ByteBuffer
 
@@ -77,6 +78,9 @@ class ColumnStatsIndexSupport(spark: SparkSession,
 
   // Computed on first use and dropped by [[invalidateCaches]], since a later schema change can reuse a column name
   private var cachedStatsValidFromInstants: Option[Map[String, String]] = None
+
+  // Columns whose statistics are left out below table version 10 that a warning named already
+  private var loggedUnreliableStatsColumns: Set[String] = Set.empty
 
   // NOTE: Since [[metadataConfig]] is transient this has to be eagerly persisted, before this will be passed
   //       on to the executor
@@ -108,7 +112,7 @@ class ColumnStatsIndexSupport(spark: SparkSession,
       //       when loading the Column Statistics Index
       val prunedFileNamesOpt = if (shouldPushDownFilesFilter) Some(prunedFileNames) else None
       val getValidIndexedColumnsFunc: HoodieIndexDefinition => Seq[String] = { indexDefinition =>
-        getValidIndexedColumns(indexDefinition, schema, metaClient.getTableConfig).asScala.toSeq
+        withoutUnreliableStatsColumns(getValidIndexedColumns(indexDefinition, schema, metaClient.getTableConfig).asScala.toSeq)
       }
       loadTransposed(queryReferencedColumns, readInMemory, Some(prunedPartitions), prunedFileNamesOpt) { transposedColStatsDF =>
         Some(getCandidateFiles(transposedColStatsDF, queryFilters, prunedFileNames, getValidIndexedColumnsFunc))
@@ -144,6 +148,31 @@ class ColumnStatsIndexSupport(spark: SparkSession,
       })
     }
     cachedStatsValidFromInstants.get
+  }
+
+  /**
+   * Returns the given indexed columns without those writers below table version 10 can have stored wrong statistics
+   * for, if the table is below version 10, see [[HoodieColumnRangeMetadata.hasReliableStatsOfAllTypes]]. Data skipping
+   * takes the columns left out as not indexed, so it keeps every file and partition for predicates on them.
+   */
+  protected def withoutUnreliableStatsColumns(indexedColumns: Seq[String]): Seq[String] = {
+    val tableVersion = metaClient.getTableConfig.getTableVersion
+    if (HoodieColumnRangeMetadata.hasReliableStatsOfAllTypes(tableVersion)) {
+      indexedColumns
+    } else {
+      // A column other than the meta columns that cannot be found in the table schema is left out as well
+      val unreliableStatsColumns = indexedColumns.filter(c => !HoodieRecord.HOODIE_META_COLUMNS.contains(c)
+        && Try(HoodieSchemaUtils.getSchemaForField(tableSchema, c).getValue.dataType).toOption.forall(isTypeWithUnreliableStats(c, _)))
+      val newColumns = unreliableStatsColumns.filterNot(loggedUnreliableStatsColumns.contains)
+      if (newColumns.nonEmpty) {
+        log.warn("Ignoring {} of columns {} of {}: the table is at version {}, whose writers may have stored wrong statistics for "
+          + "FLOAT, DOUBLE, string and binary columns. Upgrading the table to version 10 rebuilds column_stats and partition_stats "
+          + "and restores data skipping on these columns.",
+          getIndexName.toLowerCase(java.util.Locale.ROOT), newColumns.mkString(", "), metaClient.getBasePath, Integer.valueOf(tableVersion.versionCode))
+        loggedUnreliableStatsColumns ++= newColumns
+      }
+      indexedColumns.filterNot(unreliableStatsColumns.contains)
+    }
   }
 
   /**
@@ -431,6 +460,8 @@ class ColumnStatsIndexSupport(spark: SparkSession,
 }
 
 object ColumnStatsIndexSupport {
+  private val log = LoggerFactory.getLogger(classOf[ColumnStatsIndexSupport])
+
   val INDEX_NAME = "COLUMN_STATS"
 
   /**
@@ -478,6 +509,18 @@ object ColumnStatsIndexSupport {
         }.toMap
     }
   }
+
+  /**
+   * Whether writers below table version 10 can have stored wrong statistics for the column, of the given type: FLOAT,
+   * DOUBLE, string and binary columns other than the meta columns, see
+   * [[HoodieColumnRangeMetadata.isTypeWithUnreliableStats]].
+   */
+  private[hudi] def isTypeWithUnreliableStats(column: String, dataType: DataType): Boolean =
+    !HoodieRecord.HOODIE_META_COLUMNS.contains(column) && (dataType match {
+      case FloatType | DoubleType | StringType | BinaryType => true
+      case _: CharType | _: VarcharType => true
+      case _ => false
+    })
 
   /**
    * Whether the commit that wrote `fileName` is at or after `instant`. A file whose commit cannot be told from its
