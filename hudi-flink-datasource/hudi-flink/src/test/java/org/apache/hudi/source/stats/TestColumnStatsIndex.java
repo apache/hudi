@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -274,6 +275,35 @@ public class TestColumnStatsIndex {
       assertEquals(Collections.singleton(fileByHasStats.get(false)), index.computeCandidateFiles(
           ColumnStatsProbe.newInstance(Collections.singletonList(nameFilter)), new ArrayList<>(fileByHasStats.values()), Collections.emptyList()));
     }
+  }
+
+  /**
+   * Writers stored column stats without min / max but with the real null count for column chunks Parquet gives no
+   * min / max for, for ex INT96 or legacy binary statistics. Such a record is read as no statistics, rather than as
+   * a file whose every value is null.
+   */
+  @Test
+  void testCandidateFilesWithNullBoundsForNonNullValues() {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    List<RowData> stats = Arrays.asList(
+        statsRow("bounded.parquet", GenericRowData.of(23), GenericRowData.of(25), 0L, 2L),
+        statsRow("null-bounds.parquet", null, null, 0L, 2L),
+        statsRow("some-null.parquet", null, null, 1L, 2L),
+        statsRow("all-null.parquet", null, null, 2L, 2L));
+    CallExpression ageFilter = CallExpression.permanent(
+        BuiltInFunctionDefinitions.EQUALS,
+        Arrays.asList(new FieldReferenceExpression("age", DataTypes.INT(), 2, 2), new ValueLiteralExpression(30)),
+        DataTypes.BOOLEAN());
+    try (FileStatsIndex index = new FileStatsIndex(tempFile.getAbsolutePath(), TestConfigurations.ROW_TYPE, conf, null)) {
+      List<String> files = stats.stream().map(row -> row.getString(0).toString()).collect(Collectors.toList());
+      // The bounded file and the one whose every value is null are pruned
+      assertEquals(new HashSet<>(Arrays.asList("null-bounds.parquet", "some-null.parquet")),
+          index.candidatesInMetadataTable(ColumnStatsProbe.newInstance(Collections.singletonList(ageFilter)), stats, files));
+    }
+  }
+
+  private static RowData statsRow(String fileName, RowData min, RowData max, long nullCount, long valueCount) {
+    return GenericRowData.of(StringData.fromString(fileName), min, max, nullCount, valueCount, StringData.fromString("age"));
   }
 
   @Test
