@@ -282,9 +282,9 @@ case class HoodieFileIndex(spark: SparkSession,
         case Failure(e) =>
           logError("Failed to lookup candidate files in File Index", e)
 
-          spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
-            case DataSkippingFailureMode.Fallback.value => Option.empty
-            case DataSkippingFailureMode.Strict.value => throw new HoodieException(e);
+          DataSkippingFailureMode.fromConf(spark, e) match {
+            case DataSkippingFailureMode.Fallback => Option.empty
+            case DataSkippingFailureMode.Strict => throw new HoodieException(e);
           }
       }
 
@@ -354,7 +354,9 @@ case class HoodieFileIndex(spark: SparkSession,
         }
       } else if (isPartitionedTable && isDataSkippingEnabled && partitionStatsIndexSupport.supportsQueryType(options)) {
         // Both PARTITION_STATS and the expression index fallback use latest-snapshot partition statistics.
-        val prunedPartitionPaths = partitionStatsIndexSupport.prunePartitions(this, dataFilters)
+        val prunedPartitionPaths = pruneWithFailureMode("partition stats") {
+          partitionStatsIndexSupport.prunePartitions(this, dataFilters)
+        }
         if (prunedPartitionPaths.nonEmpty) {
           try {
             (true, prunedPartitionPaths.get.map(e => convertToPartitionPath(e)).toSeq)
@@ -366,7 +368,9 @@ case class HoodieFileIndex(spark: SparkSession,
         } else if (isExpressionIndexEnabled) {
           val expressionIndexSupport = getExpressionIndexSupport
           lazy val filterReferencedColumns = collectReferencedColumns(spark, dataFilters, schema)
-          val exprIndexPrunedPartitionsOpt = expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
+          val exprIndexPrunedPartitionsOpt = pruneWithFailureMode("expression") {
+            expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
+          }
           if (exprIndexPrunedPartitionsOpt.nonEmpty) {
             (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
           } else {
@@ -388,6 +392,28 @@ case class HoodieFileIndex(spark: SparkSession,
     (prunedPartitionsTuple._1, getInputFileSlices(prunedPartitionsTuple._2: _*).asScala.map(
       { case (partition, fileSlices) =>
         (Option.apply(partition), fileSlices.asScala.map(f => f.withLogFiles(includeLogFiles)).toSeq) }).toSeq)
+  }
+
+  /**
+   * Applies [[DataSkippingFailureMode]] to partition pruning, as [[SparkBaseIndexSupport.computeCandidateIsStrict]]
+   * does to file pruning: on a failure, no pruning (all partitions are listed) in fallback mode, and the
+   * error in strict mode
+   */
+  private def pruneWithFailureMode(indexName: String)(prune: => Option[Set[String]]): Option[Set[String]] = {
+    try {
+      prune
+    } catch {
+      case NonFatal(e) =>
+        DataSkippingFailureMode.fromConf(spark, e) match {
+          case DataSkippingFailureMode.Fallback =>
+            // NOTE: Partitions are pruned at planning and again when listing files, so the stack trace is
+            //       logged at debug level only
+            logWarning(s"Failed to prune partitions with the $indexName index, listing all partitions: $e")
+            logDebug(s"Failed to prune partitions with the $indexName index", e)
+            Option.empty
+          case DataSkippingFailureMode.Strict => throw e
+        }
+    }
   }
 
   private def getExpressionIndexSupport: ExpressionIndexSupport = {
@@ -537,6 +563,16 @@ object HoodieFileIndex extends Logging {
 
     val Fallback: Val = Val("fallback")
     val Strict: Val   = Val("strict")
+
+    /**
+     * Returns the failure mode set in the session, matched case-insensitively. An unknown value fails with
+     * `indexError`, the error of the failed index lookup, as the cause
+     */
+    def fromConf(spark: SparkSession, indexError: Throwable): DataSkippingFailureMode = {
+      val mode = spark.sqlContext.getConf(configName, Fallback.value)
+      values.find(_.toString.equalsIgnoreCase(mode)).getOrElse(throw new HoodieException(
+        s"Invalid value '$mode' for $configName, expected one of: ${values.mkString(", ")}", indexError))
+    }
   }
 
   /**
