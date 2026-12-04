@@ -45,10 +45,15 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroReadSupport;
 import org.apache.parquet.avro.AvroSchemaConverter;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.NanoTime;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -418,6 +423,27 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
         Arguments.of(HoodieSchemaType.STRING, Arrays.asList("Y", null, longValue)));
   }
 
+  /**
+   * Parquet keeps the null count but drops the min / max of a column with an undefined sort order, for ex INT96:
+   * the values of a chunk holding a non-null value are unknown.
+   */
+  @Test
+  public void testReadColumnStatsOfChunkWithUndefinedSortOrder() throws Exception {
+    MessageType schema = MessageTypeParser.parseMessageType("message rec { optional int96 v; }");
+    String filePath = new StoragePath(basePath, UUID.randomUUID() + ".parquet").toString();
+    SimpleGroupFactory groups = new SimpleGroupFactory(schema);
+    try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new Path(filePath)).withType(schema).build()) {
+      writer.write(groups.newGroup().append("v", new NanoTime(2460000, 1L)));
+      writer.write(groups.newGroup());
+      writer.write(groups.newGroup().append("v", new NanoTime(2460001, 2L)));
+    }
+    HoodieColumnRangeMetadata<Comparable> range = readColumnStats(filePath);
+    assertFalse(range.hasStats());
+    assertNull(range.getMinValue());
+    assertNull(range.getMaxValue());
+    assertEquals(3L, range.getValueCount());
+  }
+
   @Test
   public void testReadColumnStatsOfBoundedOrNullOnlyChunk() throws Exception {
     // Still bounded: min "Y" and max together stay below 4 KB
@@ -452,6 +478,10 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
         writer.write(rec);
       }
     }
+    return readColumnStats(filePath);
+  }
+
+  private HoodieColumnRangeMetadata<Comparable> readColumnStats(String filePath) {
     List<HoodieColumnRangeMetadata<Comparable>> ranges = parquetUtils.readColumnStatsFromMetadata(
         HoodieTestUtils.getStorage(filePath), new StoragePath(filePath), Collections.singletonList("v"), V1);
     assertEquals(1, ranges.size());
