@@ -17,7 +17,7 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSchemaConversionUtils, PartitionStatsIndexSupport}
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex, HoodieSchemaConversionUtils, PartitionStatsIndexSupport}
 import org.apache.hudi.DataSourceWriteOptions.{PARTITIONPATH_FIELD, RECORDKEY_FIELD}
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.model.HoodieTableType
@@ -25,7 +25,7 @@ import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.testutils.HoodieSparkClientTestBase
 
-import org.apache.spark.sql.{Row, SaveMode, SparkSession}
+import org.apache.spark.sql.{HoodieCatalystExpressionUtils, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.types.{DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Tag}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
@@ -73,6 +73,8 @@ class TestDataSkippingWithUnreliableColStats extends HoodieSparkClientTestBase {
   @BeforeEach
   override def setUp(): Unit = {
     initPath()
+    // Fail a query whose index lookup fails, rather than fall back to listing every file
+    initQueryIndexConf()
     initSparkContexts()
     spark = sqlContext.sparkSession
     initHoodieStorage()
@@ -98,6 +100,9 @@ class TestDataSkippingWithUnreliableColStats extends HoodieSparkClientTestBase {
       "f > 250", "f = float('NaN')", "f IS NULL", "s = 'b'"
     ).foreach(assertSameRowsWithSkipping)
     assertEquals(Set(20, 30, 31), rows("d > 1000", skipping = true))
+    // Files with statistics are still pruned: the first one in P1 and the one in P2
+    assertCandidateFiles("d >= 309", 2, 4)
+    assertCandidateFiles("d < 1", 3, 4)
 
     // The bounds of the other files in P1 would prune the partition for `d > 1000`
     assertFalse(partitionStats("d").contains("P1"))
@@ -133,6 +138,10 @@ class TestDataSkippingWithUnreliableColStats extends HoodieSparkClientTestBase {
     ).foreach(assertSameRowsWithSkipping)
     assertEquals(Set(10, 20), rows("s = 'Y'", skipping = true))
     assertEquals(Set(12), rows("s IS NULL", skipping = true))
+    // Files with statistics are still pruned: the one in P2 by its partition and file stats, the first one in P1
+    // by its file stats only
+    assertCandidateFiles("s = 'short_2'", 3, 4)
+    assertCandidateFiles("s = 'other_2'", 3, 4)
 
     // The bounds of the short strings in P1 would prune the partition for `s = 'Y'`
     assertFalse(partitionStats("s").contains("P1"))
@@ -166,6 +175,30 @@ class TestDataSkippingWithUnreliableColStats extends HoodieSparkClientTestBase {
       .foreach { mode =>
         assertEquals(expected, rows(predicate, skipping = true, mode), s"`$predicate` with data skipping, $mode")
       }
+  }
+
+  /**
+   * Asserts that data skipping lists the given number of the table's files for the predicate, in memory and on
+   * the engine.
+   */
+  private def assertCandidateFiles(predicate: String, expected: Int, total: Int): Unit = {
+    assertEquals(total, candidateFiles(predicate, skipping = false, HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_IN_MEMORY))
+    Seq(HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_IN_MEMORY, HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_ENGINE)
+      .foreach { mode =>
+        assertEquals(expected, candidateFiles(predicate, skipping = true, mode), s"files for `$predicate` with data skipping, $mode")
+      }
+  }
+
+  private def candidateFiles(predicate: String, skipping: Boolean, processingMode: String): Int = {
+    val metaClient = HoodieTableMetaClient.builder().setBasePath(basePath).setConf(storageConf).build()
+    val tableSchema = spark.read.format("hudi").load(basePath).schema
+    val fileIndex = HoodieFileIndex(spark, metaClient, None, Map(
+      "path" -> basePath,
+      DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> skipping.toString,
+      HoodieMetadataConfig.ENABLE.key -> "true",
+      HoodieMetadataConfig.COLUMN_STATS_INDEX_PROCESSING_MODE_OVERRIDE.key -> processingMode), includeLogFiles = true)
+    fileIndex.listFiles(Seq.empty, Seq(HoodieCatalystExpressionUtils.resolveExpr(spark, predicate, tableSchema)))
+      .flatMap(_.files).size
   }
 
   /** The partition stats of the column, by partition. */

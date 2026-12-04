@@ -600,10 +600,6 @@ object TestDataSkippingUtils {
       "A >= 0 AND B IN ('alice', 'ann')" -> matching,
       "A >= 0 AND NOT (B = 'aaa')" -> matching,
       "A >= 0 AND (B = 'alice' OR B = 'ann')" -> matching,
-      // A file without statistics may hold nulls and non-null values alike, for ex Parquet writes no statistics
-      // for a string chunk whose min and max reach 4 KB together
-      "A >= 0 AND B IS NULL" -> Set("missing", "all_null"),
-      "A >= 0 AND B IS NOT NULL" -> Set("missing", "matching", "nonmatching"),
       "A > 100 AND B = 'alice'" -> Set.empty[String],
       "A > 100 AND NOT (B = 'alice')" -> Set.empty[String],
       "A > 100 AND length(B) > 2" -> Set.empty[String],
