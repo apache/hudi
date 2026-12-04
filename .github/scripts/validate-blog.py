@@ -26,7 +26,7 @@ ALLOWED_TAGS = {
     'dml', 'concurrency control', 'cdc',
     'bi', 'uber', 'tutorial', 'release', 'cow', 'apache kafka', 'minio',
     'clustering', 'acid', 'walmart', 'python', 'rust', 'mor', 'hudi timeline',
-    'debezium', 'data skipping', 'daft', 'duckdb', 'hudi rs', 'time travel', 'ai',
+    'debezium', 'data skipping', 'daft', 'duckdb', 'hudi-rs', 'time travel', 'ai',
     'table format', 'starrocks', 'halodoc', 'gdpr', 'schema', 'scd',
     'observability', 'metadata', 'meetup', 'key generation', 'docker',
     'cleaner', 'apache hive', 'apache doris', 'vector search', 'upstox', 'twilio',
@@ -176,8 +176,8 @@ def validate_blog(filepath: str) -> list[str]:
             )
             continue
 
-        # Check for hyphens in tags
-        if '-' in tag:
+        # Check for hyphens in tags; an allowlisted name such as 'hudi-rs' keeps its hyphen
+        if '-' in tag and tag_lower not in {t.lower() for t in ALLOWED_TAGS}:
             errors.append(
                 f"Tag '{tag}' contains hyphen. "
                 f"Use spaces instead (e.g., 'apache spark' not 'apache-spark')"
