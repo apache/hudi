@@ -122,6 +122,8 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public void addReader(int subtaskId) {
+    // A reader that replaces a failed attempt must request its own split.
+    readersAwaitingSplit.remove(subtaskId);
     log.info("Add reader for subtask {}", subtaskId);
   }
 

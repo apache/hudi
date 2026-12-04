@@ -269,15 +269,21 @@ public class TestHoodieContinuousSplitEnumerator {
       enumerator.handleSourceEvent(reader,
           new SplitRequestEvent(Collections.emptyList(), Collections.emptyList(), "localhost"));
     }
+    context.unregisterReader(0);
+    enumerator.handleSplitRequest(2, "localhost");
     Mockito.verify(context, Mockito.never()).registeredReaders();
     assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
 
+    context.registerReader(new ReaderInfo(0, "replacement"));
+    enumerator.addReader(0);
     context.unregisterReader(1);
     splitProvider.onDiscoveredSplits(Collections.singletonList(split1));
     assertEquals(1, coordinatorCallbacks.size());
     coordinatorCallbacks.get(0).run();
 
     Mockito.verify(context).registeredReaders();
+    assertTrue(context.getAssignedSplits().isEmpty());
+    enumerator.handleSplitRequest(0, "replacement");
     assertEquals(Collections.singletonMap(0, Collections.singletonList(split1)), context.getAssignedSplits());
     assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
   }
