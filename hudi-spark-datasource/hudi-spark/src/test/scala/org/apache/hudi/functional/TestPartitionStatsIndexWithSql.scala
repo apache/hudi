@@ -25,10 +25,10 @@ import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.model.{FileSlice, WriteOperationType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
-import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.metadata.{HoodieBackedTableMetadata, MetadataPartitionType}
-import org.apache.hudi.metadata.HoodieTableMetadataUtil.getPartitionStatsIndexKey
+import org.apache.hudi.metadata.HoodieTableMetadataUtil.{getPartitionStatsIndexKey, PARTITION_NAME_EXPRESSION_INDEX_PREFIX}
 import org.apache.hudi.metadata.MetadataPartitionType.PARTITION_STATS
+import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 import org.apache.hudi.util.JFunction
 
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Expression, GreaterThan, IsNotNull, LessThan, Literal, Or}
@@ -92,17 +92,11 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
           Seq("2", s"dt=$partitionValue", 2, "a2", 10, 1000, partitionValue)
         )
 
-        var metaClient = HoodieTableMetaClient.builder()
-          .setBasePath(tablePath)
-          .setConf(HoodieTestUtils.getDefaultStorageConf)
-          .build()
+        var metaClient = createMetaClient(spark, tablePath)
         // Validate partition_stats index exists
         assertTrue(metaClient.getTableConfig.getMetadataPartitions.contains(PARTITION_STATS.getPartitionPath))
         spark.sql(s"drop index partition_stats on $tableName")
-        metaClient = HoodieTableMetaClient.builder()
-          .setBasePath(tablePath)
-          .setConf(HoodieTestUtils.getDefaultStorageConf)
-          .build()
+        metaClient = createMetaClient(spark, tablePath)
         // Validate partition_stats index does not exist
         assertFalse(metaClient.getTableConfig.getMetadataPartitions.contains(PARTITION_STATS.getPartitionPath))
       }
@@ -143,10 +137,7 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
         val partitionValue = "2021-05-06"
 
         // Check the missing properties for spark sql
-        val metaClient = HoodieTableMetaClient.builder()
-          .setBasePath(tablePath)
-          .setConf(HoodieTestUtils.getDefaultStorageConf)
-          .build()
+        val metaClient = createMetaClient(spark, tablePath)
         val properties = metaClient.getTableConfig.getProps.asScala.toMap
         assertResult(true)(properties.contains(HoodieTableConfig.CREATE_SCHEMA.key))
         assertResult("dt")(properties(HoodieTableConfig.PARTITION_FIELDS.key))
@@ -241,10 +232,7 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
           )
 
           // Validate partition_stats index exists
-          val metaClient = HoodieTableMetaClient.builder()
-            .setBasePath(tablePath)
-            .setConf(HoodieTestUtils.getDefaultStorageConf)
-            .build()
+          val metaClient = createMetaClient(spark, tablePath)
           assertResult(tableName)(metaClient.getTableConfig.getTableName)
           assertTrue(metaClient.getTableConfig.getMetadataPartitions.contains(PARTITION_STATS.getPartitionPath))
           val fileIndex = HoodieFileIndex(spark, metaClient, None, Map("path" -> metaClient.getBasePath.toString))
@@ -450,10 +438,7 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
           Seq(getPartitionStatsIndexKey("ts=30", "price"), 3000, 4000, true)
         )
         // verify file pruning
-        var metaClient = HoodieTableMetaClient.builder()
-          .setBasePath(tablePath)
-          .setConf(HoodieTestUtils.getDefaultStorageConf)
-          .build()
+        var metaClient = createMetaClient(spark, tablePath)
         verifyFilePruning(Map.apply(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true"),
           GreaterThan(AttributeReference("price", IntegerType)(), Literal(3000)), metaClient, isDataSkippingExpected = true)
 
@@ -622,10 +607,7 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
     )
 
     // Validate partition_stats index exists
-    val metaClient = HoodieTableMetaClient.builder()
-      .setBasePath(tablePath)
-      .setConf(HoodieTestUtils.getDefaultStorageConf)
-      .build()
+    val metaClient = createMetaClient(spark, tablePath)
     assertResult(tableName)(metaClient.getTableConfig.getTableName)
     assertTrue(metaClient.getTableConfig.getMetadataPartitions.contains(PARTITION_STATS.getPartitionPath))
 
@@ -692,57 +674,59 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
     }
   }
 
-  test("Test partition stats pruning failure falls back to listing all partitions") {
-    withTempDir { tmp =>
-      val tableName = generateTableName
-      val tablePath = s"${tmp.getCanonicalPath}/$tableName"
-      spark.sql(
-        s"""
-           | create table $tableName (
-           |    ts BIGINT,
-           |    uuid STRING,
-           |    rider STRING,
-           |    state STRING
-           |) using hudi
-           | options(
-           |    type = 'cow',
-           |    primaryKey ='uuid',
-           |    orderingFields = 'ts',
-           |    hoodie.metadata.index.partition.stats.enable = 'true',
-           |    hoodie.metadata.index.column.stats.enable = 'true',
-           |    hoodie.metadata.index.column.stats.column.list = 'rider'
-           |)
-           |PARTITIONED BY (state)
-           |location '$tablePath'
-       """.stripMargin
-      )
-      spark.sql(s"INSERT INTO $tableName VALUES (1, 'u1', 'rider-A', 'california'), (2, 'u2', 'rider-E', 'texas')")
-      val metaClient = HoodieTableMetaClient.builder()
-        .setBasePath(tablePath)
-        .setConf(HoodieTestUtils.getDefaultStorageConf)
-        .build()
-      assertTrue(metaClient.getTableConfig.getMetadataPartitions.contains(PARTITION_STATS.getPartitionPath))
+  test("Test partition pruning failure falls back to listing all partitions") {
+    Seq(
+      // partition stats prune `rider > ...`, so corrupting them fails that lookup
+      (PARTITION_STATS.getPartitionPath, "rider > 'rider-D'", false),
+      // partition stats skip `upper(rider) = ...`, which the expression index prunes instead
+      (s"${PARTITION_NAME_EXPRESSION_INDEX_PREFIX}idx_upper_rider", "upper(rider) = 'RIDER-E'", true)
+    ).foreach { case (corruptedPartition, filter, withExpressionIndex) =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             | create table $tableName (
+             |    ts BIGINT,
+             |    uuid STRING,
+             |    rider STRING,
+             |    state STRING
+             |) using hudi
+             | options(
+             |    type = 'cow',
+             |    primaryKey ='uuid',
+             |    orderingFields = 'ts',
+             |    hoodie.metadata.index.partition.stats.enable = 'true',
+             |    hoodie.metadata.index.column.stats.enable = 'true',
+             |    hoodie.metadata.index.column.stats.column.list = 'rider'
+             |)
+             |PARTITIONED BY (state)
+             |location '$tablePath'
+         """.stripMargin
+        )
+        spark.sql(s"INSERT INTO $tableName VALUES (1, 'u1', 'rider-A', 'california'), (2, 'u2', 'rider-E', 'texas')")
+        if (withExpressionIndex) {
+          spark.sql(s"create index idx_upper_rider on $tableName using column_stats(rider) options(expr='upper')")
+        }
+        assertTrue(createMetaClient(spark, tablePath).getTableConfig.getMetadataPartitions.contains(corruptedPartition))
 
-      // Corrupt the partition stats index so that reading it fails
-      val partitionStatsDir = new File(s"$tablePath/.hoodie/metadata/${PARTITION_STATS.getPartitionPath}")
-      val indexFiles = partitionStatsDir.listFiles().filter(f => f.isFile && !f.getName.startsWith("."))
-      assertTrue(indexFiles.nonEmpty)
-      indexFiles.foreach(f => Files.write(f.toPath, "not an index file".getBytes(StandardCharsets.UTF_8)))
+        // Corrupt the index so that reading it fails
+        val indexFiles = new File(s"$tablePath/.hoodie/metadata/$corruptedPartition").listFiles()
+          .filter(f => f.isFile && !f.getName.startsWith("."))
+        assertTrue(indexFiles.nonEmpty)
+        indexFiles.foreach(f => Files.write(f.toPath, "not an index file".getBytes(StandardCharsets.UTF_8)))
 
-      val query = s"select uuid, rider, state from $tableName where rider > 'rider-D'"
-      withSQLConf(
-        "hoodie.metadata.enable" -> "true",
-        "hoodie.enable.data.skipping" -> "true",
-        "hoodie.fileIndex.dataSkippingFailureMode" -> "fallback"
-      ) {
-        checkAnswer(query)(Seq("u2", "rider-E", "texas"))
-      }
-      withSQLConf(
-        "hoodie.metadata.enable" -> "true",
-        "hoodie.enable.data.skipping" -> "true",
-        "hoodie.fileIndex.dataSkippingFailureMode" -> "strict"
-      ) {
-        assertThrows[Exception](spark.sql(query).collect())
+        val query = s"select uuid, rider, state from $tableName where $filter"
+        val readConfs = Seq("hoodie.metadata.enable" -> "true", "hoodie.enable.data.skipping" -> "true")
+        withSQLConf(readConfs :+ ("hoodie.fileIndex.dataSkippingFailureMode" -> "fallback"): _*) {
+          checkAnswer(query)(Seq("u2", "rider-E", "texas"))
+        }
+        withSQLConf(readConfs :+ ("hoodie.fileIndex.dataSkippingFailureMode" -> "strict"): _*) {
+          // the error of the corrupted index read surfaces as is
+          checkExceptionContain(new Runnable {
+            override def run(): Unit = spark.sql(query).collect()
+          })(corruptedPartition)
+        }
       }
     }
   }

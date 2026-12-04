@@ -368,11 +368,17 @@ case class HoodieFileIndex(spark: SparkSession,
         } else if (isExpressionIndexEnabled) {
           val expressionIndexSupport = getExpressionIndexSupport
           lazy val filterReferencedColumns = collectReferencedColumns(spark, dataFilters, schema)
-          val exprIndexPrunedPartitionsOpt = pruneWithFailureMode("expression index") {
+          val exprIndexPrunedPartitionsOpt = pruneWithFailureMode("expression") {
             expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
           }
           if (exprIndexPrunedPartitionsOpt.nonEmpty) {
-            (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
+            try {
+              (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
+            } catch {
+              // If the partition values cannot be parsed by [[convertToPartitionPath]],
+              // fall back to listing all partitions
+              case _: HoodieException => (false, listMatchingPartitionPaths(Seq.empty))
+            }
           } else {
             // Cannot use expression index for pruning partitions,
             // fall back to listing all partitions
@@ -406,7 +412,10 @@ case class HoodieFileIndex(spark: SparkSession,
       case NonFatal(e) =>
         spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
           case DataSkippingFailureMode.Fallback.value =>
-            logWarning(s"Failed to prune partitions with the $indexName index, listing all partitions", e)
+            // NOTE: Partitions are pruned at planning and again when listing files, so the stack trace is
+            //       logged at debug level only
+            logWarning(s"Failed to prune partitions with the $indexName index, listing all partitions: $e")
+            logDebug(s"Failed to prune partitions with the $indexName index", e)
             Option.empty
           case DataSkippingFailureMode.Strict.value => throw e
         }
