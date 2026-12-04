@@ -17,17 +17,24 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex, HoodieSchemaConversionUtils, PartitionStatsIndexSupport}
+import org.apache.hudi.{ColumnStatsIndexSupport, DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex, HoodieSchemaConversionUtils, PartitionStatsIndexSupport}
 import org.apache.hudi.DataSourceWriteOptions.{PARTITIONPATH_FIELD, RECORDKEY_FIELD}
+import org.apache.hudi.avro.model.{HoodieMetadataColumnStats, HoodieMetadataRecord}
 import org.apache.hudi.common.config.HoodieMetadataConfig
-import org.apache.hudi.common.model.HoodieTableType
+import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.model.{HoodieAvroRecord, HoodieKey, HoodieRecord, HoodieTableType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
+import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.metadata.{HoodieBackedTableMetadataWriter, HoodieMetadataPayload, MetadataPartitionType, SparkMetadataWriterFactory}
+import org.apache.hudi.metadata.index.model.IndexPartitionAndRecords
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata
 import org.apache.hudi.testutils.HoodieSparkClientTestBase
 
+import org.apache.avro.generic.GenericRecord
 import org.apache.spark.sql.{HoodieCatalystExpressionUtils, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.types.{DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
-import org.junit.jupiter.api.{AfterEach, BeforeEach, Tag}
+import org.junit.jupiter.api.{AfterEach, BeforeEach, Tag, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{EnumSource, ValueSource}
@@ -146,6 +153,63 @@ class TestDataSkippingWithUnreliableColStats extends HoodieSparkClientTestBase {
     // The bounds of the short strings in P1 would prune the partition for `s = 'Y'`
     assertFalse(partitionStats("s").contains("P1"))
     assertTrue(partitionStats("s").contains("P2"))
+  }
+
+  /**
+   * Writers stored column stats without min / max but with the real null count for column chunks Parquet gives no
+   * min / max for, for ex INT96 or legacy binary statistics. Such a record is read as no statistics, rather than as
+   * a file whose every value is null.
+   */
+  @Test
+  def testNullBoundsForNonNullValues(): Unit = {
+    val opts = options(HoodieTableType.COPY_ON_WRITE)
+    insert(opts, (0 until 5).map(k => Row(k, "P1", "a", k.toDouble, k.toFloat)))
+    insert(opts, (0 until 5).map(k => Row(10 + k, "P1", "b", 10.0 + k, 10.0f + k)))
+    insert(opts, (0 until 5).map(k => Row(20 + k, "P2", "c", 20.0 + k, 20.0f + k)))
+    val Seq(_, file) = listFiles("P1").filter(_.endsWith(".parquet")).sortBy(FSUtils.getCommitTime)
+    writeNullBounds("P1", file, "d")
+
+    Seq("d = 12.0", "d > 5", "d < 1", "d IS NULL", "d IS NOT NULL").foreach(assertSameRowsWithSkipping)
+    assertEquals(Set(12), rows("d = 12.0", skipping = true))
+    // The other files are still pruned: the first one in P1 by its file stats, the one in P2 by its partition
+    // and file stats
+    assertCandidateFiles("d = 12.0", 1, 3)
+    assertCandidateFiles("d = 2.0", 2, 3)
+  }
+
+  /**
+   * Replaces the column stats of the file for the column with a record without min / max with no null values.
+   */
+  private def writeNullBounds(partition: String, fileName: String, column: String): Unit = {
+    val metaClient = HoodieTableMetaClient.builder().setBasePath(basePath).setConf(storageConf).build()
+    val tableSchema = spark.read.format("hudi").load(basePath).schema
+    val current = new ColumnStatsIndexSupport(spark, tableSchema,
+      HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(tableSchema, "record", ""),
+      HoodieMetadataConfig.newBuilder().enable(true).build(), metaClient)
+      .loadColumnStatsIndexRecords(Seq(column), shouldReadInMemory = true)
+      .collectAsList().asScala.find(_.getFileName == fileName).get
+    val key = HoodieMetadataPayload.getColumnStatsIndexKey(partition, HoodieColumnRangeMetadata.fromColumnStats(current))
+    // A tight bound replaces the statistics stored for the key
+    val stats = HoodieMetadataColumnStats.newBuilder(current).setMinValue(null).setMaxValue(null).setNullCount(0L)
+      .setIsDeleted(false).setIsTightBound(true).build()
+    val metadataRecord = new HoodieMetadataRecord()
+    metadataRecord.setKey(key)
+    metadataRecord.setType(MetadataPartitionType.COLUMN_STATS.getRecordType)
+    metadataRecord.setColumnStatsMetadata(stats)
+    val record: HoodieRecord[_] = new HoodieAvroRecord(new HoodieKey(key, MetadataPartitionType.COLUMN_STATS.getPartitionPath),
+      new HoodieMetadataPayload(HOption.of[GenericRecord](metadataRecord)))
+
+    val writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath)
+      .withProps(options(HoodieTableType.COPY_ON_WRITE).asJava).build()
+    val writer = SparkMetadataWriterFactory.create(storageConf, writeConfig, context, metaClient.getTableConfig)
+    try {
+      val commit = classOf[HoodieBackedTableMetadataWriter[_, _]].getDeclaredMethod("commit", classOf[String], classOf[java.util.List[_]])
+      commit.setAccessible(true)
+      commit.invoke(writer, metaClient.createNewInstantTime(false), java.util.Collections.singletonList(
+        IndexPartitionAndRecords.of(MetadataPartitionType.COLUMN_STATS.getPartitionPath, context.parallelize(java.util.Collections.singletonList(record), 1))))
+    } finally {
+      writer.close()
+    }
   }
 
   private def insert(opts: Map[String, String], rows: Seq[Row]): Unit =
