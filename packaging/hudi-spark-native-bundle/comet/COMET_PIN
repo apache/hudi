@@ -25,10 +25,10 @@
 # pin to an apache/datafusion-comet commit once those are merged.
 COMET_REPO=https://github.com/yihua/datafusion-comet.git
 COMET_COMMIT=6b6f728098e3759ff1623d21d7a04cdb015af3ba
-COMET_VERSION=1.2.0-hudi-4
+COMET_VERSION=1.2.0-hudi-5
 # hudi-rs is pinned by patches/native/Cargo.toml.patch and locked with its full
 # transitive graph by patches/native/Cargo.lock.patch. This line documents it for
 # humans; the patched Cargo files are the source of truth. The pin is a git revision
 # until TableBuilder::with_object_store and the read-path changes the bundle
 # uses are in a hudi-rs release.
-HUDI_RS_VERSION=0.7.0-dev (apache/hudi-rs git 425c5fbf8545)
+HUDI_RS_VERSION=0.7.0-dev (apache/hudi-rs git 5d46686e5479)
