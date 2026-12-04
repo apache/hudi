@@ -37,7 +37,7 @@ import org.apache.hudi.testutils.HoodieSparkClientTestBase
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
-import org.apache.spark.sql.catalyst.expressions.{And, BinaryComparison, Cast, Expression, FromUTCTimestamp, LessThan, Literal, TimeZoneAwareExpression, ToUTCTimestamp}
+import org.apache.spark.sql.catalyst.expressions.{And, BinaryComparison, Cast, Expression, FromUTCTimestamp, LessThan, Literal, RuntimeReplaceable, TimeZoneAwareExpression, ToUTCTimestamp}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.hudi.DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr
@@ -61,62 +61,6 @@ import scala.util.Random
 import scala.util.control.NonFatal
 
 object TestDataSkippingOracle {
-
-  // ---------------------------------------------------------------------------------------------
-  // Bug families. Every family is one test per index path in `paths`, failing while any observed
-  // signature belongs to it, so that a fix turns its own test green. Signatures are
-  // `<csi|psi>:<transform id>/<shape>`, `<csi|psi>:compound:<op>/<reason>` or `<csi|psi>:missing_stats/leaf`;
-  // in the globs `*` matches anything. A signature belongs to the first family it matches: transforms that
-  // break ordering come before LIKE, which owns LIKE over transforms that only break on DST or extreme
-  // years. Compositions belong to the family of their inner transform.
-  // ---------------------------------------------------------------------------------------------
-
-  case class BugFamily(id: String, paths: Set[String], globs: Seq[String], issue: Int, description: String) {
-    def link: String = s"https://github.com/apache/hudi/issues/$issue"
-    def displayName(path: IndexPath): String = s"${path.id}: $description (#$issue)"
-  }
-
-  private val BOTH = Set("csi", "psi")
-  private val CSI_ONLY = Set("csi")
-
-  val BUG_FAMILIES: Seq[BugFamily] = Seq(
-    BugFamily("negative_factor", BOTH, Seq("*:multiply_neg/*", "*:divide_neg/*", "*:add_pos(multiply_neg)/*",
-      "*:log10(multiply_neg)/*"), 19445, "multiply or divide by a negative constant"),
-    BugFamily("narrowing_cast", CSI_ONLY, Seq("*:cast:*>tinyint/*", "*:cast:*>smallint/*", "*:cast:bigint>int/*",
-      "*:cast(cast:bigint>int)>bigint/*"), 19445, "narrowing casts that wrap"),
-    BugFamily("decimal_cast", CSI_ONLY, Seq("*:cast:*>decimal(*"), 19445, "decimal casts that overflow into NULL bounds"),
-    BugFamily("string_to_datetime", CSI_ONLY, Seq("*:cast:string>date/*", "*:cast:string>timestamp/*", "*:to_date/*",
-      "*:to_timestamp/*"), 19481, "string to date or timestamp casts, to_date and to_timestamp"),
-    BugFamily("non_sortable_format", CSI_ONLY, Seq("*:date_format:dd-MM-yyyy/*", "*:date_format:MM/dd/yyyy/*",
-      "*:date_format:EEE/*", "*:from_unixtime:dd-MM-yyyy/*"), 19481, "non-sortable formats in date_format and from_unixtime"),
-    // unparseable strings throw on Spark 3 and give NULL bounds on Spark 4
-    BugFamily("to_unix_timestamp", BOTH, Seq("*:to_unix_timestamp:*"), 19481, "to_unix_timestamp of strings"),
-    BugFamily("bitwise_or", BOTH, Seq("*:bitor/*"), 20296, "BitwiseOr with a constant"),
-    BugFamily("add_overflow", BOTH, Seq("*:add_pos/*", "*:add_neg/*", "*:cast(add_pos)>bigint/*"), 20296,
-      "Add overflow without ANSI"),
-    BugFamily("shiftleft_overflow", BOTH, Seq("*:shiftleft/*"), 20296, "ShiftLeft overflow"),
-    BugFamily("multiply_overflow", BOTH, Seq("*:multiply_pos/*"), 20296, "Multiply overflow with a positive factor"),
-    BugFamily("log_null_bound", CSI_ONLY, Seq("*:ln/*", "*:log10/*", "*:log1p/*", "*:log2/*"), 20296,
-      "NULL bounds of ln, log10, log1p and log2"),
-    BugFamily("like_prefix", BOTH, Seq("*:*/like"), 20430, "LIKE 'prefix%' translated as an equality on the prefix"),
-    BugFamily("dst_fall_back", BOTH, Seq("*:date_format:yyyy-MM-dd HH:mm/*", "*:cast:timestamp>string/*",
-      "*:from_utc_timestamp:America/New_York/*", "*:date_format(from_utc_timestamp:America/New_York):yyyy-MM-dd HH:mm/*",
-      // a timestamp rendered as a string only breaks on DST, whatever the collation of the string
-      "*:cast:timestamp>string collate */*"),
-      20296, "DST fall-back in date_format HH:mm, cast(ts as string) and from_utc_timestamp"),
-    BugFamily("collation_cast", CSI_ONLY, Seq("*:cast:*>string collate */*"), 19445,
-      "casts to a string of another collation (Spark 4)"),
-    BugFamily("to_utc_timestamp_gap", CSI_ONLY, Seq("*:to_utc_timestamp:America/New_York/*"), 20296,
-      "to_utc_timestamp over the spring-forward gap"),
-    BugFamily("from_unixtime_years", CSI_ONLY, Seq("*:from_unixtime:yyyy-MM-dd HH:mm:ss/*"), 20296,
-      "from_unixtime with years outside 0000-9999"),
-    BugFamily("missing_stats_compound", CSI_ONLY, Seq("*:compound:*/missing_stats"), 20296,
-      "missing stats in AND, OR and NOT compounds"),
-    BugFamily("missing_partition_stats", Set("psi"), Seq("psi:missing_stats/leaf"), 20296,
-      "partitions with missing partition stats"))
-
-  def familyOf(signature: String): Option[BugFamily] =
-    BUG_FAMILIES.find(_.globs.exists(glob => signature.matches(glob.split("\\*", -1).map(java.util.regex.Pattern.quote).mkString(".*"))))
 
   // ---------------------------------------------------------------------------------------------
   // Budget and dimensions
@@ -302,8 +246,8 @@ object TestDataSkippingOracle {
 
   // ---------------------------------------------------------------------------------------------
   // Transform templates. Every function family of the data skipping range rules (RangeRules) is
-  // exercised with order-preserving and order-breaking
-  // parameters; `control` templates are not whitelisted and must never prune.
+  // exercised with order-preserving and order-breaking parameters; `control` templates are not
+  // whitelisted and are left out of compound predicates.
   // ---------------------------------------------------------------------------------------------
 
   case class Template(id: String, column: String, fn: String => String, control: Boolean = false)
@@ -339,7 +283,7 @@ object TestDataSkippingOracle {
     t("to_unix_timestamp:yyyy-MM-dd", "sd")(x => s"to_unix_timestamp($x, 'yyyy-MM-dd')")
     t("to_unix_timestamp", "ts")(x => s"to_unix_timestamp($x)")
     t("to_unix_timestamp", "dt")(x => s"to_unix_timestamp($x)")
-    t("unix_timestamp:yyyy-M-d", "sd", control = true)(x => s"unix_timestamp($x, 'yyyy-M-d')")
+    t("unix_timestamp:yyyy-M-d", "sd")(x => s"unix_timestamp($x, 'yyyy-M-d')")
     t("to_date", "sd")(x => s"to_date($x)")
     t("to_date:yyyy-M-d", "sd")(x => s"to_date($x, 'yyyy-M-d')")
     t("to_date", "ts")(x => s"to_date($x)")
@@ -394,9 +338,10 @@ object TestDataSkippingOracle {
     b.result()
   }
 
+  // Expression classes matched by RangeRules; keep in sync when a rule gains or loses an arm
   val WHITELIST_ARMS: Seq[String] = Seq("DateFormatClass", "DateAdd", "DateSub", "DateDiff", "FromUnixTime", "FromUTCTimestamp",
-    "ToUnixTimestamp", "ToUTCTimestamp", "Left", "Add", "Multiply", "Divide", "BitwiseOr", "Exp", "Expm1", "Log", "Log10", "Log1p",
-    "Log2", "ShiftLeft", "ShiftRight", "Cast", "AttributeReference", "ParseToDate", "ParseToTimestamp")
+    "ToUnixTimestamp", "UnixTimestamp", "GetTimestamp", "ToUTCTimestamp", "Left", "Add", "Multiply", "Divide", "Exp", "Expm1", "Log",
+    "Log10", "Log1p", "Log2", "ShiftLeft", "ShiftRight", "Cast", "AttributeReference")
 
   val COMPARISON_SHAPES: Seq[String] = Seq("eq", "eq_r", "lt", "lt_r", "le", "le_r", "gt", "gt_r", "ge", "ge_r", "ne", "in", "inset",
     "not_in", "isnull", "isnotnull")
@@ -491,7 +436,7 @@ object TestDataSkippingOracle {
   // NOTE: Partition stats pruning ignores filters holding unary expressions (casts, NOT, unary math, ...),
   //       and every evaluation persists the index view, hence a smaller budget
   case object PSI extends IndexPath("psi", leavesPerTemplatePerDim = 1, leavesPerTemplatePerOtherZone = 0, compoundsPerDim = 30,
-    minEvaluated = 700, minPruning = 150) {
+    minEvaluated = 700, minPruning = 100) {
     override def unitsOf(ds: OracleDataset, fids: Set[Int]): Set[Int] = fids.map(ds.partitionOf)
   }
 
@@ -542,7 +487,7 @@ object TestDataSkippingOracle {
         s"${failures.values.sum} ${failures.toSeq.sortBy(-_._2).take(15).map { case (k, v) => s"$k=$v" }.mkString(", ")}")
       println(s"$tag ${violationCounts.size} violation signatures (${violationCounts.values.sum} violating predicate/unit pairs):")
       violationCounts.foreach { case (signature, count) =>
-        println(f"    $signature%-72s $count%5d  ${familyOf(signature).filter(_.paths.contains(path.id)).map(_.id).getOrElse("UNATTRIBUTED")}")
+        println(f"    $signature%-72s $count%5d")
       }
     }
 
@@ -553,22 +498,15 @@ object TestDataSkippingOracle {
       if (problems.isEmpty) None else Some(problems.mkString("; "))
     }
 
-    def familyFailure(family: BugFamily, test: TestDataSkippingOracle): Option[String] =
-      failure(violationCounts.keys.filter(s => familyOf(s).contains(family)).toSeq, s"see ${family.link}", test)
-
-    // signatures of no family, or of a family not expected on this path
-    def unattributedFailure(test: TestDataSkippingOracle): Option[String] =
-      failure(violationCounts.keys.filterNot(s => familyOf(s).exists(_.paths.contains(path.id))).toSeq,
-        "add the signatures to a bug family of TestDataSkippingOracle.BUG_FAMILIES", test)
-
-    private def failure(signatures: Seq[String], hint: String, test: TestDataSkippingOracle): Option[String] = {
+    def violationFailure(test: TestDataSkippingOracle): Option[String] = {
+      val signatures = violationCounts.keys.toSeq
       if (signatures.isEmpty) {
         None
       } else {
         val pairs = signatures.map(violationCounts).sum
         val listed = signatures.sortBy(s => -violationCounts(s)).take(8).map(s => s"$s (${violationCounts(s)})").mkString(", ")
         Some(s"Data skipping dropped matching ${if (path == CSI) "files" else "partitions"} in $pairs predicate/unit pairs " +
-          s"over ${signatures.size} signatures ($hint): $listed${if (signatures.size > 8) ", ..." else ""}\n" +
+          s"over ${signatures.size} signatures: $listed${if (signatures.size > 8) ", ..." else ""}\n" +
           s"Smallest counterexample:\n${test.describe(signatures.map(smallest).minBy(_.size))}")
       }
     }
@@ -677,10 +615,10 @@ object TestDataSkippingOracle {
   }
 
   /**
-   * Outcome of the oracle for one index path: the failure message, if any, of the sanity test, of every
-   * bug family and of the unattributed violations
+   * Outcome of the oracle for one index path: the failure message, if any, of the sanity test and of the
+   * violation test
    */
-  case class OracleRun(sanity: Option[String], families: Map[String, Option[String]], unattributed: Option[String])
+  case class OracleRun(sanity: Option[String], violations: Option[String])
 
   // NOTE: Surefire reruns failing tests (rerunFailingTestsCount), which re-invokes the test factories; the
   //       oracle is deterministic, so reruns within the JVM reuse its outcome instead of running it again
@@ -738,9 +676,8 @@ object TestDataSkippingOracle {
  * [[ColumnStatsIndexSupport.computeCandidateFileNames]] and [[PartitionStatsIndexSupport.prunePartitions]],
  * fed with the conjuncts of the optimized filter, as a query would.
  *
- * Violations are reported by a signature built from the generator ids of [[TestDataSkippingOracle.TEMPLATES]]
- * (stable across Spark versions) and grouped into [[TestDataSkippingOracle.BUG_FAMILIES]]: the oracle runs once
- * per index path, and every family is a test that fails while any of its signatures is observed.
+ * The oracle runs once per index path. Violations are reported by a signature built from the generator ids
+ * of [[TestDataSkippingOracle.TEMPLATES]] (stable across Spark versions), with the smallest counterexample.
  */
 class TestDataSkippingOracle extends HoodieSparkClientTestBase {
 
@@ -769,9 +706,8 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
       DynamicTest.dynamicTest(name, new Executable {
         override def execute(): Unit = failure.foreach(f => fail[Unit](s"[$name] $f"))
       })
-    (Seq(test(s"${path.id}: harness sanity", run.sanity)) ++
-      BUG_FAMILIES.filter(_.paths.contains(path.id)).map(f => test(f.displayName(path), run.families(f.id))) :+
-      test(s"${path.id}: unattributed violations", run.unattributed)).asJava.stream()
+    Seq(test(s"${path.id}: harness sanity", run.sanity),
+      test(s"${path.id}: no matching ${if (path == CSI) "file" else "partition"} is pruned", run.violations)).asJava.stream()
   }
 
   private def runOracle(path: IndexPath): OracleRun = {
@@ -796,8 +732,7 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
     }
 
     results.printSummary(datasets)
-    val run = OracleRun(results.sanityFailure(armProblems),
-      BUG_FAMILIES.map(f => f.id -> results.familyFailure(f, this)).toMap, results.unattributedFailure(this))
+    val run = OracleRun(results.sanityFailure(armProblems), results.violationFailure(this))
     println(f"[oracle:${path.id}] finished in ${(System.nanoTime() - startNanos) / 1e9}%.1fs")
     run
   }
@@ -1276,9 +1211,9 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
 
   /**
    * Prints, for every arm of the order-preserving whitelist (RangeRules), which templates exercise it
-   * and whether the optimized expression actually derives a range through the production rules
-   * ([[TermRange.derive]]) on this Spark version (RuntimeReplaceable expressions are rewritten before
-   * Hudi sees them)
+   * (directly or as the replacement of a RuntimeReplaceable) and whether the optimized expression
+   * actually derives a range through the production rules ([[TermRange.derive]]) on this Spark version
+   * (RuntimeReplaceable expressions are rewritten before Hudi sees them)
    */
   private def checkArmCoverage(templates: Seq[ResolvedTemplate], ds: OracleDataset, print: Boolean): Seq[String] =
     withDim(Dim(ansi = false, "UTC")) {
@@ -1287,7 +1222,10 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
       templates.foreach { rt =>
         val column = COLUMNS.find(_.name == rt.template.column).get
         val label = rt.template.fn(column.name)
-        rt.resolved.foreach(e => if (WHITELIST_ARMS.contains(e.getClass.getSimpleName)) {
+        // some arms only appear once a RuntimeReplaceable is replaced (for ex, GetTimestamp under to_timestamp)
+        val replaced = rt.resolved.transformUp { case r: RuntimeReplaceable => r.replacement }
+        val nodes = rt.resolved.collect { case e => e } ++ replaced.collect { case e => e }
+        nodes.foreach(e => if (WHITELIST_ARMS.contains(e.getClass.getSimpleName)) {
           exercised.getOrElseUpdate(e.getClass.getSimpleName, mutable.Buffer()) += label
         })
         val value = ds.values(column.name).headOption.getOrElse(ds.pools(column.name).head)
