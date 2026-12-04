@@ -55,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase.AS_IS;
@@ -99,17 +100,35 @@ public class HoodieCDCExtractor {
       HoodieTableMetaClient metaClient,
       InstantRange range,
       boolean consumeChangesFromCompaction) {
+    this(metaClient, range, consumeChangesFromCompaction, Option.empty());
+  }
+
+  /**
+   * Optionally prune the physical partitions touched by the commits in the range.
+   * Replacement-only partitions are candidates because their old file groups can yield deletes.
+   */
+  public HoodieCDCExtractor(
+      HoodieTableMetaClient metaClient,
+      InstantRange range,
+      boolean consumeChangesFromCompaction,
+      Option<UnaryOperator<Set<String>>> partitionPruner) {
     this.metaClient = metaClient;
     this.basePath = metaClient.getBasePath();
     this.storage = metaClient.getStorage();
     this.supplementalLoggingMode = metaClient.getTableConfig().cdcSupplementalLoggingMode();
     this.instantRange = range;
     this.consumeChangesFromCompaction = consumeChangesFromCompaction;
-    init();
-  }
-
-  private void init() {
     initInstantAndCommitMetadata();
+    partitionPruner.ifPresent(pruner -> {
+      Set<String> selectedPartitions = pruner.apply(getTouchedPartitions());
+      // Keep only relevant entries in the locally deserialized metadata for both extraction and the lazy FS view.
+      for (HoodieCommitMetadata metadata : commits.values()) {
+        metadata.getPartitionToWriteStats().keySet().retainAll(selectedPartitions);
+        if (metadata instanceof HoodieReplaceCommitMetadata) {
+          ((HoodieReplaceCommitMetadata) metadata).getPartitionToReplaceFileIds().keySet().retainAll(selectedPartitions);
+        }
+      }
+    });
   }
 
   /**
@@ -173,14 +192,9 @@ public class HoodieCDCExtractor {
     return this.fsView;
   }
 
-  /**
-   * Parse the commit metadata between (startInstant, endInstant], and extract the touched partitions
-   * and files to build the filesystem view.
-   */
-  private HoodieTableFileSystemView initFSView() {
+  private Set<String> getTouchedPartitions() {
     Set<String> touchedPartitions = new HashSet<>();
-    for (Map.Entry<HoodieInstant, HoodieCommitMetadata> entry : commits.entrySet()) {
-      HoodieCommitMetadata commitMetadata = entry.getValue();
+    for (HoodieCommitMetadata commitMetadata : commits.values()) {
       touchedPartitions.addAll(commitMetadata.getPartitionToWriteStats().keySet());
       if (commitMetadata instanceof HoodieReplaceCommitMetadata) {
         touchedPartitions.addAll(
@@ -188,9 +202,16 @@ public class HoodieCDCExtractor {
         );
       }
     }
+    return touchedPartitions;
+  }
+
+  /**
+   * List the files in the touched partitions to build the filesystem view.
+   */
+  private HoodieTableFileSystemView initFSView() {
     try {
       List<StoragePathInfo> touchedFiles = new ArrayList<>();
-      for (String touchedPartition : touchedPartitions) {
+      for (String touchedPartition : getTouchedPartitions()) {
         StoragePath partitionPath = FSUtils.constructAbsolutePath(basePath, touchedPartition);
         touchedFiles.addAll(storage.listDirectEntries(partitionPath));
       }

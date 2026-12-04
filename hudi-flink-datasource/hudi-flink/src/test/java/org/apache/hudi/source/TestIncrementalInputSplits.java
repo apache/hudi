@@ -44,6 +44,7 @@ import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.sink.partitioner.profile.WriteProfiles;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.format.cdc.CdcInputSplit;
@@ -78,6 +79,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -94,7 +96,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /**
  * Test cases for {@link IncrementalInputSplits}.
@@ -878,6 +884,61 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
 
     assertNotNull(result, "Batch result with CDC should not be null");
     assertNotNull(result.getSplits(), "Batch splits with CDC should not be null");
+  }
+
+  @ParameterizedTest
+  @MethodSource("cdcPartitionSelections")
+  void testCdcPrunesPartitionsBeforeListing(List<String> candidates, Map<String, HoodieCDCInferenceCase> expectedChanges,
+                                           Set<String> expectedListings) throws Exception {
+    metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
+    HoodieCommitMetadata insert = new HoodieCommitMetadata();
+    insert.setOperationType(WriteOperationType.INSERT);
+    StoragePath oldFile = new StoragePath(FileCreateUtils.createBaseFile(metaClient, "replaced", "001", "old"));
+    addFileToCommit(insert, "replaced", "old", oldFile);
+    writeFixtureCommit(HoodieTableType.COPY_ON_WRITE, "001", insert);
+
+    // Only the replace commit is in range. Its write stats do not mention the replaced partition.
+    HoodieReplaceCommitMetadata replace = new HoodieReplaceCommitMetadata();
+    replace.setOperationType(WriteOperationType.INSERT_OVERWRITE_TABLE);
+    replace.addReplaceFileId("replaced", "old");
+    StoragePath newFile = new StoragePath(FileCreateUtils.createBaseFile(metaClient, "inserted", "002", "new"));
+    addFileToCommit(replace, "inserted", "new", newFile);
+    FileCreateUtils.createReplaceCommit(metaClient, metaClient.getCommitMetadataSerDe(), "002", replace);
+    HoodieInstant last = metaClient.reloadActiveTimeline().filterCompletedInstants().lastInstant().get();
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.READ_START_COMMIT, last.getCompletionTime());
+
+    HoodieStorage storage = spy(metaClient.getStorage());
+    metaClient = spy(metaClient);
+    doReturn(storage).when(metaClient).getStorage();
+    IncrementalInputSplits planner = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE)
+        .partitionPruner(PartitionPruners.builder().candidatePartitions(candidates).build())
+        .build();
+    IncrementalInputSplits.Result result = planner.inputSplits(metaClient, true);
+    assertEquals(last.requestedTime(), result.getEndInstant());
+    Map<String, HoodieCDCInferenceCase> changes = new HashMap<>();
+    for (MergeOnReadInputSplit split : result.getInputSplits()) {
+      HoodieCDCFileSplit[] fileChanges = ((CdcInputSplit) split).getChanges();
+      assertEquals(1, fileChanges.length);
+      changes.put(split.getPartitionPath(), fileChanges[0].getCdcInferCase());
+    }
+    assertEquals(expectedChanges.size(), result.getInputSplits().size());
+    assertEquals(expectedChanges, changes);
+    for (String partition : Arrays.asList("inserted", "replaced")) {
+      verify(storage, times(expectedListings.contains(partition) ? 1 : 0))
+          .listDirectEntries(new StoragePath(metaClient.getBasePath(), partition));
+    }
+  }
+
+  private static Stream<Arguments> cdcPartitionSelections() {
+    HoodieCDCInferenceCase insert = HoodieCDCInferenceCase.BASE_FILE_INSERT;
+    HoodieCDCInferenceCase replace = HoodieCDCInferenceCase.REPLACE_COMMIT;
+    return Stream.of(
+        Arguments.of(null, Map.of("inserted", insert, "replaced", replace), Set.of("inserted", "replaced")),
+        Arguments.of(List.of("replaced"), Map.of("replaced", replace), Set.of("replaced")),
+        Arguments.of(List.of("inserted"), Map.of("inserted", insert), Collections.emptySet()),
+        Arguments.of(List.of("missing"), Collections.emptyMap(), Collections.emptySet()));
   }
 
   @Test
