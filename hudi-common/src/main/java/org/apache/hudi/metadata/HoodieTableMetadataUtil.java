@@ -2218,6 +2218,8 @@ public class HoodieTableMetadataUtil {
                                                                            HoodieIndexVersion partitionStatsIndexVersion) {
     Map<String, List<HoodieColumnRangeMetadata<Comparable>>> columnMetadataMap = fileColumnMetadata.stream()
         // Negative counts belong to missing/deleted statistics, whereas all-null and empty files have valid counts.
+        // A file without statistics for a column (see HoodieColumnRangeMetadata#hasStats) is thus left out, so the
+        // column's partition stats are deleted below.
         .filter(range -> range.getValueCount() >= 0 && range.getNullCount() >= 0)
         .collect(Collectors.groupingBy(HoodieColumnRangeMetadata::getColumnName));
     return colsToIndexSchemaMap.keySet().stream().flatMap(column -> {
@@ -2341,14 +2343,18 @@ public class HoodieTableMetadataUtil {
     ValueMetadata prevValueMetadata = getValueMetadata(prevColumnStats.getValueType());
     ValueMetadata newValueMetadata = getValueMetadata(newColumnStats.getValueType());
 
-    Comparable minValue = newValueMetadata.standardizeJavaTypeAndPromote(
+    // A null null count marks missing statistics (see HoodieColumnRangeMetadata#hasStats): the values
+    // of that side are unknown, so are those of the merged stats
+    boolean hasStats = prevColumnStats.getNullCount() != null && newColumnStats.getNullCount() != null;
+
+    Comparable minValue = !hasStats ? null : newValueMetadata.standardizeJavaTypeAndPromote(
         (Comparable) Stream.of((Comparable) prevValueMetadata.unwrapValue(prevColumnStats.getMinValue()),
             (Comparable) newValueMetadata.unwrapValue(newColumnStats.getMinValue()))
             .filter(Objects::nonNull)
             .min(Comparator.naturalOrder())
             .orElse(null));
 
-    Comparable maxValue = newValueMetadata.standardizeJavaTypeAndPromote(
+    Comparable maxValue = !hasStats ? null : newValueMetadata.standardizeJavaTypeAndPromote(
         (Comparable) Stream.of(prevValueMetadata.unwrapValue(prevColumnStats.getMaxValue()),
                 (Comparable) newValueMetadata.unwrapValue(newColumnStats.getMaxValue()))
             .filter(Objects::nonNull)
@@ -2361,7 +2367,7 @@ public class HoodieTableMetadataUtil {
         .setMinValue(newValueMetadata.wrapValue(minValue))
         .setMaxValue(newValueMetadata.wrapValue(maxValue))
         .setValueCount(prevColumnStats.getValueCount() + newColumnStats.getValueCount())
-        .setNullCount(prevColumnStats.getNullCount() + newColumnStats.getNullCount())
+        .setNullCount(hasStats ? prevColumnStats.getNullCount() + newColumnStats.getNullCount() : null)
         .setTotalSize(prevColumnStats.getTotalSize() + newColumnStats.getTotalSize())
         .setTotalUncompressedSize(prevColumnStats.getTotalUncompressedSize() + newColumnStats.getTotalUncompressedSize())
         .setValueType(newColumnStats.getValueType())

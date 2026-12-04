@@ -594,7 +594,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
             .setColumnName(columnRangeMetadata.getColumnName())
             .setMinValue(columnRangeMetadata.getMinValueWrapped())
             .setMaxValue(columnRangeMetadata.getMaxValueWrapped())
-            .setNullCount(columnRangeMetadata.getNullCount())
+            .setNullCount(getNullCountToStore(columnRangeMetadata))
             .setValueCount(columnRangeMetadata.getValueCount())
             .setTotalSize(columnRangeMetadata.getTotalSize())
             .setTotalUncompressedSize(columnRangeMetadata.getTotalUncompressedSize())
@@ -604,6 +604,13 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
         recordType);
 
     return new HoodieAvroRecord<>(key, payload);
+  }
+
+  /**
+   * A null null count stores a range without statistics: readers take it as missing statistics.
+   */
+  private static Long getNullCountToStore(HoodieColumnRangeMetadata<Comparable> columnRangeMetadata) {
+    return columnRangeMetadata.hasStats() ? columnRangeMetadata.getNullCount() : null;
   }
 
   public static Stream<HoodieRecord> createPartitionStatsRecords(String partitionPath,
@@ -628,7 +635,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
               .setColumnName(columnRangeMetadata.getColumnName())
               .setMinValue(columnRangeMetadata.getMinValueWrapped())
               .setMaxValue(columnRangeMetadata.getMaxValueWrapped())
-              .setNullCount(columnRangeMetadata.getNullCount())
+              .setNullCount(getNullCountToStore(columnRangeMetadata))
               .setValueCount(columnRangeMetadata.getValueCount())
               .setTotalSize(columnRangeMetadata.getTotalSize())
               .setTotalUncompressedSize(columnRangeMetadata.getTotalUncompressedSize())

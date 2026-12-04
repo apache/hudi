@@ -78,6 +78,7 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
@@ -817,6 +818,69 @@ class TestHoodieTableMetadataUtil {
 
     ranges = Arrays.asList(ranges.get(0), HoodieColumnRangeMetadata.stub("new.parquet", "name", HoodieIndexVersion.V1));
     assertTrue(partitionStatsByColumn(ranges, columns).get("name").getIsDeleted());
+  }
+
+  @Test
+  void testPartitionStatsWithFileWithoutStatistics() {
+    Map<String, HoodieSchema> columns = Collections.singletonMap("name", HoodieSchema.create(HoodieSchemaType.STRING));
+    // For ex, Parquet writes no statistics for a chunk whose min and max reach 4 KB together
+    List<HoodieColumnRangeMetadata<Comparable>> ranges = Arrays.asList(
+        partitionStatsRange("old.parquet", "name", "bob", 0, columns),
+        HoodieColumnRangeMetadata.createWithoutStats("new.parquet", "name", 2, 1, 1,
+            org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata(columns.get("name"), HoodieIndexVersion.V1)));
+    // The bounds of old.parquet alone would prune a partition whose new.parquet matches
+    assertTrue(partitionStatsByColumn(ranges, columns).get("name").getIsDeleted());
+  }
+
+  @Test
+  void testMergeColumnStatsRecordsWithoutStatistics() {
+    Map<String, HoodieSchema> columns = Collections.singletonMap("name", HoodieSchema.create(HoodieSchemaType.STRING));
+    HoodieMetadataColumnStats bounded = partitionStatsRecord(partitionStatsRange("p1", "name", "bob", 0, columns));
+    HoodieMetadataColumnStats withoutStats = partitionStatsRecord(HoodieColumnRangeMetadata.createWithoutStats("p1", "name", 2, 1, 1,
+        org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata(columns.get("name"), HoodieIndexVersion.V1)));
+    for (HoodieMetadataColumnStats merged : Arrays.asList(
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(bounded, withoutStats),
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(withoutStats, bounded))) {
+      assertNull(merged.getNullCount());
+      assertNull(merged.getMinValue());
+      assertNull(merged.getMaxValue());
+      assertEquals(3L, merged.getValueCount());
+    }
+  }
+
+  // Not a tight bound, so that merging combines it with the previous record
+  private static HoodieMetadataColumnStats partitionStatsRecord(HoodieColumnRangeMetadata<Comparable> range) {
+    return HoodieMetadataPayload.createPartitionStatsRecords("p1", Collections.singletonList(range), false, false, Option.empty())
+        .map(record -> ((HoodieMetadataPayload) record.getData()).getColumnStatMetadata().get()).findFirst().get();
+  }
+
+  @Test
+  void testCollectColumnRangeMetadataOrdersNaNAboveEveryDouble() {
+    HoodieSchema recordSchema = mock(HoodieSchema.class);
+    StorageConfiguration<?> storageConfig = mock(StorageConfiguration.class);
+    when(storageConfig.getString(
+        org.apache.hudi.common.config.HoodieStorageConfig.WRITE_UTC_TIMEZONE.key(),
+        org.apache.hudi.common.config.HoodieStorageConfig.WRITE_UTC_TIMEZONE.defaultValue().toString()))
+        .thenReturn("UTC");
+    List<HoodieRecord> records = new ArrayList<>();
+    for (double value : new double[] {2.0, Double.NaN, 1.0}) {
+      HoodieRecord<?> record = mock(HoodieRecord.class);
+      when(record.getRecordType()).thenReturn(HoodieRecordType.FLINK);
+      when(record.getColumnValueAsJava(
+          org.mockito.ArgumentMatchers.eq(recordSchema),
+          org.mockito.ArgumentMatchers.eq("d"),
+          org.mockito.ArgumentMatchers.any()))
+          .thenReturn(value);
+      records.add(record);
+    }
+    HoodieSchemaField field = HoodieSchemaField.of("d", HoodieSchema.create(HoodieSchemaType.DOUBLE), null, null);
+    HoodieColumnRangeMetadata<Comparable> range = HoodieTableMetadataUtil.collectColumnRangeMetadata(
+        records.iterator(), Collections.singletonList(Pair.of("d", field)), "file.log", recordSchema, storageConfig, HoodieIndexVersion.V1).get("d");
+    // Spark orders NaN above every double, so `d > 250` matches it: a max below NaN would prune the file
+    assertEquals(1.0, range.getMinValue());
+    assertEquals(Double.NaN, range.getMaxValue());
+    assertEquals(0L, range.getNullCount());
+    assertEquals(3L, range.getValueCount());
   }
 
   private static Map<String, HoodieMetadataColumnStats> partitionStatsByColumn(List<HoodieColumnRangeMetadata<Comparable>> ranges,
