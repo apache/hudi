@@ -26,7 +26,7 @@ ALLOWED_TAGS = {
     'dml', 'concurrency control', 'cdc',
     'bi', 'uber', 'tutorial', 'release', 'cow', 'apache kafka', 'minio',
     'clustering', 'acid', 'walmart', 'python', 'rust', 'mor', 'hudi timeline',
-    'debezium', 'data skipping', 'daft', 'duckdb', 'ai',
+    'debezium', 'data skipping', 'daft', 'duckdb', 'hudi rs', 'time travel', 'ai',
     'table format', 'starrocks', 'halodoc', 'gdpr', 'schema', 'scd',
     'observability', 'metadata', 'meetup', 'key generation', 'docker',
     'cleaner', 'apache hive', 'apache doris', 'vector search', 'upstox', 'twilio',
