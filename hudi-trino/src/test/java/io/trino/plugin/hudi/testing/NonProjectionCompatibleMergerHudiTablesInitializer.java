@@ -15,6 +15,7 @@ package io.trino.plugin.hudi.testing;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.metastore.Column;
+import io.trino.metastore.HiveType;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
@@ -51,6 +52,7 @@ public class NonProjectionCompatibleMergerHudiTablesInitializer
     public static final String RT_TABLE_NAME = TABLE_NAME + "_rt";
 
     private static final String RANK_FIELD = NonProjectionCompatibleRankMerger.RANK_COLUMN;
+    private static final String DETAIL_FIELD = "detail";
 
     public NonProjectionCompatibleMergerHudiTablesInitializer()
     {
@@ -65,7 +67,9 @@ public class NonProjectionCompatibleMergerHudiTablesInitializer
                 new Column("name", HIVE_STRING, Optional.empty(), Map.of()),
                 new Column("value", HIVE_LONG, Optional.empty(), Map.of()),
                 new Column(RANK_FIELD, HIVE_LONG, Optional.empty(), Map.of()),
-                new Column(ORDERING_FIELD, HIVE_LONG, Optional.empty(), Map.of()));
+                new Column(ORDERING_FIELD, HIVE_LONG, Optional.empty(), Map.of()),
+                // Hive sync leaves the null-only member out of the struct
+                new Column(DETAIL_FIELD, HiveType.valueOf("struct<label:string>"), Optional.empty(), Map.of()));
     }
 
     @Override
@@ -80,8 +84,18 @@ public class NonProjectionCompatibleMergerHudiTablesInitializer
                 // Always null, as schema inference gives a column that is null in every row. Hive sync does not
                 // register it, so dataColumns() leaves it out; the full-schema read this table's merger forces must
                 // skip it instead of failing to type it
-                new Schema.Field("always_null", Schema.create(Schema.Type.NULL), null, Schema.Field.NULL_DEFAULT_VALUE));
+                new Schema.Field("always_null", Schema.create(Schema.Type.NULL), null, Schema.Field.NULL_DEFAULT_VALUE),
+                // A record with a null-only member: a read that does not project it types it from the schema, and must
+                // leave the member out as well
+                new Schema.Field(DETAIL_FIELD, detailSchema()));
         return Schema.createRecord(TABLE_NAME, null, null, false, new ArrayList<>(fields));
+    }
+
+    private static Schema detailSchema()
+    {
+        return Schema.createRecord("detail_record", null, null, false, ImmutableList.of(
+                new Schema.Field("label", Schema.create(Schema.Type.STRING)),
+                new Schema.Field("always_null", Schema.create(Schema.Type.NULL), null, Schema.Field.NULL_DEFAULT_VALUE)));
     }
 
     @Override
@@ -132,6 +146,10 @@ public class NonProjectionCompatibleMergerHudiTablesInitializer
         record.put("value", value);
         record.put(RANK_FIELD, rank);
         record.put(ORDERING_FIELD, ts);
+        GenericRecord detail = new GenericData.Record(detailSchema());
+        // The label follows the name, so a merged row shows which side its detail came from
+        detail.put("label", name + "_label");
+        record.put(DETAIL_FIELD, detail);
         return avroRecord(record, key);
     }
 }

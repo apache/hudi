@@ -116,6 +116,29 @@ class TestHudiUtilColumnHandles
     }
 
     @Test
+    public void testNestedNullOnlyFieldsAreLeftOut()
+    {
+        // Hive sync leaves a null-only member out of a struct at any depth, and Trino has no type for it
+        Schema inner = SchemaBuilder.record("inner").fields()
+                .requiredString("label")
+                .name("always_null").type().nullType().noDefault()
+                .endRecord();
+        HiveColumnHandle rowHandle = toColumnHandle("rec", SchemaBuilder.record("rec").fields()
+                .requiredInt("a")
+                .name("null_union").type(Schema.createUnion(Schema.create(Schema.Type.NULL))).noDefault()
+                .name("inner").type().optional().type(inner)
+                .name("inners").type().array().items(inner).noDefault()
+                .endRecord());
+        assertThat(rowHandle.getHiveType())
+                .isEqualTo(HiveType.valueOf("struct<a:int,inner:struct<label:string>,inners:array<struct<label:string>>>"));
+
+        assertThatThrownBy(() -> toColumnHandle("rec", SchemaBuilder.record("rec").fields()
+                .name("always_null").type().nullType().noDefault()
+                .endRecord()))
+                .hasMessageContaining("every field of record rec can only hold null");
+    }
+
+    @Test
     public void testNullableUnionOfLogicalType()
     {
         Schema nullableDate = SchemaBuilder.unionOf().nullType().and()
