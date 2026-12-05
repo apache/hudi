@@ -80,6 +80,7 @@ public class HoodieRowCreateHandle implements Serializable {
   protected final HoodieInternalRowFileWriter fileWriter;
   protected final WriteStatus writeStatus;
   private final HoodieRecordLocation newRecordLocation;
+  private boolean closed = false;
 
   public HoodieRowCreateHandle(HoodieTable table,
                                HoodieWriteConfig writeConfig,
@@ -273,6 +274,7 @@ public class HoodieRowCreateHandle implements Serializable {
    * @return the {@link WriteStatus} containing the stats and status of the writes to this handle.
    */
   public WriteStatus close() throws IOException {
+    closed = true;
     fileWriter.close();
     HoodieWriteStat stat = writeStatus.getStat();
     stat.setPartitionPath(partitionPath);
@@ -295,8 +297,41 @@ public class HoodieRowCreateHandle implements Serializable {
     return writeStatus;
   }
 
+  /**
+   * Discards the file of this handle, whether it is still open or already closed. Called when the
+   * task attempt that owns the handle fails, is killed, or is not authorized to commit, so that
+   * none of its files outlive the attempt: they are not in any commit's write stats, and a storage
+   * listing would otherwise read them as data of the instant.
+   *
+   * <p>An open writer is closed first, to release its resources, and the file is then deleted.
+   * Close failures are ignored since the file is being discarded either way.
+   *
+   * @return {@code true} if the file is not on storage once this returns.
+   */
+  public boolean abort() {
+    if (!closed) {
+      closed = true;
+      try {
+        fileWriter.close();
+      } catch (Throwable t) {
+        log.warn("Failed to close the writer of aborted file {}; deleting it anyway", path, t);
+      }
+    }
+    HoodieStorage storage = table.getStorage();
+    try {
+      return !storage.exists(path) || storage.deleteFile(path) || !storage.exists(path);
+    } catch (IOException e) {
+      log.error("Failed to delete aborted file {}", path, e);
+      return false;
+    }
+  }
+
   public String getFileName() {
     return path.getName();
+  }
+
+  public StoragePath getPath() {
+    return path;
   }
 
   private static StoragePath makeNewPath(HoodieStorage storage, String partitionPath, String fileName, HoodieWriteConfig writeConfig) {

@@ -37,7 +37,7 @@ import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
 import org.apache.hudi.table.{BulkInsertPartitioner, HoodieTable}
 import org.apache.hudi.table.action.commit.{BucketBulkInsertDataInternalWriterHelper, BulkInsertDataInternalWriterHelper, ConsistentBucketBulkInsertDataInternalWriterHelper, ParallelismHelper}
 import org.apache.hudi.util.JFunction.toJavaSerializableFunctionUnchecked
-import org.apache.spark.TaskContext
+import org.apache.spark.{HoodieTaskCommitCoordination, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, Dataset, Row}
@@ -231,18 +231,37 @@ object HoodieDatasetBulkInsertHelper
               shouldPreserveHoodieMetadata)
         }
 
-        try {
-          iter.foreach(writer.write)
-        } catch {
-          case t: Throwable =>
-            writer.abort()
-            throw t
-        } finally {
-          writer.close()
-        }
-
-        writer.getWriteStatuses.asScala.iterator
+        writeTaskAttempt(iter, writer)
       }), SQLConf.get).toJavaRDD())
+  }
+
+  /**
+   * Writes the rows of one task attempt and returns its write statuses.
+   *
+   * Files are written at their final paths, so an attempt whose results Spark does not use must not
+   * leave any behind: it is not in the commit's write stats, yet a storage listing reads its files as
+   * data of the instant. Hence: close only on success (on object stores closing is what publishes a
+   * file, so closing on the failure path would publish a killed attempt's partial files, possibly
+   * after the commit completed), discard everything on failure, and only keep the files once the
+   * driver has authorized this attempt to commit.
+   */
+  private[hudi] def writeTaskAttempt(iter: Iterator[InternalRow],
+                                     writer: BulkInsertDataInternalWriterHelper): Iterator[WriteStatus] = {
+    try {
+      iter.foreach(writer.write)
+      val writeStatuses = writer.getWriteStatuses
+      // Last step on purpose: nothing may fail after the attempt is authorized
+      HoodieTaskCommitCoordination.authorizeCommit()
+      writeStatuses.asScala.iterator
+    } catch {
+      case t: Throwable =>
+        try {
+          writer.abort()
+        } catch {
+          case abortFailure: Throwable => t.addSuppressed(abortFailure)
+        }
+        throw t
+    }
   }
 
   private def dedupeRows(rdd: RDD[InternalRow], schema: StructType, preCombineFields: List[String], isGlobalIndex: Boolean, targetParallelism: Int): RDD[InternalRow] = {
