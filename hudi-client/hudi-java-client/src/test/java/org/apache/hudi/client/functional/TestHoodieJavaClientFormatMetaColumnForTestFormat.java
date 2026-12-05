@@ -36,12 +36,17 @@ import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.HoodieSchemaType;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
@@ -50,9 +55,12 @@ import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieUpsertException;
+import org.apache.hudi.exception.SchemaCompatibilityException;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
+import org.apache.hudi.metadata.HoodieIndexVersion;
+import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.table.HoodieJavaTable;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
@@ -82,6 +90,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
@@ -122,6 +131,55 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
   public static void tearDownAll() throws IOException {
     TestTableFormat.tearDown();
     FileSystem.closeAll();
+  }
+
+  @Test
+  void testCreateSchemaRejectsFormatMetaColumnWithDifferentCase() {
+    String column = INSTANT_TIME_COLUMN.toUpperCase(Locale.ROOT);
+    HoodieSchema schema = schemaWithColumn(column);
+    SchemaCompatibilityException error = assertThrows(SchemaCompatibilityException.class,
+        () -> newTestTable(schema)
+            .setTableFormatConfigs(Collections.singletonMap(TestTableFormat.INSTANT_TIME_COLUMN_ENABLED, "true"))
+            .initTable(storageConf.newInstance(), basePath));
+    assertTrue(error.getMessage().contains(column));
+  }
+
+  @Test
+  void testNewWriterRejectsNameThatAnOlderFormatDidNotReserve() throws IOException {
+    HoodieSchema schema = schemaWithColumn(INSTANT_TIME_COLUMN);
+    HoodieTableMetaClient reader = newTestTable(schema).initTable(storageConf.newInstance(), basePath);
+    HoodieTableMetaClient writer = TestTableFormat.setTableFormatConfigs(reader,
+        Collections.singletonMap(TestTableFormat.INSTANT_TIME_COLUMN_ENABLED, "true"));
+    assertTrue(reader.getTableFormat().getFormatMetaColumns().isEmpty());
+    assertTrue(reader.getTableConfig().getTableCreateSchema().get().getField(INSTANT_TIME_COLUMN).isPresent());
+    HoodieWriteConfig config = getConfigBuilder(schema.toString(), HoodieIndex.IndexType.SIMPLE).build();
+    HoodieTable<?, ?, ?, ?> table = HoodieJavaTable.create(config, context, writer);
+    assertThrows(SchemaCompatibilityException.class, table::validateSchema);
+  }
+
+  @Test
+  void testExplicitColumnStatsExcludeReservedNamesDuringInitialization() throws IOException {
+    initTable(HoodieTableType.COPY_ON_WRITE);
+    String reserved = INSTANT_TIME_COLUMN.toUpperCase(Locale.ROOT);
+    HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
+        .withColumnStatsIndexForColumns(reserved + ",rider").build();
+    Map<String, HoodieSchema> columns = HoodieTableMetadataUtil.getColumnsToIndex(
+        metaClient.getTableConfig(), metadataConfig, Lazy.eagerly(Option.empty()), true, HoodieIndexVersion.V1);
+    assertTrue(columns.containsKey("rider"));
+    assertFalse(columns.containsKey(reserved));
+  }
+
+  private static HoodieSchema schemaWithColumn(String name) {
+    return HoodieSchemaUtils.appendFieldsToSchema(HoodieSchema.parse(TRIP_EXAMPLE_SCHEMA),
+        Collections.singletonList(HoodieSchemaField.of(name, HoodieSchema.create(HoodieSchemaType.LONG))));
+  }
+
+  private static HoodieTableMetaClient.TableBuilder newTestTable(HoodieSchema schema) {
+    return HoodieTableMetaClient.newTableBuilder()
+        .setTableName("format_meta_columns")
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableFormat("test-format")
+        .setTableCreateSchema(schema.toString());
   }
 
   /**

@@ -30,6 +30,7 @@ import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
 import org.apache.hudi.avro.model.HoodieSavepointMetadata;
 import org.apache.hudi.client.transaction.TransactionManager;
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.HoodiePendingRollbackInfo;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -914,7 +915,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    * GenericRecords with writerSchema. Hence, we need to ensure that this conversion can take place without errors.
    */
   public void validateSchema() throws HoodieUpsertException, HoodieInsertException {
-
+    validateFormatMetaColumnNames();
     boolean shouldValidate = config.shouldValidateAvroSchema();
     boolean allowProjection = config.shouldAllowAutoEvolutionColumnDrop();
     if ((!shouldValidate && allowProjection)
@@ -957,6 +958,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    * {@link HoodieWriteConfig#SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP} or {@link HoodieWriteConfig#AVRO_SCHEMA_VALIDATE_ENABLE}.
    */
   public void validateAlterSchema() throws SchemaCompatibilityException {
+    validateFormatMetaColumnNames();
     Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
     if (indexMetadata.isEmpty()
         || getActiveTimeline().getCommitsTimeline().filterCompletedInstants().empty()
@@ -980,6 +982,13 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
       throw e;
     } catch (Exception e) {
       throw new SchemaCompatibilityException("Failed to read schema/check compatibility for base path " + metaClient.getBasePath(), e);
+    }
+  }
+
+  private void validateFormatMetaColumnNames() {
+    List<FormatMetaColumn> columns = metaClient.getTableFormat().getFormatMetaColumns();
+    if (!columns.isEmpty() && !StringUtils.isNullOrEmpty(config.getSchema())) {
+      FormatMetaColumn.validateSchema(HoodieSchema.parse(config.getSchema()), columns);
     }
   }
 
