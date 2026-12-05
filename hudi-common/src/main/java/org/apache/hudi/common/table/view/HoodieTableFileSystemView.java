@@ -81,6 +81,12 @@ public class HoodieTableFileSystemView extends IncrementalTimelineSyncFileSystem
   protected Map<HoodieFileGroupId, HoodieInstant> fgIdToReplaceInstants;
 
   /**
+   * Replaced file-group count per partition. Kept in memory so {@link #hasReplacedFilesInPartition} stays O(1)
+   * when {@link #fgIdToReplaceInstants} spills to disk, where its key set is a full copy.
+   */
+  private Map<String, Integer> partitionToReplacedFileGroupCount;
+
+  /**
    * Track file groups in pending clustering.
    */
   protected Map<HoodieFileGroupId, HoodieInstant> fgIdToPendingClustering;
@@ -414,22 +420,41 @@ public class HoodieTableFileSystemView extends IncrementalTimelineSyncFileSystem
 
   @Override
   protected void resetReplacedFileGroups(final Map<HoodieFileGroupId, HoodieInstant> replacedFileGroups) {
+    // Publish the filled counts before the map: hasReplacedFilesInPartition is read without the view lock,
+    // so a racing reader may over-report a partition (costing a scan) but never under-report one.
+    Map<String, Integer> counts = new ConcurrentHashMap<>();
+    replacedFileGroups.keySet().forEach(fileGroupId -> counts.merge(fileGroupId.getPartitionPath(), 1, Integer::sum));
+    partitionToReplacedFileGroupCount = counts;
     fgIdToReplaceInstants = createFileIdToReplaceInstantMap(replacedFileGroups);
   }
 
   @Override
   protected void addReplacedFileGroups(final Map<HoodieFileGroupId, HoodieInstant> replacedFileGroups) {
-    fgIdToReplaceInstants.putAll(replacedFileGroups);
+    replacedFileGroups.forEach((fileGroupId, instant) -> {
+      if (!fgIdToReplaceInstants.containsKey(fileGroupId)) {
+        partitionToReplacedFileGroupCount.merge(fileGroupId.getPartitionPath(), 1, Integer::sum);
+      }
+      fgIdToReplaceInstants.put(fileGroupId, instant);
+    });
   }
 
   @Override
   protected void removeReplacedFileIdsAtInstants(Set<String> instants) {
-    fgIdToReplaceInstants.entrySet().removeIf(entry -> instants.contains(entry.getValue().requestedTime()));
+    // Collect first: a spillable map's entrySet() is a copy, so removeIf on it would not remove anything.
+    List<HoodieFileGroupId> fileGroupIdsToRemove = fgIdToReplaceInstants.entrySet().stream()
+        .filter(entry -> instants.contains(entry.getValue().requestedTime()))
+        .map(Map.Entry::getKey)
+        .collect(Collectors.toList());
+    fileGroupIdsToRemove.forEach(fileGroupId -> {
+      if (fgIdToReplaceInstants.remove(fileGroupId) != null) {
+        partitionToReplacedFileGroupCount.computeIfPresent(fileGroupId.getPartitionPath(), (partition, count) -> count > 1 ? count - 1 : null);
+      }
+    });
   }
 
   @Override
   protected boolean hasReplacedFilesInPartition(String partitionPath) {
-    return fgIdToReplaceInstants.keySet().stream().anyMatch(fg -> fg.getPartitionPath().equals(partitionPath));
+    return partitionToReplacedFileGroupCount.containsKey(partitionPath);
   }
 
   @Override
@@ -445,6 +470,7 @@ public class HoodieTableFileSystemView extends IncrementalTimelineSyncFileSystem
     this.partitionToFileGroupsMap = null;
     this.fgIdToBootstrapBaseFile = null;
     this.fgIdToReplaceInstants = null;
+    this.partitionToReplacedFileGroupCount = null;
     this.fgIdToPendingClustering = null;
     this.closed = true;
   }
