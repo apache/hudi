@@ -1,0 +1,27 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+diff --git a/native/core/Cargo.toml b/native/core/Cargo.toml
+index a01bbb7f8..d25ca143e 100644
+--- a/native/core/Cargo.toml
++++ b/native/core/Cargo.toml
+@@ -91,6 +91,7 @@ hdfs-sys = {version = "0.3.1", optional = true, features = ["hdfs_3_3"]}
+ # iceberg-storage-opendal builds the crate anyway. `hdfs-opendal` adds its HDFS service.
+ opendal = { version = "0.58.1" }
+ iceberg = { workspace = true }
++hudi = { workspace = true }
+ iceberg-storage-opendal = { workspace = true }
+ reqsign-core = { workspace = true }
+ serde_json = "1.0"

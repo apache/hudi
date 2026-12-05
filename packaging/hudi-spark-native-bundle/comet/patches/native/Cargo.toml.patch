@@ -1,0 +1,29 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+diff --git a/native/Cargo.toml b/native/Cargo.toml
+index 7e834fd4c..236f0852d 100644
+--- a/native/Cargo.toml
++++ b/native/Cargo.toml
+@@ -76,6 +76,9 @@ rand = "0.10"
+ regex = "1.12.3"
+ thiserror = "2"
+ object_store = { version = "0.13.2", features = ["gcp", "azure", "aws", "http"] }
++# hudi-rs shares this workspace's arrow and DataFusion versions, so its batches
++# are this workspace's arrow batches.
++hudi = { git = "https://github.com/apache/hudi-rs.git", rev = "5d46686e5479ed5f5a9866f66252a095920bf867" }
+ url = "2.2"
+ aws-config = "1.8.18"
+ aws-credential-types = "1.2.13"
