@@ -23,6 +23,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.source.split.HoodieSourceSplitSerializer;
 import org.apache.hudi.source.split.SerializableComparator;
 
 import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
@@ -856,6 +857,31 @@ public class TestHoodieSourceSplitReader {
     assertEquals(3L, first.recordOffset(), "offset resumes at consumed + 1");
     // r4, r5 remain
     assertEquals(2, drainRecordCount(batch));
+  }
+
+  @Test
+  public void testLimitCapsMaterializationAfterRestoringSplitOffset() throws Exception {
+    HoodieSourceSplit split = createTestSplit(1, "file1");
+    split.updatePosition(0, 2L);
+    HoodieSourceSplitSerializer serializer = new HoodieSourceSplitSerializer();
+    HoodieSourceSplit restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(split));
+    TestSplitReaderFunction readerFunction = new TestSplitReaderFunction(Arrays.asList("r1", "r2", "r3", "r4"));
+    AtomicInteger materialized = new AtomicInteger();
+    readerFunction.setDrainProbe((buffered, hasNext) -> materialized.set(buffered));
+    try (HoodieSourceSplitReader<String> reader =
+        new HoodieSourceSplitReader<>(readerMetrics, () -> readerFunction, null, Option.of(new RecordLimiter(1)))) {
+      reader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(restored)));
+
+      RecordsWithSplitIds<HoodieRecordWithPosition<String>> batch = reader.fetch();
+      assertEquals(1, materialized.get());
+      assertEquals(restored.splitId(), batch.nextSplit());
+      HoodieRecordWithPosition<String> first = batch.nextRecordFromSplit();
+      assertNotNull(first);
+      assertEquals("r3", first.record());
+      assertEquals(3L, first.recordOffset());
+      assertNull(batch.nextRecordFromSplit());
+      assertEquals(Set.of(restored.splitId()), reader.fetch().finishedSplits());
+    }
   }
 
   /**
