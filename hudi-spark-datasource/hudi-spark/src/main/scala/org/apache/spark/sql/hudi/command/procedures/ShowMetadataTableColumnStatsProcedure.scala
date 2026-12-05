@@ -105,8 +105,9 @@ class ShowMetadataTableColumnStatsProcedure extends BaseProcedure with Procedure
     colStatsRecords.collectAsList().asScala
       .filter(c => allFileNames.contains(c.getFileName))
       .foreach { c =>
+        // A null null count marks a column the file holds no statistics for
         rows += Row(c.getFileName, c.getColumnName, getColumnStatsValue(c.getMinValue),
-          getColumnStatsValue(c.getMaxValue), c.getNullCount.longValue())
+          getColumnStatsValue(c.getMaxValue), c.getNullCount)
       }
 
     val results = rows.toList.sortBy(r => r.getString(1))
