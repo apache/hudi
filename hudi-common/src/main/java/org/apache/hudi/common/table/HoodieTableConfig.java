@@ -19,6 +19,7 @@
 package org.apache.hudi.common.table;
 
 import org.apache.hudi.HoodieVersion;
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.HoodieTableFormat;
 import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.bootstrap.index.hfile.HFileBootstrapIndex;
@@ -854,14 +855,29 @@ public class HoodieTableConfig extends HoodieConfig {
   }
 
   public HoodieTableFormat getTableFormat(TimelineLayoutVersion layoutVersion) {
-    String tableFormat = getStringOrDefault(TABLE_FORMAT);
+    return getTableFormat(this, layoutVersion);
+  }
+
+  static void validateCreateSchema(Properties properties, TimelineLayoutVersion layoutVersion) {
+    HoodieConfig config = HoodieConfig.copy(properties);
+    String schema = config.getString(CREATE_SCHEMA);
+    if (!isNullOrEmpty(schema) && !NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(config.getStringOrDefault(TABLE_FORMAT))) {
+      List<FormatMetaColumn> columns = getTableFormat(config, layoutVersion).getFormatMetaColumns();
+      if (!columns.isEmpty()) {
+        FormatMetaColumn.validateSchema(HoodieSchema.parse(schema), columns);
+      }
+    }
+  }
+
+  private static HoodieTableFormat getTableFormat(HoodieConfig config, TimelineLayoutVersion layoutVersion) {
+    String tableFormat = config.getStringOrDefault(TABLE_FORMAT);
     if (!tableFormat.equalsIgnoreCase(NativeTableFormat.TABLE_FORMAT)) {
       ServiceLoader<HoodieTableFormat> loader = ServiceLoader.load(HoodieTableFormat.class);
       List<String> foundFormats = new ArrayList<>();
       foundFormats.add(NativeTableFormat.TABLE_FORMAT);
       for (HoodieTableFormat tableFormatImpl : loader) {
         if (tableFormat.equalsIgnoreCase(tableFormatImpl.getName())) {
-          tableFormatImpl.init(props);
+          tableFormatImpl.init(config.getProps());
           return tableFormatImpl;
         }
         foundFormats.add(tableFormatImpl.getName());
