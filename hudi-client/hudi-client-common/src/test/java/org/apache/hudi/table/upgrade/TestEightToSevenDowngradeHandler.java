@@ -19,6 +19,8 @@
 
 package org.apache.hudi.table.upgrade;
 
+import org.apache.hudi.avro.model.HoodieArchivedMetaEntry;
+import org.apache.hudi.client.timeline.TimelineArchiverV1;
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
@@ -28,6 +30,7 @@ import org.apache.hudi.common.model.BootstrapIndexType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.table.timeline.MetadataConversionUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieUpgradeDowngradeException;
@@ -38,23 +41,30 @@ import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 
+import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.generic.IndexedRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.HoodieTableConfig.BOOTSTRAP_INDEX_CLASS_NAME;
 import static org.apache.hudi.common.table.HoodieTableConfig.BOOTSTRAP_INDEX_TYPE;
@@ -73,9 +83,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -97,12 +109,40 @@ class TestEightToSevenDowngradeHandler {
   HoodieWriteConfig config;
   @Mock
   SupportsUpgradeDowngrade upgradeDowngradeHelper;
+  @Mock
+  TimelineArchiverV1<?, ?, ?, ?> archiver;
+  @Captor
+  ArgumentCaptor<List<IndexedRecord>> flushedEntries;
 
   private EightToSevenDowngradeHandler downgradeHandler;
 
   @BeforeEach
   void setUp() {
     downgradeHandler = new EightToSevenDowngradeHandler();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {10, 11, 21})
+  void testFlushRetainsArchiveEntriesAtBatchBoundaries(int entryCount) throws Exception {
+    int batchSize = 10;
+    StoragePath archivePath = new StoragePath(baseDir.toURI());
+    List<HoodieArchivedMetaEntry> expected = new ArrayList<>();
+    try (MockedStatic<MetadataConversionUtils> metadataConversion = mockStatic(MetadataConversionUtils.class);
+         EightToSevenDowngradeHandler.ArchiveEntryFlusher flusher =
+             new EightToSevenDowngradeHandler.ArchiveEntryFlusher(metaClient, archiver, batchSize, archivePath)) {
+      for (int i = 0; i < entryCount; i++) {
+        String instant = Integer.toString(i + 1);
+        GenericRecord record = mock(GenericRecord.class);
+        HoodieArchivedMetaEntry entry = new HoodieArchivedMetaEntry();
+        entry.setCommitTime(instant);
+        metadataConversion.when(() -> MetadataConversionUtils.createMetaWrapper(metaClient, record)).thenReturn(entry);
+        expected.add(entry);
+        flusher.accept(instant, record);
+      }
+    }
+
+    verify(archiver, times((entryCount + batchSize - 1) / batchSize)).flushArchiveEntries(flushedEntries.capture(), eq(archivePath));
+    assertEquals(expected, flushedEntries.getAllValues().stream().flatMap(List::stream).collect(Collectors.toList()));
   }
 
   @Test
