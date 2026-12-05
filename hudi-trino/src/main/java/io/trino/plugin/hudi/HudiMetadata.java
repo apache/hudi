@@ -177,7 +177,7 @@ public class HudiMetadata
                 table.getStorage().getLocation(),
                 hoodieTableType,
                 getPartitionKeyColumnHandles(table, typeManager),
-                Lazy.lazily(() -> getMergeRequiredColumnHandles(table, typeManager, lazyMetaClient, getRecordMergerImpls(session), NANOSECONDS)),
+                Lazy.lazily(() -> getMergeRequiredColumnHandles(table, typeManager, lazyMetaClient, hudiTableSchema, getRecordMergerImpls(session), NANOSECONDS)),
                 ImmutableSet.of(),
                 TupleDomain.all(),
                 TupleDomain.all(),

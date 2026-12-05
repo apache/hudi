@@ -584,12 +584,14 @@ public final class HudiUtil
      * For a CUSTOM merge mode with a registered merger, it includes any data columns the merger reads at
      * merge time (e.g. an arbitrary decision column) so that those columns are read from the base file even
      * when the query does not project them -- without this the merger would see null for an un-projected
-     * column.
+     * column. The merger is asked against {@code lazyTableSchema}, the schema the table handle carries, so the
+     * schema is resolved once per handle.
      */
     public static List<HiveColumnHandle> getMergeRequiredColumnHandles(
             Table table,
             TypeManager typeManager,
             Lazy<HoodieTableMetaClient> lazyMetaClient,
+            Lazy<HoodieSchema> lazyTableSchema,
             List<String> recordMergerImpls,
             HiveTimestampPrecision timestampPrecision)
     {
@@ -615,14 +617,7 @@ public final class HudiUtil
                 TypedProperties props = new TypedProperties();
                 props.putAll(tableConfig.getProps());
                 props.setProperty(RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY, String.join(",", recordMergerImpls));
-                HoodieSchema tableSchema;
-                try {
-                    tableSchema = new TableSchemaResolver(metaClient).getTableSchema();
-                }
-                catch (Exception e) {
-                    throw new TrinoException(HUDI_SCHEMA_ERROR, "Failed to resolve table schema for merge column resolution", e);
-                }
-                String[] mandatoryFields = merger.get().getMandatoryFieldsForMerging(tableSchema, tableConfig, props);
+                String[] mandatoryFields = merger.get().getMandatoryFieldsForMerging(lazyTableSchema.get(), tableConfig, props);
                 if (mandatoryFields != null) {
                     Collections.addAll(requiredColumnNames, mandatoryFields);
                 }

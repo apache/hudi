@@ -33,6 +33,7 @@ import java.util.Map;
 import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.getFileLocation;
 import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.isTrinoSchemaOrPermissions;
 import static io.trino.plugin.hudi.testing.ResourceHudiTablesInitializer.TestingTable.HUDI_MULTI_FG_PT_V8_MOR;
+import static io.trino.plugin.hudi.testing.ResourceHudiTablesInitializer.TestingTable.HUDI_TIMESTAMP_KEYGEN_PT_EPOCH_TO_YYYY_MM_DD_HH_V8_MOR;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.DATA;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.INDEX_DEFINITION;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.LOG;
@@ -124,6 +125,25 @@ public class TestHudiNoCacheFileOperations
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 4)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", LOG), 2)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TIMELINE), 2)
+                        .build());
+    }
+
+    @Test
+    public void testRealtimeMergeSplitsReuseHandleSchema()
+    {
+        // Several of its file slices have log files and take the merge path. Workers merge with the schema the handle
+        // carries (tableSchemaStr) instead of resolving it per split, so timeline and log reads do not grow with the
+        // split count: resolving per split read the timeline 5 times and log files 20 times here
+        @Language("SQL") String query = "SELECT * FROM " + HUDI_TIMESTAMP_KEYGEN_PT_EPOCH_TO_YYYY_MM_DD_HH_V8_MOR.getRtTableName();
+        assertFileSystemAccesses(
+                query,
+                ImmutableMultiset.<FileOperationUtils.FileOperation>builder()
+                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 5)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 7)
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES))
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 7)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", LOG), 16)
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", TIMELINE))
                         .build());
     }
 
