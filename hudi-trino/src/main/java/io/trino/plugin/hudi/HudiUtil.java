@@ -60,6 +60,7 @@ import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecordMerger;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
@@ -84,6 +85,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -389,7 +391,7 @@ public final class HudiUtil
     {
         Type trinoType;
         try {
-            trinoType = AVRO_TYPE_HANDLER.typeFor(field.schema().toAvroSchema());
+            trinoType = AVRO_TYPE_HANDLER.typeFor(withoutNullOnlyFields(field.schema().toAvroSchema()));
         }
         catch (AvroTypeException e) {
             throw new TrinoException(HUDI_SCHEMA_ERROR,
@@ -484,7 +486,7 @@ public final class HudiUtil
      * Returns {@code projection} extended with a handle for every {@code dataSchema} field it does not
      * already carry (matched case-insensitively), typed from the field's Avro schema via
      * {@link #toColumnHandle}. Projection handles keep their order and instances; missing fields are
-     * appended in schema order.
+     * appended in schema order. Fields that can only hold null are left out ({@link #isNullOnly}).
      */
     public static List<HiveColumnHandle> appendMissingSchemaColumns(HoodieSchema dataSchema, List<HiveColumnHandle> projection)
     {
@@ -494,11 +496,92 @@ public final class HudiUtil
 
         List<HiveColumnHandle> columns = new ArrayList<>(projection);
         for (HoodieSchemaField field : dataSchema.getFields()) {
-            if (existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
+            if (!isNullOnly(field) && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
                 columns.add(toColumnHandle(field));
             }
         }
         return columns;
+    }
+
+    /**
+     * Whether a field can only hold null: {@code "null"}, or a union of nothing but {@code "null"}. Such a field has no
+     * Trino type and no column: the Parquet writer does not write it and Hive sync does not register it. The file-group
+     * reader fills it with null, its only value, so readers leave it out rather than ask for a type it does not have.
+     * {@link #toColumnHandle} leaves out such fields nested in a record.
+     */
+    public static boolean isNullOnly(HoodieSchemaField field)
+    {
+        HoodieSchema schema = field.schema();
+        return schema.isSchemaNull()
+                || (schema.getType() == HoodieSchemaType.UNION && schema.getTypes().stream().allMatch(HoodieSchema::isSchemaNull));
+    }
+
+    /**
+     * {@code schema} without the record fields that can only hold null, at any depth, for typing a column whose record
+     * schema nests one: Hive sync leaves such a field out of the struct, the Parquet writer does not write it, and Trino
+     * has no type for it. Returns {@code schema} itself when it nests none.
+     */
+    private static Schema withoutNullOnlyFields(Schema schema)
+    {
+        return withoutNullOnlyFields(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static Schema withoutNullOnlyFields(Schema schema, Set<Schema> recordsInProgress)
+    {
+        return switch (schema.getType()) {
+            case RECORD -> {
+                if (!recordsInProgress.add(schema)) {
+                    // A recursive record: left as is, Trino fails to type it either way
+                    yield schema;
+                }
+                boolean pruned = false;
+                List<Schema.Field> fields = new ArrayList<>();
+                for (Schema.Field field : schema.getFields()) {
+                    if (isNullOnly(field.schema())) {
+                        pruned = true;
+                        continue;
+                    }
+                    Schema fieldSchema = withoutNullOnlyFields(field.schema(), recordsInProgress);
+                    pruned |= fieldSchema != field.schema();
+                    // Only typed, so the field's default and doc are not carried
+                    fields.add(new Schema.Field(field.name(), fieldSchema));
+                }
+                recordsInProgress.remove(schema);
+                if (!pruned) {
+                    yield schema;
+                }
+                if (fields.isEmpty()) {
+                    throw new TrinoException(HUDI_SCHEMA_ERROR, "Trino has no row type without fields, and every field of record %s can only hold null"
+                            .formatted(schema.getFullName()));
+                }
+                yield Schema.createRecord(schema.getName(), schema.getDoc(), schema.getNamespace(), schema.isError(), fields);
+            }
+            case ARRAY -> {
+                Schema elementType = withoutNullOnlyFields(schema.getElementType(), recordsInProgress);
+                yield elementType == schema.getElementType() ? schema : Schema.createArray(elementType);
+            }
+            case MAP -> {
+                Schema valueType = withoutNullOnlyFields(schema.getValueType(), recordsInProgress);
+                yield valueType == schema.getValueType() ? schema : Schema.createMap(valueType);
+            }
+            case UNION -> {
+                List<Schema> types = schema.getTypes().stream()
+                        .map(type -> withoutNullOnlyFields(type, recordsInProgress))
+                        .toList();
+                boolean pruned = false;
+                for (int i = 0; i < types.size(); i++) {
+                    pruned |= types.get(i) != schema.getTypes().get(i);
+                }
+                yield pruned ? Schema.createUnion(types) : schema;
+            }
+            default -> schema;
+        };
+    }
+
+    private static boolean isNullOnly(Schema schema)
+    {
+        return schema.getType() == Schema.Type.NULL
+                || (schema.getType() == Schema.Type.UNION && schema.getTypes().stream().allMatch(type -> type.getType() == Schema.Type.NULL));
     }
 
     public static List<HiveColumnHandle> prependHudiMetaAndMergeRequiredColumns(HudiTableHandle tableHandle, List<HiveColumnHandle> dataColumns)
@@ -711,7 +794,7 @@ public final class HudiUtil
         List<HiveColumnHandle> columns = new ArrayList<>(projection);
         for (String name : requiredNames) {
             HoodieSchemaField field = schemaFields.get(name.toLowerCase(Locale.ROOT));
-            if (field != null && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
+            if (field != null && !isNullOnly(field) && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
                 columns.add(toColumnHandle(field));
             }
         }

@@ -167,8 +167,10 @@ public class HudiTrinoReaderContext
         // The base read reuses the pre-built page source, so it can only satisfy requiredSchema fields the
         // read projection carries. The connector predicts the file-group reader's demands up front
         // (HudiUtil.getMergeRequiredColumnHandles, HudiPageSourceProvider.requiresFullSchemaRead); if the
-        // two ever drift, fail loudly here instead of silently merging with null column values.
+        // two ever drift, fail loudly here instead of silently merging with null column values. A field that can only
+        // hold null has no column to read; the serializer leaves it null, which is its only value.
         List<String> missingColumns = requiredSchema.getFields().stream()
+                .filter(field -> !HudiUtil.isNullOnly(field))
                 .map(HoodieSchemaField::name)
                 .filter(name -> !baseProjectionNames.contains(name.toLowerCase(Locale.ROOT)))
                 .toList();
@@ -179,7 +181,7 @@ public class HudiTrinoReaderContext
                             + "FileGroupReaderSchemaHandler.generateRequiredSchema.",
                     missingColumns));
         }
-        // Every requiredSchema field is in the base projection (checked above) and every projected column is
+        // Every requiredSchema field but the null-only ones is in the base projection (checked above) and every projected column is
         // a requiredSchema field (the file-group reader's required schema always contains the full requested
         // schema), so the by-name channel mapping resolves in both directions.
         return createRecordIterator(pageSource, new HudiAvroSerializer(columnHandles, prefilledColumnValues, requiredSchema.toAvroSchema()));
@@ -197,6 +199,10 @@ public class HudiTrinoReaderContext
     {
         List<HiveColumnHandle> handles = new ArrayList<>();
         for (HoodieSchemaField field : requiredSchema.getFields()) {
+            if (HudiUtil.isNullOnly(field)) {
+                // No column to read and no Trino type; the serializer leaves the field null
+                continue;
+            }
             // A projection handle may carry the lowercased metastore column name (e.g. 'op' for the
             // DMS delete key 'Op'); that is fine on this path: parquet columns resolve
             // case-insensitively, the serializer maps channels into requiredSchema positions

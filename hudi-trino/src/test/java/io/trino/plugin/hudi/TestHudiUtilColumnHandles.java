@@ -116,6 +116,29 @@ class TestHudiUtilColumnHandles
     }
 
     @Test
+    public void testNestedNullOnlyFieldsAreLeftOut()
+    {
+        // Hive sync leaves a null-only member out of a struct at any depth, and Trino has no type for it
+        Schema inner = SchemaBuilder.record("inner").fields()
+                .requiredString("label")
+                .name("always_null").type().nullType().noDefault()
+                .endRecord();
+        HiveColumnHandle rowHandle = toColumnHandle("rec", SchemaBuilder.record("rec").fields()
+                .requiredInt("a")
+                .name("null_union").type(Schema.createUnion(Schema.create(Schema.Type.NULL))).noDefault()
+                .name("inner").type().optional().type(inner)
+                .name("inners").type().array().items(inner).noDefault()
+                .endRecord());
+        assertThat(rowHandle.getHiveType())
+                .isEqualTo(HiveType.valueOf("struct<a:int,inner:struct<label:string>,inners:array<struct<label:string>>>"));
+
+        assertThatThrownBy(() -> toColumnHandle("rec", SchemaBuilder.record("rec").fields()
+                .name("always_null").type().nullType().noDefault()
+                .endRecord()))
+                .hasMessageContaining("every field of record rec can only hold null");
+    }
+
+    @Test
     public void testNullableUnionOfLogicalType()
     {
         Schema nullableDate = SchemaBuilder.unionOf().nullType().and()
@@ -153,6 +176,23 @@ class TestHudiUtilColumnHandles
         assertThat(expanded.get(1).getType()).isEqualTo(VARCHAR);
         assertThat(expanded.get(2).getName()).isEqualTo("col_c");
         assertThat(expanded.get(2).getType()).isEqualTo(INTEGER);
+    }
+
+    @Test
+    public void testAppendMissingSchemaColumnsSkipsNullOnlyFields()
+    {
+        HoodieSchema dataSchema = HoodieSchema.fromAvroSchema(SchemaBuilder.record("rec").fields()
+                .requiredString("col_a")
+                .name("always_null").type().nullType().noDefault()
+                .name("null_union").type(Schema.createUnion(Schema.create(Schema.Type.NULL))).noDefault()
+                .optionalLong("col_b")
+                .endRecord());
+
+        // A field that can only hold null has no Trino type and no column in the files; it is left out, not typed.
+        // A nullable field is not null-only
+        assertThat(appendMissingSchemaColumns(dataSchema, List.of()))
+                .extracting(HiveColumnHandle::getName)
+                .containsExactly("col_a", "col_b");
     }
 
     @Test
