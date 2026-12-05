@@ -108,6 +108,17 @@ env:
 # is skipped, and a job whose need was skipped is skipped too unless its condition calls a status
 # function, so the route starts with `!cancelled()`. A failed `changes` job leaves the output
 # empty, so the test jobs run.
+#
+# Maven cache: the build jobs cache ~/.m2/repository with actions/cache, keyed by the profiles of
+# their matrix entry, for ex maven-Linux-scala-2.13-spark4.2-<hash of every pom.xml>. setup-java's
+# `cache: maven` keys only by that hash, so every job and workflow that uses it shares one entry,
+# the first job to finish writes it, and the rest restore whatever that job happened to need. A
+# Trino job sealed it once, and the Spark 4.2 jobs then fetched their whole dependency set from
+# Maven Central in parallel until Central answered 429 (#21105). restore-keys lets a pom change
+# start from the family's previous entry instead of an empty repository. The entries are about
+# 2 GB each against the 10 GB per-repository limit, so add a family only for a new dependency
+# set, not per job. validate-bundles and integration-tests still use `cache: maven`: they run
+# several profile sets and no family job reads that entry.
 jobs:
   # Decides on a merge-queue run whether the entry changes only docs and images, so that the test
   # jobs can skip; see DOCS_ONLY above. The excluded patterns are the negated patterns of the push
@@ -180,7 +191,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -259,7 +276,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -307,7 +330,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         id: build
         env:
@@ -414,7 +443,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Docker image
         run: docker build -t hudi-ci .
       - name: Build Project
@@ -832,7 +867,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -894,7 +935,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -958,7 +1005,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1023,7 +1076,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1081,7 +1140,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1143,7 +1208,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1209,7 +1280,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1311,7 +1388,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1377,7 +1460,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1519,7 +1608,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: 'scala-2.12'
@@ -1581,7 +1676,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Cache Maven repository
+        # Per dependency family, not setup-java's shared key: see the note above `jobs:`.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: 'scala-2.12'
