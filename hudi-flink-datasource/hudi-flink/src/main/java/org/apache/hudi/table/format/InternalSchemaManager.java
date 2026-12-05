@@ -29,6 +29,7 @@ import org.apache.hudi.common.schema.internal.utils.InternalSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.timeline.InstantFileNameGenerator;
 import org.apache.hudi.common.table.timeline.TimelineLayout;
 import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
@@ -39,6 +40,8 @@ import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.util.HoodieSchemaConverter;
 
+import lombok.AccessLevel;
+import lombok.AllArgsConstructor;
 import lombok.Getter;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.util.Preconditions;
@@ -57,6 +60,7 @@ import java.util.stream.IntStream;
  * If field is renamed in queried schema, its old name will be returned, which is relevant at the provided time.
  * If type of field is changed, its old type will be returned, and projection will be created that will convert the old type to the queried one.
  */
+@AllArgsConstructor(access = AccessLevel.PRIVATE)
 public class InternalSchemaManager implements Serializable {
 
   private static final long serialVersionUID = 1L;
@@ -71,9 +75,10 @@ public class InternalSchemaManager implements Serializable {
   private final TimelineLayout layout;
   private final HoodieTableConfig tableConfig;
   private final StorageConfiguration<?> storageConf;
+  private final TableState readerTableState;
 
   public static InternalSchemaManager get(StorageConfiguration<?> conf, HoodieTableMetaClient metaClient) {
-    if (!isSchemaEvolutionEnabled(conf)) {
+    if (metaClient == null || !isSchemaEvolutionEnabled(conf)) {
       return DISABLED;
     }
     Option<InternalSchema> internalSchema = new TableSchemaResolver(metaClient).getTableInternalSchemaFromCommitMetadata();
@@ -93,12 +98,13 @@ public class InternalSchemaManager implements Serializable {
 
   public InternalSchemaManager(StorageConfiguration<?> storageConf, InternalSchema querySchema, String validCommits, String tablePath,
                                TimelineLayout layout, HoodieTableConfig tableConfig) {
-    this.storageConf = storageConf;
-    this.querySchema = querySchema;
-    this.validCommits = validCommits;
-    this.tablePath = tablePath;
-    this.layout = layout;
-    this.tableConfig = tableConfig;
+    this(querySchema, validCommits, tablePath, layout, tableConfig, storageConf, null);
+  }
+
+  /** Resolves Parquet file schemas from the same split snapshot as the file-group reader's log schemas. */
+  public InternalSchemaManager withTableState(TableState tableState, StorageConfiguration<?> taskStorageConf) {
+    return querySchema.isEmptySchema() ? this
+        : new InternalSchemaManager(querySchema, validCommits, tablePath, layout, tableConfig, taskStorageConf, tableState);
   }
 
   /**
@@ -117,10 +123,13 @@ public class InternalSchemaManager implements Serializable {
       return querySchema;
     }
     long commitInstantTime = Long.parseLong(FSUtils.getCommitTime(fileName));
-    InternalSchema fileSchema = InternalSchemaCache.getInternalSchemaByVersionId(
-        commitInstantTime, tablePath,
-        HoodieStorageUtils.getStorage(tablePath, storageConf),
-        validCommits, layout, tableConfig);
+    InternalSchema fileSchema = readerTableState != null ? readerTableState.getInternalSchema(commitInstantTime) : null;
+    if (fileSchema == null || fileSchema.isEmptySchema()) {
+      // A file written before schema evolution was enabled may have no entry in the history. The
+      // original resolver can recover its schema from the write commit's metadata (including Avro).
+      fileSchema = InternalSchemaCache.getInternalSchemaByVersionId(commitInstantTime, tablePath,
+          HoodieStorageUtils.getStorage(tablePath, storageConf), validCommits, layout, tableConfig);
+    }
     if (querySchema.equals(fileSchema)) {
       return InternalSchema.getEmptyInternalSchema();
     }

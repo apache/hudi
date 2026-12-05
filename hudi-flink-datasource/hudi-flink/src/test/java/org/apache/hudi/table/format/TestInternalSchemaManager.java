@@ -22,15 +22,22 @@ package org.apache.hudi.table.format;
 import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.schema.internal.Types;
+import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.InternalSchemaCache;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.types.DataType;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -40,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
 
 /**
  * Tests read-time schema reconciliation in {@link InternalSchemaManager}.
@@ -159,9 +167,29 @@ class TestInternalSchemaManager {
           () -> InternalSchemaCache.getInternalSchemaByVersionId(
               1L, null, storage, null, null, null)).thenReturn(querySchema);
 
-      assertTrue(
-          manager.getMergeSchema("file-id_1-0-1_001.parquet").isEmptySchema());
+      String file = "file-id_1-0-1_001.parquet";
+      assertTrue(manager.getMergeSchema(file).isEmptySchema());
+      // The original commit-metadata resolver must still be available for a file with no
+      // historical schema, e.g. one written before schema evolution was enabled.
+      TableState snapshot = TableState.of(new StoragePath("/table"), new HoodieTableConfig(), Option.empty(), Option.of(""));
+      assertTrue(manager.withTableState(snapshot, null).getMergeSchema(file).isEmptySchema());
+      schemaCache.verify(() -> InternalSchemaCache.getInternalSchemaByVersionId(
+          1L, null, storage, null, null, null), times(2));
     }
+  }
+
+  @Test
+  void testGetMergeSchemaFromSplitHistory() {
+    InternalSchema original = new InternalSchema(1L, Types.RecordType.get(Types.Field.get(0, false, "old_name", Types.IntType.get())));
+    InternalSchema renamed = new InternalSchema(3L, Types.RecordType.get(Types.Field.get(0, false, "new_name", Types.IntType.get())));
+    TableState snapshot = TableState.of(new StoragePath("/table"), new HoodieTableConfig(), Option.empty(),
+        Option.of(SerDeHelper.toJson(Arrays.asList(original, renamed))));
+    InternalSchemaManager manager = manager(renamed).withTableState(snapshot, null);
+
+    InternalSchema merged = manager.getMergeSchema("file-id_1-0-1_002.parquet");
+    assertArrayEquals(new String[] {"old_name"}, manager.getMergeFieldNames(merged, new String[] {"new_name"}));
+    assertTrue(manager.getMergeSchema("file-id_1-0-1_003.parquet").isEmptySchema());
+    assertSame(InternalSchemaManager.DISABLED, InternalSchemaManager.DISABLED.withTableState(snapshot, null));
   }
 
   @Test

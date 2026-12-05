@@ -21,18 +21,27 @@ package org.apache.hudi.source.enumerator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 
+import lombok.AllArgsConstructor;
 import lombok.Value;
 
 import java.io.Serializable;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Map;
 
 /**
  * State of Hoodie split enumerator. Mainly include the states of pending splits of split provider.
  */
 @Value
+@AllArgsConstructor
 public class HoodieSplitEnumeratorState implements Serializable {
 
   Collection<HoodieSourceSplitState> pendingSplitStates;
   Option<String> lastEnumeratedInstant;
   Option<String> lastEnumeratedInstantOffset;
+  Map<Long, byte[]> snapshots;
+
+  public HoodieSplitEnumeratorState(Collection<HoodieSourceSplitState> pending, Option<String> instant, Option<String> offset) {
+    this(pending, instant, offset, Collections.emptyMap());
+  }
 }

@@ -42,7 +42,7 @@ import java.util.Set;
  */
 @Internal
 public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<HoodieSourceSplit> {
-  private static final int VERSION = 1;
+  private static final int VERSION = 2;
 
   @Override
   public int getVersion() {
@@ -140,6 +140,7 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
         }
       }
 
+      out.writeLong(obj.getSnapshotId());
       out.flush();
       return baos.toByteArray();
     }
@@ -147,6 +148,9 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
 
   @Override
   public HoodieSourceSplit deserialize(int version, byte[] serialized) throws IOException {
+    if (version != 1 && version != VERSION) {
+      throw new IOException("Unsupported split version: " + version);
+    }
     try (ByteArrayInputStream bais = new ByteArrayInputStream(serialized);
          DataInputStream in = new DataInputStream(bais)) {
 
@@ -227,6 +231,7 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
 
       // Create HoodieSourceSplit object
       boolean isCdcSplit = in.readBoolean();
+      HoodieSourceSplit split;
       if (isCdcSplit) {
         long maxCompactionMemoryInBytes = in.readLong();
         int changesCount = in.readInt();
@@ -241,13 +246,10 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
             throw new IOException("Failed to deserialize HoodieCDCFileSplit", e);
           }
         }
-        HoodieCdcSourceSplit cdcSplit = new HoodieCdcSourceSplit(splitNum, tablePath,
+        split = new HoodieCdcSourceSplit(splitNum, tablePath,
             maxCompactionMemoryInBytes, fileId, partitionPath, changes, mergeType, latestCommit);
-        cdcSplit.updatePosition(fileOffset, consumed);
-        return cdcSplit;
-      }
-
-      HoodieSourceSplit split = new HoodieSourceSplit(
+      } else {
+        split = new HoodieSourceSplit(
               splitNum,
               basePath,
               logPaths,
@@ -257,6 +259,10 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
               latestCommit,
               fileId,
               instantRangeOption);
+      }
+      if (version >= 2) {
+        split.setSnapshotId(in.readLong());
+      }
 
       // Update position to restore consumed and fileOffset
       split.updatePosition(fileOffset, consumed);

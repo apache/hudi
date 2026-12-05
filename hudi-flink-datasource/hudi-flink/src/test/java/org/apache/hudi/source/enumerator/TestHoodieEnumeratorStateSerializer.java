@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -247,8 +248,23 @@ public class TestHoodieEnumeratorStateSerializer {
   }
 
   @Test
+  void restoresVersionOneCheckpointWithPartiallyConsumedSplit() throws IOException {
+    // A v1 enumerator with one nested v1 split; these bytes must not track the current writer.
+    byte[] checkpoint = Base64.getDecoder().decode(
+        "AAAAAQAAADgAAAADAAAABi90YWJsZQABcAAPcGF5bG9hZF9jb21iaW5lAAMxMDEAAWYAAAAAAAAAAgAAAAEAAAAKVU5BU1NJR05FRAEAAzEwMQEAAzEyMA==");
+    HoodieSplitEnumeratorState restored = serializer.deserialize(1, checkpoint);
+    assertTrue(restored.getSnapshots().isEmpty());
+    assertEquals("120", restored.getLastEnumeratedInstantOffset().get());
+    HoodieSourceSplit split = restored.getPendingSplitStates().iterator().next().getSplit();
+    assertEquals("3:f", split.splitId());
+    assertEquals(0L, split.getSnapshotId());
+    assertEquals(2L, split.getConsumed());
+    assertEquals(1, split.getFileOffset());
+  }
+
+  @Test
   public void testGetVersion() {
-    assertEquals(1, serializer.getVersion());
+    assertEquals(2, serializer.getVersion());
   }
 
   @Test

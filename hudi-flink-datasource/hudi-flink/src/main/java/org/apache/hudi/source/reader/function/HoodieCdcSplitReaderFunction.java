@@ -27,11 +27,12 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCache;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
-import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCSupplementalLoggingMode;
 import org.apache.hudi.common.table.cdc.HoodieCDCUtils;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.configuration.FlinkOptions;
@@ -43,6 +44,7 @@ import org.apache.hudi.source.ExpressionPredicates;
 import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.table.format.FilePathUtils;
+import org.apache.hudi.table.format.FlinkRowDataReaderContext;
 import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.table.format.RecordIterators;
@@ -51,7 +53,6 @@ import org.apache.hudi.table.format.cdc.CdcInputFormat;
 import org.apache.hudi.table.format.cdc.CdcIterators;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 import org.apache.hudi.table.format.mor.MergeOnReadTableState;
-import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.util.VectorConversionUtils;
 
 import lombok.extern.slf4j.Slf4j;
@@ -82,7 +83,6 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
 
   private final List<DataType> fieldTypes;
   private final MergeOnReadTableState tableState;
-  private transient HoodieTableMetaClient metaClient;
   // Fallback reader for non-CDC splits (e.g. snapshot reads when read.start-commit='earliest')
   private transient HoodieSplitReaderFunction fallbackReaderFunction;
   private transient DataType[] readFieldTypes;
@@ -125,16 +125,18 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
 
     HoodieCDCSupplementalLoggingMode mode = OptionsResolver.getCDCSupplementalLoggingMode(conf);
 
-    CdcImageManager imageManager = new CdcImageManager(
-        tableState.getRowType(), getWriteConfig(), this::getFileSliceIterator);
+    SplitReadContext context = readContextForSplit(split);
+    CdcImageManager imageManager = new CdcImageManager(tableState.getRowType(), getWriteConfig(),
+        imageSplit -> getFileSliceIterator(imageSplit, context));
 
-    Function<HoodieCDCFileSplit, ClosableIterator<RowData>> recordIteratorFunc =
-        cdcFileSplit -> createRecordIteratorSafe(
-            cdcSplit.getTablePath(),
-            cdcSplit.getMaxCompactionMemoryInBytes(),
-            cdcFileSplit,
-            mode,
-            imageManager);
+    Function<HoodieCDCFileSplit, ClosableIterator<RowData>> recordIteratorFunc = cdcFileSplit -> {
+      try {
+        return createRecordIterator(cdcSplit.getTablePath(), cdcSplit.getMaxCompactionMemoryInBytes(),
+            cdcFileSplit, mode, imageManager, context);
+      } catch (IOException e) {
+        throw new HoodieException("Failed to create CDC record iterator for split: " + cdcFileSplit, e);
+      }
+    };
 
     // The CdcFileSplitsIterator owns the imageManager and its per-split record iterators; closing it
     // (via the base class closeCurrentSplit) releases them. The base class handles the consumed-offset
@@ -145,6 +147,15 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
   @Override
   protected RowType producedRowType() {
     return tableState.getRequiredRowType();
+  }
+
+  @Override
+  public void close() throws Exception {
+    try (HoodieSplitReaderFunction ignored = fallbackReaderFunction) {
+      super.close();
+    } finally {
+      fallbackReaderFunction = null;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -165,25 +176,13 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
     return fallbackReaderFunction;
   }
 
-  private ClosableIterator<RowData> createRecordIteratorSafe(
-      String tablePath,
-      long maxCompactionMemoryInBytes,
-      HoodieCDCFileSplit fileSplit,
-      HoodieCDCSupplementalLoggingMode mode,
-      CdcImageManager imageManager) {
-    try {
-      return createRecordIterator(tablePath, maxCompactionMemoryInBytes, fileSplit, mode, imageManager);
-    } catch (IOException e) {
-      throw new HoodieException("Failed to create CDC record iterator for split: " + fileSplit, e);
-    }
-  }
-
   private ClosableIterator<RowData> createRecordIterator(
       String tablePath,
       long maxCompactionMemoryInBytes,
       HoodieCDCFileSplit fileSplit,
       HoodieCDCSupplementalLoggingMode mode,
-      CdcImageManager imageManager) throws IOException {
+      CdcImageManager imageManager,
+      SplitReadContext context) throws IOException {
 
     final HoodieSchema tableSchema = HoodieSchema.parse(tableState.getTableSchema());
     final HoodieSchema requiredSchema = HoodieSchema.parse(tableState.getRequiredSchema());
@@ -192,7 +191,7 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
         ValidationUtils.checkState(fileSplit.getCdcFiles() != null && fileSplit.getCdcFiles().size() == 1,
             "CDC file path should exist and be singleton for BASE_FILE_INSERT");
         String path = new Path(tablePath, fileSplit.getCdcFiles().get(0)).toString();
-        return new CdcIterators.AddBaseFileIterator(getBaseFileIterator(path));
+        return new CdcIterators.AddBaseFileIterator(getBaseFileIterator(path, context.schemaManager));
       }
       case BASE_FILE_DELETE: {
         ValidationUtils.checkState(fileSplit.getBeforeFileSlice().isPresent(),
@@ -200,7 +199,7 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
         MergeOnReadInputSplit inputSplit = CdcIterators.fileSlice2Split(
             tablePath, fileSplit.getBeforeFileSlice().get(), maxCompactionMemoryInBytes);
         return new CdcIterators.RemoveBaseFileIterator(
-            tableState.getRequiredRowType(), tableState.getRequiredPositions(), getFileSliceIterator(inputSplit));
+            tableState.getRequiredRowType(), tableState.getRequiredPositions(), getFileSliceIterator(inputSplit, context));
       }
       case AS_IS: {
         HoodieSchema dataSchema = HoodieSchemaUtils.removeMetadataFields(tableSchema);
@@ -229,12 +228,15 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
             "CDC file path should exist and be singleton for LOG_FILE");
         String logFilePath = new Path(tablePath, fileSplit.getCdcFiles().get(0)).toString();
         MergeOnReadInputSplit split = CdcIterators.singleLogFile2Split(tablePath, logFilePath, maxCompactionMemoryInBytes);
-        ClosableIterator<HoodieRecord<RowData>> recordIterator = getFileSliceHoodieRecordIterator(split);
+        TableState state = context.tableState.get();
+        ClosableIterator<HoodieRecord<RowData>> recordIterator = getFileSliceHoodieRecordIterator(split, context);
         try {
+          FlinkRowDataReaderContext readerContext = new FlinkRowDataReaderContext(
+              getStorage().getConf(), () -> context.schemaManager, Collections.emptyList(), state.getTableConfig(), Option.empty());
           return new CdcIterators.DataLogFileIterator(
               maxCompactionMemoryInBytes, imageManager, fileSplit, tableSchema,
               tableState.getRequiredRowType(), tableState.getRequiredPositions(),
-              recordIterator, getMetaClient(), getWriteConfig());
+              recordIterator, state.getTableConfig(), readerContext, getWriteConfig());
         } catch (IOException | RuntimeException | Error e) {
           closeSuppressing(recordIterator, e);
           throw e;
@@ -243,7 +245,7 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
       case REPLACE_COMMIT: {
         return new CdcIterators.ReplaceCommitIterator(
             tablePath, tableState.getRequiredRowType(), tableState.getRequiredPositions(),
-            maxCompactionMemoryInBytes, fileSplit, this::getFileSliceIterator);
+            maxCompactionMemoryInBytes, fileSplit, imageSplit -> getFileSliceIterator(imageSplit, context));
       }
       default:
         throw new AssertionError("Unexpected CDC file split infer case: " + fileSplit.getCdcInferCase());
@@ -251,44 +253,38 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
   }
 
   /** Reads the full-schema before/after image for a file slice (emitDelete=false). */
-  private ClosableIterator<RowData> getFileSliceIterator(MergeOnReadInputSplit split) {
-    FileSlice fileSlice = buildFileSlice(split);
-    final HoodieSchema tableSchema = HoodieSchemaCache.intern(HoodieSchema.parse(tableState.getTableSchema()));
+  private ClosableIterator<RowData> getFileSliceIterator(MergeOnReadInputSplit split, SplitReadContext context) {
     try {
-      HoodieRecordReader<RowData> reader = FormatUtils.createRecordReader(
-          getMetaClient(), getWriteConfig(), internalSchemaManager, fileSlice,
-          tableSchema, tableSchema, split.getLatestCommit(),
-          FlinkOptions.REALTIME_PAYLOAD_COMBINE, false,
-          predicates, split.getInstantRange());
-      return reader.getClosableIterator();
+      return createFileSliceReader(split, context, false).getClosableIterator();
     } catch (IOException e) {
       throw new HoodieIOException("Failed to create file slice iterator for split: " + split, e);
     }
   }
 
   /** Reads a single log file and returns a typed {@link HoodieRecord} iterator (for LOG_FILE CDC inference). */
-  private ClosableIterator<HoodieRecord<RowData>> getFileSliceHoodieRecordIterator(MergeOnReadInputSplit split) {
-    FileSlice fileSlice = buildFileSlice(split);
-    final HoodieSchema tableSchema = HoodieSchemaCache.intern(HoodieSchema.parse(tableState.getTableSchema()));
+  private ClosableIterator<HoodieRecord<RowData>> getFileSliceHoodieRecordIterator(
+      MergeOnReadInputSplit split, SplitReadContext context) {
     try {
-      HoodieRecordReader<RowData> reader = FormatUtils.createRecordReader(
-          getMetaClient(), getWriteConfig(), internalSchemaManager, fileSlice,
-          tableSchema, tableSchema, split.getLatestCommit(),
-          FlinkOptions.REALTIME_PAYLOAD_COMBINE, true,
-          predicates, split.getInstantRange());
-      return reader.getClosableHoodieRecordIterator();
+      return createFileSliceReader(split, context, true).getClosableHoodieRecordIterator();
     } catch (IOException e) {
       throw new HoodieIOException("Failed to create Hoodie record iterator for split: " + split, e);
     }
   }
 
+  private HoodieRecordReader<RowData> createFileSliceReader(MergeOnReadInputSplit split, SplitReadContext context, boolean emitDelete) {
+    HoodieSchema schema = HoodieSchemaCache.intern(HoodieSchema.parse(tableState.getTableSchema()));
+    return FormatUtils.createRecordReader(context.tableState.get(), getStorage(), getWriteConfig(), context.schemaManager,
+        buildFileSlice(split), schema, schema, split.getLatestCommit(), FlinkOptions.REALTIME_PAYLOAD_COMBINE,
+        emitDelete, predicates, split.getInstantRange());
+  }
+
   /** Reads a CDC base file returning required-schema records. */
-  private ClosableIterator<RowData> getBaseFileIterator(String path) throws IOException {
+  private ClosableIterator<RowData> getBaseFileIterator(String path, InternalSchemaManager schemaManager) throws IOException {
     if (path.endsWith(HoodieFileFormat.LANCE.getFileExtension())) {
       if (requiredSchema == null) {
         requiredSchema = HoodieSchemaCache.intern(HoodieSchema.parse(tableState.getRequiredSchema()));
       }
-      return FormatUtils.getLanceRecordIterator(path, requiredSchema, getHadoopConf());
+      return FormatUtils.getLanceRecordIterator(path, requiredSchema, getHadoopConf(), schemaManager);
     }
 
     if (readFieldTypes == null) {
@@ -309,7 +305,7 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
 
     int[] requiredPositions = tableState.getRequiredPositions();
     ClosableIterator<RowData> rows = RecordIterators.getParquetRecordIterator(
-        internalSchemaManager,
+        schemaManager,
         conf.get(FlinkOptions.READ_UTC_TIMEZONE),
         true,
         HadoopConfigurations.getParquetConf(conf, getHadoopConf()),
@@ -334,12 +330,5 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
         split.getLogPaths()
             .map(lp -> lp.stream().map(HoodieLogFile::new).collect(Collectors.toList()))
             .orElse(Collections.emptyList()));
-  }
-
-  private HoodieTableMetaClient getMetaClient() {
-    if (metaClient == null) {
-      metaClient = StreamerUtil.metaClientForReader(conf, getHadoopConf());
-    }
-    return metaClient;
   }
 }

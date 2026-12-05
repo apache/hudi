@@ -19,12 +19,23 @@
 package org.apache.hudi.source.reader.function;
 
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieFileGroupId;
+import org.apache.hudi.common.model.HoodieLogFile;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
+import org.apache.hudi.common.table.log.HoodieLogFormatWriter;
+import org.apache.hudi.common.table.log.block.HoodieAvroDataBlock;
+import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
@@ -33,6 +44,7 @@ import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.table.format.RecordIterators;
@@ -42,6 +54,8 @@ import org.apache.hudi.util.HoodieSchemaConverter;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
 
+import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.generic.GenericRecordBuilder;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
@@ -57,7 +71,9 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.hudi.util.StreamerUtil.EMPTY_PARTITION_PATH;
 import static org.apache.hudi.utils.TestConfigurations.ROW_DATA_TYPE;
@@ -75,6 +91,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -298,7 +315,7 @@ public class TestHoodieCdcSplitReaderFunction {
 
     try (MockedStatic<FormatUtils> mocked = mockStatic(FormatUtils.class)) {
       mocked.when(() -> FormatUtils.getLanceRecordIterator(
-          anyString(), any(HoodieSchema.class), any()))
+          anyString(), any(HoodieSchema.class), any(), any()))
           .thenReturn(nested);
       try (ClosableIterator<RowData> iterator = createFunction().createRecordIterator(split)) {
         assertTrue(iterator.hasNext());
@@ -315,10 +332,14 @@ public class TestHoodieCdcSplitReaderFunction {
     ClosableIterator<RowData> nested = ClosableIterator.wrap(List.<RowData>of(row).iterator());
     HoodieCdcSourceSplit split = cdcSplit(new HoodieCDCFileSplit(
         "20230101000000000", HoodieCDCInferenceCase.BASE_FILE_INSERT, "insert.parquet"));
+    TableState snapshot = TableState.of(new StoragePath(tempDir.getAbsolutePath()), new HoodieTableConfig(), Option.empty(), Option.empty());
+    split.setReaderTableState(snapshot);
+    InternalSchemaManager bound = mock(InternalSchemaManager.class);
+    when(internalSchemaManager.withTableState(same(snapshot), any())).thenReturn(bound);
 
     try (MockedStatic<RecordIterators> mocked = mockStatic(RecordIterators.class)) {
       mocked.when(() -> RecordIterators.getParquetRecordIterator(
-          any(), anyBoolean(), anyBoolean(), any(), any(String[].class), any(DataType[].class),
+          same(bound), anyBoolean(), anyBoolean(), any(), any(String[].class), any(DataType[].class),
           anyMap(), any(int[].class), anyInt(), any(), anyLong(), anyLong(), anyList()))
           .thenReturn(nested);
       try (ClosableIterator<RowData> iterator = createFunction().createRecordIterator(split)) {
@@ -484,11 +505,81 @@ public class TestHoodieCdcSplitReaderFunction {
     }
   }
 
+  @Test
+  public void testMissingSnapshotIsNotAStatelessSplit() {
+    HoodieCdcSplitReaderFunction function = createFunction();
+    HoodieSourceSplit ordinary = new HoodieSourceSplit(1, null, Option.empty(), tempDir.getAbsolutePath(), "",
+        FlinkOptions.REALTIME_PAYLOAD_COMBINE, "001", "file-1", Option.empty());
+    for (HoodieSourceSplit split : List.of(ordinary, cdcSplit())) {
+      split.setSnapshotId(17L);
+      IllegalStateException error = assertThrows(IllegalStateException.class, () -> function.open(split));
+      assertTrue(error.getMessage().contains("snapshot 17"));
+    }
+  }
+
+  @Test
+  public void testPreEightLogUsesSplitSnapshotForCdcAndFallback() throws Exception {
+    String instant = "20230101000000000";
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode());
+    conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    HoodieSchema requested = HoodieSchemaConverter.convertToSchema(ROW_TYPE);
+    HoodieSchema full = HoodieSchemaUtils.addMetadataFields(requested);
+    HoodieLogFile log;
+    try (HoodieLogFormatWriter writer = HoodieLogFormatWriter.builder()
+        .withStorage(metaClient.getStorage()).withParentPath(metaClient.getBasePath()).withLogFileId("file-1")
+        .withFileExtension(HoodieLogFile.DELTA_EXTENSION).withInstantTime(instant).withTableVersion(HoodieTableVersion.SIX).build()) {
+      GenericRecord row = new GenericRecordBuilder(full.getAvroSchema())
+          .set(HoodieRecord.RECORD_KEY_METADATA_FIELD, "key").set(HoodieRecord.COMMIT_TIME_METADATA_FIELD, instant)
+          .set(HoodieRecord.PARTITION_PATH_METADATA_FIELD, "").set("uuid", "key").set("ts", 1L).build();
+      Map<HeaderMetadataType, String> header = new EnumMap<>(HeaderMetadataType.class);
+      header.put(HeaderMetadataType.INSTANT_TIME, instant);
+      header.put(HeaderMetadataType.SCHEMA, full.toString());
+      writer.appendBlock(new HoodieAvroDataBlock(Collections.singletonList(new HoodieAvroIndexedRecord(row)),
+          header, HoodieRecord.RECORD_KEY_METADATA_FIELD));
+      log = writer.getLogFile();
+    }
+    TableState beforeCommit = TableState.snapshotOf(metaClient, true, false);
+    HoodieTestTable.of(metaClient).addDeltaCommit(instant);
+    metaClient.reloadActiveTimeline();
+    TableState afterCommit = TableState.snapshotOf(metaClient, true, false);
+
+    RowType fullType = HoodieSchemaConverter.convertToRowType(full);
+    tableState = new MergeOnReadTableState(fullType, ROW_TYPE, full.toString(), requested.toString(), Collections.emptyList());
+    internalSchemaManager = InternalSchemaManager.DISABLED;
+    HoodieSourceSplit ordinary = new HoodieSourceSplit(1, null, Option.of(Collections.singletonList(log.getPath().toString())),
+        tempDir.getAbsolutePath(), "", FlinkOptions.REALTIME_PAYLOAD_COMBINE, instant, "file-1", Option.empty());
+    HoodieCdcSourceSplit cdc = cdcSplit(new HoodieCDCFileSplit(instant, HoodieCDCInferenceCase.LOG_FILE, log.getFileName()));
+    FileSlice beforeImage = new FileSlice("", instant, "file-1");
+    beforeImage.addLogFile(log);
+    HoodieCdcSourceSplit replace = cdcSplit(new HoodieCDCFileSplit(instant, HoodieCDCInferenceCase.REPLACE_COMMIT,
+        Collections.emptyList(), Option.of(beforeImage), Option.empty()));
+    try (HoodieCdcSplitReaderFunction function = createFunction()) {
+      for (HoodieSourceSplit split : List.of(ordinary, cdc, replace)) {
+        split.setReaderTableState(beforeCommit);
+        try (ClosableIterator<RowData> iterator = function.createRecordIterator(split)) {
+          // Opening a CDC iterator defers the actual file-group read until hasNext(). It must still
+          // use the snapshot from open, not a newer assignment or the now-completed table timeline.
+          split.setReaderTableState(afterCommit);
+          assertFalse(iterator.hasNext());
+        }
+        try (ClosableIterator<RowData> iterator = function.createRecordIterator(split)) {
+          assertTrue(iterator.hasNext());
+          RowData row = iterator.next();
+          assertEquals("key", row.getString(0).toString());
+          assertEquals(split == replace ? RowKind.DELETE : RowKind.INSERT, row.getRowKind());
+          assertFalse(iterator.hasNext());
+        }
+      }
+    }
+  }
+
   private static void mockRecordReader(
       MockedStatic<FormatUtils> mockedFormatUtils,
       HoodieRecordReader<RowData> recordReader) {
     mockedFormatUtils.when(() -> FormatUtils.createRecordReader(
-        any(), any(), any(), any(), any(), any(), anyString(), anyString(),
+        any(TableState.class), any(), any(), any(), any(), any(), any(), anyString(), anyString(),
         anyBoolean(), anyList(), any())).thenReturn(recordReader);
   }
 

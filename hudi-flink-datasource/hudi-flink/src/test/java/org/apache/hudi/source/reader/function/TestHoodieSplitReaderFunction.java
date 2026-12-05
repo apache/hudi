@@ -19,21 +19,21 @@
 package org.apache.hudi.source.reader.function;
 
 import org.apache.hudi.common.config.HoodieReaderConfig;
-import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.internal.InternalSchema;
-import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.source.ExpressionPredicates;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.util.HoodieSchemaConverter;
-import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
 
 import org.apache.flink.configuration.Configuration;
@@ -59,6 +59,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -76,15 +77,12 @@ public class TestHoodieSplitReaderFunction {
 
   private HoodieSchema tableSchema;
   private HoodieSchema requiredSchema;
-  private HoodieTableMetaClient mockMetaClient;
   private InternalSchemaManager mockInternalSchemaManager;
   private Configuration conf;
 
   @BeforeEach
   public void setUp() {
-    mockMetaClient = mock(HoodieTableMetaClient.class);
     mockInternalSchemaManager = mock(InternalSchemaManager.class);
-    when(mockMetaClient.getTableType()).thenReturn(HoodieTableType.MERGE_ON_READ);
 
     // Create mock schemas
     tableSchema = mock(HoodieSchema.class);
@@ -484,14 +482,8 @@ public class TestHoodieSplitReaderFunction {
     HoodieSplitReaderFunction function = readerFunctionReturning(reader);
     HoodieSourceSplit split = createSplit();
 
-    try (MockedStatic<StreamerUtil> mockedStreamerUtil = mockStatic(StreamerUtil.class)) {
-      mockedStreamerUtil.when(() -> StreamerUtil.metaClientForReader(any(), any()))
-          .thenReturn(mockMetaClient);
-
-      HoodieIOException thrown =
-          assertThrows(HoodieIOException.class, () -> function.createRecordIterator(split));
-      assertSame(initFailure, thrown.getCause(), "the original init failure must be the cause");
-    }
+    HoodieIOException thrown = assertThrows(HoodieIOException.class, () -> function.createRecordIterator(split));
+    assertSame(initFailure, thrown.getCause(), "the original init failure must be the cause");
     verify(reader, times(1)).close();
   }
 
@@ -508,16 +500,10 @@ public class TestHoodieSplitReaderFunction {
     HoodieSplitReaderFunction function = readerFunctionReturning(reader);
     HoodieSourceSplit split = createSplit();
 
-    try (MockedStatic<StreamerUtil> mockedStreamerUtil = mockStatic(StreamerUtil.class)) {
-      mockedStreamerUtil.when(() -> StreamerUtil.metaClientForReader(any(), any()))
-          .thenReturn(mockMetaClient);
-
-      HoodieIOException thrown =
-          assertThrows(HoodieIOException.class, () -> function.createRecordIterator(split));
-      assertSame(initFailure, thrown.getCause());
-      assertEquals(1, initFailure.getSuppressed().length, "close failure must be suppressed, not lost");
-      assertSame(closeFailure, initFailure.getSuppressed()[0]);
-    }
+    HoodieIOException thrown = assertThrows(HoodieIOException.class, () -> function.createRecordIterator(split));
+    assertSame(initFailure, thrown.getCause());
+    assertEquals(1, initFailure.getSuppressed().length, "close failure must be suppressed, not lost");
+    assertSame(closeFailure, initFailure.getSuppressed()[0]);
   }
 
   @Test
@@ -528,11 +514,7 @@ public class TestHoodieSplitReaderFunction {
     when(reader.getClosableIterator()).thenReturn(iterator);
 
     HoodieSplitReaderFunction function = readerFunctionReturning(reader);
-    try (MockedStatic<StreamerUtil> mockedStreamerUtil = mockStatic(StreamerUtil.class)) {
-      mockedStreamerUtil.when(() -> StreamerUtil.metaClientForReader(any(), any()))
-          .thenReturn(mockMetaClient);
-      assertSame(iterator, function.createRecordIterator(createSplit()));
-    }
+    assertSame(iterator, function.createRecordIterator(createSplit()));
     verify(reader, never()).close();
   }
 
@@ -543,12 +525,7 @@ public class TestHoodieSplitReaderFunction {
     when(reader.getClosableIterator()).thenThrow(failure);
 
     HoodieSplitReaderFunction function = readerFunctionReturning(reader);
-    try (MockedStatic<StreamerUtil> mockedStreamerUtil = mockStatic(StreamerUtil.class)) {
-      mockedStreamerUtil.when(() -> StreamerUtil.metaClientForReader(any(), any()))
-          .thenReturn(mockMetaClient);
-      assertSame(failure, assertThrows(
-          IllegalStateException.class, () -> function.createRecordIterator(createSplit())));
-    }
+    assertSame(failure, assertThrows(IllegalStateException.class, () -> function.createRecordIterator(createSplit())));
     verify(reader).close();
   }
 
@@ -572,7 +549,7 @@ public class TestHoodieSplitReaderFunction {
   }
 
   @Test
-  public void testCreateRecordReaderBuildsFileSlice() {
+  public void testCreateRecordReaderUsesSplitSnapshot() {
     HoodieRecordReader<RowData> reader = mock(HoodieRecordReader.class);
     HoodieSplitReaderFunction function = new HoodieSplitReaderFunction(
         conf,
@@ -583,14 +560,18 @@ public class TestHoodieSplitReaderFunction {
         Collections.emptyList(),
         false);
 
+    HoodieSourceSplit split = new HoodieSourceSplit(
+        1, null, Option.of(Collections.emptyList()), "/tbl", "/part",
+        "read_optimized", "19700101000000000", "file1", Option.empty());
+    TableState snapshot = TableState.of(new StoragePath("/tbl"), new HoodieTableConfig(), Option.empty(), Option.empty());
+    split.setReaderTableState(snapshot);
+    InternalSchemaManager bound = mock(InternalSchemaManager.class);
+    when(mockInternalSchemaManager.withTableState(same(snapshot), any())).thenReturn(bound);
     try (MockedStatic<FormatUtils> mockedFormatUtils = mockStatic(FormatUtils.class)) {
       mockedFormatUtils.when(() -> FormatUtils.createRecordReader(
-          any(), any(), any(), any(), any(), any(), any(), any(), anyBoolean(),
+          same(snapshot), any(), any(), same(bound), any(), any(), any(), any(), any(), anyBoolean(),
           any(), any())).thenReturn(reader);
-      HoodieSourceSplit split = new HoodieSourceSplit(
-          1, null, Option.of(Collections.emptyList()), "/tbl", "/part",
-          "read_optimized", "19700101000000000", "file1", Option.empty());
-      assertSame(reader, function.createRecordReader(split, mockMetaClient));
+      assertSame(reader, function.createRecordReader(split));
     }
   }
 
@@ -604,7 +585,7 @@ public class TestHoodieSplitReaderFunction {
         conf, tableSchema, requiredSchema, mockInternalSchemaManager,
         "AVRO_PAYLOAD", Collections.emptyList(), false) {
       @Override
-      protected HoodieRecordReader<RowData> createRecordReader(HoodieSourceSplit split, HoodieTableMetaClient metaClient) {
+      protected HoodieRecordReader<RowData> createRecordReader(HoodieSourceSplit split) {
         return reader;
       }
     };

@@ -18,9 +18,17 @@
 
 package org.apache.hudi.source;
 
+import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.table.read.CommittedInstants;
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
+import org.apache.hudi.source.split.HoodieCdcSourceSplit;
+import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.storage.StoragePath;
 
 import lombok.AllArgsConstructor;
@@ -32,6 +40,7 @@ import org.apache.flink.table.types.logical.RowType;
 
 import java.io.Serializable;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.function.Function;
 
 /**
@@ -58,6 +67,8 @@ public class HoodieScanContext implements Serializable {
   private final boolean skipInsertOverwrite;
   // cdc enabled
   private final boolean cdcEnabled;
+  // Whether the reader has a nonempty internal query schema and will resolve file/log schema versions.
+  private final boolean resolvesSchemaVersions;
   // is streaming mode
   private final boolean isStreaming;
   // Partition pruner
@@ -70,6 +81,20 @@ public class HoodieScanContext implements Serializable {
 
   public Duration getScanInterval() {
     return Duration.ofSeconds(conf.get(FlinkOptions.READ_STREAMING_CHECK_INTERVAL));
+  }
+
+  /** Captures reader state from the timeline that produced these splits, without retaining the mutable planning client. */
+  public TableState captureReaderTableState(HoodieTableMetaClient metaClient, Collection<HoodieSourceSplit> splits) {
+    // A CDC split can read logs from its before/after file slices, not just its top-level paths.
+    boolean needsCommittedInstants = metaClient.getTableConfig().getTableVersion().lesserThan(HoodieTableVersion.EIGHT)
+        && splits.stream().anyMatch(split -> split instanceof HoodieCdcSourceSplit
+            || split.getLogPaths().map(paths -> !paths.isEmpty()).orElse(false));
+    // Commit visibility is independent of the incremental range and skip filters on the splits.
+    Option<CommittedInstants> committed = needsCommittedInstants
+        ? Option.of(CommittedInstants.fromCommitsTimeline(metaClient.getCommitsTimeline())) : Option.empty();
+    Option<String> schemaHistory = resolvesSchemaVersions
+        ? Option.of(new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr()) : Option.empty();
+    return TableState.of(metaClient.getBasePath(), metaClient.getTableConfig(), committed, schemaHistory);
   }
 
 }

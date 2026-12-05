@@ -18,11 +18,14 @@
 
 package org.apache.hudi.source.enumerator;
 
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSplitProvider;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.connector.source.SourceEvent;
@@ -33,6 +36,8 @@ import org.apache.flink.api.connector.source.SupportsHandleExecutionAttemptSourc
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,6 +45,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * Abstract class for Hoodie SourceSplit enumerator.
@@ -61,10 +67,13 @@ abstract class AbstractHoodieSplitEnumerator
   // Completable future for signal of new split readiness
   private final AtomicReference<CompletableFuture<Void>> availableFuture;
 
+  private final EnumeratorSnapshotStore snapshotStore;
+
   AbstractHoodieSplitEnumerator(
       String tableName,
       SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext,
-      HoodieSplitProvider splitProvider) {
+      HoodieSplitProvider splitProvider, @Nullable HoodieSplitEnumeratorState restored) {
+    this.snapshotStore = new EnumeratorSnapshotStore(restored == null ? Collections.emptyMap() : restored.getSnapshots());
     this.tableName = tableName;
     this.enumeratorContext = enumeratorContext;
     // Use LinkedHashMap to make sure split request are handled in request order
@@ -83,6 +92,18 @@ abstract class AbstractHoodieSplitEnumerator
     }
   }
 
+  public void addDiscoveredSplits(Collection<HoodieSourceSplit> splits, @Nullable TableState state) {
+    if (state != null) {
+      snapshotStore.bind(splits, state);
+    }
+    splitProvider.onDiscoveredSplits(splits);
+  }
+
+  @Override
+  public void notifyCheckpointComplete(long checkpointId) {
+    snapshotStore.notifyCheckpointComplete(checkpointId);
+  }
+
   @Override
   public void start() {
     splitProvider.start();
@@ -90,6 +111,11 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public void handleSplitRequest(int subtaskId, @Nullable String requesterHostname) {
+    handleSplitRequest(subtaskId, requesterHostname, Collections.emptyList());
+  }
+
+  private void handleSplitRequest(int subtaskId, @Nullable String requesterHostname, Collection<String> finishedKeys) {
+    snapshotStore.onSplitRequest(subtaskId, finishedKeys);
     readersAwaitingSplit.put(subtaskId, requesterHostname);
     assignSplits();
   }
@@ -100,8 +126,9 @@ abstract class AbstractHoodieSplitEnumerator
       SplitRequestEvent splitRequestEvent = (SplitRequestEvent) sourceEvent;
       log.info("Received request split event from subtask {}", subtaskId);
       splitProvider.onCompletedSplits(splitRequestEvent.finishedSplitIds());
-      readersAwaitingSplit.put(subtaskId, splitRequestEvent.requesterHostname());
-      assignSplits();
+      handleSplitRequest(subtaskId, splitRequestEvent.requesterHostname(), splitRequestEvent.finishedSplitKeys());
+    } else if (sourceEvent instanceof TableStateEvent.Request) {
+      sendSnapshots(subtaskId, (TableStateEvent.Request) sourceEvent, event -> enumeratorContext.sendEventToSourceReader(subtaskId, event));
     } else {
       throw new IllegalArgumentException(
           String.format(
@@ -115,6 +142,8 @@ abstract class AbstractHoodieSplitEnumerator
   @Override
   public void addSplitsBack(List<HoodieSourceSplit> splits, int subtaskId) {
     log.info("Add {} splits back to the split provider for failed subtask {}", splits.size(), subtaskId);
+    readersAwaitingSplit.remove(subtaskId);
+    snapshotStore.onReaderReset(subtaskId);
     splitProvider.onUnassignedSplits(splits);
     assignSplits();
   }
@@ -126,7 +155,13 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public HoodieSplitEnumeratorState snapshotState(long checkpointId) throws Exception {
-    return new HoodieSplitEnumeratorState(splitProvider.state(), Option.empty(), Option.empty());
+    return snapshotState(checkpointId, Option.empty(), Option.empty());
+  }
+
+  protected HoodieSplitEnumeratorState snapshotState(long checkpointId, Option<String> instant, Option<String> offset) {
+    Collection<HoodieSourceSplitState> pending = splitProvider.state();
+    return new HoodieSplitEnumeratorState(pending, instant, offset,
+        snapshotStore.checkpoint(checkpointId, pending, enumeratorContext.currentParallelism()));
   }
 
   @Override
@@ -136,7 +171,17 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public void handleSourceEvent(int subTaskId, int attemptNumber, SourceEvent sourceEvent) {
-    handleSourceEvent(subTaskId, sourceEvent);
+    if (sourceEvent instanceof TableStateEvent.Request) {
+      sendSnapshots(subTaskId, (TableStateEvent.Request) sourceEvent,
+          event -> enumeratorContext.sendEventToSourceReader(subTaskId, attemptNumber, event));
+    } else {
+      handleSourceEvent(subTaskId, sourceEvent);
+    }
+  }
+
+  private void sendSnapshots(int subtaskId, TableStateEvent.Request request, Consumer<TableStateEvent> send) {
+    List<Long> retired = snapshotStore.retiredAmong(request.getCached());
+    snapshotStore.claim(subtaskId, request.getSplitKeys(), (id, payload) -> send.accept(new TableStateEvent(id, payload, retired)));
   }
 
   private void assignSplits() {
@@ -157,7 +202,9 @@ abstract class AbstractHoodieSplitEnumerator
       Option<HoodieSourceSplit> splitOption = splitProvider.getNext(awaitingSubtask, hostname);
       if (splitOption.isPresent()) {
         log.info("Assign split to subtask {}: {}", awaitingSubtask, splitOption.get());
-        enumeratorContext.assignSplit(splitOption.get(), awaitingSubtask);
+        HoodieSourceSplit split = splitOption.get();
+        snapshotStore.onAssignment(awaitingSubtask, split);
+        enumeratorContext.assignSplit(split, awaitingSubtask);
         awaitingReader.remove();
       } else if (splitOption.isEmpty()) {
         if (shouldWaitForMoreSplits()) {

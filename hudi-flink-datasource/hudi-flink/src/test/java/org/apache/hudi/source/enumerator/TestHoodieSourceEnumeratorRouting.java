@@ -20,6 +20,8 @@ package org.apache.hudi.source.enumerator;
 
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.Option;
@@ -28,6 +30,7 @@ import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.HoodieSource;
 import org.apache.hudi.source.reader.HoodieRecordEmitter;
+import org.apache.hudi.source.reader.RecordLimiter;
 import org.apache.hudi.source.reader.function.HoodieSplitReaderFunction;
 import org.apache.hudi.source.split.DefaultHoodieSplitProvider;
 import org.apache.hudi.source.split.GlobalHoodieSplitProvider;
@@ -46,11 +49,15 @@ import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 
 import org.apache.flink.api.connector.source.ReaderInfo;
+import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceEvent;
+import org.apache.flink.api.connector.source.SourceReader;
+import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.api.connector.source.SplitsAssignment;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.metrics.groups.SplitEnumeratorMetricGroup;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.apache.flink.table.data.RowData;
@@ -70,15 +77,25 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests which split provider {@link HoodieSource} wires into the enumerator.
@@ -193,14 +210,14 @@ public class TestHoodieSourceEnumeratorRouting {
   public void testBoundedRestoreKeepsSharedSplitPool(BoundedMode mode) throws Exception {
     HoodieSource<RowData> source = prepareBoundedSource(mode);
     // Snapshot the real splits of this mode, then restore from a subset of them.
-    List<HoodieSourceSplit> discovered =
-        pendingSplits(source.createEnumerator(new MockSplitEnumeratorContext()));
+    SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> planner = source.createEnumerator(new MockSplitEnumeratorContext());
+    List<HoodieSourceSplit> discovered = pendingSplits(planner);
     assertFalse(discovered.isEmpty(), "Expected at least one split for mode " + mode);
     List<HoodieSourceSplit> checkpointed = discovered.subList(0, 1);
 
     MockSplitEnumeratorContext context = new MockSplitEnumeratorContext();
     SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> restored =
-        source.restoreEnumerator(context, enumeratorStateOf(checkpointed));
+        source.restoreEnumerator(context, enumeratorStateOf(checkpointed, planner.snapshotState(1).getSnapshots()));
 
     assertInstanceOf(HoodieStaticSplitEnumerator.class, restored,
         "Restored bounded read should still use the static enumerator for mode " + mode);
@@ -220,13 +237,13 @@ public class TestHoodieSourceEnumeratorRouting {
   @ValueSource(ints = {0, 1, 2, 3})
   public void testRestoredSplitIsClaimedByWhicheverSubtaskAsks(int requestingSubtask) throws Exception {
     HoodieSource<RowData> source = prepareBoundedSource(BoundedMode.COW_SNAPSHOT);
-    List<HoodieSourceSplit> discovered =
-        pendingSplits(source.createEnumerator(new MockSplitEnumeratorContext()));
+    SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> planner = source.createEnumerator(new MockSplitEnumeratorContext());
+    List<HoodieSourceSplit> discovered = pendingSplits(planner);
     List<HoodieSourceSplit> checkpointed = discovered.subList(0, 1);
 
     MockSplitEnumeratorContext context = new MockSplitEnumeratorContext();
     SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> restored =
-        source.restoreEnumerator(context, enumeratorStateOf(checkpointed));
+        source.restoreEnumerator(context, enumeratorStateOf(checkpointed, planner.snapshotState(1).getSnapshots()));
     restored.start();
     for (int subtask = 0; subtask < 4; subtask++) {
       context.registerReader(new ReaderInfo(subtask, "localhost"));
@@ -261,7 +278,7 @@ public class TestHoodieSourceEnumeratorRouting {
             FlinkOptions.REALTIME_PAYLOAD_COMBINE, "20260126034717000", "file-0", Option.empty()));
 
     SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> restored =
-        source.restoreEnumerator(new MockSplitEnumeratorContext(), enumeratorStateOf(checkpointed));
+        source.restoreEnumerator(new MockSplitEnumeratorContext(), enumeratorStateOf(checkpointed, Collections.emptyMap()));
 
     assertInstanceOf(HoodieContinuousSplitEnumerator.class, restored,
         "Restored streaming read should use the continuous enumerator");
@@ -269,6 +286,99 @@ public class TestHoodieSourceEnumeratorRouting {
         "Restored streaming read must keep per-subtask assignment");
     assertEquals(1, providerOf(restored).pendingSplitCount(),
         "Restored split should be replayed into the per-subtask provider");
+  }
+
+  @Test
+  void testPartiallyEmittedSplitRestoresAgainstItsDiscoverySnapshot() throws Exception {
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    TestData.writeData(TestData.DATA_SET_INSERT.subList(0, 2), conf);
+    metaClient = StreamerUtil.createMetaClient(conf);
+    HoodieSource<RowData> source = createSource();
+    MockSplitEnumeratorContext first = new MockSplitEnumeratorContext();
+    first.registerReader(new ReaderInfo(0, "local"));
+    List<String> rows = new ArrayList<>();
+    ReaderOutput<RowData> output = output(rows);
+    HoodieSourceSplit readerCheckpoint;
+    HoodieSplitEnumeratorState coordinatorCheckpoint;
+    try (SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> planner = source.createEnumerator(first);
+         SourceReader<RowData, HoodieSourceSplit> reader = reader(source, planner)) {
+      planner.start();
+      first.discovery.run();
+      reader.start();
+      reader.addSplits(Collections.singletonList(wireCopy(source.getSplitSerializer(), first.assignedSplits.get(0).get(0))));
+      assertEquals(1, first.events.size());
+      reader.handleSourceEvents(first.events.remove(0));
+      pollUntil(reader, output, () -> rows.size() == 1);
+
+      // New properties and a new file in a different partition. The old split is still reader-owned.
+      Properties props = new Properties();
+      props.setProperty("snapshot.test.version", "new");
+      HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), props);
+      TestData.writeData(TestData.DATA_SET_INSERT.subList(2, 3), conf);
+      first.discovery.run();
+      readerCheckpoint = wireCopy(source.getSplitSerializer(), reader.snapshotState(17).get(0));
+      assertEquals(1L, readerCheckpoint.getConsumed());
+      assertNull(readerCheckpoint.getReaderTableState());
+      HoodieSplitEnumeratorState state = planner.snapshotState(17);
+      assertEquals(2, state.getSnapshots().size());
+      assertNotEquals(readerCheckpoint.getSnapshotId(), state.getPendingSplitStates().iterator().next().getSplit().getSnapshotId());
+      coordinatorCheckpoint = wireCopy(source.getEnumeratorCheckpointSerializer(), state);
+    }
+
+    MockSplitEnumeratorContext second = new MockSplitEnumeratorContext();
+    second.registerReader(new ReaderInfo(0, "local"));
+    try (SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> planner = source.restoreEnumerator(second, coordinatorCheckpoint);
+         SourceReader<RowData, HoodieSourceSplit> reader = reader(source, planner)) {
+      // Flink installs restored splits before registering or starting the reader.
+      reader.addSplits(Collections.singletonList(readerCheckpoint));
+      assertTrue(second.events.isEmpty());
+      reader.start();
+      assertEquals(1, second.events.size());
+      assertTrue(second.assignedSplits.isEmpty());
+      assertEquals(1L, reader.snapshotState(18).get(0).getConsumed()); // even while awaiting metadata
+      reader.handleSourceEvents(second.events.remove(0));
+      assertNull(readerCheckpoint.getReaderTableState().getTableConfig().getProps().getProperty("snapshot.test.version"));
+      pollUntil(reader, output, () -> !second.assignedSplits.isEmpty());
+      assertEquals(2L, readerCheckpoint.getConsumed());
+      HoodieSourceSplit next = wireCopy(source.getSplitSerializer(), second.assignedSplits.get(0).get(0));
+      reader.addSplits(Collections.singletonList(next));
+      reader.handleSourceEvents(second.events.remove(0));
+      assertEquals("new", next.getReaderTableState().getTableConfig().getProps().getProperty("snapshot.test.version"));
+      pollUntil(reader, output, () -> rows.size() == 3);
+    }
+    Collections.sort(rows);
+    assertEquals(Arrays.asList("id1", "id2", "id3"), rows);
+  }
+
+  private static <T> T wireCopy(SimpleVersionedSerializer<T> serializer, T value) throws Exception {
+    return serializer.deserialize(serializer.getVersion(), serializer.serialize(value));
+  }
+
+  private static SourceReader<RowData, HoodieSourceSplit> reader(HoodieSource<RowData> source,
+      SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> planner) throws Exception {
+    SourceReaderContext context = mock(SourceReaderContext.class);
+    when(context.metricGroup()).thenReturn(UnregisteredMetricsGroup.createSourceReaderMetricGroup());
+    doAnswer(invocation -> {
+      planner.handleSourceEvent(0, invocation.getArgument(0));
+      return null;
+    }).when(context).sendSourceEventToCoordinator(any());
+    return source.createReader(context);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ReaderOutput<RowData> output(List<String> rows) {
+    ReaderOutput<RowData> output = mock(ReaderOutput.class);
+    when(output.createOutputForSplit(anyString())).thenReturn(output);
+    doAnswer(invocation -> rows.add(((RowData) invocation.getArgument(0)).getString(0).toString())).when(output).collect(any());
+    return output;
+  }
+
+  private static void pollUntil(SourceReader<RowData, HoodieSourceSplit> reader, ReaderOutput<RowData> output, BooleanSupplier done) throws Exception {
+    while (!done.getAsBoolean()) {
+      reader.isAvailable().get(10, TimeUnit.SECONDS);
+      reader.pollNext(output);
+    }
   }
 
   // Helper methods
@@ -285,11 +395,11 @@ public class TestHoodieSourceEnumeratorRouting {
         .collect(Collectors.toList());
   }
 
-  private static HoodieSplitEnumeratorState enumeratorStateOf(List<HoodieSourceSplit> splits) {
+  private static HoodieSplitEnumeratorState enumeratorStateOf(List<HoodieSourceSplit> splits, Map<Long, byte[]> snapshots) {
     List<HoodieSourceSplitState> states = splits.stream()
         .map(split -> new HoodieSourceSplitState(split, HoodieSourceSplitStatus.UNASSIGNED))
         .collect(Collectors.toList());
-    return new HoodieSplitEnumeratorState(states, Option.empty(), Option.empty());
+    return new HoodieSplitEnumeratorState(states, Option.empty(), Option.empty(), snapshots);
   }
 
   /**
@@ -371,6 +481,7 @@ public class TestHoodieSourceEnumeratorRouting {
         .startInstant(conf.get(FlinkOptions.READ_START_COMMIT))
         .endInstant(conf.get(FlinkOptions.READ_END_COMMIT))
         .maxCompactionMemoryInBytes(conf.get(FlinkOptions.COMPACTION_MAX_MEMORY))
+        .limit(RecordLimiter.NO_LIMIT)
         .maxPendingSplits(1000)
         .skipCompaction(conf.get(FlinkOptions.READ_STREAMING_SKIP_COMPACT))
         .skipClustering(conf.get(FlinkOptions.READ_STREAMING_SKIP_CLUSTERING))
@@ -387,7 +498,7 @@ public class TestHoodieSourceEnumeratorRouting {
         scanContext,
         () -> new HoodieSplitReaderFunction(
             conf,
-            schema,
+            HoodieSchemaUtils.addMetadataFields(schema),
             schema,
             internalSchemaManager,
             conf.get(FlinkOptions.MERGE_TYPE),
@@ -404,6 +515,8 @@ public class TestHoodieSourceEnumeratorRouting {
   private static class MockSplitEnumeratorContext implements SplitEnumeratorContext<HoodieSourceSplit> {
     private final Map<Integer, ReaderInfo> registeredReaders = new HashMap<>();
     private final Map<Integer, List<HoodieSourceSplit>> assignedSplits = new HashMap<>();
+    private Runnable discovery;
+    private final List<SourceEvent> events = new ArrayList<>();
     private final List<Integer> noMoreSplitsSignaled = new ArrayList<>();
 
     void registerReader(ReaderInfo readerInfo) {
@@ -425,7 +538,7 @@ public class TestHoodieSourceEnumeratorRouting {
 
     @Override
     public void sendEventToSourceReader(int subtaskId, SourceEvent event) {
-      // No-op for testing
+      events.add(event);
     }
 
     @Override
@@ -461,7 +574,13 @@ public class TestHoodieSourceEnumeratorRouting {
 
     @Override
     public <T> void callAsync(Callable<T> callable, BiConsumer<T, Throwable> handler, long initialDelay, long period) {
-      // No-op: split discovery is not exercised by these wiring tests.
+      discovery = () -> {
+        try {
+          handler.accept(callable.call(), null);
+        } catch (Exception e) {
+          throw new AssertionError(e);
+        }
+      };
     }
 
     @Override

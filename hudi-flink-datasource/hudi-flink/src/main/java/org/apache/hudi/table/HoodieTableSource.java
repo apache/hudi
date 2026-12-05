@@ -344,6 +344,7 @@ public class HoodieTableSource extends FileIndexReader implements
         .conf(conf)
         .path(path)
         .cdcEnabled(conf.get(FlinkOptions.CDC_ENABLED))
+        .resolvesSchemaVersions(!internalSchemaManager.getQuerySchema().isEmptySchema())
         .rowType(rowType)
         .startInstant(conf.get(FlinkOptions.READ_START_COMMIT))
         .endInstant(conf.get(FlinkOptions.READ_END_COMMIT))

@@ -23,6 +23,8 @@ import org.apache.hudi.source.split.HoodieSplitProvider;
 
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 
+import javax.annotation.Nullable;
+
 /**
  *  Static Hoodie split enumerator that only handles with a bounded number of hudi commits.
  */
@@ -30,7 +32,12 @@ public class HoodieStaticSplitEnumerator extends AbstractHoodieSplitEnumerator {
 
   public HoodieStaticSplitEnumerator(
       String tableName, SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext, HoodieSplitProvider provider) {
-    super(tableName, enumeratorContext, provider);
+    this(tableName, enumeratorContext, provider, null);
+  }
+
+  public HoodieStaticSplitEnumerator(String tableName, SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext,
+                                     HoodieSplitProvider provider, @Nullable HoodieSplitEnumeratorState restored) {
+    super(tableName, enumeratorContext, provider, restored);
   }
 
   @Override

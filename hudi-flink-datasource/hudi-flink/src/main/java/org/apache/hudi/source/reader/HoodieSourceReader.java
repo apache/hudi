@@ -19,6 +19,7 @@
 package org.apache.hudi.source.reader;
 
 import org.apache.hudi.common.function.SerializableSupplier;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
@@ -27,15 +28,24 @@ import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
 
+import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
+import org.apache.flink.util.FlinkRuntimeException;
+import org.apache.flink.util.InstantiationUtil;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -45,6 +55,12 @@ import java.util.stream.Collectors;
 public class HoodieSourceReader<T> extends
         SingleThreadMultiplexSourceReaderBase<HoodieRecordWithPosition<T>, T, HoodieSourceSplit, HoodieSourceSplit> {
   private final FlinkStreamReadMetrics readerMetrics;
+  // Accessed only on the mailbox thread. A split handed to the fetcher owns a strong reference.
+  private final Map<Long, TableState> snapshots = new HashMap<>();
+  private final Set<Long> requested = new HashSet<>();
+  private final List<HoodieSourceSplit> waiting = new ArrayList<>();
+  private boolean started;
+  private boolean noMoreSplits;
 
   public HoodieSourceReader(
           String tableName,
@@ -80,8 +96,73 @@ public class HoodieSourceReader<T> extends
   public void start() {
     // We request a split only if we did not get splits during the checkpoint restore.
     // Otherwise, reader restarts will keep requesting more and more splits.
-    if (getNumberOfCurrentlyAssignedSplits() == 0) {
+    started = true;
+    requestSnapshotsAndRelease(waiting);
+    if (waiting.isEmpty() && getNumberOfCurrentlyAssignedSplits() == 0) {
       requestSplit(Collections.emptyList(), Collections.emptyList());
+    }
+  }
+
+  @Override
+  public void addSplits(List<HoodieSourceSplit> splits) {
+    waiting.addAll(splits);
+    if (started) {
+      requestSnapshotsAndRelease(splits);
+    }
+  }
+
+  private void requestSnapshotsAndRelease(List<HoodieSourceSplit> splits) {
+    Map<Long, List<String>> missing = splits.stream()
+        .filter(s -> s.getSnapshotId() != 0 && !snapshots.containsKey(s.getSnapshotId()) && !requested.contains(s.getSnapshotId()))
+        .collect(Collectors.groupingBy(HoodieSourceSplit::getSnapshotId, Collectors.mapping(HoodieSourceSplit::trackingKey, Collectors.toList())));
+    if (!missing.isEmpty()) {
+      requested.addAll(missing.keySet());
+      context.sendSourceEventToCoordinator(new TableStateEvent.Request(missing, new ArrayList<>(snapshots.keySet())));
+    }
+    releaseReadySplits();
+  }
+
+  @Override
+  public void handleSourceEvents(SourceEvent event) {
+    if (!(event instanceof TableStateEvent)) {
+      super.handleSourceEvents(event);
+      return;
+    }
+    TableStateEvent snapshot = (TableStateEvent) event;
+    try {
+      snapshots.put(snapshot.getSnapshotId(), InstantiationUtil.deserializeObject(snapshot.getPayload(), getClass().getClassLoader()));
+    } catch (ClassNotFoundException | IOException e) {
+      throw new FlinkRuntimeException("Cannot decode planning snapshot " + snapshot.getSnapshotId(), e);
+    }
+    requested.remove(snapshot.getSnapshotId());
+    releaseReadySplits();
+    snapshot.getRetired().forEach(snapshots::remove);
+  }
+
+  private void releaseReadySplits() {
+    if (waiting.isEmpty() || !requested.isEmpty()) {
+      return;
+    }
+    waiting.forEach(s -> s.setReaderTableState(snapshots.get(s.getSnapshotId())));
+    super.addSplits(new ArrayList<>(waiting));
+    waiting.clear();
+    if (noMoreSplits) {
+      super.notifyNoMoreSplits();
+    }
+  }
+
+  @Override
+  public List<HoodieSourceSplit> snapshotState(long checkpointId) {
+    List<HoodieSourceSplit> splits = super.snapshotState(checkpointId);
+    splits.addAll(waiting);
+    return splits;
+  }
+
+  @Override
+  public void notifyNoMoreSplits() {
+    noMoreSplits = true;
+    if (waiting.isEmpty()) {
+      super.notifyNoMoreSplits();
     }
   }
 
