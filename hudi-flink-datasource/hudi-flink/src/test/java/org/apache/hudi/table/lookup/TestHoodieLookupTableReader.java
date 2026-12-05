@@ -25,13 +25,16 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.InputSplit;
 import org.apache.flink.table.data.RowData;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import java.io.IOException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -106,5 +109,29 @@ class TestHoodieLookupTableReader {
     assertEquals(1, exception.getSuppressed().length);
     assertSame(formatCloseException, exception.getSuppressed()[0]);
     verify(inputFormat).closeInputFormat();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testOpensInputSplitsInOrder() throws Exception {
+    RichInputFormat<RowData, InputSplit> inputFormat = mock(RichInputFormat.class);
+    InputSplit first = mock(InputSplit.class);
+    InputSplit second = mock(InputSplit.class);
+    InputSplit third = mock(InputSplit.class);
+    when(inputFormat.createInputSplits(1)).thenReturn(new InputSplit[] {first, second, third});
+    when(inputFormat.reachedEnd()).thenReturn(true);
+
+    HoodieLookupTableReader reader =
+        new HoodieLookupTableReader(() -> inputFormat, new Configuration());
+    reader.open();
+
+    assertNull(reader.read(null));
+
+    InOrder ordered = inOrder(inputFormat);
+    ordered.verify(inputFormat).open(first);
+    ordered.verify(inputFormat).close();
+    ordered.verify(inputFormat).open(second);
+    ordered.verify(inputFormat).close();
+    ordered.verify(inputFormat).open(third);
   }
 }
