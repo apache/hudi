@@ -115,7 +115,7 @@ abstract class AbstractHoodieSplitEnumerator
   @Override
   public void addSplitsBack(List<HoodieSourceSplit> splits, int subtaskId) {
     log.info("Add {} splits back to the split provider for failed subtask {}", splits.size(), subtaskId);
-    splitProvider.onUnassignedSplits(splits);
+    splitProvider.onUnassignedSplits(splits, subtaskId);
     assignSplits();
   }
 
