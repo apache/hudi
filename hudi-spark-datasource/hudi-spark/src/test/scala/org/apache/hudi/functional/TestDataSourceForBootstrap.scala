@@ -18,6 +18,7 @@
 package org.apache.hudi.functional
 
 import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, DefaultSparkRecordMerger, HoodieDataSourceHelpers}
+import org.apache.hudi.HoodieFileIndex.DataSkippingFailureMode
 import org.apache.hudi.bootstrap.SparkParquetBootstrapDataProvider
 import org.apache.hudi.client.bootstrap.selector.{FullRecordBootstrapModeSelector, MetadataOnlyBootstrapModeSelector}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
@@ -400,6 +401,71 @@ class TestDataSourceForBootstrap {
       assertTrue(expected.size() > 0, filter)
       assertEquals(expected, read(dataSkipping = true, filter), filter)
     }
+  }
+
+  /**
+   * An expression index on a METADATA_ONLY bootstrapped table must read the data columns from the bootstrap source
+   * files, as the skeleton files only hold the meta columns. Data skipping on the index must return the same rows as a
+   * full scan, whether the index is only built over the bootstrapped files or also updated by a later write.
+   */
+  @ParameterizedTest
+  @CsvSource(value = Array("COPY_ON_WRITE,false", "COPY_ON_WRITE,true", "MERGE_ON_READ,false", "MERGE_ON_READ,true"))
+  def testMetadataBootstrapExpressionIndex(tableType: String, writeAfterIndex: Boolean): Unit = {
+    val timestamp = Instant.now.toEpochMilli
+    val jsc = JavaSparkContext.fromSparkContext(spark.sparkContext)
+
+    val sourceDF = TestBootstrap.generateTestRawTripDataset(timestamp, 0, numRecords, partitionPaths.asJava, jsc,
+      spark.sqlContext)
+
+    sourceDF.write.format("parquet")
+      .partitionBy("datestr")
+      .mode(SaveMode.Overwrite)
+      .save(srcPath)
+
+    val writeOpts = commonOpts ++ Map(
+      DataSourceWriteOptions.HIVE_STYLE_PARTITIONING.key -> "true",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "datestr",
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType
+    )
+    runBootstrapAndVerifyCommit(tableType, writeOpts, classOf[SimpleKeyGenerator].getName)
+
+    // Builds the index over the latest file slices, which are the bootstrap skeleton files
+    val tableName = "hoodie_bootstrap_expr_index"
+    spark.sql("set hoodie.write.lock.provider = org.apache.hudi.client.transaction.lock.InProcessLockProvider")
+    spark.sql(s"create table $tableName using hudi location '$basePath'")
+    spark.sql(s"create index idx_upper_driver on $tableName using column_stats(driver) options(expr='upper')")
+    assertTrue(HoodieTestUtils.createMetaClient(storage, basePath).getTableConfig.getMetadataPartitions
+      .contains(HoodieTableMetadataUtil.PARTITION_NAME_EXPRESSION_INDEX_PREFIX + "idx_upper_driver"))
+
+    val filters = Seq("upper(driver) = 'DRIVER_5'", "upper(driver) in ('DRIVER_7', 'DRIVER_8')") ++ (
+      if (writeAfterIndex) {
+        // Updates a record of a bootstrapped partition, which rewrites (COW) or appends to (MOR) its file group and
+        // updates the index for the written file only
+        sourceDF.filter(col("_row_key") === verificationRowKey).withColumn(verificationCol, lit(updatedVerificationVal))
+          .write.format("hudi")
+          .options(writeOpts)
+          .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+          .mode(SaveMode.Append)
+          .save(basePath)
+        Seq(s"upper(driver) = '${updatedVerificationVal.toUpperCase}'")
+      } else {
+        Seq.empty
+      })
+
+    // A failing index lookup must not fall back to a full scan
+    spark.sqlContext.setConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Strict.value)
+    def read(dataSkipping: Boolean, filter: String): java.util.List[Row] =
+      sort(spark.read.format("hudi")
+        .option(HoodieMetadataConfig.ENABLE.key, "true")
+        .option(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key, dataSkipping.toString)
+        .load(basePath).filter(filter)).collectAsList()
+
+    filters.foreach { filter =>
+      val expected = read(dataSkipping = false, filter)
+      assertTrue(expected.size() > 0, filter)
+      assertEquals(expected, read(dataSkipping = true, filter), filter)
+    }
+    spark.sql(s"drop table $tableName")
   }
 
   @Test
