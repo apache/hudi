@@ -43,7 +43,7 @@ import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.functions.{col, lit}
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
-import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{CsvSource, EnumSource}
@@ -631,14 +631,17 @@ class TestDataSourceForBootstrap {
 
   @ParameterizedTest
   @CsvSource(value = Array(
-    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true",
-    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true",
-    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,false",
-    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,false",
-    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.FullRecordBootstrapModeSelector,true",
-    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.FullRecordBootstrapModeSelector,false"
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,false",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,false",
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,false,false",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,false,false",
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.FullRecordBootstrapModeSelector,true,false",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.FullRecordBootstrapModeSelector,false,false",
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,true",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,true"
   ))
-  def testRecordIndexOnBootstrappedTable(tableType: String, bootstrapSelector: String, globalIndex: Boolean): Unit = {
+  def testRecordIndexOnBootstrappedTable(tableType: String, bootstrapSelector: String, globalIndex: Boolean,
+                                         secondaryIndex: Boolean): Unit = {
     val jsc = JavaSparkContext.fromSparkContext(spark.sparkContext)
     val sourceDF = TestBootstrap.generateTestRawTripDataset(Instant.now.toEpochMilli, 0, numRecords, partitionPaths.asJava,
       jsc, spark.sqlContext)
@@ -659,8 +662,13 @@ class TestDataSourceForBootstrap {
       .map(row => row.getString(0) -> (row.getString(1), FSUtils.getFileId(row.getString(2)))).toMap
     assertEquals(numRecords, bootstrappedLocations.size)
 
-    // the first write with the record index enabled builds it from the bootstrapped file groups
-    val recordIndexOpts = writeOpts ++ (if (globalIndex) {
+    // the first write with the record index enabled builds it, and the secondary index, from the bootstrapped file groups
+    val secondaryIndexOpts = if (secondaryIndex) {
+      Map(HoodieMetadataConfig.SECONDARY_INDEX_NAME.key -> "idx_rider", HoodieMetadataConfig.SECONDARY_INDEX_COLUMN.key -> "rider")
+    } else {
+      Map.empty[String, String]
+    }
+    val recordIndexOpts = writeOpts ++ secondaryIndexOpts ++ (if (globalIndex) {
       Map(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true",
         HoodieIndexConfig.INDEX_TYPE.key -> HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX.name)
     } else {
@@ -691,6 +699,20 @@ class TestDataSourceForBootstrap {
     assertEquals(bootstrappedLocations.map { case (recordKey, (_, fileId)) => recordKey -> fileId },
       readRecordIndexLocations().map { case (recordKey, location) => recordKey -> location.getFileId },
       "The updates should stay in the bootstrapped file groups")
+
+    if (secondaryIndex) {
+      assertTrue(HoodieTestUtils.createMetaClient(storage, basePath).getTableConfig.getMetadataPartitions.contains("secondary_index_idx_rider"),
+        "The secondary index should be built")
+      Seq(true, false).foreach { dataSkipping =>
+        val df = spark.read.format("hudi")
+          .option(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key, dataSkipping.toString)
+          .load(basePath)
+        Seq("rider_0" -> Seq(verificationRowKey), "rider_5" -> Seq("trip_5"), "rider_missing" -> Seq.empty).foreach { case (rider, expectedRowKeys) =>
+          assertEquals(expectedRowKeys, df.filter(col("rider") === rider).select("_row_key").collect().map(_.getString(0)).toSeq,
+            s"Rows with rider $rider and data skipping $dataSkipping")
+        }
+      }
+    }
   }
 
   private def upsertDriver(writeOpts: Map[String, String], sourceDF: DataFrame, recordKey: String, driver: String): Unit = {
