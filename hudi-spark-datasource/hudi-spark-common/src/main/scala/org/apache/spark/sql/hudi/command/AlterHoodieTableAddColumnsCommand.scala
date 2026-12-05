@@ -18,6 +18,7 @@
 package org.apache.spark.sql.hudi.command
 
 import org.apache.hudi.{DataSourceUtils, HoodieSchemaConversionUtils, HoodieWriterUtils, SparkAdapterSupport}
+import org.apache.hudi.common.FormatMetaColumn
 import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieFailedWritesCleaningPolicy, HoodieTableType, WriteOperationType}
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils}
 import org.apache.hudi.common.table.timeline.HoodieInstant.State
@@ -93,6 +94,7 @@ object AlterHoodieTableAddColumnsCommand extends SparkAdapterSupport with Loggin
                        sparkSession: SparkSession): Unit = {
 
     val writeSchema = HoodieSchemaUtils.removeMetadataFields(schema);
+    FormatMetaColumn.validateSchema(writeSchema, hoodieCatalogTable.metaClient.getTableFormat.getFormatMetaColumns)
     val jsc = new JavaSparkContext(sparkSession.sparkContext)
     val client = DataSourceUtils.createHoodieClient(
       jsc,
