@@ -35,6 +35,8 @@ public class RecordLimiter {
 
   private final long limit;
   private final AtomicLong totalReadCount = new AtomicLong(0);
+  // The split fetcher can queue more than one batch before the source reader polls.
+  private final AtomicLong materializedCount = new AtomicLong(0);
 
   public RecordLimiter(long limit) {
     this.limit = limit;
@@ -43,6 +45,22 @@ public class RecordLimiter {
   /** Returns {@code true} when the configured limit has been reached or exceeded. */
   public boolean isLimitReached() {
     return limit != NO_LIMIT && totalReadCount.get() >= limit;
+  }
+
+  int limitBatchSize(int batchSize) {
+    if (limit == NO_LIMIT) {
+      return batchSize;
+    }
+    long used = Math.max(materializedCount.get(), totalReadCount.get());
+    return (int) Math.min(batchSize, Math.max(0, limit - used));
+  }
+
+  <T> RecordsWithSplitIds<HoodieRecordWithPosition<T>> wrapBatch(BatchRecords<T> records) {
+    if (limit == NO_LIMIT) {
+      return records;
+    }
+    materializedCount.addAndGet(records.recordCount());
+    return wrap(records);
   }
 
   /**
@@ -59,7 +77,7 @@ public class RecordLimiter {
 
       @Override
       public T nextRecordFromSplit() {
-        if (totalReadCount.get() >= limit) {
+        if (isLimitReached()) {
           return null;
         }
         T record = records.nextRecordFromSplit();

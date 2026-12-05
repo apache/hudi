@@ -30,6 +30,8 @@ import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -39,6 +41,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -741,6 +744,46 @@ public class TestHoodieSourceSplitReader {
     RecordsWithSplitIds<HoodieRecordWithPosition<String>> batch = reader.fetch();
     assertEquals(split.splitId(), batch.nextSplit());
     assertEquals(5, drainRecordCount(batch));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1, 2047, 2048, 2049})
+  public void testLimitCountsBatchesBeforeTheyAreEmitted(int limit) throws IOException {
+    TestSplitReaderFunction readerFunction = new TestSplitReaderFunction(Collections.nCopies(4096, "row"));
+    AtomicInteger materialized = new AtomicInteger();
+    readerFunction.setDrainProbe((bufferedCount, hasNext) -> {
+      if (bufferedCount > 0) {
+        materialized.incrementAndGet();
+      }
+    });
+    HoodieSourceSplitReader<String> reader =
+        new HoodieSourceSplitReader<>(readerMetrics, () -> readerFunction, null, Option.of(new RecordLimiter(limit)));
+    HoodieSourceSplit first = createTestSplit(1, "file1");
+    HoodieSourceSplit second = createTestSplit(2, "file2");
+    reader.handleSplitsChanges(new SplitsAddition<>(Arrays.asList(first, second)));
+
+    // Fetch the batches and finish signals before consuming a single row from the queue.
+    List<RecordsWithSplitIds<HoodieRecordWithPosition<String>>> queued = new ArrayList<>();
+    for (int remaining = limit; remaining > 0; remaining -= 2048) {
+      queued.add(reader.fetch());
+    }
+    assertEquals(limit, materialized.get());
+    if (limit == 0) {
+      assertEquals(Set.of(first.splitId(), second.splitId()), reader.fetch().finishedSplits());
+      assertEquals(0, readerFunction.openCount);
+    } else {
+      assertEquals(Set.of(first.splitId()), reader.fetch().finishedSplits());
+      assertEquals(Set.of(second.splitId()), reader.fetch().finishedSplits());
+      assertEquals(1, readerFunction.openCount);
+      assertEquals(1, readerFunction.closeCurrentSplitCount);
+    }
+
+    int emitted = 0;
+    for (RecordsWithSplitIds<HoodieRecordWithPosition<String>> batch : queued) {
+      assertEquals(first.splitId(), batch.nextSplit());
+      emitted += drainRecordCount(batch);
+    }
+    assertEquals(limit, emitted);
   }
 
   // -------------------------------------------------------------------------

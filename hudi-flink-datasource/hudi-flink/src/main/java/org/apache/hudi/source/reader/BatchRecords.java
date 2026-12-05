@@ -72,6 +72,10 @@ public class BatchRecords<T> implements RecordsWithSplitIds<HoodieRecordWithPosi
     this.index = 0;
   }
 
+  int recordCount() {
+    return records.size();
+  }
+
   @Nullable
   @Override
   public String nextSplit() {
