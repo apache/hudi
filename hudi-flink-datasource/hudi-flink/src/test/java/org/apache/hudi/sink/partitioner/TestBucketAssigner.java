@@ -421,6 +421,7 @@ public class TestBucketAssigner {
         return Option.of(metadata);
       });
 
+      // The first reload loads each commit's metadata to profile record size. The second reuses the cached totals.
       writeProfile.reload(1);
       assertEquals(3, writeProfile.getCachedCommitInstants().size());
       writeProfile.reload(2);
