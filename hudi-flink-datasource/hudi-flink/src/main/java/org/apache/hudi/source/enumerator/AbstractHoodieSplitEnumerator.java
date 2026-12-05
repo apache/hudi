@@ -25,6 +25,7 @@ import org.apache.hudi.source.split.HoodieSplitProvider;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
@@ -121,6 +122,8 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public void addReader(int subtaskId) {
+    // A reader that replaces a failed attempt must request its own split.
+    readersAwaitingSplit.remove(subtaskId);
     log.info("Add reader for subtask {}", subtaskId);
   }
 
@@ -140,14 +143,27 @@ abstract class AbstractHoodieSplitEnumerator
   }
 
   private void assignSplits() {
+    if (readersAwaitingSplit.isEmpty()) {
+      return;
+    }
+    boolean waitForMoreSplits = shouldWaitForMoreSplits();
+    if (waitForMoreSplits && splitProvider.pendingSplitCount() == 0) {
+      registerCallbackFromSplitProvider();
+      // Recheck after subscribing in case discovery published work in the meantime.
+      if (splitProvider.pendingSplitCount() == 0) {
+        return;
+      }
+    }
+
     log.info("Assigning splits for {} awaiting readers", readersAwaitingSplit.size());
+    Map<Integer, ReaderInfo> registeredReaders = enumeratorContext.registeredReaders();
     Iterator<Map.Entry<Integer, String>> awaitingReader =
         readersAwaitingSplit.entrySet().iterator();
     while (awaitingReader.hasNext()) {
       Map.Entry<Integer, String> nextAwaiting = awaitingReader.next();
       // if the reader that requested another split has failed in the meantime, remove
       // it from the list of waiting readers
-      if (!enumeratorContext.registeredReaders().containsKey(nextAwaiting.getKey())) {
+      if (!registeredReaders.containsKey(nextAwaiting.getKey())) {
         awaitingReader.remove();
         continue;
       }
@@ -160,7 +176,7 @@ abstract class AbstractHoodieSplitEnumerator
         enumeratorContext.assignSplit(splitOption.get(), awaitingSubtask);
         awaitingReader.remove();
       } else if (splitOption.isEmpty()) {
-        if (shouldWaitForMoreSplits()) {
+        if (waitForMoreSplits) {
           // for continuous split provider callback
           registerCallbackFromSplitProvider();
 
