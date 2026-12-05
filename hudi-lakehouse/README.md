@@ -17,10 +17,21 @@ limitations under the License.
 -->
 # hudi-lakehouse
 
-Kubernetes packaging for running a Hudi lakehouse: deployable Helm charts for
-the components, plus a self-contained laptop environment to develop against.
+Packaging for running a Hudi lakehouse: Docker Compose for local use, deployable
+Helm charts for Kubernetes, and a laptop environment to develop against.
 
-## Quickstart (one command)
+## Docker Compose (Docker only)
+
+```bash
+./hudi-lakehouse/docker/lakehouse.sh up --build
+```
+
+Starts MinIO, HMS, Spark Connect and the Agent Gateway, seeds sample Hudi tables,
+and verifies MCP queries. No host JDK, Maven or Kubernetes is required.
+See the [Docker installation guide](docker/README.md) for chat/LLM configuration,
+persistence, published-image configuration and the current release-packaging limits.
+
+## Kubernetes quickstart (one command)
 
 Prereqs: `docker`, `minikube`, `helm`, `kubectl`, `mvn`, a JDK (11/17 for the
 Hudi build; a JDK 23 for the Trino connector is auto-provisioned if missing).
@@ -82,7 +93,7 @@ catalog, and query engines are independent. This directory keeps the
    | Chart | What it deploys | Points at |
    |---|---|---|
    | `hudi-trino` | Trino (server 472) with the Hudi connector built from this repository | your Hive Metastore or AWS Glue; your S3/GCS |
-   | `hudi-spark-connect` | optional Spark Connect 4.1.3 with Hudi 1.2.0; one shared local-mode driver | your Hive Metastore and S3-compatible storage |
+   | `hudi-spark-connect` | optional Spark Connect 4.1.3 with Hudi 1.3.0-SNAPSHOT; one shared local-mode driver | your Hive Metastore and S3-compatible storage |
    | `hudi-agent-gateway` | the [Hudi AI gateway](../hudi-agent-gateway): agent chat API (sessions + SSE), MCP server, and chat UI over guarded lakehouse tools | your Trino or Spark Connect endpoint; your LLM (see below) |
    | `vllm` | optional: vLLM serving one open-weight model (default `Qwen/Qwen3-8B`, ungated) behind an OpenAI-compatible API; GPU required | — (the gateway points at it) |
 
@@ -108,7 +119,7 @@ catalog, and query engines are independent. This directory keeps the
 | `scripts/quickstart.sh` | one-command bring-up; `--spark-connect` starts MinIO/HMS/Connect independently of the legacy full stack |
 | `scripts/build-jars.sh` | maven builds: hudi-spark bundle (JDK 11/17) + hudi-trino-plugin (JDK 23) |
 | `scripts/build-images.sh` | stages jars and builds the two container images; `--registry`/`--push` for clusters |
-| `scripts/build-connect-image.sh` | builds the optional, release-pinned Spark Connect image; `--registry`/`--push` for clusters |
+| `scripts/build-connect-image.sh` | builds the optional Spark Connect image from this checkout; `--registry`/`--push` for clusters |
 | `local-dev/scripts/up.sh` | manifests + spark-operator + hudi-trino chart onto the current kube context |
 | `local-dev/scripts/run-example.sh` | uploads the example job and submits it as a `SparkApplication` |
 | `local-dev/scripts/smoke-test.sh` | end-to-end assert: up → example → Trino row counts |
@@ -199,5 +210,5 @@ Agent and MCP gateway integration is tracked separately in
   that reads the current table version.
 - **Separate Spark runtimes**: the default writer uses Spark 3.5 / Scala 2.12
   (`apache/spark:3.5.x` ↔ `-Dspark3.5`). The optional Connect endpoint pins
-  Spark 4.1.3 / Scala 2.13 and the released Hudi 1.2.0 bundle; it does not
+  Spark 4.1.3 / Scala 2.13 and the Hudi 1.3.0-SNAPSHOT bundle built from this checkout; it does not
   overwrite the writer artifact. See its chart README for the full matrix.

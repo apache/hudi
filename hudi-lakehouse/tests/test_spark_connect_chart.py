@@ -47,6 +47,31 @@ def render(overrides=None, *, local=True, success=True, extra_args=()):
 
 
 class ConnectChartTest(unittest.TestCase):
+    def test_native_bundle_configures_comet_and_both_images(self):
+        standard = render()
+        self.assertNotIn("spark.comet.", standard["ConfigMap"]["data"]["spark-defaults.conf"])
+        values = {"bundle": "native", "image": {"nativeTag": "native-local"},
+                  "spark": {"master": "k8s://https://api:443"},
+                  "serviceAccount": {"name": "spark", "automountToken": True}}
+        docs = render(values)
+        conf = docs["ConfigMap"]["data"]["spark-defaults.conf"]
+        properties = dict(line.split(None, 1) for line in conf.splitlines())
+        self.assertEqual(properties["spark.plugins"], "org.apache.spark.CometPlugin")
+        self.assertEqual(properties["spark.memory.offHeap.enabled"], "true")
+        self.assertEqual(properties["spark.memory.offHeap.size"], "1g")
+        self.assertEqual(properties["spark.comet.nativeLoadRequired"], "true")
+        self.assertEqual(properties["spark.comet.convert.parquet.enabled"], "true")
+        self.assertIn("HoodieSparkSessionExtension,org.apache.comet.CometSparkSessionExtensions",
+                      properties["spark.sql.extensions"])
+        image = "hudi-lakehouse-spark-connect:native-local"
+        self.assertEqual(properties["spark.kubernetes.executor.container.image"], image)
+        self.assertEqual(docs["Deployment"]["spec"]["template"]["spec"]["containers"][0]["image"], image)
+        default_native = render({"bundle": "native"})["Deployment"]["spec"]["template"]["spec"]
+        self.assertEqual(default_native["containers"][0]["image"],
+                         "hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT-native")
+        self.assertIn("image.nativeTag is required", render({"bundle": "native", "image": {"nativeTag": ""}}, success=False))
+        self.assertIn("bundle must be standard or native", render({"bundle": "bad"}, success=False))
+
     def test_local_mode_and_persistent_catalog(self):
         docs = render()
         config = docs["ConfigMap"]["data"]["spark-defaults.conf"]
@@ -143,7 +168,7 @@ class ConnectChartTest(unittest.TestCase):
                         "spark.executor.instances 2", "spark.executor.memory 1g",
                         "spark.kubernetes.namespace default",
                         "spark.kubernetes.container.image.pullSecrets registry-one,registry-two",
-                        "spark.kubernetes.executor.container.image hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0",
+                        "spark.kubernetes.executor.container.image hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT",
                         "spark.kubernetes.executor.secretKeyRef.AWS_SESSION_TOKEN spark-connect-s3:token",
                         "spark.kubernetes.executor.secretKeyRef.AWS_ACCESS_KEY_ID spark-connect-s3:accessKey",
                         "spark.kubernetes.executor.secretKeyRef.AWS_SECRET_ACCESS_KEY spark-connect-s3:secretKey"):
@@ -291,9 +316,11 @@ class ConnectChartTest(unittest.TestCase):
     def test_pinned_image_matches_chart(self):
         docs = render()
         image = docs["Deployment"]["spec"]["template"]["spec"]["containers"][0]["image"]
-        self.assertEqual(image, "hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0")
+        self.assertEqual(image, "hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT")
         dockerfile = (ROOT / "images/spark-connect/Dockerfile").read_text()
-        self.assertIn("hudi-spark4.1-bundle_2.13/1.2.0/", dockerfile)
+        version = image.split("-hudi")[-1]
+        self.assertIn(f"hudi-spark4.1-bundle_2.13-{version}.jar", dockerfile)
+        self.assertIn(f"hudi-spark4.1-native-bundle_2.13-{version}.jar", dockerfile)
         self.assertIn("apache/spark:4.1.3-scala2.13-java17-python3-ubuntu", dockerfile)
 
 

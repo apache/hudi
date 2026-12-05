@@ -34,6 +34,17 @@
   "spark.hadoop.fs.s3a.endpoint.region" .Values.storage.s3.region
   "spark.hadoop.fs.s3a.path.style.access" .Values.storage.s3.pathStyleAccess
 -}}
+{{- if eq .Values.bundle "native" -}}
+{{- $_ := set $conf "spark.sql.extensions" "org.apache.spark.sql.hudi.HoodieSparkSessionExtension,org.apache.comet.CometSparkSessionExtensions" -}}
+{{- $_ := set $conf "spark.plugins" "org.apache.spark.CometPlugin" -}}
+{{- $_ := set $conf "spark.shuffle.manager" "org.apache.spark.sql.comet.execution.shuffle.CometShuffleManager" -}}
+{{- $_ := set $conf "spark.memory.offHeap.enabled" true -}}
+{{- $_ := set $conf "spark.memory.offHeap.size" (required "native.offHeapSize is required" .Values.native.offHeapSize) -}}
+{{- $_ := set $conf "spark.comet.enabled" true -}}
+{{- $_ := set $conf "spark.comet.exec.enabled" true -}}
+{{- $_ := set $conf "spark.comet.nativeLoadRequired" true -}}
+{{- $_ := set $conf "spark.comet.convert.parquet.enabled" true -}}
+{{- end -}}
 {{- with .Values.storage.s3.endpoint -}}
 {{- $_ := set $conf "spark.hadoop.fs.s3a.endpoint" . -}}
 {{- end -}}
@@ -55,7 +66,7 @@
 {{- end -}}
 {{- $k8sDefaults := dict
   "spark.kubernetes.namespace" .Release.Namespace
-  "spark.kubernetes.executor.container.image" (printf "%s:%s" .Values.image.repository .Values.image.tag)
+  "spark.kubernetes.executor.container.image" (include "hudi-spark-connect.image" .)
   "spark.kubernetes.container.image.pullPolicy" .Values.image.pullPolicy
   "spark.driver.bindAddress" "0.0.0.0"
   "spark.executorEnv.AWS_REGION" .Values.storage.s3.region
