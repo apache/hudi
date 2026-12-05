@@ -540,6 +540,25 @@ public class FlinkOptions extends HoodieConfig {
           + "the avg read instants number per-second would be 'read.commits.limit'/'read.streaming.check-interval', by "
           + "default no limit");
 
+  @AdvancedConfig
+  public static final ConfigOption<Integer> READ_FILE_EXISTENCE_CHECK_LIST_THRESHOLD = ConfigOptions
+      .key("read.file-existence-check.list-threshold")
+      .intType()
+      .noDefaultValue()
+      .withDescription("Minimum number of distinct candidate files in the same directory to trigger a single "
+          + "directory listing instead of per-file existence checks during incremental and streaming reads. "
+          + "When unset (default) or <= 0, per-file existence checks are always used. When set to a positive integer N, "
+          + "directories with at least N distinct candidate paths are listed once and checked in memory, while "
+          + "smaller directories continue to use per-file existence checks.");
+
+  @AdvancedConfig
+  public static final ConfigOption<Integer> READ_FILE_EXISTENCE_CHECK_PARALLELISM = ConfigOptions
+      .key("read.file-existence-check.parallelism")
+      .intType()
+      .defaultValue(8)
+      .withDescription("Parallelism of directory-batched file existence checks during incremental and streaming "
+          + "reads when 'read.file-existence-check.list-threshold' is configured, default 8.");
+
   public static final ConfigOption<Integer> READ_SPLITS_LIMIT = ConfigOptions
       .key("read.splits.limit")
       .intType()
