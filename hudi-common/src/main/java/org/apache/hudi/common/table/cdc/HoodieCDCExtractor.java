@@ -55,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase.AS_IS;
@@ -95,21 +96,33 @@ public class HoodieCDCExtractor {
 
   private final boolean consumeChangesFromCompaction;
 
+  private final Option<Set<String>> selectedPartitions;
+
   public HoodieCDCExtractor(
       HoodieTableMetaClient metaClient,
       InstantRange range,
       boolean consumeChangesFromCompaction) {
+    this(metaClient, range, consumeChangesFromCompaction, Option.empty());
+  }
+
+  /**
+   * Optionally prune the physical partitions touched by the commits in the range.
+   * The pruner receives the touched paths and returns the subset to read, including any
+   * replacement-only partitions whose old file groups can yield deletes.
+   */
+  public HoodieCDCExtractor(
+      HoodieTableMetaClient metaClient,
+      InstantRange range,
+      boolean consumeChangesFromCompaction,
+      Option<UnaryOperator<Set<String>>> partitionPruner) {
     this.metaClient = metaClient;
     this.basePath = metaClient.getBasePath();
     this.storage = metaClient.getStorage();
     this.supplementalLoggingMode = metaClient.getTableConfig().cdcSupplementalLoggingMode();
     this.instantRange = range;
     this.consumeChangesFromCompaction = consumeChangesFromCompaction;
-    init();
-  }
-
-  private void init() {
     initInstantAndCommitMetadata();
+    this.selectedPartitions = partitionPruner.map(pruner -> new HashSet<>(pruner.apply(getTouchedPartitions())));
   }
 
   /**
@@ -126,6 +139,9 @@ public class HoodieCDCExtractor {
       // parse `partitionToWriteStats` in the metadata of commit
       Map<String, List<HoodieWriteStat>> ptToWriteStats = commitMetadata.getPartitionToWriteStats();
       for (String partition : ptToWriteStats.keySet()) {
+        if (!isPartitionSelected(partition)) {
+          continue;
+        }
         List<HoodieWriteStat> hoodieWriteStats = ptToWriteStats.get(partition);
         hoodieWriteStats.forEach(writeStat -> {
           HoodieFileGroupId fileGroupId = new HoodieFileGroupId(partition, writeStat.getFileId());
@@ -142,6 +158,9 @@ public class HoodieCDCExtractor {
         HoodieReplaceCommitMetadata replaceCommitMetadata = (HoodieReplaceCommitMetadata) commitMetadata;
         Map<String, List<String>> ptToReplacedFileId = replaceCommitMetadata.getPartitionToReplaceFileIds();
         for (String partition : ptToReplacedFileId.keySet()) {
+          if (!isPartitionSelected(partition)) {
+            continue;
+          }
           List<String> fileIds = ptToReplacedFileId.get(partition);
           fileIds.forEach(fileId -> {
             Option<FileSlice> latestFileSliceOpt = getOrCreateFsView().fetchLatestFileSlice(partition, fileId);
@@ -173,14 +192,13 @@ public class HoodieCDCExtractor {
     return this.fsView;
   }
 
-  /**
-   * Parse the commit metadata between (startInstant, endInstant], and extract the touched partitions
-   * and files to build the filesystem view.
-   */
-  private HoodieTableFileSystemView initFSView() {
+  private boolean isPartitionSelected(String partition) {
+    return selectedPartitions.isEmpty() || selectedPartitions.get().contains(partition);
+  }
+
+  private Set<String> getTouchedPartitions() {
     Set<String> touchedPartitions = new HashSet<>();
-    for (Map.Entry<HoodieInstant, HoodieCommitMetadata> entry : commits.entrySet()) {
-      HoodieCommitMetadata commitMetadata = entry.getValue();
+    for (HoodieCommitMetadata commitMetadata : commits.values()) {
       touchedPartitions.addAll(commitMetadata.getPartitionToWriteStats().keySet());
       if (commitMetadata instanceof HoodieReplaceCommitMetadata) {
         touchedPartitions.addAll(
@@ -188,9 +206,16 @@ public class HoodieCDCExtractor {
         );
       }
     }
+    return touchedPartitions;
+  }
+
+  /**
+   * List the files in the touched partitions to build the filesystem view.
+   */
+  private HoodieTableFileSystemView initFSView() {
     try {
       List<StoragePathInfo> touchedFiles = new ArrayList<>();
-      for (String touchedPartition : touchedPartitions) {
+      for (String touchedPartition : selectedPartitions.orElseGet(this::getTouchedPartitions)) {
         StoragePath partitionPath = FSUtils.constructAbsolutePath(basePath, touchedPartition);
         touchedFiles.addAll(storage.listDirectEntries(partitionPath));
       }
