@@ -101,10 +101,12 @@ public class HoodieSourceSplitReader<T> implements SplitReader<HoodieRecordWithP
     // lasting wakeUp effect. Start each cycle from a clean flag so the drain below reacts only to a
     // wakeUp that lands during THIS fetch.
     wokenUp = false;
+    int batchSize = recordLimiter.map(limiter -> limiter.limitBatchSize(DEFAULT_MINI_BATCH_SIZE))
+        .orElse(DEFAULT_MINI_BATCH_SIZE);
     if (currentSplit == null) {
       // Limit already satisfied: drain any remaining locally-queued splits as immediately finished
       // so that Flink's SourceReaderBase can reach end-of-input cleanly.
-      if (recordLimiter.map(RecordLimiter::isLimitReached).orElse(false)) {
+      if (batchSize == 0) {
         return drainRemainingAsSplitsFinished();
       }
       HoodieSourceSplit nextSplit = splits.poll();
@@ -118,17 +120,17 @@ public class HoodieSourceSplitReader<T> implements SplitReader<HoodieRecordWithP
       readerFunction.open(currentSplit);
     }
 
-    // Read the next bounded minibatch of the open split, unless the global limit is already reached.
-    if (!recordLimiter.map(RecordLimiter::isLimitReached).orElse(false)) {
-      BatchRecords<T> batch = readerFunction.readBatch(currentSplit, DEFAULT_MINI_BATCH_SIZE, () -> wokenUp);
+    // Previously queued minibatches already use part of the limit, even before they are emitted.
+    if (batchSize > 0) {
+      BatchRecords<T> batch = readerFunction.readBatch(currentSplit, batchSize, () -> wokenUp);
       if (batch != null) {
         // Partial (woken) or full minibatch; the split is not finished either way.
-        return recordLimiter.map(rl -> rl.wrap(batch)).orElse(batch);
+        return recordLimiter.map(limiter -> limiter.wrapBatch(batch)).orElse(batch);
       }
       if (wokenUp) {
         // Woken before any record was buffered: return promptly WITHOUT finishing or closing the
         // split, so it resumes on the next fetch(), or the fetcher observes shutdown and closes it
-        // on this (split-fetcher) thread. This branch must stay inside the !isLimitReached block:
+        // on this (split-fetcher) thread. This branch must stay inside the positive batch-size block:
         // a wakeUp coinciding with the limit-reached path below must still finish the split.
         return new RecordsBySplits<>(Collections.emptyMap(), Collections.emptySet());
       }
