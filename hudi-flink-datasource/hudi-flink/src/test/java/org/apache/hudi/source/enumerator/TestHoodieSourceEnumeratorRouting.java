@@ -211,6 +211,34 @@ public class TestHoodieSourceEnumeratorRouting {
             + "and must not re-run split discovery for mode " + mode);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"commit", "partition_commit"})
+  public void testRestoredBoundedSplitsUseConfiguredOrder(String order) throws Exception {
+    conf.setString(FlinkOptions.READ_SPLITS_ORDER.key(), order);
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
+    conf.set(FlinkOptions.READ_AS_STREAMING, false);
+    metaClient = StreamerUtil.initTableIfNotExists(conf);
+    HoodieSource<RowData> source = createSource();
+    HoodieSourceSplit earliest = new HoodieSourceSplit(1, null, Option.empty(), tablePath.toString(),
+        "p2", "read_optimized", "20261201000000", "f1", Option.empty());
+    HoodieSourceSplit middle = new HoodieSourceSplit(2, null, Option.empty(), tablePath.toString(),
+        "p1", "read_optimized", "20261202000000", "f2", Option.empty());
+    HoodieSourceSplit latest = new HoodieSourceSplit(3, tablePath + "/p1/f3_1-0-1_20261203000000.parquet", Option.empty(), tablePath.toString(),
+        "p1", "read_optimized", "20261203000000", "f3", Option.empty());
+    HoodieSourceSplit sameCommit = new HoodieSourceSplit(4, tablePath + "/p1/f4_1-0-1_20261202000000.parquet", Option.empty(), tablePath.toString(),
+        "p1", "read_optimized", "20261203000000", "f4", Option.empty());
+    SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> restored = source.restoreEnumerator(
+        new MockSplitEnumeratorContext(), enumeratorStateOf(Arrays.asList(latest, earliest, middle, sameCommit)));
+    HoodieSplitProvider provider = providerOf(restored);
+    List<HoodieSourceSplit> expected = "partition_commit".equals(order)
+        ? Arrays.asList(middle, sameCommit, latest, earliest) : Arrays.asList(earliest, middle, sameCommit, latest);
+
+    for (HoodieSourceSplit split : expected) {
+      assertEquals(split.splitId(), provider.getNext(0, "localhost").get().splitId());
+    }
+    assertFalse(provider.getNext(0, "localhost").isPresent());
+  }
+
   /**
    * A restored pending split is not owned by any subtask: whichever reader asks for work claims it.
    * Parameterized over the requesting subtask so the assertion is deterministic - under per-subtask
@@ -242,6 +270,7 @@ public class TestHoodieSourceEnumeratorRouting {
 
   @Test
   public void testStreamingReadKeepsPerSubtaskProvider() throws Exception {
+    conf.set(FlinkOptions.READ_SPLITS_ORDER, FlinkOptions.ReadSplitsOrder.PARTITION_COMMIT);
     HoodieSource<RowData> source = prepareStreamingSource();
 
     SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> enumerator =
@@ -347,8 +376,7 @@ public class TestHoodieSourceEnumeratorRouting {
     conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.MERGE_ON_READ.name());
     conf.set(FlinkOptions.READ_AS_STREAMING, true);
 
-    TestData.writeData(TestData.DATA_SET_INSERT, conf);
-    metaClient = StreamerUtil.createMetaClient(conf);
+    metaClient = StreamerUtil.initTableIfNotExists(conf);
 
     return createSource();
   }

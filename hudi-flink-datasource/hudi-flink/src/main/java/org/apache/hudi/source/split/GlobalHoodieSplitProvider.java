@@ -50,21 +50,24 @@ import java.util.stream.Collectors;
  * {@link DefaultHoodieSplitProvider}) so that a file id's successive incremental splits stay affine
  * to one reader, and so bucket id to subtask alignment is preserved for bucket index tables.
  *
- * <p>Splits are served oldest-commit-first via {@link HoodieSourceSplitComparator}, the same
- * ordering the per-subtask queues use. Thread safe: a {@link PriorityBlockingQueue} backs the pool,
- * so {@link #pendingSplitCount()} can be read from the I/O threads for the unassigned splits gauge
+ * <p>Splits are served in the bounded source's configured order. The default is
+ * oldest-commit-first via {@link HoodieSourceSplitComparator}. The thread-safe
+ * {@link PriorityBlockingQueue} lets I/O threads read {@link #pendingSplitCount()} for the unassigned splits gauge
  * while the coordinator thread assigns.
  */
 public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   public static final int INITIAL_POOL_CAPACITY = 20;
 
-  // Shared pool of unassigned splits, ordered by commit time (oldest first).
+  // Shared pool of unassigned splits, ordered by the bounded source's comparator.
   private final Queue<HoodieSourceSplit> pendingSplits;
   private CompletableFuture<Void> availableFuture;
 
   public GlobalHoodieSplitProvider() {
-    this.pendingSplits =
-        new PriorityBlockingQueue<>(INITIAL_POOL_CAPACITY, new HoodieSourceSplitComparator());
+    this(new HoodieSourceSplitComparator());
+  }
+
+  public GlobalHoodieSplitProvider(SerializableComparator<HoodieSourceSplit> splitComparator) {
+    this.pendingSplits = new PriorityBlockingQueue<>(INITIAL_POOL_CAPACITY, splitComparator);
   }
 
   @Override

@@ -95,7 +95,14 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
 
     this.scanContext = scanContext;
     this.readerFunctionSupplier = readerFunctionSupplier;
-    this.splitComparator = splitComparator;
+    if (!scanContext.isStreaming() && scanContext.getConf().get(FlinkOptions.READ_SPLITS_ORDER) == FlinkOptions.ReadSplitsOrder.PARTITION_COMMIT) {
+      this.splitComparator = (left, right) -> {
+        int byPartition = left.getPartitionPath().compareTo(right.getPartitionPath());
+        return byPartition != 0 ? byPartition : splitComparator.compare(left, right);
+      };
+    } else {
+      this.splitComparator = splitComparator;
+    }
     this.metaClient = metaClient;
     this.recordEmitter = recordEmitter;
     this.tableName = metaClient == null
@@ -152,7 +159,7 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
           scanContext.getConf(), enumContext.currentParallelism());
       splitProvider = new DefaultHoodieSplitProvider(splitAssigner);
     } else {
-      splitProvider = new GlobalHoodieSplitProvider();
+      splitProvider = new GlobalHoodieSplitProvider(splitComparator);
     }
 
     if (enumeratorState != null) {
