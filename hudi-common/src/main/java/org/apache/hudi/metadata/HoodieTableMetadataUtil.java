@@ -138,7 +138,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -1984,8 +1983,7 @@ public class HoodieTableMetadataUtil {
       fileId = originalFileId;
     }
 
-    final Date instantDate = new Date(instantTime);
-    return new HoodieRecordGlobalLocation(partition, HoodieInstantTimeGenerator.formatDate(instantDate), fileId);
+    return new HoodieRecordGlobalLocation(partition, HoodieMetadataPayload.formatRecordIndexInstantTime(instantTime), fileId);
   }
 
   /**
