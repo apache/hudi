@@ -548,6 +548,19 @@ public class FlinkOptions extends HoodieConfig {
           + "the avg read splits number per-second would be 'read.splits.limit'/'read.streaming.check-interval', by "
           + "default no limit");
 
+  public enum ReadSplitsOrder {
+    COMMIT,
+    PARTITION_COMMIT
+  }
+
+  public static final ConfigOption<ReadSplitsOrder> READ_SPLITS_ORDER = ConfigOptions
+      .key("read.splits.order")
+      .enumType(ReadSplitsOrder.class)
+      .defaultValue(ReadSplitsOrder.COMMIT)
+      .withDescription("Split assignment order for bounded Source V2 reads. 'commit' uses commit order; "
+          + "'partition_commit' orders by lexicographic partition path, then by commit. "
+          + "Parallel readers can still process multiple partitions at the same time.");
+
   public static final ConfigOption<Boolean> READ_SOURCE_V2_ENABLED = ConfigOptions
       .key("read.source-v2.enabled")
       .booleanType()
