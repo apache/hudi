@@ -313,9 +313,14 @@ public final class CdcIterators {
         RowData existed = imageManager.removeImageRecord(record.getRecordKey(), beforeImages);
         if (isDelete(record)) {
           if (existed != null) {
-            existed.setRowKind(RowKind.DELETE);
-            currentImage = existed;
-            return true;
+            if (mergeWithImage(toHistoryRecord(record, existed), record).isDelete()) {
+              existed.setRowKind(RowKind.DELETE);
+              currentImage = existed;
+              return true;
+            }
+            // the existing row wins the merge, for example with a higher ordering value under
+            // event time ordering, so it stays in the table and there is no change to report.
+            imageManager.updateImageRecord(record.getRecordKey(), beforeImages, existed);
           }
         } else {
           if (existed == null) {
@@ -324,8 +329,7 @@ public final class CdcIterators {
             currentImage = newRow;
             return true;
           } else {
-            HoodieOperation operation = HoodieOperation.fromValue(existed.getRowKind().toByteValue());
-            HoodieRecord<RowData> historyRecord = new HoodieFlinkRecord(record.getKey(), operation, existed);
+            HoodieRecord<RowData> historyRecord = toHistoryRecord(record, existed);
             HoodieRecord<RowData> merged = mergeRowWithLog(historyRecord, record).get();
             if (merged.getData() != existed) {
               existed.setRowKind(RowKind.UPDATE_BEFORE);
@@ -352,17 +356,27 @@ public final class CdcIterators {
       logRecordIterator.close();
     }
 
-    @SuppressWarnings("unchecked")
+    private HoodieRecord<RowData> toHistoryRecord(HoodieRecord<RowData> record, RowData existed) {
+      HoodieOperation operation = HoodieOperation.fromValue(existed.getRowKind().toByteValue());
+      return new HoodieFlinkRecord(record.getKey(), operation, existed);
+    }
+
     private Option<HoodieRecord<RowData>> mergeRowWithLog(
+        HoodieRecord<RowData> historyRecord, HoodieRecord<RowData> newRecord) {
+      BufferedRecord<RowData> merged = mergeWithImage(historyRecord, newRecord);
+      return Option.ofNullable(readerContext.getRecordContext()
+          .constructHoodieRecord(merged, historyRecord.getPartitionPath()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private BufferedRecord<RowData> mergeWithImage(
         HoodieRecord<RowData> historyRecord, HoodieRecord<RowData> newRecord) {
       try {
         BufferedRecord<RowData> histBuf = BufferedRecords.fromHoodieRecord(
             historyRecord, tableSchema, readerContext.getRecordContext(), props, orderingFields, deleteContext);
         BufferedRecord<RowData> newBuf = BufferedRecords.fromHoodieRecord(
             newRecord, tableSchema, readerContext.getRecordContext(), props, orderingFields, deleteContext);
-        BufferedRecord<RowData> merged = recordMerger.finalMerge(histBuf, newBuf);
-        return Option.ofNullable(readerContext.getRecordContext()
-            .constructHoodieRecord(merged, historyRecord.getPartitionPath()));
+        return recordMerger.finalMerge(histBuf, newBuf);
       } catch (IOException e) {
         throw new HoodieIOException("Merge base and delta payloads exception", e);
       }
