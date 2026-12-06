@@ -33,7 +33,7 @@ import org.apache.hudi.exception.HoodieException
 
 import org.apache.avro.generic.GenericRecord
 import org.apache.spark.sql.{Row, SaveMode}
-import org.apache.spark.sql.types.{ArrayType, DateType, DecimalType, IntegerType, LongType, MapType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DateType, DecimalType, IntegerType, LongType, MapType, StringType, StructField, StructType, TimestampType}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
@@ -1104,5 +1104,54 @@ class TestCDCDataFrameSuite extends HoodieCDCTestBase {
     assertEquals(
       """{"_row_key":"1","timestamp":2,"amt":9.99,"d":"2026-10-13","ts":"2026-10-13T17:00:00.123456Z"}""",
       updateRow.getString(1))
+  }
+
+  /**
+   * Under event time ordering, a delete that carries a lower ordering value than the stored row
+   * loses the merge, so the row stays in the table. The change feed must not report it as deleted.
+   */
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieCDCSupplementalLoggingMode])
+  def testMORCDCSkipsDeleteWithLowerOrderingValue(loggingMode: HoodieCDCSupplementalLoggingMode): Unit = {
+    val schema = StructType(Seq(
+      StructField("id", StringType, nullable = false),
+      StructField("ts", LongType, nullable = false),
+      StructField("v", StringType, nullable = true),
+      StructField("part", StringType, nullable = false),
+      StructField("_hoodie_is_deleted", BooleanType, nullable = true)))
+    val options = Map(
+      HoodieWriteConfig.TBL_NAME.key -> tableName,
+      DataSourceWriteOptions.TABLE_TYPE.key -> MOR_TABLE_TYPE_OPT_VAL,
+      DataSourceWriteOptions.RECORDKEY_FIELD.key -> "id",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "part",
+      HoodieTableConfig.ORDERING_FIELDS.key -> "ts",
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> "EVENT_TIME_ORDERING",
+      HoodieTableConfig.CDC_ENABLED.key -> "true",
+      HoodieTableConfig.CDC_SUPPLEMENTAL_LOGGING_MODE.key -> loggingMode.name(),
+      "hoodie.insert.shuffle.parallelism" -> "1",
+      "hoodie.upsert.shuffle.parallelism" -> "1")
+
+    def upsert(rows: Seq[Row], mode: SaveMode): Unit = {
+      spark.createDataFrame(rows.asJava, schema)
+        .write.format("hudi")
+        .options(options)
+        .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+        .mode(mode)
+        .save(basePath)
+    }
+
+    upsert(Seq(Row("1", 10L, "a", "p1", false), Row("2", 10L, "b", "p1", false)), SaveMode.Overwrite)
+    metaClient = createMetaClient(spark, basePath)
+    val firstCompletion = metaClient.reloadActiveTimeline.filterCompletedInstants.lastInstant.get.getCompletionTime
+
+    // key 1 gets a delete older than the stored row, key 2 a newer one
+    upsert(Seq(Row("1", 5L, "a", "p1", true), Row("2", 20L, "b", "p1", true)), SaveMode.Append)
+
+    val snapshot = spark.read.format("hudi").load(basePath).select("id", "ts", "v").collect().map(_.toString).toSeq
+    assertEquals(Seq("[1,10,a]"), snapshot)
+
+    val changes = cdcDataFrame(firstCompletion).select("op", "before", "after").collect()
+      .map(r => s"${r.getString(0)}|${r.getString(1)}|${r.getString(2)}").toSeq.sorted
+    assertEquals(Seq("""d|{"id":"2","ts":10,"v":"b","part":"p1","_hoodie_is_deleted":false}|null"""), changes)
   }
 }
