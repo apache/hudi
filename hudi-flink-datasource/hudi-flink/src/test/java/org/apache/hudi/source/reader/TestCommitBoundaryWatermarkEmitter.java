@@ -22,6 +22,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 
+import org.apache.flink.api.common.eventtime.BoundedOutOfOrdernessWatermarks;
 import org.apache.flink.api.common.eventtime.TimestampAssigner;
 import org.apache.flink.api.common.eventtime.Watermark;
 import org.apache.flink.api.common.eventtime.WatermarkGenerator;
@@ -63,7 +64,9 @@ public class TestCommitBoundaryWatermarkEmitter {
   @BeforeEach
   public void setUp() {
     output = new RecordingOutput();
-    emitter = CommitBoundaryWatermarkEmitter.create(new HoodieRecordEmitter<>(), STRATEGY, new UnregisteredMetricsGroup());
+    // The same output serves as the reader output and as every split output, so that one list
+    // holds records and watermarks in order.
+    emitter = newEmitter(new HoodieRecordEmitter<>(), output);
   }
 
   @Test
@@ -136,33 +139,74 @@ public class TestCommitBoundaryWatermarkEmitter {
     assertEquals(89L, emitter.getReleasedWatermark());
 
     // After a restore the reader gets a new emitter, which knows nothing of the records read before.
-    CommitBoundaryWatermarkEmitter<String> restored =
-        CommitBoundaryWatermarkEmitter.create(new HoodieRecordEmitter<>(), STRATEGY, new UnregisteredMetricsGroup());
     RecordingOutput restoredOutput = new RecordingOutput();
-    emit(restored, restoredOutput, split(2, COMMIT_2), "c@150");
+    CommitBoundaryWatermarkEmitter<String> restored = newEmitter(new HoodieRecordEmitter<>(), restoredOutput);
+    HoodieSourceSplit restoredSplit = split(2, COMMIT_2);
+    restored.onSplitsRestored(Collections.singletonList(restoredSplit));
+    emit(restored, restoredOutput, restoredSplit, "c@150");
     emit(restored, restoredOutput, split(3, COMMIT_3), "d@300");
 
     assertEquals(Arrays.asList("c@150 ts=150", "watermark=139", "d@300 ts=300"), restoredOutput.events);
   }
 
   @Test
-  public void testReleasesLargestCandidateOfLastValueGenerator() throws Exception {
-    // A generator that offers the value computed from the latest row, like the generated SQL
-    // watermark generator, must not lower the released watermark because of the row order.
-    WatermarkStrategy<String> lastValue = WatermarkStrategy
-        .<String>forGenerator(ctx -> new LastValueGenerator())
-        .withTimestampAssigner((record, ts) -> eventTime(record));
-    CommitBoundaryWatermarkEmitter<String> lastValueEmitter =
-        CommitBoundaryWatermarkEmitter.create(new HoodieRecordEmitter<>(), lastValue, new UnregisteredMetricsGroup());
+  public void testRestoredSplitsReleaseNothing() throws Exception {
+    // A scale-down after a partial failover: the reader restores splits of commits 1, 8 and 9, while
+    // a split of commit 2, handed back by a failed reader before the checkpoint, waits in the pool.
+    HoodieSourceSplit restored1 = split(1, commit(1));
+    HoodieSourceSplit restored8 = split(8, commit(8));
+    HoodieSourceSplit restored9 = split(9, commit(9));
+    emitter.onSplitsRestored(Arrays.asList(restored1, restored8, restored9));
 
-    emit(lastValueEmitter, output, split(1, COMMIT_1), "a@100", "b@1");
-    emit(lastValueEmitter, output, split(2, COMMIT_2), "c@200");
+    emit(restored1, "a@100");
+    emit(restored8, "h@800");
+    emit(restored9, "i@900");
+    emit(split(2, commit(2)), "b@200");
+    assertEquals(Long.MIN_VALUE, emitter.getReleasedWatermark(), "Nothing may be released before the row at 200");
+    assertEquals(0L, emitter.getOutOfOrderSplits(), "An earlier split before any release is harmless");
 
-    assertEquals(100L, lastValueEmitter.getReleasedWatermark());
+    // The first assigned split that sorts after everything read releases.
+    emit(split(10, commit(10)), "j@1000");
+    assertEquals(
+        Arrays.asList("a@100 ts=100", "h@800 ts=800", "i@900 ts=900", "b@200 ts=200", "watermark=889", "j@1000 ts=1000"),
+        output.events);
   }
 
   @Test
-  public void testHoldsBackWatermarksOfWrappedEmitter() throws Exception {
+  public void testReleasesThroughReaderOutput() throws Exception {
+    // Flink combines the outputs of all splits assigned to a reader with the minimum, so a
+    // watermark emitted through one split's output is held back by the reader's other splits.
+    RecordingOutput readerOutput = new RecordingOutput();
+    RecordingOutput splitOutput1 = new RecordingOutput();
+    RecordingOutput splitOutput2 = new RecordingOutput();
+    CommitBoundaryWatermarkEmitter<String> reader = newEmitter(new HoodieRecordEmitter<>(), readerOutput);
+
+    emit(reader, splitOutput1, split(1, COMMIT_1), "a@100");
+    emit(reader, splitOutput2, split(2, COMMIT_2), "b@200");
+
+    assertEquals(Collections.singletonList("watermark=89"), readerOutput.events);
+    assertEquals(Collections.singletonList("a@100 ts=100"), splitOutput1.events);
+    assertEquals(Collections.singletonList("b@200 ts=200"), splitOutput2.events);
+  }
+
+  @Test
+  public void testPollsGeneratorOncePerRelease() throws Exception {
+    CountingGenerator generator = new CountingGenerator();
+    CommitBoundaryWatermarkEmitter<String> counting =
+        new CommitBoundaryWatermarkEmitter<>(new HoodieRecordEmitter<>(), (record, ts) -> eventTime(record), generator);
+    counting.setReaderOutput(output);
+
+    emit(counting, output, split(1, COMMIT_1), "a@100", "b@40", "c@120");
+    emit(counting, output, split(2, COMMIT_1), "d@110");
+    assertEquals(0, generator.periodicEmits, "Records and same-commit splits must not poll the generator");
+
+    emit(counting, output, split(3, COMMIT_2), "e@200", "f@210");
+    assertEquals(1, generator.periodicEmits);
+    assertEquals(109L, counting.getReleasedWatermark());
+  }
+
+  @Test
+  public void testDropsWatermarksOfWrappedEmitter() throws Exception {
     HoodieRecordEmitter<String> watermarking = new HoodieRecordEmitter<String>() {
       @Override
       public void emitRecord(HoodieRecordWithPosition<String> record, SourceOutput<String> out, HoodieSourceSplit split) throws Exception {
@@ -170,14 +214,13 @@ public class TestCommitBoundaryWatermarkEmitter {
         super.emitRecord(record, out, split);
       }
     };
-    CommitBoundaryWatermarkEmitter<String> wrapped =
-        CommitBoundaryWatermarkEmitter.create(watermarking, STRATEGY, new UnregisteredMetricsGroup());
+    CommitBoundaryWatermarkEmitter<String> wrapped = newEmitter(watermarking, output);
 
     emit(wrapped, output, split(1, COMMIT_1), "a@100");
-    assertEquals(Collections.singletonList("a@100 ts=100"), output.events);
-
     emit(wrapped, output, split(2, COMMIT_2), "b@200");
-    assertEquals(Arrays.asList("a@100 ts=100", "watermark=1000", "b@200 ts=200"), output.events);
+
+    // Only the strategy's candidate is released, so the row at 200 is still on time.
+    assertEquals(Arrays.asList("a@100 ts=100", "watermark=89", "b@200 ts=200"), output.events);
   }
 
   @Test
@@ -222,6 +265,12 @@ public class TestCommitBoundaryWatermarkEmitter {
     emit(emitter, output, split, records);
   }
 
+  private static CommitBoundaryWatermarkEmitter<String> newEmitter(HoodieRecordEmitter<String> delegate, RecordingOutput readerOutput) {
+    CommitBoundaryWatermarkEmitter<String> created = CommitBoundaryWatermarkEmitter.create(delegate, STRATEGY, new UnregisteredMetricsGroup());
+    created.setReaderOutput(readerOutput);
+    return created;
+  }
+
   private static void emit(
       CommitBoundaryWatermarkEmitter<String> emitter, RecordingOutput output, HoodieSourceSplit split, String... records) throws Exception {
     long offset = 0;
@@ -240,24 +289,30 @@ public class TestCommitBoundaryWatermarkEmitter {
         splitNum, basePath(fileId, commit), Option.empty(), "/table", "par1", "read_optimized", commit, fileId, Option.empty());
   }
 
+  private static String commit(int hour) {
+    return String.format("20260101%02d0000000", hour);
+  }
+
   private static String basePath(String fileId, String commit) {
     return "/table/par1/" + fileId + "_1-0-1_" + commit + ".parquet";
   }
 
   /**
-   * Offers the watermark computed from the latest record rather than the largest one.
+   * A bounded-out-of-orderness generator with 10 ms of lateness that counts its periodic calls.
    */
-  private static class LastValueGenerator implements WatermarkGenerator<String> {
-    private long current = Long.MIN_VALUE;
+  private static class CountingGenerator implements WatermarkGenerator<String> {
+    private final WatermarkGenerator<String> delegate = new BoundedOutOfOrdernessWatermarks<>(Duration.ofMillis(10));
+    private int periodicEmits;
 
     @Override
     public void onEvent(String event, long eventTimestamp, WatermarkOutput output) {
-      current = eventTimestamp;
+      delegate.onEvent(event, eventTimestamp, output);
     }
 
     @Override
     public void onPeriodicEmit(WatermarkOutput output) {
-      output.emitWatermark(new Watermark(current));
+      periodicEmits++;
+      delegate.onPeriodicEmit(output);
     }
   }
 

@@ -58,26 +58,41 @@ import java.util.stream.Stream;
  * so {@link #pendingSplitCount()} can be read from the I/O threads for the unassigned splits gauge
  * while the coordinator thread assigns.
  *
- * <p>Splits handed back by a failed reader ({@link #onUnassignedSplits(Collection, int)}) are not
- * returned to the shared pool: they are served to the same subtask, ahead of the pool, once it
- * restarts. The restarted reader starts from fresh state, while a surviving reader may already
- * have read, and emitted watermarks for, later commits than the returned splits. Keeping them with
- * their subtask means every reader still sees splits in commit order, which commit boundary
- * watermarks rely on. A surviving reader can only exist when it is in a different failover region
- * than the failed one; readers connected by an all-to-all exchange, e.g. a keyBy, restart together.
+ * <p>Splits handed back by a failed reader ({@link #onUnassignedSplits(Collection, int)}) go back to
+ * the shared pool, where any reader still asking can claim them. With {@code pinReturnedSplits},
+ * used for commit boundary watermarks, they are instead served to the same subtask, ahead of the
+ * pool, once it restarts. The restarted reader starts from fresh watermark state, while a
+ * surviving reader may already have read, and emitted watermarks for, later commits than the
+ * returned splits. Keeping them with their subtask means every reader still sees splits in commit
+ * order. A surviving reader can only exist when it is in a different failover region than the
+ * failed one; readers connected by an all-to-all exchange, e.g. a keyBy, restart together.
  */
 public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   public static final int INITIAL_POOL_CAPACITY = 20;
 
   // Shared pool of unassigned splits, ordered by commit time (oldest first).
   private final Queue<HoodieSourceSplit> pendingSplits;
-  // Splits handed back by failed readers, keyed by the subtask they were assigned to.
+  // Splits handed back by failed readers, keyed by the subtask they were assigned to. Only used
+  // with pinReturnedSplits.
   private final Map<Integer, Queue<HoodieSourceSplit>> returnedSplits = new ConcurrentHashMap<>();
+  private final boolean pinReturnedSplits;
   private CompletableFuture<Void> availableFuture;
 
   public GlobalHoodieSplitProvider() {
+    this(false);
+  }
+
+  /**
+   * Creates a provider.
+   *
+   * @param pinReturnedSplits whether splits handed back by a failed reader are served to the same
+   *                          subtask once it restarts, ahead of the shared pool, rather than to any
+   *                          reader. Commit boundary watermarks require it.
+   */
+  public GlobalHoodieSplitProvider(boolean pinReturnedSplits) {
     this.pendingSplits =
         new PriorityBlockingQueue<>(INITIAL_POOL_CAPACITY, new HoodieSourceSplitComparator());
+    this.pinReturnedSplits = pinReturnedSplits;
   }
 
   @Override
@@ -114,6 +129,10 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
 
   @Override
   public void onUnassignedSplits(Collection<HoodieSourceSplit> splits, int subtaskId) {
+    if (!pinReturnedSplits) {
+      addSplits(splits);
+      return;
+    }
     // Splits handed back by a failed reader (addSplitsBack) wait for that subtask to restart and ask
     // again. Other readers keep draining the shared pool and may finish before it.
     if (splits.isEmpty()) {
@@ -136,7 +155,9 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   @Override
   public Collection<HoodieSourceSplitState> state() {
     // Returned splits are checkpointed as unassigned, so a restore puts them back into the shared
-    // pool. That is safe: a restore restarts every reader from fresh state.
+    // pool, where they can sort before splits that readers restore from their own state. Commit
+    // boundary watermarks allow for that: a split restored from reader state never releases a
+    // watermark, see CommitBoundaryWatermarkEmitter.
     return Stream.concat(pendingSplits.stream(), returnedSplits.values().stream().flatMap(Collection::stream))
         .map(split -> new HoodieSourceSplitState(split, HoodieSourceSplitStatus.UNASSIGNED))
         .collect(Collectors.toList());

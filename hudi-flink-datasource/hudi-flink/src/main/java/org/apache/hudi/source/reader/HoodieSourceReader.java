@@ -28,13 +28,19 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
+import org.apache.flink.core.io.InputStatus;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -45,6 +51,10 @@ import java.util.stream.Collectors;
 public class HoodieSourceReader<T> extends
         SingleThreadMultiplexSourceReaderBase<HoodieRecordWithPosition<T>, T, HoodieSourceSplit, HoodieSourceSplit> {
   private final FlinkStreamReadMetrics readerMetrics;
+  // Set when the source emits commit boundary watermarks.
+  @Nullable
+  private final CommitBoundaryWatermarkEmitter<T> watermarkEmitter;
+  private boolean started;
 
   public HoodieSourceReader(
           String tableName,
@@ -53,7 +63,25 @@ public class HoodieSourceReader<T> extends
           SourceReaderContext context,
           SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
           SerializableComparator<HoodieSourceSplit> splitComparator) {
-    this(createReaderMetrics(context, tableName), recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator);
+    this(tableName, recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator, null);
+  }
+
+  /**
+   * Creates a reader that, when {@code watermarkStrategy} is set, wraps {@code recordEmitter} in a
+   * {@link CommitBoundaryWatermarkEmitter}.
+   *
+   * @param watermarkStrategy the strategy of commit boundary watermarks, or null to emit none
+   */
+  public HoodieSourceReader(
+          String tableName,
+          RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> recordEmitter,
+          HoodieScanContext scanContext,
+          SourceReaderContext context,
+          SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
+          SerializableComparator<HoodieSourceSplit> splitComparator,
+          @Nullable WatermarkStrategy<T> watermarkStrategy) {
+    this(createReaderMetrics(context, tableName), recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator,
+        watermarkStrategy);
   }
 
   @VisibleForTesting
@@ -63,11 +91,25 @@ public class HoodieSourceReader<T> extends
           HoodieScanContext scanContext,
           SourceReaderContext context,
           SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
-          SerializableComparator<HoodieSourceSplit> splitComparator) {
+          SerializableComparator<HoodieSourceSplit> splitComparator,
+          @Nullable WatermarkStrategy<T> watermarkStrategy) {
+    this(readerMetrics, recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator,
+        watermarkStrategy == null ? null : CommitBoundaryWatermarkEmitter.create(recordEmitter, watermarkStrategy, context.metricGroup()));
+  }
+
+  private HoodieSourceReader(
+          FlinkStreamReadMetrics readerMetrics,
+          RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> recordEmitter,
+          HoodieScanContext scanContext,
+          SourceReaderContext context,
+          SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
+          SerializableComparator<HoodieSourceSplit> splitComparator,
+          @Nullable CommitBoundaryWatermarkEmitter<T> watermarkEmitter) {
     super(() -> new HoodieSourceSplitReader<>(readerMetrics, readerFunctionSupplier, splitComparator,
             scanContext.getLimit() == RecordLimiter.NO_LIMIT ? Option.empty() : Option.of(new RecordLimiter(scanContext.getLimit()))),
-        recordEmitter, scanContext.getConf(), context);
+        watermarkEmitter == null ? recordEmitter : watermarkEmitter, scanContext.getConf(), context);
     this.readerMetrics = readerMetrics;
+    this.watermarkEmitter = watermarkEmitter;
   }
 
   private static FlinkStreamReadMetrics createReaderMetrics(SourceReaderContext context, String tableName) {
@@ -78,11 +120,32 @@ public class HoodieSourceReader<T> extends
 
   @Override
   public void start() {
+    started = true;
     // We request a split only if we did not get splits during the checkpoint restore.
     // Otherwise, reader restarts will keep requesting more and more splits.
     if (getNumberOfCurrentlyAssignedSplits() == 0) {
       requestSplit(Collections.emptyList(), Collections.emptyList());
     }
+  }
+
+  @Override
+  public void addSplits(List<HoodieSourceSplit> splits) {
+    if (watermarkEmitter != null && !started) {
+      // Flink adds the splits restored from reader state before it starts the reader, and the
+      // splits assigned by the enumerator afterwards.
+      watermarkEmitter.onSplitsRestored(splits);
+    }
+    super.addSplits(splits);
+  }
+
+  @Override
+  public InputStatus pollNext(ReaderOutput<T> output) throws Exception {
+    if (watermarkEmitter != null) {
+      // Watermarks go to the reader-wide output: split outputs are combined with the minimum over
+      // every split assigned to this reader, read or not.
+      watermarkEmitter.setReaderOutput(output);
+    }
+    return super.pollNext(output);
   }
 
   @Override

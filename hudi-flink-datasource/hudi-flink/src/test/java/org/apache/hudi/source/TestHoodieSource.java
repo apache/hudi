@@ -76,6 +76,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -558,10 +559,29 @@ public class TestHoodieSource {
     assertThrows(IllegalArgumentException.class, () -> createHoodieSourceWithWatermarks(conf, byPartition));
   }
 
+  @Test
+  public void testCommitBoundaryWatermarksRejectWatermarkAlignment() {
+    // Flink reads the alignment parameters from the strategy passed to fromSource only, so an
+    // aligned strategy here would silently run unaligned.
+    conf.set(FlinkOptions.READ_AS_STREAMING, false);
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
+    WatermarkStrategy<RowData> aligned = WatermarkStrategy.<RowData>forMonotonousTimestamps()
+        .withTimestampAssigner((row, ts) -> 0L)
+        .withWatermarkAlignment("hudi", Duration.ofMinutes(1));
+    assertThrows(IllegalArgumentException.class,
+        () -> createHoodieSourceWithWatermarks(conf, new HoodieSourceSplitComparator(), aligned));
+  }
+
   // Helper methods
 
   private HoodieSource<RowData> createHoodieSourceWithWatermarks(
       Configuration conf, SerializableComparator<HoodieSourceSplit> comparator) {
+    return createHoodieSourceWithWatermarks(
+        conf, comparator, WatermarkStrategy.<RowData>forMonotonousTimestamps().withTimestampAssigner((row, ts) -> 0L));
+  }
+
+  private HoodieSource<RowData> createHoodieSourceWithWatermarks(
+      Configuration conf, SerializableComparator<HoodieSourceSplit> comparator, WatermarkStrategy<RowData> strategy) {
     HoodieScanContext scanContext = HoodieScanContext.builder()
         .conf(conf)
         .path(tablePath)
@@ -577,9 +597,7 @@ public class TestHoodieSource {
     SerializableSupplier<SplitReaderFunction<RowData>> readerSupplier = () -> {
       throw new UnsupportedOperationException("not read in this test");
     };
-    return new HoodieSource<>(
-        scanContext, readerSupplier, comparator, client, new HoodieRecordEmitter<>(),
-        WatermarkStrategy.<RowData>forMonotonousTimestamps().withTimestampAssigner((row, ts) -> 0L));
+    return new HoodieSource<>(scanContext, readerSupplier, comparator, client, new HoodieRecordEmitter<>(), strategy);
   }
 
   private HoodieSource<RowData> createHoodieSource(Configuration conf, HoodieTableMetaClient metaClient) {

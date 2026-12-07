@@ -90,6 +90,7 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
   private static final int PARTITIONS = 4;
   private static final int ROWS_PER_FILE = 5;
   private static final long LATE = -1L;
+  private static final long WRONG_TIMESTAMP = -2L;
 
   @TempDir
   File tempDir;
@@ -100,9 +101,8 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
     Configuration conf = writeTable();
 
     Map<Long, Long> counts = new TreeMap<>();
-    for (Tuple3<Long, Long, Long> result : readWindows(conf, parallelism)) {
-      assertTrue(result.f0 != LATE, () -> "Row with event time " + result.f1 + " was late");
-      counts.put(result.f0, result.f1);
+    for (Tuple3<Long, Long, Long> window : readWindows(conf, parallelism)) {
+      counts.put(window.f0, window.f1);
     }
 
     Map<Long, Long> expected = new TreeMap<>();
@@ -121,9 +121,9 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
     // i.e. k h + 34 min. Window k ends at (k + 1) h, so it fires when commit k + 2 starts; the last
     // two windows can only fire at end of input.
     TreeSet<Long> firedBeforeEnd = new TreeSet<>();
-    for (Tuple3<Long, Long, Long> result : readWindows(conf, parallelism)) {
-      if (result.f0 != LATE && result.f2 != Long.MAX_VALUE) {
-        firedBeforeEnd.add(result.f0);
+    for (Tuple3<Long, Long, Long> window : readWindows(conf, parallelism)) {
+      if (window.f2 != Long.MAX_VALUE) {
+        firedBeforeEnd.add(window.f0);
       }
     }
 
@@ -158,7 +158,8 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
 
   /**
    * Reads the table and counts rows per one-hour event-time window. Returns (window start, count,
-   * watermark when the window fired) per window, and (LATE, event time, -) per late row.
+   * watermark when the window fired) per window, after checking that every row carried its event
+   * time as record timestamp and arrived ahead of the watermark.
    */
   private List<Tuple3<Long, Long, Long>> readWindows(Configuration conf, int parallelism) throws Exception {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
@@ -182,6 +183,12 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
         .setParallelism(1)
         .executeAndCollect()) {
       it.forEachRemaining(results::add);
+    }
+    for (Tuple3<Long, Long, Long> result : results) {
+      assertTrue(result.f0 != WRONG_TIMESTAMP,
+          () -> "Row with event time " + result.f1 + " had record timestamp " + result.f2);
+      assertTrue(result.f0 != LATE,
+          () -> "Row with event time " + result.f1 + " arrived at or behind watermark " + result.f2);
     }
     return results;
   }
@@ -209,8 +216,10 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
 
   /**
    * A one-hour tumbling event-time window count, written as a process function so that it compiles
-   * against every supported Flink version. Like a window operator, it treats a row as late once
-   * the watermark has reached the end of its window.
+   * against every supported Flink version. It reports a row whose record timestamp is not its event
+   * time as (WRONG_TIMESTAMP, event time, record timestamp), and a row whose timestamp is at or
+   * behind the watermark as (LATE, event time, watermark). That is stricter than a window operator,
+   * which drops a row only once the watermark has reached the end of its window.
    */
   private static class HourlyCount extends KeyedProcessFunction<Integer, Long, Tuple3<Long, Long, Long>> {
     private static final MapStateDescriptor<Long, Long> COUNTS =
@@ -218,12 +227,19 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
 
     @Override
     public void processElement(Long eventTime, Context ctx, Collector<Tuple3<Long, Long, Long>> out) throws Exception {
-      long windowStart = eventTime - Math.floorMod(eventTime, HOUR);
-      long windowMaxTimestamp = windowStart + HOUR - 1;
-      if (windowMaxTimestamp <= ctx.timerService().currentWatermark()) {
-        out.collect(Tuple3.of(LATE, eventTime, ctx.timerService().currentWatermark()));
+      long rowTime = eventTime;
+      Long timestamp = ctx.timestamp();
+      if (timestamp == null || timestamp != rowTime) {
+        out.collect(Tuple3.of(WRONG_TIMESTAMP, rowTime, timestamp == null ? Long.MIN_VALUE : timestamp));
         return;
       }
+      long watermark = ctx.timerService().currentWatermark();
+      if (timestamp <= watermark) {
+        out.collect(Tuple3.of(LATE, rowTime, watermark));
+        return;
+      }
+      long windowStart = rowTime - Math.floorMod(rowTime, HOUR);
+      long windowMaxTimestamp = windowStart + HOUR - 1;
       MapState<Long, Long> counts = getRuntimeContext().getMapState(COUNTS);
       Long count = counts.get(windowStart);
       counts.put(windowStart, count == null ? 1L : count + 1);

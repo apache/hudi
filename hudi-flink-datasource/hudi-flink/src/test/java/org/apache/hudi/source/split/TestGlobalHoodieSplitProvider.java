@@ -133,56 +133,75 @@ public class TestGlobalHoodieSplitProvider {
 
   @Test
   public void testSplitsReturnedBySubtaskAreServedOnlyToThatSubtask() {
-    // A surviving reader that has already read later commits must not pick up the earlier split of
-    // a failed reader: its watermark may already be past that split's records.
+    // With commit boundary watermarks, a surviving reader that has already read later commits must
+    // not pick up the earlier split of a failed reader: its watermark may already be past that
+    // split's records.
+    GlobalHoodieSplitProvider pinning = new GlobalHoodieSplitProvider(true);
     HoodieSourceSplit early = createSplitWithCommit(1, "20260126034716000", "file_early");
     HoodieSourceSplit later = createSplitWithCommit(2, "20260126034717000", "file_later");
     HoodieSourceSplit latest = createSplitWithCommit(3, "20260126034718000", "file_latest");
-    provider.onDiscoveredSplits(Arrays.asList(early, later, latest));
+    pinning.onDiscoveredSplits(Arrays.asList(early, later, latest));
 
-    assertSame(early, requireSplit(provider.getNext(0, null)));
-    assertSame(later, requireSplit(provider.getNext(1, null)));
+    assertSame(early, requireSplit(pinning.getNext(0, null)));
+    assertSame(later, requireSplit(pinning.getNext(1, null)));
 
     // Subtask 0 fails and hands back the split it had not finished.
-    provider.onUnassignedSplits(Collections.singletonList(early), 0);
-    assertEquals(2, provider.pendingSplitCount(), "Returned split counts as pending");
+    pinning.onUnassignedSplits(Collections.singletonList(early), 0);
+    assertEquals(2, pinning.pendingSplitCount(), "Returned split counts as pending");
 
     // The surviving subtask 1 keeps reading the shared pool, then finds nothing more for it.
-    assertSame(latest, requireSplit(provider.getNext(1, null)));
-    assertFalse(provider.getNext(1, null).isPresent(),
+    assertSame(latest, requireSplit(pinning.getNext(1, null)));
+    assertFalse(pinning.getNext(1, null).isPresent(),
         "Another subtask must not claim the returned split");
 
     // The restarted subtask 0 gets its split back.
-    assertSame(early, requireSplit(provider.getNext(0, null)));
-    assertFalse(provider.getNext(0, null).isPresent());
-    assertEquals(0, provider.pendingSplitCount());
+    assertSame(early, requireSplit(pinning.getNext(0, null)));
+    assertFalse(pinning.getNext(0, null).isPresent());
+    assertEquals(0, pinning.pendingSplitCount());
   }
 
   @Test
   public void testReturnedSplitsAreServedBeforeThePoolInCommitOrder() {
+    GlobalHoodieSplitProvider pinning = new GlobalHoodieSplitProvider(true);
     HoodieSourceSplit first = createSplitWithCommit(1, "20260126034716000", "file_first");
     HoodieSourceSplit second = createSplitWithCommit(2, "20260126034717000", "file_second");
     HoodieSourceSplit pooled = createSplitWithCommit(3, "20260126034718000", "file_pooled");
-    provider.onDiscoveredSplits(Collections.singletonList(pooled));
+    pinning.onDiscoveredSplits(Collections.singletonList(pooled));
 
-    provider.onUnassignedSplits(Arrays.asList(second, first), 2);
+    pinning.onUnassignedSplits(Arrays.asList(second, first), 2);
 
-    assertSame(first, requireSplit(provider.getNext(2, null)));
-    assertSame(second, requireSplit(provider.getNext(2, null)));
-    assertSame(pooled, requireSplit(provider.getNext(2, null)));
+    assertSame(first, requireSplit(pinning.getNext(2, null)));
+    assertSame(second, requireSplit(pinning.getNext(2, null)));
+    assertSame(pooled, requireSplit(pinning.getNext(2, null)));
   }
 
   @Test
   public void testReturnedSplitsAreCheckpointedAsUnassigned() {
-    provider.onDiscoveredSplits(Collections.singletonList(split1));
-    provider.onUnassignedSplits(Collections.singletonList(split2), 3);
+    GlobalHoodieSplitProvider pinning = new GlobalHoodieSplitProvider(true);
+    pinning.onDiscoveredSplits(Collections.singletonList(split1));
+    pinning.onUnassignedSplits(Collections.singletonList(split2), 3);
 
     Set<String> checkpointed = new HashSet<>();
-    for (HoodieSourceSplitState state : provider.state()) {
+    for (HoodieSourceSplitState state : pinning.state()) {
       assertEquals(HoodieSourceSplitStatus.UNASSIGNED, state.getStatus());
       checkpointed.add(state.getSplit().splitId());
     }
     assertEquals(new HashSet<>(Arrays.asList(split1.splitId(), split2.splitId())), checkpointed);
+  }
+
+  @Test
+  public void testSplitsReturnedBySubtaskGoToSharedPoolByDefault() {
+    // Without commit boundary watermarks, any reader can take over the replay work.
+    HoodieSourceSplit early = createSplitWithCommit(1, "20260126034716000", "file_early");
+    HoodieSourceSplit later = createSplitWithCommit(2, "20260126034717000", "file_later");
+    provider.onDiscoveredSplits(Arrays.asList(early, later));
+
+    assertSame(early, requireSplit(provider.getNext(0, null)));
+    provider.onUnassignedSplits(Collections.singletonList(early), 0);
+
+    assertSame(early, requireSplit(provider.getNext(1, null)), "Returned split is back at the head of the pool");
+    assertSame(later, requireSplit(provider.getNext(1, null)));
+    assertFalse(provider.getNext(0, null).isPresent());
   }
 
   @Test

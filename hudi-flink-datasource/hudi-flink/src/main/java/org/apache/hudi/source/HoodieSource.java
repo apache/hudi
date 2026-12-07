@@ -32,7 +32,6 @@ import org.apache.hudi.source.enumerator.HoodieSplitEnumeratorState;
 import org.apache.hudi.source.enumerator.HoodieStaticSplitEnumerator;
 import org.apache.hudi.source.reader.CommitBoundaryWatermarkEmitter;
 import org.apache.hudi.source.reader.HoodieRecordEmitter;
-import org.apache.hudi.source.reader.HoodieRecordWithPosition;
 import org.apache.hudi.source.reader.HoodieSourceReader;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.DefaultHoodieSplitDiscover;
@@ -59,7 +58,6 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.configuration.Configuration;
-import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 
@@ -110,7 +108,8 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
    * read-optimized query), without CDC, ordered by {@link HoodieSourceSplitComparator}. Pass
    * {@link WatermarkStrategy#noWatermarks()} to {@code fromSource}: a real strategy there would
    * advance the watermark with every record. Watermarks emitted by a source are ignored in
-   * {@code BATCH} runtime mode, so the job must run in {@code STREAMING} mode.
+   * {@code BATCH} runtime mode, so the job must run in {@code STREAMING} mode. Watermark alignment
+   * is not supported.
    *
    * @param watermarkStrategy the strategy whose timestamp assigner and watermark generator run in
    *                          each reader, or null to emit no watermarks other than {@code MAX} at
@@ -129,7 +128,7 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
     ValidationUtils.checkArgument(scanContext.isStreaming() || metaClient != null, "Bounded reads require a meta client.");
     ValidationUtils.checkArgument(recordEmitter != null, "recordEmitter can't be null.");
     if (watermarkStrategy != null) {
-      validateCommitBoundaryWatermarks(scanContext, splitComparator);
+      validateCommitBoundaryWatermarks(scanContext, splitComparator, watermarkStrategy);
     }
 
     this.scanContext = scanContext;
@@ -171,11 +170,8 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
 
   @Override
   public SourceReader<T, HoodieSourceSplit> createReader(SourceReaderContext readerContext) throws Exception {
-    RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> emitter = watermarkStrategy == null
-        ? recordEmitter
-        : CommitBoundaryWatermarkEmitter.create(recordEmitter, watermarkStrategy, readerContext.metricGroup());
     return new HoodieSourceReader<T>(
-        tableName, emitter, scanContext, readerContext, readerFunctionSupplier, splitComparator);
+        tableName, recordEmitter, scanContext, readerContext, readerFunctionSupplier, splitComparator, watermarkStrategy);
   }
 
   /**
@@ -183,7 +179,10 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
    * holds the records of one commit only.
    */
   private static void validateCommitBoundaryWatermarks(
-      HoodieScanContext scanContext, SerializableComparator<HoodieSourceSplit> splitComparator) {
+      HoodieScanContext scanContext, SerializableComparator<HoodieSourceSplit> splitComparator, WatermarkStrategy<?> watermarkStrategy) {
+    // Flink takes the alignment parameters from the strategy passed to fromSource, not from this one.
+    ValidationUtils.checkArgument(!watermarkStrategy.getAlignmentParameters().isEnabled(),
+        "Commit boundary watermarks do not support watermark alignment.");
     ValidationUtils.checkArgument(!scanContext.isStreaming(),
         "Commit boundary watermarks support bounded reads only.");
     ValidationUtils.checkArgument(!scanContext.isCdcEnabled(),
@@ -219,7 +218,9 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
           scanContext.getConf(), enumContext.currentParallelism());
       splitProvider = new DefaultHoodieSplitProvider(splitAssigner);
     } else {
-      splitProvider = new GlobalHoodieSplitProvider();
+      // Commit boundary watermarks need splits handed back by a failed reader to stay with its
+      // subtask; other bounded reads let any reader take them.
+      splitProvider = new GlobalHoodieSplitProvider(watermarkStrategy != null);
     }
 
     if (enumeratorState != null) {
