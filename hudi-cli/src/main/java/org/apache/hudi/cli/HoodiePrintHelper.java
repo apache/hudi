@@ -18,12 +18,15 @@
 
 package org.apache.hudi.cli;
 
+import org.apache.hudi.common.util.JsonUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 
 import com.jakewharton.fliptables.FlipTable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -42,7 +45,32 @@ public class HoodiePrintHelper {
    * @return output
    */
   public static String print(String[] header, String[][] rows) {
+    if (HoodieCLI.isJsonOutput()) {
+      return toJson(Arrays.asList(header),
+          Arrays.stream(rows).map(row -> Arrays.<Object>asList((Object[]) row)).collect(Collectors.toList()));
+    }
     return printTextTable(header, rows);
+  }
+
+  /**
+   * Render rows as a single line of JSON: the column names, then one object per row keyed by
+   * column name. Values keep their original types (a byte count stays a number) so that
+   * scripts and agents do not have to parse display strings.
+   */
+  static String toJson(List<String> columns, List<? extends List<?>> rows) {
+    List<Map<String, Object>> jsonRows = new ArrayList<>(rows.size());
+    for (List<?> row : rows) {
+      Map<String, Object> jsonRow = new LinkedHashMap<>();
+      for (int i = 0; i < columns.size(); i++) {
+        jsonRow.put(columns.get(i), row.get(i));
+      }
+      jsonRows.add(jsonRow);
+    }
+    Map<String, Object> output = new LinkedHashMap<>();
+    output.put("columns", columns);
+    output.put("rows", jsonRows);
+    output.put("row_count", jsonRows.size());
+    return JsonUtils.toString(output);
   }
 
   /**
@@ -156,6 +184,9 @@ public class HoodiePrintHelper {
    * @return output
    */
   private static String print(Table buffer) {
+    if (HoodieCLI.isJsonOutput()) {
+      return toJson(buffer.getFieldNames(), buffer.getOrderedRawRows());
+    }
     String[] header = new String[buffer.getFieldNames().size()];
     buffer.getFieldNames().toArray(header);
 
@@ -171,6 +202,9 @@ public class HoodiePrintHelper {
    * @return output
    */
   private static String print(TableHeader header) {
+    if (HoodieCLI.isJsonOutput()) {
+      return toJson(header.getFieldNames(), new ArrayList<>());
+    }
     String[] head = new String[header.getFieldNames().size()];
     header.getFieldNames().toArray(head);
     return printTextTable(head, new String[][] {});

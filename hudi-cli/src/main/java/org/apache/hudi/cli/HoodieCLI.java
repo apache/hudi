@@ -24,6 +24,7 @@ import org.apache.hudi.common.config.HoodieTimeGeneratorConfig;
 import org.apache.hudi.common.fs.ConsistencyGuardConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.HoodieStorageUtils;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -49,10 +50,44 @@ public class HoodieCLI {
   public static TempViewProvider tempViewProvider;
 
   /**
+   * System property (or {@code HUDI_CLI_OUTPUT_FORMAT} environment variable) selecting how command
+   * results are rendered. {@code json} renders machine-readable output for scripts and agents.
+   */
+  public static final String OUTPUT_FORMAT_PROP = "hoodie.cli.output.format";
+  /**
+   * System property (or {@code HUDI_CLI_TABLE_PATH} environment variable) naming the table base path
+   * to use when no {@code connect} command has been run, so that a single non-interactive invocation
+   * can address a table.
+   */
+  public static final String TABLE_PATH_PROP = "hoodie.cli.table.path";
+  public static OutputFormat outputFormat = resolveOutputFormat();
+
+  /**
    * Enum for CLI state.
    */
   public enum CLIState {
     INIT, TABLE, SYNC
+  }
+
+  /**
+   * How command results are rendered.
+   */
+  public enum OutputFormat {
+    TABLE, JSON
+  }
+
+  private static String propertyOrEnv(String property, String envVariable) {
+    String value = System.getProperty(property);
+    return StringUtils.isNullOrEmpty(value) ? System.getenv(envVariable) : value;
+  }
+
+  static OutputFormat resolveOutputFormat() {
+    String value = propertyOrEnv(OUTPUT_FORMAT_PROP, "HUDI_CLI_OUTPUT_FORMAT");
+    return StringUtils.isNullOrEmpty(value) ? OutputFormat.TABLE : OutputFormat.valueOf(value.trim().toUpperCase());
+  }
+
+  public static boolean isJsonOutput() {
+    return outputFormat == OutputFormat.JSON;
   }
 
   public static void setConsistencyGuardConfig(ConsistencyGuardConfig config) {
@@ -109,6 +144,20 @@ public class HoodieCLI {
    * @return tableMetadata which is instance of HoodieTableMetaClient
    */
   public static HoodieTableMetaClient getTableMetaClient() {
+    if (tableMetadata == null) {
+      // Non-interactive use: a table named up front stands in for the connect command.
+      String configuredPath = propertyOrEnv(TABLE_PATH_PROP, "HUDI_CLI_TABLE_PATH");
+      if (!StringUtils.isNullOrEmpty(configuredPath)) {
+        initConf();
+        connectTo(configuredPath);
+        try {
+          initFS(true);
+        } catch (IOException e) {
+          throw new IllegalStateException("Failed to initialize storage for table " + configuredPath, e);
+        }
+        state = CLIState.TABLE;
+      }
+    }
     if (tableMetadata == null) {
       throw new NullPointerException("There is no hudi table. Please use connect command to set table first");
     }

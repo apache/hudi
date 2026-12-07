@@ -58,6 +58,9 @@ public class Table implements Iterable<List<String>> {
   // Rows ready for rendering
   @Getter
   private List<List<String>> renderRows;
+  // Sorted and limited rows with their original values, before any display conversion
+  @Getter
+  private List<List<Comparable>> orderedRawRows;
 
   public Table(
       TableHeader rowHeader, Map<String, Function<Object, String>> fieldNameToConverterMap,
@@ -163,7 +166,8 @@ public class Table implements Iterable<List<String>> {
         ? new TableHeader().addTableHeaderField(HoodieTableHeaderFields.HEADER_ROW_NO)
         .addTableHeaderFields(rowHeader)
         : rowHeader;
-    renderRows = orderedRows.stream().limit(limit)
+    orderedRawRows = orderedRows.stream().limit(limit).collect(Collectors.toList());
+    renderRows = orderedRawRows.stream()
         .map(row -> IntStream.range(0, renderHeaders.getNumFields()).mapToObj(idx -> {
           String fieldName = renderHeaders.get(idx);
           if (fieldNameToConverterMap.containsKey(fieldName)) {
