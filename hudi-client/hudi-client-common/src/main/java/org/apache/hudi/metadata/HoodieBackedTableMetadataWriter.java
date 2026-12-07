@@ -73,6 +73,7 @@ import org.apache.hudi.exception.TableNotFoundException;
 import org.apache.hudi.metadata.index.EngineIndexerSupport;
 import org.apache.hudi.metadata.index.Indexer;
 import org.apache.hudi.metadata.index.IndexerFactory;
+import org.apache.hudi.metadata.index.expression.ExpressionIndexer;
 import org.apache.hudi.metadata.index.model.DataPartitionAndRecords;
 import org.apache.hudi.metadata.index.model.IndexCleanContext;
 import org.apache.hudi.metadata.index.model.IndexInitializationContext;
@@ -80,6 +81,7 @@ import org.apache.hudi.metadata.index.model.IndexInitializationPlan;
 import org.apache.hudi.metadata.index.model.IndexPartitionAndRecords;
 import org.apache.hudi.metadata.index.model.IndexRestoreContext;
 import org.apache.hudi.metadata.index.model.IndexUpdateContext;
+import org.apache.hudi.metadata.index.secondary.SecondaryIndexer;
 import org.apache.hudi.metadata.model.DirectoryInfo;
 import org.apache.hudi.metadata.model.FileInfo;
 import org.apache.hudi.metadata.model.FileSliceAndPartition;
@@ -120,6 +122,7 @@ import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.createEmptyFileG
 import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.createMetadataWriteConfig;
 import static org.apache.hudi.metadata.HoodieTableMetadata.METADATA_TABLE_NAME_SUFFIX;
 import static org.apache.hudi.metadata.HoodieTableMetadata.SOLO_COMMIT_TIMESTAMP;
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_EXPRESSION_INDEX_PREFIX;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX_PREFIX;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.existingIndexVersionOrDefault;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getInflightMetadataPartitions;
@@ -166,6 +169,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   boolean initialized = false;
   private HoodieTableFileSystemView metadataView;
   private final boolean streamingWritesEnabled;
+  // the secondary index partitions the streaming write of the commit updated, from the write statuses of the data table
+  private Option<Set<String>> streamedSecondaryIndexPartitions = Option.empty();
 
   protected HoodieBackedTableMetadataWriter(StorageConfiguration<?> storageConf,
                                             HoodieWriteConfig writeConfig,
@@ -875,6 +880,9 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     Pair<List<MetadataPartitionType>, Set<String>> streamingMDTPartitionsPair = getStreamingMetadataPartitionsToUpdate();
     List<MetadataPartitionType> mdtPartitionsToTag = streamingMDTPartitionsPair.getLeft();
     Set<String> mdtPartitionPathsToTag = streamingMDTPartitionsPair.getRight();
+    Set<String> secondaryIndexPartitionsToTag = mdtPartitionPathsToTag.stream()
+        .filter(partition -> partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX)).collect(Collectors.toSet());
+    streamedSecondaryIndexPartitions = Option.of(secondaryIndexPartitionsToTag);
 
     if (mdtPartitionPathsToTag.isEmpty()) {
       return engineContext.emptyHoodieData();
@@ -890,7 +898,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
               if (RECORD_INDEX.equals(key)) {
                 return new RecordIndexMapper(dataWriteConfig);
               }
-              return new SecondaryIndexMapper(dataWriteConfig);
+              return new SecondaryIndexMapper(dataWriteConfig, dataMetaClient, secondaryIndexPartitionsToTag, instantTime,
+                  engineContext.getReaderContextFactory(dataMetaClient));
             }
         ));
 
@@ -1012,13 +1021,71 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     dataMetaClient.reloadIndexMetadata();
     initMetadataReader();
     Set<String> partitionsToUpdate = getNonStreamingMetadataPartitionsToUpdate(streamedPartitionTypes);
-    List<IndexPartitionAndRecords> mdtPartitionsAndUnTaggedRecords = new BatchMetadataConversionFunction(instantTime, commitMetadata, partitionsToUpdate)
-        .convertMetadata();
+    List<IndexPartitionAndRecords> mdtPartitionsAndUnTaggedRecords = new ArrayList<>(new BatchMetadataConversionFunction(instantTime, commitMetadata, partitionsToUpdate)
+        .convertMetadata());
+    mdtPartitionsAndUnTaggedRecords.addAll(buildUpdatesOfIndexesCreatedDuringWrite(commitMetadata, instantTime, mdtPartitionsAndUnTaggedRecords));
 
     // write to mdt table for non-streaming mdt partitions
     Pair<HoodieData<HoodieRecord>, List<HoodieFileGroupId>> taggedRecords = tagRecordsWithLocation(mdtPartitionsAndUnTaggedRecords, false);
     I preppedRecords = convertHoodieDataToEngineSpecificData(taggedRecords.getKey());
     return convertEngineSpecificDataToHoodieData(secondaryWriteToMetadataTablePartitions(preppedRecords, instantTime));
+  }
+
+  /**
+   * Builds the updates of the secondary and expression indexes of the table that the commit did not update, because
+   * they were created after the commit chose the metadata partitions to update: the streaming write chose the
+   * secondary index partitions before the data write ran, and the indexers of the partitions without streaming writes
+   * were set up when this writer was built, before the data write. Another writer may create an index through write
+   * options in between, e.g. while the data write of this commit ran. The updates are built from the files the commit
+   * wrote and the file slices before it, as without streaming metadata writes, in the same metadata table commit. A
+   * secondary index also gets the entries of log files with inserts, which the streaming update indexes too. The
+   * commit completes under the table lock, and a writer that creates an index through write options builds its
+   * metadata partition under the same lock, so an index created after this check is built from the files of the
+   * completed commit. The indexes enabled through the config of the writer, like column stats, are not checked.
+   *
+   * @param commitMetadata      metadata of the commit
+   * @param instantTime         instant time of the commit
+   * @param nonStreamingUpdates updates of the partitions without streaming writes, whose partitions are not built again
+   * @return the updates of the secondary and expression index partitions of the table that the commit did not update yet
+   */
+  private List<IndexPartitionAndRecords> buildUpdatesOfIndexesCreatedDuringWrite(HoodieCommitMetadata commitMetadata, String instantTime,
+                                                                                 List<IndexPartitionAndRecords> nonStreamingUpdates) {
+    if (!streamedSecondaryIndexPartitions.isPresent()) {
+      return Collections.emptyList();
+    }
+    Set<String> updatedPartitions = new HashSet<>(streamedSecondaryIndexPartitions.get());
+    nonStreamingUpdates.forEach(update -> updatedPartitions.add(update.indexPartitionName()));
+    Set<String> partitionsNotUpdated = HoodieTableConfig.loadFromHoodieProps(dataMetaClient.getStorage(), dataMetaClient.getBasePath().toString())
+        .getMetadataPartitions().stream()
+        .filter(partition -> (partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX) || partition.startsWith(PARTITION_NAME_EXPRESSION_INDEX_PREFIX))
+            && !updatedPartitions.contains(partition))
+        .collect(Collectors.toSet());
+    if (partitionsNotUpdated.isEmpty()) {
+      return Collections.emptyList();
+    }
+    log.info("Index partitions {} were created during the write of {}, building their updates from its write stats", partitionsNotUpdated, instantTime);
+    // the definitions of the new indexes, and the metadata table commits that created their partitions, which the
+    // expression index reads the stats of the files the commit did not write from
+    dataMetaClient.reloadIndexMetadata();
+    metadataMetaClient.reloadActiveTimeline();
+    if (metadata != null) {
+      metadata.reset();
+    }
+    HoodieTableMetaClient reloadedDataMetaClient = HoodieTableMetaClient.reload(dataMetaClient);
+    IndexUpdateContext updateContext = IndexUpdateContext.of(instantTime, getTableMetadata(), Lazy.lazily(() -> getMetadataView()), commitMetadata);
+    Set<String> secondaryIndexPartitions = partitionsNotUpdated.stream()
+        .filter(partition -> partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX)).collect(Collectors.toSet());
+    Set<String> expressionIndexPartitions = partitionsNotUpdated.stream()
+        .filter(partition -> partition.startsWith(PARTITION_NAME_EXPRESSION_INDEX_PREFIX)).collect(Collectors.toSet());
+    List<IndexPartitionAndRecords> updates = new ArrayList<>();
+    if (!secondaryIndexPartitions.isEmpty()) {
+      updates.addAll(new SecondaryIndexer(engineContext, dataWriteConfig, reloadedDataMetaClient).buildUpdate(updateContext, secondaryIndexPartitions, true));
+    }
+    if (!expressionIndexPartitions.isEmpty()) {
+      updates.addAll(new ExpressionIndexer(engineContext, dataWriteConfig, reloadedDataMetaClient, engineIndexerSupport)
+          .buildUpdate(updateContext, expressionIndexPartitions));
+    }
+    return updates;
   }
 
   private Set<String> getNonStreamingMetadataPartitionsToUpdate(Set<MetadataPartitionType> streamedPartitionTypes) {

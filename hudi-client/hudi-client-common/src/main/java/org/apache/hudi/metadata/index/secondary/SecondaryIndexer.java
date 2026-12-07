@@ -59,6 +59,7 @@ import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_SE
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.RECORD_INDEX_AVERAGE_RECORD_SIZE;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getSecondaryIndexPartitionsToInit;
 import static org.apache.hudi.metadata.MetadataPartitionType.SECONDARY_INDEX;
+import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords;
 import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.convertWriteStatsToSecondaryIndexRecords;
 import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.readSecondaryKeysFromFileSlices;
 
@@ -142,6 +143,24 @@ public class SecondaryIndexer extends BaseIndexer {
 
   @Override
   public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context) {
+    Set<String> indexPartitions = dataTableMetaClient.getTableConfig().getMetadataPartitions()
+        .stream()
+        .filter(partition -> partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX))
+        .collect(Collectors.toSet());
+    return buildUpdate(context, indexPartitions, false);
+  }
+
+  /**
+   * Builds the updates of the given secondary index partitions from the commit metadata.
+   *
+   * @param context         shared metadata index update context
+   * @param indexPartitions secondary index partitions to update
+   * @param allowLogInserts whether to index log files with inserts, e.g. the log file that a bucket index writes for a new
+   *                        bucket of a merge-on-read table, see
+   *                        {@link org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils#convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords}.
+   *                        Otherwise such a log file fails the update.
+   */
+  public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context, Set<String> indexPartitions, boolean allowLogInserts) {
     if (!SECONDARY_INDEX.isMetadataPartitionAvailable(dataTableMetaClient)) {
       return Collections.emptyList();
     }
@@ -154,13 +173,11 @@ public class SecondaryIndexer extends BaseIndexer {
       return Collections.emptyList();
     }
 
-    return dataTableMetaClient.getTableConfig().getMetadataPartitions()
-        .stream()
-        .filter(partition -> partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX))
+    return indexPartitions.stream()
         .map(partition -> {
           HoodieData<HoodieRecord> secondaryIndexRecords;
           try {
-            secondaryIndexRecords = getSecondaryIndexUpdates(context.commitMetadata(), partition, context.instantTime());
+            secondaryIndexRecords = getSecondaryIndexUpdates(context.commitMetadata(), partition, context.instantTime(), allowLogInserts);
           } catch (Exception e) {
             throw new HoodieMetadataException("Failed to get secondary index updates for partition " + partition, e);
           }
@@ -173,7 +190,8 @@ public class SecondaryIndexer extends BaseIndexer {
     return Collections.emptyList();
   }
 
-  private HoodieData<HoodieRecord> getSecondaryIndexUpdates(HoodieCommitMetadata commitMetadata, String indexPartition, String instantTime) {
+  private HoodieData<HoodieRecord> getSecondaryIndexUpdates(HoodieCommitMetadata commitMetadata, String indexPartition, String instantTime,
+                                                            boolean allowLogInserts) {
     List<HoodieWriteStat> allWriteStats = commitMetadata.getPartitionToWriteStats().values().stream()
         .flatMap(Collection::stream).collect(Collectors.toList());
     // Return early if there are no write stats, or if this helper is reached for a table-service operation.
@@ -187,6 +205,10 @@ public class SecondaryIndexer extends BaseIndexer {
       return engineContext.emptyHoodieData();
     }
     HoodieIndexDefinition indexDefinition = HoodieTableMetadataUtil.getHoodieIndexDefinition(indexPartition, dataTableMetaClient);
+    if (allowLogInserts) {
+      return convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords(allWriteStats, instantTime, indexDefinition,
+          dataTableWriteConfig.getMetadataConfig(), dataTableMetaClient, engineContext, dataTableWriteConfig, commitMetadata);
+    }
     return convertWriteStatsToSecondaryIndexRecords(allWriteStats, instantTime, indexDefinition,
         dataTableWriteConfig.getMetadataConfig(), dataTableMetaClient, engineContext, dataTableWriteConfig, commitMetadata);
   }

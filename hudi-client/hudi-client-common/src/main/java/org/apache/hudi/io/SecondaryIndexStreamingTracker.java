@@ -28,11 +28,13 @@ import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.keygen.BaseKeyGenerator;
+import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
@@ -45,11 +47,27 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Utility class for write handle metadata.
  */
 public class SecondaryIndexStreamingTracker {
+
+  /**
+   * Returns the definitions of the secondary indexes of the table, whose stats the write handles track for the
+   * streaming metadata update.
+   *
+   * @param metaClient The meta client of the table the handle writes to
+   */
+  public static List<HoodieIndexDefinition> getSecondaryIndexDefinitions(HoodieTableMetaClient metaClient) {
+    return metaClient.getIndexMetadata()
+        .map(indexMetadata -> indexMetadata.getIndexDefinitions().values())
+        .orElse(Collections.emptyList())
+        .stream()
+        .filter(indexDef -> indexDef.getIndexName().startsWith(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX_PREFIX))
+        .collect(Collectors.toList());
+  }
 
   /**
    * The utility function used by Append Handle to generate secondary index stats for the file slice

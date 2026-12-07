@@ -74,6 +74,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.model.HoodieRecord.RECORD_KEY_METADATA_FIELD;
@@ -109,7 +110,6 @@ public class SecondaryIndexRecordGenerationUtils {
                                                                                       HoodieEngineContext engineContext,
                                                                                       HoodieWriteConfig writeConfig,
                                                                                       HoodieCommitMetadata commitMetadata) {
-    TypedProperties props = writeConfig.getProps();
     // Secondary index cannot support logs having inserts with current offering. So, lets validate that.
     if (allWriteStats.stream().anyMatch(writeStat -> {
       String fileName = FSUtils.getFileName(writeStat.getPath(), writeStat.getPartitionPath());
@@ -117,8 +117,37 @@ public class SecondaryIndexRecordGenerationUtils {
     })) {
       throw new HoodieIOException("Secondary index cannot support logs having inserts with current offering. Please disable secondary index.");
     }
+    return convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords(allWriteStats, instantTime, indexDefinition, metadataConfig, dataMetaClient,
+        engineContext, writeConfig, commitMetadata);
+  }
 
-    HoodieSchema tableSchema = resolveTableSchema(dataMetaClient, commitMetadata);
+  /**
+   * Converts the write stats to secondary index records like {@link #convertWriteStatsToSecondaryIndexRecords}, and
+   * also accepts log files with inserts, e.g. the log file that a bucket index writes for a new bucket of a
+   * merge-on-read table. The records of each file group are read from its file slice before the write and the one
+   * with the files of the write, which also covers a file group that only has log files, the same way as the
+   * streaming metadata update reads a write whose handle did not track the stats of the index. The streaming
+   * metadata update uses it for an index that was created while the data write of the commit ran.
+   *
+   * @param allWriteStats   list of write stats
+   * @param instantTime     instant time
+   * @param indexDefinition secondary index definition
+   * @param metadataConfig  metadata config
+   * @param dataMetaClient  data table meta client
+   * @param engineContext   engine context
+   * @param writeConfig     hoodie write config.
+   * @param commitMetadata  metadata of the commit the write stats belong to
+   * @return {@link HoodieData} of {@link HoodieRecord} to be updated in the metadata table for the given secondary index partition
+   */
+  public static <T> HoodieData<HoodieRecord> convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords(List<HoodieWriteStat> allWriteStats,
+                                                                                                        String instantTime,
+                                                                                                        HoodieIndexDefinition indexDefinition,
+                                                                                                        HoodieMetadataConfig metadataConfig,
+                                                                                                        HoodieTableMetaClient dataMetaClient,
+                                                                                                        HoodieEngineContext engineContext,
+                                                                                                        HoodieWriteConfig writeConfig,
+                                                                                                        HoodieCommitMetadata commitMetadata) {
+    HoodieSchema tableSchema = resolveTableSchema(dataMetaClient, () -> commitMetadata.getMetadata(HoodieCommitMetadata.SCHEMA_KEY));
     // a file group is identified by its partition and file id, the file id alone is only unique within a partition for files
     // written outside Hudi, e.g. Spark names a file part-00048-<job uuid> in every partition its task writes
     Map<HoodieFileGroupId, List<HoodieWriteStat>> writeStatsByFileGroupId = allWriteStats.stream()
@@ -126,87 +155,9 @@ public class SecondaryIndexRecordGenerationUtils {
     int parallelism = Math.max(Math.min(writeStatsByFileGroupId.size(), metadataConfig.getSecondaryIndexParallelism()), 1);
 
     ReaderContextFactory<T> readerContextFactory = engineContext.getReaderContextFactory(dataMetaClient);
-    HoodieData<HoodieRecord> secondaryIndexRecords = engineContext.parallelize(new ArrayList<>(writeStatsByFileGroupId.entrySet()), parallelism).flatMap(writeStatsByFileGroupIdEntry -> {
-      String fileId = writeStatsByFileGroupIdEntry.getKey().getFileId();
-      List<HoodieWriteStat> writeStats = writeStatsByFileGroupIdEntry.getValue();
-      String partition = writeStatsByFileGroupIdEntry.getKey().getPartitionPath();
-      StoragePath basePath = dataMetaClient.getBasePath();
-
-      // validate that for a given fileId, either we have 1 parquet file or N log files.
-      AtomicInteger totalParquetFiles = new AtomicInteger();
-      AtomicInteger totalLogFiles = new AtomicInteger();
-      writeStats.forEach(writeStat -> {
-        if (FSUtils.isLogFile(new StoragePath(basePath, writeStat.getPath()))) {
-          totalLogFiles.getAndIncrement();
-        } else {
-          totalParquetFiles.getAndIncrement();
-        }
-      });
-
-      ValidationUtils.checkArgument(!(totalParquetFiles.get() > 0 && totalLogFiles.get() > 0), "Only either of base file or log files are expected for a given file group. "
-          + "Partition " + partition + ", fileId " + fileId);
-      if (totalParquetFiles.get() > 0) {
-        // we should expect only 1 parquet file
-        ValidationUtils.checkArgument(writeStats.size() == 1, "Only one new parquet file expected per file group per commit");
-      }
-      // Instantiate Remote table FSV
-      TableFileSystemView.SliceView sliceView = getSliceView(writeConfig,  dataMetaClient);
-      Option<FileSlice> fileSliceOption = sliceView.getLatestMergedFileSliceBeforeOrOn(partition, instantTime, fileId);
-      Map<String, String> recordKeyToSecondaryKeyForPreviousFileSlice;
-      Map<String, String> recordKeyToSecondaryKeyForCurrentFileSlice;
-      if (fileSliceOption.isPresent()) { // if previous file slice is present.
-        recordKeyToSecondaryKeyForPreviousFileSlice =
-            getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), fileSliceOption.get(), tableSchema, indexDefinition, instantTime, props, false);
-        // branch out based on whether new parquet file is added or log files are added.
-        if (totalParquetFiles.get() > 0) { // new base file/file slice is created in current commit.
-          FileSlice currentFileSliceForFileId = new FileSlice(partition, instantTime, fileId);
-          HoodieWriteStat stat = writeStats.get(0);
-          StoragePathInfo baseFilePathInfo = new StoragePathInfo(new StoragePath(basePath, stat.getPath()), stat.getFileSizeInBytes(), false, (short) 0, 0, 0);
-          currentFileSliceForFileId.setBaseFile(new HoodieBaseFile(baseFilePathInfo));
-          recordKeyToSecondaryKeyForCurrentFileSlice =
-              getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), currentFileSliceForFileId, tableSchema, indexDefinition, instantTime, props, true);
-        } else { // log files are added in current commit
-          // add new log files to existing latest file slice and compute the secondary index to primary key mapping.
-          FileSlice latestFileSlice = fileSliceOption.get();
-          writeStats.forEach(writeStat -> {
-            StoragePathInfo logFile = new StoragePathInfo(new StoragePath(basePath, writeStat.getPath()), writeStat.getFileSizeInBytes(), false, (short) 0, 0, 0);
-            latestFileSlice.addLogFile(new HoodieLogFile(logFile));
-          });
-          recordKeyToSecondaryKeyForCurrentFileSlice =
-              getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), latestFileSlice, tableSchema, indexDefinition, instantTime, props, true);
-        }
-      } else { // new file group
-        recordKeyToSecondaryKeyForPreviousFileSlice = Collections.emptyMap(); // previous slice is empty.
-        FileSlice currentFileSliceForFileId = new FileSlice(partition, instantTime, fileId);
-        HoodieWriteStat stat = writeStats.get(0);
-        StoragePathInfo baseFilePathInfo = new StoragePathInfo(new StoragePath(basePath, stat.getPath()), stat.getFileSizeInBytes(), false, (short) 0, 0, 0);
-        currentFileSliceForFileId.setBaseFile(new HoodieBaseFile(baseFilePathInfo));
-        recordKeyToSecondaryKeyForCurrentFileSlice =
-            getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), currentFileSliceForFileId, tableSchema, indexDefinition, instantTime, props, true);
-      }   // Need to find what secondary index record should be deleted, and what should be inserted.
-      // For each entry in recordKeyToSecondaryKeyForCurrentFileSlice, if it is not present in recordKeyToSecondaryKeyForPreviousFileSlice, then it should be inserted.
-      // For each entry in recordKeyToSecondaryKeyForCurrentFileSlice, if it is present in recordKeyToSecondaryKeyForPreviousFileSlice, then it should be updated.
-      // For each entry in recordKeyToSecondaryKeyForPreviousFileSlice, if it is not present in recordKeyToSecondaryKeyForCurrentFileSlice, then it should be deleted.
-      List<HoodieRecord> records = new ArrayList<>();
-      recordKeyToSecondaryKeyForCurrentFileSlice.forEach((recordKey, secondaryKey) -> {
-        if (!recordKeyToSecondaryKeyForPreviousFileSlice.containsKey(recordKey)) {
-          records.add(createSecondaryIndexRecord(recordKey, secondaryKey, indexDefinition.getIndexName(), false));
-        } else {
-          // delete previous entry and insert new value if secondaryKey is different
-          String previousSecondaryKey = recordKeyToSecondaryKeyForPreviousFileSlice.get(recordKey);
-          if (!Objects.equals(previousSecondaryKey, secondaryKey)) {
-            records.add(createSecondaryIndexRecord(recordKey, previousSecondaryKey, indexDefinition.getIndexName(), true));
-            records.add(createSecondaryIndexRecord(recordKey, secondaryKey, indexDefinition.getIndexName(), false));
-          }
-        }
-      });
-      recordKeyToSecondaryKeyForPreviousFileSlice.forEach((recordKey, secondaryKey) -> {
-        if (!recordKeyToSecondaryKeyForCurrentFileSlice.containsKey(recordKey)) {
-          records.add(createSecondaryIndexRecord(recordKey, secondaryKey, indexDefinition.getIndexName(), true));
-        }
-      });
-      return records.iterator();
-    });
+    HoodieData<HoodieRecord> secondaryIndexRecords = engineContext.parallelize(new ArrayList<>(writeStatsByFileGroupId.entrySet()), parallelism).flatMap(
+        writeStatsByFileGroupIdEntry -> convertFileGroupWriteStatsToSecondaryIndexRecords(writeStatsByFileGroupIdEntry.getKey(), writeStatsByFileGroupIdEntry.getValue(),
+            instantTime, indexDefinition, dataMetaClient, readerContextFactory, tableSchema, writeConfig).iterator());
 
     if (commitMetadata instanceof HoodieReplaceCommitMetadata && WriteOperationType.isUnknown(commitMetadata.getOperationType())
         && !dataMetaClient.getTableConfig().hasRecordKey()) {
@@ -226,11 +177,153 @@ public class SecondaryIndexRecordGenerationUtils {
   }
 
   /**
+   * Converts the write stat of one file that a write wrote to the records of the given secondary index, from the
+   * records of its file group before and after the write. The streaming metadata update uses it for a write whose
+   * handle did not track the stats of the index, for example a write that started before the index was created.
+   *
+   * <p>The file is compared with the file slice before the commit only, not with the other files the commit wrote to
+   * the same file group: an append handle that rolls over to a new log file reports each log file in its own write
+   * stat. A key written to two log files of one commit, which needs the records of the write not to be combined by key,
+   * then gets the entry of each log file against the slice before the commit, and the delete of the entry the first log
+   * file added is missed when the second one changes its secondary key.
+   *
+   * @param writeStat            write stat of the file
+   * @param instantTime          instant time of the write
+   * @param indexDefinition      secondary index definition
+   * @param dataMetaClient       data table meta client
+   * @param writeConfig          write config of the write
+   * @param readerContextFactory reader context factory of the engine of the write, which the update without streaming
+   *                             metadata writes also reads the files with
+   * @param tableSchema          schema to read the files with, from {@link #resolveTableSchemaWithMetaFields}
+   * @return the secondary index records of the changes the write made to the file group
+   */
+  public static <T> List<HoodieRecord> convertWriteStatToSecondaryIndexRecords(HoodieWriteStat writeStat,
+                                                                               String instantTime,
+                                                                               HoodieIndexDefinition indexDefinition,
+                                                                               HoodieTableMetaClient dataMetaClient,
+                                                                               HoodieWriteConfig writeConfig,
+                                                                               ReaderContextFactory<T> readerContextFactory,
+                                                                               HoodieSchema tableSchema) {
+    try {
+      return convertFileGroupWriteStatsToSecondaryIndexRecords(new HoodieFileGroupId(writeStat.getPartitionPath(), writeStat.getFileId()),
+          Collections.singletonList(writeStat), instantTime, indexDefinition, dataMetaClient, readerContextFactory, tableSchema, writeConfig);
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to generate the secondary index records of " + writeStat.getPath(), e);
+    }
+  }
+
+  /**
+   * Converts the write stats of one file group to secondary index records: the entries of the records the write added,
+   * changed the secondary key of, or deleted, found by reading the file slice before the write and the one it wrote.
+   */
+  private static <T> List<HoodieRecord> convertFileGroupWriteStatsToSecondaryIndexRecords(HoodieFileGroupId fileGroupId,
+                                                                                          List<HoodieWriteStat> writeStats,
+                                                                                          String instantTime,
+                                                                                          HoodieIndexDefinition indexDefinition,
+                                                                                          HoodieTableMetaClient dataMetaClient,
+                                                                                          ReaderContextFactory<T> readerContextFactory,
+                                                                                          HoodieSchema tableSchema,
+                                                                                          HoodieWriteConfig writeConfig) throws IOException {
+    TypedProperties props = writeConfig.getProps();
+    String fileId = fileGroupId.getFileId();
+    String partition = fileGroupId.getPartitionPath();
+    StoragePath basePath = dataMetaClient.getBasePath();
+
+    // validate that for a given fileId, either we have 1 parquet file or N log files.
+    AtomicInteger totalParquetFiles = new AtomicInteger();
+    AtomicInteger totalLogFiles = new AtomicInteger();
+    writeStats.forEach(writeStat -> {
+      if (FSUtils.isLogFile(new StoragePath(basePath, writeStat.getPath()))) {
+        totalLogFiles.getAndIncrement();
+      } else {
+        totalParquetFiles.getAndIncrement();
+      }
+    });
+
+    ValidationUtils.checkArgument(!(totalParquetFiles.get() > 0 && totalLogFiles.get() > 0), "Only either of base file or log files are expected for a given file group. "
+        + "Partition " + partition + ", fileId " + fileId);
+    if (totalParquetFiles.get() > 0) {
+      // we should expect only 1 parquet file
+      ValidationUtils.checkArgument(writeStats.size() == 1, "Only one new parquet file expected per file group per commit");
+    }
+    // Instantiate Remote table FSV
+    TableFileSystemView.SliceView sliceView = getSliceView(writeConfig,  dataMetaClient);
+    Option<FileSlice> fileSliceOption = sliceView.getLatestMergedFileSliceBeforeOrOn(partition, instantTime, fileId);
+    Map<String, String> recordKeyToSecondaryKeyForPreviousFileSlice;
+    Map<String, String> recordKeyToSecondaryKeyForCurrentFileSlice;
+    if (fileSliceOption.isPresent()) { // if previous file slice is present.
+      recordKeyToSecondaryKeyForPreviousFileSlice =
+          getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), fileSliceOption.get(), tableSchema, indexDefinition, instantTime, props, false);
+    } else {
+      recordKeyToSecondaryKeyForPreviousFileSlice = Collections.emptyMap(); // previous slice is empty.
+    }
+    // branch out based on whether new parquet file is added or log files are added.
+    FileSlice currentFileSliceForFileId;
+    if (totalParquetFiles.get() > 0) { // new base file/file slice is created in current commit.
+      currentFileSliceForFileId = new FileSlice(partition, instantTime, fileId);
+      HoodieWriteStat stat = writeStats.get(0);
+      StoragePathInfo baseFilePathInfo = new StoragePathInfo(new StoragePath(basePath, stat.getPath()), stat.getFileSizeInBytes(), false, (short) 0, 0, 0);
+      currentFileSliceForFileId.setBaseFile(new HoodieBaseFile(baseFilePathInfo));
+    } else { // log files are added in current commit
+      // add new log files to existing latest file slice and compute the secondary index to primary key mapping.
+      currentFileSliceForFileId = fileSliceOption.map(FileSlice::new).orElseGet(() -> new FileSlice(partition, instantTime, fileId));
+      for (HoodieWriteStat writeStat : writeStats) {
+        StoragePathInfo logFile = new StoragePathInfo(new StoragePath(basePath, writeStat.getPath()), writeStat.getFileSizeInBytes(), false, (short) 0, 0, 0);
+        currentFileSliceForFileId.addLogFile(new HoodieLogFile(logFile));
+      }
+    }
+    recordKeyToSecondaryKeyForCurrentFileSlice =
+        getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), currentFileSliceForFileId, tableSchema, indexDefinition, instantTime, props, true);
+    // Need to find what secondary index record should be deleted, and what should be inserted.
+    // For each entry in recordKeyToSecondaryKeyForCurrentFileSlice, if it is not present in recordKeyToSecondaryKeyForPreviousFileSlice, then it should be inserted.
+    // For each entry in recordKeyToSecondaryKeyForCurrentFileSlice, if it is present in recordKeyToSecondaryKeyForPreviousFileSlice, then it should be updated.
+    // For each entry in recordKeyToSecondaryKeyForPreviousFileSlice, if it is not present in recordKeyToSecondaryKeyForCurrentFileSlice, then it should be deleted.
+    List<HoodieRecord> records = new ArrayList<>();
+    recordKeyToSecondaryKeyForCurrentFileSlice.forEach((recordKey, secondaryKey) -> {
+      if (!recordKeyToSecondaryKeyForPreviousFileSlice.containsKey(recordKey)) {
+        records.add(createSecondaryIndexRecord(recordKey, secondaryKey, indexDefinition.getIndexName(), false));
+      } else {
+        // delete previous entry and insert new value if secondaryKey is different
+        String previousSecondaryKey = recordKeyToSecondaryKeyForPreviousFileSlice.get(recordKey);
+        if (!Objects.equals(previousSecondaryKey, secondaryKey)) {
+          records.add(createSecondaryIndexRecord(recordKey, previousSecondaryKey, indexDefinition.getIndexName(), true));
+          records.add(createSecondaryIndexRecord(recordKey, secondaryKey, indexDefinition.getIndexName(), false));
+        }
+      }
+    });
+    recordKeyToSecondaryKeyForPreviousFileSlice.forEach((recordKey, secondaryKey) -> {
+      if (!recordKeyToSecondaryKeyForCurrentFileSlice.containsKey(recordKey)) {
+        records.add(createSecondaryIndexRecord(recordKey, secondaryKey, indexDefinition.getIndexName(), true));
+      }
+    });
+    return records;
+  }
+
+  /**
+   * Resolves the schema to read the files of the table with for {@link #convertWriteStatToSecondaryIndexRecords}: the
+   * schema of the table from its completed commits, or the write schema when the table has no completed commit yet,
+   * with the meta fields when the table populates the record key, so that the record key is read from the files. A table
+   * that populates only some meta fields keys its records by the record key fields instead. The write schema
+   * of a table that drops its partition columns has none, so they are appended as {@link TableSchemaResolver} does for
+   * the schema of the completed commits: the files do not store them, and they are read as null.
+   */
+  public static HoodieSchema resolveTableSchemaWithMetaFields(HoodieTableMetaClient dataMetaClient, HoodieWriteConfig writeConfig) {
+    HoodieSchema tableSchema = resolveTableSchema(dataMetaClient, writeConfig::getWriteSchema);
+    if (dataMetaClient.getTableConfig().shouldDropPartitionColumns()) {
+      tableSchema = TableSchemaResolver.appendPartitionColumns(tableSchema, dataMetaClient.getTableConfig().getPartitionFields());
+    }
+    if (dataMetaClient.getTableConfig().isRecordKeyPopulated() && !tableSchema.getField(RECORD_KEY_METADATA_FIELD).isPresent()) {
+      return HoodieSchemaUtils.addMetadataFields(tableSchema, writeConfig.allowOperationMetadataField());
+    }
+    return tableSchema;
+  }
+
+  /**
    * Resolves the schema of the table from its completed commits. A table without any completed commit, e.g. one
    * that registers files written outside Hudi for the first time, only has the schema of the current commit, which
    * Hudi stores as an empty string when the commit carries no schema.
    */
-  private static HoodieSchema resolveTableSchema(HoodieTableMetaClient dataMetaClient, HoodieCommitMetadata commitMetadata) {
+  private static HoodieSchema resolveTableSchema(HoodieTableMetaClient dataMetaClient, Supplier<String> commitSchemaSupplier) {
     Option<HoodieSchema> tableSchema;
     try {
       tableSchema = tryResolveSchemaForTable(dataMetaClient);
@@ -240,7 +333,7 @@ public class SecondaryIndexRecordGenerationUtils {
     if (tableSchema.isPresent()) {
       return tableSchema.get();
     }
-    String commitSchema = commitMetadata.getMetadata(HoodieCommitMetadata.SCHEMA_KEY);
+    String commitSchema = commitSchemaSupplier.get();
     if (StringUtils.isNullOrEmpty(commitSchema)) {
       throw new HoodieException("Table " + dataMetaClient.getBasePath() + " has no completed commit to resolve its schema from and the commit "
           + "metadata carries no " + HoodieCommitMetadata.SCHEMA_KEY);
@@ -452,9 +545,15 @@ public class SecondaryIndexRecordGenerationUtils {
     };
   }
 
+  /**
+   * Returns the schema with the fields the record key is read from and the secondary key field. The record key is read
+   * from the record key meta field only when the table populates it: a table that populates some meta fields but not
+   * the record key, e.g. with hoodie.meta.fields.mode COMMIT_TIME_ONLY, still has the meta fields in its schema, and
+   * the record context then builds the record key from the record key fields.
+   */
   private static HoodieSchema getRequestedSchemaForSecondaryIndex(HoodieTableMetaClient metaClient, HoodieSchema tableSchema, String secondaryKeyField) {
     String[] recordKeyFields;
-    if (tableSchema.getField(RECORD_KEY_METADATA_FIELD).isPresent()) {
+    if (metaClient.getTableConfig().isRecordKeyPopulated() && tableSchema.getField(RECORD_KEY_METADATA_FIELD).isPresent()) {
       recordKeyFields = new String[] {RECORD_KEY_METADATA_FIELD};
     } else {
       recordKeyFields = metaClient.getTableConfig().getRecordKeyFields().orElse(new String[0]);

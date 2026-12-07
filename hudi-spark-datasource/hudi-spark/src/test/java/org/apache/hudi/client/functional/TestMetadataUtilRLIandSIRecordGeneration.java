@@ -24,6 +24,7 @@ import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
+import org.apache.hudi.client.transaction.BucketIndexConcurrentFileWritesConflictResolutionStrategy;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -37,12 +38,14 @@ import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
+import org.apache.hudi.common.model.WriteConcurrencyMode;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
@@ -50,10 +53,15 @@ import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieCompactionConfig;
+import org.apache.hudi.config.HoodieIndexConfig;
+import org.apache.hudi.config.HoodieLockConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.metadata.BaseFileRecordParsingUtils;
 import org.apache.hudi.metadata.EmptyHoodieRecordPayloadWithPartition;
 import org.apache.hudi.metadata.HoodieIndexVersion;
@@ -84,17 +92,21 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.timeline.HoodieTimeline.DELTA_COMMIT_ACTION;
+import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH;
+import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.DEFAULT_SECOND_PARTITION_PATH;
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.HOODIE_SCHEMA;
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getRevivedAndDeletedKeysFromMergedLogs;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.reduceByKeys;
 import static org.apache.hudi.metadata.SecondaryIndexKeyUtils.constructSecondaryIndexKey;
 import static org.apache.hudi.metadata.SecondaryIndexKeyUtils.getRecordKeyFromSecondaryIndexKey;
+import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords;
 import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.convertWriteStatsToSecondaryIndexRecords;
 import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.readSecondaryKeysFromFileSlices;
 import static org.apache.hudi.metadata.index.record.BaseRecordIndexer.convertMetadataToRecordIndexRecords;
 import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -314,6 +326,7 @@ public class TestMetadataUtilRLIandSIRecordGeneration extends HoodieClientTestBa
     cleanupClients();
     Properties props = new Properties();
     props.put(HoodieTableConfig.ORDERING_FIELDS.key(), "timestamp");
+    props.put(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
     initMetaClient(HoodieTableType.MERGE_ON_READ, props);
     cleanupTimelineService();
     initTimelineService();
@@ -541,6 +554,75 @@ public class TestMetadataUtilRLIandSIRecordGeneration extends HoodieClientTestBa
       // There should 0 deleted records because compaction does not update any records.
       assertEquals(0, deletedSecondaryIndexRecords3.size());
       assertEquals(initialRecordsCount, dataGen.getNumExistingKeys(TRIP_EXAMPLE_SCHEMA));
+    }
+  }
+
+  /**
+   * A bucket index writes the records of a new bucket of a merge-on-read table to a log file, as inserts, with
+   * non-blocking concurrency control. The update of
+   * a secondary index created while the data write of a commit ran, built when the commit completes with streaming
+   * metadata writes, indexes them, while the update without streaming metadata writes rejects them.
+   */
+  @Test
+  public void testSecondaryIndexRecordGenerationForLogFilesWithInserts() throws IOException {
+    cleanupClients();
+    Properties props = new Properties();
+    props.put(HoodieTableConfig.ORDERING_FIELDS.key(), "timestamp");
+    props.put(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
+    initMetaClient(HoodieTableType.MERGE_ON_READ, props);
+    cleanupTimelineService();
+    initTimelineService();
+
+    HoodieSparkEngineContext engineContext = new HoodieSparkEngineContext(jsc);
+    // a writer with non-blocking concurrency control writes a new bucket to a log file
+    HoodieWriteConfig writeConfig = getConfigBuilder(HoodieFailedWritesCleaningPolicy.LAZY)
+        // non-blocking concurrency control checks the table type of the write config
+        .withProps(Collections.singletonMap(HoodieTableConfig.TYPE.key(), HoodieTableType.MERGE_ON_READ.name()))
+        .withIndexConfig(HoodieIndexConfig.newBuilder().fromProperties(props).withIndexType(HoodieIndex.IndexType.BUCKET).withBucketNum("1").build())
+        .withWriteConcurrencyMode(WriteConcurrencyMode.NON_BLOCKING_CONCURRENCY_CONTROL)
+        .withMarkersType(MarkerType.DIRECT.name())
+        .withLockConfig(HoodieLockConfig.newBuilder().withLockProvider(InProcessLockProvider.class)
+            .withConflictResolutionStrategy(new BucketIndexConcurrentFileWritesConflictResolutionStrategy()).build())
+        .build();
+    HoodieIndexDefinition indexDefinition = HoodieIndexDefinition.newBuilder()
+        .withIndexName("secondary_index_idx_rider")
+        .withIndexType(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath())
+        .withVersion(HoodieIndexVersion.getCurrentVersion(HoodieTableVersion.current(), "secondary_index_idx_rider"))
+        .withSourceFields(Collections.singletonList("rider"))
+        .withIndexOptions(Collections.emptyMap())
+        .build();
+    HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().enable(true).withSecondaryIndexParallelism(2).build();
+
+    try (SparkRDDWriteClient client = new SparkRDDWriteClient(engineContext, writeConfig)) {
+      String firstCommitTime = client.startCommit();
+      List<WriteStatus> firstWriteStatuses = client.insert(jsc.parallelize(
+          dataGen.generateInsertsForPartition(firstCommitTime, 5, DEFAULT_FIRST_PARTITION_PATH), 1), firstCommitTime).collect();
+      assertNoWriteErrors(firstWriteStatuses);
+      client.commit(firstCommitTime, jsc.parallelize(firstWriteStatuses));
+
+      // the bucket of the second partition is new
+      String commitTime = client.startCommit();
+      List<HoodieRecord> inserts = dataGen.generateInsertsForPartition(commitTime, 10, DEFAULT_SECOND_PARTITION_PATH);
+      List<WriteStatus> writeStatuses = client.insert(jsc.parallelize(inserts, 1), commitTime).collect();
+      assertNoWriteErrors(writeStatuses);
+      List<HoodieWriteStat> writeStats = writeStatuses.stream().map(WriteStatus::getStat).collect(Collectors.toList());
+      assertTrue(writeStats.stream().allMatch(stat -> FSUtils.isLogFile(new StoragePath(basePath, stat.getPath())) && stat.getNumInserts() > 0),
+          "the bucket index writes the inserts of new buckets to log files");
+
+      metaClient = HoodieTableMetaClient.reload(metaClient);
+      HoodieIOException exception = assertThrows(HoodieIOException.class, () -> convertWriteStatsToSecondaryIndexRecords(
+          writeStats, commitTime, indexDefinition, metadataConfig, metaClient, engineContext, writeConfig, toCommitMetadata(writeStats)));
+      assertTrue(exception.getMessage().startsWith("Secondary index cannot support logs having inserts"), exception.getMessage());
+
+      List<HoodieRecord> secondaryIndexRecords = convertWriteStatsIncludingLogInsertsToSecondaryIndexRecords(
+          writeStats, commitTime, indexDefinition, metadataConfig, metaClient, engineContext, writeConfig, toCommitMetadata(writeStats)).collectAsList();
+      List<HoodieRecord> validSecondaryIndexRecords = new ArrayList<>();
+      List<HoodieRecord> deletedSecondaryIndexRecords = new ArrayList<>();
+      secondaryIndexRecords.forEach(record -> populateValidAndDeletedSecondaryIndexRecords(record, deletedSecondaryIndexRecords, validSecondaryIndexRecords));
+      assertTrue(deletedSecondaryIndexRecords.isEmpty());
+      assertListEquality(inserts.stream().map(TestMetadataUtilRLIandSIRecordGeneration::getSecondaryIndexKey).collect(Collectors.toList()),
+          validSecondaryIndexRecords.stream().map(HoodieRecord::getRecordKey).collect(Collectors.toList()));
+      client.commit(commitTime, jsc.parallelize(writeStatuses));
     }
   }
 

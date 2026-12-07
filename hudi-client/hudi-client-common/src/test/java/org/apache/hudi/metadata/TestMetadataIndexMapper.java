@@ -26,6 +26,7 @@ import org.apache.hudi.common.model.HoodieAvroRecord;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.InProcessTimeGenerator;
@@ -35,8 +36,10 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieMetadataException;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
@@ -46,6 +49,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 
 public class TestMetadataIndexMapper extends HoodieCommonTestHarness {
 
@@ -160,6 +166,24 @@ public class TestMetadataIndexMapper extends HoodieCommonTestHarness {
       HoodieRecordIndexInfo recordIndexInfo = ((HoodieMetadataPayload) record.getData()).recordIndexMetadata;
       assertNotNull(recordIndexInfo, "the insert, not the delete, is kept for " + record.getRecordKey());
       assertEquals("p2", recordIndexInfo.getPartitionName());
+    }
+  }
+
+  @Test
+  void testSecondaryIndexMapperSkipsIndexesTheCommitDoesNotUpdate() throws Exception {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath("random").build();
+    WriteStatus writeStatus = new WriteStatus(true, 0.0d);
+    writeStatus.getIndexStats().addSecondaryIndexStats("secondary_index_updated", "key1", "abc", false);
+    // the handle also tracked an index whose definition is registered while its metadata partition is still being built
+    writeStatus.getIndexStats().addSecondaryIndexStats("secondary_index_building", "key1", "abc", false);
+    try (MockedStatic<SecondaryIndexRecordGenerationUtils> utils = mockStatic(SecondaryIndexRecordGenerationUtils.class)) {
+      utils.when(() -> SecondaryIndexRecordGenerationUtils.resolveTableSchemaWithMetaFields(any(), any())).thenReturn(null);
+      SecondaryIndexMapper secondaryIndexMapper = new SecondaryIndexMapper(writeConfig, mock(HoodieTableMetaClient.class),
+          Collections.singleton("secondary_index_updated"), InProcessTimeGenerator.createNewInstantTime(), null);
+      List<HoodieRecord> records = new ArrayList<>();
+      secondaryIndexMapper.apply(writeStatus).forEachRemaining(records::add);
+      assertEquals(1, records.size());
+      assertEquals("secondary_index_updated", records.get(0).getPartitionPath());
     }
   }
 

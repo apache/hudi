@@ -19,31 +19,76 @@
 
 package org.apache.hudi.metadata;
 
+import org.apache.hudi.client.IndexStats;
 import org.apache.hudi.client.SecondaryIndexStats;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.config.HoodieWriteConfig;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.reduceByKeys;
 
 public class SecondaryIndexMapper extends MetadataIndexMapper {
-  public SecondaryIndexMapper(HoodieWriteConfig dataWriteConfig) {
+  private final HoodieTableMetaClient dataMetaClient;
+  // the secondary index partitions the commit updates
+  private final Set<String> secondaryIndexPartitions;
+  private final String instantTime;
+  // the reader of the engine and the schema to read the files of a write status with, when its handle did not track
+  // the stats of an index: resolved on the driver, since the executors have neither the engine context nor the schema
+  // of a table without a completed commit
+  private final ReaderContextFactory<?> readerContextFactory;
+  private final HoodieSchema tableSchema;
+
+  public SecondaryIndexMapper(HoodieWriteConfig dataWriteConfig, HoodieTableMetaClient dataMetaClient, Set<String> secondaryIndexPartitions,
+                              String instantTime, ReaderContextFactory<?> readerContextFactory) {
     super(dataWriteConfig);
+    this.dataMetaClient = dataMetaClient;
+    this.secondaryIndexPartitions = secondaryIndexPartitions;
+    this.instantTime = instantTime;
+    this.readerContextFactory = readerContextFactory;
+    this.tableSchema = SecondaryIndexRecordGenerationUtils.resolveTableSchemaWithMetaFields(dataMetaClient, dataWriteConfig);
   }
 
+  /**
+   * Generates the records of the secondary indexes that the commit updates from one write status: from the stats the
+   * handle tracked, or by reading the file of the write status when the handle did not track the stats of an index.
+   * The handle may track an index that the commit does not update, e.g. one whose definition is registered while its
+   * metadata partition is still being built, which gets no records.
+   *
+   * <p>An append handle that rolls over to a new log file reports each log file in its own write status. The file of a
+   * write status read for an index the handle did not track is compared with the file slice before the commit only,
+   * see {@link SecondaryIndexRecordGenerationUtils#convertWriteStatToSecondaryIndexRecords}, which matters only when
+   * the same key is written to two log files of one commit.
+   */
   @Override
   protected List<HoodieRecord> generateRecords(WriteStatus writeStatus) {
-    List<HoodieRecord> secondaryIndexRecords = new ArrayList<>(writeStatus.getIndexStats().getSecondaryIndexStats().size());
-    for (Map.Entry<String, List<SecondaryIndexStats>> entry : writeStatus.getIndexStats().getSecondaryIndexStats().entrySet()) {
+    IndexStats indexStats = writeStatus.getIndexStats();
+    List<HoodieRecord> secondaryIndexRecords = new ArrayList<>(indexStats.getSecondaryIndexStats().size());
+    for (Map.Entry<String, List<SecondaryIndexStats>> entry : indexStats.getSecondaryIndexStats().entrySet()) {
       String indexPartitionName = entry.getKey();
+      if (!secondaryIndexPartitions.contains(indexPartitionName)) {
+        continue;
+      }
       List<SecondaryIndexStats> secondaryIndexStats = entry.getValue();
       for (SecondaryIndexStats stat : secondaryIndexStats) {
         secondaryIndexRecords.add(HoodieMetadataPayload.createSecondaryIndexRecord(stat.getRecordKey(), stat.getSecondaryKeyValue(), indexPartitionName, stat.isDeleted()));
+      }
+    }
+    // The handle did not track the stats of an index of the commit when the write started before the index was created,
+    // e.g. a concurrent writer, or when the handle tracks no secondary index stats. The changes the write made are then
+    // read from the file it wrote and the file slice before it, the same way as without streaming metadata writes.
+    for (String indexPartitionName : secondaryIndexPartitions) {
+      if (!indexStats.coversSecondaryIndex(indexPartitionName) && writeStatus.getStat() != null && writeStatus.getStat().getPath() != null) {
+        secondaryIndexRecords.addAll(SecondaryIndexRecordGenerationUtils.convertWriteStatToSecondaryIndexRecords(writeStatus.getStat(), instantTime,
+            HoodieTableMetadataUtil.getHoodieIndexDefinition(indexPartitionName, dataMetaClient), dataMetaClient, dataWriteConfig, readerContextFactory, tableSchema));
       }
     }
     return secondaryIndexRecords;
