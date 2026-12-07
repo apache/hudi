@@ -70,6 +70,8 @@ import org.apache.avro.AvroTypeException;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
@@ -474,6 +476,32 @@ class TestHoodieTableMetadataUtil {
     } finally {
       TimeZone.setDefault(originalTimeZone);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS, HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS})
+  void testRecordIndexEntryRoundTripsBootstrapInstant(String bootstrapInstant) throws Exception {
+    // bootstrapped file groups have a bootstrap instant as their base instant time, which is no date
+    assertEquals(Long.parseLong(bootstrapInstant), HoodieMetadataPayload.parseRecordIndexInstantTime(bootstrapInstant));
+    TimeZone originalTimeZone = TimeZone.getDefault();
+    try {
+      for (String zoneId : new String[] {"UTC", "Asia/Kolkata"}) {
+        TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
+        HoodieRecord<HoodieMetadataPayload> written = HoodieMetadataPayload.createRecordIndexUpdate(
+            "rk1", "p1", "49b8b3c8-9e5d-4731-9d51-a2d8e9b5c7f3-0", bootstrapInstant, 0);
+        byte[] bytes = HoodieAvroUtils.avroToBytes(written.getData().getInsertValue(null).get());
+        GenericRecord deserialized = HoodieAvroUtils.bytesToAvro(bytes, HoodieMetadataRecord.getClassSchema());
+        HoodieRecordGlobalLocation location = new HoodieMetadataPayload(Option.of(deserialized)).getRecordGlobalLocation();
+        assertEquals(bootstrapInstant, location.getInstantTime(), "in time zone " + zoneId);
+        assertEquals("p1", location.getPartitionPath());
+        assertEquals("49b8b3c8-9e5d-4731-9d51-a2d8e9b5c7f3-0", location.getFileId());
+      }
+    } finally {
+      TimeZone.setDefault(originalTimeZone);
+    }
+    // a real instant still decodes to its date
+    long instantMillis = HoodieMetadataPayload.parseRecordIndexInstantTime("20260610153045678");
+    assertEquals("20260610153045678", HoodieMetadataPayload.formatRecordIndexInstantTime(instantMillis));
   }
 
   @Test

@@ -59,6 +59,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -204,6 +205,9 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
    */
   public static final Lazy<HoodieMetadataColumnStats.Builder> METADATA_COLUMN_STATS_BUILDER_STUB = Lazy.lazily(HoodieMetadataColumnStats::newBuilder);
   private static final HoodieMetadataFileInfo DELETE_FILE_METADATA = new HoodieMetadataFileInfo(0L, true);
+  private static final Map<Long, String> NOT_PARSABLE_INSTANTS_BY_MILLIS = TimelineUtils.NOT_PARSABLE_TIMESTAMPS.stream()
+      .collect(Collectors.toMap(Long::parseLong, instantTime -> instantTime));
+  private static final long MAX_NOT_PARSABLE_INSTANT_MILLIS = Collections.max(NOT_PARSABLE_INSTANTS_BY_MILLIS.keySet());
   protected String key = null;
   protected int type = 0;
   protected Map<String, HoodieMetadataFileInfo> filesystemMetadata = null;
@@ -665,11 +669,31 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
    * {@link #createRecordIndexUpdate(String, String, String, long, int)} overload per record.
    */
   public static long parseRecordIndexInstantTime(String instantTime) {
+    if (TimelineUtils.NOT_PARSABLE_TIMESTAMPS.contains(instantTime)) {
+      // the bootstrap instants, the base instant time of bootstrapped file groups, are no dates: store their numeric
+      // value, like TimelineUtils#parseDateFromInstantTimeSafely does, which formatRecordIndexInstantTime decodes back
+      return Long.parseLong(instantTime);
+    }
     try {
       return TimelineUtils.parseDateFromInstantTime(instantTime).getTime();
     } catch (Exception e) {
       throw new HoodieMetadataException("Failed to create metadata payload for record index. Instant time parsing for " + instantTime + " failed ", e);
     }
+  }
+
+  /**
+   * Formats the epoch millis stored in a record index entry back to the instant time, the inverse of
+   * {@link #parseRecordIndexInstantTime(String)}.
+   */
+  public static String formatRecordIndexInstantTime(long instantTimeMillis) {
+    // no real instant is within milliseconds of the epoch, so the numeric values of the special instants are unambiguous
+    if (instantTimeMillis >= 0 && instantTimeMillis <= MAX_NOT_PARSABLE_INSTANT_MILLIS) {
+      String instantTime = NOT_PARSABLE_INSTANTS_BY_MILLIS.get(instantTimeMillis);
+      if (instantTime != null) {
+        return instantTime;
+      }
+    }
+    return TimelineUtils.formatDate(new Date(instantTimeMillis));
   }
 
   /**
@@ -711,7 +735,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
       } catch (Exception e) {
         // reconstruct the instant time only on this cold error path; the hot per-record path keeps the pre-parsed millis
         throw new HoodieMetadataException(String.format("Invalid UUID or index: fileID=%s, partition=%s, instantTime=%s",
-            fileId, partition, TimelineUtils.formatDate(new Date(instantTimeMillis))), e);
+            fileId, partition, formatRecordIndexInstantTime(instantTimeMillis)), e);
       }
 
       HoodieMetadataPayload payload = new HoodieMetadataPayload(recordKey,
