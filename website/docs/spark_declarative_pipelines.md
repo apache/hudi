@@ -10,19 +10,12 @@ This example reads order events from JSON files, keeps the latest status of each
 
 ## Start Spark Connect
 
-Use Spark 4.1.1, Java 17, and a Hudi Spark 4.1 bundle built for Scala 2.13 that includes the pipelines integration. For local development with the Hudi 1.3.0-SNAPSHOT source tree, build the bundle from the repository root:
-
-```bash
-mvn package -Pjava17 -Dspark4.1 -Dscala-2.13 -DskipTests -Dgpg.skip \
-  -am -pl packaging/hudi-spark-bundle
-export HUDI_BUNDLE="$PWD/packaging/hudi-spark-bundle/target/hudi-spark4.1-bundle_2.13-1.3.0-SNAPSHOT.jar"
-```
-
-Install the matching PySpark client in a Python environment. Point `SPARK_HOME` at the Spark 4.1.1 installation and start the server in its own terminal:
+Use Spark 4.1.1 and Java 17. The Hudi 1.3.0 Spark 4.1 bundle for Scala 2.13 includes the pipelines integration. Install the matching PySpark client, point `SPARK_HOME` at the Spark 4.1.1 installation, and start the server in its own terminal.
 
 ```bash
 python -m pip install 'pyspark[pipelines,connect]==4.1.1'
-"$SPARK_HOME/bin/spark-submit" --master 'local[2]' --jars "$HUDI_BUNDLE" \
+"$SPARK_HOME/bin/spark-submit" --master 'local[2]' \
+  --packages org.apache.hudi:hudi-spark4.1-bundle_2.13:1.3.0 \
   --conf spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension \
   --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.hudi.catalog.HoodieCatalog \
   --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
@@ -33,6 +26,14 @@ python -m pip install 'pyspark[pipelines,connect]==4.1.1'
 ```
 
 The bundle, catalog, session extension, and storage credentials belong on the server. The local example uses one machine and a fresh `/tmp/hudi-orders` directory. On a cluster, use persistent storage accessible to the server and executors for the input, warehouse, and pipeline checkpoints.
+
+For development from the Hudi 1.3.0-SNAPSHOT source tree, build the bundle from the repository root. In the server command above, replace `--packages` and its coordinate with `--jars "$HUDI_BUNDLE"`.
+
+```bash
+mvn package -Pjava17 -Dspark4.1 -Dscala-2.13 -DskipTests -Dgpg.skip \
+  -am -pl packaging/hudi-spark-bundle
+export HUDI_BUNDLE="$PWD/packaging/hudi-spark-bundle/target/hudi-spark4.1-bundle_2.13-1.3.0-SNAPSHOT.jar"
+```
 
 ## Define the pipeline
 
@@ -74,7 +75,7 @@ CREATE STREAMING TABLE orders USING hudi
 TBLPROPERTIES (
   'type' = 'cow',
   'primaryKey' = 'id',
-  'preCombineField' = 'revision',
+  'orderingFields' = 'revision',
   'hoodie.record.merge.mode' = 'EVENT_TIME_ORDERING'
 )
 AS SELECT id, revision, status, status = 'cancelled' AS _hoodie_is_deleted
@@ -86,6 +87,8 @@ AS SELECT status, count(*) AS order_count
 FROM orders
 GROUP BY status;
 ```
+
+The `upsert` setting is still in scope for `orders_by_status`. Each materialized-view refresh replaces the table contents with the full query result regardless of the streaming write operation.
 
 ### Run and inspect the result
 
@@ -126,21 +129,23 @@ The streaming table now contains only order 1 at revision 2. The view contains o
 
 ### Append or chain a streaming table
 
-For append-only ingestion, set the write operation to `insert` before the target definition. Inserts can retain multiple rows with the same key. For example, this additional flow in `orders.sql` appends the order versions it observes from the upstream Hudi table:
+For append-only ingestion, use `insert` to retain the order versions the flow observes, including multiple rows with the same key. Append this block after the two definitions above in `orders.sql`. Each flow captures the write operation in effect at its definition, so `orders` keeps `upsert` and `observed_orders` uses `insert`.
 
 ```sql
 SET spark.hoodie.datasource.write.operation=insert;
 
 CREATE STREAMING TABLE observed_orders USING hudi
-TBLPROPERTIES ('type' = 'cow', 'primaryKey' = 'id', 'preCombineField' = 'revision')
+TBLPROPERTIES ('type' = 'cow', 'primaryKey' = 'id', 'orderingFields' = 'revision')
 AS SELECT id, revision, status FROM STREAM orders;
 ```
 
-`FROM STREAM orders` reads the latest state of each changed key in the incremental range. Several updates to a key can yield one row, and an upstream hard delete produces no downstream delete event. To process every cancellation, read the original event stream and carry its delete marker into a keyed target.
+`FROM STREAM orders` reads the latest state of each changed key in the incremental range. Several updates to a key can yield one row, and an upstream hard delete produces no downstream delete event.
+
+Setting `hoodie.datasource.query.incremental.format=cdc` in pipeline or flow SQLConf does not enable change data capture (CDC) on this internal read in Spark 4.1.1. Hudi selects CDC from explicit reader options, which Spark can discard between pipeline datasets. To process every cancellation, read `STREAM order_events` directly and derive the `_hoodie_is_deleted` marker from `status` as in the `orders` flow.
 
 ## Configuration
 
-Use SQL `TBLPROPERTIES` (Python `table_properties`) for persistent table settings. Choose `type='cow'` for Copy On Write or `type='mor'` for Merge On Read. For a keyed upsert, set `primaryKey` to a non-null key column and `preCombineField` to the ordering column. The example selects `EVENT_TIME_ORDERING` so that a late update or delete with a lower revision cannot replace a newer row. A keyless aggregate materialized view can omit both fields. See [Table Types](table_types.md) and [Record Merger](record_merger.md).
+Use SQL `TBLPROPERTIES` (Python `table_properties`) for persistent table settings. Choose `type='cow'` for Copy On Write or `type='mor'` for Merge On Read. For a keyed upsert, set `primaryKey` to a non-null key column and `orderingFields` to the ordering column. The example selects `EVENT_TIME_ORDERING` so that a late update or delete with a lower revision cannot replace a newer row. A keyless aggregate materialized view can omit both fields. See [Table Types](table_types.md) and [Record Merger](record_merger.md).
 
 For write options, add the `spark.` prefix to the Hudi option name. Set it before the SQL flow with `SET`, or pass it in `spark_conf` on a Python `@dp.table` decorator. The sink captures these settings when the flow is constructed. Explicit writer or storage options take precedence, followed by the flow setting, then the Hudi default. The streaming write operation defaults to `upsert`. The same option precedence applies to direct [Structured Streaming writes](writing_tables_streaming_writes.md).
 
