@@ -1,7 +1,7 @@
 ---
 title: Using Flink
 keywords: [hudi, flink, streamer, ingestion]
-last_modified_at: 2026-05-27T00:00:00-00:00
+last_modified_at: 2026-12-04T15:00:45
 ---
 
 ## CDC Ingestion
@@ -219,7 +219,7 @@ WITH (
   
   -- Bucket Index Configuration
   'index.type' = 'BUCKET',
-  'hoodie.bucket.index.engine' = 'SIMPLE',
+  'hoodie.index.bucket.engine' = 'SIMPLE',
   'hoodie.bucket.index.hash.field' = 'order_id',
   'hoodie.bucket.index.num.buckets' = '16'  -- Fixed 16 buckets for ALL partitions
 );
@@ -250,7 +250,7 @@ WITH (
   
   -- Bucket Index Configuration
   'index.type' = 'BUCKET',
-  'hoodie.bucket.index.engine' = 'SIMPLE',
+  'hoodie.index.bucket.engine' = 'SIMPLE',
   'hoodie.bucket.index.hash.field' = 'order_id',
   
   -- Partition-Level Configuration
@@ -293,7 +293,7 @@ WITH (
   
   -- Consistent Hashing Bucket Index
   'index.type' = 'BUCKET',
-  'hoodie.bucket.index.engine' = 'CONSISTENT_HASHING',
+  'hoodie.index.bucket.engine' = 'CONSISTENT_HASHING',
   'hoodie.bucket.index.hash.field' = 'order_id',
   
   -- Initial and boundary configuration
@@ -325,7 +325,7 @@ SELECT * FROM source_stream;
 | Option                                      | Applies To         | Default       | Description                                                               |
 |---------------------------------------------|--------------------|---------------|---------------------------------------------------------------------------|
 | `index.type`                                | All                | `FLINK_STATE` | Set to `BUCKET` to enable bucket index                                    |
-| `hoodie.bucket.index.engine`                | All                | `SIMPLE`      | Engine type: `SIMPLE` or `CONSISTENT_HASHING`                             |
+| `hoodie.index.bucket.engine`                | All                | `SIMPLE`      | Engine type: `SIMPLE` or `CONSISTENT_HASHING`                             |
 | `hoodie.bucket.index.hash.field`            | All                | Record key    | Fields to hash for bucketing; can be a subset of record key               |
 | `hoodie.bucket.index.num.buckets`           | All                | `4`           | Default bucket count per partition (initial count for consistent hashing) |
 | `hoodie.bucket.index.partition.expressions` | Partition-Level    | N/A           | Regex patterns and bucket counts: `pattern1,count1;pattern2,count2`       |
