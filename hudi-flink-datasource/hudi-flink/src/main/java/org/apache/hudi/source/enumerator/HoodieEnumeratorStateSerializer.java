@@ -34,22 +34,24 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Serializer of Hoodie enumerator state.
  */
 @Internal
 public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerializer<HoodieSplitEnumeratorState> {
-  private static final int VERSION = 2;
-  private static final int NO_INSTANT_RANGE = -1;
-  private final HoodieSourceSplitSerializer splitSerializer = new HoodieSourceSplitSerializer();
+  private static final int VERSION_2 = 2;
+  // Both enumerator formats embed fields from the v1 standalone split format.
+  private static final int SPLIT_VERSION = 1;
 
   @Override
   public int getVersion() {
-    return VERSION;
+    return VERSION_2;
   }
 
   @Override
@@ -57,26 +59,14 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
     try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
          DataOutputStream out = new DataOutputStream(baos)) {
 
+      // Serialize pending split states
       Collection<HoodieSourceSplitState> splitStates = obj.getPendingSplitStates();
-      // Splits from the same incremental planning round share one range instance.
-      Map<InstantRange, Integer> rangeIndexes = new IdentityHashMap<>();
-      List<InstantRange> ranges = new ArrayList<>();
-      for (HoodieSourceSplitState state : splitStates) {
-        state.getSplit().getInstantRange().ifPresent(range -> rangeIndexes.computeIfAbsent(range, shared -> {
-          ranges.add(shared);
-          return ranges.size() - 1;
-        }));
-      }
-      out.writeInt(ranges.size());
-      for (InstantRange range : ranges) {
-        HoodieSourceSplitSerializer.writeInstantRange(out, range);
-      }
-
-      out.writeInt(splitStates.size());
+      // V1 ignores the serializer version and treats the first int as a list capacity.
+      // A negative count makes every V2 checkpoint fail fast on rollback, including an empty one.
+      out.writeInt(~splitStates.size());
+      CheckpointSplitWriter splitSerializer = new CheckpointSplitWriter();
       for (HoodieSourceSplitState splitState : splitStates) {
-        int rangeIndex = splitState.getSplit().getInstantRange().map(rangeIndexes::get).orElse(NO_INSTANT_RANGE);
-        out.writeInt(rangeIndex);
-        byte[] splitBytes = splitSerializer.serializeWithoutInstantRange(splitState.getSplit());
+        byte[] splitBytes = splitSerializer.serialize(splitState.getSplit());
         out.writeInt(splitBytes.length);
         out.write(splitBytes);
         out.writeUTF(splitState.getStatus().name());
@@ -101,42 +91,36 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
 
   @Override
   public HoodieSplitEnumeratorState deserialize(int version, byte[] serialized) throws IOException {
-    if (version != 1 && version != VERSION) {
-      throw new IOException("Unsupported Hoodie enumerator state version: " + version);
-    }
     try (ByteArrayInputStream bais = new ByteArrayInputStream(serialized);
          DataInputStream in = new DataInputStream(bais)) {
 
-      List<InstantRange> ranges = new ArrayList<>();
-      if (version == VERSION) {
-        int rangeCount = in.readInt();
-        if (rangeCount < 0) {
-          throw new IOException("Negative instant range count: " + rangeCount);
-        }
-        for (int i = 0; i < rangeCount; i++) {
-          ranges.add(HoodieSourceSplitSerializer.readInstantRange(in));
-        }
+      // Deserialize pending split states
+      int countHeader = in.readInt();
+      int splitCount;
+      HoodieSourceSplitSerializer splitSerializer;
+      switch (version) {
+        case 1:
+          splitCount = countHeader;
+          splitSerializer = new LegacySplitReader();
+          break;
+        case VERSION_2:
+          splitCount = ~countHeader;
+          splitSerializer = new CheckpointSplitReader();
+          break;
+        default:
+          throw new IOException("Unsupported enumerator checkpoint version: " + version);
       }
-
-      int splitCount = in.readInt();
+      if (splitCount < 0) {
+        throw new IOException("Invalid split count in version " + version + " checkpoint: " + countHeader);
+      }
       List<HoodieSourceSplitState> splitStates = new ArrayList<>(splitCount);
       for (int i = 0; i < splitCount; i++) {
-        Option<InstantRange> instantRange = Option.empty();
-        if (version == VERSION) {
-          int rangeIndex = in.readInt();
-          if (rangeIndex >= 0 && rangeIndex < ranges.size()) {
-            instantRange = Option.of(ranges.get(rangeIndex));
-          } else if (rangeIndex != NO_INSTANT_RANGE) {
-            throw new IOException("Invalid instant range index: " + rangeIndex);
-          }
-        }
         int splitBytesLength = in.readInt();
         byte[] splitBytes = new byte[splitBytesLength];
         in.readFully(splitBytes);
         String statusName = in.readUTF();
         splitStates.add(new HoodieSourceSplitState(
-            version == 1 ? splitSerializer.deserialize(1, splitBytes)
-                : splitSerializer.deserializeWithInstantRange(splitBytes, instantRange),
+            splitSerializer.deserialize(SPLIT_VERSION, splitBytes),
             HoodieSourceSplitStatus.valueOf(statusName)));
       }
 
@@ -157,6 +141,55 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
       }
 
       return new HoodieSplitEnumeratorState(splitStates, lastEnumeratedInstant, lastEnumeratedInstantOffset);
+    }
+  }
+
+  /** A range's first occurrence defines its index. Later splits only write the index. */
+  private static class CheckpointSplitWriter extends HoodieSourceSplitSerializer {
+    private final Map<InstantRange, Integer> rangeIds = new IdentityHashMap<>();
+
+    @Override
+    protected void writeInstantRange(DataOutputStream out, InstantRange range) throws IOException {
+      Integer id = rangeIds.get(range);
+      if (id != null) {
+        out.writeInt(id);
+        return;
+      }
+      int nextId = rangeIds.size();
+      rangeIds.put(range, nextId);
+      out.writeInt(nextId);
+      super.writeInstantRange(out, range);
+    }
+  }
+
+  private static class CheckpointSplitReader extends HoodieSourceSplitSerializer {
+    private final List<InstantRange> ranges = new ArrayList<>();
+
+    @Override
+    protected InstantRange readInstantRange(DataInputStream in) throws IOException {
+      int id = in.readInt();
+      if (id < 0 || id > ranges.size()) {
+        throw new IOException("Invalid checkpoint instant range index: " + id);
+      }
+      if (id == ranges.size()) {
+        ranges.add(super.readInstantRange(in));
+      }
+      return ranges.get(id);
+    }
+  }
+
+  /** V1 encoded the same incremental instant set independently for every pending split. */
+  private static class LegacySplitReader extends HoodieSourceSplitSerializer {
+    private final Map<Set<String>, InstantRange> exactRanges = new HashMap<>();
+
+    @Override
+    protected InstantRange readInstantRange(DataInputStream in) throws IOException {
+      InstantRange range = super.readInstantRange(in);
+      if (range instanceof InstantRange.ExactMatchRange) {
+        Set<String> instants = ((InstantRange.ExactMatchRange) range).getInstants();
+        return exactRanges.computeIfAbsent(instants, ignored -> range);
+      }
+      return range;
     }
   }
 }

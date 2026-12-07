@@ -51,14 +51,6 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
 
   @Override
   public byte[] serialize(HoodieSourceSplit obj) throws IOException {
-    return serialize(obj, true);
-  }
-
-  public byte[] serializeWithoutInstantRange(HoodieSourceSplit split) throws IOException {
-    return serialize(split, false);
-  }
-
-  private byte[] serialize(HoodieSourceSplit obj, boolean includeInstantRange) throws IOException {
     try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
          DataOutputStream out = new DataOutputStream(baos)) {
 
@@ -96,11 +88,10 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
       // Serialize fileOffset
       out.writeInt(obj.getFileOffset());
 
-      if (includeInstantRange) {
-        out.writeBoolean(obj.getInstantRange().isPresent());
-        if (obj.getInstantRange().isPresent()) {
-          writeInstantRange(out, obj.getInstantRange().get());
-        }
+      // Serialize instant range (Option<InstantRange>)
+      out.writeBoolean(obj.getInstantRange().isPresent());
+      if (obj.getInstantRange().isPresent()) {
+        writeInstantRange(out, obj.getInstantRange().get());
       }
 
       // Serialize CDC-specific fields if this is a HoodieCdcSourceSplit
@@ -127,46 +118,8 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
     }
   }
 
-  public static void writeInstantRange(DataOutputStream out, InstantRange instantRange) throws IOException {
-    out.writeUTF(instantRange.getRangeType().name());
-
-    if (instantRange instanceof InstantRange.CompositionRange) {
-      throw new UnsupportedOperationException("Composition Range is not supported.");
-    } else if (instantRange instanceof InstantRange.ClosedClosedRangeNullableBoundary
-            || instantRange instanceof InstantRange.OpenClosedRangeNullableBoundary) {
-      out.writeBoolean(true);
-    } else {
-      out.writeBoolean(false);
-    }
-
-    out.writeBoolean(instantRange.getStartInstantOpt().isPresent());
-    if (instantRange.getStartInstantOpt().isPresent()) {
-      out.writeUTF(instantRange.getStartInstantOpt().get());
-    }
-    out.writeBoolean(instantRange.getEndInstantOpt().isPresent());
-    if (instantRange.getEndInstantOpt().isPresent()) {
-      out.writeUTF(instantRange.getEndInstantOpt().get());
-    }
-
-    if (instantRange.getRangeType().equals(InstantRange.RangeType.EXACT_MATCH)) {
-      InstantRange.ExactMatchRange exactMatchRange = (InstantRange.ExactMatchRange) instantRange;
-      out.writeInt(exactMatchRange.getInstants().size());
-      for (String instant : exactMatchRange.getInstants()) {
-        out.writeUTF(instant);
-      }
-    }
-  }
-
   @Override
   public HoodieSourceSplit deserialize(int version, byte[] serialized) throws IOException {
-    return deserialize(serialized, true, Option.empty());
-  }
-
-  public HoodieSourceSplit deserializeWithInstantRange(byte[] serialized, Option<InstantRange> instantRange) throws IOException {
-    return deserialize(serialized, false, instantRange);
-  }
-
-  private HoodieSourceSplit deserialize(byte[] serialized, boolean readInlineInstantRange, Option<InstantRange> instantRange) throws IOException {
     try (ByteArrayInputStream bais = new ByteArrayInputStream(serialized);
          DataInputStream in = new DataInputStream(bais)) {
 
@@ -207,9 +160,8 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
       // Deserialize fileOffset
       int fileOffset = in.readInt();
 
-      Option<InstantRange> instantRangeOption = readInlineInstantRange
-          ? (in.readBoolean() ? Option.of(readInstantRange(in)) : Option.empty())
-          : instantRange;
+      // Deserialize instantRange (Option<InstantRange>)
+      Option<InstantRange> instantRangeOption = in.readBoolean() ? Option.of(readInstantRange(in)) : Option.empty();
 
       // Create HoodieSourceSplit object
       boolean isCdcSplit = in.readBoolean();
@@ -251,7 +203,34 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
     }
   }
 
-  public static InstantRange readInstantRange(DataInputStream in) throws IOException {
+  protected void writeInstantRange(DataOutputStream out, InstantRange instantRange) throws IOException {
+    out.writeUTF(instantRange.getRangeType().name());
+
+    if (instantRange instanceof InstantRange.CompositionRange) {
+      throw new UnsupportedOperationException("Composition Range is not supported.");
+    }
+
+    out.writeBoolean(instantRange instanceof InstantRange.ClosedClosedRangeNullableBoundary
+        || instantRange instanceof InstantRange.OpenClosedRangeNullableBoundary);
+    out.writeBoolean(instantRange.getStartInstantOpt().isPresent());
+    if (instantRange.getStartInstantOpt().isPresent()) {
+      out.writeUTF(instantRange.getStartInstantOpt().get());
+    }
+    out.writeBoolean(instantRange.getEndInstantOpt().isPresent());
+    if (instantRange.getEndInstantOpt().isPresent()) {
+      out.writeUTF(instantRange.getEndInstantOpt().get());
+    }
+
+    if (instantRange.getRangeType().equals(InstantRange.RangeType.EXACT_MATCH)) {
+      InstantRange.ExactMatchRange exactMatchRange = (InstantRange.ExactMatchRange) instantRange;
+      out.writeInt(exactMatchRange.getInstants().size());
+      for (String instant : exactMatchRange.getInstants()) {
+        out.writeUTF(instant);
+      }
+    }
+  }
+
+  protected InstantRange readInstantRange(DataInputStream in) throws IOException {
     InstantRange.Builder builder = InstantRange.builder();
     InstantRange.RangeType rangeType = InstantRange.RangeType.valueOf(in.readUTF());
 
