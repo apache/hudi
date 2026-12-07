@@ -418,6 +418,17 @@ class TestDataSkippingUtils extends HoodieSparkClientTestBase with SparkAdapterS
     }
   }
 
+  @Test
+  def testHistoricalZoneGuardKeepsFileWhenTheShiftWouldOverflow(): Unit = {
+    val overflowing = filesWithFailingMax.last
+    val safe = overflowing.copy(fileName = "safe", C_maxValue = overflowing.C_minValue)
+    withSqlConf(SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val predicate = "from_utc_timestamp(C, 'Asia/Shanghai') < TIMESTAMP '2000-01-01 00:00:00'"
+      assertEquals(Seq(overflowing.fileName), applyFilterExpr(
+        resolveExpr(spark, predicate, sourceTableSchema), Seq(safe, overflowing)))
+    }
+  }
+
   // Shifting the max of these files, the largest timestamp, by from_utc_timestamp overflows
   private def filesWithFailingMax: Seq[IndexRow] = {
     val failingMax = new Timestamp(Long.MaxValue / 1000) // in year 294247

@@ -39,6 +39,19 @@ object TimeZones {
    */
   def isFixedOffsetZone(timeZoneId: String): Boolean = rulesOf(timeZoneId).exists(_.isFixedOffset)
 
+  /**
+   * UTC timestamp bounds within which a historically variable zone has a constant offset and
+   * adding it cannot overflow. The start is inclusive: the new offset applies at the transition.
+   */
+  private[dataskipping] def finalOffsetUtcBounds(timeZoneId: String): Option[(Long, Long)] =
+    rulesOf(timeZoneId).filter(_.getTransitionRules.isEmpty).flatMap { rules =>
+      rules.getTransitions.asScala.lastOption.map { transition =>
+        val start = DateTimeUtils.instantToMicros(transition.getInstant)
+        val offsetMicros = transition.getOffsetAfter.getTotalSeconds.toLong * 1000000L
+        (start, Long.MaxValue - math.max(offsetMicros, 0L))
+      }
+    }
+
   private val localDateReversalsByZoneId = new ConcurrentHashMap[String, Option[Seq[Instant]]]()
 
   /**

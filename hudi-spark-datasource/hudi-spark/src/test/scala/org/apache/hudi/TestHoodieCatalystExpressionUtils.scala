@@ -213,7 +213,7 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
   }
 
   @Test
-  def testUtcTimestampConversionsRequireFixedOffsetZone(): Unit = {
+  def testUtcTimestampConversionsRespectZoneTransitions(): Unit = {
     // A zone with DST runs local time backwards across a fall-back and shifts the spring-forward gap.
     assertEquals(None, matched(FromUTCTimestamp(tsAttr, Literal("America/New_York"))))
     assertEquals(None, matched(ToUTCTimestamp(tsAttr, Literal("America/New_York"))))
@@ -227,8 +227,12 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
     assertEquals(None, matched(FromUTCTimestamp(tsAttr, strAttr)))
     assertEquals(None, matched(FromUTCTimestamp(tsAttr, Literal(null, StringType))))
     assertEquals(None, matched(ToUTCTimestamp(tsAttr, Literal("Not/AZone"))))
-    // A zone with historical offset changes but no DST is not fixed-offset either; GMT+8 is.
-    assertEquals(None, matched(FromUTCTimestamp(tsAttr, Literal("Asia/Kolkata"))))
+    // A zone with no recurring rules can only prune after its final offset change.
+    val historicalZone = Literal("Asia/Kolkata")
+    val fromUtc = FromUTCTimestamp(tsAttr, historicalZone)
+    assertEquals(Some(tsAttr), matched(fromUtc))
+    assertEquals(Some(true), guarded(fromUtc, tsAttr))
+    assertEquals(None, matched(ToUTCTimestamp(tsAttr, historicalZone)))
     assertEquals(Some(tsAttr), matched(ToUTCTimestamp(tsAttr, Literal("GMT+8"))))
   }
 
