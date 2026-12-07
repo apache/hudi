@@ -688,7 +688,8 @@ public class HoodieIndexUtils {
   }
 
   /**
-   * Groups the incoming records that wait for a merged lookup by record key, with the file groups of the rows that
+   * Groups the incoming records that wait for a merged lookup by record identity (record key for a global index, or
+   * partition path and record key for a non-global index), with the file groups of the rows that
    * more than one incoming record matches. The index pairs every incoming record with each row it locates the key at,
    * and the rows of a key differ in file group or position, so more than one incoming record shows as more than one
    * pair for a row, while one record located at several rows does not, and the records that wait for the merged
@@ -699,7 +700,9 @@ public class HoodieIndexUtils {
    * the row. See {@link HoodieWriteConfig#UPSERT_FAIL_ON_MULTIPLE_MATCHES}.
    */
   private static <R> HoodieData<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>> groupLocatedRecordsWithMultipleMatches(
-      HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations, int parallelism) {
+      HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations,
+      boolean globalIndex,
+      int parallelism) {
     return incomingRecordsAndLocations
         .filter(p -> p.getRight().isPresent() || p.getLeft().isCurrentLocationKnown())
         .mapToPair(p -> {
@@ -718,7 +721,7 @@ public class HoodieIndexUtils {
             //       shared, mutable buffer, so it has to be copied before it is kept with others
             lookupRecords.put(row, new ArrayList<>(Collections.singletonList(record.copy())));
           }
-          return Pair.of(record.getRecordKey(), Pair.of(lookupRecords, rowMatches));
+          return Pair.of(recordIdentity(record, globalIndex), Pair.of(lookupRecords, rowMatches));
         })
         .reduceByKey((left, right) -> {
           Map<Pair<Pair<String, String>, Long>, Pair<Long, Boolean>> rowMatches = new HashMap<>(left.getRight());
@@ -738,7 +741,8 @@ public class HoodieIndexUtils {
             if (rowMatches.getValue().getLeft() > 1) {
               Pair<String, String> fileGroup = rowMatches.getKey().getLeft();
               if (!rowMatches.getValue().getRight()) {
-                throw BaseWriteHelper.multipleMatchesException(p.getLeft(), fileGroup.getLeft(), fileGroup.getRight());
+                throw BaseWriteHelper.multipleMatchesException(
+                    recordKeyFromIdentity(p.getLeft(), globalIndex), fileGroup.getLeft(), fileGroup.getRight());
               }
               fileGroupsMatchedMoreThanOnce.add(fileGroup);
             }
@@ -771,6 +775,18 @@ public class HoodieIndexUtils {
                                                                                              HoodieTable hoodieTable,
                                                                                              HoodieReaderContext<R> readerContext,
                                                                                              HoodieSchema writerSchema) {
+    return mergeForPartitionUpdatesAndDeletionsIfNeeded(incomingRecordsAndLocations, shouldUpdatePartitionPath,
+        hoodieTable.getIndex().isGlobal(), config, hoodieTable, readerContext, writerSchema);
+  }
+
+  private static <R> HoodieData<HoodieRecord<R>> mergeForPartitionUpdatesAndDeletionsIfNeeded(HoodieData<Pair<HoodieRecord<R>,
+                                                                                              Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations,
+                                                                                              boolean shouldUpdatePartitionPath,
+                                                                                              boolean globalIndex,
+                                                                                              HoodieWriteConfig config,
+                                                                                              HoodieTable hoodieTable,
+                                                                                              HoodieReaderContext<R> readerContext,
+                                                                                              HoodieSchema writerSchema) {
     ExistingRecordMerger<R> merger = new ExistingRecordMerger<>(config, hoodieTable, readerContext, writerSchema);
     HoodieWriteConfig updatedConfig = merger.updatedConfig;
     boolean hasFormatMetaColumns = !ReplacedFormatMetaColumns.getFormatMetaColumns(hoodieTable).isEmpty();
@@ -783,9 +799,9 @@ public class HoodieIndexUtils {
     // the records found in existing base files
     boolean failOnMultipleMatches = updatedConfig.shouldFailUpsertOnMultipleMatches() && hoodieTable.getIndex().locatesOnlyMatchingRecords();
     HoodieData<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>> untaggedUpdatingRecords = failOnMultipleMatches
-        ? groupLocatedRecordsWithMultipleMatches(incomingRecordsAndLocations, updatedConfig.getGlobalIndexReconcileParallelism())
+        ? groupLocatedRecordsWithMultipleMatches(incomingRecordsAndLocations, globalIndex, updatedConfig.getGlobalIndexReconcileParallelism())
         : incomingRecordsAndLocations.filter(p -> p.getRight().isPresent()).map(Pair::getLeft)
-            .distinctWithKey(HoodieRecord::getRecordKey, updatedConfig.getGlobalIndexReconcileParallelism())
+            .distinctWithKey(r -> recordIdentity(r, globalIndex), updatedConfig.getGlobalIndexReconcileParallelism())
             .map(record -> Pair.of(Collections.singletonList(record), Collections.<Pair<String, String>>emptySet()));
     // merged existing records with current locations being set, with their positions and the values of the format
     // meta columns when a moved record keeps them, and with their positions when the tagged records carry them
@@ -801,9 +817,9 @@ public class HoodieIndexUtils {
           r -> Pair.of(Pair.of(r.getRecordKey(), r.getPartitionPath()), r.getCurrentLocation().getFileId()),
           updatedConfig.getGlobalIndexReconcileParallelism());
     }
-    HoodiePairData<String, Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> incomingAndExistingRecords =
-        untaggedUpdatingRecords.mapToPair(r -> Pair.of(r.getLeft().get(0).getRecordKey(), r))
-            .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(r.getRecordKey(), r)));
+    HoodiePairData<Object, Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>> incomingAndExistingRecords =
+        untaggedUpdatingRecords.mapToPair(r -> Pair.of(recordIdentity(r.getLeft().get(0), globalIndex), r))
+            .leftOuterJoin(existingRecords.mapToPair(r -> Pair.of(recordIdentity(r, globalIndex), r)));
     SerializableFunction<Pair<Pair<List<HoodieRecord<R>>, Set<Pair<String, String>>>, Option<HoodieRecord<R>>>, Iterator<HoodieRecord<R>>> mergeWithExisting =
         entry -> {
           List<HoodieRecord<R>> incomingRecords = entry.getLeft().getLeft();
@@ -1078,6 +1094,10 @@ public class HoodieIndexUtils {
     return globalIndex ? record.getRecordKey() : Pair.of(record.getPartitionPath(), record.getRecordKey());
   }
 
+  private static String recordKeyFromIdentity(Object identity, boolean globalIndex) {
+    return globalIndex ? (String) identity : (String) ((Pair<?, ?>) identity).getRight();
+  }
+
   /**
    * Pairs the located records of one record key in one file group with the records the file group holds for the key.
    * A file group can hold a key more than once, and an index that reads the base file locates the incoming record at
@@ -1141,9 +1161,47 @@ public class HoodieIndexUtils {
       boolean shouldUpdatePartitionPath,
       HoodieWriteConfig config,
       HoodieTable table) {
-    HoodiePairData<String, HoodieRecord<R>> keyAndIncomingRecords =
-        incomingRecords.mapToPair(record -> Pair.of(record.getRecordKey(), record));
+    HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> joinedRecordsAndLocations =
+        incomingRecords.mapToPair(record -> Pair.of(record.getRecordKey(), record))
+            .leftOuterJoin(keyAndExistingLocations)
+            .values();
+    return tagLocationBackToRecords(joinedRecordsAndLocations, mayContainDuplicateLookup,
+        shouldUpdatePartitionPath, true, config, table);
+  }
 
+  /**
+   * Tags the incoming records with their existing locations for a non-global index by joining on both
+   * partition path and record key ({@link HoodieKey}).
+   *
+   * @param incomingRecords           The new data being written to the table
+   * @param keyAndExistingLocations   The existing locations of the records in the table, keyed by {@link HoodieKey}
+   * @param mayContainDuplicateLookup Set to true if the existing locations may contain multiple entries for the same key
+   * @param config                    the writer's configuration
+   * @param table                     the table that is being updated
+   * @return the incoming records tagged with their existing locations if any is found
+   * @param <R> the type of the data in the record
+   */
+  public static <R> HoodieData<HoodieRecord<R>> tagLocationBackToRecords(
+      HoodieData<HoodieRecord<R>> incomingRecords,
+      HoodiePairData<HoodieKey, HoodieRecordGlobalLocation> keyAndExistingLocations,
+      boolean mayContainDuplicateLookup,
+      HoodieWriteConfig config,
+      HoodieTable table) {
+    HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> joinedRecordsAndLocations =
+        incomingRecords.mapToPair(record -> Pair.of(record.getKey(), record))
+            .leftOuterJoin(keyAndExistingLocations)
+            .values();
+    return tagLocationBackToRecords(joinedRecordsAndLocations, mayContainDuplicateLookup,
+        false, false, config, table);
+  }
+
+  private static <R> HoodieData<HoodieRecord<R>> tagLocationBackToRecords(
+      HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> joinedRecordsAndLocations,
+      boolean mayContainDuplicateLookup,
+      boolean shouldUpdatePartitionPath,
+      boolean globalIndex,
+      HoodieWriteConfig config,
+      HoodieTable table) {
     ReaderContextFactory<R> readerContextFactory = (ReaderContextFactory<R>) table.getContext()
         .getReaderContextFactoryForWrite(table.getMetaClient(), config.getRecordMerger().getRecordType(), config.getProps());
     HoodieReaderContext<R> readerContext = readerContextFactory.getContext();
@@ -1162,7 +1220,7 @@ public class HoodieIndexUtils {
 
     // Pair of incoming record and the global location if meant for merged lookup in later stage
     HoodieData<Pair<HoodieRecord<R>, Option<HoodieRecordGlobalLocation>>> incomingRecordsAndLocations
-        = keyAndIncomingRecords.leftOuterJoin(keyAndExistingLocations).values()
+        = joinedRecordsAndLocations
         .map(v -> {
           final HoodieRecord<R> incomingRecord = v.getLeft();
           Option<HoodieRecordGlobalLocation> currentLocOpt = Option.ofNullable(v.getRight().orElse(null));
@@ -1189,7 +1247,7 @@ public class HoodieIndexUtils {
           }
         });
     return requiresMergingWithOlderRecordVersion
-        ? mergeForPartitionUpdatesAndDeletionsIfNeeded(incomingRecordsAndLocations, shouldUpdatePartitionPath, config, table, readerContext, writerSchema)
+        ? mergeForPartitionUpdatesAndDeletionsIfNeeded(incomingRecordsAndLocations, shouldUpdatePartitionPath, globalIndex, config, table, readerContext, writerSchema)
         : incomingRecordsAndLocations.map(Pair::getLeft);
   }
 

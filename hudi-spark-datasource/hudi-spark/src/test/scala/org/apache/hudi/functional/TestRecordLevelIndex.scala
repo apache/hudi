@@ -978,6 +978,167 @@ class TestRecordLevelIndex extends RecordLevelIndexTestBase with SparkDatasetMix
       "The zero-size file group should not have been picked as a write target during upsert")
   }
 
+  /**
+   * Regression test for issue 20941: partitioned RLI scopes record keys per partition, so an upsert
+   * updating the same key in multiple partitions (or updating one partition while inserting the same
+   * key into another) must keep each partition's own value and RLI entry intact.
+   */
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieTableType])
+  def testPartitionedRecordLevelIndexUpsertSameKeyAcrossPartitions(tableType: HoodieTableType): Unit = {
+    val options = Map(
+      HoodieWriteConfig.TBL_NAME.key -> "hoodie_test",
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name(),
+      RECORDKEY_FIELD.key -> "id",
+      PARTITIONPATH_FIELD.key -> "dt",
+      HoodieTableConfig.ORDERING_FIELDS.key -> "ts",
+      HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key() -> "false",
+      HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key() -> "true",
+      HoodieCompactionConfig.INLINE_COMPACT.key() -> "false",
+      HoodieIndexConfig.INDEX_TYPE.key() -> RECORD_LEVEL_INDEX.name())
+
+    val initialDf = spark.createDataFrame(Seq(
+      ("1", "a1", 10L, "p1"),
+      ("1", "a2", 10L, "p2"),
+      ("2", "b2", 10L, "p2")
+    )).toDF("id", "val", "ts", "dt")
+    initialDf.write.format("hudi")
+      .options(options)
+      .option(DataSourceWriteOptions.OPERATION.key(), INSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+
+    // Update key "1" in both p1 and p2 with distinct values, and insert key "2" into p1 (which already has an RLI shard)
+    // and key "1" into p3 (a new partition) in a single upsert batch.
+    val upsertDf = spark.createDataFrame(Seq(
+      ("1", "x", 20L, "p1"),
+      ("1", "y", 20L, "p2"),
+      ("2", "b1", 20L, "p1"),
+      ("1", "z", 20L, "p3")
+    )).toDF("id", "val", "ts", "dt")
+    upsertDf.write.format("hudi")
+      .options(options)
+      .option(DataSourceWriteOptions.OPERATION.key(), UPSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Append)
+      .save(basePath)
+
+    val actual = spark.read.format("hudi").load(basePath)
+      .select("id", "val", "ts", "dt")
+      .collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3)))
+      .sortBy(r => (r._4, r._1))
+      .toSeq
+    assertEquals(Seq(
+      ("1", "x", 20L, "p1"),
+      ("2", "b1", 20L, "p1"),
+      ("1", "y", 20L, "p2"),
+      ("2", "b2", 10L, "p2"),
+      ("1", "z", 20L, "p3")
+    ), actual)
+
+    val writeConfig = getWriteConfig(options)
+    val metadata = metadataWriter(writeConfig).getTableMetadata
+    val dfRows = spark.read.format("hudi").load(basePath).collect()
+    val p1Locs = readRecordIndex(metadata, util.Arrays.asList("1", "2"), HOption.of("p1"))
+    val p2Locs = readRecordIndex(metadata, util.Arrays.asList("1", "2"), HOption.of("p2"))
+    val p3Locs = readRecordIndex(metadata, util.Collections.singletonList("1"), HOption.of("p3"))
+    assertEquals(2, p1Locs.size)
+    assertEquals(2, p2Locs.size)
+    assertEquals(1, p3Locs.size)
+    validateDFWithLocations(dfRows, p1Locs, "p1")
+    validateDFWithLocations(dfRows, p2Locs, "p2")
+    validateDFWithLocations(dfRows, p3Locs, "p3")
+  }
+
+  /**
+   * Regression test for issue 20941 on the MOR event-time-ordering delete path
+   * (HoodieIndexUtils#mergeForPartitionUpdatesAndDeletionsIfNeeded): deletes for the same record key in
+   * different partitions must be deduplicated and merged per (partitionPath, recordKey), and reading
+   * another partition's file group for an unrelated delete must not delete a same-key record there.
+   */
+  @Test
+  def testPartitionedRecordLevelIndexMorEventTimeDeletesAcrossPartitions(): Unit = {
+    val options = Map(
+      HoodieWriteConfig.TBL_NAME.key -> "hoodie_test",
+      DataSourceWriteOptions.TABLE_TYPE.key -> HoodieTableType.MERGE_ON_READ.name(),
+      RECORDKEY_FIELD.key -> "id",
+      PARTITIONPATH_FIELD.key -> "dt",
+      HoodieTableConfig.ORDERING_FIELDS.key -> "ts",
+      HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key() -> "false",
+      HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key() -> "true",
+      HoodieCompactionConfig.INLINE_COMPACT.key() -> "false",
+      HoodieIndexConfig.INDEX_TYPE.key() -> RECORD_LEVEL_INDEX.name())
+
+    val initialDf = spark.createDataFrame(Seq(
+      ("1", "a1", 100L, "p1", false),
+      ("1", "a2", 200L, "p2", false),
+      ("2", "b2", 200L, "p2", false),
+      ("3", "c1", 100L, "p1", false),
+      ("3", "c2", 200L, "p2", false)
+    )).toDF("id", "val", "ts", "dt", "_hoodie_is_deleted")
+    initialDf.write.format("hudi")
+      .options(options)
+      .option(DataSourceWriteOptions.OPERATION.key(), INSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+
+    // In one batch:
+    // - key "1": higher ts in p1 (must delete) and lower ts in p2 (must keep existing record).
+    // - key "3": higher ts in both p1 and p2 (both partitions must be deleted; catches record-key-only distinctWithKey).
+    val deleteBothPartitionsDf = spark.createDataFrame(Seq(
+      ("1", "", 300L, "p1", true),
+      ("1", "", 50L, "p2", true),
+      ("3", "", 300L, "p1", true),
+      ("3", "", 300L, "p2", true)
+    )).toDF("id", "val", "ts", "dt", "_hoodie_is_deleted")
+    deleteBothPartitionsDf.write.format("hudi")
+      .options(options)
+      .option(DataSourceWriteOptions.OPERATION.key(), UPSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Append)
+      .save(basePath)
+
+    def readRows(): Seq[(String, String, Long, String)] = {
+      spark.read.format("hudi").load(basePath)
+        .select("id", "val", "ts", "dt")
+        .collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3)))
+        .sortBy(r => (r._4, r._1))
+        .toSeq
+    }
+
+    assertEquals(Seq(
+      ("1", "a2", 200L, "p2"),
+      ("2", "b2", 200L, "p2")
+    ), readRows())
+
+    // Re-insert key "1" in p1, then delete key "1" in p1 and key "2" in p2 in one batch.
+    // Reading p2's file group for key "2" also loads ("1", "p2"), which must NOT be matched by p1's delete of key "1".
+    val reinsertDf = spark.createDataFrame(Seq(
+      ("1", "a1_v2", 400L, "p1", false)
+    )).toDF("id", "val", "ts", "dt", "_hoodie_is_deleted")
+    reinsertDf.write.format("hudi")
+      .options(options)
+      .option(DataSourceWriteOptions.OPERATION.key(), UPSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Append)
+      .save(basePath)
+
+    val crossPartitionDeleteDf = spark.createDataFrame(Seq(
+      ("1", "", 500L, "p1", true),
+      ("2", "", 500L, "p2", true)
+    )).toDF("id", "val", "ts", "dt", "_hoodie_is_deleted")
+    crossPartitionDeleteDf.write.format("hudi")
+      .options(options)
+      .option(DataSourceWriteOptions.OPERATION.key(), UPSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Append)
+      .save(basePath)
+
+    assertEquals(Seq(("1", "a2", 200L, "p2")), readRows())
+    val writeConfig = getWriteConfig(options)
+    val metadata = metadataWriter(writeConfig).getTableMetadata
+    assertEquals(Set.empty[String], readRecordIndex(metadata, util.Arrays.asList("1", "3"), HOption.of("p1")).keySet)
+    assertEquals(Set("1"), readRecordIndex(metadata, util.Arrays.asList("1", "2", "3"), HOption.of("p2")).keySet)
+  }
+
   private def replaceOneBaseFileWithEmpty(partitionPaths: Seq[String]): String = {
     val candidateBaseFile = partitionPaths.view.flatMap { partition =>
       storage.listDirectEntries(new StoragePath(basePath, partition)).asScala
