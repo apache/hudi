@@ -34,6 +34,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -194,6 +195,31 @@ public class TestWriteProfiles {
         new Path(tempDir.getAbsolutePath()), new Configuration(), metadataList,
         HoodieTableType.MERGE_ON_READ, false, partition -> true, listThreshold, 2);
     assertNull(batchFiles);
+  }
+
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testListingThresholdCountsValidFilesAcrossCommits(HoodieTableType type) throws IOException {
+    createFiles("p/a_1-0-1_001.parquet", "p/b_1-0-1_002.parquet");
+    HoodieWriteStat invalid = stat("p", "z", "z_1-0-1_002.parquet");
+    invalid.setFileSizeInBytes(0);
+    List<HoodieCommitMetadata> commits = Arrays.asList(
+        commit(stat("p", "a", "a_1-0-1_001.parquet")),
+        commit(stat("p", "b", "b_1-0-1_002.parquet"), stat("p", "z", "z_1-0-1_002.parquet"), invalid));
+    Path base = new Path(tempDir.getAbsolutePath());
+    Configuration conf = new Configuration();
+    HoodieStorage storage = Mockito.spy(
+        HoodieStorageUtils.getStorage(base.toString(), HadoopFSUtils.getStorageConf(conf)));
+    try (MockedStatic<HoodieStorageUtils> factory = mockStatic(HoodieStorageUtils.class)) {
+      factory.when(() -> HoodieStorageUtils.getStorage(anyString(), any())).thenReturn(storage);
+      for (int threshold : new int[] {2, 3}) {
+        assertEquals(Arrays.asList("p/a_1-0-1_001.parquet", "p/b_1-0-1_002.parquet"),
+            relativePaths(WriteProfiles.getFilesFromMetadata(base, conf, commits, type, false, p -> true, threshold, 1)));
+      }
+      // Threshold two lists once. Threshold three stats the two valid files individually.
+      verify(storage).listDirectEntries(any(StoragePath.class), any(StoragePathFilter.class));
+      verify(storage, times(2)).getPathInfo(any(StoragePath.class));
+    }
   }
 
   @Test

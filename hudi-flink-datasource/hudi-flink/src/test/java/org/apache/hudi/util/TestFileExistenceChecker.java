@@ -36,14 +36,12 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -63,7 +61,7 @@ public class TestFileExistenceChecker {
 
   @Test
   void testRequiresPositiveParallelism() {
-    assertThrows(IllegalArgumentException.class, () -> new FileExistenceChecker(storage(), new LinkedHashMap<>(), 0));
+    assertThrows(IllegalArgumentException.class, () -> new FileExistenceChecker(storage(), tempDir.getAbsolutePath(), new LinkedHashMap<>(), 0));
   }
 
   @ParameterizedTest
@@ -75,11 +73,11 @@ public class TestFileExistenceChecker {
     assertTrue(new File(directory.toUri()).mkdir());
     createFile("par 1/unrelated.parquet");
     HoodieStorage storage = Mockito.spy(storage());
-    Map<StoragePath, Supplier<Set<String>>> plan = new LinkedHashMap<>();
+    Map<StoragePath, List<String>> plan = new LinkedHashMap<>();
     if (listDirectory) {
-      plan.put(present.getParent(), () -> new HashSet<>(Arrays.asList("data.parquet", "missing.parquet", "dir.parquet")));
+      plan.put(present.getParent(), Arrays.asList("data.parquet", "missing.parquet", "dir.parquet"));
     }
-    try (FileExistenceChecker checker = new FileExistenceChecker(storage, plan, 2)) {
+    try (FileExistenceChecker checker = new FileExistenceChecker(storage, tempDir.getAbsolutePath(), plan, 2)) {
       assertTrue(checker.exists(present));
       assertFalse(checker.exists(missing));
       assertFalse(checker.exists(directory));
@@ -94,9 +92,9 @@ public class TestFileExistenceChecker {
 
   @Test
   void testMissingDirectoryIsListedOnlyOnce() {
-    Map<StoragePath, Supplier<Set<String>>> plan = new LinkedHashMap<>();
-    plan.put(path("gone"), () -> new HashSet<>(Arrays.asList("f1", "f2")));
-    try (FileExistenceChecker checker = new FileExistenceChecker(storage(), plan, 1)) {
+    Map<StoragePath, List<String>> plan = new LinkedHashMap<>();
+    plan.put(path("gone"), Arrays.asList("f1", "f2"));
+    try (FileExistenceChecker checker = new FileExistenceChecker(storage(), tempDir.getAbsolutePath(), plan, 1)) {
       assertFalse(checker.exists(path("gone/f1")));
       assertFalse(checker.exists(path("gone/f2")));
       assertEquals(1, checker.getDirectoryListings());
@@ -106,10 +104,10 @@ public class TestFileExistenceChecker {
   @Test
   void testSparseMissDoesNotStartLaterListings() throws IOException {
     HoodieStorage storage = Mockito.spy(storage());
-    Map<StoragePath, Supplier<Set<String>>> plan = new LinkedHashMap<>();
-    plan.put(path("dense1"), () -> Collections.singleton("f1"));
-    plan.put(path("dense2"), () -> Collections.singleton("f2"));
-    try (FileExistenceChecker checker = new FileExistenceChecker(storage, plan, 2)) {
+    Map<StoragePath, List<String>> plan = new LinkedHashMap<>();
+    plan.put(path("dense1"), Collections.singletonList("f1"));
+    plan.put(path("dense2"), Collections.singletonList("f2"));
+    try (FileExistenceChecker checker = new FileExistenceChecker(storage, tempDir.getAbsolutePath(), plan, 2)) {
       assertFalse(checker.exists(path("sparse/missing")));
       verify(storage, never()).listDirectEntries(any(StoragePath.class), any(StoragePathFilter.class));
     }
@@ -122,10 +120,10 @@ public class TestFileExistenceChecker {
     HoodieStorage storage = Mockito.spy(storage());
     doThrow(new IOException("Access denied")).when(storage)
         .listDirectEntries(eq(failing.getParent()), any(StoragePathFilter.class));
-    Map<StoragePath, Supplier<Set<String>>> plan = new LinkedHashMap<>();
-    plan.put(first.getParent(), () -> new HashSet<>(Arrays.asList("present", "missing")));
-    plan.put(failing.getParent(), () -> Collections.singleton("failing"));
-    try (FileExistenceChecker checker = new FileExistenceChecker(storage, plan, 2)) {
+    Map<StoragePath, List<String>> plan = new LinkedHashMap<>();
+    plan.put(first.getParent(), Arrays.asList("present", "missing"));
+    plan.put(failing.getParent(), Collections.singletonList("failing"));
+    try (FileExistenceChecker checker = new FileExistenceChecker(storage, tempDir.getAbsolutePath(), plan, 2)) {
       assertTrue(checker.exists(first));
       assertFalse(checker.exists(path("a/missing")));
       assertThrows(HoodieException.class, () -> checker.exists(failing));
@@ -149,11 +147,11 @@ public class TestFileExistenceChecker {
         inFlight.decrementAndGet();
       }
     }).when(storage).listDirectEntries(any(StoragePath.class), any(StoragePathFilter.class));
-    Map<StoragePath, Supplier<Set<String>>> plan = new LinkedHashMap<>();
+    Map<StoragePath, List<String>> plan = new LinkedHashMap<>();
     for (int i = 0; i < 12; i++) {
-      plan.put(createFile("p" + i + "/f").getParent(), () -> Collections.singleton("f"));
+      plan.put(createFile("p" + i + "/f").getParent(), Collections.singletonList("f"));
     }
-    try (FileExistenceChecker checker = new FileExistenceChecker(storage, plan, parallelism)) {
+    try (FileExistenceChecker checker = new FileExistenceChecker(storage, tempDir.getAbsolutePath(), plan, parallelism)) {
       for (int i = 0; i < 12; i++) {
         assertTrue(checker.exists(path("p" + i + "/f")));
       }

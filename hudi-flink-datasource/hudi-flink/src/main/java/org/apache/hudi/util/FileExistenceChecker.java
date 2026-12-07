@@ -18,6 +18,7 @@
 
 package org.apache.hudi.util;
 
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.util.CustomizedThreadFactory;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.exception.HoodieException;
@@ -31,6 +32,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -38,12 +40,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
 
 /** Per-discovery lookup used by the newest-first file resolver. */
 public class FileExistenceChecker implements AutoCloseable {
   private final HoodieStorage storage;
-  private final Map<StoragePath, Supplier<Set<String>>> pending;
+  private final String basePath;
+  private final Map<StoragePath, List<String>> pending;
   private final Map<StoragePath, Future<Set<String>>> prefetched = new HashMap<>();
   private final Map<StoragePath, Set<String>> listed = new HashMap<>();
   private final Set<StoragePath> missingFiles = new HashSet<>();
@@ -57,9 +59,10 @@ public class FileExistenceChecker implements AutoCloseable {
    * parallelism - 1 workers prefetch subsequent directories. Sparse files are checked only on demand.
    */
   public FileExistenceChecker(
-      HoodieStorage storage, Map<StoragePath, Supplier<Set<String>>> directories, int parallelism) {
+      HoodieStorage storage, String basePath, Map<StoragePath, List<String>> directories, int parallelism) {
     ValidationUtils.checkArgument(parallelism > 0, "File existence check parallelism must be positive");
     this.storage = storage;
+    this.basePath = basePath;
     this.pending = directories;
     this.lookahead = Math.min(parallelism - 1, Math.max(0, directories.size() - 1));
     this.executor = lookahead == 0 ? null : Executors.newFixedThreadPool(
@@ -71,8 +74,8 @@ public class FileExistenceChecker implements AutoCloseable {
     Set<String> matches = listed.get(dir);
     if (matches == null) {
       Future<Set<String>> future = prefetched.remove(dir);
-      Supplier<Set<String>> names = pending.remove(dir);
-      if (future == null && names == null) {
+      List<String> candidates = pending.remove(dir);
+      if (future == null && candidates == null) {
         if (missingFiles.contains(path)) {
           return false;
         }
@@ -91,24 +94,28 @@ public class FileExistenceChecker implements AutoCloseable {
       }
       prefetch();
       // Observe a prefetched error only when the resolver reaches this directory.
-      matches = future == null ? list(dir, names.get()) : await(future);
+      matches = future == null ? list(dir, candidates) : await(future);
       listed.put(dir, matches);
     }
     return matches.contains(path.getName());
   }
 
   private void prefetch() {
-    Iterator<Map.Entry<StoragePath, Supplier<Set<String>>>> iter = pending.entrySet().iterator();
+    Iterator<Map.Entry<StoragePath, List<String>>> iter = pending.entrySet().iterator();
     while (prefetched.size() < lookahead && iter.hasNext()) {
-      Map.Entry<StoragePath, Supplier<Set<String>>> entry = iter.next();
+      Map.Entry<StoragePath, List<String>> entry = iter.next();
       StoragePath dir = entry.getKey();
-      Supplier<Set<String>> names = entry.getValue();
+      List<String> candidates = entry.getValue();
       iter.remove();
-      prefetched.put(dir, executor.submit(() -> list(dir, names.get())));
+      prefetched.put(dir, executor.submit(() -> list(dir, candidates)));
     }
   }
 
-  private Set<String> list(StoragePath dir, Set<String> names) {
+  private Set<String> list(StoragePath dir, List<String> candidates) {
+    Set<String> names = new HashSet<>();
+    for (String path : candidates) {
+      names.add(FSUtils.constructAbsolutePath(basePath, path).getName());
+    }
     directoryListings.incrementAndGet();
     Set<String> existing = new HashSet<>();
     try {
