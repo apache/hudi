@@ -254,6 +254,14 @@ public class TestHoodieContinuousSplitEnumerator {
 
   @Test
   public void testCopyReaderRegistryOnlyWhenWorkIsAvailable() {
+    splitProvider = new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(3));
+    HoodieSourceSplit split0 = createTestSplit(0, "file0");
+    splitProvider.onDiscoveredSplits(Arrays.asList(split0, split1, split2));
+    for (int reader = 0; reader < 3; reader++) {
+      assertTrue(splitProvider.getNext(reader, null).isPresent());
+    }
+    assertEquals(0, splitProvider.pendingSplitCount());
+
     List<Runnable> coordinatorCallbacks = new ArrayList<>();
     context = Mockito.spy(new MockSplitEnumeratorContext() {
       @Override
@@ -277,14 +285,14 @@ public class TestHoodieContinuousSplitEnumerator {
     context.registerReader(new ReaderInfo(0, "replacement"));
     enumerator.addReader(0);
     context.unregisterReader(1);
-    splitProvider.onDiscoveredSplits(Collections.singletonList(split1));
+    splitProvider.onDiscoveredSplits(Collections.singletonList(split0));
     assertEquals(1, coordinatorCallbacks.size());
     coordinatorCallbacks.get(0).run();
 
     Mockito.verify(context).registeredReaders();
     assertTrue(context.getAssignedSplits().isEmpty());
     enumerator.handleSplitRequest(0, "replacement");
-    assertEquals(Collections.singletonMap(0, Collections.singletonList(split1)), context.getAssignedSplits());
+    assertEquals(Collections.singletonMap(0, Collections.singletonList(split0)), context.getAssignedSplits());
     assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
   }
 
