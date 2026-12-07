@@ -89,7 +89,8 @@ public class SecondaryIndexStreamingTracker {
       }).orElse(Collections.emptyMap());
 
       // fetch primary key -> secondary index for latest file slice including inflight.
-      FileSlice latestIncludingInflight = fileSliceOpt.orElse(new FileSlice(new HoodieFileGroupId(partitionPath, fileId), instantTime));
+      // a copy, the previous file slice is read again without the new log files for the next index
+      FileSlice latestIncludingInflight = fileSliceOpt.map(FileSlice::new).orElse(new FileSlice(new HoodieFileGroupId(partitionPath, fileId), instantTime));
       // Add all the new log files to the file slice
       newLogFiles.stream().forEach(logFile -> latestIncludingInflight.addLogFile(new HoodieLogFile(new StoragePath(config.getBasePath(), logFile))));
       Map<String, String> recordKeyToSecondaryKeyForCurrentFileSlice;
