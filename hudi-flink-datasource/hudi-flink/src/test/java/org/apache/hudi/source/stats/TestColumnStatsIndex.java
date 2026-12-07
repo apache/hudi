@@ -47,7 +47,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.CoreMatchers.is;
@@ -235,6 +237,73 @@ public class TestColumnStatsIndex {
       assertEquals(Collections.singleton(oldFile), index.computeCandidateFiles(
           ColumnStatsProbe.newInstance(Arrays.asList(nonMatchingAgeFilter, nameFilter)), new ArrayList<>(allFiles), Collections.emptyList()));
     }
+  }
+
+  @Test
+  void testCandidateFilesWithStringWithoutColumnStats() throws Exception {
+    final String path = tempFile.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    conf.set(FlinkOptions.TABLE_TYPE, "COPY_ON_WRITE");
+    conf.set(FlinkOptions.METADATA_ENABLED, true);
+    conf.set(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true);
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), "false");
+    conf.setString(HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key(), "name");
+
+    // Parquet writes no statistics for a chunk whose min and max reach 4 KB together
+    TestData.writeData(Arrays.asList(
+        TestData.insertRow(StringData.fromString("id1"), StringData.fromString("alice"), 25,
+            TimestampData.fromEpochMillis(1), StringData.fromString("par1")),
+        TestData.insertRow(StringData.fromString("id2"), StringData.fromString(String.join("", Collections.nCopies(4096, "b"))), 30,
+            TimestampData.fromEpochMillis(2), StringData.fromString("par1")),
+        TestData.insertRow(StringData.fromString("id3"), StringData.fromString("carol"), 35,
+            TimestampData.fromEpochMillis(3), StringData.fromString("par2"))), conf);
+
+    try (FileStatsIndex index = new FileStatsIndex(path, TestConfigurations.ROW_TYPE, conf, StreamerUtil.createMetaClient(conf))) {
+      List<RowData> stats = index.readColumnStatsIndexByColumns(new String[] {"name"}, Collections.emptyList());
+      assertEquals(2, stats.size());
+      // The file in par1 holds no statistics for name: no min / max
+      Map<Boolean, String> fileByHasStats = stats.stream().collect(Collectors.toMap(
+          row -> !row.isNullAt(ColumnStatsSchemas.ORD_MIN_VAL), row -> row.getString(ColumnStatsSchemas.ORD_FILE_NAME).toString()));
+      assertEquals(2, fileByHasStats.size());
+
+      CallExpression nameFilter = CallExpression.permanent(
+          BuiltInFunctionDefinitions.EQUALS,
+          Arrays.asList(new FieldReferenceExpression("name", DataTypes.STRING(), 0, 1), new ValueLiteralExpression("alice")),
+          DataTypes.BOOLEAN());
+      // The file without statistics is kept, the bounds of the file in par2 prune it
+      assertEquals(Collections.singleton(fileByHasStats.get(false)), index.computeCandidateFiles(
+          ColumnStatsProbe.newInstance(Collections.singletonList(nameFilter)), new ArrayList<>(fileByHasStats.values()), Collections.emptyList()));
+    }
+  }
+
+  /**
+   * Writers stored column stats without min / max but with the real null count for column chunks Parquet gives no
+   * min / max for, for ex INT96 or legacy binary statistics. Such a record is read as no statistics, rather than as
+   * a file whose every value is null.
+   */
+  @Test
+  void testCandidateFilesWithNullBoundsForNonNullValues() {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    List<RowData> stats = Arrays.asList(
+        statsRow("bounded.parquet", GenericRowData.of(23), GenericRowData.of(25), 0L, 2L),
+        statsRow("null-bounds.parquet", null, null, 0L, 2L),
+        statsRow("some-null.parquet", null, null, 1L, 2L),
+        statsRow("all-null.parquet", null, null, 2L, 2L));
+    CallExpression ageFilter = CallExpression.permanent(
+        BuiltInFunctionDefinitions.EQUALS,
+        Arrays.asList(new FieldReferenceExpression("age", DataTypes.INT(), 2, 2), new ValueLiteralExpression(30)),
+        DataTypes.BOOLEAN());
+    try (FileStatsIndex index = new FileStatsIndex(tempFile.getAbsolutePath(), TestConfigurations.ROW_TYPE, conf, null)) {
+      List<String> files = stats.stream().map(row -> row.getString(0).toString()).collect(Collectors.toList());
+      // The bounded file and the one whose every value is null are pruned
+      assertEquals(new HashSet<>(Arrays.asList("null-bounds.parquet", "some-null.parquet")),
+          index.candidatesInMetadataTable(ColumnStatsProbe.newInstance(Collections.singletonList(ageFilter)), stats, files));
+    }
+  }
+
+  private static RowData statsRow(String fileName, RowData min, RowData max, long nullCount, long valueCount) {
+    return GenericRowData.of(StringData.fromString(fileName), min, max, nullCount, valueCount, StringData.fromString("age"));
   }
 
   @Test

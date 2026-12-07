@@ -41,7 +41,7 @@ import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.getValidIndexedColumns
-import org.apache.hudi.metadata.stats.{SparkValueMetadataUtils, ValueMetadata, ValueType}
+import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata, ValueType}
 import org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata
 import org.apache.hudi.util.JFunction
 
@@ -287,9 +287,11 @@ class ColumnStatsIndexSupport(spark: SparkSession,
     val transposedRows: HoodieData[Row] = colStatsRecords
       //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
       // Statistics a file holds under a name that then belonged to another column are left out, so the file
-      // has none for the query's column, the same as a file written before the column existed
+      // has none for the query's column, the same as a file written before the column existed. So are statistics
+      // without min / max for non-null values: those values are unknown
       .filter(JFunction.toJavaSerializableFunction(r => sortedTargetColumnsSet.contains(r.getColumnName)
-        && statsValidFromInstants.get(r.getColumnName).forall(isWrittenSince(r.getFileName, _))))
+        && statsValidFromInstants.get(r.getColumnName).forall(isWrittenSince(r.getFileName, _))
+        && !HoodieColumnRangeMetadata.hasUnknownValues(r)))
       .mapToPair(JFunction.toJavaSerializableFunctionPairOut(r => {
         if (r.getMinValue == null && r.getMaxValue == null) {
           // Corresponding row could be null in either of the 2 cases

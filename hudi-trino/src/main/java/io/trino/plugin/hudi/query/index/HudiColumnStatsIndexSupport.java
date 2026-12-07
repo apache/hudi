@@ -41,6 +41,7 @@ import org.apache.hudi.metadata.ColumnStatsIndexPrefixRawKey;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.common.util.Lazy;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -251,7 +252,9 @@ public class HudiColumnStatsIndexSupport
 
     static Domain getDomainFromColumnStats(String colName, Type type, HoodieMetadataColumnStats statistics)
     {
-        if (statistics == null) {
+        // A null null count, or no min / max for non-null values, marks a column the file holds no statistics for
+        if (statistics == null || statistics.getNullCount() == null || statistics.getValueCount() == null
+                || HoodieColumnRangeMetadata.hasUnknownValues(statistics)) {
             return Domain.all(type);
         }
         boolean hasNullValue = statistics.getNullCount() != 0L;

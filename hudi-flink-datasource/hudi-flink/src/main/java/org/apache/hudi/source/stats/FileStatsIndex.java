@@ -33,6 +33,7 @@ import org.apache.hudi.metadata.ColumnStatsIndexPrefixRawKey;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.util.AvroToRowDataConverters;
 import org.apache.hudi.util.DataTypeUtils;
@@ -272,6 +273,8 @@ public class FileStatsIndex implements ColumnStatsIndex {
     final Map<LogicalType, AvroToRowDataConverters.AvroToRowDataConverter> converters = new ConcurrentHashMap<>();
     Map<StringData, List<RowData>> fileNameToRows = colStats.stream().parallel()
         .filter(row -> sortedTargetColumns.contains(row.getString(ORD_COL_NAME).toString()))
+        // Statistics without min / max for non-null values are left out, so the file has none for the column
+        .filter(row -> !hasUnknownValues(row))
         .map(row -> {
           if (row.isNullAt(ORD_MIN_VAL) && row.isNullAt(ORD_MAX_VAL)) {
             // Corresponding row could be null in either of the 2 cases
@@ -286,6 +289,14 @@ public class FileStatsIndex implements ColumnStatsIndex {
         }).collect(Collectors.groupingBy(rowData -> rowData.getString(ORD_FILE_NAME)));
 
     return Pair.of(foldRowsByFiles(sortedTargetColumns, fileNameToRows), sortedTargetColumns.toArray(new String[0]));
+  }
+
+  /**
+   * Whether the statistics hold no min / max for non-null values, see {@link HoodieColumnRangeMetadata#hasUnknownValues}.
+   */
+  private static boolean hasUnknownValues(RowData row) {
+    return row.isNullAt(ORD_MIN_VAL) && row.isNullAt(ORD_MAX_VAL) && !row.isNullAt(ORD_NULL_CNT) && !row.isNullAt(ORD_VAL_CNT)
+        && HoodieColumnRangeMetadata.hasUnknownValues(row.getLong(ORD_NULL_CNT), row.getLong(ORD_VAL_CNT));
   }
 
   private static List<RowData> foldRowsByFiles(
