@@ -20,6 +20,9 @@
 package org.apache.hudi.metadata.stats;
 
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
+import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 
@@ -146,6 +149,40 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
    */
   public static boolean hasUnknownValues(@Nullable Long nullCount, @Nullable Long valueCount) {
     return nullCount != null && valueCount != null && nullCount >= 0 && nullCount < valueCount;
+  }
+
+  /**
+   * Whether readers can use the column stats and partition stats of every column of a table at the given version.
+   * Writers below table version 10 stored statistics that look valid but are not for FLOAT / DOUBLE column chunks
+   * holding NaN (min = max = 0.0) and for chunks Parquet writes no statistics for, for example a string of 4 KB (every
+   * value null). Below version 10, readers thus ignore the statistics of the columns of the types
+   * {@link #isTypeWithUnreliableStats} names. Upgrading a table to version 10 rebuilds the indexes.
+   */
+  public static boolean hasReliableStatsOfAllTypes(HoodieTableVersion tableVersion) {
+    return tableVersion.greaterThanOrEquals(HoodieTableVersion.TEN);
+  }
+
+  /**
+   * Whether writers below table version 10 can have stored wrong statistics for the column, of the given type: FLOAT,
+   * DOUBLE, and the string and binary types other than DECIMAL. The meta columns are not: their values, such as
+   * commit times, record keys and partition paths, are neither NaN nor of 4 KB.
+   */
+  public static boolean isTypeWithUnreliableStats(String columnName, HoodieSchema schema) {
+    if (HoodieRecord.HOODIE_META_COLUMNS.contains(columnName)) {
+      return false;
+    }
+    switch (schema.getNonNullType().getType()) {
+      case FLOAT:
+      case DOUBLE:
+      case STRING:
+      case BYTES:
+      case FIXED:
+      case ENUM:
+      case UUID:
+        return true;
+      default:
+        return false;
+    }
   }
 
   @SuppressWarnings("rawtype")

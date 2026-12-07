@@ -37,6 +37,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -222,6 +223,19 @@ class TestTenToNineDowngradeHandler {
       assertEquals(fractionalSeconds ? "false" : null, new TenToNineDowngradeHandler().downgrade(writeConfig, context, "001", helper)
           .propertiesToUpdate().get(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS));
     }
+  }
+
+  @Test
+  void downgradeDropsColumnStatsAndPartitionStats(@TempDir Path basePath) throws Exception {
+    // Version 10 writers store a null null count for a column a file holds no statistics for, which version 9
+    // writers fail on, whatever the indexed columns
+    HoodieTableMetaClient metaClient = TestNineToTenUpgradeHandler.tableWithColumnStatsAndPartitionStats(
+        basePath, HoodieTableVersion.TEN, Arrays.asList("id", "l"));
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath.toString()).build();
+    new TenToNineDowngradeHandler().downgrade(writeConfig, new HoodieLocalEngineContext(metaClient.getStorageConf()), "002",
+        TestNineToTenUpgradeHandler.helperFor(metaClient));
+
+    TestNineToTenUpgradeHandler.assertColumnStatsAndPartitionStats(false, metaClient);
   }
 
   @Test
