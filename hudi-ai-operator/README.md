@@ -67,6 +67,13 @@ what is on storage — table type, index type, partitioning — and hands the me
 `hudi-architect` (in `hudi-ai-operator/skills/hudi-architect`) for an Architecture Decision
 Record. If the job is failing rather than slow, that is `hudi-rca`.
 
+## Chat over hudi-cli (prototype)
+
+[`agent/`](agent/README.md) is a different kind of thing from the Skills above: a small server with a
+chat page, where an agent answers questions about a table by running `hudi-cli` commands. It is an
+end-to-end sample covering three read-only commit commands, built to learn what the AI CLI proposed
+in RFC-117 will take.
+
 ## Install
 
 Each Skill is a self-contained directory. Copy the one you want:
