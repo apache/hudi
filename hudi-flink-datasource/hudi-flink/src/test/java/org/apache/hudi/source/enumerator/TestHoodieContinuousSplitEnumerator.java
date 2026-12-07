@@ -253,6 +253,60 @@ public class TestHoodieContinuousSplitEnumerator {
   }
 
   @Test
+  public void testSkewedRequestsOnlyPollTheRequestingReader() {
+    splitProvider = Mockito.spy(new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(3)));
+    context = Mockito.spy(context);
+    for (int reader = 0; reader < 3; reader++) {
+      context.registerReader(new ReaderInfo(reader, "localhost"));
+    }
+    splitProvider.onDiscoveredSplits(Collections.singletonList(split2));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    enumerator.handleSplitRequest(0, "localhost");
+    Mockito.clearInvocations(splitProvider);
+    enumerator.handleSourceEvent(1,
+        new SplitRequestEvent(Collections.emptyList(), Collections.emptyList(), "localhost"));
+    Mockito.verify(splitProvider, Mockito.never()).getNext(0, "localhost");
+    Mockito.verify(splitProvider).getNext(1, "localhost");
+    Mockito.verify(context, Mockito.never()).registeredReaders();
+
+    enumerator.handleSplitRequest(2, "localhost");
+    assertEquals(Collections.singletonMap(2, Collections.singletonList(split2)), context.getAssignedSplits());
+  }
+
+  @Test
+  public void testSplitDiscoveredWhileSubscribing() {
+    splitProvider = Mockito.spy(splitProvider);
+    Mockito.doAnswer(invocation -> {
+      splitProvider.onDiscoveredSplits(Collections.singletonList(split1));
+      return invocation.callRealMethod();
+    }).when(splitProvider).isAvailable();
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    enumerator.handleSplitRequest(0, "localhost");
+    assertEquals(Collections.singletonMap(0, Collections.singletonList(split1)), context.getAssignedSplits());
+  }
+
+  @Test
+  public void testUnregisteredRequesterLeavesSplitForReplacement() {
+    splitProvider.onDiscoveredSplits(Collections.singletonList(split1));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    enumerator.handleSplitRequest(0, "old-host");
+    assertTrue(context.getAssignedSplits().isEmpty());
+    assertEquals(1, splitProvider.pendingSplitCount());
+
+    context.registerReader(new ReaderInfo(0, "replacement"));
+    enumerator.addReader(0);
+    enumerator.handleSplitRequest(0, "replacement");
+    assertEquals(Collections.singletonMap(0, Collections.singletonList(split1)), context.getAssignedSplits());
+  }
+
+  @Test
   public void testCopyReaderRegistryOnlyWhenWorkIsAvailable() {
     splitProvider = new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(3));
     HoodieSourceSplit split0 = createTestSplit(0, "file0");
