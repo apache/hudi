@@ -117,8 +117,16 @@ query = (source.writeStream
     .start())
 ```
 
-The limit applies to Copy-on-Write and Merge-on-Read tables with both streaming
-offset versions. It counts completed writes from active and archived timelines.
+You can also set `hoodie.datasource.read.streaming.max.commits.per.trigger` or
+`spark.hoodie.datasource.read.streaming.max.commits.per.trigger` in Spark SQLConf.
+An explicit reader option takes precedence. Restart the stream to pick up a new limit.
+
+The limit applies to Copy-on-Write and Merge-on-Read tables with either Hudi
+streaming offset version. Spark uses V1 when the table version is below 8 and
+V2 for version 8 or later. If you set `hoodie.datasource.read.streaming.table.version`,
+Spark uses that value to select the offset version.
+
+The source counts completed writes from active and archived timelines.
 Clean and rollback actions do not consume the limit. With
 `hoodie.datasource.read.incr.skip_compact=true`, MOR compactions are excluded before
 counting. Clustering remains included, matching Spark incremental read support.
@@ -134,19 +142,27 @@ A commit can contain arbitrarily many rows or bytes, so this is not a memory,
 row-count, or file-size bound. When offsets use completion time, commits sharing
 the same completion timestamp cannot be split and may exceed the configured
 count. Snapshot fallback and recovery reads are not divided into capped reads.
-Retain timeline history and data files long enough for consumers to catch up;
-this option does not restore cleaned files.
 
-### Resuming a Spark V1 checkpoint after upgrading
+A capped stream can fall behind while new commits arrive. Size the writer's
+active timeline (`hoodie.keep.min.commits` and `hoodie.keep.max.commits`) for
+the longest expected consumer lag. Retain data files for the same period. For
+the default cleaner policy, set `hoodie.clean.commits.retained` to cover the
+number of commits the writer can make during that time. See
+[Cleaning Retention Policies](cleaning.md#cleaning-retention-policies).
+For latest-state streams, `hoodie.datasource.read.streaming.recovery.strategy`
+defaults to `FAIL`. The query stops if it can no longer resume incrementally
+from its checkpoint.
 
-Spark V1 streams in `BLOCK` mode use the last checkpointed instant's requested
-time as the lower bound after upgrading to Hudi 1.3.0. Older readers configured
-with `hoodie.write.table.version` 8 or later used that instant's completion time.
-During the first catch-up after upgrading, the stream may re-emit records it
-previously read from commits requested after the checkpointed instant's
-requested time and at or before its completion time. This can occur with
-asynchronous compaction or concurrent writers, including when the commit cap is
-unset.
+### Resuming a V1 streaming checkpoint after upgrading
+
+When a V1 stream uses `BLOCK` for `hoodie.read.timeline.holes.resolution.policy`,
+Hudi 1.3.0 resumes from the last checkpointed instant's requested time.
+Older readers used that instant's completion time by default. They used its
+requested time only when `hoodie.write.table.version` was explicitly set to 6.
+If the older reader used completion time, the first catch-up after upgrading
+may replay records from commits requested after the checkpointed instant's
+requested time and at or before its completion time. This can happen with
+asynchronous compaction or concurrent writers, even when the commit cap is unset.
 
 ## Flink Streaming Read
 
@@ -191,4 +207,3 @@ Savepoints taken with the legacy source are not compatible with Source V2. Start
 :::
 
 For a full list of Flink streaming read options (rate limiting, commits limit, CDC mode, etc.), see [Using Flink](ingestion_flink.md).
-
