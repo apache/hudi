@@ -74,7 +74,8 @@ public class TestHudiPartitionInfoLoader
                     asyncQueue,
                     partitionQueue,
                     false,
-                    splitIterators);
+                    splitIterators,
+                    () -> false);
 
             assertThat(loader).isNotNull();
         }
@@ -115,7 +116,8 @@ public class TestHudiPartitionInfoLoader
                     asyncQueue,
                     partitionQueue,
                     false,
-                    splitIterators);
+                    splitIterators,
+                    () -> false);
 
             // First process() call - should start processing first partition
             TaskStatus status1 = loader.process();
@@ -128,9 +130,6 @@ public class TestHudiPartitionInfoLoader
                 // Verify that state was saved - splitIterators should have the current iterator
                 assertThat(splitIterators).isNotEmpty();
             }
-
-            // Signal to stop processing new partitions
-            loader.stopRunning();
 
             // Continue processing until finished
             // The loader should be able to resume and complete without deadlock
