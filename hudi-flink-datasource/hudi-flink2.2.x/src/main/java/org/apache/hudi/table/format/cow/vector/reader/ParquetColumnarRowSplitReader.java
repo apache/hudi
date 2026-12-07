@@ -42,8 +42,10 @@ import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.ColumnIOFactory;
 import org.apache.parquet.io.MessageColumnIO;
+import org.apache.parquet.io.PrimitiveColumnIO;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
@@ -53,10 +55,12 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.hudi.table.format.cow.ParquetSplitReaderUtil.createWritableColumnVector;
@@ -79,8 +83,8 @@ public class ParquetColumnarRowSplitReader implements Closeable {
   private final LogicalType[] requestedTypes;
 
   private final MessageType requestedSchema;
-  private final List<ColumnDescriptor> requestedColumns;
-  private final Map<String, List<ColumnDescriptor>> primitiveColumns;
+
+  private final List<List<ColumnDescriptor>> descriptorsByField;
 
   /**
    * {@link ParquetField} tree per top-level requested column, used by
@@ -155,10 +159,12 @@ public class ParquetColumnarRowSplitReader implements Closeable {
 
     this.requestedTypes = Arrays.stream(requestedIndices).mapToObj(i -> selectedTypes[i]).toArray(LogicalType[]::new);
     this.requestedSchema = Types.buildMessage().addFields(readTypes).named("flink-parquet");
-    this.requestedColumns = requestedSchema.getColumns();
-    this.primitiveColumns = indexPrimitiveColumns(requestedColumns);
+    MessageColumnIO messageColumnIO = new ColumnIOFactory().getColumnIO(requestedSchema);
+    List<ColumnDescriptor> requestedColumns = messageColumnIO.getLeaves().stream()
+        .map(PrimitiveColumnIO::getColumnDescriptor)
+        .collect(Collectors.toList());
     this.reader = new ParquetFileReader(
-        conf, footer.getFileMetaData(), path, blocks, requestedSchema.getColumns());
+        conf, footer.getFileMetaData(), path, blocks, requestedColumns);
 
     long totalRowCount = 0;
     for (BlockMetaData block : blocks) {
@@ -169,18 +175,22 @@ public class ParquetColumnarRowSplitReader implements Closeable {
     this.rowsInBatch = 0;
     this.rowsReturned = 0;
 
-    checkSchema();
+    checkSchema(requestedColumns);
 
     // Build the ParquetField tree once per split (the Dremel-style nested reader reuses it across
     // row groups). Only columns with nested logical type get a non-null entry — primitive columns
     // still use Hudi's specialized ColumnReaders.
-    MessageColumnIO messageColumnIO = new ColumnIOFactory().getColumnIO(requestedSchema);
+    this.descriptorsByField = new ArrayList<>(requestedTypes.length);
     List<RowType.RowField> requestedRowFields = new ArrayList<>(requestedTypes.length);
     List<String> requestedFieldNames = new ArrayList<>(requestedTypes.length);
     for (int i = 0; i < requestedTypes.length; i++) {
       String name = requestedSchema.getFieldName(i);
       requestedRowFields.add(new RowType.RowField(name, requestedTypes[i]));
       requestedFieldNames.add(name);
+      ColumnIO child = messageColumnIO.getChild(i);
+      descriptorsByField.add(child instanceof PrimitiveColumnIO
+          ? Collections.singletonList(((PrimitiveColumnIO) child).getColumnDescriptor())
+          : requestedColumns);
     }
     this.requestedFields = ParquetSplitReaderUtil.buildFieldsList(
         requestedRowFields, requestedFieldNames, messageColumnIO);
@@ -240,24 +250,6 @@ public class ParquetColumnarRowSplitReader implements Closeable {
     return types;
   }
 
-  private static Map<String, List<ColumnDescriptor>> indexPrimitiveColumns(List<ColumnDescriptor> columns) {
-    Map<String, List<ColumnDescriptor>> primitives = new HashMap<>();
-    for (ColumnDescriptor column : columns) {
-      String[] path = column.getPath();
-      if (path.length == 1) {
-        primitives.computeIfAbsent(path[0], name -> new ArrayList<>()).add(column);
-      }
-    }
-    return primitives;
-  }
-
-  private List<ColumnDescriptor> descriptorsFor(Type parquetType) {
-    if (parquetType.isPrimitive()) {
-      return primitiveColumns.getOrDefault(parquetType.getName(), requestedColumns);
-    }
-    return requestedColumns;
-  }
-
   private WritableColumnVector[] createWritableVectors() {
     WritableColumnVector[] columns = new WritableColumnVector[requestedTypes.length];
     List<Type> types = requestedSchema.getFields();
@@ -268,7 +260,7 @@ public class ParquetColumnarRowSplitReader implements Closeable {
                 requestedTypes[i],
                 types.get(i),
                 requestedSchema.getName(),
-                descriptorsFor(types.get(i)));
+                descriptorsByField.get(i));
       } catch (IllegalArgumentException e) {
         String fieldName = requestedSchema.getFieldName(i);
         String message = e.getMessage() + " Field name: " + fieldName;
@@ -292,11 +284,10 @@ public class ParquetColumnarRowSplitReader implements Closeable {
     return vectors;
   }
 
-  private void checkSchema() throws IOException, UnsupportedOperationException {
+  private void checkSchema(List<ColumnDescriptor> requestedColumns) throws IOException, UnsupportedOperationException {
     /*
      * Check that the requested schema is supported.
      */
-    List<ColumnDescriptor> requestedColumns = requestedSchema.getColumns();
     for (int i = 0; i < requestedSchema.getFieldCount(); ++i) {
       ColumnDescriptor requestedColumn = requestedColumns.get(i);
       String[] colPath = requestedColumn.getPath();
@@ -390,7 +381,7 @@ public class ParquetColumnarRowSplitReader implements Closeable {
           utcTimestamp,
           requestedTypes[i],
           types.get(i),
-          descriptorsFor(types.get(i)),
+          descriptorsByField.get(i),
           pages,
           requestedFields.get(i));
     }
