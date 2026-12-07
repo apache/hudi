@@ -11,6 +11,7 @@ import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.model.BaseFile;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
@@ -36,9 +37,11 @@ import org.apache.hudi.metadata.index.model.IndexInitializationContext;
 import org.apache.hudi.metadata.index.model.IndexInitializationPlan;
 import org.apache.hudi.metadata.index.model.IndexPartitionAndRecords;
 import org.apache.hudi.metadata.index.model.IndexUpdateContext;
+import org.apache.hudi.metadata.model.FileInfoAndPartition;
 import org.apache.hudi.metadata.model.FileSliceAndPartition;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
@@ -49,6 +52,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
+import static org.apache.hudi.common.table.timeline.HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.getDefaultStorageConf;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_BLOOM_FILTERS;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS;
@@ -61,6 +65,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class TestExpressionIndexer {
@@ -129,6 +134,44 @@ class TestExpressionIndexer {
       assertEquals(1, collected.size());
       assertEquals("p_expr", collected.get(0).getRecordKey());
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  @Test
+  void testInitializeKeepsBootstrapBaseFileOfSkeletonFile() throws IOException {
+    HoodieEngineContext engineContext = new HoodieLocalEngineContext(getDefaultStorageConf());
+    HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
+    HoodieMetadataConfig metadataConfig = mock(HoodieMetadataConfig.class);
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    EngineIndexerSupport engineIndexerSupport = mock(EngineIndexerSupport.class);
+    HoodieSchema tableSchema = mock(HoodieSchema.class);
+
+    when(writeConfig.getMetadataConfig()).thenReturn(metadataConfig);
+    when(metadataConfig.getExpressionIndexFileGroupCount()).thenReturn(1);
+    when(metadataConfig.getExpressionIndexParallelism()).thenReturn(10);
+
+    // A METADATA_ONLY bootstrap skeleton file, with the bootstrap source file attached by the file system view
+    String fileId = UUID.randomUUID().toString();
+    FileSlice fileSlice = new FileSlice("p1", METADATA_BOOTSTRAP_INSTANT_TS, fileId);
+    String skeletonFileName = FSUtils.makeBaseFileName(METADATA_BOOTSTRAP_INSTANT_TS, "1-0-1", fileId, ".parquet");
+    BaseFile bootstrapBaseFile = new BaseFile("file:///tmp/src/p1/source.parquet");
+    fileSlice.setBaseFile(new HoodieBaseFile("file:///tmp/p1/" + skeletonFileName, bootstrapBaseFile));
+    List<FileSliceAndPartition> fileSlices = Collections.singletonList(FileSliceAndPartition.of("p1", fileSlice));
+
+    try (MockedStatic<HoodieTableMetadataUtil> mockedUtil = mockStatic(HoodieTableMetadataUtil.class)) {
+      mockedUtil.when(() -> HoodieTableMetadataUtil.getExpressionIndexPartitionsToInit(any(), any(), any()))
+          .thenReturn(Collections.singleton("expr_idx"));
+      mockedUtil.when(() -> HoodieTableMetadataUtil.getHoodieIndexDefinition("expr_idx", metaClient))
+          .thenReturn(mock(HoodieIndexDefinition.class));
+
+      new ExpressionIndexer(engineContext, writeConfig, metaClient, engineIndexerSupport).buildInitialization(IndexInitializationContext.of(
+          "001", "002", new HashMap<>(), Lazy.lazily(() -> fileSlices), Lazy.lazily(() -> Option.of(tableSchema))));
+    }
+
+    ArgumentCaptor<List<FileInfoAndPartition>> filesToIndex = ArgumentCaptor.forClass(List.class);
+    verify(engineIndexerSupport).generateExpressionIndexRecords(filesToIndex.capture(), any(), any(), anyInt(), any(), any(), any(), any(), any());
+    assertEquals(1, filesToIndex.getValue().size());
+    assertEquals(Option.of(bootstrapBaseFile), filesToIndex.getValue().get(0).bootstrapBaseFile());
   }
 
   @SuppressWarnings("unchecked")
