@@ -27,8 +27,10 @@ import org.apache.hudi.common.model.FileSlice;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static java.util.Collections.emptyIterator;
 
 public class HudiPartitionInfoLoader
         implements ResumableTask
@@ -43,7 +45,7 @@ public class HudiPartitionInfoLoader
     private final boolean useIndex;
     private final Deque<Iterator<ConnectorSplit>> splitIterators;
 
-    private boolean isRunning;
+    private final BooleanSupplier stopped;
 
     /**
      * Creates a new split loader.
@@ -58,6 +60,7 @@ public class HudiPartitionInfoLoader
      * partially processed split iterators. This allows the task to save
      * its state when yielding (e.g., when the asyncQueue is full) and
      * resume processing from the same point.
+     * @param stopped Shared cancellation or failure signal for all workers.
      */
     public HudiPartitionInfoLoader(
             HudiDirectoryLister hudiDirectoryLister,
@@ -66,22 +69,23 @@ public class HudiPartitionInfoLoader
             AsyncQueue<ConnectorSplit> asyncQueue,
             Deque<HiveHudiPartitionInfo> partitionQueue,
             boolean useIndex,
-            Deque<Iterator<ConnectorSplit>> splitIterators)
+            Deque<Iterator<ConnectorSplit>> splitIterators,
+            BooleanSupplier stopped)
     {
         this.hudiDirectoryLister = hudiDirectoryLister;
         this.commitTime = commitTime;
         this.hudiSplitFactory = hudiSplitFactory;
         this.asyncQueue = asyncQueue;
         this.partitionQueue = partitionQueue;
-        this.isRunning = true;
         this.useIndex = useIndex;
         this.splitIterators = splitIterators;
+        this.stopped = stopped;
     }
 
     @Override
     public TaskStatus process()
     {
-        while (isRunning || (!partitionQueue.isEmpty() || !splitIterators.isEmpty())) {
+        while (!stopped.getAsBoolean() && (!partitionQueue.isEmpty() || !splitIterators.isEmpty())) {
             try {
                 ListenableFuture<Void> future = loadSplits();
                 if (!future.isDone()) {
@@ -93,6 +97,7 @@ public class HudiPartitionInfoLoader
             }
         }
 
+        splitIterators.clear();
         return TaskStatus.finished();
     }
 
@@ -107,7 +112,7 @@ public class HudiPartitionInfoLoader
             splits = generateSplitsFromPartition(partition);
         }
 
-        while (splits.hasNext()) {
+        while (!stopped.getAsBoolean() && splits.hasNext()) {
             ConnectorSplit split = splits.next();
             ListenableFuture<Void> future = asyncQueue.offer(split);
             if (!future.isDone()) {
@@ -122,7 +127,13 @@ public class HudiPartitionInfoLoader
 
     private Iterator<ConnectorSplit> generateSplitsFromPartition(HiveHudiPartitionInfo hudiPartitionInfo)
     {
+        if (stopped.getAsBoolean()) {
+            return emptyIterator();
+        }
         List<HivePartitionKey> partitionKeys = hudiPartitionInfo.getHivePartitionKeys();
+        if (stopped.getAsBoolean()) {
+            return emptyIterator();
+        }
         List<FileSlice> partitionFileSlices = hudiDirectoryLister.listStatus(hudiPartitionInfo, useIndex);
         return partitionFileSlices.stream()
                 .flatMap(slice -> hudiSplitFactory.createSplits(partitionKeys, slice, this.commitTime).stream())
@@ -130,8 +141,4 @@ public class HudiPartitionInfoLoader
                 .iterator();
     }
 
-    public void stopRunning()
-    {
-        this.isRunning = false;
-    }
 }
