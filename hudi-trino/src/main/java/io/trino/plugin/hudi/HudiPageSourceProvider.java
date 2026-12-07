@@ -20,6 +20,7 @@ import io.airlift.log.Logger;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.ParquetCorruptionException;
@@ -38,6 +39,8 @@ import io.trino.plugin.hive.HiveColumnProjectionInfo;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hudi.file.HudiBaseFile;
 import io.trino.plugin.hudi.reader.HudiTrinoReaderContext;
+import io.trino.plugin.hudi.reader.HudiVectorizedMorPageSource;
+import io.trino.plugin.hudi.reader.HudiVectorizedMorPageSource.LogRecordMatcher;
 import io.trino.plugin.hudi.util.PrefilledColumnValues;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
@@ -54,14 +57,28 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.IndexedRecord;
+import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieLogFile;
+import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.log.PrefetchedLogFileStorage;
+import org.apache.hudi.common.table.read.BufferedRecord;
+import org.apache.hudi.common.table.read.BufferedRecordMerger;
+import org.apache.hudi.common.table.read.BufferedRecordMergerFactory;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
+import org.apache.hudi.common.util.ConfigUtils;
+import org.apache.hudi.common.util.HoodieRecordUtils;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.io.MessageColumnIO;
@@ -70,6 +87,7 @@ import org.apache.parquet.schema.Type;
 import org.joda.time.DateTimeZone;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -80,13 +98,23 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
+import static com.google.common.base.Throwables.getCausalChain;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
+import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.PARQUET_ROW_INDEX_COLUMN;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.ParquetReaderProvider;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createParquetPageSource;
@@ -95,10 +123,16 @@ import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.getParquetTu
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_BAD_DATA;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_CANNOT_OPEN_SPLIT;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_CURSOR_ERROR;
+import static io.trino.plugin.hudi.HudiSessionProperties.getMorVectorizedReadLogPrefetchMaxSize;
 import static io.trino.plugin.hudi.HudiSessionProperties.getParquetMaxReadBlockRowCount;
 import static io.trino.plugin.hudi.HudiSessionProperties.getParquetMaxReadBlockSize;
 import static io.trino.plugin.hudi.HudiSessionProperties.getParquetSmallFileThreshold;
 import static io.trino.plugin.hudi.HudiSessionProperties.getRecordMergerImpls;
+import static io.trino.plugin.hudi.HudiSessionProperties.isMorVectorizedReadAsyncLoadEnabled;
+import static io.trino.plugin.hudi.HudiSessionProperties.isMorVectorizedReadEarlyBaseOpenEnabled;
+import static io.trino.plugin.hudi.HudiSessionProperties.isMorVectorizedReadEnabled;
+import static io.trino.plugin.hudi.HudiSessionProperties.isMorVectorizedReadLogPrefetchEnabled;
+import static io.trino.plugin.hudi.HudiSessionProperties.isMorVectorizedReadPredicatePushdownEnabled;
 import static io.trino.plugin.hudi.HudiSessionProperties.isParquetIgnoreStatistics;
 import static io.trino.plugin.hudi.HudiSessionProperties.isParquetUseColumnIndex;
 import static io.trino.plugin.hudi.HudiSessionProperties.isParquetVectorizedDecodingEnabled;
@@ -113,20 +147,28 @@ import static io.trino.plugin.hudi.HudiUtil.getLatestTableSchema;
 import static io.trino.plugin.hudi.HudiUtil.prependHudiMetaAndMergeRequiredColumns;
 import static io.trino.plugin.hudi.HudiUtil.resolveMergeModeAndStrategyId;
 import static io.trino.plugin.hudi.HudiUtil.usesNonProjectionCompatibleMerger;
+import static io.trino.plugin.hudi.storage.HudiTrinoStorage.convertToLocation;
 import static io.trino.plugin.hudi.util.ParquetStatisticsDomains.dropIncomparableDomains;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_DEPRECATED_WRITE_CONFIG_KEY;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY;
+import static org.apache.hudi.common.model.HoodieRecord.RECORD_KEY_METADATA_FIELD;
+import static org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer.SKIP_DELETE_BLOCK_CONTENT;
 
 public class HudiPageSourceProvider
         implements ConnectorPageSourceProvider
 {
     private static final Logger log = Logger.get(HudiPageSourceProvider.class);
     private static final int DOMAIN_COMPACTION_THRESHOLD = 1000;
+    private static final Set<String> VECTORIZED_MERGE_PAYLOAD_CLASSES = Set.of(
+            OverwriteWithLatestAvroPayload.class.getName(),
+            DefaultHoodieRecordPayload.class.getName());
 
     private final TrinoFileSystemFactory fileSystemFactory;
+    // Loads log records and opens base files off the split's thread; rejects work when every thread is busy
+    private final ExecutorService splitOpenExecutor;
     private final FileFormatDataSourceStats dataSourceStats;
     private final ParquetReaderOptions options;
     private final DateTimeZone timeZone = DateTimeZone.forID("UTC");
@@ -135,8 +177,10 @@ public class HudiPageSourceProvider
     public HudiPageSourceProvider(
             TrinoFileSystemFactory fileSystemFactory,
             FileFormatDataSourceStats dataSourceStats,
-            ParquetReaderConfig parquetReaderConfig)
+            ParquetReaderConfig parquetReaderConfig,
+            @ForHudiSplitOpen ExecutorService splitOpenExecutor)
     {
+        this.splitOpenExecutor = requireNonNull(splitOpenExecutor, "splitOpenExecutor is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.dataSourceStats = requireNonNull(dataSourceStats, "dataSourceStats is null");
         this.options = requireNonNull(parquetReaderConfig, "parquetReaderConfig is null").toParquetReaderOptions();
@@ -242,8 +286,6 @@ public class HudiPageSourceProvider
             readColumnHandles = appendMissingMergeRequiredColumns(dataSchema, hudiMetaAndDataColumnHandles, metaClient.getTableConfig(), readerProps);
         }
 
-        ConnectorPageSource dataPageSource =
-                createBaseFilePageSource(session, readColumnHandles, hudiSplit, fileSystem, sessionOptions, start, length, dynamicFilter, false);
         // Build native (RFC-103) delta-log parquet page sources on demand, projected on the file-group
         // reader's requiredSchema with predicate pushdown OFF so every log record is read and merged.
         HudiTrinoReaderContext.LogFileParquetPageSourceFactory logPageSourceFactory =
@@ -261,37 +303,388 @@ public class HudiPageSourceProvider
                         timeZone,
                         DynamicFilter.EMPTY,
                         false);
-        HudiTrinoReaderContext readerContext = new HudiTrinoReaderContext(
-                metaClient.getStorageConf(),
-                metaClient.getTableConfig(),
-                dataPageSource,
-                readColumnHandles,
-                prefilledColumnValues,
-                logPageSourceFactory,
-                readerProps);
-
         Schema requestedSchema = constructSchema(dataSchema.toAvroSchema(), readColumnHandles.stream().map(HiveColumnHandle::getName).toList());
         FileSlice fileSlice = convertToFileSlice(hudiSplit, hudiTableHandle.getBasePath());
-        HoodieFileGroupReader<IndexedRecord> fileGroupReader =
-                HoodieFileGroupReader.<IndexedRecord>builder()
-                        .withReaderContext(readerContext)
-                        .withHoodieTableMetaClient(metaClient)
-                        .withBaseFileOption(fileSlice.getBaseFile())
-                        .withLogFiles(fileSlice.getLogFiles())
-                        .withPartitionPath(fileSlice.getPartitionPath())
-                        .withDataSchema(dataSchema)
-                        .withRequestedSchema(HoodieSchema.fromAvroSchema(requestedSchema))
-                        .withLatestCommitTime(hudiTableHandle.getLatestCommitTime())
-                        .withProps(readerProps)
-                        .withShouldUseRecordPosition(false)
-                        .withStart(start)
-                        .withLength(length)
-                        .build();
-        return new HudiPageSource(
-                dataPageSource,
-                fileGroupReader,
-                hiveColumnHandles,
-                prefilledColumnValues);
+        List<HiveColumnHandle> readColumns = readColumnHandles;
+        long splitStart = start;
+        long splitLength = length;
+        Function<BooleanSupplier, ConnectorPageSource> open = closed -> {
+            if (isMorVectorizedReadEnabled(session)) {
+                Optional<ConnectorPageSource> vectorized = createVectorizedMorPageSource(
+                        session, metaClient, hudiTableHandle, hudiSplit, readerProps, dataSchema, requestedSchema, fileSlice, hiveColumnHandles,
+                        dataColumnHandles, readColumns, logPageSourceFactory, fileSystem, sessionOptions, dynamicFilter, prefilledColumnValues, closed);
+                if (vectorized.isPresent()) {
+                    return vectorized.get();
+                }
+            }
+            if (closed.getAsBoolean()) {
+                return new EmptyPageSource();
+            }
+            ConnectorPageSource dataPageSource =
+                    createBaseFilePageSource(session, readColumns, hudiSplit, fileSystem, sessionOptions, splitStart, splitLength, dynamicFilter, false);
+            HudiTrinoReaderContext readerContext = new HudiTrinoReaderContext(
+                    metaClient.getStorageConf(),
+                    metaClient.getTableConfig(),
+                    dataPageSource,
+                    readColumns,
+                    prefilledColumnValues,
+                    logPageSourceFactory,
+                    readerProps);
+
+            HoodieFileGroupReader<IndexedRecord> fileGroupReader =
+                    HoodieFileGroupReader.<IndexedRecord>builder()
+                            .withReaderContext(readerContext)
+                            .withHoodieTableMetaClient(metaClient)
+                            .withBaseFileOption(fileSlice.getBaseFile())
+                            .withLogFiles(fileSlice.getLogFiles())
+                            .withPartitionPath(fileSlice.getPartitionPath())
+                            .withDataSchema(dataSchema)
+                            .withRequestedSchema(HoodieSchema.fromAvroSchema(requestedSchema))
+                            .withLatestCommitTime(hudiTableHandle.getLatestCommitTime())
+                            .withProps(readerProps)
+                            .withShouldUseRecordPosition(false)
+                            .withStart(splitStart)
+                            .withLength(splitLength)
+                            .build();
+            return new HudiPageSource(
+                    dataPageSource,
+                    fileGroupReader,
+                    hiveColumnHandles,
+                    prefilledColumnValues);
+        };
+        if (isMorVectorizedReadEnabled(session) && isMorVectorizedReadAsyncLoadEnabled(session)) {
+            // When every split-open thread is busy, the split's own thread opens it, as without the async load
+            return new HudiAsyncPageSource(open, command -> {
+                try {
+                    splitOpenExecutor.execute(command);
+                }
+                catch (RejectedExecutionException e) {
+                    command.run();
+                }
+            });
+        }
+        return open.apply(() -> false);
+    }
+
+    /**
+     * Opens a split through the vectorized MOR read ({@link HudiVectorizedMorPageSource}) when the table and the split's log
+     * records allow it; empty leaves the split to the merge read. The log records are loaded first, so the base file
+     * read knows whether they match base rows by position or by record key: by position it reads the parquet row index
+     * and never the record key.
+     */
+    private Optional<ConnectorPageSource> createVectorizedMorPageSource(
+            ConnectorSession session,
+            HoodieTableMetaClient metaClient,
+            HudiTableHandle tableHandle,
+            HudiSplit hudiSplit,
+            TypedProperties readerProps,
+            HoodieSchema dataSchema,
+            Schema requestedSchema,
+            FileSlice fileSlice,
+            List<HiveColumnHandle> outputColumns,
+            List<HiveColumnHandle> dataColumns,
+            List<HiveColumnHandle> readColumns,
+            HudiTrinoReaderContext.LogFileParquetPageSourceFactory logPageSourceFactory,
+            TrinoFileSystem fileSystem,
+            ParquetReaderOptions sessionOptions,
+            DynamicFilter dynamicFilter,
+            PrefilledColumnValues prefilledColumnValues,
+            BooleanSupplier closed)
+    {
+        HoodieTableConfig tableConfig = metaClient.getTableConfig();
+        RecordMergeMode mergeMode = resolveMergeModeAndStrategyId(tableConfig).getLeft();
+        if (!isVectorizedMorReadSupported(tableConfig, readerProps, mergeMode)) {
+            return Optional.empty();
+        }
+        Map<String, HiveColumnHandle> readColumnsByName = new HashMap<>();
+        for (HiveColumnHandle column : readColumns) {
+            readColumnsByName.putIfAbsent(column.getName().toLowerCase(Locale.ROOT), column);
+        }
+        List<String> orderingFieldNames = mergeMode == RecordMergeMode.EVENT_TIME_ORDERING
+                ? HoodieRecordUtils.getOrderingFieldNames(mergeMode, tableConfig)
+                : List.of();
+        if (!orderingFieldNames.stream().allMatch(name -> readColumnsByName.containsKey(name.toLowerCase(Locale.ROOT)))) {
+            return Optional.empty();
+        }
+
+        HudiBaseFile baseFile = hudiSplit.getBaseFile().orElseThrow();
+        // Log blocks name the base file their positions index by its instant time, which only the file name carries:
+        // the split's commit time is the query's
+        HoodieBaseFile positionedBaseFile = new HoodieBaseFile(baseFile.getPath());
+        // Under commit time ordering the base read is known before the log records load, provided they match base rows
+        // by position: it is opened while they load, and dropped if they match by key
+        Optional<CompletableFuture<ConnectorPageSource>> earlyBase = Optional.empty();
+        if (mergeMode == RecordMergeMode.COMMIT_TIME_ORDERING && isMorVectorizedReadEarlyBaseOpenEnabled(session)) {
+            List<HiveColumnHandle> positionalColumns = new ArrayList<>(dataColumns);
+            addBaseColumn(positionalColumns, PARQUET_ROW_INDEX_COLUMN);
+            boolean pushdown = isMorVectorizedReadPredicatePushdownEnabled(session);
+            try {
+                earlyBase = Optional.of(CompletableFuture.supplyAsync(
+                        () -> createBaseFilePageSource(session, positionalColumns, hudiSplit, fileSystem, sessionOptions, baseFile.getStart(), baseFile.getLength(), dynamicFilter, pushdown),
+                        splitOpenExecutor));
+            }
+            catch (RejectedExecutionException e) {
+                // Every split-open thread is busy: the base file is opened after the log records load
+            }
+        }
+        boolean earlyBaseUsed = false;
+        try {
+            TypedProperties logProps = TypedProperties.copy(readerProps);
+            if (mergeMode == RecordMergeMode.COMMIT_TIME_ORDERING) {
+                // The merge drops a deleted base row without looking at its key
+                logProps.setProperty(SKIP_DELETE_BLOCK_CONTENT, "true");
+            }
+            HudiTrinoReaderContext readerContext = new HudiTrinoReaderContext(
+                    metaClient.getStorageConf(),
+                    tableConfig,
+                    new EmptyPageSource(),
+                    readColumns,
+                    prefilledColumnValues,
+                    logPageSourceFactory,
+                    logProps);
+            HoodieStorage storage = metaClient.getStorage();
+            HoodieStorage logStorage = isMorVectorizedReadLogPrefetchEnabled(session)
+                    ? PrefetchedLogFileStorage.prefetch(storage, prefetchedLogFiles(hudiSplit), getMorVectorizedReadLogPrefetchMaxSize(session).toBytes(), (path, buffer) -> {
+                        // One ranged read of the whole file, as the parquet reader reads
+                        try (TrinoInput input = fileSystem.newInputFile(convertToLocation(path), buffer.length).newInput()) {
+                            input.readFully(0, buffer, 0, buffer.length);
+                        }
+                    })
+                    : storage;
+            LogRecordMatcher matcher;
+            boolean byPosition;
+            BufferedRecordMerger<IndexedRecord> merger;
+            Option<UnaryOperator<IndexedRecord>> outputConverter;
+            try (HoodieFileGroupReader<IndexedRecord> logReader = HoodieFileGroupReader.<IndexedRecord>builder()
+                    .withReaderContext(readerContext)
+                    .withHoodieTableMetaClient(metaClient)
+                    .withStorage(logStorage)
+                    .withBaseFileOption(Option.of(positionedBaseFile))
+                    .withLogFiles(fileSlice.getLogFiles())
+                    .withPartitionPath(fileSlice.getPartitionPath())
+                    .withDataSchema(dataSchema)
+                    .withRequestedSchema(HoodieSchema.fromAvroSchema(requestedSchema))
+                    .withLatestCommitTime(tableHandle.getLatestCommitTime())
+                    .withProps(logProps)
+                    .withShouldUseRecordPosition(true)
+                    .withStart(baseFile.getStart())
+                    .withLength(baseFile.getLength())
+                    .build()) {
+                Map<Serializable, BufferedRecord<IndexedRecord>> records = logReader.getLogRecordsByPositionOrKey();
+                // Log records spilled to disk stay with the merge read, which streams them
+                if (readerContext.getMergeMode() != mergeMode
+                        || (records instanceof ExternalSpillableMap<?, ?> spillable && spillable.getDiskBasedMapNumEntries() > 0)) {
+                    return Optional.empty();
+                }
+                // Without log records nothing is matched, and the row index is the cheapest match column
+                byPosition = records.isEmpty() || readerContext.getShouldMergeUseRecordPosition();
+                // A record missing a required field, as in a partial update block, needs the merge read
+                Optional<LogRecordMatcher> recordMatcher = HudiVectorizedMorPageSource.logRecordMatcher(
+                        records, byPosition, readerContext.getSchemaHandler().getRequiredSchema());
+                if (recordMatcher.isEmpty()) {
+                    return Optional.empty();
+                }
+                matcher = recordMatcher.get();
+                merger = BufferedRecordMergerFactory.create(
+                        readerContext,
+                        mergeMode,
+                        false,
+                        readerContext.getRecordMerger(),
+                        readerContext.getSchemaHandler().getRequiredSchema(),
+                        readerContext.getPayloadClasses(logProps),
+                        logProps,
+                        Option.empty());
+                outputConverter = readerContext.getSchemaHandler().getOutputConverter();
+            }
+            catch (IOException e) {
+                throw new TrinoException(HUDI_CANNOT_OPEN_SPLIT, "Failed to read the log files of " + baseFile.getPath(), e);
+            }
+            catch (RuntimeException e) {
+                // As the merge read does, a connector error the log scan wrapped surfaces with its own error code
+                getCausalChain(e).stream()
+                        .filter(TrinoException.class::isInstance)
+                        .findFirst()
+                        .ifPresent(trinoException -> {
+                            throw (TrinoException) trinoException;
+                        });
+                throw e;
+            }
+            finally {
+                if (logStorage != storage) {
+                    try {
+                        logStorage.close();
+                    }
+                    catch (IOException _) {
+                    }
+                }
+            }
+
+            if (closed.getAsBoolean()) {
+                // The split was closed while its log records loaded
+                return Optional.of(new EmptyPageSource());
+            }
+            List<HiveColumnHandle> baseColumns = new ArrayList<>(dataColumns);
+            int matchChannel = byPosition
+                    ? addBaseColumn(baseColumns, PARQUET_ROW_INDEX_COLUMN)
+                    : addBaseColumn(baseColumns, readColumnsByName.get(RECORD_KEY_METADATA_FIELD));
+            int[] orderingChannels = new int[orderingFieldNames.size()];
+            List<HiveColumnHandle> orderingColumns = new ArrayList<>(orderingFieldNames.size());
+            for (int field = 0; field < orderingChannels.length; field++) {
+                HiveColumnHandle orderingColumn = readColumnsByName.get(orderingFieldNames.get(field).toLowerCase(Locale.ROOT));
+                orderingChannels[field] = addBaseColumn(baseColumns, orderingColumn);
+                orderingColumns.add(orderingColumn);
+            }
+            // Under commit time ordering a log record replaces its base row whatever the row holds, so a base row the
+            // predicate prunes loses nothing: its log record is emitted as a leftover, and the engine filters the output
+            boolean pushdown = byPosition && mergeMode == RecordMergeMode.COMMIT_TIME_ORDERING && isMorVectorizedReadPredicatePushdownEnabled(session);
+            HudiVectorizedMorPageSource.EarlyBaseOpen earlyBaseOpen = HudiVectorizedMorPageSource.EarlyBaseOpen.NONE;
+            ConnectorPageSource basePageSource;
+            if (earlyBase.isPresent() && byPosition) {
+                // The early base read has this projection and pushdown: the data columns, then the row index
+                basePageSource = joinBaseOpen(earlyBase.get());
+                earlyBaseUsed = true;
+                earlyBaseOpen = HudiVectorizedMorPageSource.EarlyBaseOpen.USED;
+            }
+            else {
+                if (earlyBase.isPresent()) {
+                    earlyBaseOpen = HudiVectorizedMorPageSource.EarlyBaseOpen.DISCARDED;
+                }
+                basePageSource = createBaseFilePageSource(
+                        session, baseColumns, hudiSplit, fileSystem, sessionOptions, baseFile.getStart(), baseFile.getLength(), dynamicFilter, pushdown);
+            }
+
+            try {
+                Optional<HudiVectorizedMorPageSource.BaseOrderingValues> baseOrderingValues = Optional.empty();
+                if (mergeMode == RecordMergeMode.EVENT_TIME_ORDERING) {
+                    HoodieSchema orderingSchema = HoodieSchema.fromAvroSchema(constructSchema(dataSchema.toAvroSchema(), orderingFieldNames));
+                    baseOrderingValues = Optional.of(new HudiVectorizedMorPageSource.BaseOrderingValues(
+                            readerContext.getRecordContext(), orderingSchema, orderingColumns, prefilledColumnValues, orderingChannels, orderingFieldNames));
+                }
+                Map<String, Integer> dataChannels = new HashMap<>();
+                for (int channel = 0; channel < dataColumns.size(); channel++) {
+                    dataChannels.putIfAbsent(dataColumns.get(channel).getName().toLowerCase(Locale.ROOT), channel);
+                }
+                int[] outputToBaseChannel = new int[outputColumns.size()];
+                for (int channel = 0; channel < outputToBaseChannel.length; channel++) {
+                    outputToBaseChannel[channel] = dataChannels.getOrDefault(outputColumns.get(channel).getName().toLowerCase(Locale.ROOT), -1);
+                }
+                return Optional.of(HudiVectorizedMorPageSource.create(
+                        basePageSource,
+                        matcher,
+                        matchChannel,
+                        mergeMode,
+                        merger,
+                        baseOrderingValues,
+                        outputConverter,
+                        outputColumns,
+                        outputToBaseChannel,
+                        prefilledColumnValues,
+                        earlyBaseOpen));
+            }
+            catch (RuntimeException e) {
+                closeAfterFailure(basePageSource, e);
+                throw e;
+            }
+        }
+        finally {
+            if (!earlyBaseUsed) {
+                earlyBase.ifPresent(HudiPageSourceProvider::discardBaseOpen);
+            }
+        }
+    }
+
+    private static void closeAfterFailure(ConnectorPageSource pageSource, RuntimeException failure)
+    {
+        try {
+            pageSource.close();
+        }
+        catch (IOException | RuntimeException e) {
+            failure.addSuppressed(e);
+        }
+    }
+
+    /**
+     * The page source an early base open opened, or the exception opening it threw.
+     */
+    private static ConnectorPageSource joinBaseOpen(CompletableFuture<ConnectorPageSource> baseOpen)
+    {
+        try {
+            return baseOpen.join();
+        }
+        catch (CompletionException e) {
+            throwIfUnchecked(e.getCause());
+            throw new RuntimeException(e.getCause());
+        }
+    }
+
+    /**
+     * Closes the page source of an early base open the read does not use, once the open completes.
+     */
+    private static void discardBaseOpen(CompletableFuture<ConnectorPageSource> baseOpen)
+    {
+        baseOpen.whenComplete((pageSource, _) -> {
+            if (pageSource != null) {
+                try {
+                    pageSource.close();
+                }
+                catch (IOException | RuntimeException e) {
+                    log.debug(e, "Failed to close an unused base file page source");
+                }
+            }
+        });
+    }
+
+    /**
+     * Whether the vectorized MOR read can merge a table's log records: commit time or event time ordering, which pick
+     * one whole record by commit order or by ordering value, with no payload class other than the two those orderings
+     * stand for, no partial update mode in the table config, record keys in the meta fields and top-level ordering fields.
+     * Everything else keeps the merge read, as does a split whose log records turn out not to fit the vectorized read
+     * (spilled to disk, keyed by both position and record key, or missing a required field as partial updates do).
+     */
+    @VisibleForTesting
+    static boolean isVectorizedMorReadSupported(HoodieTableConfig tableConfig, TypedProperties readerProps, RecordMergeMode mergeMode)
+    {
+        if (mergeMode != RecordMergeMode.COMMIT_TIME_ORDERING && mergeMode != RecordMergeMode.EVENT_TIME_ORDERING) {
+            return false;
+        }
+        String payloadClass = tableConfig.getPayloadClass();
+        if (payloadClass != null && !payloadClass.isEmpty() && !VECTORIZED_MERGE_PAYLOAD_CLASSES.contains(payloadClass)) {
+            return false;
+        }
+        if (tableConfig.getPartialUpdateMode().isPresent() || !tableConfig.populateMetaFields()) {
+            return false;
+        }
+        if (HoodieRecordUtils.getOrderingFieldNames(mergeMode, tableConfig).stream().anyMatch(name -> name.contains("."))) {
+            return false;
+        }
+        return !ConfigUtils.getStringWithAltKeys(readerProps, HoodieReaderConfig.MERGE_TYPE, true).equalsIgnoreCase(HoodieReaderConfig.REALTIME_SKIP_MERGE);
+    }
+
+    /**
+     * The channel of {@code column} in {@code baseColumns}, by name, appending it when absent.
+     */
+    private static int addBaseColumn(List<HiveColumnHandle> baseColumns, HiveColumnHandle column)
+    {
+        requireNonNull(column, "column is null");
+        for (int channel = 0; channel < baseColumns.size(); channel++) {
+            if (baseColumns.get(channel).getName().equalsIgnoreCase(column.getName())) {
+                return channel;
+            }
+        }
+        baseColumns.add(column);
+        return baseColumns.size() - 1;
+    }
+
+    /**
+     * The log files of a split that {@link PrefetchedLogFileStorage} fetches: those the log reader opens as files, with
+     * their sizes. Native log files are read as parquet through their own page sources.
+     */
+    private static List<HoodieLogFile> prefetchedLogFiles(HudiSplit hudiSplit)
+    {
+        return hudiSplit.getLogFiles().stream()
+                .map(logFile -> new HoodieLogFile(new StoragePath(logFile.getPath()), logFile.getFileSize()))
+                .filter(logFile -> !logFile.isNativeLogFile())
+                .toList();
     }
 
     private ConnectorPageSource createBaseFilePageSource(
@@ -506,6 +899,11 @@ public class HudiPageSourceProvider
         // Iterate through the columns requested by Trino IN ORDER.
         List<HiveColumnHandle> remappedHandles = new ArrayList<>(requestedColumns.size());
         for (HiveColumnHandle originalHandle : requestedColumns) {
+            // The parquet reader recognizes the row index column by identity
+            if (originalHandle == PARQUET_ROW_INDEX_COLUMN) {
+                remappedHandles.add(originalHandle);
+                continue;
+            }
             // Find the physical index from the file schema map constructed from fileSchema. A column the file
             // does not carry keeps an index one past the last field, which the parquet reader null-fills.
             Integer physicalIndex = physicalIndexMap.get(normalizeColumnName(originalHandle.getBaseColumnName(), caseSensitive));
