@@ -21,6 +21,7 @@ package org.apache.hudi.common.util;
 
 import org.apache.hudi.avro.HoodieAvroWriteSupport;
 import org.apache.hudi.common.config.HoodieConfig;
+import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieKey;
@@ -28,6 +29,7 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.core.io.HoodieParquetConfigInjector;
@@ -53,6 +55,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroParquetReader;
 import org.apache.parquet.avro.AvroReadSupport;
+import org.apache.parquet.avro.AvroWriteSupport;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.crypto.DecryptionPropertiesFactory;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
@@ -77,6 +80,8 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -101,6 +106,31 @@ import static org.apache.parquet.format.converter.ParquetMetadataConverter.SKIP_
  */
 @Slf4j
 public class ParquetUtils extends FileFormatUtils {
+
+  /**
+   * Whether the write config asks for the legacy two-level Parquet list layout, through
+   * {@link HoodieStorageConfig#PARQUET_WRITE_LEGACY_FORMAT_ENABLED} or {@link AvroWriteSupport#WRITE_OLD_LIST_STRUCTURE}.
+   * Without either the standard three-level layout is written, which can hold a null array element.
+   */
+  public static boolean isLegacyListFormatConfigured(HoodieConfig config) {
+    return Boolean.parseBoolean(config.getStringOrDefault(HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED, "false"))
+        || Boolean.parseBoolean(config.getStringOrDefault(AvroWriteSupport.WRITE_OLD_LIST_STRUCTURE, "false"));
+  }
+
+  /**
+   * Returns the configs of the given config that choose the Parquet list layout a writer of a Parquet log block
+   * writes: the table format and the legacy list layout settings, see {@link #isLegacyListFormatConfigured}.
+   */
+  public static Map<String, String> getListLayoutConfigs(HoodieConfig config) {
+    Map<String, String> configs = new HashMap<>();
+    for (String key : Arrays.asList(HoodieTableConfig.TABLE_FORMAT.key(),
+        HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED.key(), AvroWriteSupport.WRITE_OLD_LIST_STRUCTURE)) {
+      if (config.contains(key)) {
+        configs.put(key, config.getString(key));
+      }
+    }
+    return configs;
+  }
 
   /**
    * Applies built-in injectors followed by the user-defined injector to the configurations used by a Parquet writer.
@@ -384,6 +414,20 @@ public class ParquetUtils extends FileFormatUtils {
     return readColumnStatsFromMetadata(metadata, filePath.getName(), Option.of(columnList), indexVersion);
   }
 
+  @Override
+  public Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> readColumnStatsAndCodecs(HoodieStorage storage,
+                                                                                                StoragePath filePath,
+                                                                                                String column,
+                                                                                                HoodieIndexVersion indexVersion) {
+    ParquetMetadata metadata = readMetadata(storage, filePath);
+    Set<String> codecs = metadata.getBlocks().stream()
+        .flatMap(blockMetaData -> blockMetaData.getColumns().stream())
+        .filter(columnChunkMetaData -> column.equals(columnChunkMetaData.getPath().toDotString()))
+        .map(columnChunkMetaData -> columnChunkMetaData.getCodec().name())
+        .collect(Collectors.toSet());
+    return Pair.of(readColumnStatsFromMetadata(metadata, filePath.getName(), Option.of(Collections.singletonList(column)), indexVersion), codecs);
+  }
+
   public List<HoodieColumnRangeMetadata<Comparable>> readColumnStatsFromMetadata(ParquetMetadata metadata, String filePath, Option<List<String>> columnList, HoodieIndexVersion indexVersion) {
     // Create a set of columns to match, including both canonical (.list.element) and Parquet (.array) formats
     // This handles files written by both Spark (uses .array) and Avro (uses .list.element) writers
@@ -452,10 +496,33 @@ public class ParquetUtils extends FileFormatUtils {
    */
   @Override
   public List<GenericRecord> readAvroRecords(HoodieStorage storage, StoragePath filePath) {
+    // A schema-less read takes the schema from the file.
+    return readAvroRecords(readConf(storage), filePath);
+  }
+
+  @Override
+  public List<GenericRecord> readAvroRecords(HoodieStorage storage, StoragePath filePath, HoodieSchema schema) {
+    Configuration conf = readConf(storage);
+    AvroReadSupport.setAvroReadSchema(conf, schema.toAvroSchema());
+    return readAvroRecords(conf, filePath);
+  }
+
+  /**
+   * A private copy of the storage configuration, so a read never changes the caller's configuration,
+   * without any read schema or projection a previous caller left on it, so neither leaks into this read.
+   */
+  private static Configuration readConf(HoodieStorage storage) {
+    Configuration conf = storage.getConf().unwrapCopyAs(Configuration.class);
+    conf.unset("parquet.avro.read.schema");
+    conf.unset(AvroReadSupport.AVRO_REQUESTED_PROJECTION);
+    return conf;
+  }
+
+  private static List<GenericRecord> readAvroRecords(Configuration conf, StoragePath filePath) {
     List<GenericRecord> records = new ArrayList<>();
     try (ParquetReader reader = AvroParquetReader.builder(new Path(filePath.toUri()))
         .withDataModel(GenericData.get())
-        .withConf(storage.getConf().unwrapAs(Configuration.class)).build()) {
+        .withConf(conf).build()) {
       Object obj = reader.read();
       while (obj != null) {
         if (obj instanceof GenericRecord) {
@@ -468,12 +535,6 @@ public class ParquetUtils extends FileFormatUtils {
 
     }
     return records;
-  }
-
-  @Override
-  public List<GenericRecord> readAvroRecords(HoodieStorage storage, StoragePath filePath, HoodieSchema schema) {
-    AvroReadSupport.setAvroReadSchema(storage.getConf().unwrapAs(Configuration.class), schema.toAvroSchema());
-    return readAvroRecords(storage, filePath);
   }
 
   /**

@@ -349,8 +349,8 @@ public class StreamWriteOperatorCoordinator
         initEventBuffer();
         this.eventBuffers.addEventsToBuffer(SerializationUtils.deserialize(checkpointData));
       } else {
-        // case2: restore the events directly.
-        restoreEvents(checkpointID);
+        // case2: wait for queued events and commits before restoring, and finish recovery before returning.
+        executor.executeSync(() -> restoreEvents(checkpointID), "restore events for checkpoint %d", checkpointID);
       }
     }
   }
@@ -475,8 +475,7 @@ public class StreamWriteOperatorCoordinator
         .threadFactory(getThreadFactory("hive-sync"))
         .waitForTasksFinish(true).build();
     this.hiveSyncContext = HiveSyncContext.create(conf, this.storageConf);
-    this.hiveSyncMetrics = new FlinkHiveSyncMetrics(context.metricGroup(), hiveSyncContext.isDetailedMetricsEnabled());
-    this.hiveSyncMetrics.registerMetrics();
+    this.hiveSyncMetrics = FlinkHiveSyncMetrics.register(context.metricGroup(), hiveSyncContext.isDetailedMetricsEnabled());
   }
 
   private void syncHiveAsync() {

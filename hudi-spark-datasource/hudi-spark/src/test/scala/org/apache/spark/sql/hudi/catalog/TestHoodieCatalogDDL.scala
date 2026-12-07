@@ -18,13 +18,18 @@
 package org.apache.spark.sql.hudi.catalog
 
 import org.apache.hudi.HoodieSparkUtils
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieRecord, OverwriteWithLatestAvroPayload}
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion}
+import org.apache.hudi.common.testutils.HoodieTestUtils
+import org.apache.hudi.functional.ComplexKeyGenFixtures.COMPLEX_KEYGEN_FIXTURES_PATH
+import org.apache.hudi.keygen.constant.KeyGeneratorType
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, TableChange}
 import org.apache.spark.sql.connector.catalog.TableCapability.{ACCEPT_ANY_SCHEMA, BATCH_READ, OVERWRITE_BY_FILTER, TRUNCATE, V1_BATCH_WRITE}
-import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.expressions.{Expressions, Transform}
 import org.apache.spark.sql.execution.datasources.v2.V2SessionCatalog
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils
 import org.apache.spark.sql.hudi.command.ShowHoodieCreateTableCommand
@@ -34,6 +39,7 @@ import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType, 
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 
 import scala.collection.JavaConverters._
@@ -47,6 +53,54 @@ class TestHoodieCatalogDDL extends HoodieSparkSqlTestBase {
 
   private def hoodieCatalog: HoodieCatalog =
     spark.sessionState.catalogManager.v2SessionCatalog.asInstanceOf[HoodieCatalog]
+
+  for (tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ"); version <- Seq(6, 8)) {
+    test(s"alterTable reconciles custom partition types: $tableType version $version") {
+      withTempDir { tmp =>
+        val name = generateTableName
+        val ident = Identifier.of(Array("default"), name)
+        val tableIdent = TableIdentifier(name, Some("default"))
+        val path = s"${tmp.getCanonicalPath}/$name"
+        val partitionKey = "hoodie.datasource.write.partitionpath.field"
+        val partitionValue = "part:simple"
+        spark.sql("SELECT 1 AS id, 'a' AS part").write.format("hudi").options(Map(
+          "hoodie.table.name" -> name,
+          "hoodie.write.table.version" -> version.toString,
+          "hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.datasource.write.recordkey.field" -> "id",
+          HoodieTableConfig.ORDERING_FIELDS.key -> "id",
+          "hoodie.datasource.write.keygenerator.class" -> KeyGeneratorType.CUSTOM.getClassName,
+          partitionKey -> partitionValue)).save(path)
+        spark.sql(s"CREATE TABLE $name USING hudi LOCATION '$path' TBLPROPERTIES ('$partitionKey' = '$partitionValue')")
+        try {
+          val session = spark.sessionState.catalog
+          val before = session.getTableMetadata(tableIdent)
+          val config = HoodieCatalogTable(spark, before).tableConfig
+          assertEquals(version, config.getTableVersion.versionCode())
+          assertEquals(if (version == 6) "part" else partitionValue,
+            HoodieTableConfig.getPartitionFieldPropForKeyGenerator(config).get())
+          hoodieCatalog.alterTable(ident, TableChange.setProperty(partitionKey, partitionValue))
+          Seq("id:simple", "part:timestamp", "part").foreach { changed =>
+            intercept[HoodieAnalysisException] {
+              hoodieCatalog.alterTable(ident, TableChange.setProperty(partitionKey, changed))
+            }
+          }
+          assertEquals(before, session.getTableMetadata(tableIdent))
+
+          // Even the catalog's current value must match the partition identity recorded on disk.
+          val staleValues = if (version == 6) Seq("id:simple", "part:unknown") else Seq("part:timestamp")
+          staleValues.foreach { stale =>
+            session.alterTable(before.copy(properties = before.properties + (partitionKey -> stale)))
+            intercept[HoodieAnalysisException] {
+              hoodieCatalog.alterTable(ident, TableChange.setProperty(partitionKey, stale))
+            }
+          }
+        } finally {
+          hoodieCatalog.dropTable(ident)
+        }
+      }
+    }
+  }
 
   test("HoodieCatalog create, load, alter, rename and drop via the V2 catalog API") {
     withTempDir { tmp =>
@@ -105,6 +159,103 @@ class TestHoodieCatalogDDL extends HoodieSparkSqlTestBase {
       assertFalse(catalog.tableExists(renamed))
       // HoodieCatalog.dropTable passes purge = false, so the external location survives the drop.
       assertTrue(existsPath(tablePath))
+    }
+  }
+
+  test("createTable rejects missing partition fields before creating Hudi metadata") {
+    withTempDir { tmp =>
+      val name = generateTableName
+      val ident = Identifier.of(Array("default"), name)
+      val path = s"${tmp.getCanonicalPath}/$name"
+      val error = intercept[HoodieAnalysisException] {
+        hoodieCatalog.createTable(ident, StructType(Seq(StructField("id", IntegerType))),
+          Array[Transform](Expressions.identity("missing_partition")),
+          Map("provider" -> "hudi", "primaryKey" -> "id", "location" -> path).asJava)
+      }
+      assertTrue(error.getMessage.contains("missing_partition"), error.getMessage)
+      assertFalse(hoodieCatalog.tableExists(ident))
+      assertFalse(new File(s"$path/.hoodie/hoodie.properties").exists())
+    }
+  }
+
+  test("createTable normalizes partition field spelling using the resolver") {
+    withSQLConf("spark.sql.caseSensitive" -> "false") {
+      withTempDir { tmp =>
+        val name = generateTableName
+        val ident = Identifier.of(Array("default"), name)
+        val path = s"${tmp.getCanonicalPath}/$name"
+        hoodieCatalog.createTable(ident,
+          StructType(Seq(StructField("id", IntegerType), StructField("part", StringType))),
+          Array[Transform](Expressions.identity("PART")),
+          Map("provider" -> "hudi", "primaryKey" -> "id", "location" -> path).asJava)
+        try {
+          spark.sql(s"INSERT INTO $name VALUES (1, 'a')")
+          checkAnswer(s"SELECT id, part FROM $name")(Seq(1, "a"))
+          val props = new java.util.Properties()
+          val stream = new java.io.FileInputStream(s"$path/.hoodie/hoodie.properties")
+          try props.load(stream) finally stream.close()
+          assertEquals("part", props.getProperty("hoodie.table.partition.fields"))
+        } finally {
+          hoodieCatalog.dropTable(ident)
+        }
+      }
+    }
+  }
+
+  Seq(false, true).foreach { operationMetadata =>
+    test(s"alterTable preserves metadata columns during repeated schema reconciliation, operation=$operationMetadata") {
+      withSQLConf("hoodie.schema.on.read.enable" -> "true") {
+        withTempDir { tmp =>
+          val catalog = hoodieCatalog
+          val tableName = generateTableName
+          val ident = Identifier.of(Array("default"), tableName)
+          catalog.createTable(ident, StructType(Seq(StructField("id", IntegerType, nullable = false))),
+            Array.empty[Transform], Map("provider" -> "hudi", "primaryKey" -> "id",
+              "hoodie.allow.operation.metadata.field" -> operationMetadata.toString,
+              "location" -> s"${tmp.getCanonicalPath}/$tableName").asJava)
+          spark.sql("select 1 as id").write.format("hudi")
+            .option("hoodie.table.name", tableName)
+            .option("hoodie.datasource.write.recordkey.field", "id")
+            .option("hoodie.allow.operation.metadata.field", operationMetadata.toString)
+            .option("hoodie.datasource.write.operation", "upsert")
+            .mode("append").save(s"${tmp.getCanonicalPath}/$tableName")
+          val schemaBefore = catalog.loadTable(ident).schema()
+          assertEquals(operationMetadata, schemaBefore.fieldNames.contains(HoodieRecord.OPERATION_METADATA_FIELD))
+          val deletes = schemaBefore.fieldNames.filter(_.startsWith("_hoodie_")).toSeq.map { name =>
+            TableChange.deleteColumn(Array(name), false)
+          }
+          (1 to 3).foreach { _ =>
+            catalog.alterTable(ident, (deletes ++ Seq(TableChange.setProperty("primaryKey", "id"),
+              TableChange.updateColumnNullability(Array("id"), false))): _*)
+            catalog.alterTable(ident, TableChange.updateColumnNullability(Array("id"), true))
+            assertEquals(schemaBefore, catalog.loadTable(ident).schema())
+          }
+
+          val unsupported = Seq(
+            TableChange.deleteColumn(Array("id"), false),
+            TableChange.deleteColumn(Array("_hoodie_custom"), false),
+            TableChange.deleteColumn(Array("nested", "_hoodie_record_key"), false),
+            TableChange.renameColumn(Array("id"), "renamed"),
+            TableChange.updateColumnNullability(Array("missing"), false),
+            TableChange.updateColumnPosition(Array("id"), TableChange.ColumnPosition.first()))
+          unsupported.foreach { change =>
+            val error = intercept[UnsupportedOperationException] {
+              catalog.alterTable(ident, TableChange.addColumn(Array("added"), StringType), change)
+            }
+            assertTrue(error.getMessage.contains(change.getClass.getName), error.getMessage)
+            assertEquals(schemaBefore, catalog.loadTable(ident).schema())
+          }
+          Seq(true, false).foreach { addFirst =>
+            val add = TableChange.addColumn(Array("added"), StringType)
+            val widen = TableChange.updateColumnType(Array("id"), LongType)
+            intercept[HoodieAnalysisException] {
+              catalog.alterTable(ident, (if (addFirst) Seq(add, widen) else Seq(widen, add)): _*)
+            }
+            assertEquals(schemaBefore, catalog.loadTable(ident).schema())
+          }
+          catalog.dropTable(ident)
+        }
+      }
     }
   }
 
@@ -194,6 +345,138 @@ class TestHoodieCatalogDDL extends HoodieSparkSqlTestBase {
       // The table is still writable with its original configuration.
       spark.sql(s"insert into $tableName values (1, 'a1', 1000)")
       checkAnswer(s"select id, name, ts from $tableName")(Seq(1, "a1", 1000))
+    }
+  }
+
+  for (tableType <- Seq("cow", "mor"); version <- Seq("6", "8")) {
+    test(s"alterTable protects partition and key-generator aliases: $tableType version $version") {
+      withTempDir { tmp =>
+        val catalog = hoodieCatalog
+        val name = generateTableName
+        val ident = Identifier.of(Array("default"), name)
+        val tableIdent = TableIdentifier(name, Some("default"))
+        val path = s"${tmp.getCanonicalPath}/$name"
+        val classKey = "hoodie.datasource.write.keygenerator.class"
+        val typeKey = "hoodie.datasource.write.keygenerator.type"
+        val partitionKey = "hoodie.datasource.write.partitionpath.field"
+        val aliases = Map(classKey -> KeyGeneratorType.SIMPLE.getClassName, typeKey -> "SIMPLE", partitionKey -> "part")
+        catalog.createTable(ident,
+          StructType(Seq(StructField("id", IntegerType), StructField("ts", LongType), StructField("part", StringType))),
+          Array[Transform](Expressions.identity("part")),
+          (aliases ++ Map("provider" -> "hudi", "primaryKey" -> "id", "preCombineField" -> "ts",
+            "type" -> tableType, "hoodie.write.table.version" -> version, "location" -> path)).asJava)
+        try {
+          spark.sql(s"INSERT INTO $name VALUES (1, 1L, 'a')")
+          val session = spark.sessionState.catalog
+          val before = session.getTableMetadata(tableIdent)
+          val schemaBefore = catalog.loadTable(ident).schema()
+          val propertiesFile = new File(s"$path/.hoodie/hoodie.properties").toPath
+          val persistedBefore = Files.readAllBytes(propertiesFile).toSeq
+          val config = HoodieCatalogTable(spark, before).tableConfig
+          assertEquals(version.toInt, config.getTableVersion.versionCode())
+          assertEquals(KeyGeneratorType.SIMPLE.getClassName, config.getKeyGeneratorClassName)
+          (1 to 3).foreach { _ =>
+            catalog.alterTable(ident, (aliases ++ Map(
+              typeKey -> "simple",
+              HoodieTableConfig.PARTITION_FIELDS.key -> "part",
+              HoodieTableConfig.KEY_GENERATOR_CLASS_NAME.key -> KeyGeneratorType.SIMPLE.getClassName,
+              HoodieTableConfig.KEY_GENERATOR_TYPE.key -> "SIMPLE")).toSeq.map {
+              case (key, value) => TableChange.setProperty(key, value)
+            }: _*)
+          }
+          assertEquals(before, session.getTableMetadata(tableIdent))
+
+          val changes = Seq(
+            TableChange.setProperty(classKey, KeyGeneratorType.COMPLEX.getClassName),
+            TableChange.setProperty(classKey, KeyGeneratorType.SIMPLE.getClassName.toUpperCase(Locale.ROOT)),
+            TableChange.setProperty(typeKey, "COMPLEX"),
+            TableChange.setProperty(partitionKey, "id")) ++ aliases.keys.toSeq.map(TableChange.removeProperty)
+          changes.foreach { change =>
+            val error = intercept[HoodieAnalysisException] {
+              catalog.alterTable(ident, TableChange.setProperty("some.key", "changed"),
+                TableChange.addColumn(Array("added"), StringType), change)
+            }
+            assertTrue(error.getMessage.contains("hoodie.properties"), error.getMessage)
+            assertEquals(before, session.getTableMetadata(tableIdent))
+            assertEquals(schemaBefore, catalog.loadTable(ident).schema())
+            assertEquals(persistedBefore, Files.readAllBytes(propertiesFile).toSeq)
+          }
+
+          // An old catalog entry may already disagree with the persisted table. Re-sending it is not a safe no-op.
+          session.alterTable(before.copy(properties = before.properties + (partitionKey -> "id")))
+          try {
+            intercept[HoodieAnalysisException] {
+              catalog.alterTable(ident, TableChange.setProperty(partitionKey, "id"))
+            }
+          } finally {
+            session.alterTable(before)
+          }
+          assertEquals(persistedBefore, Files.readAllBytes(propertiesFile).toSeq)
+          spark.sql(s"INSERT INTO $name VALUES (2, 2L, 'b')")
+          checkAnswer(s"SELECT id, ts, part FROM $name ORDER BY id")(Seq(1, 1L, "a"), Seq(2, 2L, "b"))
+        } finally {
+          catalog.dropTable(ident)
+        }
+      }
+    }
+  }
+
+  test("alterTable accepts equivalent Spark and Avro key generators") {
+    Seq(KeyGeneratorType.SIMPLE_AVRO -> KeyGeneratorType.SIMPLE,
+      KeyGeneratorType.COMPLEX_AVRO -> KeyGeneratorType.COMPLEX).foreach { case (avroGen, sparkGen) =>
+      withTempDir { tmp =>
+        val catalog = hoodieCatalog
+        val name = generateTableName
+        val ident = Identifier.of(Array("default"), name)
+        val tableIdent = TableIdentifier(name, Some("default"))
+        val classKey = "hoodie.datasource.write.keygenerator.class"
+        val typeKey = "hoodie.datasource.write.keygenerator.type"
+        val createProps = Map(HoodieTableConfig.KEY_GENERATOR_CLASS_NAME.key -> avroGen.getClassName,
+          classKey -> avroGen.getClassName, typeKey -> sparkGen.name())
+        catalog.createTable(ident, StructType(Seq(StructField("id", IntegerType), StructField("part", StringType))),
+          Array[Transform](Expressions.identity("part")), (createProps ++ Map(
+            "provider" -> "hudi", "primaryKey" -> "id", "location" -> s"${tmp.getCanonicalPath}/$name")).asJava)
+        try {
+          val before = spark.sessionState.catalog.getTableMetadata(tableIdent)
+          val tableConfig = HoodieCatalogTable(spark, before).tableConfig
+          assertEquals(avroGen.name(), tableConfig.getString(HoodieTableConfig.KEY_GENERATOR_TYPE))
+          catalog.alterTable(ident, createProps.toSeq.map { case (k, v) => TableChange.setProperty(k, v) }: _*)
+          catalog.alterTable(ident, TableChange.setProperty(classKey, sparkGen.getClassName),
+            TableChange.setProperty(typeKey, avroGen.name()))
+          assertEquals(before, spark.sessionState.catalog.getTableMetadata(tableIdent))
+          intercept[HoodieAnalysisException] {
+            catalog.alterTable(ident, TableChange.setProperty(typeKey, KeyGeneratorType.NON_PARTITION.name()))
+          }
+        } finally {
+          catalog.dropTable(ident)
+        }
+      }
+    }
+  }
+
+  test("alterTable accepts unchanged identity aliases absent from an unpartitioned catalog entry") {
+    withTempDir { tmp =>
+      val catalog = hoodieCatalog
+      val name = generateTableName
+      val ident = Identifier.of(Array("default"), name)
+      val tableIdent = TableIdentifier(name, Some("default"))
+      catalog.createTable(ident, StructType(Seq(StructField("id", IntegerType))), Array.empty[Transform],
+        Map("provider" -> "hudi", "primaryKey" -> "id", "location" -> s"${tmp.getCanonicalPath}/$name").asJava)
+      try {
+        val before = spark.sessionState.catalog.getTableMetadata(tableIdent)
+        val config = HoodieCatalogTable(spark, before).tableConfig
+        catalog.alterTable(ident,
+          TableChange.setProperty("hoodie.datasource.write.partitionpath.field", ""),
+          TableChange.setProperty("hoodie.datasource.write.keygenerator.class", config.getKeyGeneratorClassName),
+          TableChange.setProperty("hoodie.datasource.write.keygenerator.type", "non_partition"))
+        assertEquals(before, spark.sessionState.catalog.getTableMetadata(tableIdent))
+        intercept[HoodieAnalysisException] {
+          catalog.alterTable(ident, TableChange.setProperty("hoodie.datasource.write.partitionpath.field", "id"))
+        }
+        assertEquals(before, spark.sessionState.catalog.getTableMetadata(tableIdent))
+      } finally {
+        catalog.dropTable(ident)
+      }
     }
   }
 
@@ -391,6 +674,49 @@ class TestHoodieCatalogDDL extends HoodieSparkSqlTestBase {
            |tblproperties (primaryKey = 'name', preCombineField = 'ts')
            |location '$basePath'
            |""".stripMargin)("hoodie.table.recordkey.fields")
+    }
+  }
+
+  test("alterTable accepts the full CREATE property set after upgrading a legacy precombine table") {
+    withTempDir { tmp =>
+      val fixture = "hudi-v6-table-complex-keygen"
+      HoodieTestUtils.extractZipToDirectory(s"$COMPLEX_KEYGEN_FIXTURES_PATH$fixture.zip", tmp.toPath, getClass)
+      val path = tmp.toPath.resolve(fixture)
+      val name = generateTableName
+      val ident = Identifier.of(Array("default"), name)
+      val tableIdent = TableIdentifier(name, Some("default"))
+      val props = Map(
+        "provider" -> "hudi", "location" -> path.toString, "type" -> "mor", "primaryKey" -> "id",
+        "preCombineField" -> "ts", HoodieTableConfig.PRECOMBINE_FIELD.key -> "ts",
+        "hoodie.datasource.write.partitionpath.field" -> "partition,category",
+        "hoodie.datasource.write.keygenerator.class" -> KeyGeneratorType.COMPLEX.getClassName,
+        "payloadClass" -> classOf[OverwriteWithLatestAvroPayload].getName,
+        "recordMergeMode" -> "EVENT_TIME_ORDERING")
+      hoodieCatalog.createTable(ident, new StructType(), Array.empty[Transform], props.asJava)
+      try {
+        val legacy = HoodieCatalogTable(spark, tableIdent).tableConfig
+        assertEquals(HoodieTableVersion.SIX, legacy.getTableVersion)
+        assertEquals("ts", legacy.getProps.getProperty(HoodieTableConfig.PRECOMBINE_FIELD.key))
+        assertFalse(legacy.getProps.containsKey(HoodieTableConfig.ORDERING_FIELDS.key))
+
+        val target = HoodieTableVersion.current()
+        checkAnswer(s"CALL upgrade_table(table => '$name', to_version => '${target.name()}')")(Seq(true))
+        val upgraded = HoodieCatalogTable(spark, tableIdent).tableConfig
+        assertEquals(target, upgraded.getTableVersion)
+        assertEquals("ts", upgraded.getProps.getProperty(HoodieTableConfig.ORDERING_FIELDS.key))
+        assertEquals(classOf[OverwriteWithLatestAvroPayload].getName, upgraded.getLegacyPayloadClass)
+        val before = spark.sessionState.catalog.getTableMetadata(tableIdent)
+        val propertiesFile = path.resolve(".hoodie/hoodie.properties")
+        val persistedBefore = Files.readAllBytes(propertiesFile).toSeq
+        hoodieCatalog.alterTable(ident, props.toSeq.map { case (k, v) => TableChange.setProperty(k, v) }: _*)
+        intercept[HoodieAnalysisException] {
+          hoodieCatalog.alterTable(ident, TableChange.setProperty("payloadClass", classOf[DefaultHoodieRecordPayload].getName))
+        }
+        assertEquals(before, spark.sessionState.catalog.getTableMetadata(tableIdent))
+        assertEquals(persistedBefore, Files.readAllBytes(propertiesFile).toSeq)
+      } finally {
+        hoodieCatalog.dropTable(ident)
+      }
     }
   }
 

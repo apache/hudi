@@ -62,8 +62,6 @@ import java.util.stream.IntStream;
 import static org.apache.hudi.table.format.cow.ParquetSplitReaderUtil.createWritableColumnVector;
 import static org.apache.parquet.filter2.compat.FilterCompat.get;
 import static org.apache.parquet.filter2.compat.RowGroupFilter.filterRowGroups;
-import static org.apache.parquet.format.converter.ParquetMetadataConverter.range;
-import static org.apache.parquet.hadoop.ParquetFileReader.readFooter;
 
 /**
  * This reader is used to read a {@link VectorizedColumnBatch} from input split.
@@ -137,14 +135,12 @@ public class ParquetColumnarRowSplitReader implements Closeable {
       ColumnBatchGenerator generator,
       int batchSize,
       Path path,
-      long splitStart,
-      long splitLength,
+      ParquetMetadata footer,
       FilterPredicate filterPredicate,
       UnboundRecordFilter recordFilter) throws IOException {
     this.utcTimestamp = utcTimestamp;
     this.batchSize = batchSize;
     // then we need to apply the predicate push down filter
-    ParquetMetadata footer = readFooter(conf, path, range(splitStart, splitStart + splitLength));
     MessageType fileSchema = footer.getFileMetaData().getSchema();
     FilterCompat.Filter filter = get(filterPredicate, recordFilter);
     List<BlockMetaData> blocks = filterRowGroups(filter, footer.getBlocks(), fileSchema);
@@ -279,15 +275,17 @@ public class ParquetColumnarRowSplitReader implements Closeable {
     /*
      * Check that the requested schema is supported.
      */
+    List<ColumnDescriptor> requestedColumns = requestedSchema.getColumns();
     for (int i = 0; i < requestedSchema.getFieldCount(); ++i) {
-      String[] colPath = requestedSchema.getPaths().get(i);
+      ColumnDescriptor requestedColumn = requestedColumns.get(i);
+      String[] colPath = requestedColumn.getPath();
       if (fileSchema.containsPath(colPath)) {
         ColumnDescriptor fd = fileSchema.getColumnDescription(colPath);
-        if (!fd.equals(requestedSchema.getColumns().get(i))) {
+        if (!fd.equals(requestedColumn)) {
           throw new UnsupportedOperationException("Schema evolution not supported.");
         }
       } else {
-        if (requestedSchema.getColumns().get(i).getMaxDefinitionLevel() == 0) {
+        if (requestedColumn.getMaxDefinitionLevel() == 0) {
           // Column is missing in data but the required data is non-nullable. This file is invalid.
           throw new IOException("Required column is missing in data file. Col: " + Arrays.toString(colPath));
         }

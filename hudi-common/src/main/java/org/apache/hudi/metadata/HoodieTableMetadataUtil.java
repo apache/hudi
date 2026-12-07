@@ -65,7 +65,6 @@ import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.schema.HoodieSchema.TimePrecision;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
@@ -496,24 +495,9 @@ public class HoodieTableMetadataUtil {
     return indexDefinition.getSourceFields().stream()
         .filter(indexCol -> {
           Option<Pair<String, HoodieSchemaField>> fieldPairOpt = HoodieSchemaUtils.getNestedField(tableSchema, indexCol);
-          return fieldPairOpt.isPresent() && !isTimestampMillisField(fieldPairOpt.get().getRight().schema());
+          return fieldPairOpt.isPresent() && !HoodieSchemaUtils.isTimestampMillisField(fieldPairOpt.get().getRight().schema());
         })
         .collect(Collectors.toList());
-  }
-
-  /**
-   * Checks if a schema field is of type timestamp_millis (timestamp-millis or local-timestamp-millis).
-   *
-   * @param fieldSchema The schema of the field to check
-   * @return true if the field is of type timestamp_millis, false otherwise
-   */
-  static boolean isTimestampMillisField(HoodieSchema fieldSchema) {
-    HoodieSchema nonNullableSchema = fieldSchema.getNonNullType();
-    if (nonNullableSchema.getType() == HoodieSchemaType.TIMESTAMP) {
-      HoodieSchema.Timestamp timestampSchema = (HoodieSchema.Timestamp) nonNullableSchema;
-      return timestampSchema.getPrecision().equals(TimePrecision.MILLIS);
-    }
-    return false;
   }
 
   /**
@@ -674,9 +658,8 @@ public class HoodieTableMetadataUtil {
    * - When usePartitionInKey is false: Groups by metadata record key only
    * <p>
    * The reduce logic prefers non-deleted records over deleted ones to properly handle movements.
-   * For Record Level Index: When both records are non-deleted (indicating duplicate inserts for
-   * the same key), an exception is thrown since this represents an invalid state.
-   * For Secondary Index: When both records are non-deleted, the later record (record2) is preferred.
+   * When both records are non-deleted (the same key written twice in one write), an exception is
+   * thrown since the index holds one entry per key.
    *
    * @param metadataRecords   {@link HoodieData} of metadata table index records to be reduced by keys
    * @param parallelism       parallelism for the reduce-by operation
@@ -708,8 +691,10 @@ public class HoodieTableMetadataUtil {
         return record1;
       } else {
         // Both records are non-deleted
-        throw new HoodieIOException("Two HoodieRecord updates to the index is seen for same record key " + record2.getRecordKey() + ", record 1 : "
-            + record1 + ", record 2 : " + record2);
+        throw new HoodieMetadataException(String.format("Key %s appears more than once in this write for metadata partition %s, "
+            + "which holds one entry per key. Deduplicate the input before writing: set hoodie.combine.before.insert=true "
+            + "for insert and bulk_insert, or use upsert with hoodie.combine.before.upsert=true.",
+            record2.getRecordKey(), record2.getPartitionPath()));
       }
     }, parallelism).values();
   }
@@ -1880,6 +1865,13 @@ public class HoodieTableMetadataUtil {
   }
 
   /**
+   * Returns whether the file group count bounds ask for a fixed number of file groups, so that no estimate is needed.
+   */
+  public static boolean isFixedFileGroupCount(int minFileGroupCount, int maxFileGroupCount) {
+    return minFileGroupCount == maxFileGroupCount && minFileGroupCount != 0;
+  }
+
+  /**
    * Estimates the file group count to use for a MDT partition.
    *
    * @param partitionType         Type of the partition for which the file group count is to be estimated.
@@ -1896,15 +1888,14 @@ public class HoodieTableMetadataUtil {
     int fileGroupCount;
 
     long recordCount = -1;
-    // If a fixed number of file groups are desired
-    if ((minFileGroupCount == maxFileGroupCount) && (minFileGroupCount != 0)) {
+    if (isFixedFileGroupCount(minFileGroupCount, maxFileGroupCount)) {
       fileGroupCount = minFileGroupCount;
     } else {
       recordCount = recordCountSupplier.get();
       // Number of records to estimate for
       final long expectedNumRecords = (long) Math.ceil((float) recordCount * growthFactor);
       // Maximum records that should be written to each file group so that it does not go over the size limit required
-      final long maxRecordsPerFileGroup = maxFileGroupSizeBytes / Math.max(averageRecordSize, 1L);
+      final long maxRecordsPerFileGroup = Math.max(1L, maxFileGroupSizeBytes / Math.max(averageRecordSize, 1L));
       final long estimatedFileGroupCount = expectedNumRecords / maxRecordsPerFileGroup;
 
       if (estimatedFileGroupCount >= maxFileGroupCount) {
@@ -2131,44 +2122,6 @@ public class HoodieTableMetadataUtil {
     };
   }
 
-  private static Stream<HoodieRecord> collectAndProcessColumnMetadata(
-      List<List<HoodieColumnRangeMetadata<Comparable>>> fileColumnMetadata,
-      String partitionPath, boolean isTightBound,
-      Map<String, HoodieSchema> colsToIndexSchemaMap,
-      HoodieIndexVersion partitionStatsIndexVersion
-  ) {
-    return collectAndProcessColumnMetadata(partitionPath, isTightBound, Option.empty(), fileColumnMetadata.stream().flatMap(List::stream), colsToIndexSchemaMap, partitionStatsIndexVersion);
-  }
-
-  private static Stream<HoodieRecord> collectAndProcessColumnMetadata(Iterable<HoodieColumnRangeMetadata<Comparable>> fileColumnMetadataIterable, String partitionPath,
-                                                                      boolean isTightBound, Option<String> indexPartitionOpt,
-                                                                      Map<String, HoodieSchema> colsToIndexSchemaMap,
-                                                                      HoodieIndexVersion partitionStatsIndexVersion
-  ) {
-
-    List<HoodieColumnRangeMetadata<Comparable>> fileColumnMetadata = new ArrayList<>();
-    fileColumnMetadataIterable.forEach(fileColumnMetadata::add);
-    // Group by Column Name
-    return collectAndProcessColumnMetadata(partitionPath, isTightBound, indexPartitionOpt, fileColumnMetadata.stream(), colsToIndexSchemaMap, partitionStatsIndexVersion);
-  }
-
-  private static Stream<HoodieRecord> collectAndProcessColumnMetadata(String partitionPath, boolean isTightBound, Option<String> indexPartitionOpt,
-                                                                      Stream<HoodieColumnRangeMetadata<Comparable>> fileColumnMetadata,
-                                                                      Map<String, HoodieSchema> colsToIndexSchemaMap,
-                                                                      HoodieIndexVersion partitionStatsIndexVersion
-  ) {
-    // Group by Column Name
-    Map<String, List<HoodieColumnRangeMetadata<Comparable>>> columnMetadataMap =
-        fileColumnMetadata.collect(Collectors.groupingBy(HoodieColumnRangeMetadata::getColumnName, Collectors.toList()));
-
-    // Aggregate Column Ranges
-    Stream<HoodieColumnRangeMetadata<Comparable>> partitionStatsRangeMetadata = columnMetadataMap.entrySet().stream()
-        .map(entry -> FileFormatUtils.getColumnRangeInPartition(partitionPath, entry.getKey(), entry.getValue(), colsToIndexSchemaMap, partitionStatsIndexVersion));
-
-    // Create Partition Stats Records
-    return HoodieMetadataPayload.createPartitionStatsRecords(partitionPath, partitionStatsRangeMetadata.collect(Collectors.toList()), false, isTightBound, indexPartitionOpt);
-  }
-
   public static HoodieData<HoodieRecord> collectAndProcessExprIndexPartitionStatRecords(HoodiePairData<String, HoodieColumnRangeMetadata<Comparable>> fileColumnMetadata,
                                                                                         boolean isTightBound, Option<String> indexPartitionOpt) {
     // Step 1: Group by partition name
@@ -2221,12 +2174,12 @@ public class HoodieTableMetadataUtil {
     return engineContext.parallelize(partitionToFileNames, parallelism).flatMap(partitionInfo -> {
       final String partitionPath = partitionInfo.getKey();
       // Step 1: Collect Column Metadata for Each File
-      List<List<HoodieColumnRangeMetadata<Comparable>>> fileColumnMetadata = partitionInfo.getValue().stream()
-          .map(fileName -> getFileStatsRangeMetadata(partitionPath, fileName, dataTableMetaClient, new ArrayList<>(columnsToIndexSchemaMap.keySet()), false,
-              metadataConfig.getMaxReaderBufferSize(), partitionStatsIndexVersion))
+      List<HoodieColumnRangeMetadata<Comparable>> fileColumnMetadata = partitionInfo.getValue().stream()
+          .flatMap(fileName -> getFileStatsRangeMetadata(partitionPath, fileName, dataTableMetaClient, new ArrayList<>(columnsToIndexSchemaMap.keySet()), false,
+              metadataConfig.getMaxReaderBufferSize(), partitionStatsIndexVersion).stream())
           .collect(Collectors.toList());
 
-      return collectAndProcessColumnMetadata(fileColumnMetadata, partitionPath, true, columnsToIndexSchemaMap, partitionStatsIndexVersion).iterator();
+      return convertMetadataToPartitionStatsRecords(partitionPath, fileColumnMetadata, partitionInfo.getValue(), columnsToIndexSchemaMap, partitionStatsIndexVersion).iterator();
     });
   }
 
@@ -2253,27 +2206,34 @@ public class HoodieTableMetadataUtil {
     return readColumnRangeMetadataFrom(partitionPath, fileName, datasetMetaClient, columnsToIndex, maxBufferSize, indexVersion);
   }
 
-  public static HoodieData<HoodieRecord> convertMetadataToPartitionStatsRecords(HoodiePairData<String, List<HoodieColumnRangeMetadata<Comparable>>> columnRangeMetadataPartitionPair,
-                                                                                 HoodieTableMetaClient dataMetaClient,
-                                                                                 Map<String, HoodieSchema> colsToIndexSchemaMap,
-                                                                                 HoodieIndexVersion partitionStatsIndexVersion
-  ) {
-    try {
-      return columnRangeMetadataPartitionPair
-          .flatMapValues(List::iterator)
-          .groupByKey()
-          .map(pair -> {
-            final String partitionName = pair.getLeft();
-            return collectAndProcessColumnMetadata(pair.getRight(), partitionName, isShouldScanColStatsForTightBound(dataMetaClient), Option.empty(), colsToIndexSchemaMap, partitionStatsIndexVersion);
-          })
-          .flatMap(recordStream -> recordStream.iterator());
-    } catch (Exception e) {
-      throw new HoodieException("Failed to generate column stats records for metadata table", e);
-    }
-  }
-
-  public static boolean isShouldScanColStatsForTightBound(HoodieTableMetaClient dataMetaClient) {
-    return MetadataPartitionType.COLUMN_STATS.isMetadataPartitionAvailable(dataMetaClient);
+  /**
+   * Generates partition statistics only for columns with statistics covering every expected base and log file.
+   * Incomplete columns produce partition stats delete records to invalidate any previously stored bounds for those columns.
+   * The expected file names must come from the file inventory, independently of statistics extraction.
+   */
+  public static Stream<HoodieRecord> convertMetadataToPartitionStatsRecords(String partitionPath,
+                                                                           List<HoodieColumnRangeMetadata<Comparable>> fileColumnMetadata,
+                                                                           Set<String> expectedFileNames,
+                                                                           Map<String, HoodieSchema> colsToIndexSchemaMap,
+                                                                           HoodieIndexVersion partitionStatsIndexVersion) {
+    Map<String, List<HoodieColumnRangeMetadata<Comparable>>> columnMetadataMap = fileColumnMetadata.stream()
+        // Negative counts belong to missing/deleted statistics, whereas all-null and empty files have valid counts.
+        .filter(range -> range.getValueCount() >= 0 && range.getNullCount() >= 0)
+        .collect(Collectors.groupingBy(HoodieColumnRangeMetadata::getColumnName));
+    return colsToIndexSchemaMap.keySet().stream().flatMap(column -> {
+      List<HoodieColumnRangeMetadata<Comparable>> ranges = columnMetadataMap.getOrDefault(column, Collections.emptyList());
+      Set<String> coveredFiles = ranges.stream()
+          .map(range -> new StoragePath(range.getFilePath()).getName())
+          .collect(Collectors.toSet());
+      if (expectedFileNames.isEmpty() || !coveredFiles.containsAll(expectedFileNames)) {
+        // Omitting an incomplete update would leave the old, potentially narrower bounds in use.
+        return HoodieMetadataPayload.createPartitionStatsRecords(partitionPath,
+            Collections.singletonList(HoodieColumnRangeMetadata.stub(partitionPath, column, partitionStatsIndexVersion)), true, true, Option.empty());
+      }
+      HoodieColumnRangeMetadata<Comparable> partitionRange = FileFormatUtils.getColumnRangeInPartition(
+          partitionPath, column, ranges, colsToIndexSchemaMap, partitionStatsIndexVersion);
+      return HoodieMetadataPayload.createPartitionStatsRecords(partitionPath, Collections.singletonList(partitionRange), false, true, Option.empty());
+    });
   }
 
   public static HoodieIndexDefinition getHoodieIndexDefinition(String indexName, HoodieTableMetaClient metaClient) {
