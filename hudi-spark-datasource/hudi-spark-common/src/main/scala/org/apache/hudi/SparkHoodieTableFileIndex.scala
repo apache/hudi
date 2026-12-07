@@ -296,7 +296,14 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
         logInfo("Partition path prefix analysis is disabled; falling back to fetching all partitions")
         getAllQueryPartitionPaths.asScala
       } else {
-        tryPushDownPartitionPredicates(partitionColumnNames, partitionPruningPredicates)
+        // NOTE: Partition paths are matched by their bytes, so a predicate over a string of a non-binary collation
+        //       can not narrow the listing. The pruning below still applies it, under its collation
+        val pushablePredicates = partitionPruningPredicates.filterNot(hasNonBinaryCollation)
+        if (pushablePredicates.isEmpty) {
+          getAllQueryPartitionPaths.asScala
+        } else {
+          tryPushDownPartitionPredicates(partitionColumnNames, pushablePredicates)
+        }
       }
 
       // NOTE: In some cases, like for ex, when non-encoded slash '/' is used w/in the partition column's value,
@@ -338,6 +345,14 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
   //   nested_record.level = 'INFO'   → GetStructField path "nested_record.level" → true
   //   nested_record.nested_int = 10  → GetStructField path "nested_record.nested_int" → false
   //   IsNotNull(nested_record)       → AttributeReference "nested_record" not in partitionColumnNames → false
+  /**
+   * Whether the expression holds a string whose collation does not compare or order by its UTF-8 bytes (Spark 4,
+   * for ex "a" = "A" under UTF8_LCASE). Partition paths, index stats and index keys are byte-ordered, so such a
+   * predicate can not be matched against them
+   */
+  protected def hasNonBinaryCollation(expr: Expression): Boolean =
+    expr.find(e => sparkAdapter.hasNonBinaryCollation(e.dataType)).isDefined
+
   private def referencesOnlyPartitionColumns(expr: Expression): Boolean = {
     val resolve = spark.sessionState.analyzer.resolver
     val partitionColumnNames = getPartitionColumns

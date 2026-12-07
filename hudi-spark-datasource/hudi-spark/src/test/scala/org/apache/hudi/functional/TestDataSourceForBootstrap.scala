@@ -20,16 +20,21 @@ package org.apache.hudi.functional
 import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, DefaultSparkRecordMerger, HoodieDataSourceHelpers}
 import org.apache.hudi.bootstrap.SparkParquetBootstrapDataProvider
 import org.apache.hudi.client.bootstrap.selector.{FullRecordBootstrapModeSelector, MetadataOnlyBootstrapModeSelector}
+import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieStorageConfig}
-import org.apache.hudi.common.model.HoodieRecord
+import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.function.SerializableFunctionUnchecked
+import org.apache.hudi.common.model.{FileSlice, HoodieRecord, HoodieRecordGlobalLocation}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.table.timeline.HoodieTimeline
 import org.apache.hudi.common.testutils.HoodieTestUtils
-import org.apache.hudi.config.{HoodieBootstrapConfig, HoodieClusteringConfig, HoodieCompactionConfig, HoodieWriteConfig}
+import org.apache.hudi.config.{HoodieBootstrapConfig, HoodieClusteringConfig, HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.functional.TestDataSourceForBootstrap.{dropMetaCols, sort}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import org.apache.hudi.index.HoodieIndex
 import org.apache.hudi.keygen.{NonpartitionedKeyGenerator, SimpleKeyGenerator}
+import org.apache.hudi.metadata.HoodieBackedTableMetadata
 import org.apache.hudi.storage.{HoodieStorage, StoragePath}
 import org.apache.hudi.testutils.{DataSourceTestUtils, HoodieClientTestUtils}
 
@@ -38,7 +43,7 @@ import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.functions.{col, lit}
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
-import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{CsvSource, EnumSource}
@@ -622,6 +627,113 @@ class TestDataSourceForBootstrap {
     assertEquals(numRecordsUpdate, hoodieROViewDF2.filter(s"timestamp == $updateTimestamp").count())
 
     verifyIncrementalViewResult(commitInstantTime1, commitInstantTime2, commitInstantCompletionTime1, isPartitioned = true, isHiveStylePartitioned = true)
+  }
+
+  @ParameterizedTest
+  @CsvSource(value = Array(
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,false",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,false",
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,false,false",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,false,false",
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.FullRecordBootstrapModeSelector,true,false",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.FullRecordBootstrapModeSelector,false,false",
+    "COPY_ON_WRITE,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,true",
+    "MERGE_ON_READ,org.apache.hudi.client.bootstrap.selector.MetadataOnlyBootstrapModeSelector,true,true"
+  ))
+  def testRecordIndexOnBootstrappedTable(tableType: String, bootstrapSelector: String, globalIndex: Boolean,
+                                         secondaryIndex: Boolean): Unit = {
+    val jsc = JavaSparkContext.fromSparkContext(spark.sparkContext)
+    val sourceDF = TestBootstrap.generateTestRawTripDataset(Instant.now.toEpochMilli, 0, numRecords, partitionPaths.asJava,
+      jsc, spark.sqlContext)
+    sourceDF.write.format("parquet")
+      .partitionBy("datestr")
+      .mode(SaveMode.Overwrite)
+      .save(srcPath)
+
+    val writeOpts = commonOpts ++ Map(
+      DataSourceWriteOptions.HIVE_STYLE_PARTITIONING.key -> "true",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "datestr",
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+      HoodieBootstrapConfig.MODE_SELECTOR_CLASS_NAME.key -> bootstrapSelector
+    )
+    val bootstrapInstant = runBootstrapAndVerifyCommit(tableType, writeOpts, classOf[SimpleKeyGenerator].getName)
+    val bootstrappedLocations = spark.read.format("hudi").load(basePath)
+      .select("_hoodie_record_key", "_hoodie_partition_path", "_hoodie_file_name").collect()
+      .map(row => row.getString(0) -> (row.getString(1), FSUtils.getFileId(row.getString(2)))).toMap
+    assertEquals(numRecords, bootstrappedLocations.size)
+
+    // the first write with the record index enabled builds it, and the secondary index, from the bootstrapped file groups
+    val secondaryIndexOpts = if (secondaryIndex) {
+      Map(HoodieMetadataConfig.SECONDARY_INDEX_NAME.key -> "idx_rider", HoodieMetadataConfig.SECONDARY_INDEX_COLUMN.key -> "rider")
+    } else {
+      Map.empty[String, String]
+    }
+    val recordIndexOpts = writeOpts ++ secondaryIndexOpts ++ (if (globalIndex) {
+      Map(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true",
+        HoodieIndexConfig.INDEX_TYPE.key -> HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX.name)
+    } else {
+      Map(HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true",
+        HoodieIndexConfig.INDEX_TYPE.key -> HoodieIndex.IndexType.RECORD_LEVEL_INDEX.name)
+    })
+    upsertDriver(recordIndexOpts, sourceDF, verificationRowKey, updatedVerificationVal)
+
+    val recordIndexLocations = readRecordIndexLocations()
+    assertEquals(bootstrappedLocations.keySet, recordIndexLocations.keySet, "The record index should hold every bootstrapped key")
+    bootstrappedLocations.foreach { case (recordKey, (partitionPath, fileId)) =>
+      val location = recordIndexLocations(recordKey)
+      assertEquals(partitionPath, location.getPartitionPath, s"Partition of $recordKey")
+      assertEquals(fileId, location.getFileId, s"File group of $recordKey")
+      assertEquals(bootstrapInstant, location.getInstantTime, s"Instant time of $recordKey")
+    }
+
+    // an upsert of another bootstrapped key, tagged by the record index, updates it in place
+    val otherRowKey = "trip_1"
+    upsertDriver(recordIndexOpts, sourceDF, otherRowKey, updatedVerificationVal)
+    val readDF = spark.read.format("hudi").load(basePath)
+    assertEquals(numRecords, readDF.count())
+    assertEquals(numRecords, readDF.select("_row_key").distinct().count())
+    Seq(verificationRowKey, otherRowKey).foreach { recordKey =>
+      assertEquals(updatedVerificationVal,
+        readDF.filter(col("_row_key") === recordKey).select(verificationCol).first.getString(0))
+    }
+    assertEquals(bootstrappedLocations.map { case (recordKey, (_, fileId)) => recordKey -> fileId },
+      readRecordIndexLocations().map { case (recordKey, location) => recordKey -> location.getFileId },
+      "The updates should stay in the bootstrapped file groups")
+
+    if (secondaryIndex) {
+      assertTrue(HoodieTestUtils.createMetaClient(storage, basePath).getTableConfig.getMetadataPartitions.contains("secondary_index_idx_rider"),
+        "The secondary index should be built")
+      Seq(true, false).foreach { dataSkipping =>
+        val df = spark.read.format("hudi")
+          .option(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key, dataSkipping.toString)
+          .load(basePath)
+        Seq("rider_0" -> Seq(verificationRowKey), "rider_5" -> Seq("trip_5"), "rider_missing" -> Seq.empty).foreach { case (rider, expectedRowKeys) =>
+          assertEquals(expectedRowKeys, df.filter(col("rider") === rider).select("_row_key").collect().map(_.getString(0)).toSeq,
+            s"Rows with rider $rider and data skipping $dataSkipping")
+        }
+      }
+    }
+  }
+
+  private def upsertDriver(writeOpts: Map[String, String], sourceDF: DataFrame, recordKey: String, driver: String): Unit = {
+    sourceDF.filter(col("_row_key") === recordKey).withColumn(verificationCol, lit(driver))
+      .write
+      .format("hudi")
+      .options(writeOpts)
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Append)
+      .save(basePath)
+  }
+
+  private def readRecordIndexLocations(): Map[String, HoodieRecordGlobalLocation] = {
+    val metadata = new HoodieBackedTableMetadata(new HoodieSparkEngineContext(JavaSparkContext.fromSparkContext(spark.sparkContext)),
+      storage, HoodieMetadataConfig.newBuilder().enable(true).build(), basePath)
+    val allFileSlices: SerializableFunctionUnchecked[java.util.List[FileSlice], java.util.List[FileSlice]] = fileSlices => fileSlices
+    try {
+      metadata.readRecordIndexLocations(allFileSlices).collectAsList().asScala.map(pair => pair.getKey -> pair.getValue).toMap
+    } finally {
+      metadata.close()
+    }
   }
 
   def runBootstrapAndVerifyCommit(tableType: String,

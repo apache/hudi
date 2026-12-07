@@ -71,9 +71,9 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
       computeCandidateFileNames(fileIndex, queryFilters, queryReferencedColumns, prunedPartitionsAndFileSlices, shouldPushDownFilesFilter)
     } catch {
       case NonFatal(e) =>
-        spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
-          case DataSkippingFailureMode.Fallback.value => Option.empty
-          case DataSkippingFailureMode.Strict.value => throw e;
+        DataSkippingFailureMode.fromConf(spark, e) match {
+          case DataSkippingFailureMode.Fallback => Option.empty
+          case DataSkippingFailureMode.Strict => throw e;
         }
     }
   }
