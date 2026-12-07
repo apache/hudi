@@ -27,7 +27,9 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.io.storage.row.HoodieRowDataCreateHandle;
+import org.apache.hudi.sink.bucket.BucketBulkInsertWriterHelper;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieFlinkTable;
 import org.apache.hudi.util.DataTypeUtils;
@@ -73,6 +75,8 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -323,15 +327,78 @@ public class TestBulkInsertWriteHelper {
     BulkInsertWriterHelper helper = newWriterHelper();
     HoodieRowDataCreateHandle handle = mock(HoodieRowDataCreateHandle.class);
     WriteStatus status = new WriteStatus();
-    when(handle.close()).thenReturn(status);
+    Thread callingThread = Thread.currentThread();
+    when(handle.close()).thenAnswer(invocation -> {
+      assertSame(callingThread, Thread.currentThread());
+      return status;
+    });
     helper.handles.put("par1", handle);
+    helper.handle = handle;
 
     helper.close();
     helper.close();
 
     verify(handle).close();
     assertTrue(helper.handles.isEmpty());
+    assertNull(helper.handle);
     assertEquals(Arrays.asList(status), helper.getWriteStatuses(1));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false", "true"})
+  void testFailedSingletonClosePreservesExceptionAndCanRetry(boolean runtimeFailure) throws Exception {
+    BulkInsertWriterHelper helper = newWriterHelper();
+    HoodieRowDataCreateHandle handle = mock(HoodieRowDataCreateHandle.class);
+    WriteStatus status = new WriteStatus();
+    Exception failure = runtimeFailure ? new IllegalStateException("close failed") : new IOException("close failed");
+    when(handle.close()).thenThrow(failure).thenReturn(status);
+    helper.handles.put("par1", handle);
+    helper.handle = handle;
+
+    CompletionException thrown = assertThrows(CompletionException.class, () -> helper.getWriteStatuses(1));
+    if (runtimeFailure) {
+      assertSame(failure, thrown.getCause());
+    } else {
+      assertTrue(thrown.getCause() instanceof HoodieIOException);
+      assertSame(failure, thrown.getCause().getCause());
+    }
+    assertSame(handle, helper.handles.get("par1"));
+    assertSame(handle, helper.handle);
+
+    assertEquals(Arrays.asList(status), helper.getWriteStatuses(1));
+    assertEquals(Arrays.asList(status), helper.getWriteStatuses(1));
+    assertTrue(helper.handles.isEmpty());
+    assertNull(helper.handle);
+    verify(handle, times(2)).close();
+  }
+
+  @Test
+  void testSortedBucketTransitionsPreserveEveryRecord() throws Exception {
+    conf.set(FlinkOptions.OPERATION, "bulk_insert");
+    conf.set(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT, true);
+    HoodieFlinkTable<?> table = FlinkTables.createTable(conf);
+    List<String> expectedKeys = new ArrayList<>();
+    List<WriteStatus> statuses;
+    try (BucketBulkInsertWriterHelper helper = new BucketBulkInsertWriterHelper(conf, table, table.getConfig(),
+        WriteClientTestUtils.createNewInstantTime(), 1, 1, 0, TestConfigurations.ROW_TYPE)) {
+      for (int i = 0; i < TestData.DATA_SET_INSERT.size(); i++) {
+        RowData row = TestData.DATA_SET_INSERT.get(i);
+        helper.write(GenericRowData.of(StringData.fromString("file-group-" + i / 2), row));
+        expectedKeys.add(row.getString(0).toString());
+      }
+      statuses = helper.getWriteStatuses(1);
+    }
+    assertEquals(4, statuses.size());
+    List<String> actualKeys = new ArrayList<>();
+    for (WriteStatus status : statuses) {
+      assertFalse(status.hasErrors());
+      assertEquals(2, status.getStat().getNumWrites());
+      StoragePath file = new StoragePath(tempFile.getAbsolutePath(), status.getStat().getPath());
+      for (GenericRecord row : new ParquetUtils().readAvroRecords(table.getStorage(), file)) {
+        actualKeys.add(row.get("uuid").toString());
+      }
+    }
+    assertEquals(expectedKeys, actualKeys);
   }
 
   private BulkInsertWriterHelper newWriterHelper() {
