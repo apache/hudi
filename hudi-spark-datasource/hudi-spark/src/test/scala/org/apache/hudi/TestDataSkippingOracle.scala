@@ -129,7 +129,7 @@ object TestDataSkippingOracle {
 
   private def ts(instant: String): Timestamp = Timestamp.from(Instant.parse(instant))
 
-  // NOTE: NaN is left out on purpose until writer-side NaN stats handling is fixed (#18754, #21091)
+  // NOTE: NaN is left out on purpose until writer-side NaN stats handling is fixed (#18754, #18792)
   def edgeValues(column: String, profile: Profile): Seq[Any] = (column, profile) match {
     case ("i", Edge) => Seq(Int.MinValue, Int.MinValue + 1, -1000, -3, -2, -1, 0, 1, 2, 3, 5, 7, 100, 1000, Int.MaxValue - 1, Int.MaxValue)
     case ("i", Clean) => Seq(-1000, -3, -2, -1, 0, 1, 2, 3, 5, 7, 100, 1000)
