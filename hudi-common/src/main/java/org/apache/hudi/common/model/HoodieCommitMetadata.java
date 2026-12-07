@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.timeline.TimelineMetadataUtils.deserializeAvroMetadata;
@@ -178,6 +179,16 @@ public class HoodieCommitMetadata implements Serializable {
    */
   public Map<String, StoragePathInfo> getFullPathToInfo(HoodieStorage storage, String basePath,
                                                         Predicate<String> partitionFilter) {
+    return getFullPathToInfo(basePath, partitionFilter, storage::getDefaultBlockSize);
+  }
+
+  /** Returns write paths and sizes from metadata alone, with no filesystem block-size lookup. */
+  public Map<String, StoragePathInfo> getFullPathToInfo(String basePath, Predicate<String> partitionFilter) {
+    return getFullPathToInfo(basePath, partitionFilter, path -> 0L);
+  }
+
+  private Map<String, StoragePathInfo> getFullPathToInfo(String basePath, Predicate<String> partitionFilter,
+                                                         ToLongFunction<StoragePath> blockSizeLookup) {
     Map<String, StoragePathInfo> fullPathToInfoMap = new HashMap<>();
     for (Map.Entry<String, List<HoodieWriteStat>> partition : getPartitionToWriteStats().entrySet()) {
       if (!partitionFilter.test(partition.getKey())) {
@@ -188,7 +199,7 @@ public class HoodieCommitMetadata implements Serializable {
         StoragePath fullPath = relativeFilePath != null
             ? FSUtils.constructAbsolutePath(basePath, relativeFilePath) : null;
         if (fullPath != null) {
-          long blockSize = storage.getDefaultBlockSize(fullPath);
+          long blockSize = blockSizeLookup.applyAsLong(fullPath);
           StoragePathInfo pathInfo = new StoragePathInfo(
               fullPath, stat.getFileSizeInBytes(), false, (short) 0, blockSize, 0);
           fullPathToInfoMap.put(fullPath.toString(), pathInfo);

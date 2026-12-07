@@ -287,6 +287,40 @@ public class TestWriteProfiles {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 1, 5})
+  void testBoundedMorDoesNotResolveOlderMountAfterNewerMiss(int threshold) {
+    Configuration conf = new Configuration();
+    Path base = new Path(tempDir.getAbsolutePath());
+    HoodieStorage storage = Mockito.spy(
+        HoodieStorageUtils.getStorage(base.toString(), HadoopFSUtils.getStorageConf(conf)));
+    StoragePath older = new StoragePath(base.toString(), "old/a_1-0-1_001.parquet");
+    doThrow(new IllegalArgumentException("Older mount unavailable")).when(storage).getDefaultBlockSize(older);
+    List<HoodieCommitMetadata> commits = Arrays.asList(
+        commit(stat("old", "a", older.getName())), commit(stat("new", "b", "b_1-0-1_002.parquet")));
+    try (MockedStatic<HoodieStorageUtils> factory = mockStatic(HoodieStorageUtils.class)) {
+      factory.when(() -> HoodieStorageUtils.getStorage(anyString(), any())).thenReturn(storage);
+      assertNull(WriteProfiles.getFilesFromMetadata(
+          base, conf, commits, HoodieTableType.MERGE_ON_READ, false, p -> true, threshold, 2));
+      verify(storage, never()).getDefaultBlockSize(older);
+    }
+  }
+
+  @Test
+  void testStreamingMorChecksRepeatedMissingLogOnce() throws IOException {
+    Configuration conf = new Configuration();
+    Path base = new Path(tempDir.getAbsolutePath());
+    HoodieStorage storage = Mockito.spy(
+        HoodieStorageUtils.getStorage(base.toString(), HadoopFSUtils.getStorageConf(conf)));
+    HoodieCommitMetadata commit = commit(stat("p", "f", ".f_001.log.1_1-0-1"));
+    try (MockedStatic<HoodieStorageUtils> factory = mockStatic(HoodieStorageUtils.class)) {
+      factory.when(() -> HoodieStorageUtils.getStorage(anyString(), any())).thenReturn(storage);
+      assertEquals(Collections.emptyList(), WriteProfiles.getFilesFromMetadata(
+          base, conf, Arrays.asList(commit, commit), HoodieTableType.MERGE_ON_READ, true, p -> true, 2, 2));
+      verify(storage).getPathInfo(new StoragePath(base.toString(), "p/.f_001.log.1_1-0-1"));
+    }
+  }
+
   @Test
   void testStreamingCowMultipleMissingVersionsBelowThresholdFallsBackToOldest() throws IOException {
     createFiles("par1/f1_1-0-1_001.parquet");

@@ -548,9 +548,10 @@ public class FlinkOptions extends HoodieConfig {
       .withDescription("Minimum number of distinct candidate files in the same directory to trigger a single "
           + "directory listing instead of per-file existence checks during incremental and streaming reads. "
           + "When unset (default) or <= 0, per-file existence checks are always used. When set to a positive integer N, "
-          + "directories with at least N distinct candidate paths are listed once and checked in memory, while "
+          + "the threshold counts the newest valid path per COW file ID or each distinct MOR path. Qualifying "
+          + "directories are listed once and checked in memory, while "
           + "smaller directories continue to use per-file existence checks. Note that directory listing requires "
-          + "read/list permission on partition directories (e.g. on HDFS, traversal permission alone allows stating "
+          + "read/list permission on partition directories (e.g. on HDFS, traversal permission alone allows checking "
           + "known files but fails once a directory reaches this threshold).");
 
   @AdvancedConfig
@@ -558,7 +559,7 @@ public class FlinkOptions extends HoodieConfig {
       .key("read.file-existence-check.parallelism")
       .intType()
       .defaultValue(8)
-      .withDescription("Parallelism of directory-batched file existence checks during incremental and streaming "
+      .withDescription("Maximum number of concurrent directory listings during incremental and streaming "
           + "reads when 'read.file-existence-check.list-threshold' is configured, default 8. Higher values reduce "
           + "split-discovery latency across many partitions, but can increase peak JobManager heap usage: on "
           + "filesystems using Hadoop's default filtered listStatus, each in-flight listing may materialize a full "

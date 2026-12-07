@@ -19,8 +19,10 @@
 package org.apache.hudi.sink.partitioner.profile;
 
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
@@ -45,17 +47,16 @@ import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Factory for {@link WriteProfile}.
@@ -143,15 +144,23 @@ public class WriteProfiles {
       boolean ignoreMissingFiles,
       Predicate<String> partitionFilter) {
     HoodieStorage storage = HoodieStorageUtils.getStorage(basePath.toString(), HadoopFSUtils.getStorageConf(hadoopConf));
+    return resolveFiles(storage, basePath.toString(), metadataList, tableType, ignoreMissingFiles, partitionFilter,
+        path -> StreamerUtil.fileExists(storage, path));
+  }
+
+  @Nullable
+  private static List<StoragePathInfo> resolveFiles(
+      HoodieStorage storage, String basePath, List<HoodieCommitMetadata> metadataList, HoodieTableType tableType,
+      boolean ignoreMissingFiles, Predicate<String> partitionFilter, Predicate<StoragePath> exists) {
     Map<String, StoragePathInfo> uniqueIdToInfoMap = new HashMap<>();
     // If a file has been touched multiple times in the given commits, the return value should keep the one
     // from the latest commit, so here we traverse in reverse order
     for (int i = metadataList.size() - 1; i >= 0; i--) {
       for (Map.Entry<String, StoragePathInfo> entry : getFilesToRead(storage, metadataList.get(i),
-          basePath.toString(), tableType, partitionFilter).entrySet()) {
+          basePath, tableType, partitionFilter).entrySet()) {
         if (StreamerUtil.isValidFile(entry.getValue())
             && !uniqueIdToInfoMap.containsKey(entry.getKey())) {
-          if (StreamerUtil.fileExists(storage, entry.getValue().getPath())) {
+          if (exists.test(entry.getValue().getPath())) {
             uniqueIdToInfoMap.put(entry.getKey(), entry.getValue());
           } else if (!ignoreMissingFiles) {
             return null;
@@ -191,121 +200,90 @@ public class WriteProfiles {
     }
 
     HoodieStorage storage = HoodieStorageUtils.getStorage(basePath.toString(), HadoopFSUtils.getStorageConf(hadoopConf));
-    // Keep the newest candidate per key directly and allocate a fallback deque only when
-    // ignoreMissingFiles is enabled and a second distinct version arrives for the same key.
-    Map<String, StoragePathInfo> latestByKey = new LinkedHashMap<>();
-    Map<String, Deque<StoragePathInfo>> fallbacksByKey = null;
-    for (int i = metadataList.size() - 1; i >= 0; i--) {
-      for (Map.Entry<String, StoragePathInfo> entry : getFilesToRead(
-          storage, metadataList.get(i), basePath.toString(), tableType, partitionFilter).entrySet()) {
-        StoragePathInfo fileInfo = entry.getValue();
-        if (!StreamerUtil.isValidFile(fileInfo)) {
-          continue;
-        }
-        String key = entry.getKey();
-        StoragePathInfo existing = latestByKey.putIfAbsent(key, fileInfo);
-        if (existing != null && ignoreMissingFiles) {
-          Deque<StoragePathInfo> fallbacks = fallbacksByKey != null ? fallbacksByKey.get(key) : null;
-          StoragePath lastPath = fallbacks != null ? fallbacks.peekLast().getPath() : existing.getPath();
-          if (!lastPath.equals(fileInfo.getPath())) {
-            if (fallbacksByKey == null) {
-              fallbacksByKey = new HashMap<>();
-            }
-            if (fallbacks == null) {
-              fallbacks = new ArrayDeque<>();
-              fallbacksByKey.put(key, fallbacks);
-            }
-            fallbacks.add(fileInfo);
-          }
-        }
-      }
+    long start = System.currentTimeMillis();
+    String tablePath = basePath.toString();
+    Map<StoragePath, Supplier<Set<String>>> directories = planDirectoryListings(
+        tablePath, metadataList, tableType, partitionFilter, ignoreMissingFiles, listThreshold);
+    try (FileExistenceChecker checker = new FileExistenceChecker(storage, directories, existenceCheckParallelism)) {
+      List<StoragePathInfo> files = resolveFiles(storage, tablePath, metadataList, tableType, ignoreMissingFiles,
+          partitionFilter, checker::exists);
+      log.info("Checked files from {} commits under {} in {} ms with {} directory listings and {} single file checks",
+          metadataList.size(), basePath, System.currentTimeMillis() - start, checker.getDirectoryListings(),
+          checker.getSingleFileChecks());
+      return files;
     }
-    if (latestByKey.isEmpty()) {
-      return new ArrayList<>();
-    }
-
-    long startMs = System.currentTimeMillis();
-    FileExistenceChecker checker = new FileExistenceChecker(
-        storage, listThreshold, existenceCheckParallelism);
-    if (!ignoreMissingFiles) {
-      List<StoragePathInfo> orderedFiles = new ArrayList<>(latestByKey.values());
-      List<StoragePath> orderedPaths = new ArrayList<>(orderedFiles.size());
-      for (StoragePathInfo fileInfo : orderedFiles) {
-        orderedPaths.add(fileInfo.getPath());
-      }
-      StoragePath missingPath = checker.findFirstMissing(orderedPaths);
-      if (missingPath != null) {
-        log.info("File {} written by the commits to read under {} is missing", missingPath, basePath);
-        return null;
-      }
-      log.info("Checked existence of {} files for {} commits under {} in {} ms with {} directory listings "
-              + "({} matched entries) and {} single file checks, 0 files missing",
-          orderedFiles.size(), metadataList.size(), basePath, System.currentTimeMillis() - startMs,
-          checker.getDirectoryListings(), checker.getMatchedListedEntries(), checker.getSingleFileChecks());
-      return orderedFiles;
-    }
-
-    List<StoragePathInfo> existingFiles = new ArrayList<>(latestByKey.size());
-    int checkedFiles = 0;
-    int missingFiles = 0;
-    Map<String, StoragePathInfo> currentRound = latestByKey;
-    while (!currentRound.isEmpty()) {
-      List<StoragePath> batchPaths = new ArrayList<>(currentRound.size());
-      for (StoragePathInfo fileInfo : currentRound.values()) {
-        batchPaths.add(fileInfo.getPath());
-      }
-      if (fallbacksByKey == null || fallbacksByKey.isEmpty()) {
-        checker.check(batchPaths);
-      } else {
-        Map<String, Deque<StoragePathInfo>> remainingFallbacks = fallbacksByKey;
-        checker.check(batchPaths, listedDirs -> collectPrefetchPaths(remainingFallbacks, listedDirs));
-      }
-      checkedFiles += batchPaths.size();
-
-      Map<String, StoragePathInfo> nextRound = null;
-      for (Map.Entry<String, StoragePathInfo> entry : currentRound.entrySet()) {
-        StoragePathInfo candidate = entry.getValue();
-        if (checker.exists(candidate.getPath())) {
-          existingFiles.add(candidate);
-          if (fallbacksByKey != null) {
-            fallbacksByKey.remove(entry.getKey());
-          }
-        } else {
-          missingFiles++;
-          Deque<StoragePathInfo> remaining = fallbacksByKey != null ? fallbacksByKey.get(entry.getKey()) : null;
-          if (remaining != null && !remaining.isEmpty()) {
-            if (nextRound == null) {
-              nextRound = new LinkedHashMap<>();
-            }
-            nextRound.put(entry.getKey(), remaining.pollFirst());
-            if (remaining.isEmpty()) {
-              fallbacksByKey.remove(entry.getKey());
-            }
-          }
-        }
-      }
-      currentRound = nextRound != null ? nextRound : Collections.emptyMap();
-    }
-    log.info("Checked existence of {} files for {} commits under {} in {} ms with {} directory listings "
-            + "({} matched entries) and {} single file checks, {} files missing",
-        checkedFiles, metadataList.size(), basePath, System.currentTimeMillis() - startMs,
-        checker.getDirectoryListings(), checker.getMatchedListedEntries(), checker.getSingleFileChecks(), missingFiles);
-    return existingFiles;
   }
 
-  private static Collection<StoragePath> collectPrefetchPaths(
-      Map<String, Deque<StoragePathInfo>> fallbacksByKey,
-      Set<StoragePath> listedDirectories) {
-    List<StoragePath> prefetchPaths = new ArrayList<>();
-    for (Deque<StoragePathInfo> versions : fallbacksByKey.values()) {
-      for (StoragePathInfo version : versions) {
-        StoragePath path = version.getPath();
-        if (listedDirectories.contains(path.getParent())) {
-          prefetchPaths.add(path);
+  private static Map<StoragePath, Supplier<Set<String>>> planDirectoryListings(
+      String basePath, List<HoodieCommitMetadata> commits, HoodieTableType tableType,
+      Predicate<String> partitionFilter, boolean ignoreMissingFiles, int threshold) {
+    Map<StoragePath, Set<String>> firstChoices = new LinkedHashMap<>();
+    Set<String> seenKeys = new HashSet<>();
+    Set<StoragePath> withOlderVersions = new HashSet<>();
+    boolean streamingCow = ignoreMissingFiles && tableType == HoodieTableType.COPY_ON_WRITE;
+    for (int i = commits.size() - 1; i >= 0; i--) {
+      HoodieCommitMetadata commit = commits.get(i);
+      Map<String, StoragePathInfo> candidates = tableType == HoodieTableType.COPY_ON_WRITE
+          ? commit.getFileIdToInfo(basePath, partitionFilter) : commit.getFullPathToInfo(basePath, partitionFilter);
+      candidates.forEach((key, info) -> {
+        if (StreamerUtil.isValidFile(info)) {
+          StoragePath path = info.getPath();
+          if (tableType == HoodieTableType.MERGE_ON_READ || seenKeys.add(key)) {
+            firstChoices.computeIfAbsent(path.getParent(), dir -> new HashSet<>()).add(path.getName());
+          } else if (streamingCow) {
+            withOlderVersions.add(path.getParent());
+          }
         }
-      }
+      });
     }
-    return prefetchPaths;
+    firstChoices.values().removeIf(names -> names.size() < threshold);
+    withOlderVersions.retainAll(firstChoices.keySet());
+
+    // Reference the original partition write-stat lists. Only in-flight listings need a set of historical
+    // filenames. Sparse partitions and single-version groups keep no queues of older StoragePathInfos.
+    Map<StoragePath, List<List<HoodieWriteStat>>> history = indexOlderStats(basePath, commits, partitionFilter, withOlderVersions);
+    Map<StoragePath, Supplier<Set<String>>> listings = new LinkedHashMap<>();
+    firstChoices.forEach((dir, names) -> {
+      List<List<HoodieWriteStat>> sources = history.getOrDefault(dir, Collections.emptyList());
+      listings.put(dir, () -> {
+        for (List<HoodieWriteStat> stats : sources) {
+          for (HoodieWriteStat stat : stats) {
+            if (stat.getPath() != null) {
+              StoragePath path = FSUtils.constructAbsolutePath(basePath, stat.getPath());
+              if (dir.equals(path.getParent())) {
+                names.add(path.getName());
+              }
+            }
+          }
+        }
+        return names;
+      });
+    });
+    return listings;
+  }
+
+  private static Map<StoragePath, List<List<HoodieWriteStat>>> indexOlderStats(
+      String basePath, List<HoodieCommitMetadata> commits, Predicate<String> partitionFilter, Set<StoragePath> directories) {
+    if (directories.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    Map<StoragePath, List<List<HoodieWriteStat>>> history = new HashMap<>();
+    for (int i = 0; i < commits.size() - 1; i++) {
+      commits.get(i).getPartitionToWriteStats().forEach((partition, stats) -> {
+        if (partitionFilter.test(partition)) {
+          Set<StoragePath> parents = new HashSet<>();
+          for (HoodieWriteStat stat : stats) {
+            if (stat.getPath() != null) {
+              StoragePath parent = FSUtils.constructAbsolutePath(basePath, stat.getPath()).getParent();
+              if (directories.contains(parent) && parents.add(parent)) {
+                history.computeIfAbsent(parent, dir -> new ArrayList<>()).add(stats);
+              }
+            }
+          }
+        }
+      });
+    }
+    return history;
   }
 
   private static Map<String, StoragePathInfo> getFilesToRead(
