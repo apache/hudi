@@ -50,7 +50,7 @@ use hudi::file_group::reader::FileGroupReader;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{ReadOptions, Table};
 use object_store::ObjectStore;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::AbortHandle;
 
 /// Opened tables kept by this process. A task that finds its table here skips
@@ -60,10 +60,21 @@ const TABLE_CACHE_CAPACITY: usize = 32;
 /// from the latest commit, which a task finding one here does not read again.
 const READER_CACHE_CAPACITY: usize = 64;
 /// File slices a partition reads at once: the one being consumed, and the next
-/// one, which opens and reads ahead meanwhile if it has no log files.
+/// one, which opens and reads ahead meanwhile if it has no log files, and opens
+/// ahead if it has log files and a permit is free.
 const SLICES_IN_FLIGHT: usize = 2;
 /// Batches a slice read may produce ahead of its consumer.
 const SLICE_READ_AHEAD: usize = 2;
+
+/// Slices with log files this process opens ahead of their consumer. Each holds
+/// a merge buffer on top of the one its partition is reading, so the count, a
+/// quarter of the runtime's workers (sized from the executor's cores, not the
+/// node's), bounds that extra memory for the whole executor rather than adding a
+/// buffer per task. First used inside the runtime, which `read_slice` checks.
+static LOG_SLICES_OPENED_AHEAD: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
+    Arc::new(Semaphore::new((workers / 4).max(1)))
+});
 
 /// What a task's table is opened from. The timeline snapshot changes with every
 /// instant added to, completed on or removed from the active timeline the
@@ -266,9 +277,12 @@ impl Drop for AbortOnDrop {
 
 /// Reads one file slice. A slice with no log files, on a Tokio runtime, reads
 /// on its own task, so it opens and fetches its first batches while the
-/// consumer is still on the previous slice. A slice with log files reads only
-/// when consumed, so at most one merge buffer is live per partition and a
-/// LIMIT never pays for a merge it does not read.
+/// consumer is still on the previous slice. A slice with log files opens ahead
+/// (its log scan and base footer, which are round trips) only while one of the
+/// process's [`LOG_SLICES_OPENED_AHEAD`] permits is free, and otherwise when
+/// consumed. On the streaming reader its merge still runs as it is consumed
+/// (the row-based fallback merges during the open), and a dropped stream aborts
+/// the open, so a LIMIT does not keep paying for it.
 fn read_slice(
     reader: Arc<FileGroupReader>,
     read_options: ReadOptions,
@@ -297,8 +311,26 @@ fn read_slice(
             ))
         }))
     };
-    if !read_ahead || tokio::runtime::Handle::try_current().is_err() {
+    if tokio::runtime::Handle::try_current().is_err() {
         return futures::stream::once(open).try_flatten().boxed();
+    }
+    if !read_ahead {
+        let Ok(permit) = Arc::clone(&LOG_SLICES_OPENED_AHEAD).try_acquire_owned() else {
+            return futures::stream::once(open).try_flatten().boxed();
+        };
+        let task = tokio::spawn(open);
+        let abort = AbortOnDrop(task.abort_handle());
+        // The permit covers the slice only until its consumer reaches it; from
+        // then on its buffer is the one its partition reads.
+        return futures::stream::once(async move {
+            let _abort = abort;
+            drop(permit);
+            task.await.map_err(|e| {
+                DataFusionError::Execution(format!("Hudi file slice open ended early: {e}"))
+            })?
+        })
+        .try_flatten()
+        .boxed();
     }
     let (tx, rx) = mpsc::channel(SLICE_READ_AHEAD);
     let task = tokio::spawn(async move {
@@ -510,7 +542,8 @@ impl ExecutionPlan for HudiScanExec {
             };
             let reader = file_group_reader(&reader_key, object_store, &read_options).await?;
             // Slices come out in order; buffering yields the next slice's
-            // stream, already reading on its own task if it has no log files,
+            // stream, already reading on its own task if it has no log files
+            // or opening on one if it has log files and a permit is free,
             // while this one drains.
             let slice_streams = futures::stream::iter(slices)
                 .map(move |slice| {

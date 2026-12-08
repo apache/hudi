@@ -31,7 +31,7 @@
 # the DataFusion patch once a DataFusion release Comet uses has #26953.
 COMET_REPO=https://github.com/yihua/datafusion-comet.git
 COMET_COMMIT=6b6f728098e3759ff1623d21d7a04cdb015af3ba
-COMET_VERSION=1.2.0-hudi-261207.2
+COMET_VERSION=1.2.0-hudi-261208
 # hudi-rs is pinned by patches/native/Cargo.toml.patch and locked with its full
 # transitive graph by patches/native/Cargo.lock.patch. This line documents it for
 # humans; the patched Cargo files are the source of truth. The pin is a git revision
