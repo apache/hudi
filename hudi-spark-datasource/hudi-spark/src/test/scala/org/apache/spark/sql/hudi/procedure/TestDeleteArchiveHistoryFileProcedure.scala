@@ -88,4 +88,82 @@ class TestDeleteArchiveHistoryFileProcedure extends HoodieSparkProcedureTestBase
       files.foreach(file => assert(Files.exists(file), file.toString))
     }
   }
+
+  Seq(0, -1).foreach { invalid =>
+    test(s"throw exception when retain_days is invalid: $invalid") {
+      withArchive { (base, _, _) =>
+        val call = s"call delete_archive_history_file(path => '$base', retain_days => $invalid)"
+        checkExceptionContain(call)("Invalid value for 'retain_days'")
+      }
+    }
+  }
+
+  test("clean archive history files using table parameter") {
+    val tableName = generateTableName
+    withTempDir { tmp =>
+      val base = tmp.getCanonicalPath
+      // Create a V1-layout table (version SIX) so that clean() goes through the
+      // doClean branch which physically deletes expired archive files. The default
+      // table version is TEN whose timeline layout is V2, where trimBefore keeps
+      // deleted_files always empty.
+      spark.sql(
+        s"""
+           |create table $tableName (
+           |  ts bigint, id int, name string, price double
+           |) using hudi
+           |location '$base'
+           |tblproperties (
+           |  primaryKey = 'id',
+           |  preCombineField = 'ts',
+           |  hoodie.write.table.version = '6'
+           |)
+       """.stripMargin)
+
+      // After table creation, write a commit instant and archive files manually
+      // to simulate archived history. create table alone does not produce a
+      // commit/deltacommit instant, so we add one to make cutoff computable.
+      val meta = HoodieTestUtils.createMetaClient(base)
+      val timeline = Paths.get(meta.getTimelinePath.toUri.getPath)
+      val archive = Files.createDirectories(Paths.get(meta.getArchivePath.toUri.getPath))
+      Files.createFile(timeline.resolve("20240101120000000.commit"))
+      // Use a very old mtime so the files are always older than the cutoff.
+      val expired = writeFile(archive, ".commits_.archive.1", 1000L)
+      val retained = writeFile(archive, ".commits_.archive.2", System.currentTimeMillis())
+
+      val result = spark.sql(s"call delete_archive_history_file(table => '$tableName')").head()
+      assert(result.getAs[scala.collection.Seq[Row]]("deleted_files").nonEmpty)
+      assert(Files.notExists(expired))
+      assert(Files.exists(retained))
+    }
+  }
+
+  test("clean archive history files with options parameter") {
+    withArchive { (base, timeline, archive) =>
+      val requested = "20240131120000000"
+      Files.createFile(timeline.resolve("20240101120000000.clean"))
+      Files.createFile(timeline.resolve(s"$requested.commit"))
+      val cutoff = TimelineUtils.parseDateFromInstantTimeSafely(requested).get().getTime - TimeUnit.DAYS.toMillis(7)
+      // Write a lower-version expired file (version 1 < max version 2) so it is eligible for deletion.
+      val expired = writeFile(archive, ".commits_.archive.1", cutoff - 1)
+      writeFile(archive, ".commits_.archive.2", cutoff - 1)
+      val call = s"call delete_archive_history_file(path => '$base', retain_days => 7, " +
+        s"options => 'hoodie.write.lock.provider=org.apache.hudi.client.transaction.lock.InProcessLockProvider')"
+      val result = spark.sql(call).head()
+      assert(result.getAs[Long]("cutoff_time") == cutoff)
+      assert(Files.notExists(expired))
+    }
+  }
+
+  test("V2 layout returns archive size and does not delete files when archive dir is absent") {
+    withTempDir { tmp =>
+      val base = tmp.getCanonicalPath
+      // Init a V2 layout table (EIGHT with timeline layout V2).
+      val meta = HoodieTestUtils.init(base, HoodieTableType.MERGE_ON_READ, HoodieTableVersion.EIGHT)
+      val timeline = Paths.get(meta.getTimelinePath.toUri.getPath)
+      Files.createFile(timeline.resolve("20240131120000000.commit"))
+      val result = spark.sql(s"call delete_archive_history_file(path => '$base', retain_days => 7)").head()
+      assert(result.getAs[Long]("archive_size_bytes") == 0L)
+      assert(result.getAs[scala.collection.Seq[Row]]("deleted_files").isEmpty)
+    }
+  }
 }
