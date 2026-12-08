@@ -28,13 +28,18 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
+import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
+import org.apache.flink.core.io.InputStatus;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -45,6 +50,9 @@ import java.util.stream.Collectors;
 public class HoodieSourceReader<T> extends
         SingleThreadMultiplexSourceReaderBase<HoodieRecordWithPosition<T>, T, HoodieSourceSplit, HoodieSourceSplit> {
   private final FlinkStreamReadMetrics readerMetrics;
+  // Set when the source emits commit boundary watermarks.
+  @Nullable
+  private final CommitBoundaryWatermarkEmitter<?> watermarkEmitter;
 
   public HoodieSourceReader(
           String tableName,
@@ -68,6 +76,8 @@ public class HoodieSourceReader<T> extends
             scanContext.getLimit() == RecordLimiter.NO_LIMIT ? Option.empty() : Option.of(new RecordLimiter(scanContext.getLimit()))),
         recordEmitter, scanContext.getConf(), context);
     this.readerMetrics = readerMetrics;
+    this.watermarkEmitter = recordEmitter instanceof CommitBoundaryWatermarkEmitter<?>
+        ? (CommitBoundaryWatermarkEmitter<?>) recordEmitter : null;
   }
 
   private static FlinkStreamReadMetrics createReaderMetrics(SourceReaderContext context, String tableName) {
@@ -83,6 +93,24 @@ public class HoodieSourceReader<T> extends
     if (getNumberOfCurrentlyAssignedSplits() == 0) {
       requestSplit(Collections.emptyList(), Collections.emptyList());
     }
+  }
+
+  @Override
+  public void addSplits(List<HoodieSourceSplit> splits) {
+    if (watermarkEmitter != null) {
+      watermarkEmitter.observeInitialSplits(splits);
+    }
+    super.addSplits(splits);
+  }
+
+  @Override
+  public InputStatus pollNext(ReaderOutput<T> output) throws Exception {
+    if (watermarkEmitter != null) {
+      // Watermarks go to the reader-wide output: split outputs are combined with the minimum over
+      // every split assigned to this reader, read or not.
+      watermarkEmitter.setReaderOutput(output);
+    }
+    return super.pollNext(output);
   }
 
   @Override
