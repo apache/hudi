@@ -23,6 +23,7 @@ import org.apache.hudi.common.util.Option;
 import javax.annotation.Nullable;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
@@ -63,9 +64,7 @@ import java.util.stream.Stream;
  * used for commit boundary watermarks, they are instead served to the same subtask, ahead of the
  * pool, once it restarts. The restarted reader starts from fresh watermark state, while a
  * surviving reader may already have read, and emitted watermarks for, later commits than the
- * returned splits. Keeping them with their subtask means every reader still sees splits in commit
- * order. A surviving reader can only exist when it is in a different failover region than the
- * failed one; readers connected by an all-to-all exchange, e.g. a keyBy, restart together.
+ * returned splits.
  */
 public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   public static final int INITIAL_POOL_CAPACITY = 20;
@@ -74,7 +73,7 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   private final Queue<HoodieSourceSplit> pendingSplits;
   // Splits handed back by failed readers, keyed by the subtask they were assigned to. Only used
   // with pinReturnedSplits.
-  private final Map<Integer, Queue<HoodieSourceSplit>> returnedSplits = new ConcurrentHashMap<>();
+  private final Map<Integer, Queue<HoodieSourceSplit>> returnedSplits;
   private final boolean pinReturnedSplits;
   private CompletableFuture<Void> availableFuture;
 
@@ -93,6 +92,7 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
     this.pendingSplits =
         new PriorityBlockingQueue<>(INITIAL_POOL_CAPACITY, new HoodieSourceSplitComparator());
     this.pinReturnedSplits = pinReturnedSplits;
+    this.returnedSplits = pinReturnedSplits ? new ConcurrentHashMap<>() : Collections.emptyMap();
   }
 
   @Override
@@ -174,7 +174,11 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
 
   @Override
   public int pendingSplitCount() {
-    return pendingSplits.size() + returnedSplits.values().stream().mapToInt(Queue::size).sum();
+    int count = pendingSplits.size();
+    for (Queue<HoodieSourceSplit> splits : returnedSplits.values()) {
+      count += splits.size();
+    }
+    return count;
   }
 
   @Override

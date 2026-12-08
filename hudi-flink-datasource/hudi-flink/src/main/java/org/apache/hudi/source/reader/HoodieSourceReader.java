@@ -28,7 +28,6 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
-import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
@@ -53,7 +52,7 @@ public class HoodieSourceReader<T> extends
   private final FlinkStreamReadMetrics readerMetrics;
   // Set when the source emits commit boundary watermarks.
   @Nullable
-  private final CommitBoundaryWatermarkEmitter<T> watermarkEmitter;
+  private final CommitBoundaryWatermarkEmitter<?> watermarkEmitter;
 
   public HoodieSourceReader(
           String tableName,
@@ -62,25 +61,7 @@ public class HoodieSourceReader<T> extends
           SourceReaderContext context,
           SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
           SerializableComparator<HoodieSourceSplit> splitComparator) {
-    this(tableName, recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator, null);
-  }
-
-  /**
-   * Creates a reader that, when {@code watermarkStrategy} is set, wraps {@code recordEmitter} in a
-   * {@link CommitBoundaryWatermarkEmitter}.
-   *
-   * @param watermarkStrategy the strategy of commit boundary watermarks, or null to emit none
-   */
-  public HoodieSourceReader(
-          String tableName,
-          RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> recordEmitter,
-          HoodieScanContext scanContext,
-          SourceReaderContext context,
-          SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
-          SerializableComparator<HoodieSourceSplit> splitComparator,
-          @Nullable WatermarkStrategy<T> watermarkStrategy) {
-    this(createReaderMetrics(context, tableName), recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator,
-        watermarkStrategy);
+    this(createReaderMetrics(context, tableName), recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator);
   }
 
   @VisibleForTesting
@@ -90,25 +71,13 @@ public class HoodieSourceReader<T> extends
           HoodieScanContext scanContext,
           SourceReaderContext context,
           SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
-          SerializableComparator<HoodieSourceSplit> splitComparator,
-          @Nullable WatermarkStrategy<T> watermarkStrategy) {
-    this(readerMetrics, recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator,
-        watermarkStrategy == null ? null : CommitBoundaryWatermarkEmitter.create(recordEmitter, watermarkStrategy, context.metricGroup()));
-  }
-
-  private HoodieSourceReader(
-          FlinkStreamReadMetrics readerMetrics,
-          RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> recordEmitter,
-          HoodieScanContext scanContext,
-          SourceReaderContext context,
-          SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
-          SerializableComparator<HoodieSourceSplit> splitComparator,
-          @Nullable CommitBoundaryWatermarkEmitter<T> watermarkEmitter) {
+          SerializableComparator<HoodieSourceSplit> splitComparator) {
     super(() -> new HoodieSourceSplitReader<>(readerMetrics, readerFunctionSupplier, splitComparator,
             scanContext.getLimit() == RecordLimiter.NO_LIMIT ? Option.empty() : Option.of(new RecordLimiter(scanContext.getLimit()))),
-        watermarkEmitter == null ? recordEmitter : watermarkEmitter, scanContext.getConf(), context);
+        recordEmitter, scanContext.getConf(), context);
     this.readerMetrics = readerMetrics;
-    this.watermarkEmitter = watermarkEmitter;
+    this.watermarkEmitter = recordEmitter instanceof CommitBoundaryWatermarkEmitter<?>
+        ? (CommitBoundaryWatermarkEmitter<?>) recordEmitter : null;
   }
 
   private static FlinkStreamReadMetrics createReaderMetrics(SourceReaderContext context, String tableName) {

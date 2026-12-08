@@ -80,8 +80,7 @@ public class TestHoodieSourceReader {
         createScanContext(),
         context,
         () -> Mockito.mock(SplitReaderFunction.class),
-        null,
-        (WatermarkStrategy<String>) null);
+        null);
     HoodieSourceSplit split1 = createSplit(1);
     HoodieSourceSplit split2 = createSplit(2);
     Map<String, HoodieSourceSplit> finishedSplits = new LinkedHashMap<>();
@@ -164,14 +163,14 @@ public class TestHoodieSourceReader {
   }
 
   private static HoodieSourceReader<String> createWatermarkReader(Map<String, List<String>> records) {
+    SourceReaderContext context = createContext();
     return new HoodieSourceReader<>(
         Mockito.mock(FlinkStreamReadMetrics.class),
-        new HoodieRecordEmitter<>(),
+        CommitBoundaryWatermarkEmitter.create(new HoodieRecordEmitter<>(), STRATEGY, context.metricGroup()),
         createScanContext(),
-        createContext(),
+        context,
         () -> new InMemoryReaderFunction(records),
-        new HoodieSourceSplitComparator(),
-        STRATEGY);
+        new HoodieSourceSplitComparator());
   }
 
   private static void pollUntilEndOfInput(HoodieSourceReader<String> reader, ReaderOutput<String> output) throws Exception {

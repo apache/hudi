@@ -123,7 +123,6 @@ public class TestCommitBoundaryWatermarkEmitter {
     emit(split(2, COMMIT_3), "b@300");
     emit(split(3, COMMIT_2), "c@200");
 
-    assertEquals(1L, emitter.getOutOfOrderSplits());
     assertEquals(89L, emitter.getReleasedWatermark(), "The earlier commit must not release");
 
     // Moving on from COMMIT_2 to another COMMIT_3 split is not a boundary either: COMMIT_3 was
@@ -165,7 +164,6 @@ public class TestCommitBoundaryWatermarkEmitter {
     // Commit 3 sorts after commit 2, the split read before it, but not after commit 9.
     emit(split(3, commit(3)), "c@300");
     assertEquals(Long.MIN_VALUE, emitter.getReleasedWatermark(), "Nothing may be released before the rows at 200 and 300");
-    assertEquals(0L, emitter.getOutOfOrderSplits(), "Earlier splits before any release are harmless");
 
     // The first assigned split that sorts after everything read releases.
     emit(split(10, commit(10)), "j@1000");

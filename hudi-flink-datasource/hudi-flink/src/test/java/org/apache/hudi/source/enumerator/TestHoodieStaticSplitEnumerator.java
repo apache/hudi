@@ -301,31 +301,8 @@ public class TestHoodieStaticSplitEnumerator {
 
   @Test
   public void testGlobalProviderAddSplitsBackAfterOtherReadersGotNoMoreSplits() {
-    // Failure recovery once the pool has already been drained and some readers have finished:
-    // the split a failed reader hands back must land in the shared pool and stay claimable by a
-    // subtask that is neither the failed one nor an already-finished one. Under per-subtask
-    // pinning it would instead be re-pinned to hash(fileId), possibly a reader that is already
-    // done, and never be read.
     GlobalHoodieSplitProvider globalProvider = new GlobalHoodieSplitProvider();
-    HoodieStaticSplitEnumerator globalEnumerator =
-        new HoodieStaticSplitEnumerator("test-table", context, globalProvider);
-    globalProvider.onDiscoveredSplits(Collections.singletonList(split1));
-    globalEnumerator.start();
-
-    context.registerReader(new ReaderInfo(0, "localhost"));
-    context.registerReader(new ReaderInfo(1, "localhost"));
-    context.registerReader(new ReaderInfo(2, "localhost"));
-
-    globalEnumerator.handleSplitRequest(0, "localhost"); // reader 0 takes the only split
-    globalEnumerator.handleSplitRequest(1, "localhost"); // pool is drained, reader 1 finishes
-    assertTrue(context.getNoMoreSplitsSignaled().contains(1),
-        "Reader 1 should already have been told no-more-splits");
-
-    // Reader 0 fails mid-split and its split is returned.
-    context.unregisterReader(0);
-    globalEnumerator.addSplitsBack(Collections.singletonList(split1), 0);
-    assertEquals(1, globalProvider.pendingSplitCount(),
-        "Returned split should be back in the shared pool");
+    HoodieStaticSplitEnumerator globalEnumerator = returnSplitFromFailedReader(globalProvider);
 
     // Reader 2, which has neither failed nor finished, claims it.
     globalEnumerator.handleSplitRequest(2, "localhost");
@@ -339,29 +316,8 @@ public class TestHoodieStaticSplitEnumerator {
 
   @Test
   public void testPinningGlobalProviderAddSplitsBackServedToRestartedSubtask() {
-    // With commit boundary watermarks, the split a failed reader hands back waits for that subtask,
-    // which Flink restarts before calling addSplitsBack, rather than going to a surviving reader
-    // that may already have read later commits.
     GlobalHoodieSplitProvider globalProvider = new GlobalHoodieSplitProvider(true);
-    HoodieStaticSplitEnumerator globalEnumerator =
-        new HoodieStaticSplitEnumerator("test-table", context, globalProvider);
-    globalProvider.onDiscoveredSplits(Collections.singletonList(split1));
-    globalEnumerator.start();
-
-    context.registerReader(new ReaderInfo(0, "localhost"));
-    context.registerReader(new ReaderInfo(1, "localhost"));
-    context.registerReader(new ReaderInfo(2, "localhost"));
-
-    globalEnumerator.handleSplitRequest(0, "localhost"); // reader 0 takes the only split
-    globalEnumerator.handleSplitRequest(1, "localhost"); // pool is drained, reader 1 finishes
-    assertTrue(context.getNoMoreSplitsSignaled().contains(1),
-        "Reader 1 should already have been told no-more-splits");
-
-    // Reader 0 fails mid-split and its split is returned.
-    context.unregisterReader(0);
-    globalEnumerator.addSplitsBack(Collections.singletonList(split1), 0);
-    assertEquals(1, globalProvider.pendingSplitCount(),
-        "Returned split should be pending for the failed subtask");
+    HoodieStaticSplitEnumerator globalEnumerator = returnSplitFromFailedReader(globalProvider);
 
     // Reader 2, which has neither failed nor finished, does not get it.
     globalEnumerator.handleSplitRequest(2, "localhost");
@@ -378,6 +334,28 @@ public class TestHoodieStaticSplitEnumerator {
     assertFalse(context.getNoMoreSplitsSignaled().contains(0),
         "Reader 0 got the returned split, so it should not be told no-more-splits");
     assertEquals(0, globalProvider.pendingSplitCount(), "Pool should be drained again");
+  }
+
+  private HoodieStaticSplitEnumerator returnSplitFromFailedReader(GlobalHoodieSplitProvider globalProvider) {
+    HoodieStaticSplitEnumerator globalEnumerator =
+        new HoodieStaticSplitEnumerator("test-table", context, globalProvider);
+    globalProvider.onDiscoveredSplits(Collections.singletonList(split1));
+    globalEnumerator.start();
+
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    context.registerReader(new ReaderInfo(1, "localhost"));
+    context.registerReader(new ReaderInfo(2, "localhost"));
+
+    globalEnumerator.handleSplitRequest(0, "localhost"); // reader 0 takes the only split
+    globalEnumerator.handleSplitRequest(1, "localhost"); // pool is drained, reader 1 finishes
+    assertTrue(context.getNoMoreSplitsSignaled().contains(1),
+        "Reader 1 should already have been told no-more-splits");
+
+    // Reader 0 fails mid-split and its split is returned.
+    context.unregisterReader(0);
+    globalEnumerator.addSplitsBack(Collections.singletonList(split1), 0);
+    assertEquals(1, globalProvider.pendingSplitCount(), "Returned split should be pending");
+    return globalEnumerator;
   }
 
   private HoodieSourceSplit createTestSplit(int splitNum, String fileId) {

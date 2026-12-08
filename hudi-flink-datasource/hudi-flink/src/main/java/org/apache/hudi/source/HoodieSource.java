@@ -31,6 +31,7 @@ import org.apache.hudi.source.enumerator.HoodieSplitEnumeratorState;
 import org.apache.hudi.source.enumerator.HoodieStaticSplitEnumerator;
 import org.apache.hudi.source.reader.CommitBoundaryWatermarkEmitter;
 import org.apache.hudi.source.reader.HoodieRecordEmitter;
+import org.apache.hudi.source.reader.HoodieRecordWithPosition;
 import org.apache.hudi.source.reader.HoodieSourceReader;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.DefaultHoodieSplitDiscover;
@@ -57,6 +58,7 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 
@@ -170,8 +172,9 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
 
   @Override
   public SourceReader<T, HoodieSourceSplit> createReader(SourceReaderContext readerContext) throws Exception {
-    return new HoodieSourceReader<T>(
-        tableName, recordEmitter, scanContext, readerContext, readerFunctionSupplier, splitComparator, watermarkStrategy);
+    RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> emitter = watermarkStrategy == null
+        ? recordEmitter : CommitBoundaryWatermarkEmitter.create(recordEmitter, watermarkStrategy, readerContext.metricGroup());
+    return new HoodieSourceReader<>(tableName, emitter, scanContext, readerContext, readerFunctionSupplier, splitComparator);
   }
 
   /**

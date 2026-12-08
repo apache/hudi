@@ -46,55 +46,21 @@ import java.util.Comparator;
 import java.util.List;
 
 /**
- * A record emitter that assigns event timestamps and releases watermarks only at commit
- * boundaries, for bounded reads. Created by {@link HoodieSourceReader} when the source has a
- * {@link WatermarkStrategy}.
+ * Assigns event timestamps and releases a bounded reader's watermarks at commit boundaries.
+ * A split's commit is the instant that last wrote its base file, including any carried-over rows.
+ * {@link HoodieSourceSplitComparator} uses the base file instant to break ties when incremental
+ * splits share the same query end instant.
  *
- * <p>Every record gets its timestamp from the {@link TimestampAssigner} of a user supplied
- * {@link WatermarkStrategy} and is fed to one {@link WatermarkGenerator} per reader, not per split.
- * Whatever the generator emits is held back. When the first record of a split arrives and the split
- * sorts after every split this reader has read so far under {@link HoodieSourceSplitComparator},
- * the held watermark is released before the record is emitted. The released watermark is computed
- * only from records the reader has already read. A split that sorts equal to the latest one, i.e.
- * a split of the same commit, releases nothing, and the source emits {@code MAX} at end of input as
- * usual.
+ * <p>The delegate collects timestamped records through the split output. One generator per reader
+ * observes those records. Before the first row of a strictly later commit, the emitter calls
+ * {@link WatermarkGenerator#onPeriodicEmit} and releases the largest candidate through the
+ * reader-wide {@link ReaderOutput}. Flink takes the minimum across split outputs, including splits
+ * that have yet to emit a record. Only the strategy supplies watermarks, and Flink emits
+ * {@code MAX} at end of input.
  *
- * <p>The commit of a split is the instant of its base file, i.e. the commit that last wrote the
- * file: {@link HoodieSourceSplitComparator} orders by the split's latest commit, and for base-file
- * only splits that is the base file instant, or the end instant of an incremental read for every
- * split, in which case the base file instant breaks the tie. A record carried over into a file
- * that a later commit rewrote is therefore judged against the rewriting commit.
- *
- * <p>Why this bounds lateness: the bounded split pool hands out splits in
- * {@link HoodieSourceSplitComparator} order and a reader reads one split at a time, so each reader
- * sees non-decreasing split keys. A record is behind the watermark only if its event time is below
- * the maximum event time of splits that sort before its own split, minus the lateness of the
- * strategy, whatever the parallelism. Splits with log files and CDC splits are rejected: a file
- * slice holds data of many commits, so the base file instant does not order its records.
- *
- * <p>On restore, Flink gives the reader its checkpointed splits together, before any new
- * assignment. The shared pool may still contain older returned splits. The reader therefore
- * starts with the highest commit of its initial batch and only releases upon reading a split
- * beyond it. In a fresh read the enumerator assigns one split at a time.
- *
- * <p>Watermarks are released through the reader-wide {@link ReaderOutput}, not through the output
- * of the split being read. Flink registers an output for every split assigned to a reader before it
- * is read and combines them with the minimum, so a watermark emitted through one split's output is
- * held back by the reader's other unfinished splits, and dropped when that split finishes.
- *
- * <p>The generator's {@link WatermarkGenerator#onPeriodicEmit periodic callback} runs once each
- * time a watermark may be released, i.e. before the first record of a split of a later commit,
- * rather than on a timer: a watermark can only be released there, so ticks in between could only
- * produce candidates that are held back. Idleness signals of the generator are dropped: bounded
- * readers end with {@code MAX} instead. Watermark state is transient and is not checkpointed, so
- * after a restore the reader starts again from {@code Long.MIN_VALUE}, which only lowers the
- * watermark.
- *
- * <p>The wrapped emitter keeps its behavior: it is called with an output that attaches the
- * timestamp to every collected record. Watermarks the wrapped emitter emits itself are dropped:
- * the strategy alone decides the watermark, so the bound above holds.
- *
- * @param <T> record type
+ * <p>On restore the first assignment contains all checkpointed splits. Its highest commit is the
+ * initial release threshold because the shared pool can still contain earlier splits. This uses
+ * the existing split state and requires no additional checkpoint data.
  */
 public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> {
   private static final Logger LOG = LoggerFactory.getLogger(CommitBoundaryWatermarkEmitter.class);
@@ -117,7 +83,6 @@ public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRe
   @Nullable
   private HoodieSourceSplit latestSplit;
   private long releasedWatermark = Long.MIN_VALUE;
-  private long outOfOrderSplits;
   private boolean droppedEmitterWatermark;
 
   @VisibleForTesting
@@ -140,7 +105,7 @@ public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRe
    * @param watermarkStrategy the strategy that assigns timestamps and generates watermarks
    * @param metricGroup       the metric group of the source reader, handed to the strategy
    */
-  static <T> CommitBoundaryWatermarkEmitter<T> create(
+  public static <T> CommitBoundaryWatermarkEmitter<T> create(
       RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> delegate,
       WatermarkStrategy<T> watermarkStrategy,
       MetricGroup metricGroup) {
@@ -192,7 +157,6 @@ public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRe
       // Never release here: the watermark must not pass records of the earlier commit. Records of
       // this split can still be behind what was already released. An earlier split before any
       // release is expected after a restore and harmless.
-      outOfOrderSplits++;
       LOG.warn("Split {} of commit {} arrived after split {} of commit {}; "
               + "its records can be behind the watermark this reader already released ({}).",
           split.splitId(), split.getLatestCommit(), latestSplit.splitId(), latestSplit.getLatestCommit(), releasedWatermark);
@@ -225,11 +189,6 @@ public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRe
   @VisibleForTesting
   long getReleasedWatermark() {
     return releasedWatermark;
-  }
-
-  @VisibleForTesting
-  long getOutOfOrderSplits() {
-    return outOfOrderSplits;
   }
 
   /**
