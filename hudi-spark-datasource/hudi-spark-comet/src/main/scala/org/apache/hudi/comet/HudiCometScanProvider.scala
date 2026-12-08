@@ -23,7 +23,8 @@ import org.apache.hudi.{DataSourceReadOptions, HoodieFileIndex, HoodiePartitionC
 import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieReaderConfig, RecordMergeMode}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{HoodieFileFormat, HoodieLogFile}
-import org.apache.hudi.common.table.TableSchemaResolver
+import org.apache.hudi.common.table.{HoodieTableMetaClient, TableSchemaResolver}
+import org.apache.hudi.common.util.PartitionPathEncodeUtils
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.comet.CometConf
@@ -187,6 +188,9 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
     if (!HudiCometScanProvider.SUPPORTED_SCHEMES.contains(scheme.toLowerCase)) {
       return None
     }
+    if (HudiCometScanProvider.hasUrlDelimiter(baseUri)) {
+      return None
+    }
     // An S3 or ABFS table is read through the object store Comet's own native
     // scan would build for these files, so the same Hadoop settings (fs.s3a.*
     // keys, per-bucket overrides, credential providers) apply. Every table
@@ -223,11 +227,9 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
           HudiCometScanProvider.PATH_ROUND_TRIP_PARTITION_TYPES.contains(field.dataType))) {
         return None
       }
-      // A null or empty partition value is written under the default partition
-      // path, which the JVM read parses back as null while the data file holds
-      // what was written.
-      if (HudiCometScanProvider.eligibilityListing(scanExec, fileIndex).exists(partition =>
-          partitionSchema.indices.exists(partition.values.isNullAt))) {
+      if (!HudiCometScanProvider.partitionValuesRoundTrip(
+          HudiCometScanProvider.eligibilityListing(scanExec, fileIndex), partitionSchema, fileIndex,
+          baseUri)) {
         return None
       }
     }
@@ -267,44 +269,24 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
       .copy(partitionFilters = scanExec.partitionFilters.filterNot(runtimeFilters.contains))
       .canonicalized
     val scanHashCode = canonicalScan.hashCode()
-    // Every instant of every action on the active timeline, with its state and completion time,
-    // plus the table config, so the value changes whenever anything is added, completed, rolled
-    // back or restored, and whenever a table property changes without a commit.
-    val timelineSnapshot = {
-      val metaClient = fileIndex.metaClient
-      val instants = metaClient.getActiveTimeline.getInstants.asScala
-      val digest = java.security.MessageDigest.getInstance("SHA-256")
-      def add(entry: String): Unit =
-        digest.update(entry.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-      instants.foreach { instant =>
-        add(s"${instant.getState},${instant.getAction},${instant.requestedTime}," +
-          s"${instant.getCompletionTime};")
-      }
-      val props = metaClient.getTableConfig.getProps
-      props.stringPropertyNames.asScala.toSeq.sorted.foreach { name =>
-        add(s"$name=${props.getProperty(name)};")
-      }
-      s"${instants.size}-${digest.digest().map("%02x".format(_)).mkString}"
-    }
+    val timelineSnapshot = HudiCometScanProvider.timelineSnapshot(fileIndex.metaClient)
     val commonBuilder = OperatorOuterClass.HudiScanCommon
       .newBuilder()
       .setTableBaseUri(baseUri)
-      .setSessionTimezone(session.sessionState.conf.sessionLocalTimeZone)
       .setScanHashCode(scanHashCode)
       .setTimelineSnapshot(timelineSnapshot)
       // Bounds the log-file scan to instants at or before the query instant,
       // exactly as the JVM file group reader does with the same timestamp; a
       // snapshot read passes the latest completed instant, a time-travel read
       // the requested one. Base files need no bound: the driver's listing only
-      // names base files from admitted commits.
-      .putOptions("hoodie.read.as.of.timestamp", format.getQueryTimestamp(fileIndex.metaClient))
-      // Hudi merges a slice's log records into its base file by row position when
-      // the log blocks carry positions, which is on by default; hudi-rs defaults it
-      // off, so the effective value is passed along.
+      // names base files from admitted commits. The scan node takes both this
+      // and the timeline snapshot again when it lists.
+      .putOptions(HudiCometScanProvider.AS_OF_TIMESTAMP_KEY, format.getQueryTimestamp(fileIndex.metaClient))
+      // Whether the JVM read merges log records into the base file by row position, which
+      // hudi-rs defaults off, so the JVM's effective value is passed along.
       .putOptions(
         HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key,
-        readOption(HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key)
-          .getOrElse(HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.defaultValue.toString))
+        format.usesRecordPositions.toString)
       .putAllObjectStoreOptions(objectStoreOptions.asJava)
     // A file slice with no log files is its base file, which the JVM scan reads with Spark's
     // Parquet reader. Comet's native Parquet scan reads those slices here, with the scan's data
@@ -444,10 +426,57 @@ object HudiCometScanProvider extends SparkAdapterSupport {
       cached._2
     } else {
       val listed = selectedPartitionDirectories(unfiltered)
-      byKey.put(key, (new WeakReference(fileIndex), listed))
+      val maxFiles = scanExec.relation.sparkSession.conf.getOption(LISTING_CACHE_MAX_FILES_KEY)
+        .map(_.toLong).getOrElse(DEFAULT_LISTING_CACHE_MAX_FILES)
+      def files(listing: Seq[PartitionDirectory]): Long = listing.map(_.files.size.toLong).sum
+      byKey.synchronized {
+        byKey.put(key, (new WeakReference(fileIndex), listed))
+        var held = byKey.values.asScala.map(entry => files(entry._2)).sum
+        val entries = byKey.entrySet.iterator
+        while (held > maxFiles && entries.hasNext) {
+          val entry = entries.next()
+          if (entry.getKey != key || maxFiles <= 0) {
+            held -= files(entry.getValue._2)
+            entries.remove()
+          }
+        }
+      }
       listed
     }
   }
+
+  /** The hudi-rs read option bounding a scan to instants at or before its value. */
+  val AS_OF_TIMESTAMP_KEY = "hoodie.read.as.of.timestamp"
+
+  /**
+   * Every instant of every action on the active timeline, with its state and completion time,
+   * plus the table config, so the value changes whenever anything is added, completed, rolled
+   * back or restored, and whenever a table property changes without a commit.
+   */
+  def timelineSnapshot(metaClient: HoodieTableMetaClient): String = {
+    val instants = metaClient.getActiveTimeline.getInstants.asScala
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    def add(entry: String): Unit =
+      digest.update(entry.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    instants.foreach { instant =>
+      add(s"${instant.getState},${instant.getAction},${instant.requestedTime}," +
+        s"${instant.getCompletionTime};")
+    }
+    val props = metaClient.getTableConfig.getProps
+    props.stringPropertyNames.asScala.toSeq.sorted.foreach { name =>
+      add(s"$name=${props.getProperty(name)};")
+    }
+    s"${instants.size}-${digest.digest().map("%02x".format(_)).mkString}"
+  }
+
+  /**
+   * Session config for the listed files one table snapshot's planning listings may hold together
+   * on the driver; the least recently used listings beyond it are dropped, and the newest is kept.
+   * 0 keeps none.
+   */
+  val LISTING_CACHE_MAX_FILES_KEY = "spark.comet.scan.hudi.listing.cache.max.files"
+
+  private val DEFAULT_LISTING_CACHE_MAX_FILES = 200000L
 
   /** Session config gating the native Hudi scan; off unless set to true. */
   val SCAN_ENABLED_KEY = "spark.comet.scan.hudi.enabled"
@@ -456,7 +485,7 @@ object HudiCometScanProvider extends SparkAdapterSupport {
    * Session config for reading file slices that have no log files through Comet's native Parquet
    * scan instead of the Hudi reader; on unless set to false.
    */
-  val BASE_FILES_AS_PARQUET_ENABLED_KEY = "spark.comet.scan.hudi.baseFilesAsParquet.enabled"
+  val BASE_FILES_AS_PARQUET_ENABLED_KEY = "spark.comet.scan.hudi.base.files.as.parquet.enabled"
 
   private val PARQUET_EXTENSION = HoodieFileFormat.PARQUET.getFileExtension
 
@@ -479,6 +508,66 @@ object HudiCometScanProvider extends SparkAdapterSupport {
   /** URI schemes the object_store crate behind the native scan resolves. */
   val SUPPORTED_SCHEMES: Set[String] =
     Set("file", "s3", "s3a", "gs", "abfs", "abfss", "az", "adl", "azure")
+
+  /**
+   * Whether a table location holds a character that is a delimiter or an escape in a URL, which
+   * the native reader parses the location as, so it would open another location.
+   */
+  def hasUrlDelimiter(path: String): Boolean =
+    path.exists(c => c == '%' || c == '#' || c == '?' || c == '\\')
+
+  /**
+   * Whether the native readers return the partition values the JVM read does for `partitions`.
+   * The JVM read appends the values Spark parses back from each partition path, while the native
+   * readers return the values the files hold. Writing the parsed values back the way Hudi does
+   * gives the listed path only when they are the values Hudi wrote it from; a path Spark changes
+   * while parsing (unescaping `%XX`, splitting a non-Hive-style piece that holds `=`) or the
+   * default partition, which parses as null, does not round-trip.
+   */
+  def partitionValuesRoundTrip(
+      partitions: Seq[PartitionDirectory],
+      partitionSchema: StructType,
+      fileIndex: HoodieFileIndex,
+      baseUri: String): Boolean = {
+    val tableConfig = fileIndex.metaClient.getTableConfig
+    val hiveStyle = java.lang.Boolean.parseBoolean(tableConfig.getHiveStylePartitioningEnable)
+    val urlEncode = java.lang.Boolean.parseBoolean(tableConfig.getUrlEncodePartitioning)
+    val basePrefix =
+      if (baseUri.endsWith(StoragePath.SEPARATOR)) baseUri else baseUri + StoragePath.SEPARATOR
+    partitions.forall { partition =>
+      val values = partition.values match {
+        case mapping: HoodiePartitionFileSliceMapping => mapping.getPartitionValues
+        case row => row
+      }
+      val rendered = partitionSchema.fields.indices.map { i =>
+        if (values.isNullAt(i)) {
+          None
+        } else {
+          val field = partitionSchema.fields(i)
+          val value = field.dataType match {
+            case StringType => Some(values.getUTF8String(i).toString)
+            case IntegerType => Some(values.getInt(i).toString)
+            case LongType => Some(values.getLong(i).toString)
+            case ShortType => Some(values.getShort(i).toString)
+            case ByteType => Some(values.getByte(i).toString)
+            case BooleanType => Some(values.getBoolean(i).toString)
+            case DateType => Some(java.time.LocalDate.ofEpochDay(values.getInt(i).toLong).toString)
+            case _ => None
+          }
+          value.filter(v => v.nonEmpty && (urlEncode || partitionSchema.size == 1 || !v.contains('/')))
+            .map(v => if (urlEncode) PartitionPathEncodeUtils.escapePathName(v) else v)
+            .map(v => if (hiveStyle) s"${field.name}=$v" else v)
+        }
+      }
+      rendered.forall(_.isDefined) && partition.files.forall { file =>
+        val path = new StoragePath(file.getPath.toString).toString
+        path.startsWith(basePrefix) && {
+          val relative = path.substring(basePrefix.length)
+          relative.substring(0, math.max(relative.lastIndexOf('/'), 0)) == rendered.flatten.mkString("/")
+        }
+      }
+    }
+  }
 
   /** Whether every slice in `partitions` is one the native reader takes. */
   def canPlan(

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 diff --git a/native/proto/src/proto/operator.proto b/native/proto/src/proto/operator.proto
-index 5bc1ac12a..00d1aff92 100644
+index 5bc1ac12a..3e4a5910d 100644
 --- a/native/proto/src/proto/operator.proto
 +++ b/native/proto/src/proto/operator.proto
 @@ -71,6 +71,7 @@ message Operator {
@@ -25,12 +25,13 @@ index 5bc1ac12a..00d1aff92 100644
      // Extension point for optional, out-of-tree contrib scans (Delta, Lance, ...). The concrete
      // scan message (e.g. `DeltaScan`) is packed into this envelope on the JVM side and dispatched
      // by `type_url` on the native side. Using a single permanent field -- rather than a new oneof
-@@ -291,6 +292,69 @@ message CsvOptions {
+@@ -291,6 +292,70 @@ message CsvOptions {
    bool truncated_rows = 8;
  }
  
 +// A Hudi file slice: one base file plus the log files whose records amend it.
-+// Paths are absolute storage paths, exactly as the Spark driver planned them.
++// base_file_path and log_file_paths are relative to the table's base URI, as
++// the hudi-rs reader takes them.
 +message HudiFileSlice {
 +  string base_file_path = 1;
 +  repeated string log_file_paths = 2;
@@ -60,7 +61,7 @@ index 5bc1ac12a..00d1aff92 100644
 +  // schema (partition columns are read from the files), and the scan's data
 +  // filters. Unset when no slice may be read as plain Parquet.
 +  NativeScanCommon parquet_scan = 8;
-+  string session_timezone = 4;
++  reserved 4;
 +  // Disambiguates two scans of the same table in one query (a self-join can
 +  // read the same base URI with different projections), so per-partition data
 +  // is injected into the right scan node. Derived from the canonicalized Spark

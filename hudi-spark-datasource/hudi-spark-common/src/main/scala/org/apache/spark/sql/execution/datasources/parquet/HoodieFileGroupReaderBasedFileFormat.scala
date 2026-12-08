@@ -123,8 +123,6 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
 
   def getRequiredFilters: Seq[Filter] = requiredFilters
 
-  def getTablePath: String = tablePath
-
   /** The instant a scan reads up to: the time travel instant, else the latest completed instant of `metaClient`. */
   def getQueryTimestamp(metaClient: HoodieTableMetaClient): String = specifiedQueryTimestamp.getOrElse(
     toScalaOption(metaClient.getCommitsAndCompactionTimeline.filterCompletedInstants.lastInstant)
@@ -137,6 +135,9 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
   def isBootstrapTable: Boolean = isBootstrap
 
   def isMultipleBaseFileFormats: Boolean = isMultipleBaseFileFormatsEnabled
+
+  /** Whether this read merges log records into the base file by row position. */
+  def usesRecordPositions: Boolean = shouldUseRecordPosition
 
   def hasTimestampMillisField: Boolean = hasTimestampMillisFieldInTableSchema
 

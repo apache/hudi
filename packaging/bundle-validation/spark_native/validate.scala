@@ -90,7 +90,7 @@ probe("mor", morLeft, morRight)
 if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   var failures = 0
   var checksRun = 0
-  val expectedChecks = 96
+  val expectedChecks = 123
   def check(label: String, condition: Boolean, detail: => String): Unit = {
     checksRun += 1
     if (condition) {
@@ -223,6 +223,91 @@ if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   // query projects, so the table stays on the JVM scan.
   compare("default partition", expectNative = false)(
     spark.read.format("hudi").load(nullPartitions).selectExpr("uuid", "fare"))
+  // Partition values with path characters, in a merge-on-read table with updates in log files.
+  def partitionValueTable(name: String, valuePrefix: String, hiveStyle: Boolean, urlEncode: Boolean) = {
+    def valueRows(from: Int, to: Int, offset: Int) = spark.range(from, to).selectExpr(
+      "concat('id-', cast(id as string)) as uuid",
+      s"concat('$valuePrefix', cast(id % 3 as string)) as partitionpath",
+      s"cast(id + $offset as double) as fare", s"id + $offset as ts")
+    val options = Map(
+      "hoodie.datasource.write.hive_style_partitioning" -> hiveStyle.toString,
+      "hoodie.datasource.write.partitionpath.urlencode" -> urlEncode.toString)
+    val path = writeV8(name, "MERGE_ON_READ", Overwrite, valueRows(0, 90, 0), "upsert", options)
+    writeV8(name, "MERGE_ON_READ", Append, valueRows(0, 30, 100000), "upsert", options)
+    spark.read.format("hudi").load(path).selectExpr("uuid", "partitionpath", "fare")
+  }
+  // Written unencoded, a `%2F` in a Hive-style partition path reads back from the JVM as `/`.
+  compare("partition path holding an escape", expectNative = false)(
+    partitionValueTable("native_scan_escaped_partition_v8", "a%2Fb-", hiveStyle = true, urlEncode = false))
+  // Written unencoded, a non-Hive-style `k=v` reads back from the JVM as `v`.
+  compare("non-Hive-style partition path holding =", expectNative = false)(
+    partitionValueTable("native_scan_equals_partition_v8", "k=v", hiveStyle = false, urlEncode = false))
+  // URL-encoded, the path round-trips to the stored value, so the scan stays native.
+  compare("URL-encoded partition path", expectNative = true)(
+    partitionValueTable("native_scan_encoded_partition_v8", "a/b:c-", hiveStyle = true, urlEncode = true))
+  // Under event-time ordering an update with a lower ordering value loses to the row it would
+  // replace, and one with a higher value wins.
+  val eventTime = Map("hoodie.record.merge.mode" -> "EVENT_TIME_ORDERING")
+  val lateUpdates =
+    writeV8("native_scan_late_update_v8", "MERGE_ON_READ", Overwrite, rows(0, 90), "upsert", eventTime)
+  writeV8("native_scan_late_update_v8", "MERGE_ON_READ", Append,
+    rows(0, 30, -1000).union(rows(30, 60, 1000)), "upsert", eventTime)
+  compare("merge-on-read update with a lower ordering value", expectNative = true)(
+    spark.read.format("hudi").load(lateUpdates).selectExpr("uuid", "partitionpath", "fare", "ts"))
+  // The other table versions the reader admits: version 6 copy-on-write (merge-on-read needs 8 or
+  // later) and version 9 merge-on-read.
+  for ((version, tableType) <- Seq("6" -> "COPY_ON_WRITE", "9" -> "MERGE_ON_READ")) {
+    val versionOptions = Map("hoodie.write.table.version" -> version)
+    val name = s"native_scan_v${version}_${tableType.toLowerCase}"
+    val versionTable = writeV8(name, tableType, Overwrite, rows(0, 90), "upsert", versionOptions)
+    writeV8(name, tableType, Append, updatedRows(0, 30), "upsert", versionOptions)
+    compare(s"$tableType table version $version", expectNative = true)(
+      spark.read.format("hudi").load(versionTable).selectExpr("uuid", "partitionpath", "fare", "ts"))
+  }
+  // Table version 10, which master writes by default, is not read natively yet.
+  val v10Table = writeV8("native_scan_v10_mor", "MERGE_ON_READ", Overwrite, rows(0, 90), "upsert",
+    Map("hoodie.write.table.version" -> "10"))
+  writeV8("native_scan_v10_mor", "MERGE_ON_READ", Append, updatedRows(0, 30), "upsert",
+    Map("hoodie.write.table.version" -> "10"))
+  compare("MERGE_ON_READ table version 10", expectNative = false)(
+    spark.read.format("hudi").load(v10Table).selectExpr("uuid", "partitionpath", "fare", "ts"))
+  // Partition column types other than string, whose path form round-trips. `ts % 100000` is the
+  // row id in both the inserts and the updates, so an update stays in its key's partition.
+  // A date column keeps slices with log files on the JVM, so the date table is copy-on-write.
+  for ((typeName, partitionExpr, tableType) <- Seq(
+      ("int", "cast(ts % 100000 % 3 as int)", "MERGE_ON_READ"),
+      ("date", "date_add(date'2024-01-01', cast(ts % 100000 % 3 as int))", "COPY_ON_WRITE"))) {
+    def typedRows(df: org.apache.spark.sql.DataFrame) =
+      df.withColumn("partitionpath", org.apache.spark.sql.functions.expr(partitionExpr))
+    val typedTable = writeV8(s"native_scan_${typeName}_partition_v8", tableType, Overwrite,
+      typedRows(rows(0, 90)), "upsert")
+    writeV8(s"native_scan_${typeName}_partition_v8", tableType, Append, typedRows(updatedRows(0, 30)), "upsert")
+    compare(s"$typeName partition column", expectNative = true)(
+      spark.read.format("hudi").load(typedTable).selectExpr("uuid", "partitionpath", "fare", "ts"))
+  }
+  // A scan planned before a write in the same session and run after its file index is refreshed
+  // reads the snapshot it lists, as the JVM read does.
+  val refreshTable = writeV8("native_scan_refresh_v8", "MERGE_ON_READ", Overwrite, rows(0, 90), "upsert")
+  spark.conf.set("spark.comet.scan.hudi.enabled", "true")
+  val refreshPlan = spark.read.format("hudi").load(refreshTable).selectExpr("uuid", "fare")
+    .queryExecution.executedPlan
+  spark.conf.set("spark.comet.scan.hudi.enabled", "false")
+  writeV8("native_scan_refresh_v8", "MERGE_ON_READ", Append, updatedRows(0, 30).union(rows(90, 120)), "upsert")
+  val refreshScans = refreshPlan.collect { case scan: org.apache.spark.sql.comet.CometHudiNativeScanExec => scan }
+  refreshScans.foreach(_.originalPlan.relation.location.refresh())
+  val refreshRows = refreshPlan.executeCollect().map(r => s"${r.getUTF8String(0)},${r.getDouble(1)}").sorted
+  val latestRows = spark.read.format("hudi").load(refreshTable).selectExpr("uuid", "fare").collect()
+    .map(r => s"${r.getString(0)},${r.getDouble(1)}").sorted
+  check(s"a scan refreshed after a write reads the snapshot it lists (n=${latestRows.length})",
+    refreshScans.nonEmpty && latestRows.length == 120 && refreshRows.sameElements(latestRows),
+    s"native scans=${refreshScans.size} native n=${refreshRows.length} latest n=${latestRows.length}\n" +
+      s"only-latest=${latestRows.diff(refreshRows).take(5).mkString(";")}\n" +
+      s"only-native=${refreshRows.diff(latestRows).take(5).mkString(";")}")
+  // A `#` in the base path would end the location a URL parser resolves.
+  val hashPath = writeV8("native_scan_hash#suffix_v8", "MERGE_ON_READ", Overwrite, rows(0, 90), "upsert")
+  writeV8("native_scan_hash#suffix_v8", "MERGE_ON_READ", Append, updatedRows(0, 30), "upsert")
+  compare("base path holding a #", expectNative = false)(
+    spark.read.format("hudi").load(hashPath).selectExpr("uuid", "partitionpath", "fare"))
   // The JVM read appends partition values parsed back from the path, which holds a timestamp
   // as epoch microseconds. Without ANSI casts they parse into wrong values or nulls; with them
   // (the Spark 4 default) the cast fails while the file index lists partitions, before the
@@ -648,11 +733,11 @@ if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
     r => r.scans == 1 && r.asParquet > 0 && r.byHudiReader == 0)(
     hudi(nativeCow).where("partitionpath = '1' or fare > 250").selectExpr("uuid", "partitionpath", "fare"))
   // Routing off: every slice stays on the Hudi reader.
-  spark.conf.set("spark.comet.scan.hudi.baseFilesAsParquet.enabled", "false")
+  spark.conf.set("spark.comet.scan.hudi.base.files.as.parquet.enabled", "false")
   routed("base files as Parquet disabled", 300, "keeps every slice on the Hudi reader")(
     r => r.scans == 1 && r.asParquet == 0)(
     hudi(nativeCow).selectExpr("uuid", "fare", "ts"))
-  spark.conf.unset("spark.comet.scan.hudi.baseFilesAsParquet.enabled")
+  spark.conf.unset("spark.comet.scan.hudi.base.files.as.parquet.enabled")
   // A table partitioned on a nested field: the files store the field nested, and the JVM scan
   // takes the partition value from the path, so the slices are not read as plain Parquet.
   val nestedPartitioned = writeV8("native_scan_cow_nested_partition_v8", "COPY_ON_WRITE", Overwrite,
@@ -683,11 +768,11 @@ if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
     // Rebasing a legacy timestamp needs its writer's zone, which these Avro-written files lack.
     routed("timestamps before 1582 in legacy read mode", 30, "scan is left on the JVM")(_.scans == 0)(
       hudi(legacyPath).selectExpr("uuid", "t"))
-    spark.conf.set("spark.comet.scan.hudi.baseFilesAsParquet.enabled", "false")
+    spark.conf.set("spark.comet.scan.hudi.base.files.as.parquet.enabled", "false")
     routed("dates before 1582 with base files as Parquet disabled", 30, "scan is left on the JVM")(
       _.scans == 0)(
       hudi(legacyPath).selectExpr("uuid", "d"))
-    spark.conf.unset("spark.comet.scan.hudi.baseFilesAsParquet.enabled")
+    spark.conf.unset("spark.comet.scan.hudi.base.files.as.parquet.enabled")
     val legacyInstant = hudi(legacyPath).selectExpr("min(_hoodie_commit_time)").head.getString(0)
     routed("dates before 1582 with time travel", 30, "scan is left on the JVM")(_.scans == 0)(
       spark.read.format("hudi").option("as.of.instant", legacyInstant).load(legacyPath).selectExpr("uuid", "d"))

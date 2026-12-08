@@ -19,6 +19,7 @@
 
 package org.apache.spark.sql.comet
 
+import org.apache.hudi.HoodieFileIndex
 import org.apache.hudi.comet.HudiCometScanProvider
 
 import org.apache.comet.serde.OperatorOuterClass
@@ -30,6 +31,7 @@ import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.PartitionDirectory
+import org.apache.spark.sql.execution.datasources.parquet.HoodieFileGroupReaderBasedFileFormat
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -72,9 +74,9 @@ case class CometHudiNativeScanExec(
   override def sourceKey: String =
     HudiScanDataKey.key(tableBaseUri, scanHashCode, nativeOp.getPlanId)
 
-  override def commonData: Array[Byte] = commonBytes
+  override def commonData: Array[Byte] = executionData._1
 
-  override def perPartitionData: Array[Array[Byte]] = prunedPartitionBytes
+  override def perPartitionData: Array[Array[Byte]] = executionData._2
 
   override def dynamicPruningFilters: Seq[Expression] = runtimeFilters
 
@@ -97,27 +99,63 @@ case class CometHudiNativeScanExec(
   // its own execution and through a fused parent posts once.
   @transient private var postedExecutionId: String = _
 
-  @transient private lazy val prunedPartitionBytes: Array[Array[Byte]] = {
+  /**
+   * The common data and the per-partition slices, from one listing at execution, which the scan
+   * keeps for every task and re-execution. Planning fixed the query instant and timeline
+   * snapshot, but a file index refreshed since then (a write in the same session) lists a newer
+   * snapshot, so both are taken from the file index around the listing, as the JVM read resolves
+   * its instant next to its listing. A refresh during the listing lists again.
+   */
+  @transient private lazy val executionData: (Array[Byte], Array[Array[Byte]]) = {
     if (runtimeFilters.nonEmpty) {
       ensureSubqueriesResolved()
     }
-    val partitions = prunedPartitions
-    // Planning checked a listing of the same snapshot; this only trips when the listing changed
-    // in between, where a wrong answer must not be returned.
+    // Planning checked an earlier listing; these trip only when the execution listing differs in
+    // a way the native scan does not read, where a wrong answer must not be returned.
     def unsupported(reason: String): Nothing = throw new IllegalStateException(
-      s"Hudi scan of $tableBaseUri lists $reason at execution, which the native scan does not " +
-        s"read. Set ${HudiCometScanProvider.SCAN_ENABLED_KEY}=false to read it on the JVM.")
+      s"The native scan cannot read the Hudi table $tableBaseUri at execution: $reason. " +
+        s"Set ${HudiCometScanProvider.SCAN_ENABLED_KEY}=false to read it on the JVM.")
+    val (fileIndex, format) = (originalPlan.relation.location, originalPlan.relation.fileFormat) match {
+      case (index: HoodieFileIndex, format: HoodieFileGroupReaderBasedFileFormat) => (index, format)
+      case _ => unsupported("the relation is not a Hudi file group read")
+    }
+    // Each attempt lists through a fresh copy of the scan, whose listing is not cached yet.
+    def listAtOneSnapshot(attempt: Int): (String, String, Seq[PartitionDirectory]) = {
+      val snapshot = HudiCometScanProvider.timelineSnapshot(fileIndex.metaClient)
+      val queryTimestamp = format.getQueryTimestamp(fileIndex.metaClient)
+      val partitions = prunedPartitions(originalPlan.copy())
+      if (HudiCometScanProvider.timelineSnapshot(fileIndex.metaClient) == snapshot) {
+        (snapshot, queryTimestamp, partitions)
+      } else if (attempt < CometHudiNativeScanExec.MAX_LISTING_ATTEMPTS) {
+        listAtOneSnapshot(attempt + 1)
+      } else {
+        unsupported(s"its timeline changed during each of $attempt listings")
+      }
+    }
+    val (snapshot, queryTimestamp, partitions) = listAtOneSnapshot(1)
     val partitionSchema = originalPlan.relation.partitionSchema
     if (output.exists(attr => partitionSchema.fieldNames.contains(attr.name)) &&
-      partitions.exists(p => partitionSchema.indices.exists(p.values.isNullAt))) {
-      unsupported("a null partition value")
+      !HudiCometScanProvider.partitionValuesRoundTrip(partitions, partitionSchema, fileIndex, tableBaseUri)) {
+      unsupported("a listed partition path parses to other values than its files hold")
     }
     val bytes = HudiCometScanProvider
       .planPartitions(session, partitions, tableBaseUri, readsLogFiles)
-      .getOrElse(unsupported("a file slice"))
+      .getOrElse(unsupported("it lists a file slice the native scan does not read"))
+    val planned = OperatorOuterClass.HudiScanCommon.parseFrom(commonBytes)
+    val common =
+      if (planned.getTimelineSnapshot == snapshot &&
+        planned.getOptionsMap.get(HudiCometScanProvider.AS_OF_TIMESTAMP_KEY) == queryTimestamp) {
+        commonBytes
+      } else {
+        planned.toBuilder
+          .setTimelineSnapshot(snapshot)
+          .putOptions(HudiCometScanProvider.AS_OF_TIMESTAMP_KEY, queryTimestamp)
+          .build()
+          .toByteArray
+      }
     metrics("numPartitions").set(partitions.size.toLong)
     metrics("numFiles").set(partitions.map(_.files.size.toLong).sum)
-    bytes
+    (common, bytes)
   }
 
   override def sendDriverMetrics(): Unit = {
@@ -125,7 +163,7 @@ case class CometHudiNativeScanExec(
     if (executionId != null && executionId == postedExecutionId) {
       return
     }
-    prunedPartitionBytes
+    executionData
     SQLMetrics.postDriverMetricUpdates(
       sparkContext,
       executionId,
@@ -133,10 +171,10 @@ case class CometHudiNativeScanExec(
     postedExecutionId = executionId
   }
 
-  /** The listed partitions the resolved runtime filters keep, as Spark's own file scan prunes. */
-  private def prunedPartitions: Seq[PartitionDirectory] = {
+  /** The partitions `scan` lists that the resolved runtime filters keep, as Spark's own scan prunes. */
+  private def prunedPartitions(scan: FileSourceScanExec): Seq[PartitionDirectory] = {
     // Spark leaves the runtime filters out of the scan's listing.
-    val listedPartitions = HudiCometScanProvider.selectedPartitionDirectories(originalPlan)
+    val listedPartitions = HudiCometScanProvider.selectedPartitionDirectories(scan)
     if (runtimeFilters.isEmpty) {
       listedPartitions
     } else {
@@ -219,6 +257,9 @@ object CometHudiNativeScanExec {
   /** Names of the native operator's counts of the file slices each reader read. */
   val PARQUET_SLICES_METRIC = "hudi_slices_read_as_parquet"
   val HUDI_READER_SLICES_METRIC = "hudi_slices_read_by_hudi_reader"
+
+  /** Listings tried at execution before a timeline that keeps changing fails the scan. */
+  private val MAX_LISTING_ATTEMPTS = 3
 }
 
 /**
