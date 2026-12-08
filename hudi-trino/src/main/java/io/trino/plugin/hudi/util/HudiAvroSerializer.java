@@ -41,11 +41,15 @@ import io.trino.spi.type.SqlVarbinary;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
+import org.apache.avro.Conversions;
+import org.apache.avro.LogicalType;
+import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.avro.util.Utf8;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -198,6 +202,106 @@ public class HudiAvroSerializer
             positionsCacheSchema = recordSchema;
         }
         return positionsCache;
+    }
+
+    /**
+     * Converts a value that {@link Type#getObjectValue} produced for a column into the Avro value the record field of
+     * {@code fieldSchema} holds, so that hudi-common reads it the way it reads a record that came from an Avro log
+     * block. Trino hands back {@link SqlDecimal}, {@link SqlDate}, {@link SqlTimestamp}, {@link SqlVarbinary} and
+     * {@link String} for the types whose Avro form differs; every other value (the numbers and booleans of the
+     * primitive types, and everything read from an Avro log block) is already an Avro value and comes back as it is.
+     */
+    public static Object toAvroValue(Schema fieldSchema, Object value)
+    {
+        if (value == null) {
+            return null;
+        }
+        Schema schema = HoodieAvroUtils.getNonNullTypeFromUnion(fieldSchema);
+        return switch (value) {
+            case SqlDecimal sqlDecimal -> toAvroDecimal(schema, sqlDecimal);
+            case SqlDate sqlDate -> sqlDate.getDays();
+            case SqlTimestamp sqlTimestamp -> toAvroTimestamp(schema, sqlTimestamp);
+            case SqlVarbinary sqlVarbinary -> toAvroBinary(schema, sqlVarbinary);
+            case String string -> toAvroString(schema, string);
+            case Number number -> toAvroNumber(schema, number);
+            default -> value;
+        };
+    }
+
+    private static Object toAvroDecimal(Schema schema, SqlDecimal sqlDecimal)
+    {
+        if (!(schema.getLogicalType() instanceof LogicalTypes.Decimal decimalType)) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR,
+                    format("A decimal value cannot be stored as the Avro type %s", schema));
+        }
+        BigDecimal decimal = new BigDecimal(sqlDecimal.getUnscaledValue(), sqlDecimal.getScale());
+        if (decimal.scale() != decimalType.getScale()) {
+            try {
+                decimal = decimal.setScale(decimalType.getScale());
+            }
+            catch (ArithmeticException e) {
+                throw new TrinoException(GENERIC_INTERNAL_ERROR,
+                        format("Decimal %s cannot be stored with the scale %s of its Avro type", decimal, decimalType.getScale()), e);
+            }
+        }
+        // Avro's own conversion sizes the bytes: a FIXED field is padded to its size with the sign byte
+        Conversions.DecimalConversion conversion = new Conversions.DecimalConversion();
+        return schema.getType() == Schema.Type.FIXED
+                ? conversion.toFixed(decimal, schema, decimalType)
+                : conversion.toBytes(decimal, schema, decimalType);
+    }
+
+    private static Object toAvroBinary(Schema schema, SqlVarbinary sqlVarbinary)
+    {
+        byte[] bytes = sqlVarbinary.getBytes();
+        // Trino exposes an Avro fixed column as VARBINARY, so a record built from a page holds the bytes, while a
+        // record read from an Avro log block holds a GenericData.Fixed. A ByteBuffer does not compare with a fixed
+        // value, so the bytes are wrapped in the fixed value of the field schema, which is what the log side of a
+        // merge carries. A BYTES field keeps the ByteBuffer hudi-common reads from a log block.
+        if (schema.getType() != Schema.Type.FIXED) {
+            return ByteBuffer.wrap(bytes);
+        }
+        if (bytes.length != schema.getFixedSize()) {
+            // An Avro reader rejects a fixed value of another size, and comparing it by length would order rows wrongly
+            throw new TrinoException(GENERIC_INTERNAL_ERROR,
+                    format("The value of the fixed field %s has %s bytes, its Avro type requires %s",
+                            schema.getFullName(), bytes.length, schema.getFixedSize()));
+        }
+        return new GenericData.Fixed(schema, bytes);
+    }
+
+    private static Object toAvroString(Schema schema, String value)
+    {
+        // Trino exposes an Avro enum as VARCHAR, so a record built from a page holds the symbol as a String, while a
+        // record read from an Avro log block holds a GenericData.EnumSymbol. The two do not compare, so the symbol
+        // is rebuilt against the enum schema of the field.
+        return schema.getType() == Schema.Type.ENUM
+                ? new GenericData.EnumSymbol(schema, value)
+                : new Utf8(value);
+    }
+
+    private static Object toAvroNumber(Schema schema, Number number)
+    {
+        // Trino boxes a TINYINT as a Byte and a SMALLINT as a Short, while an Avro int field holds an Integer
+        return switch (schema.getType()) {
+            case INT -> number instanceof Integer ? number : number.intValue();
+            case LONG -> number instanceof Long ? number : number.longValue();
+            case FLOAT -> number instanceof Float ? number : number.floatValue();
+            case DOUBLE -> number instanceof Double ? number : number.doubleValue();
+            default -> number;
+        };
+    }
+
+    private static long toAvroTimestamp(Schema schema, SqlTimestamp sqlTimestamp)
+    {
+        LogicalType logicalType = schema.getLogicalType();
+        // The block of a timestamp column holds the epoch micros the parquet reader produced, and getObjectValue hands
+        // them back unchanged. This keeps ordering values consistent between page-backed and log records.
+        long epochMicros = sqlTimestamp.getEpochMicros();
+        // A Hudi timestamp field counts millis or micros from the epoch, and its logical type says which
+        return logicalType == LogicalTypes.timestampMillis() || logicalType == LogicalTypes.localTimestampMillis()
+                ? floorDiv(epochMicros, MICROSECONDS_PER_MILLISECOND)
+                : epochMicros;
     }
 
     public static void appendTo(Type type, Object value, BlockBuilder output)
