@@ -26,6 +26,8 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.SqlTimestamp;
+import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.VarcharType;
 import org.apache.avro.Conversions;
 import org.apache.avro.LogicalTypes;
@@ -40,12 +42,15 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.TimeZone;
 import java.util.stream.Stream;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -128,6 +133,46 @@ class TestHudiAvroSerializer
                 // Widest short decimal: 18 digits, both signs
                 Arguments.of(18, 2, "9999999999999999.99", 999999999999999999L),
                 Arguments.of(18, 2, "-9999999999999999.99", -999999999999999999L));
+    }
+
+    /**
+     * A timestamp read from parquet reaches appendTo as a SqlTimestamp holding what the Trino block stores: UTC epoch
+     * micros plus the picoseconds within the microsecond. Trino's parquet reader applies no zone to a TIMESTAMP without
+     * time zone, so the value must come out unchanged whatever the JVM default zone is. Reading it as a wall time in
+     * ZoneId.systemDefault() shifts it by that zone's offset (8h in January, 7h in July for America/Los_Angeles),
+     * which a snapshot read of a file group with log files used to return.
+     */
+    @Test
+    public void testAppendLongTimestampIsNotShiftedByJvmZone()
+    {
+        TimestampType type = createTimestampType(9);
+        // One instant per offset the zone has: PST in January, PDT in July
+        List<Instant> instants = List.of(
+                Instant.parse("2024-01-15T12:34:56.789123456Z"),
+                Instant.parse("2024-07-15T12:34:56.789123456Z"));
+        TimeZone originalZone = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"));
+            for (Instant instant : instants) {
+                SqlTimestamp fromParquet = SqlTimestamp.fromSeconds(9, instant.getEpochSecond(), instant.getNano());
+                assertAppended(type, fromParquet, fromParquet.getEpochMicros(), fromParquet.getPicosOfMicros());
+                // A record read from an Avro log block carries the same instant as plain epoch micros
+                assertAppended(type, fromParquet.getEpochMicros(), fromParquet.getEpochMicros(), 0);
+            }
+        }
+        finally {
+            TimeZone.setDefault(originalZone);
+        }
+    }
+
+    private static void assertAppended(TimestampType type, Object value, long expectedEpochMicros, int expectedPicosOfMicros)
+    {
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, 1);
+        HudiAvroSerializer.appendTo(type, value, blockBuilder);
+
+        SqlTimestamp appended = (SqlTimestamp) type.getObjectValue(blockBuilder.build(), 0);
+        assertThat(appended.getEpochMicros()).isEqualTo(expectedEpochMicros);
+        assertThat(appended.getPicosOfMicros()).isEqualTo(expectedPicosOfMicros);
     }
 
     @Test
