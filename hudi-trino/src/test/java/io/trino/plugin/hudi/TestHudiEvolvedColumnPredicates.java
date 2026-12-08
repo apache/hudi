@@ -274,7 +274,7 @@ class TestHudiEvolvedColumnPredicates
         HiveColumnHandle evolved = column(FLOAT_TO_DOUBLE_COLUMN, HiveType.HIVE_DOUBLE, DOUBLE);
         List<HiveColumnHandle> projection = List.of(column(STABLE_COLUMN, HiveType.HIVE_INT, INTEGER), evolved);
 
-        // A dynamic filter reaches getCombinedPredicate by its own route and its handles carry the metastore type
+        // A dynamic filter reaches getCombinedPredicate by its own route and its handles carry the evolved type
         // just the same, so it has to be guarded on the same path
         MaterializedResult result = read(preEvolutionFile, projection, TupleDomain.all(), false,
                 dynamicFilterOn(greaterThanThreshold(evolved, DOUBLE, (double) THRESHOLD)));

@@ -109,8 +109,7 @@ import static org.apache.parquet.schema.Type.Repetition.REPEATED;
  * nested UUID, TIMESTAMP and TIME values convert too; subtrees that need no conversion pass through as they are. A
  * VECTOR is always a top-level column, as {@link HoodieSchema} rejects a nested one.
  * <p>
- * The read path does not use these conversions yet: data columns still carry their metastore types, which the reader
- * decodes directly. Typing columns with {@link TrinoTypeMapper} wires them into base-file reads.
+ * {@code HudiPageSourceProvider} applies these to every parquet file it reads, base files and native delta logs alike.
  */
 public final class ParquetReadConversions
 {

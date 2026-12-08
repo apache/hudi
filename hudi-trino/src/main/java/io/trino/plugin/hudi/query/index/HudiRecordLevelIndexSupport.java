@@ -22,6 +22,11 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.UuidType;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
@@ -222,6 +227,8 @@ public class HudiRecordLevelIndexSupport
      * <li>For the case of complex key, domains are not applied to all recordKeysFields</li>
      * <li>For the case of complex key, domains are applied to all recordKeyFields, but one of the domain is <b>NOT</b>
      * generated from an equality or IN predicate</li>
+     * <li>A recordKeyField is of a type whose Trino value does not give the key text the writer stored, see
+     * {@link #hasKeyText}</li>
      * </ol>
      * <p>
      * Note: This function is O(m^n) where m is the average size of value literals and n is the number of record keys.
@@ -252,6 +259,11 @@ public class HudiRecordLevelIndexSupport
 
         // Extract the domain mappings from the tuple domain
         Map<String, Domain> domains = recordKeyDomains.getDomains().get();
+
+        // Looking up a key the writer did not write finds nothing, which would prune the files that hold the row
+        if (!recordKeyFields.stream().allMatch(field -> hasKeyText(domains.get(field).getType()))) {
+            return Collections.emptyList();
+        }
 
         // Case 1: Not a complex key (single record key)
         if (recordKeyFields.size() == 1) {
@@ -313,6 +325,18 @@ public class HudiRecordLevelIndexSupport
             }
         }
         return values;
+    }
+
+    /**
+     * Whether {@link #convertToString} can give the key text of a value of this type. A time is picoseconds in Trino, a
+     * timestamp micros or packed with its zone, a uuid 16 raw bytes; the writer keys them by the stored number or text.
+     */
+    private static boolean hasKeyText(Type type)
+    {
+        return !(type instanceof TimeType
+                || type instanceof TimestampType
+                || type instanceof TimestampWithTimeZoneType
+                || type instanceof UuidType);
     }
 
     private static String convertToString(Object value)
