@@ -37,6 +37,7 @@ import javax.annotation.Nullable;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -54,6 +55,12 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
    * this as the starting position.
    */
   private final AtomicReference<HoodieEnumeratorPosition> position;
+
+  /**
+   * Guards the full discovery lifecycle from {@link #discoverSplits()} through result application
+   * in {@link #processDiscoveredSplits} so an overlapping periodic tick cannot read a stale position.
+   */
+  private final AtomicBoolean discoveryInProgress = new AtomicBoolean(false);
 
   // Read lag metrics, null when the context has no metric group
   private final FlinkStreamReadLagMetrics lagMetrics;
@@ -145,16 +152,19 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   }
 
   /** A paused discovery needs a fresh timeline when measuring undiscovered lag. */
-  @Nullable
-  private HoodieContinuousSplitBatch discoverSplits() {
+  private DiscoveryResult discoverSplits() {
+    if (!discoveryInProgress.compareAndSet(false, true)) {
+      log.debug("Skip split discovery as a previous discovery is still in progress");
+      return DiscoveryResult.SKIPPED;
+    }
     int pendingSplitNumber = splitProvider.pendingSplitCount();
     if (pendingSplitNumber > scanContext.getMaxPendingSplits()) {
       log.info(
           "Pause split discovery as the assigner already has too many pending splits: {}",
           pendingSplitNumber);
-      return null;
+      return DiscoveryResult.PAUSED;
     }
-    return splitDiscover.discoverSplits(position.get().getIssuedOffset().orElse(null));
+    return DiscoveryResult.of(splitDiscover.discoverSplits(position.get().getIssuedOffset().orElse(null)));
   }
 
   private void refreshUndiscovered(boolean paused) {
@@ -173,40 +183,64 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     });
   }
 
-  private void processDiscoveredSplits(@Nullable HoodieContinuousSplitBatch result, Throwable throwable) {
-    if (throwable != null) {
-      throw new RuntimeException("Failed to discover new splits", throwable);
-    }
-
-    if (result == null) {
-      refreshUndiscovered(true);
+  private void processDiscoveredSplits(@Nullable DiscoveryResult result, Throwable throwable) {
+    if (result == DiscoveryResult.SKIPPED && throwable == null) {
       return;
     }
-    if (!result.getSplits().isEmpty()) {
-      splitProvider.onDiscoveredSplits(result.getSplits());
-      if (enumeratorMetrics != null) {
-        position.get().getIssuedInstant().ifPresent(enumeratorMetrics::setIssuedInstant);
+    try {
+      if (throwable != null) {
+        throw new RuntimeException("Failed to discover new splits", throwable);
       }
-      log.debug(
-          "Added {} splits discovered between ({}, {}] to the assigner",
-          result.getSplits().size(),
-          position.get().getIssuedOffset(),
-          result.getOffset());
-    } else {
-      log.debug(
-          "No new splits discovered between ({}, {}]",
-          position.get().getIssuedOffset(),
-          result.getOffset());
+
+      if (result == null || result == DiscoveryResult.PAUSED || result.batch == null) {
+        refreshUndiscovered(true);
+        return;
+      }
+      HoodieContinuousSplitBatch batch = result.batch;
+      if (!batch.getSplits().isEmpty()) {
+        splitProvider.onDiscoveredSplits(batch.getSplits());
+        if (enumeratorMetrics != null) {
+          position.get().getIssuedInstant().ifPresent(enumeratorMetrics::setIssuedInstant);
+        }
+        log.debug(
+            "Added {} splits discovered between ({}, {}] to the assigner",
+            batch.getSplits().size(),
+            position.get().getIssuedOffset(),
+            batch.getOffset());
+      } else {
+        log.debug(
+            "No new splits discovered between ({}, {}]",
+            position.get().getIssuedOffset(),
+            batch.getOffset());
+      }
+      // Only advance position when there is a valid new offset from the analyzed commits.
+      // An empty/null offset means either no new commits were found or split discovery was paused
+      // due to too many pending splits. Preserving the current position ensures the next scan
+      // resumes from the correct point, which is required for READ_COMMITS_LIMIT to work correctly.
+      if (!StringUtils.isNullOrEmpty(batch.getOffset())) {
+        position.set(HoodieEnumeratorPosition.of(batch.getEndInstant(), batch.getOffset()));
+        log.info("Update enumerator position to {}", position.get());
+      }
+      refreshUndiscovered(false);
+      trackSplits(batch.getSplits());
+    } finally {
+      discoveryInProgress.set(false);
     }
-    // Only advance position when there is a valid new offset from the analyzed commits.
-    // An empty/null offset means either no new commits were found or split discovery was paused
-    // due to too many pending splits. Preserving the current position ensures the next scan
-    // resumes from the correct point, which is required for READ_COMMITS_LIMIT to work correctly.
-    if (!StringUtils.isNullOrEmpty(result.getOffset())) {
-      position.set(HoodieEnumeratorPosition.of(result.getEndInstant(), result.getOffset()));
-      log.info("Update enumerator position to {}", position.get());
+  }
+
+  private static final class DiscoveryResult {
+    private static final DiscoveryResult SKIPPED = new DiscoveryResult(null);
+    private static final DiscoveryResult PAUSED = new DiscoveryResult(null);
+
+    @Nullable
+    private final HoodieContinuousSplitBatch batch;
+
+    private DiscoveryResult(@Nullable HoodieContinuousSplitBatch batch) {
+      this.batch = batch;
     }
-    refreshUndiscovered(false);
-    trackSplits(result.getSplits());
+
+    private static DiscoveryResult of(@Nullable HoodieContinuousSplitBatch batch) {
+      return new DiscoveryResult(batch);
+    }
   }
 }
