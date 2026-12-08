@@ -1,0 +1,632 @@
+---
+title: "Variant Columns in hudi-rs: Semi-Structured Data Without a JVM"
+excerpt: "hudi-rs 0.7.0 appends and upserts Hudi Variant columns natively from Rust, and reads them from Rust, Python, DataFusion and DuckDB. This post walks through the Parquet Variant binary encoding and shredding, how VARIANT fits into Hudi's type system, how typed projection and row-group pruning make hudi-rs Variant scans 2 to 40 times faster than Hudi Spark, and how to use Variant columns from Rust, Python and SQL."
+authors: [xuanyi-li, ethan-guo]
+category: community
+image: /assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/1-cover.png
+tags:
+- hudi-rs
+- rust
+- python
+- datafusion
+- variant
+- semi-structured data
+- parquet
+---
+
+{/* Before publishing:
+  - Release hudi-rs 0.7.0. The post and its pip install / cargo add lines assume 0.7.0, and 0.6.0 has no Variant support.
+  - Release a duckdb-hudi version built on a hudi-rs revision with Variant support, then name it in "Query from DuckDB".
+*/}
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/1-cover.png" alt="Variant columns in hudi-rs, no JVM. Semi-structured data, shredded or not, from Rust, Python and SQL. Spark 4 or hudi-rs writes a Hudi table with a VARIANT column, stored as metadata, value and typed_value, and Rust, Python, DataFusion and Spark 4 read it." width="720"/>
+</div>
+
+Event payloads, API responses, product attributes and LLM tool-call outputs share one trait: their shape changes faster
+than a table schema can. The common workaround is to store them as JSON strings, which keeps writers flexible but
+makes every reader parse the full text to get at a single field. The [Parquet Variant type](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md)
+solves this with a compact, self-describing binary encoding that engines can navigate without parsing, and
+an optional *shredded* layout that stores frequently used fields as regular typed Parquet columns.
+
+Apache Hudi added `VARIANT` as a first-class type in its type system ([RFC-99](https://github.com/apache/hudi/blob/master/rfc/rfc-99/rfc-99.md)),
+and Spark 4 can create, write and query Variant columns in Hudi tables. With hudi-rs 0.7.0, the same tables can be written
+from Rust and read from Rust, Python, Apache DataFusion and DuckDB without a JVM, in both
+unshredded and shredded layouts, and with values that round trip between Spark and hudi-rs. The work is tracked in
+[apache/hudi-rs#630](https://github.com/apache/hudi-rs/issues/630).
+
+This post covers four things:
+
+1. How the Parquet Variant data structure encodes a value, and what shredding adds.
+2. How hudi-rs integrates Variant: where `VARIANT` sits in Hudi's type system, and how hudi-rs reads and writes it.
+3. How hudi-rs keeps Variant scans fast, with benchmark results against Hudi Spark.
+4. How to use Variant columns from Rust, Python, DataFusion SQL and DuckDB.
+
+## The Parquet Variant Data Structure
+
+A Variant value is a pair of binary blobs:
+
+- **`metadata`** holds a dictionary of the object keys (field names) used in the value.
+- **`value`** holds the value itself, with each object key replaced by an index into the dictionary.
+
+In Parquet, a Variant column is a group annotated with the `VARIANT` logical type, containing the two binary
+columns:
+
+```text
+optional group payload (VARIANT(1)) {
+  required binary metadata;
+  required binary value;
+}
+```
+
+Splitting the keys out means a key repeated across many nested objects is stored once per value, and a reader can
+locate a field by comparing small integers instead of strings.
+
+### Metadata: the key dictionary
+
+The metadata blob begins with a one-byte header, followed by the dictionary size, a list of offsets, and the
+concatenated UTF-8 key bytes:
+
+```text
+header (1 byte):  bits 7-6 offset_size_minus_one | bit 5 unused | bit 4 sorted_strings | bits 3-0 version
+dictionary_size:  the number of keys, stored in offset_size bytes, little-endian
+offsets:          dictionary_size + 1 positions into bytes, each stored in offset_size bytes, little-endian
+bytes:            the dictionary keys in UTF-8, back to back
+```
+
+Bit 0 is the least significant bit of the header. Byte sequences in this post are written in file order, so the
+leftmost byte comes first in the file. Multi-byte integers are little-endian, with the least significant byte first: a
+2-byte offset of 300 (`0x012C`) is stored as `0x2C 0x01`.
+
+`offset_size` is not a count: it is the byte width shared by `dictionary_size` and every offset, 1 to 4 bytes. The
+writer picks the smallest width that fits the largest of them, which is usually the last offset, the total length of
+the key bytes. When `sorted_strings` is set, the keys are unique and sorted, which lets a reader binary search the
+dictionary.
+
+### Value: a header byte and a payload
+
+Every value, including each nested value, starts with one header byte. Bits 1-0 give the basic type, and bits 7-2
+carry type-specific information:
+
+| Basic type   | ID | Header carries                                                   | Payload                                       |
+|--------------|----|------------------------------------------------------------------|-----------------------------------------------|
+| Primitive    | 0  | the primitive type ID                                            | the primitive's fixed- or variable-width bytes |
+| Short string | 1  | the string length (under 64 bytes)                             | UTF-8 bytes                                    |
+| Object       | 2  | `is_large`, field ID width, field offset width                   | field count, field IDs, offsets, values        |
+| Array        | 3  | `is_large`, offset width                                         | element count, offsets, values                 |
+
+The primitive types cover what JSON has and more: null, booleans, int8 through int64, float, double, decimals up to
+38 digits, date, time, timestamps, string, binary and UUID.
+
+Inside an object, field IDs and offsets are stored in the lexicographic order of the key names, so a reader looks up a
+field with a binary search and then jumps straight to its value through the offset, without decoding the fields before
+it. Arrays work the same way with positions instead of keys.
+
+### A worked example
+
+Here are the bytes for `{"user": "alice", "clicks": 3}`, the first row of the shredding example below, as produced
+by arrow-rs, in hexadecimal:
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/2-variant-encoding.png" alt="Byte layout of the Variant with keys user and clicks, in hexadecimal. Metadata is 15 bytes: header 0x11 (version 1, sorted keys, 1-byte offsets), dictionary size 0x02, offsets 0x00 0x06 0x0A, then the key bytes of clicks (key 0) and user (key 1). Value is 15 bytes: object header 0x02, field count 0x02, field IDs 0x00 0x01 for clicks and user, field offsets 0x00 0x02 0x08, then int8 3 as 0x0C 0x03 and the short string alice as 0x15 followed by its 5 bytes." width="1000"/>
+</div>
+
+The metadata header `0x11` is `0b0001_0001` in binary: bits 3-0 hold version 1, bit 4 sets `sorted_strings`, and
+bits 7-6 hold `offset_size_minus_one` = 0, so every offset is one byte.
+
+The dictionary stores the keys sorted by name, so `clicks` is key 0 and `user` is key 1 even though the JSON lists
+`user` first. The object's field IDs and offsets follow the same order. Reading `user` is a binary search in the field
+ID list, then a jump to offset 2, where `0x15` announces a short string of 5 bytes: `alice`. No text parsing is
+involved, and the bytes of `clicks` are never touched.
+
+### Shredding: typed columns inside a Variant
+
+The binary encoding is fast to navigate, but it is still opaque to Parquet: a query that only needs `user` reads every
+byte of every value, and the column statistics on a binary blob cannot skip row groups. [Variant shredding](https://github.com/apache/parquet-format/blob/master/VariantShredding.md)
+addresses this by adding a `typed_value` field next to `value`. A writer picks a shredding schema, say a `user` string
+and a `clicks` integer, and stores the matching parts of each value in ordinary typed Parquet columns:
+
+```text
+optional group payload (VARIANT(1)) {
+  required binary metadata;
+  optional binary value;                 // residual: whatever did not shred
+  optional group typed_value {
+    required group user {
+      optional binary value;             // used when user is not a string
+      optional binary typed_value (STRING);
+    }
+    required group clicks {
+      optional binary value;             // used when clicks is not an integer
+      optional int64 typed_value;
+    }
+  }
+}
+```
+
+Each `value`/`typed_value` pair follows four rules:
+
+| `value`  | `typed_value` | Meaning                                                                 |
+|----------|---------------|-------------------------------------------------------------------------|
+| null     | null          | The value is missing (only valid for a shredded object field)           |
+| non-null | null          | The value is present and stored as a Variant; it can be of any type    |
+| null     | non-null      | The value is present and has the shredded type                          |
+| non-null | non-null      | The value is a partially shredded object: shredded fields in `typed_value`, the rest in `value` |
+
+Shredding never loses information. A row whose `clicks` is the string `"n/a"` keeps that value in the
+`clicks.value` residual, and a row that is not an object at all stays in the top-level `value`. Readers that want the
+whole Variant reconstruct it by merging `typed_value` and `value`; readers that need only `payload.user` can read just
+the `user` columns and use their statistics for row-group skipping, as long as the residual is null where it matters.
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/3-variant-shredding.png" alt="Three Variant values shredded with user as string and clicks as int64. The first, with user alice and clicks 3, is fully shredded into typed columns. The second, with user bob, clicks n/a and tags, is partially shredded: user is typed, clicks stays in its residual because it is not an integer, and tags stays in the top-level residual. The third, the array [1, two, null], is not an object and is stored entirely in the residual value." width="1000"/>
+</div>
+
+A table can mix layouts freely. One file may shred `payload` and the next may not, and a reader has to return the same
+logical values from both.
+
+## Variant Integration with hudi-rs
+
+hudi-rs is the native Rust implementation of Hudi, with Python and DataFusion bindings. Supporting Variant there means
+three things working together: understanding `VARIANT` as Hudi's type system defines it, reading every layout a Hudi
+table can hold, and writing files that every other Hudi client can read back.
+It builds on [arrow-rs](https://github.com/apache/arrow-rs), whose `parquet` crate implements the Variant
+encoding, shredding and the `arrow.parquet.variant` Arrow extension type. On top of it, hudi-rs maps Hudi's Avro
+Variant schema to Arrow, reads copy-on-write and merge-on-read tables with Avro or Spark log records, rebuilds shredded
+values, appends and upserts Variant columns from Rust with optional shredding, and projects and filters typed Variant
+paths inside the reader.
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/4-hudi-rs-variant-paths.png" alt="Variant read and write paths in hudi-rs. Read: a Hudi table in any layout, with its Avro table schema with the variant logical type becomes Arrow structs tagged arrow.parquet.variant; the Hudi file-group reader rebuilds shredded base-file values from typed_value and the residual before projection and merges merge-on-read log records; Rust, DataFusion and Python receive Arrow batches. Write: an Arrow batch with a logical Variant column goes through Table::append or append_with, which validates every value and can shred top-level columns, and is committed as Parquet VARIANT(1) files that Spark 4 with Hudi can read." width="1000"/>
+</div>
+
+### Variant in the Hudi Type System
+
+Hudi has long used Avro schemas to describe tables. [RFC-99](https://github.com/apache/hudi/blob/master/rfc/rfc-99/rfc-99.md)
+introduced `HoodieSchema` and `HoodieSchemaType` in `hudi-common` as Hudi's own schema API, which gives types
+that Avro has no notion of a well-defined home. `VARIANT` arrived together with `VECTOR` and `BLOB` as one of these
+Hudi logical types.
+
+In the table schema stored on the Hudi timeline, a Variant column is an Avro record carrying the `variant` logical type.
+An unshredded Variant has two required `bytes` fields in the same order as the Parquet spec:
+
+```json
+{
+  "name": "payload",
+  "type": ["null", {
+    "type": "record",
+    "name": "variant",
+    "logicalType": "variant",
+    "fields": [
+      {"name": "metadata", "type": "bytes"},
+      {"name": "value", "type": "bytes"}
+    ]
+  }],
+  "default": null
+}
+```
+
+A shredded Variant makes `value` nullable and adds `typed_value`, whose type mirrors the shredding schema. Because the
+logical type travels with the schema, every Hudi client agrees on what the column is, regardless of how a given file
+lays it out. The same type appears differently in each layer:
+
+| Layer                 | Representation of `VARIANT`                                                                 |
+|-----------------------|---------------------------------------------------------------------------------------------|
+| Hudi type system      | `HoodieSchemaType.VARIANT`                                                                  |
+| Table schema (Avro)   | `record { metadata: bytes, value: bytes }` with `"logicalType": "variant"`                  |
+| Parquet base files    | group annotated `VARIANT(1)`, unshredded or with `typed_value`                              |
+| Spark 4               | `VariantType` (`VARIANT` in SQL)                                                            |
+| Arrow (hudi-rs)       | `Struct<metadata: Binary, value: Binary>` with the `arrow.parquet.variant` extension type   |
+
+On the Spark side, Hudi supports Variant on Spark 4.0 and later. A table declares a column as `VARIANT`, and
+`parse_json` turns JSON text into Variant values:
+
+```sql
+CREATE TABLE events (
+  id INT, ts BIGINT,
+  payload VARIANT
+) USING hudi
+TBLPROPERTIES (type = 'mor', primaryKey = 'id', preCombineField = 'ts');
+
+INSERT INTO events VALUES
+  (1, 1, parse_json('{"user": "alice", "clicks": 3}')),
+  (2, 1, parse_json('{"user": "bob", "clicks": "n/a", "tags": ["new"]}'));
+
+SELECT id, variant_get(payload, '$.user', 'string') AS user FROM events;
+```
+
+Shredding is controlled by `hoodie.parquet.variant.write.shredding.enabled` (on by default), and
+`hoodie.parquet.variant.shredding.schema.inference.enabled` lets the writer infer a per-file shredding schema for
+top-level Variant columns from the data it writes.
+
+### How Reads Work
+
+When hudi-rs opens a table, it converts the Avro table schema to Arrow. Any record with `"logicalType": "variant"`
+becomes a field tagged with the `arrow.parquet.variant` extension type, whether the Variant is a top-level column or
+nested in a struct, array or map. The read schema always uses the logical, unshredded shape. When a base file shreds a
+Variant, hudi-rs rebuilds the logical value from `typed_value` and the residual `value` with arrow-rs, *before*
+projecting the batch to the table schema, so the typed columns are never dropped as unknown fields and one table can
+mix shredded and unshredded files.
+
+- **Copy-on-write:** a read covers the latest base file of each file group, so reconstruction is the only Variant
+  step.
+- **Merge-on-read:** a snapshot read also decodes the file group's log blocks, Avro or Parquet and possibly shredded,
+  with their writer schema, and merges them with the base file by record key. The merged rows carry the same logical
+  Variant values as a copy-on-write read.
+
+### How Writes Work
+
+Writing reverses the read path. The caller hands hudi-rs Arrow record batches whose Variant columns carry the
+`arrow.parquet.variant` extension, in the logical, unshredded form, built with any Variant builder such as arrow-rs's
+`json_to_variant`. Before the commit starts, hudi-rs validates every Variant value, so malformed bytes fail the write
+instead of landing in the table, and it records the Avro `variant` record in the table schema whatever the files look
+like physically. Shredding is a choice per write: the caller can map each top-level Variant column to an Arrow
+shredding target, and values that fit go to typed columns while everything else stays in the residual.
+
+- **Copy-on-write:** an append writes new base files, and an upsert merges each affected file group into a new base
+  file, shredded if the write names targets.
+- **Merge-on-read:** an upsert appends Parquet log blocks to the file groups that hold the keys and writes inserts to
+  new base files. Both can be shredded, while Hudi's Java writer keeps log blocks unshredded and shreds base files at
+  compaction.
+
+Either way, the output is standard Parquet with the `VARIANT(1)` annotation, and Hudi on Spark 4.1 reads tables
+written by hudi-rs.
+
+## Making Variant Scans Fast
+
+Correct reads are half the story. The other half is speed for the most common Variant query: read one field out of a
+Variant column, and maybe filter on it. The spirit of the hudi-rs read path fits in one sentence:
+**do the least work that is still exactly right, as close to the Parquet file as possible.** Three ideas follow from it.
+
+### Idea 1: project the scalar where the data is read
+
+Shredding promises that a query for `v.qty` touches only the `qty` column. A straightforward reader keeps that
+promise only halfway. It faithfully rebuilds every shredded object into Variant binary, all fields of every row,
+and hands it to the caller, who then walks each binary value to find `qty` again. The typed INT64 column is right
+there in the file, and the reader turns it back into bytes. On shredded files this makes a single-field query
+slower than on unshredded ones, the opposite of what shredding promises.
+
+hudi-rs does the opposite. The caller tells the reader which path it wants and as which type. When every row in a batch has a
+valid typed value at that path and the residual is empty, the reader returns the typed child column directly, as an
+ordinary Arrow `Int64Array`, with no Variant decoding at all.
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/5-scalar-projection.png" alt="Naive reader: a shredded base file already stores qty as an INT64 column, but the reader rebuilds every object into Variant binary and the consumer decodes qty again from each value. hudi-rs: the request names the path v.qty as bigint; when every row has a typed value and the residual is empty, the reader returns the INT64 column as is and the consumer gets an Int64 array. Missing paths, residual values and other types fall back to checked decoding." width="1000"/>
+</div>
+
+The fast path is never a guess. If any row in the batch lacks a typed value, stores `qty` in the residual, or uses
+another type, the batch goes through checked extraction, so results never depend on how a writer happened to shred
+the file. Checked extraction has its own shortcuts: adjacent rows that share a metadata dictionary reuse its
+validation, and the reader decodes up to two batches ahead while keeping the output order.
+
+### Idea 2: on merge-on-read, project before the merge, but only when it is safe
+
+Merge-on-read (MOR) tables add a twist. A log record can replace or delete a base row, so the reader merges base and
+log records by key or position before returning rows. Projecting `qty` only after the merge would mean rebuilding
+every full base object first, which is exactly the cost Idea 1 removed.
+
+Merge rules that pick a whole winning row decide with the key, the ordering field and delete markers alone. For those, the reader
+projects `qty` on **both** sides first and carries only the merge columns along. Some merge rules, such as
+`IGNORE_DEFAULTS`, need the original value to decide the outcome. For those, the reader merges full rows and
+extracts `qty` afterwards. Correctness decides the order of operations, and speed fills in the rest.
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/6-mor-projection.png" alt="Merge-on-read projection. A base file with keys, ordering values and a shredded v, and a log file with updates and deletes, feed two paths. When the merge picks a whole winning row, which is the default, the reader projects v to qty on both base and log, keeps the key, ordering and delete columns, and merges by key or position, so full base objects are never rebuilt. When the merge reads the original value, as with IGNORE_DEFAULTS, it merges full rows first and extracts qty after." width="1000"/>
+</div>
+
+### Idea 3: skip row groups, but only when the statistics tell the whole truth
+
+Predicates on Variant paths build on the projected scalar. The first gain is simple: the reader filters the scalar array it already
+projected and returns the same values, instead of extracting `qty` twice.
+
+The second gain is row-group pruning. Every Parquet row group stores the minimum and maximum of each column, and
+for a shredded file that includes `typed_value.qty`. If a row group's maximum is below 500,000, no row in it can
+match `qty >= 500000`, and the reader skips the group without decoding a single page.
+
+Here the residual matters again. The statistics only describe the typed column. If some rows in a row group have a
+null typed slot, their `qty` may live in the residual `value`, where the statistics cannot see it, and it may still
+match. So hudi-rs prunes a row group only when its typed bounds cover every row, the residual for that path is empty,
+and the type's sort order is compatible with the comparison. Otherwise the group is read and filtered row by row.
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/7-row-group-pruning.png" alt="Row-group pruning for WHERE qty >= 500000 on a shredded copy-on-write file whose rows are ordered by qty. Each row group stores the min and max of typed_value.qty; groups whose max is below 500,000 are skipped and the rest are read. The reader prunes only when the bounds tell the whole truth: every row has a typed qty, the residual is empty and the sort order is compatible. If a typed slot is null, a matching value may hide in the residual, so the group is kept. Merge-on-read filters the winning rows after the merge because a log update can move qty across the threshold." width="1000"/>
+</div>
+
+Merge-on-read gets one more rule. A log update can move a row's `qty` across the threshold in either direction, so
+base-file statistics alone cannot rule a row group out. MOR evaluates the predicate on the winning rows after the
+merge.
+
+### Benchmark: hudi-rs and Hudi Spark
+
+To see what the read path buys, we compared hudi-rs with Hudi on Spark on the same tables and the same query: count and
+sum `v.qty`, over the whole table and with `WHERE qty >= 500000`.
+
+- **Hudi Spark**: Spark 4.1.4 with Hudi 1.2.1, using `try_variant_get(v, '$.qty', 'bigint')` and two local task slots.
+- **hudi-rs**: the native table reader with typed projection and, for the selective scan, the predicate in the reader,
+  using two Tokio workers.
+
+The native Hudi writer generated 524,288 rows ordered by ID, with `qty = id`, a category and an event payload, in
+eight Snappy-compressed base files with 128 row groups. Shredded files store `qty` as INT64. Each MOR file group also
+has one unshredded log update that sets `qty = 524287 - id`. The engines ran in alternating order, each visit in a
+fresh JVM or Rust process with two full warmup rounds and then one warmup and one timed query per workload. The charts
+show the median of six visits per engine, and both engines returned the same COUNT and SUM for every workload. The full
+setup and per-visit results are in [apache/hudi-rs#1140](https://github.com/apache/hudi-rs/pull/1140).
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/8-bench-full-scan.png" alt="Median milliseconds to count and sum v.qty over the full table, Hudi Spark against hudi-rs. Copy-on-write unshredded: 142.23 against 69.58 (2.0 times faster). Copy-on-write shredded: 93.39 against 20.97 (4.5 times). Merge-on-read unshredded: 249.97 against 88.77 (2.8 times). Merge-on-read shredded: 215.65 against 39.06 (5.5 times)." width="1000"/>
+</div>
+
+hudi-rs is 2.0 to 5.5 times faster on full scans. Shredding widens the gap, because hudi-rs hands the typed `qty`
+column straight to the query instead of decoding Variants, on merge-on-read too, where it projects before the merge.
+
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/blog/2026-12-15-variant-columns-in-hudi-rs/9-bench-selective-scan.png" alt="Median milliseconds to count and sum v.qty where qty >= 500000, Hudi Spark against hudi-rs. Copy-on-write unshredded: 145.27 against 69.64 (2.1 times faster). Copy-on-write shredded: 96.68 against 2.39 (40 times, with row-group pruning). Merge-on-read unshredded: 250.29 against 88.44 (2.8 times). Merge-on-read shredded: 214.88 against 38.90 (5.5 times)." width="1000"/>
+</div>
+
+On shredded copy-on-write data, row-group pruning skips the groups whose typed maximum is below the threshold, and the
+selective scan takes 2.39 ms, 40 times faster than Hudi Spark. The other workloads keep the full-scan gap: unshredded
+files have no typed bounds for `qty`, and every MOR file group has a log update, so hudi-rs filters after the merge.
+The rows are ordered by `qty`, the best case for pruning; on randomly ordered data, most row groups' bounds would
+overlap the threshold.
+
+## Try It Out
+
+The sections above explain what happens inside hudi-rs; this one shows how to use it. The examples work on the
+`events` table from the Spark SQL example, or on one created from Rust as shown under
+[Write in Rust](#write-in-rust).
+
+### Read in Rust
+
+`Table::read` returns Arrow record batches. A Variant column arrives as a struct with the extension type, and
+`VariantArray` from the `parquet` crate decodes it by child name, independent of the order Spark wrote the children in:
+
+```rust
+use hudi::table::{ReadOptions, Table};
+use parquet::variant::VariantArray;
+
+let table = Table::new("/tmp/hudi/events").await?;
+let batches = table
+    .read(&ReadOptions::new().with_projection(["id", "payload"]))
+    .await?;
+
+for batch in &batches {
+    let payload = VariantArray::try_new(batch.column_by_name("payload").unwrap())?;
+    for row in 0..payload.len() {
+        if payload.is_null(row) {
+            continue; // SQL NULL
+        }
+        let value = payload.try_value(row)?; // parquet::variant::Variant
+        if let Some(user) = value.as_object().and_then(|o| o.get("user")) {
+            println!("user = {:?}", user.as_string());
+        }
+    }
+}
+```
+
+Snapshot, time-travel and incremental queries all work on Variant tables, using the same `ReadOptions` as any other
+table.
+
+### Query with DataFusion SQL
+
+The `HudiDataSource` table provider routes tables with Variant columns through the Hudi file-group reader, which
+performs the reconstruction above. Filters on ordinary columns work as usual:
+
+```rust
+use std::sync::Arc;
+use datafusion::prelude::SessionContext;
+use hudi::HudiDataSource;
+
+let ctx = SessionContext::new();
+ctx.register_table("events", Arc::new(HudiDataSource::new("/tmp/hudi/events").await?))?;
+let batches = ctx
+    .sql("SELECT id, payload FROM events WHERE id >= 2 ORDER BY id")
+    .await?
+    .collect()
+    .await?;
+```
+
+The `payload` column in the result keeps its `arrow.parquet.variant` extension, so the same `VariantArray` code
+decodes it.
+
+### Read from Python
+
+The Python bindings return PyArrow record batches. The Variant column is a struct of the encoded `metadata` and
+`value` bytes, with the extension name in the field metadata, ready to hand to any Variant-aware Arrow library:
+
+```python
+import pyarrow as pa
+from hudi import HudiReadOptions, HudiTable
+
+table = HudiTable("/tmp/hudi/events")
+result = pa.Table.from_batches(table.read(HudiReadOptions(projection=["id", "payload"])))
+
+field = result.schema.field("payload")
+print(field.metadata[b"ARROW:extension:name"])  # b'arrow.parquet.variant'
+print(result.column("payload").to_pylist()[0])  # {'metadata': b'...', 'value': b'...'}
+```
+
+### Project and filter typed paths
+
+In Rust, pass a `VariantScan` next to the usual `ReadOptions`. The projection replaces the Variant column with a
+nullable scalar column, and the predicate filters on the same path:
+
+```rust
+use arrow_schema::DataType;
+use hudi::expr::filter::col;
+use hudi::expr::variant::{TypedVariantPath, VariantPredicate, VariantScan};
+use hudi::table::{ReadOptions, Table};
+
+let table = Table::new("/tmp/hudi/events").await?;
+let scan = VariantScan::default()
+    .with_projection("payload", TypedVariantPath::new("clicks", DataType::Int64)?)
+    .with_predicate(VariantPredicate::new(col("payload").gt("2"), "clicks", DataType::Int64)?);
+
+let options = ReadOptions::new().with_projection(["id", "payload"]);
+let batches = table.read_with_variant(&options, scan).await?;
+// `payload` is now an Int64 column holding `clicks`; rows with clicks <= 2,
+// a missing path, or a value that does not cast (such as "n/a") are filtered out.
+```
+
+`read_stream_with_variant` does the same as a stream. In DataFusion, register the `variant_get_*` functions, and the
+table provider pushes eligible projections and comparisons into the Hudi scan:
+
+```rust
+use hudi::variant::register_variant_functions;
+
+let ctx = SessionContext::new();
+register_variant_functions(&ctx);
+ctx.register_table("events", Arc::new(HudiDataSource::new("/tmp/hudi/events").await?))?;
+let df = ctx
+    .sql("SELECT id, variant_get_int64(payload, 'clicks') AS clicks
+          FROM events WHERE variant_get_int64(payload, 'clicks') > 2")
+    .await?;
+// The physical plan shows `HudiScanExec: ... variant_predicates=1, variant_projection=payload`.
+```
+
+The functions cover `variant_get_int32`, `variant_get_int64`, `variant_get_double`, `variant_get_boolean` and
+`variant_get_string`. Missing paths and failed casts return SQL `NULL`. A query that also selects the original Variant
+column reads the full column.
+
+### Query from DuckDB
+
+hudi-rs is also the kernel behind other engines. [duckdb-hudi](https://github.com/alitrack/duckdb-hudi) is a DuckDB
+extension that plans and reads Hudi tables through hudi-rs and hands the rows to DuckDB over the Arrow C Data
+Interface. Because the reader returns Variant columns as Arrow extension types, DuckDB receives them as its native
+`VARIANT` type, and DuckDB's path syntax works on it. `TRY_CAST` returns `NULL` for values that do not convert,
+such as the `"n/a"` in row 2, where a plain `::BIGINT` cast would fail the query:
+
+```sql
+SELECT id, TRY_CAST(payload.clicks AS BIGINT) AS clicks
+FROM hudi_scan('/tmp/hudi/events')
+WHERE TRY_CAST(payload.clicks AS BIGINT) > 2
+ORDER BY id;
+```
+
+Copy-on-write and merge-on-read tables work, shredded or not, including tables written by Spark. The extension pins the
+hudi-rs revision it is built on, so reading shredded Variant files needs a build whose revision includes the Variant
+support described here; older builds fail on them.
+
+### Write in Rust
+
+On a table at version 9 (the default for new tables), `Table::append` accepts logical Arrow Variant columns and writes
+them unshredded. `json_to_variant` from the `parquet` crate builds them from JSON strings:
+
+```rust
+use std::sync::Arc;
+use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use hudi::table::Table;
+use parquet::variant::json_to_variant;
+
+fn events(ids: Vec<i32>, payloads: Vec<Option<&str>>) -> RecordBatch {
+    let json: ArrayRef = Arc::new(StringArray::from(payloads));
+    let payload = json_to_variant(&json).unwrap();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        payload.field("payload"), // carries the arrow.parquet.variant extension
+    ]);
+    RecordBatch::try_new(
+        Arc::new(schema),
+        vec![Arc::new(Int32Array::from(ids)), Arc::new(payload.into_inner())],
+    )
+    .unwrap()
+}
+
+let mut table = Table::create("/tmp/hudi/events")
+    .with_table_name("events")
+    .with_record_key_fields(["id"])
+    .create()
+    .await?;
+
+table
+    .append([events(
+        vec![1, 2, 3],
+        vec![
+            Some(r#"{"user": "alice", "clicks": 3}"#),
+            Some(r#"{"user": "bob", "clicks": "n/a", "tags": ["new"]}"#),
+            None, // SQL NULL
+        ],
+    )])
+    .await?;
+```
+
+To shred, call `Table::append_with` and map each top-level Variant column to an Arrow shredding target. Values that
+match the target go to typed columns, and everything else stays in the residual:
+
+```rust
+use std::collections::BTreeMap;
+use hudi::table::AppendOptions;
+
+let shredding = DataType::Struct(
+    vec![
+        Field::new("user", DataType::Utf8, true),
+        Field::new("clicks", DataType::Int64, true),
+    ]
+    .into(),
+);
+table
+    .append_with(
+        [events(
+            vec![4, 5],
+            vec![Some(r#"{"user": "carol", "clicks": 7}"#), Some(r#"[1, "two", null]"#)],
+        )],
+        AppendOptions {
+            variant_shredding: BTreeMap::from([("payload".to_string(), shredding)]),
+        },
+    )
+    .await?;
+```
+
+The table now holds one unshredded and one shredded base file, and reads return all five rows in the same logical
+form.
+
+Upserts take the same logical values. `Table::upsert_with` accepts the same per-column shredding targets as
+`append_with`:
+
+```rust
+use hudi::table::UpsertOptions;
+
+table
+    .upsert_with(
+        [events(vec![1], vec![Some(r#"{"user": "alice", "clicks": 4}"#)])],
+        UpsertOptions {
+            variant_shredding: BTreeMap::from([("payload".to_string(), shredding)]),
+            ..Default::default()
+        },
+    )
+    .await?;
+```
+
+Shredded output needs a reader that understands it: hudi-rs and Hudi Spark on Spark 4.1+ read shredded data, while
+Spark 4.0, Hive and Flink need unshredded Variants. On merge-on-read tables, hudi-rs can shred Parquet log blocks too,
+while Hudi's Java writer keeps log blocks unshredded and shreds base files at compaction.
+
+## What's Next
+
+All six items on the tracking issue [#630](https://github.com/apache/hudi-rs/issues/630) are complete: reading
+every Variant layout, appends, upserts, typed projection, and predicates with row-group pruning. The current
+limitations are below.
+
+- **Filtering on Variant columns.** A plain filter on a whole Variant column is rejected with an `Unsupported`
+  error, because the encoded bytes have no meaningful order. Filter on a typed path instead, with a `VariantScan`
+  predicate or `variant_get_*` in SQL. Row-group pruning applies only to reads that do not merge log files, over
+  shredded data whose typed bounds cover every row.
+- **Shredding scope.** Shredding targets are keyed by top-level column name, so nested Variants are written
+  unshredded. Native compaction, deletes that rewrite base files and later upserts without targets also write the
+  affected file groups unshredded.
+- **Table version.** Variant writes require table version 9, and a version 8 table rejects them.
+- **SQL types.** The `variant_get_*` functions cover `int32`, `int64`, `double`, `boolean` and `string`. Other types
+  are extracted on the Arrow side with `VariantArray`.
+
+The follow-ups come straight from these limitations:
+
+- **Choosing shredding schemas.** hudi-rs shreds only the columns and targets the caller names, while Hudi Spark can
+  infer a shredding schema from the data it writes. Shredding pays off at read time, so picking good targets
+  matters as much as reading them well.
+- **Wider shredding and pruning.** Shredding nested Variants, and pruning on merge-on-read file groups that have log
+  files, would bring the gains of the shredded base-only path to more tables.
+- **More SQL types.** The `variant_get_*` family could cover further types, such as decimals and timestamps.
+
+Give Variant columns a try with `pip install hudi` or `cargo add hudi`, and share feedback on
+[GitHub](https://github.com/apache/hudi-rs/issues) or in the [Hudi community Slack](https://hudi.apache.org/community/get-involved).
+Thanks to the reviewers of the Variant pull requests, and to the Apache Arrow community, whose arrow-rs Variant
+implementation made this work possible.
