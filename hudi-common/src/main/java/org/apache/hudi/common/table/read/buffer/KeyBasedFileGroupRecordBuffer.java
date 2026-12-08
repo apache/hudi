@@ -216,6 +216,14 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
   }
 
   @Override
+  public long getMemoryUsageInBytes() {
+    // A delete of a key a base file holds more than one record of is kept after the first base record with that key
+    // was processed, in a spillable map of its own with a memory limit of its own.
+    return super.getMemoryUsageInBytes()
+        + (appliedDeletes == null ? 0L : Math.max(0L, appliedDeletes.getCurrentInMemoryMapSize()));
+  }
+
+  @Override
   public void close() {
     try {
       if (appliedDeletes != null) {

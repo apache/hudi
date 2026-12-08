@@ -103,6 +103,13 @@ public class HoodieNativeLogDataBlock extends HoodieDataBlock {
   }
 
   @Override
+  public long getRecordsIteratorSizeInBytes() {
+    // The records are read from the log file through the reader context, which streams them: this block hands no
+    // content to the iterator, and the size of the log file is not the memory of that read.
+    return 0L;
+  }
+
+  @Override
   protected ByteArrayOutputStream serializeRecords(List<HoodieRecord> records, HoodieStorage storage) {
     throw new UnsupportedOperationException("Native log data blocks are read-only");
   }

@@ -162,7 +162,8 @@ public class HudiTrinoReaderContext
             List<HiveColumnHandle> logProjection = buildRequiredColumnHandles(requiredSchema);
             ConnectorPageSource logSource = logPageSourceFactory.create(path.toString(), start, length, logProjection);
             HudiAvroSerializer logSerializer = new HudiAvroSerializer(logProjection, prefilledColumnValues, requiredSchema.toAvroSchema());
-            return createRecordIterator(logSource, logSerializer);
+            // Nothing else charges the page source built here, so the iterator reports its memory
+            return createRecordIterator(logSource, logSerializer, false);
         }
         // The base read reuses the pre-built page source, so it can only satisfy requiredSchema fields the
         // read projection carries. The connector predicts the file-group reader's demands up front
@@ -184,7 +185,9 @@ public class HudiTrinoReaderContext
         // Every requiredSchema field but the null-only ones is in the base projection (checked above) and every projected column is
         // a requiredSchema field (the file-group reader's required schema always contains the full requested
         // schema), so the by-name channel mapping resolves in both directions.
-        return createRecordIterator(pageSource, new HudiAvroSerializer(columnHandles, prefilledColumnValues, requiredSchema.toAvroSchema()));
+        // The page source of the split charges the memory of the base page source, so the iterator reports only
+        // the page it holds
+        return createRecordIterator(pageSource, new HudiAvroSerializer(columnHandles, prefilledColumnValues, requiredSchema.toAvroSchema()), true);
     }
 
     /**
@@ -215,7 +218,14 @@ public class HudiTrinoReaderContext
         return handles;
     }
 
-    private ClosableIterator<IndexedRecord> createRecordIterator(ConnectorPageSource source, HudiAvroSerializer serializer)
+    /**
+     * @param sourceMemoryChargedElsewhere whether the memory {@code source} reports is already charged to the task by
+     * whoever owns that page source, so that the iterator must not report it a second time.
+     */
+    private ClosableIterator<IndexedRecord> createRecordIterator(
+            ConnectorPageSource source,
+            HudiAvroSerializer serializer,
+            boolean sourceMemoryChargedElsewhere)
     {
         return new ClosableIterator<>()
         {
@@ -265,6 +275,16 @@ public class HudiTrinoReaderContext
                 IndexedRecord record = serializer.serialize(currentPage, currentPosition);
                 currentPosition++;
                 return record;
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public long getRetainedSizeInBytes()
+            {
+                // The page the page source handed over is held here until the records of the next page are read;
+                // the memory of the page source itself is reported here only when nobody else charges it.
+                return (sourceMemoryChargedElsewhere ? 0L : source.getMemoryUsage())
+                        + (currentPage == null ? 0L : currentPage.getRetainedSizeInBytes());
             }
         };
     }
