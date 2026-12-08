@@ -24,7 +24,6 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.configuration.FlinkOptions;
-import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.source.enumerator.HoodieContinuousSplitEnumerator;
 import org.apache.hudi.source.enumerator.HoodieEnumeratorStateSerializer;
@@ -128,7 +127,7 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
     ValidationUtils.checkArgument(scanContext.isStreaming() || metaClient != null, "Bounded reads require a meta client.");
     ValidationUtils.checkArgument(recordEmitter != null, "recordEmitter can't be null.");
     if (watermarkStrategy != null) {
-      validateCommitBoundaryWatermarks(scanContext, splitComparator, watermarkStrategy);
+      validateCommitBoundaryWatermarks(scanContext, splitComparator, metaClient, watermarkStrategy);
     }
 
     this.scanContext = scanContext;
@@ -179,7 +178,10 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
    * holds the records of one commit only.
    */
   private static void validateCommitBoundaryWatermarks(
-      HoodieScanContext scanContext, SerializableComparator<HoodieSourceSplit> splitComparator, WatermarkStrategy<?> watermarkStrategy) {
+      HoodieScanContext scanContext,
+      SerializableComparator<HoodieSourceSplit> splitComparator,
+      HoodieTableMetaClient metaClient,
+      WatermarkStrategy<?> watermarkStrategy) {
     // Flink takes the alignment parameters from the strategy passed to fromSource, not from this one.
     ValidationUtils.checkArgument(!watermarkStrategy.getAlignmentParameters().isEnabled(),
         "Commit boundary watermarks do not support watermark alignment.");
@@ -192,13 +194,17 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
     ValidationUtils.checkArgument(splitComparator.getClass() == HoodieSourceSplitComparator.class,
         () -> "Commit boundary watermarks require splits ordered by "
             + HoodieSourceSplitComparator.class.getSimpleName() + ", got " + splitComparator.getClass().getName());
-    Configuration conf = scanContext.getConf();
-    boolean baseFileOnly = FlinkOptions.QUERY_TYPE_READ_OPTIMIZED.equals(conf.get(FlinkOptions.QUERY_TYPE))
-        || OptionsResolver.isCowTable(conf);
+    // Bounded reads have a meta client, checked by the constructor. Its table type decides, not the
+    // table.type option: incremental reads take log files according to the meta client, and a
+    // DataStream caller can leave the option at its copy-on-write default for a merge-on-read table.
+    HoodieTableType tableType = metaClient.getTableType();
+    String queryType = scanContext.getConf().get(FlinkOptions.QUERY_TYPE);
+    boolean baseFileOnly = FlinkOptions.QUERY_TYPE_READ_OPTIMIZED.equals(queryType)
+        || tableType == HoodieTableType.COPY_ON_WRITE;
     ValidationUtils.checkArgument(baseFileOnly,
         () -> "Commit boundary watermarks support base-file only reads (copy-on-write tables or the "
             + FlinkOptions.QUERY_TYPE_READ_OPTIMIZED + " query type), got table type "
-            + conf.get(FlinkOptions.TABLE_TYPE) + " and query type " + conf.get(FlinkOptions.QUERY_TYPE) + ".");
+            + tableType + " and query type " + queryType + ".");
   }
 
   private SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState> createEnumerator(

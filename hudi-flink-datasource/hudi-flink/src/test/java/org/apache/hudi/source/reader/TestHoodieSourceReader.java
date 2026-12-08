@@ -105,13 +105,14 @@ public class TestHoodieSourceReader {
   @ValueSource(booleans = {false, true})
   public void testRestoredSplitsReleaseNoWatermark(boolean startBeforeRestore) throws Exception {
     // A scale-down after a partial failover gives one reader the splits of commits 1, 8 and 9 from
-    // reader state, while a split of commit 2, which a failed reader handed back before the
-    // checkpoint, is still in the enumerator's pool and is assigned afterwards.
+    // reader state, while splits of commits 2 and 3, which a failed reader handed back before the
+    // checkpoint, are still in the enumerator's pool and are assigned afterwards.
     Map<String, List<String>> records = new HashMap<>();
     HoodieSourceSplit commit1 = createCommitSplit(1, records, "a@100");
     HoodieSourceSplit commit8 = createCommitSplit(8, records, "h@800");
     HoodieSourceSplit commit9 = createCommitSplit(9, records, "i@900");
     HoodieSourceSplit commit2 = createCommitSplit(2, records, "b@200");
+    HoodieSourceSplit commit3 = createCommitSplit(3, records, "c@300");
     HoodieSourceSplit commit10 = createCommitSplit(10, records, "j@1000");
     List<HoodieSourceSplit> restored = checkpointAndRestore(records, commit1, commit8, commit9);
     HoodieSourceReader<String> reader = createWatermarkReader(records);
@@ -127,15 +128,18 @@ public class TestHoodieSourceReader {
       reader.start();
     }
     reader.addSplits(Collections.singletonList(commit2));
+    reader.addSplits(Collections.singletonList(commit3));
     reader.addSplits(Collections.singletonList(commit10));
     reader.notifyNoMoreSplits();
     pollUntilEndOfInput(reader, output);
     reader.close();
 
-    // Nothing is released before the row at 200; the first assigned split that sorts after
-    // everything read releases, through the reader output.
+    // Nothing is released before the rows at 200 and 300: commit 3 sorts after commit 2, the split
+    // read before it, but not after commit 9. The first assigned split that sorts after everything
+    // read releases, through the reader output.
     assertEquals(
-        Arrays.asList("a@100 ts=100", "h@800 ts=800", "i@900 ts=900", "b@200 ts=200", "watermark=889", "j@1000 ts=1000"),
+        Arrays.asList(
+            "a@100 ts=100", "h@800 ts=800", "i@900 ts=900", "b@200 ts=200", "c@300 ts=300", "watermark=889", "j@1000 ts=1000"),
         output.events);
     assertEquals(Collections.emptyList(), output.splitWatermarks, "No watermark may go through a split output");
   }

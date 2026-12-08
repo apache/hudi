@@ -130,7 +130,8 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   @Override
   public void onUnassignedSplits(Collection<HoodieSourceSplit> splits, int subtaskId) {
     if (!pinReturnedSplits) {
-      addSplits(splits);
+      // Through the one-argument handler, so subclasses that override it still see the splits.
+      onUnassignedSplits(splits);
       return;
     }
     // Splits handed back by a failed reader (addSplitsBack) wait for that subtask to restart and ask

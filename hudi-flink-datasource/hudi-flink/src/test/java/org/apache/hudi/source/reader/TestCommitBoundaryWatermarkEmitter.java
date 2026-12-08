@@ -151,7 +151,8 @@ public class TestCommitBoundaryWatermarkEmitter {
   @Test
   public void testRestoredSplitsReleaseNothing() throws Exception {
     // A scale-down after a partial failover: the reader restores splits of commits 1, 8 and 9, while
-    // a split of commit 2, handed back by a failed reader before the checkpoint, waits in the pool.
+    // splits of commits 2 and 3, handed back by a failed reader before the checkpoint, wait in the
+    // pool.
     HoodieSourceSplit restored1 = split(1, commit(1)).restoredCopy();
     HoodieSourceSplit restored8 = split(8, commit(8)).restoredCopy();
     HoodieSourceSplit restored9 = split(9, commit(9)).restoredCopy();
@@ -160,13 +161,16 @@ public class TestCommitBoundaryWatermarkEmitter {
     emit(restored8, "h@800");
     emit(restored9, "i@900");
     emit(split(2, commit(2)), "b@200");
-    assertEquals(Long.MIN_VALUE, emitter.getReleasedWatermark(), "Nothing may be released before the row at 200");
-    assertEquals(0L, emitter.getOutOfOrderSplits(), "An earlier split before any release is harmless");
+    // Commit 3 sorts after commit 2, the split read before it, but not after commit 9.
+    emit(split(3, commit(3)), "c@300");
+    assertEquals(Long.MIN_VALUE, emitter.getReleasedWatermark(), "Nothing may be released before the rows at 200 and 300");
+    assertEquals(0L, emitter.getOutOfOrderSplits(), "Earlier splits before any release are harmless");
 
     // The first assigned split that sorts after everything read releases.
     emit(split(10, commit(10)), "j@1000");
     assertEquals(
-        Arrays.asList("a@100 ts=100", "h@800 ts=800", "i@900 ts=900", "b@200 ts=200", "watermark=889", "j@1000 ts=1000"),
+        Arrays.asList(
+            "a@100 ts=100", "h@800 ts=800", "i@900 ts=900", "b@200 ts=200", "c@300 ts=300", "watermark=889", "j@1000 ts=1000"),
         output.events);
   }
 

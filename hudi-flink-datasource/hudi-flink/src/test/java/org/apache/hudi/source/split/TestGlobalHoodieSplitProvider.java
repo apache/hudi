@@ -205,6 +205,25 @@ public class TestGlobalHoodieSplitProvider {
   }
 
   @Test
+  public void testSplitsReturnedBySubtaskReachOneArgumentHandlerByDefault() {
+    // The enumerator hands back splits with the subtask id; without pinning, a subclass overriding
+    // the handler without it must still receive them, as it did before the subtask id was passed.
+    List<HoodieSourceSplit> handled = new ArrayList<>();
+    GlobalHoodieSplitProvider subclass = new GlobalHoodieSplitProvider() {
+      @Override
+      public void onUnassignedSplits(Collection<HoodieSourceSplit> splits) {
+        handled.addAll(splits);
+        super.onUnassignedSplits(splits);
+      }
+    };
+
+    subclass.onUnassignedSplits(Collections.singletonList(split1), 0);
+
+    assertEquals(Collections.singletonList(split1), handled);
+    assertSame(split1, requireSplit(subclass.getNext(1, null)));
+  }
+
+  @Test
   public void testPendingSplitCount() {
     assertEquals(0, provider.pendingSplitCount(), "Initially should have 0 pending splits");
 
