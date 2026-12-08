@@ -37,4 +37,4 @@ COMET_VERSION=1.2.0-hudi-261208
 # humans; the patched Cargo files are the source of truth. The pin is a git revision
 # until TableBuilder::with_object_store and the read-path changes the bundle
 # uses are in a hudi-rs release.
-HUDI_RS_VERSION=0.7.0-dev (apache/hudi-rs git 72e6617dd51e)
+HUDI_RS_VERSION=0.7.0-dev (apache/hudi-rs git 06cca42e1e62)

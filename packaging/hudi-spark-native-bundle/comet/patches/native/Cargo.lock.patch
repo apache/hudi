@@ -701,7 +701,7 @@ index 03746f673..7683262c0 100644
 -checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 +name = "hudi"
 +version = "0.7.0-dev"
-+source = "git+https://github.com/apache/hudi-rs.git?rev=72e6617dd51e7187c651d324b730e6bca2b09758#72e6617dd51e7187c651d324b730e6bca2b09758"
++source = "git+https://github.com/apache/hudi-rs.git?rev=06cca42e1e6288d7802b3e1562c21c04f374ea14#06cca42e1e6288d7802b3e1562c21c04f374ea14"
  dependencies = [
 - "typenum",
 + "hudi-core",
@@ -715,7 +715,7 @@ index 03746f673..7683262c0 100644
 -checksum = "27b501faa50e7a26c3d3560ca625132f4078a17771f4810baf70475ae48cbe43"
 +name = "hudi-core"
 +version = "0.7.0-dev"
-+source = "git+https://github.com/apache/hudi-rs.git?rev=72e6617dd51e7187c651d324b730e6bca2b09758#72e6617dd51e7187c651d324b730e6bca2b09758"
++source = "git+https://github.com/apache/hudi-rs.git?rev=06cca42e1e6288d7802b3e1562c21c04f374ea14#06cca42e1e6288d7802b3e1562c21c04f374ea14"
  dependencies = [
 - "atomic-waker",
 + "apache-avro 0.21.0",
@@ -790,7 +790,7 @@ index 03746f673..7683262c0 100644
 +[[package]]
 +name = "hudi-datafusion"
 +version = "0.7.0-dev"
-+source = "git+https://github.com/apache/hudi-rs.git?rev=72e6617dd51e7187c651d324b730e6bca2b09758#72e6617dd51e7187c651d324b730e6bca2b09758"
++source = "git+https://github.com/apache/hudi-rs.git?rev=06cca42e1e6288d7802b3e1562c21c04f374ea14#06cca42e1e6288d7802b3e1562c21c04f374ea14"
 +dependencies = [
 + "arrow",
 + "arrow-arith",
