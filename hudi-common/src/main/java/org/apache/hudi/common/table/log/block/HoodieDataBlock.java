@@ -29,6 +29,7 @@ import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.storage.HoodieStorage;
 
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
@@ -62,6 +63,11 @@ public abstract class HoodieDataBlock extends HoodieLogBlock {
   //      that they are mutex (used by read/write flows respectively)
   protected Option<List<HoodieRecord>> records;
 
+  // The memory of the header and the footer of this block, measured once: they do not change once the block was read,
+  // and measuring them walks the object graph
+  @Getter(AccessLevel.NONE)
+  private long metadataRetainedSizeInBytes = -1L;
+
   /**
    * Key field's name w/in the record's schema
    */
@@ -79,7 +85,19 @@ public abstract class HoodieDataBlock extends HoodieLogBlock {
                          Map<HeaderMetadataType, String> header,
                          Map<FooterMetadataType, String> footer,
                          String keyFieldName) {
-    super(header, footer, Option.empty(), Option.empty(), null, false);
+    this(records, header, footer, keyFieldName, Option.empty());
+  }
+
+  /**
+   * NOTE: This ctor is used on the read-path for a block that was read eagerly into records, which keeps the
+   * location of the content the records were read from.
+   */
+  protected HoodieDataBlock(List<HoodieRecord> records,
+                            Map<HeaderMetadataType, String> header,
+                            Map<FooterMetadataType, String> footer,
+                            String keyFieldName,
+                            Option<HoodieLogBlockContentLocation> blockContentLocation) {
+    super(header, footer, blockContentLocation, Option.empty(), null, false);
     addRecordPositionsIfRequired(records, HoodieRecord::getCurrentPosition);
     this.records = Option.of(records);
     this.keyFieldName = keyFieldName;
@@ -177,6 +195,45 @@ public abstract class HoodieDataBlock extends HoodieLogBlock {
 
   public HoodieSchema getSchema() {
     return readerSchema;
+  }
+
+  /**
+   * The header of this block does not change once the block was read, and measuring it walks the object graph, so it
+   * is measured once.
+   */
+  @Override
+  public long getMetadataRetainedSizeInBytes() {
+    if (metadataRetainedSizeInBytes < 0L) {
+      metadataRetainedSizeInBytes = super.getMetadataRetainedSizeInBytes();
+    }
+    return metadataRetainedSizeInBytes;
+  }
+
+  /**
+   * @return the estimated number of bytes this block holds in memory: its header and footer, and the content bytes it
+   * was read with, or the records it was read into, which are estimated by the size of the content they were
+   * deserialized from.
+   */
+  @Override
+  public long getRetainedSizeInBytes() {
+    if (records.isPresent()) {
+      // The records of a block that was read eagerly stay in memory until the block is released
+      return getMetadataRetainedSizeInBytes() + getBlockContentLocation().map(HoodieLogBlockContentLocation::getBlockSize).orElse(0L);
+    }
+    return super.getRetainedSizeInBytes();
+  }
+
+  /**
+   * @return the estimated number of bytes an iterator over the records of this block holds in memory: the content
+   * bytes a lazily read block inflates into, which the block frees as soon as the iterator exists, or the engine
+   * records of a block that was read eagerly, which are estimated by the size of the content they were deserialized
+   * from. A block that reads its records from storage through the reader context hands no content to the iterator,
+   * which reports what it retains itself.
+   */
+  public long getRecordsIteratorSizeInBytes() {
+    return getContent()
+        .map(bytes -> (long) bytes.length)
+        .orElseGet(() -> getBlockContentLocation().map(HoodieLogBlockContentLocation::getBlockSize).orElse(0L));
   }
 
   /**

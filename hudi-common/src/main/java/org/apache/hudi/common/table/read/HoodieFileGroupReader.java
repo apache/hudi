@@ -444,6 +444,22 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
   }
 
   /**
+   * @return the estimated number of bytes the log records buffered for the merge occupy in memory, or 0 when this
+   * reader does not buffer log records.
+   */
+  public long getRecordBufferMemoryUsageInBytes() {
+    return recordBuffer == null ? 0L : recordBuffer.getMemoryUsageInBytes();
+  }
+
+  /**
+   * @return the estimated number of bytes the iterator over the base file retains in memory, which is the page the
+   * base file read handed over; or 0 when this reader has not opened the base file.
+   */
+  public long getBaseFileIteratorRetainedSizeInBytes() {
+    return baseFileIterator == null ? 0L : baseFileIterator.getRetainedSizeInBytes();
+  }
+
+  /**
    * Notifies a write failure with the given record key.
    */
   public void onWriteFailure(String recordKey) {

@@ -22,6 +22,7 @@ import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.log.LogReaderUtils;
+import org.apache.hudi.common.util.ObjectSizeCalculator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.TypeUtils;
 import org.apache.hudi.exception.HoodieAvroSchemaException;
@@ -386,6 +387,25 @@ public abstract class HoodieLogBlock {
         removeBaseFileInstantTimeOfPositions();
       }
     }
+  }
+
+  /**
+   * @return the estimated number of bytes the header and the footer of this block hold in memory, which a block that
+   * has not read its content yet holds alone: the strings of their entries, one of which is large when the positions
+   * of the records of the block are encoded in it. The estimate walks the object graph of the metadata, so a caller
+   * that reports the memory of many blocks often should measure it once per block.
+   */
+  public long getMetadataRetainedSizeInBytes() {
+    return ObjectSizeCalculator.getObjectSize(logBlockHeader) + ObjectSizeCalculator.getObjectSize(logBlockFooter);
+  }
+
+  /**
+   * @return the estimated number of bytes this block holds in memory, which is the size of its header and footer and
+   * of the content bytes it was read with. A block that holds no content bytes, such as one that was read into records
+   * or one that reads its records from storage, holds its metadata alone.
+   */
+  public long getRetainedSizeInBytes() {
+    return getMetadataRetainedSizeInBytes() + content.map(bytes -> (long) bytes.length).orElse(0L);
   }
 
   /**

@@ -34,6 +34,7 @@ import java.util.concurrent.CompletableFuture;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public class HudiPageSource
         implements ConnectorPageSource
@@ -91,7 +92,9 @@ public class HudiPageSource
     @Override
     public long getCompletedBytes()
     {
-        return pageSource.getCompletedBytes();
+        // The log files of the split are read by the file group reader, not by the base page source, so their
+        // scanned block content is physical input this page source would otherwise not report.
+        return pageSource.getCompletedBytes() + fileGroupReader.getReadStats().getTotalLogBlocksSize();
     }
 
     @Override
@@ -103,7 +106,8 @@ public class HudiPageSource
     @Override
     public long getReadTimeNanos()
     {
-        return pageSource.getReadTimeNanos();
+        // The log scan runs while the reader is opened and is measured in millis by the file group reader
+        return pageSource.getReadTimeNanos() + MILLISECONDS.toNanos(fileGroupReader.getReadStats().getTotalLogReadTimeMs());
     }
 
     @Override
@@ -128,7 +132,14 @@ public class HudiPageSource
     @Override
     public long getMemoryUsage()
     {
-        return pageSource.getMemoryUsage();
+        // The merge buffer holds the log records of this split and the page builder the rows of the page being
+        // built: neither is memory of the base page source, and both are charged to this task by Trino. The base
+        // page source reports the memory of the buffers it reads with, not of the page it handed over, which the
+        // iterator over the base file holds until it reads the next one.
+        return pageSource.getMemoryUsage()
+                + pageBuilder.getRetainedSizeInBytes()
+                + fileGroupReader.getRecordBufferMemoryUsageInBytes()
+                + fileGroupReader.getBaseFileIteratorRetainedSizeInBytes();
     }
 
     @Override

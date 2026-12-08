@@ -83,6 +83,14 @@ public interface HoodieFileGroupRecordBuffer<T> {
   int size();
 
   /**
+   * @return the estimated number of bytes the buffered records occupy in memory, which an engine that accounts for
+   * the memory of a read has to charge to the task reading this file group.
+   */
+  default long getMemoryUsageInBytes() {
+    return 0L;
+  }
+
+  /**
    * @return the total number of log records processed.
    */
   long getTotalLogRecords();
