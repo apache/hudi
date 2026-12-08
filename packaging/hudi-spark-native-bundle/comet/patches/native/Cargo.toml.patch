@@ -14,7 +14,7 @@
 # limitations under the License.
 
 diff --git a/native/Cargo.toml b/native/Cargo.toml
-index 7e834fd4c..236f0852d 100644
+index 7e834fd4c..9f2331839 100644
 --- a/native/Cargo.toml
 +++ b/native/Cargo.toml
 @@ -76,6 +76,9 @@ rand = "0.10"
@@ -23,7 +23,7 @@ index 7e834fd4c..236f0852d 100644
  object_store = { version = "0.13.2", features = ["gcp", "azure", "aws", "http"] }
 +# hudi-rs shares this workspace's arrow and DataFusion versions, so its batches
 +# are this workspace's arrow batches.
-+hudi = { git = "https://github.com/apache/hudi-rs.git", rev = "5d46686e5479ed5f5a9866f66252a095920bf867" }
++hudi = { git = "https://github.com/apache/hudi-rs.git", rev = "72e6617dd51e7187c651d324b730e6bca2b09758" }
  url = "2.2"
  aws-config = "1.8.18"
  aws-credential-types = "1.2.13"

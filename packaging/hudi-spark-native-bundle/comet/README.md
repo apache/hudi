@@ -25,16 +25,19 @@ its file slices, and the native side reads them (Parquet decode plus
 merge-on-read log merging) through [hudi-rs](https://github.com/apache/hudi-rs),
 statically linked into `libcomet`. A file slice with no log files is its base
 file, which Comet's own native Parquet scan reads with the scan's data filters;
-`spark.comet.scan.hudi.baseFilesAsParquet.enabled=false` keeps those slices on
+`spark.comet.scan.hudi.base.files.as.parquet.enabled=false` keeps those slices on
 hudi-rs.
 
 ## Layout
 
 - `COMET_PIN` - the Comet repository and commit, and the version the modified
-  build installs as (upstream version plus a `-hudi-<n>` suffix, so the
-  unmodified Central artifact can never satisfy the dependency by accident).
+  build installs as (upstream version plus a `-hudi-<yymmdd>` suffix, the date of
+  the last change to the build, so the unmodified Central artifact can never
+  satisfy the dependency by accident).
   Until the Comet fixes the bundle relies on are merged upstream, the pin is a
-  commit on a fork that adds them to Comet 1.2.0. The hudi-rs revision is pinned
+  commit on a fork that adds them to Comet 1.2.0, and that commit patches
+  DataFusion to a fork revision with the sort-spill fix (apache/datafusion#26953);
+  `COMET_PIN` names both. The hudi-rs revision is pinned
   by the patches to `native/Cargo.toml` and locked by the patch to `native/Cargo.lock`.
 - `patches/` - one patch per Comet file the integration changes, at the file's
   path in Comet's tree plus `.patch`, applied with `git apply` to a clean
@@ -68,7 +71,7 @@ The bundle then builds against the result with:
 
 ```bash
 mvn clean package -DskipTests -Dspark3.5 \
-  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-5 \
+  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261207 \
   -pl packaging/hudi-spark-native-bundle -am
 ```
 
