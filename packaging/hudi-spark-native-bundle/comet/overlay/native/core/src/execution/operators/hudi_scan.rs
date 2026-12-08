@@ -266,6 +266,66 @@ async fn file_group_reader(
     .await
 }
 
+/// 1582-10-15, the first day of the Gregorian calendar, in days since the epoch.
+const FIRST_GREGORIAN_DAY: i64 = -141_427;
+/// 1900-01-01T00:00:00Z in seconds since the epoch.
+const FIRST_UNREBASED_TIMESTAMP_SECONDS: i64 = -2_208_988_800;
+
+/// Spark rebases dates before the Gregorian switch and timestamps before 1900 that a writer
+/// stored in the hybrid Julian calendar, and on a slice with log files hudi-rs merges values as
+/// stored. Every later value reads the same under every rebase policy, so a merged read that
+/// meets an earlier one stops rather than return a value the JVM read could differ on.
+fn check_rebase_free(batch: &RecordBatch, base_file_path: &str) -> DFResult<()> {
+    use arrow::array::{AsArray, PrimitiveArray};
+    use arrow::datatypes::{
+        ArrowPrimitiveType, DataType, Date32Type, Date64Type, TimeUnit, TimestampMicrosecondType,
+        TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+    };
+    fn min_below<T: ArrowPrimitiveType>(array: &PrimitiveArray<T>, bound: i64) -> bool
+    where
+        T::Native: Into<i64>,
+    {
+        arrow::compute::min(array).is_some_and(|m| m.into() < bound)
+    }
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        let early = match field.data_type() {
+            DataType::Date32 => min_below(column.as_primitive::<Date32Type>(), FIRST_GREGORIAN_DAY),
+            DataType::Date64 => min_below(
+                column.as_primitive::<Date64Type>(),
+                FIRST_GREGORIAN_DAY * 86_400_000,
+            ),
+            DataType::Timestamp(unit, _) => {
+                let s = FIRST_UNREBASED_TIMESTAMP_SECONDS;
+                match unit {
+                    TimeUnit::Second => min_below(column.as_primitive::<TimestampSecondType>(), s),
+                    TimeUnit::Millisecond => {
+                        min_below(column.as_primitive::<TimestampMillisecondType>(), s * 1_000)
+                    }
+                    TimeUnit::Microsecond => min_below(
+                        column.as_primitive::<TimestampMicrosecondType>(),
+                        s * 1_000_000,
+                    ),
+                    TimeUnit::Nanosecond => min_below(
+                        column.as_primitive::<TimestampNanosecondType>(),
+                        s * 1_000_000_000,
+                    ),
+                }
+            }
+            _ => false,
+        };
+        if early {
+            return Err(DataFusionError::Execution(format!(
+                "Hudi file slice {base_file_path} holds a {} value in column '{}' early enough \
+                 for Spark to rebase it between calendars, which the native scan does not do. \
+                 Set spark.comet.scan.hudi.enabled=false to read it on the JVM.",
+                field.data_type(),
+                field.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Aborts a slice read whose consumer went away.
 struct AbortOnDrop(AbortHandle);
 
@@ -287,6 +347,7 @@ fn read_slice(
     reader: Arc<FileGroupReader>,
     read_options: ReadOptions,
     slice: HudiFileSliceSpec,
+    check_calendar: bool,
 ) -> BoxStream<'static, DFResult<RecordBatch>> {
     let read_ahead = slice.log_file_paths.is_empty();
     let open = async move {
@@ -305,10 +366,17 @@ fn read_slice(
                 ))
             })?;
         let base_file_path = slice.base_file_path;
-        Ok::<_, DataFusionError>(stream.map_err(move |e| {
-            DataFusionError::Execution(format!(
-                "failed to read Hudi file slice {base_file_path}: {e}"
-            ))
+        let checked = check_calendar && !slice.log_file_paths.is_empty();
+        Ok::<_, DataFusionError>(stream.map(move |batch| {
+            let batch = batch.map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "failed to read Hudi file slice {base_file_path}: {e}"
+                ))
+            })?;
+            if checked {
+                check_rebase_free(&batch, &base_file_path)?;
+            }
+            Ok(batch)
         }))
     };
     if tokio::runtime::Handle::try_current().is_err() {
@@ -391,6 +459,9 @@ pub struct HudiScanExec {
     object_store_options: HashMap<String, String>,
     output_schema: SchemaRef,
     file_slices: Vec<HudiFileSliceSpec>,
+    /// Whether a slice with log files fails on a value Spark could rebase between
+    /// calendars, rather than return it as stored; see [`check_rebase_free`].
+    check_calendar: bool,
     plan_properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -419,9 +490,16 @@ impl HudiScanExec {
             object_store_options,
             output_schema,
             file_slices,
+            check_calendar: false,
             plan_properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Fails a slice with log files on a value Spark could rebase between calendars.
+    pub fn with_calendar_check(mut self, check_calendar: bool) -> Self {
+        self.check_calendar = check_calendar;
+        self
     }
 }
 
@@ -517,6 +595,7 @@ impl ExecutionPlan for HudiScanExec {
         let object_store = self.object_store.clone();
         let schema = Arc::clone(&self.output_schema);
         let slices = self.file_slices.clone();
+        let check_calendar = self.check_calendar;
         let projection: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         let batch_size = context.session_config().batch_size();
         let baseline = BaselineMetrics::new(&self.metrics, 0);
@@ -551,6 +630,7 @@ impl ExecutionPlan for HudiScanExec {
                         Arc::clone(&reader),
                         read_options.clone(),
                         slice,
+                        check_calendar,
                     ))
                 })
                 .buffered(SLICES_IN_FLIGHT)
@@ -572,5 +652,55 @@ impl ExecutionPlan for HudiScanExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+}
+
+#[cfg(test)]
+mod rebase_free_tests {
+    use super::*;
+    use arrow::array::{Date32Array, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+    fn batch(column: Arc<dyn arrow::array::Array>, data_type: DataType) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("c", data_type, true)])),
+            vec![column],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn hudi_merged_dates_from_the_gregorian_switch_read_as_stored() {
+        let first = FIRST_GREGORIAN_DAY as i32;
+        let ok = batch(
+            Arc::new(Date32Array::from(vec![Some(first), None, Some(20_000)])),
+            DataType::Date32,
+        );
+        assert!(check_rebase_free(&ok, "f").is_ok());
+        let early = batch(
+            Arc::new(Date32Array::from(vec![Some(first - 1)])),
+            DataType::Date32,
+        );
+        let message = check_rebase_free(&early, "f").unwrap_err().to_string();
+        assert!(
+            message.contains("spark.comet.scan.hudi.enabled=false"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn hudi_merged_timestamps_from_1900_read_as_stored() {
+        let first = FIRST_UNREBASED_TIMESTAMP_SECONDS * 1_000_000;
+        let data_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let ok = batch(
+            Arc::new(TimestampMicrosecondArray::from(vec![first, 0]).with_timezone("UTC")),
+            data_type.clone(),
+        );
+        assert!(check_rebase_free(&ok, "f").is_ok());
+        let early = batch(
+            Arc::new(TimestampMicrosecondArray::from(vec![first - 1]).with_timezone("UTC")),
+            data_type,
+        );
+        assert!(check_rebase_free(&early, "f").is_err());
     }
 }

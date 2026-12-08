@@ -271,18 +271,30 @@ class HudiCometScanProvider extends CometScanContrib with Logging {
 
     // Spark's Parquet reader rebases dates and timestamps a writer stored in the hybrid Julian
     // calendar, as each file's footer says, and hudi-rs does not. A scan that outputs or merges
-    // on such a column runs only through Comet's Parquet scan, which rebases them, also in a base
-    // file it hands to hudi-rs; one with a slice with log files stays on the JVM.
+    // on such a column runs through Comet's Parquet scan, which rebases them, also in a base file
+    // it hands to hudi-rs. A slice with log files is merged by hudi-rs as stored, which equals the
+    // JVM read for every output value late enough not to rebase (dates from 1582-10-15,
+    // timestamps from 1900); with CALENDAR_CHECK_ENABLED_KEY on, the native scan stops on an
+    // earlier one. A merge on such an ordering field, which the output need not carry, and a read
+    // in LEGACY rebase mode, which asks for rebasing, keep slices with log files on the JVM.
+    val mergesOnCalendarColumn = format.isMORTable &&
+      tableConfig.getOrderingFields.asScala.exists(field =>
+        relation.dataSchema.exists(f =>
+          conf.resolver(f.name, field) && HudiCometScanProvider.isCalendarType(f.dataType)))
     val readsCalendarColumns =
       scanExec.output.exists(attr => HudiCometScanProvider.isCalendarType(attr.dataType)) ||
-        (format.isMORTable && tableConfig.getOrderingFields.asScala.exists(field =>
-          relation.dataSchema.exists(f =>
-            conf.resolver(f.name, field) && HudiCometScanProvider.isCalendarType(f.dataType))))
-    val readsLogFiles = format.isMORTable && !readsCalendarColumns
-    // Rebasing a legacy timestamp needs the zone its writer used, which a base file Hudi writes
-    // through Avro does not record, so a legacy-mode read of a timestamp stays on the JVM.
+        mergesOnCalendarColumn
     val parquetOptions = new ParquetOptions(relation.options, scanExec.conf)
     val legacy = LegacyBehaviorPolicy.LEGACY.toString
+    val avroRebaseModeInRead = scanExec.conf.getConfString(
+      "spark.sql.avro.datetimeRebaseModeInRead",
+      scanExec.conf.getConfString("spark.sql.legacy.avro.datetimeRebaseModeInRead", "EXCEPTION"))
+    val legacyRebase = parquetOptions.datetimeRebaseModeInRead == legacy ||
+      parquetOptions.int96RebaseModeInRead == legacy || avroRebaseModeInRead.equalsIgnoreCase(legacy)
+    val readsLogFiles = format.isMORTable && !mergesOnCalendarColumn &&
+      !(readsCalendarColumns && legacyRebase)
+    // Rebasing a legacy timestamp needs the zone its writer used, which a base file Hudi writes
+    // through Avro does not record, so a legacy-mode read of a timestamp stays on the JVM.
     if ((parquetOptions.datetimeRebaseModeInRead == legacy ||
         parquetOptions.int96RebaseModeInRead == legacy) &&
       scanExec.output.exists(_.dataType == TimestampType)) {
@@ -323,6 +335,9 @@ class HudiCometScanProvider extends CometScanContrib with Logging {
         HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key,
         format.usesRecordPositions.toString)
       .putAllObjectStoreOptions(objectStoreOptions.asJava)
+    if (session.conf.getOption(HudiCometScanProvider.CALENDAR_CHECK_ENABLED_KEY).exists(_.toBoolean)) {
+      commonBuilder.putOptions(HudiCometScanProvider.CALENDAR_CHECK_OPTION, "true")
+    }
     // A file slice with no log files is its base file, which the JVM scan reads with Spark's
     // Parquet reader. Comet's native Parquet scan reads those slices here, with the scan's data
     // filters, unless the read is one where the two could differ:
@@ -513,6 +528,16 @@ object HudiCometScanProvider extends SparkAdapterSupport {
   val LISTING_CACHE_MAX_FILES_KEY = "spark.comet.scan.hudi.listing.cache.max.files"
 
   private val DEFAULT_LISTING_CACHE_MAX_FILES = 200000L
+
+  /**
+   * Session config making the native scan fail a slice with log files that holds a date before
+   * 1582-10-15 or a timestamp before 1900, values Spark could rebase between calendars and the
+   * native merge returns as stored; off unless set to true.
+   */
+  val CALENDAR_CHECK_ENABLED_KEY = "spark.comet.scan.hudi.calendar.check.enabled"
+
+  /** The plan option carrying CALENDAR_CHECK_ENABLED_KEY to the native operator. */
+  private val CALENDAR_CHECK_OPTION = "comet.hudi.calendar.check"
 
   /** Session config gating the native Hudi scan; off unless set to true. */
   val SCAN_ENABLED_KEY = "spark.comet.scan.hudi.enabled"

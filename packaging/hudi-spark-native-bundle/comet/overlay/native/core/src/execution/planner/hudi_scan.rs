@@ -51,6 +51,11 @@ const HUDI_SCAN_TYPE_NAME: &str = "comet.contrib.hudi.HudiScan";
 
 /// Contrib entry point for the `OpStruct::ContribScan` dispatcher. Returns `Some(result)` when the
 /// envelope carries a Hudi scan, or `None` when the `type_url` belongs to some other contrib.
+/// Plan option turning on the operator's check for values Spark could rebase
+/// between calendars, on slices with log files. Taken out of the options here so it
+/// never reaches hudi-rs.
+const CHECK_CALENDAR_OPTION: &str = "comet.hudi.calendar.check";
+
 pub(crate) fn try_plan_contrib_scan(
     planner: &PhysicalPlanner,
     spark_plan: &Operator,
@@ -76,11 +81,14 @@ fn plan_hudi_scan(
         .as_ref()
         .ok_or_else(|| GeneralError("HudiScan missing common data".into()))?;
     let required_schema = convert_spark_types_to_arrow_schema(common.required_schema.as_slice());
-    let options: HashMap<String, String> = common
+    let mut options: HashMap<String, String> = common
         .options
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let check_calendar = options
+        .remove(CHECK_CALENDAR_OPTION)
+        .is_some_and(|v| v == "true");
     // Comet builds S3 and ABFS stores from the Hadoop settings its own native scan
     // receives; those tables are read through that store. Any other scheme keeps the
     // store hudi-rs builds from its storage options and environment.
@@ -113,15 +121,18 @@ fn plan_hudi_scan(
     let timeline_snapshot = common.timeline_snapshot.clone();
     let output_schema = Arc::clone(&required_schema);
     let hudi_scan: HudiScanFactory = Arc::new(move |file_slices: Vec<HudiFileSliceSpec>| {
-        Arc::new(HudiScanExec::new(
-            table_base_uri.clone(),
-            timeline_snapshot.clone(),
-            options.clone(),
-            object_store.clone(),
-            object_store_options.clone(),
-            Arc::clone(&required_schema),
-            file_slices,
-        )) as Arc<dyn ExecutionPlan>
+        Arc::new(
+            HudiScanExec::new(
+                table_base_uri.clone(),
+                timeline_snapshot.clone(),
+                options.clone(),
+                object_store.clone(),
+                object_store_options.clone(),
+                Arc::clone(&required_schema),
+                file_slices,
+            )
+            .with_calendar_check(check_calendar),
+        ) as Arc<dyn ExecutionPlan>
     });
     // A slice the driver gave a base file URI holds no log files, and the JVM
     // scan reads it as a plain Parquet file; Comet's Parquet scan reads those.

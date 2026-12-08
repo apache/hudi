@@ -90,7 +90,7 @@ probe("mor", morLeft, morRight)
 if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   var failures = 0
   var checksRun = 0
-  val expectedChecks = 125
+  val expectedChecks = 130
   def check(label: String, condition: Boolean, detail: => String): Unit = {
     checksRun += 1
     if (condition) {
@@ -803,6 +803,43 @@ if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
     spark.conf.unset("spark.sql.parquet.datetimeRebaseModeInRead")
     spark.conf.set("spark.comet.scan.hudi.enabled", "false")
     spark.conf.set("spark.comet.enabled", "true")
+  }
+  // Outside LEGACY rebase mode a slice with log files over a date column is merged natively, as
+  // stored, which equals the JVM read for every date late enough not to rebase, and in CORRECTED
+  // mode for every date; with the calendar check on, the native scan stops on an earlier one.
+  def datedRows(df: org.apache.spark.sql.DataFrame) =
+    df.withColumn("d", org.apache.spark.sql.functions.expr("date_add(date'2001-01-01', cast(ts % 1000 as int))"))
+  val modernMorDates = writeV8("native_scan_mor_modern_dates_v8", "MERGE_ON_READ", Overwrite,
+    datedRows(rows(0, 30)), "upsert")
+  writeV8("native_scan_mor_modern_dates_v8", "MERGE_ON_READ", Append, datedRows(updatedRows(0, 15)), "upsert")
+  routed("dates over log files", 30, "reads its slices with log files natively")(
+    r => r.scans == 1 && r.byHudiReader > 0)(hudi(modernMorDates).selectExpr("uuid", "fare", "d"))
+  val correctedModes = Seq("spark.sql.parquet.datetimeRebaseModeInWrite", "spark.sql.parquet.datetimeRebaseModeInRead",
+    "spark.sql.avro.datetimeRebaseModeInWrite", "spark.sql.avro.datetimeRebaseModeInRead")
+  try {
+    correctedModes.foreach(spark.conf.set(_, "CORRECTED"))
+    val earlyPath = writeV8("native_scan_mor_early_dates_v8", "MERGE_ON_READ", Overwrite,
+      legacyDateRows(0, 30), "upsert")
+    writeV8("native_scan_mor_early_dates_v8", "MERGE_ON_READ", Append,
+      legacyDateRows(0, 15, 500).where("partitionpath = '0'"), "upsert")
+    routed("dates before 1582 over log files in CORRECTED mode", 30, "reads its slices with log files natively")(
+      r => r.scans == 1 && r.byHudiReader > 0)(hudi(earlyPath).selectExpr("uuid", "fare", "d"))
+    spark.conf.set("spark.comet.scan.hudi.calendar.check.enabled", "true")
+    spark.conf.set("spark.comet.scan.hudi.enabled", "true")
+    val failure = scala.util.Try(hudi(earlyPath).selectExpr("uuid", "fare", "d").collect()).failed.toOption
+    spark.conf.set("spark.comet.scan.hudi.enabled", "false")
+    val causes = failure.toList.flatMap(e =>
+      Iterator.iterate(e)(_.getCause).takeWhile(_ != null).map(_.toString).toList)
+    check("dates before 1582 over log files stop the native scan with the calendar check on",
+      causes.exists(_.contains("spark.comet.scan.hudi.enabled=false")),
+      if (failure.isEmpty) "the read succeeded" else causes.mkString("\n"))
+  } catch {
+    case e: Throwable =>
+      check("dates before 1582 over log files probes ran", false, e.toString)
+  } finally {
+    correctedModes.foreach(spark.conf.unset)
+    spark.conf.unset("spark.comet.scan.hudi.calendar.check.enabled")
+    spark.conf.set("spark.comet.scan.hudi.enabled", "false")
   }
   // A time-travel read stays on the Hudi reader.
   val firstInstant = hudi(nativeCow).selectExpr("min(_hoodie_commit_time)").head.getString(0)
