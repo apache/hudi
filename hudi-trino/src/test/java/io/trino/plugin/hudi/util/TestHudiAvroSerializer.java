@@ -20,6 +20,7 @@ import io.trino.plugin.hudi.HudiSplit;
 import io.trino.plugin.hudi.file.HudiBaseFile;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.TrinoException;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -27,7 +28,10 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.SqlDate;
+import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.SqlTimestamp;
+import io.trino.spi.type.SqlVarbinary;
 import io.trino.spi.type.VarcharType;
 import org.apache.avro.Conversions;
 import org.apache.avro.LogicalTypes;
@@ -35,6 +39,7 @@ import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.util.Utf8;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -44,6 +49,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -56,6 +63,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Isolated("Changes the JVM default time zone")
 class TestHudiAvroSerializer
@@ -188,6 +196,81 @@ class TestHudiAvroSerializer
         finally {
             TimeZone.setDefault(original);
         }
+    }
+
+    /**
+     * A record built from a Trino page carries the objects Type.getObjectValue produces. toAvroValue turns them into
+     * the Avro values hudi-common reads, here checked through the normalization the ordering-value extraction applies.
+     */
+    @ParameterizedTest
+    @MethodSource("trinoValues")
+    public void testToAvroValueFeedsAvroOrderingValue(Schema fieldSchema, Object trinoValue, Object expectedOrderingValue)
+    {
+        Object avroValue = HudiAvroSerializer.toAvroValue(fieldSchema, trinoValue);
+
+        assertThat(HoodieAvroUtils.convertValueForSpecificDataTypes(fieldSchema, avroValue, false)).isEqualTo(expectedOrderingValue);
+    }
+
+    private static Stream<Arguments> trinoValues()
+    {
+        Schema decimalFixed = nullable(LogicalTypes.decimal(18, 2).addToSchema(Schema.createFixed("dec", null, null, 8)));
+        Schema decimalBytes = nullable(LogicalTypes.decimal(10, 2).addToSchema(Schema.create(Schema.Type.BYTES)));
+        Schema date = nullable(LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)));
+        Schema timestampMicros = nullable(LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG)));
+        Schema timestampMillis = nullable(LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG)));
+        Schema string = nullable(Schema.create(Schema.Type.STRING));
+        Schema bigint = nullable(Schema.create(Schema.Type.LONG));
+        return Stream.of(
+                Arguments.of(decimalFixed, SqlDecimal.of(12345, 18, 2), new BigDecimal("123.45")),
+                Arguments.of(decimalFixed, SqlDecimal.of(-7, 18, 2), new BigDecimal("-0.07")),
+                Arguments.of(decimalBytes, SqlDecimal.of(12345, 10, 2), new BigDecimal("123.45")),
+                Arguments.of(date, new SqlDate(19723), LocalDate.ofEpochDay(19723)),
+                Arguments.of(timestampMicros, SqlTimestamp.newInstance(6, 1_705_322_096_789_123L, 0), 1_705_322_096_789_123L),
+                Arguments.of(timestampMillis, SqlTimestamp.newInstance(3, 1_705_322_096_789_000L, 0), 1_705_322_096_789L),
+                Arguments.of(string, "abc", new Utf8("abc")),
+                Arguments.of(bigint, 42L, 42L),
+                // A SMALLINT column reaches the record as a Short, an Avro int field holds an Integer
+                Arguments.of(nullable(Schema.create(Schema.Type.INT)), (short) 7, 7),
+                Arguments.of(nullable(Schema.create(Schema.Type.INT)), 7, 7),
+                Arguments.of(nullable(Schema.create(Schema.Type.DOUBLE)), 1.5d, 1.5d),
+                Arguments.of(bigint, null, null));
+    }
+
+    private static Schema nullable(Schema schema)
+    {
+        return Schema.createUnion(Schema.create(Schema.Type.NULL), schema);
+    }
+
+    @Test
+    public void testToAvroValueOfVarbinaryAndAvroValues()
+    {
+        Schema bytes = nullable(Schema.create(Schema.Type.BYTES));
+        Schema fixedSchema = Schema.createFixed("ordering_fixed", null, null, 4);
+
+        assertThat(HudiAvroSerializer.toAvroValue(bytes, new SqlVarbinary(new byte[] {1, 2, 3})))
+                .isEqualTo(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+        // A fixed column reaches a page as VARBINARY too, and its bytes become the fixed value a log block carries
+        assertThat(HudiAvroSerializer.toAvroValue(nullable(fixedSchema), new SqlVarbinary(new byte[] {1, 2, 3, 4})))
+                .isEqualTo(new GenericData.Fixed(fixedSchema, new byte[] {1, 2, 3, 4}));
+        // A value read from an Avro log block is already an Avro value and comes back as it is
+        GenericData.Fixed avroFixed = avroDecimalFixed(18, 2, "123.45");
+        assertThat(HudiAvroSerializer.toAvroValue(nullable(avroFixed.getSchema()), avroFixed)).isSameAs(avroFixed);
+        assertThat(HudiAvroSerializer.toAvroValue(bytes, null)).isNull();
+    }
+
+    /**
+     * An Avro reader rejects a fixed value whose size is not the size of its schema, and comparing such a value by
+     * length would order rows wrongly, so the page value is rejected the same way.
+     */
+    @Test
+    public void testToAvroValueRejectsFixedValueOfAnotherSize()
+    {
+        Schema fixed = nullable(Schema.createFixed("ordering_fixed", null, null, 4));
+
+        assertThatThrownBy(() -> HudiAvroSerializer.toAvroValue(fixed, new SqlVarbinary(new byte[] {1, 2})))
+                .isInstanceOf(TrinoException.class)
+                .hasMessageContaining("2 bytes")
+                .hasMessageContaining("requires 4");
     }
 
     @Test

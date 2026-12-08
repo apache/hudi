@@ -578,8 +578,11 @@ public final class HudiUtil
         };
     }
 
-    private static boolean isNullOnly(Schema schema)
-    {
+    /**
+     * Whether an Avro field schema can only hold null, which is what {@link #withoutNullOnlyFields} leaves out of a
+     * row type: {@code "null"}, or a union of nothing but {@code "null"}.
+     */
+    public static boolean isNullOnly(Schema schema)    {
         return schema.getType() == Schema.Type.NULL
                 || (schema.getType() == Schema.Type.UNION && schema.getTypes().stream().allMatch(type -> type.getType() == Schema.Type.NULL));
     }
