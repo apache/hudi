@@ -114,6 +114,188 @@ Users are recommended to set this config to reduce Kryo serialization overhead
 ```
 :::
 
+### Spark Native Bundle {#spark-native-bundle}
+
+The Hudi Spark native bundle, `hudi-spark-native-bundle`, is `hudi-spark-bundle` plus [Apache DataFusion Comet](https://datafusion.apache.org/comet/),
+and runs Spark queries on Hudi tables with native, vectorized execution. Comet replaces Spark operators with
+[Apache DataFusion](https://datafusion.apache.org/) operators written in Rust. With the native Hudi scan turned on,
+the Hudi scan also runs natively: Comet's native Parquet reader reads base files, and
+[hudi-rs](https://github.com/apache/hudi-rs) merges Merge-on-Read log files. Data stays in
+[Apache Arrow](https://arrow.apache.org/) from the files to the operators above the scan. Queries and results stay
+the same: any operator or scan that cannot run natively runs on Spark in the same query.
+
+The Hudi Spark native bundle is available starting with Hudi 2.0. To build it yourself, see [Build the native bundle](#build-the-native-bundle).
+
+| Spark | Scala      | Bundle                                |
+|-------|------------|---------------------------------------|
+| 3.4   | 2.12       | `hudi-spark3.4-native-bundle_2.12`    |
+| 3.5   | 2.12, 2.13 | `hudi-spark3.5-native-bundle_<scala>` |
+| 4.0   | 2.13       | `hudi-spark4.0-native-bundle_2.13`    |
+| 4.1   | 2.13       | `hudi-spark4.1-native-bundle_2.13`    |
+
+It needs:
+
+- **Java 17 or later**, on every Spark version, including 3.4 and 3.5.
+- **Linux with glibc**, on `amd64` or `aarch64`. Alpine (musl), macOS and Windows are not supported; on a Mac, run
+  in a Linux container (`--platform linux/arm64` on Apple Silicon).
+- **A recent Spark patch release**, close to the one Comet is built against (Spark 3.4.3, 3.5.9, 4.0.4 and 4.1.3
+  for Comet 1.2.0).
+
+The native bundle replaces `hudi-spark-bundle`. Do not put another Comet jar on the classpath: Comet cannot be
+relocated, so two copies fail with `UnsatisfiedLinkError` or `NoSuchMethodError`.
+
+#### Build the native bundle {#build-the-native-bundle}
+
+The native Hudi scan needs a Comet build that includes it, which Hudi builds from a pinned Comet commit
+(`packaging/hudi-spark-native-bundle/comet/COMET_PIN` names the commit and the version). Build Comet first, then
+the bundle against it, with JDK 17, Maven, a Rust toolchain, `protoc` and git. For Spark 4.1:
+
+```shell
+git clone https://github.com/apache/hudi.git && cd hudi
+export JAVA_HOME=/path/to/jdk-17
+
+# 1. Comet with the native Hudi scan, installed into the local Maven repository
+COMET_SPARK_PROFILE=spark-4.1 packaging/hudi-spark-native-bundle/comet/build_comet.sh
+
+# 2. The bundle, against that Comet build
+COMET_VERSION=$(grep '^COMET_VERSION=' packaging/hudi-spark-native-bundle/comet/COMET_PIN | cut -d= -f2)
+mvn clean package -DskipTests -Dspark4.1 -Dscala-2.13 \
+  -Dcomet.hudi.build -Ddatafusion.comet.version="$COMET_VERSION" \
+  -pl packaging/hudi-spark-native-bundle -am
+```
+
+The bundle is `packaging/hudi-spark-native-bundle/target/hudi-spark4.1-native-bundle_2.13-<version>.jar`. For
+Spark 3.5, use `COMET_SPARK_PROFILE=spark-3.5` and `-Dspark3.5 -Dscala-2.12`. Without `-Dcomet.hudi.build`, the
+bundle uses the Comet release from Maven Central, and the Hudi scan stays on the JVM.
+
+Comet compiles for the CPU of the build machine by default, and the bundle carries the native library of the build
+platform only. Build on the Linux platform you run on, or see `packaging/hudi-spark-native-bundle/comet/README.md`
+for portable builds.
+
+#### Enable the native bundle
+
+The bundle on the classpath turns nothing on by itself. Add the Comet settings to the ones above:
+
+```shell
+export HUDI_JAR="/path/to/hudi-spark4.1-native-bundle_2.13-VERSION.jar"
+
+spark-shell --jars $HUDI_JAR \
+  --conf "spark.driver.extraClassPath=$HUDI_JAR" \
+  --conf "spark.executor.extraClassPath=$HUDI_JAR" \
+  --conf 'spark.serializer=org.apache.spark.serializer.KryoSerializer' \
+  --conf 'spark.kryo.registrator=org.apache.spark.HoodieSparkKryoRegistrar' \
+  --conf 'spark.sql.catalog.spark_catalog=org.apache.spark.sql.hudi.catalog.HoodieCatalog' \
+  --conf 'spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension' \
+  --conf 'spark.plugins=org.apache.spark.CometPlugin' \
+  --conf 'spark.shuffle.manager=org.apache.spark.sql.comet.execution.shuffle.CometShuffleManager' \
+  --conf 'spark.memory.offHeap.enabled=true' \
+  --conf 'spark.memory.offHeap.size=4g' \
+  --conf 'spark.comet.nativeLoadRequired=true' \
+  --conf 'spark.comet.convert.parquet.enabled=true' \
+  --conf 'spark.comet.scan.hudi.enabled=true'
+```
+
+- **Class path.** Comet loads its plugin and shuffle manager when the JVM starts, so the jar goes on
+  `spark.driver.extraClassPath` and `spark.executor.extraClassPath` as well as `--jars`.
+- **Defaults.** `spark.comet.enabled` and `spark.comet.exec.enabled` are on by default, and `CometPlugin` adds Comet's
+  SQL extension to `spark.sql.extensions` itself when off-heap memory is enabled.
+- **Off-heap memory.** Comet runs only with off-heap memory enabled, and native operators use the off-heap pool.
+  Give most of the executor's memory to off-heap and keep a smaller heap. Follow Comet's
+  [tuning guide](https://datafusion.apache.org/comet/user-guide/tuning.html) for sizing.
+- `spark.comet.nativeLoadRequired=true` fails the session if the native library cannot load, instead of quietly
+  running everything on Spark.
+- `spark.comet.convert.parquet.enabled=true` lets Comet run the operators above a Hudi scan.
+- `spark.comet.scan.hudi.enabled=true` turns on the native Hudi scan. Leave it out to run only Comet's operators,
+  with the Hudi scan on the JVM.
+
+The native Hudi scan has three more settings, read when each query is planned:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `spark.comet.scan.hudi.base.files.as.parquet.enabled` | `true` | Reads file slices without log files through Comet's native Parquet scan. When `false`, hudi-rs reads them, and scans that output date or timestamp columns stay on the JVM. |
+| `spark.comet.scan.hudi.listing.cache.max.files` | `200000` | Number of listed files the driver caches across table snapshots for planning. The newest listing is kept even when it alone exceeds the limit. `0` caches none. |
+| `spark.comet.scan.hudi.calendar.check.enabled` | `false` | Fails the read of a file slice with log files that holds a date before 1582-10-15 or a timestamp before 1900. The native merge returns such values as stored, where Spark's Parquet reader can rebase values written in the legacy hybrid calendar. |
+
+#### Check that a query runs natively
+
+Comet and the native Hudi scan fall back to Spark without failing the query, so a correct result does not mean the
+query ran natively. Check the physical plan with `EXPLAIN` or `df.queryExecution.executedPlan`:
+
+| Plan shows | What runs natively |
+|------------|--------------------|
+| `CometHudiNativeScan` | The Hudi scan and the Comet operators above it |
+| `FileScan` under `CometSparkColumnarToColumnar` (or `CometSparkRowToColumnar`) | Comet operators only; the Hudi scan runs on the JVM |
+| No `Comet` nodes | Nothing; the query runs on Spark |
+
+Set `spark.comet.explain.fallback.enabled=true` to log why an operator or scan stayed on Spark.
+
+A first query that runs natively, in `spark-shell` started as above. The table is written at table version 9,
+because the native scan does not read table version 10, the default, and the query selects data columns, because a
+query that reads none, such as `count(*)`, stays on the JVM scan:
+
+```scala
+val basePath = "file:///tmp/hudi_native_trips"
+spark.range(0, 1000).selectExpr("id AS uuid", "id AS ts", "cast(id % 100 AS double) AS fare",
+    "cast(id % 5 AS string) AS city").
+  write.format("hudi").
+  option("hoodie.table.name", "hudi_native_trips").
+  option("hoodie.datasource.write.recordkey.field", "uuid").
+  option("hoodie.datasource.write.precombine.field", "ts").
+  option("hoodie.datasource.write.partitionpath.field", "city").
+  option("hoodie.write.table.version", "9").
+  mode("overwrite").
+  save(basePath)
+
+val df = spark.read.format("hudi").load(basePath).select("city", "fare")
+df.collect()
+println(df.queryExecution.executedPlan)  // shows CometHudiNativeScan
+```
+
+#### What the native Hudi scan reads {#what-the-native-hudi-scan-reads}
+
+The native Hudi scan reads:
+
+- **Table types and queries:** Copy-on-Write and Merge-on-Read tables, with snapshot, read-optimized and
+  time-travel queries.
+- **Table versions:** 6 (written by Hudi 0.14 and 0.15), 8 (Hudi 1.0) and 9 (Hudi 1.1 and 1.2) for Copy-on-Write
+  tables, and 8 and 9 for Merge-on-Read tables. Table version 10, which Hudi 2.0 writes by default, runs on the JVM
+  Hudi scan.
+- **Merge modes:** commit-time ordering and event-time ordering, with at most one ordering field.
+- **Partitioning:** non-partitioned tables, and tables partitioned with the simple or complex key generator on
+  string, integer, long, short, byte, date or boolean columns, Hive-style or not.
+- **Storage:** local disk, Amazon S3 and Azure Data Lake Storage (`abfs`), with credentials from the session's
+  Hadoop settings, such as `fs.s3a.*`, as for Comet's own Parquet scan.
+
+<details>
+<summary>These run on the JVM Hudi scan, with Comet's operators above it</summary>
+
+- Table versions 5 and earlier, and 10.
+- Incremental, change data capture (CDC) and bootstrap queries.
+- Queries that read no data columns, such as `count(*)`, and queries that output `_hoodie_*` metadata columns or
+  nested columns (struct, array, map).
+- Tables with a `timestamp_ntz` column, more than one ordering field, the LSM-tree storage layout, dropped partition
+  columns or base files in a format other than Parquet, and Merge-on-Read tables with a custom merge mode.
+- Partitions with a null or empty value, or with a value that does not map back to its path the way Hudi writes
+  it. Because every scan outputs the partition columns, such a partition sends every query that reads it to the
+  JVM scan.
+- A table path with `%`, `#`, `?` or `\`.
+- The read option `hoodie.datasource.merge.type=skip_merge`, extracting partition values from the path, and
+  schema-on-read evolution.
+- `spark.sql.files.ignoreCorruptFiles` or `ignoreMissingFiles`, Parquet encryption, or Spark's vectorized Parquet
+  reader turned off.
+- Other storage schemes, such as HDFS and `wasb`.
+- Merge-on-Read tables with a date or timestamp ordering field. In `LEGACY` datetime rebase mode, scans that output
+  timestamp columns, and file slices with log files when the scan outputs date or timestamp columns.
+- Time-travel queries to an instant whose table schema differs from the latest, and time-travel queries that output
+  date or timestamp columns.
+- On Spark 3.4, scans with dynamic partition pruning under adaptive query execution.
+
+Queries that call `input_file_name()` run entirely on Spark.
+
+</details>
+
+Writes run on Spark as before.
+
 ### Setup project
 Below, we do imports and setup the table name and corresponding base path.
 

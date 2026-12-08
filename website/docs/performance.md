@@ -94,6 +94,12 @@ For e.g , with 100M timestamp prefixed keys (5% updates, 95% inserts) on a event
 
 ### Read Path
 
+#### Native Execution
+
+The [Hudi Spark native bundle](quick-start-guide.md#spark-native-bundle) runs Spark queries on Hudi tables with native, vectorized execution:
+Apache DataFusion Comet runs the operators, and the native Hudi scan reads base files with Comet's Parquet reader and
+merges Merge-on-Read log files with hudi-rs. Queries and results stay the same.
+
 #### Data Skipping
  
 

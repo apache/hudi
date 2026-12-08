@@ -9,6 +9,11 @@ import TabItem from '@theme/TabItem';
 
 The `hudi-spark` module offers the DataSource API to read a Hudi table into a Spark DataFrame.
 
+:::tip
+The [Hudi Spark native bundle](quick-start-guide.md#spark-native-bundle) speeds up these reads with native execution, with no change to the
+queries.
+:::
+
 A time-travel query example:
 
 ```Scala
