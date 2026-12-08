@@ -31,6 +31,9 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
 
 import static org.apache.hudi.common.util.CloseableUtils.closeSuppressing;
 
@@ -45,8 +48,7 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
 
   private InputFormat inputFormat;
 
-  private InputSplit[] inputSplits;
-  private int nextSplitIndex;
+  private Deque<InputSplit> pendingSplits;
 
   public HoodieLookupTableReader(SerializableSupplier<InputFormat<RowData, ?>> inputFormatSupplier, Configuration conf) {
     this.inputFormatSupplier = inputFormatSupplier;
@@ -58,9 +60,9 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
     this.inputFormat = inputFormatSupplier.get();
     try {
       inputFormat.configure(conf);
-      this.inputSplits = inputFormat.createInputSplits(1);
+      this.pendingSplits = new ArrayDeque<>(Arrays.asList(inputFormat.createInputSplits(1)));
       ((RichInputFormat) inputFormat).openInputFormat();
-      inputFormat.open(inputSplits[nextSplitIndex++]);
+      inputFormat.open(pendingSplits.removeFirst());
     } catch (IOException | RuntimeException e) {
       closeSuppressing(this, e);
       throw e;
@@ -70,11 +72,11 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
   @Nullable
   public RowData read(RowData reuse) throws IOException {
     while (inputFormat.reachedEnd()) {
-      if (nextSplitIndex == inputSplits.length) {
+      if (pendingSplits.isEmpty()) {
         return null;
       }
       inputFormat.close();
-      inputFormat.open(inputSplits[nextSplitIndex++]);
+      inputFormat.open(pendingSplits.removeFirst());
     }
     return (RowData) inputFormat.nextRecord(reuse);
   }
@@ -83,8 +85,7 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
   public void close() throws IOException {
     InputFormat format = this.inputFormat;
     this.inputFormat = null;
-    this.inputSplits = null;
-    this.nextSplitIndex = 0;
+    this.pendingSplits = null;
     if (format == null) {
       return;
     }
