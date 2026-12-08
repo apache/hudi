@@ -14,18 +14,10 @@
 # limitations under the License.
 
 diff --git a/native/proto/src/proto/operator.proto b/native/proto/src/proto/operator.proto
-index 5bc1ac12a..3e4a5910d 100644
+index 5bc1ac12a..bd6d6a3a8 100644
 --- a/native/proto/src/proto/operator.proto
 +++ b/native/proto/src/proto/operator.proto
-@@ -71,6 +71,7 @@ message Operator {
-     RangeScan range_scan = 121;
-     MergeRows merge_rows = 122;
-     ArrowPythonUdf arrow_python_udf = 123;
-+    HudiScan hudi_scan = 124;
-     // Extension point for optional, out-of-tree contrib scans (Delta, Lance, ...). The concrete
-     // scan message (e.g. `DeltaScan`) is packed into this envelope on the JVM side and dispatched
-     // by `type_url` on the native side. Using a single permanent field -- rather than a new oneof
-@@ -291,6 +292,70 @@ message CsvOptions {
+@@ -291,6 +291,72 @@ message CsvOptions {
    bool truncated_rows = 8;
  }
  
@@ -86,6 +78,8 @@ index 5bc1ac12a..3e4a5910d 100644
 +  string int96_rebase_mode_in_read = 11;
 +}
 +
++// The Hudi contrib's scan, carried in `ContribScan` with the type name
++// `comet.contrib.hudi.HudiScan`.
 +message HudiScan {
 +  // Common data shared across partitions
 +  HudiScanCommon common = 1;

@@ -14,14 +14,24 @@
 # limitations under the License.
 
 diff --git a/native/core/Cargo.toml b/native/core/Cargo.toml
-index a01bbb7f8..d25ca143e 100644
+index a01bbb7f8..3e30c5d56 100644
 --- a/native/core/Cargo.toml
 +++ b/native/core/Cargo.toml
 @@ -91,6 +91,7 @@ hdfs-sys = {version = "0.3.1", optional = true, features = ["hdfs_3_3"]}
  # iceberg-storage-opendal builds the crate anyway. `hdfs-opendal` adds its HDFS service.
  opendal = { version = "0.58.1" }
  iceberg = { workspace = true }
-+hudi = { workspace = true }
++hudi = { workspace = true, optional = true }
  iceberg-storage-opendal = { workspace = true }
  reqsign-core = { workspace = true }
  serde_json = "1.0"
+@@ -130,6 +131,9 @@ backtrace = ["datafusion/backtrace"]
+ default = ["hdfs-opendal", "delta"]
+ python-udf = ["dep:pyo3", "dep:libc"]
+ contrib-lance = ["dep:comet-contrib-lance"]
++# Native Hudi scan for the JVM-planned Hudi contrib: links hudi-rs into `libcomet` and activates
++# the Hudi arm of the contrib scan dispatcher. Default builds carry no hudi-rs.
++contrib-hudi = ["dep:hudi"]
+ hdfs-opendal = ["opendal/services-hdfs", "object_store_opendal", "hdfs-sys"]
+ jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl"]
+ # Native Delta Lake scan support for the JVM-planned path (contrib/delta-spark).

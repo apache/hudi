@@ -24,8 +24,8 @@
   <modelVersion>4.0.0</modelVersion>
 
   <!-- Bridges Hudi's Spark data source scan to Apache DataFusion Comet's native
-       execution: recognizes the Hudi file format in Comet's scan rule (through
-       Comet's external scan provider service), extracts file slices at plan
+       execution: recognizes the Hudi file format in Comet's scan rule (as a
+       Comet scan contrib), extracts file slices at plan
        time, and hands them to the native Hudi scan operator that reads through
        hudi-rs. Compiled only against the Hudi-built Comet artifact; activated
        by the comet.hudi.build property (see hudi-spark-native-bundle). -->

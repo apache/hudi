@@ -31,6 +31,9 @@
 #   COMET_MAKE_TARGET    Comet make target (default: release, which compiles
 #                     for the build machine's CPU; use Comet's per-platform
 #                     release targets for portable artifacts)
+#
+# The native library is built with the contrib-hudi Cargo feature, which links
+# hudi-rs and the native Hudi scan into libcomet.
 
 set -euo pipefail
 
@@ -94,6 +97,6 @@ done < "$DIR/OVERLAY_MANIFEST"
 
 cd "$BUILD_DIR"
 ./mvnw -q -B versions:set -DnewVersion="$COMET_VERSION" -DgenerateBackupPoms=false -P"$SPARK_PROFILE"
-make "$MAKE_TARGET" PROFILES="-P$SPARK_PROFILE"
+make "$MAKE_TARGET" PROFILES="-P$SPARK_PROFILE" COMET_FEATURES=contrib-hudi
 
 echo "Installed Comet $COMET_VERSION for $SPARK_PROFILE"

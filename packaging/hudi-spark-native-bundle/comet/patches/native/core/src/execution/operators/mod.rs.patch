@@ -14,23 +14,27 @@
 # limitations under the License.
 
 diff --git a/native/core/src/execution/operators/mod.rs b/native/core/src/execution/operators/mod.rs
-index 49669c583..c1b653906 100644
+index 49669c583..cb4266a44 100644
 --- a/native/core/src/execution/operators/mod.rs
 +++ b/native/core/src/execution/operators/mod.rs
-@@ -19,6 +19,8 @@
+@@ -19,6 +19,10 @@
  
  pub use crate::errors::ExecutionError;
  
++#[cfg(feature = "contrib-hudi")]
 +pub use hudi_base_file_scan::*;
++#[cfg(feature = "contrib-hudi")]
 +pub use hudi_scan::*;
  pub use iceberg_scan::*;
  pub use scan::*;
  
-@@ -28,6 +30,8 @@ mod arrow_python_udf;
+@@ -28,6 +32,10 @@ mod arrow_python_udf;
  pub use arrow_python_udf::{ArrowPythonUdfExec, ArrowPythonUdfSpec};
  mod dynamic_filter;
  pub(crate) use dynamic_filter::{DynamicFilterJoinExec, TopKReaderFilterExec};
++#[cfg(feature = "contrib-hudi")]
 +mod hudi_base_file_scan;
++#[cfg(feature = "contrib-hudi")]
 +mod hudi_scan;
  pub(crate) mod iceberg_common;
  pub use iceberg_common::clear_file_io_cache;

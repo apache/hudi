@@ -28,19 +28,21 @@ import org.apache.hudi.common.util.PartitionPathEncodeUtils
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.comet.CometConf
+import org.apache.comet.CometSparkSessionExtensions.{isSpark35Plus, withFallbackReason}
 import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.parquet.CometParquetUtils
-import org.apache.comet.rules.CometExternalV1ScanProvider
+import org.apache.comet.rules.CometScanContrib
 import org.apache.comet.serde.OperatorOuterClass
 import org.apache.comet.serde.QueryPlanSerde.serializeDataType
 import org.apache.comet.serde.operator.HudiBaseFileScanSerde
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.PlanExpression
-import org.apache.spark.sql.comet.{CometHudiNativeScanExec, SerializedPlan}
-import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
-import org.apache.spark.sql.execution.datasources.{FileFormat, FilePartition, PartitionDirectory, PartitionedFile}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, InputFileBlockLength, InputFileBlockStart, InputFileName, PlanExpression}
+import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
+import org.apache.spark.sql.comet.{CometHudiNativeScanExec, HudiScanEnvelope, SerializedPlan}
+import org.apache.spark.sql.execution.{FileSourceScanExec, InSubqueryExec, SparkPlan, SubqueryAdaptiveBroadcastExec}
+import org.apache.spark.sql.execution.datasources.{FilePartition, HadoopFsRelation, PartitionDirectory, PartitionedFile}
 import org.apache.spark.sql.execution.datasources.parquet.{HoodieFileGroupReaderBasedFileFormat, ParquetOptions}
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.types.{ArrayType, BooleanType, ByteType, DataType, DateType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampNTZType, TimestampType}
@@ -53,18 +55,51 @@ import scala.collection.mutable.ArrayBuffer
 
 /**
  * Converts a Hudi data source V1 scan into a Comet native scan that reads file slices through
- * hudi-rs. Registered with Comet's scan rule through the JDK ServiceLoader.
+ * hudi-rs. Registered as a Comet scan contrib through the JDK ServiceLoader.
  *
- * Conversion is conservative: any shape outside the supported set (snapshot reads of Parquet
- * tables whose partition columns are stored in the data files, with primitive output types)
- * returns None, which leaves the plan on Hudi's JVM scan.
+ * Claims every scan over Hudi's file format and no other. Conversion is conservative: any shape
+ * outside the supported set (snapshot reads of Parquet tables whose partition columns are stored
+ * in the data files, with primitive output types) is declined with a fallback reason, which
+ * leaves the plan on Hudi's JVM scan.
  */
-class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
+class HudiCometScanProvider extends CometScanContrib with Logging {
 
-  override def supportsFormat(fileFormat: FileFormat): Boolean =
-    fileFormat.isInstanceOf[HoodieFileGroupReaderBasedFileFormat]
+  override def tryTransformV1(
+      plan: SparkPlan,
+      session: SparkSession,
+      scanExec: FileSourceScanExec,
+      relation: HadoopFsRelation): Option[SparkPlan] = {
+    if (!relation.fileFormat.isInstanceOf[HoodieFileGroupReaderBasedFileFormat]) {
+      return None
+    }
+    // Comet offers a scan to its contribs before the checks it applies to every V1 scan, so the
+    // ones that decline a scan before any format is considered are applied here first.
+    if (scanExec.expressions.exists(_.exists {
+        case attr: Attribute => attr.isMetadataCol
+        case _ => false
+      })) {
+      return Some(withFallbackReason(scanExec, "Native Hudi scan does not read metadata columns"))
+    }
+    if (!isSpark35Plus && scanExec.partitionFilters.exists(_.exists {
+        case sub: InSubqueryExec => sub.plan.isInstanceOf[SubqueryAdaptiveBroadcastExec]
+        case _ => false
+      })) {
+      return Some(withFallbackReason(scanExec, "AQE Dynamic Partition Pruning requires Spark 3.5+"))
+    }
+    // These read a thread-local that only Spark's FileScanRDD sets.
+    if (plan.exists(_.expressions.exists(_.exists {
+        case _: InputFileName | _: InputFileBlockStart | _: InputFileBlockLength => true
+        case _ => false
+      }))) {
+      return Some(withFallbackReason(scanExec,
+        "Native Hudi scan is not compatible with input_file_name, input_file_block_start, " +
+          "or input_file_block_length"))
+    }
+    Some(convert(relation.sparkSession, scanExec)
+      .getOrElse(withFallbackReason(scanExec, s"Native Hudi scan declined ${relation.fileFormat}")))
+  }
 
-  override def convert(
+  private def convert(
       session: SparkSession,
       scanExec: FileSourceScanExec): Option[SparkPlan] = {
     if (!session.conf
@@ -99,8 +134,8 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
       return None
     }
 
-    // The guards Comet applies to its own native scan. The external provider
-    // hook runs before them, so they are repeated here.
+    // The guards Comet applies to its own native scan. Comet offers a scan to
+    // its contribs before them, so they are repeated here.
     val conf = session.sessionState.conf
     if (!CometConf.COMET_EXEC_ENABLED.get(conf)) {
       return None
@@ -347,14 +382,15 @@ class HudiCometScanProvider extends CometExternalV1ScanProvider with Logging {
     val placeholder = OperatorOuterClass.Operator
       .newBuilder()
       .setPlanId(scanExec.id)
-      .setHudiScan(
+      .setContribScan(HudiScanEnvelope.pack(
         OperatorOuterClass.HudiScan
           .newBuilder()
           .setCommon(
             OperatorOuterClass.HudiScanCommon
               .newBuilder()
               .setTableBaseUri(baseUri)
-              .setScanHashCode(scanHashCode)))
+              .setScanHashCode(scanHashCode))
+          .build()))
       .build()
 
     logInfo(

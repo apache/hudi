@@ -28,12 +28,18 @@ file, which Comet's own native Parquet scan reads with the scan's data filters;
 `spark.comet.scan.hudi.base.files.as.parquet.enabled=false` keeps those slices on
 hudi-rs.
 
+The integration uses Comet's contrib extension points: the Spark side
+(`hudi-spark-comet`) registers a `CometScanContrib` and a `PlanDataInjector`
+through `META-INF/services`, the plan carries the Hudi scan in Comet's
+`ContribScan` envelope, and the native side handles it under the `contrib-hudi`
+Cargo feature, which `build_comet.sh` enables.
+
 ## Layout
 
 - `COMET_PIN` - the Comet repository and commit, and the version the modified
   build installs as (upstream version plus a `-hudi-<yymmdd>` suffix, the date of
-  the last change to the build, so the unmodified Central artifact can never
-  satisfy the dependency by accident).
+  the last change to the build, with `.<n>` for a later change the same day, so
+  the unmodified Central artifact can never satisfy the dependency by accident).
   Until the Comet fixes the bundle relies on are merged upstream, the pin is a
   commit on a fork that adds them to Comet 1.2.0, and that commit patches
   DataFusion to a fork revision with the sort-spill fix (apache/datafusion#26953);
@@ -71,7 +77,7 @@ The bundle then builds against the result with:
 
 ```bash
 mvn clean package -DskipTests -Dspark3.5 \
-  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261207 \
+  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261207.2 \
   -pl packaging/hudi-spark-native-bundle -am
 ```
 

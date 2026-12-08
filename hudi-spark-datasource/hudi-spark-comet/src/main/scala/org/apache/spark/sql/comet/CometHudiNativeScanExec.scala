@@ -273,6 +273,32 @@ object HudiScanDataKey {
 }
 
 /**
+ * Packs and unpacks the `HudiScan` message in Comet's generic `ContribScan` envelope. The native
+ * dispatcher routes by `type_url`, so this name is the only coupling between the JVM and native
+ * sides.
+ */
+object HudiScanEnvelope {
+
+  /** Contrib-owned identifier for the message, mirrored by `HUDI_SCAN_TYPE_NAME` natively. */
+  val TypeUrl = "type.googleapis.com/comet.contrib.hudi.HudiScan"
+
+  def pack(scan: OperatorOuterClass.HudiScan): OperatorOuterClass.ContribScan =
+    OperatorOuterClass.ContribScan
+      .newBuilder()
+      .setTypeUrl(TypeUrl)
+      .setValue(scan.toByteString)
+      .build()
+
+  /** Whether this operator carries a Hudi scan (and not another contrib's). */
+  def matches(op: Operator): Boolean =
+    op.hasContribScan && op.getContribScan.getTypeUrl == TypeUrl
+
+  /** Callers must check `matches` first. */
+  def unpack(op: Operator): OperatorOuterClass.HudiScan =
+    OperatorOuterClass.HudiScan.parseFrom(op.getContribScan.getValue)
+}
+
+/**
  * Splices a Hudi scan's planning data into the serialized native plan: the common block (table
  * URI, options, schema) once, and this partition's file slices. Registered with Comet through
  * the JDK ServiceLoader (META-INF/services), the mechanism Comet provides for out-of-tree scan
@@ -282,13 +308,16 @@ class HudiPlanDataInjector extends PlanDataInjector {
 
   override type Prepared = OperatorOuterClass.HudiScanCommon
 
-  override val opStructCase: Operator.OpStructCase = Operator.OpStructCase.HUDI_SCAN
+  override val opStructCase: Operator.OpStructCase = Operator.OpStructCase.CONTRIB_SCAN
 
   override def canInject(op: Operator): Boolean =
-    op.hasHudiScan && op.getHudiScan.getFileSlicesCount == 0 && op.getHudiScan.hasCommon
+    HudiScanEnvelope.matches(op) && {
+      val scan = HudiScanEnvelope.unpack(op)
+      scan.getFileSlicesCount == 0 && scan.hasCommon
+    }
 
   override def getKey(op: Operator): Option[String] = {
-    val common = op.getHudiScan.getCommon
+    val common = HudiScanEnvelope.unpack(op).getCommon
     Some(HudiScanDataKey.key(common.getTableBaseUri, common.getScanHashCode, op.getPlanId))
   }
 
@@ -298,11 +327,12 @@ class HudiPlanDataInjector extends PlanDataInjector {
   override def inject(op: Operator, common: Prepared, partitionBytes: Array[Byte]): Operator = {
     val partition = OperatorOuterClass.HudiScan.parseFrom(partitionBytes)
     op.toBuilder
-      .setHudiScan(
+      .setContribScan(HudiScanEnvelope.pack(
         OperatorOuterClass.HudiScan
           .newBuilder()
           .setCommon(common)
-          .addAllFileSlices(partition.getFileSlicesList))
+          .addAllFileSlices(partition.getFileSlicesList)
+          .build()))
       .build()
   }
 }

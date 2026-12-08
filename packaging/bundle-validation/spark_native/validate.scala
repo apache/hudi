@@ -90,7 +90,7 @@ probe("mor", morLeft, morRight)
 if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   var failures = 0
   var checksRun = 0
-  val expectedChecks = 123
+  val expectedChecks = 125
   def check(label: String, condition: Boolean, detail: => String): Unit = {
     checksRun += 1
     if (condition) {
@@ -212,6 +212,9 @@ if (sys.env.get("NATIVE_HUDI_SCAN").contains("1")) {
   compare("skip_merge read", expectNative = false)(
     spark.read.format("hudi").option("hoodie.datasource.merge.type", "skip_merge").load(nativeMor)
       .selectExpr("uuid", "fare", "ts"))
+  // input_file_name() reads a thread-local only Spark's file scan sets.
+  compare("input_file_name", expectNative = false)(
+    spark.read.format("hudi").load(nativeCow).selectExpr("uuid", "input_file_name() as file"))
   // Null and empty partition values share the default partition path, which the
   // JVM read gives back as null.
   val nullPartitions = writeV8("native_scan_null_partition_v8", "COPY_ON_WRITE", Overwrite,
