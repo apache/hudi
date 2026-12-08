@@ -30,8 +30,9 @@ env:
   # artifact, disables surefire retries, and forks one JVM per test class: Comet's native scan of
   # plain parquet on a MiniDFSCluster (hdfs://) segfaults in libhdfs, and with a shared fork that
   # crash would erase every test after it in the module. Passed to every install and test command.
-  COMET_ARGS: -Dcomet.hudi.build -Dcomet.hudi.tests -Ddatafusion.comet.version=1.1.0-hudi-1 -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
-  COMET_VERSION: 1.1.0-hudi-1
+  COMET_ARGS: -Dcomet.hudi.build -Dcomet.hudi.tests -Ddatafusion.comet.version=1.2.0-hudi-261207.2 -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
+  # Keep in sync with COMET_VERSION in packaging/hudi-spark-native-bundle/comet/COMET_PIN.
+  COMET_VERSION: 1.2.0-hudi-261207.2
   # Table version the tests write. HoodieTableVersion.current() is 10 on this branch while the native
   # Hudi scan (hudi-spark-comet's provider) accepts only 6, 8 and 9, so without this every table a
   # test writes is declined and the hudi-rs path is never exercised. It is applied through Hudi's
@@ -91,7 +92,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ${{ env.CARGO_TARGET_DIR }}
-          key: comet-native-x86-64-v3-${{ runner.os }}-${{ hashFiles('packaging/hudi-spark-native-bundle/comet/COMET_PIN', 'packaging/hudi-spark-native-bundle/comet/OVERLAY_MANIFEST', 'packaging/hudi-spark-native-bundle/comet/overlay/native/Cargo.lock') }}
+          key: comet-native-x86-64-v3-${{ runner.os }}-${{ hashFiles('packaging/hudi-spark-native-bundle/comet/**') }}
           restore-keys: |
             comet-native-x86-64-v3-${{ runner.os }}-
       - name: Build the Comet native library
