@@ -90,7 +90,7 @@ public class HudiTrinoReaderContext
             TypedProperties props)
     {
         super(storageConfiguration, tableConfig, Option.empty(), Option.empty(),
-                new AvroRecordContext(tableConfig, tableConfig.getPayloadClass(), ConfigUtils.getMergeProps(props, tableConfig)));
+                new HudiTrinoAvroRecordContext(tableConfig, tableConfig.getPayloadClass(), ConfigUtils.getMergeProps(props, tableConfig)));
         this.pageSource = pageSource;
         this.prefilledColumnValues = prefilledColumnValues;
         this.columnHandles = columnHandles;
