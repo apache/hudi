@@ -1158,14 +1158,20 @@ public class HoodieTableMetadataUtil {
                                                                                 boolean isTableInitializing,
                                                                                 Option<HoodieRecordType> recordType,
                                                                                 HoodieIndexVersion indexVersion) {
+    final Set<String> reservedFormatMetaColumnNames;
+    if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(tableConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))) {
+      TimelineLayoutVersion layoutVersion = tableConfig.getTimelineLayoutVersion()
+          .orElse(new TimelineLayoutVersion(TimelineLayoutVersion.CURR_VERSION));
+      reservedFormatMetaColumnNames = FormatMetaColumn.reservedNames(tableConfig.getTableFormat(layoutVersion).getFormatMetaColumns());
+    } else {
+      reservedFormatMetaColumnNames = Collections.emptySet();
+    }
+
     List<String> columnsToIndex = metadataConfig.getColumnsEnabledForColumnStatsIndex();
     if (!columnsToIndex.isEmpty()) {
-      if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(tableConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))) {
-        TimelineLayoutVersion layoutVersion = tableConfig.getTimelineLayoutVersion()
-            .orElse(new TimelineLayoutVersion(TimelineLayoutVersion.CURR_VERSION));
-        Set<String> reservedNames = FormatMetaColumn.reservedNames(tableConfig.getTableFormat(layoutVersion).getFormatMetaColumns());
+      if (!reservedFormatMetaColumnNames.isEmpty()) {
         columnsToIndex = columnsToIndex.stream()
-            .filter(name -> !reservedNames.contains(name.toLowerCase(Locale.ROOT)))
+            .filter(name -> !reservedFormatMetaColumnNames.contains(name.toLowerCase(Locale.ROOT)))
             .collect(Collectors.toList());
         if (columnsToIndex.isEmpty()) {
           return Collections.emptyMap();
@@ -1192,7 +1198,10 @@ public class HoodieTableMetadataUtil {
     // if not overridden
     if (tableSchemaLazyOpt.get().isPresent()) {
       Map<String, HoodieSchema> colsToIndexSchemaMap = new LinkedHashMap<>();
-      tableSchemaLazyOpt.get().map(schema -> getFirstNSupportedFields(schema, metadataConfig.maxColumnsToIndexForColStats(), recordType, indexVersion)).orElse(Stream.empty())
+      tableSchemaLazyOpt.get()
+          .map(schema -> getFirstNSupportedFields(schema, metadataConfig.maxColumnsToIndexForColStats(), recordType,
+              indexVersion, reservedFormatMetaColumnNames))
+          .orElse(Stream.empty())
           .forEach(entry -> colsToIndexSchemaMap.put(entry.getKey(), entry.getValue()));
       return colsToIndexSchemaMap;
     } else {
@@ -1201,9 +1210,13 @@ public class HoodieTableMetadataUtil {
     }
   }
 
-  private static Stream<Pair<String, HoodieSchema>> getFirstNSupportedFields(HoodieSchema tableSchema, int n, Option<HoodieRecordType> recordType, HoodieIndexVersion indexVersion) {
+  private static Stream<Pair<String, HoodieSchema>> getFirstNSupportedFields(
+      HoodieSchema tableSchema, int n, Option<HoodieRecordType> recordType,
+      HoodieIndexVersion indexVersion, Set<String> reservedFormatMetaColumnNames) {
     return getFirstNFields(tableSchema.getFields().stream()
         .filter(field -> isColumnTypeSupported(field.schema(), recordType, indexVersion))
+        .filter(field -> reservedFormatMetaColumnNames.isEmpty()
+            || !reservedFormatMetaColumnNames.contains(field.name().toLowerCase(Locale.ROOT)))
         .map(field -> Pair.of(field.name(), field.schema())), n);
   }
 
