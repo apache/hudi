@@ -41,6 +41,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 
@@ -71,16 +72,10 @@ import java.util.List;
  * strategy, whatever the parallelism. Splits with log files and CDC splits are rejected: a file
  * slice holds data of many commits, so the base file instant does not order its records.
  *
- * <p>Splits restored from reader state never release a watermark; only a split assigned by the
- * enumerator can. {@link HoodieSourceReader} checkpoints its splits marked as
- * {@link HoodieSourceSplit#isRestored() restored}, so they are recognized whether Flink adds them
- * before it starts the reader, as a source operator does, or after, as a hybrid source does. After
- * a restore, the shared pool can hold splits that sort before the splits a reader restored, e.g.
- * splits a failed reader handed back before the checkpoint, and a rescale can give one reader the
- * splits of several. The reader reads its restored splits first, before any assigned split. It is
- * then assigned splits in commit order: first those its failed predecessor handed back, which sort
- * before everything left in the pool, then splits of the shared pool. So once an assigned split
- * that sorts after everything read has started, no later split of the reader sorts before it.
+ * <p>On restore, Flink gives the reader its checkpointed splits together, before any new
+ * assignment. The shared pool may still contain older returned splits. The reader therefore
+ * starts with the highest commit of its initial batch and only releases upon reading a split
+ * beyond it. In a fresh read the enumerator assigns one split at a time.
  *
  * <p>Watermarks are released through the reader-wide {@link ReaderOutput}, not through the output
  * of the split being read. Flink registers an output for every split assigned to a reader before it
@@ -118,7 +113,7 @@ public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRe
   // split state object for every record of a split.
   @Nullable
   private HoodieSourceSplit currentSplit;
-  // The split with the highest commit key this reader has started so far.
+  // The highest commit in the initial batch or in any split started since then.
   @Nullable
   private HoodieSourceSplit latestSplit;
   private long releasedWatermark = Long.MIN_VALUE;
@@ -164,10 +159,18 @@ public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRe
     this.readerOutput = readerOutput;
   }
 
+  void observeInitialSplits(List<HoodieSourceSplit> splits) {
+    if (latestSplit == null && !splits.isEmpty()) {
+      // SourceOperator and HybridSourceReader both deliver restored splits in the first batch.
+      latestSplit = Collections.max(splits, commitOrder);
+    }
+  }
+
   @Override
   public void emitRecord(HoodieRecordWithPosition<T> record, SourceOutput<T> output, HoodieSourceSplit split) throws Exception {
     if (split != currentSplit) {
       onSplitStart(split);
+      currentSplit = split;
     }
     timestampingOutput.output = output;
     delegate.emitRecord(record, timestampingOutput, split);
@@ -179,18 +182,10 @@ public class CommitBoundaryWatermarkEmitter<T> implements RecordEmitter<HoodieRe
    */
   private void onSplitStart(HoodieSourceSplit split) {
     checkBaseFileOnly(split);
-    currentSplit = split;
-    if (latestSplit == null) {
-      // First split of this reader: nothing has been read yet, so there is nothing to release.
-      latestSplit = split;
-      return;
-    }
-    int order = commitOrder.compare(split, latestSplit);
+    int order = latestSplit == null ? 1 : commitOrder.compare(split, latestSplit);
     if (order > 0) {
       latestSplit = split;
-      if (!split.isRestored()) {
-        // Every record read so far sorts before this split, and so does every split the reader
-        // reads after it, so the held watermark can be released.
+      if (currentSplit != null) {
         release();
       }
     } else if (order < 0 && releasedWatermark > Long.MIN_VALUE) {

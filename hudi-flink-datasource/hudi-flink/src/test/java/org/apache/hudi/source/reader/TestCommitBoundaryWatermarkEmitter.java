@@ -141,7 +141,7 @@ public class TestCommitBoundaryWatermarkEmitter {
     // After a restore the reader gets a new emitter, which knows nothing of the records read before.
     RecordingOutput restoredOutput = new RecordingOutput();
     CommitBoundaryWatermarkEmitter<String> restored = newEmitter(new HoodieRecordEmitter<>(), restoredOutput);
-    HoodieSourceSplit restoredSplit = split(2, COMMIT_2).restoredCopy();
+    HoodieSourceSplit restoredSplit = split(2, COMMIT_2);
     emit(restored, restoredOutput, restoredSplit, "c@150");
     emit(restored, restoredOutput, split(3, COMMIT_3), "d@300");
 
@@ -153,10 +153,11 @@ public class TestCommitBoundaryWatermarkEmitter {
     // A scale-down after a partial failover: the reader restores splits of commits 1, 8 and 9, while
     // splits of commits 2 and 3, handed back by a failed reader before the checkpoint, wait in the
     // pool.
-    HoodieSourceSplit restored1 = split(1, commit(1)).restoredCopy();
-    HoodieSourceSplit restored8 = split(8, commit(8)).restoredCopy();
-    HoodieSourceSplit restored9 = split(9, commit(9)).restoredCopy();
+    HoodieSourceSplit restored1 = split(1, commit(1));
+    HoodieSourceSplit restored8 = split(8, commit(8));
+    HoodieSourceSplit restored9 = split(9, commit(9));
 
+    emitter.observeInitialSplits(Arrays.asList(restored8, restored9, restored1));
     emit(restored1, "a@100");
     emit(restored8, "h@800");
     emit(restored9, "i@900");
@@ -197,6 +198,8 @@ public class TestCommitBoundaryWatermarkEmitter {
     CommitBoundaryWatermarkEmitter<String> counting =
         new CommitBoundaryWatermarkEmitter<>(new HoodieRecordEmitter<>(), (record, ts) -> eventTime(record), generator);
     counting.setReaderOutput(output);
+    // The first assigned split can be empty. Its successor has no candidate to poll yet.
+    counting.observeInitialSplits(Collections.singletonList(split(0, "20251231230000000")));
 
     emit(counting, output, split(1, COMMIT_1), "a@100", "b@40", "c@120");
     emit(counting, output, split(2, COMMIT_1), "d@110");

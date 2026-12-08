@@ -108,7 +108,8 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
    * {@link WatermarkStrategy#noWatermarks()} to {@code fromSource}: a real strategy there would
    * advance the watermark with every record. Watermarks emitted by a source are ignored in
    * {@code BATCH} runtime mode, so the job must run in {@code STREAMING} mode. Watermark alignment
-   * is not supported.
+   * is not supported. The generator receives one periodic callback per eligible commit boundary,
+   * independent of the job's auto-watermark interval.
    *
    * @param watermarkStrategy the strategy whose timestamp assigner and watermark generator run in
    *                          each reader, or null to emit no watermarks other than {@code MAX} at

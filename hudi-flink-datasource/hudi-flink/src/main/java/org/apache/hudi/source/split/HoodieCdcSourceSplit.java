@@ -56,15 +56,4 @@ public class HoodieCdcSourceSplit extends HoodieSourceSplit {
     this.changes = changes;
     this.maxCompactionMemoryInBytes = maxCompactionMemoryInBytes;
   }
-
-  private HoodieCdcSourceSplit(HoodieCdcSourceSplit split) {
-    super(split);
-    this.changes = split.changes;
-    this.maxCompactionMemoryInBytes = split.maxCompactionMemoryInBytes;
-  }
-
-  @Override
-  protected HoodieSourceSplit copy() {
-    return new HoodieCdcSourceSplit(this);
-  }
 }

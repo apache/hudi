@@ -127,12 +127,11 @@ public class HoodieSourceReader<T> extends
   }
 
   @Override
-  public List<HoodieSourceSplit> snapshotState(long checkpointId) {
-    // Checkpoints the splits marked as restored, so that the watermark emitter tells them apart
-    // from splits assigned by the enumerator, whether Flink adds them before or after start().
-    return super.snapshotState(checkpointId).stream()
-        .map(HoodieSourceSplit::restoredCopy)
-        .collect(Collectors.toList());
+  public void addSplits(List<HoodieSourceSplit> splits) {
+    if (watermarkEmitter != null) {
+      watermarkEmitter.observeInitialSplits(splits);
+    }
+    super.addSplits(splits);
   }
 
   @Override
