@@ -141,8 +141,7 @@ public class TestCommitBoundaryWatermarkEmitter {
     // After a restore the reader gets a new emitter, which knows nothing of the records read before.
     RecordingOutput restoredOutput = new RecordingOutput();
     CommitBoundaryWatermarkEmitter<String> restored = newEmitter(new HoodieRecordEmitter<>(), restoredOutput);
-    HoodieSourceSplit restoredSplit = split(2, COMMIT_2);
-    restored.onSplitsRestored(Collections.singletonList(restoredSplit));
+    HoodieSourceSplit restoredSplit = split(2, COMMIT_2).restoredCopy();
     emit(restored, restoredOutput, restoredSplit, "c@150");
     emit(restored, restoredOutput, split(3, COMMIT_3), "d@300");
 
@@ -153,10 +152,9 @@ public class TestCommitBoundaryWatermarkEmitter {
   public void testRestoredSplitsReleaseNothing() throws Exception {
     // A scale-down after a partial failover: the reader restores splits of commits 1, 8 and 9, while
     // a split of commit 2, handed back by a failed reader before the checkpoint, waits in the pool.
-    HoodieSourceSplit restored1 = split(1, commit(1));
-    HoodieSourceSplit restored8 = split(8, commit(8));
-    HoodieSourceSplit restored9 = split(9, commit(9));
-    emitter.onSplitsRestored(Arrays.asList(restored1, restored8, restored9));
+    HoodieSourceSplit restored1 = split(1, commit(1)).restoredCopy();
+    HoodieSourceSplit restored8 = split(8, commit(8)).restoredCopy();
+    HoodieSourceSplit restored9 = split(9, commit(9)).restoredCopy();
 
     emit(restored1, "a@100");
     emit(restored8, "h@800");

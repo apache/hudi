@@ -42,7 +42,9 @@ import java.util.Set;
  */
 @Internal
 public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<HoodieSourceSplit> {
-  private static final int VERSION = 1;
+  // Version 2 appends the restored flag. HoodieEnumeratorStateSerializer reads its splits with its
+  // own version, 1, which skips the flag: splits of the enumerator are never restored.
+  private static final int VERSION = 2;
 
   @Override
   public int getVersion() {
@@ -140,6 +142,9 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
         }
       }
 
+      // Serialize restored
+      out.writeBoolean(obj.isRestored());
+
       out.flush();
       return baos.toByteArray();
     }
@@ -226,6 +231,7 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
       }
 
       // Create HoodieSourceSplit object
+      HoodieSourceSplit split;
       boolean isCdcSplit = in.readBoolean();
       if (isCdcSplit) {
         long maxCompactionMemoryInBytes = in.readLong();
@@ -241,25 +247,28 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
             throw new IOException("Failed to deserialize HoodieCDCFileSplit", e);
           }
         }
-        HoodieCdcSourceSplit cdcSplit = new HoodieCdcSourceSplit(splitNum, tablePath,
+        split = new HoodieCdcSourceSplit(splitNum, tablePath,
             maxCompactionMemoryInBytes, fileId, partitionPath, changes, mergeType, latestCommit);
-        cdcSplit.updatePosition(fileOffset, consumed);
-        return cdcSplit;
+      } else {
+        split = new HoodieSourceSplit(
+                splitNum,
+                basePath,
+                logPaths,
+                tablePath,
+                partitionPath,
+                mergeType,
+                latestCommit,
+                fileId,
+                instantRangeOption);
       }
-
-      HoodieSourceSplit split = new HoodieSourceSplit(
-              splitNum,
-              basePath,
-              logPaths,
-              tablePath,
-              partitionPath,
-              mergeType,
-              latestCommit,
-              fileId,
-              instantRangeOption);
 
       // Update position to restore consumed and fileOffset
       split.updatePosition(fileOffset, consumed);
+
+      // Deserialize restored, which version 1 does not have
+      if (version >= 2 && in.readBoolean()) {
+        split.markRestored();
+      }
 
       return split;
     }

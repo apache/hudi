@@ -24,6 +24,7 @@ import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
+import org.apache.hudi.source.split.HoodieSourceSplitSerializer;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import org.apache.flink.api.common.eventtime.TimestampAssigner;
@@ -37,6 +38,8 @@ import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.core.io.InputStatus;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -44,6 +47,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -97,8 +101,9 @@ public class TestHoodieSourceReader {
     reader.close();
   }
 
-  @Test
-  public void testRestoredSplitsReleaseNoWatermark() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRestoredSplitsReleaseNoWatermark(boolean startBeforeRestore) throws Exception {
     // A scale-down after a partial failover gives one reader the splits of commits 1, 8 and 9 from
     // reader state, while a split of commit 2, which a failed reader handed back before the
     // checkpoint, is still in the enumerator's pool and is assigned afterwards.
@@ -108,19 +113,19 @@ public class TestHoodieSourceReader {
     HoodieSourceSplit commit9 = createCommitSplit(9, records, "i@900");
     HoodieSourceSplit commit2 = createCommitSplit(2, records, "b@200");
     HoodieSourceSplit commit10 = createCommitSplit(10, records, "j@1000");
-    HoodieSourceReader<String> reader = new HoodieSourceReader<>(
-        Mockito.mock(FlinkStreamReadMetrics.class),
-        new HoodieRecordEmitter<>(),
-        createScanContext(),
-        createContext(),
-        () -> new InMemoryReaderFunction(records),
-        new HoodieSourceSplitComparator(),
-        STRATEGY);
+    List<HoodieSourceSplit> restored = checkpointAndRestore(records, commit1, commit8, commit9);
+    HoodieSourceReader<String> reader = createWatermarkReader(records);
     RecordingReaderOutput output = new RecordingReaderOutput();
 
-    // Flink adds the restored splits before it starts the reader.
-    reader.addSplits(Arrays.asList(commit1, commit8, commit9));
-    reader.start();
+    if (startBeforeRestore) {
+      // A hybrid source starts its underlying reader before it adds the restored splits.
+      reader.start();
+      reader.addSplits(restored);
+    } else {
+      // A source operator adds the restored splits before it starts the reader.
+      reader.addSplits(restored);
+      reader.start();
+    }
     reader.addSplits(Collections.singletonList(commit2));
     reader.addSplits(Collections.singletonList(commit10));
     reader.notifyNoMoreSplits();
@@ -133,6 +138,36 @@ public class TestHoodieSourceReader {
         Arrays.asList("a@100 ts=100", "h@800 ts=800", "i@900 ts=900", "b@200 ts=200", "watermark=889", "j@1000 ts=1000"),
         output.events);
     assertEquals(Collections.emptyList(), output.splitWatermarks, "No watermark may go through a split output");
+  }
+
+  /**
+   * Gives {@code splits} to a reader, checkpoints it before it reads them, and returns the splits
+   * of the checkpoint after a round trip through the split serializer, by split number.
+   */
+  private static List<HoodieSourceSplit> checkpointAndRestore(
+      Map<String, List<String>> records, HoodieSourceSplit... splits) throws Exception {
+    HoodieSourceReader<String> reader = createWatermarkReader(records);
+    reader.addSplits(Arrays.asList(splits));
+    List<HoodieSourceSplit> state = new ArrayList<>(reader.snapshotState(1L));
+    reader.close();
+    state.sort(Comparator.comparingInt(HoodieSourceSplit::getSplitNum));
+    HoodieSourceSplitSerializer serializer = new HoodieSourceSplitSerializer();
+    List<HoodieSourceSplit> restored = new ArrayList<>();
+    for (HoodieSourceSplit split : state) {
+      restored.add(serializer.deserialize(serializer.getVersion(), serializer.serialize(split)));
+    }
+    return restored;
+  }
+
+  private static HoodieSourceReader<String> createWatermarkReader(Map<String, List<String>> records) {
+    return new HoodieSourceReader<>(
+        Mockito.mock(FlinkStreamReadMetrics.class),
+        new HoodieRecordEmitter<>(),
+        createScanContext(),
+        createContext(),
+        () -> new InMemoryReaderFunction(records),
+        new HoodieSourceSplitComparator(),
+        STRATEGY);
   }
 
   private static void pollUntilEndOfInput(HoodieSourceReader<String> reader, ReaderOutput<String> output) throws Exception {

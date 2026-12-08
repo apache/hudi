@@ -72,6 +72,10 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
   // for failure recovering
   private int fileOffset;
 
+  // whether the split comes from the checkpointed state of a source reader
+  @EqualsAndHashCode.Exclude
+  private boolean restored;
+
   public HoodieSourceSplit(
       int splitNum,
       @Nullable String basePath,
@@ -92,6 +96,46 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
     this.fileId = fileId;
     this.fileOffset = 0;
     this.instantRange = instantRange;
+  }
+
+  /**
+   * Copies {@code split}, including its position.
+   */
+  protected HoodieSourceSplit(HoodieSourceSplit split) {
+    this.splitNum = split.splitNum;
+    this.basePath = split.basePath;
+    this.logPaths = split.logPaths;
+    this.tablePath = split.tablePath;
+    this.partitionPath = split.partitionPath;
+    this.mergeType = split.mergeType;
+    this.latestCommit = split.latestCommit;
+    this.instantRange = split.instantRange;
+    this.fileId = split.fileId;
+    this.consumed = split.consumed;
+    this.fileOffset = split.fileOffset;
+    this.restored = split.restored;
+  }
+
+  /**
+   * Returns a copy of this split at the same position, marked as restored. A source reader
+   * checkpoints such copies, so that a split it gets back on restore can be told apart from a split
+   * assigned by the enumerator.
+   */
+  public HoodieSourceSplit restoredCopy() {
+    HoodieSourceSplit copy = copy();
+    copy.restored = true;
+    return copy;
+  }
+
+  /**
+   * Copies this split, including its position. Subclasses with fields of their own override it.
+   */
+  protected HoodieSourceSplit copy() {
+    return new HoodieSourceSplit(this);
+  }
+
+  void markRestored() {
+    this.restored = true;
   }
 
   @Override

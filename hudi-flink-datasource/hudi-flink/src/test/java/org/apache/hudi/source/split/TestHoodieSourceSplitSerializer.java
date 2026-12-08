@@ -242,7 +242,38 @@ public class TestHoodieSourceSplitSerializer {
 
   @Test
   public void testGetVersion() {
-    assertEquals(1, serializer.getVersion());
+    assertEquals(2, serializer.getVersion());
+  }
+
+  @Test
+  public void testSerializeAndDeserializeRestoredSplit() throws IOException {
+    HoodieSourceSplit original = new HoodieSourceSplit(
+        7, "base-path", Option.empty(), "/table/path", "/partition/path",
+        "read_optimized", "19700101000000000", "file-restored", Option.empty());
+    original.updatePosition(3, 100L);
+    HoodieSourceSplit restored = original.restoredCopy();
+
+    HoodieSourceSplit deserialized = serializer.deserialize(serializer.getVersion(), serializer.serialize(restored));
+
+    assertTrue(deserialized.isRestored());
+    assertEquals(original, deserialized);
+    assertFalse(original.isRestored(), "The copy must leave the split itself unmarked");
+    assertFalse(serializer.deserialize(serializer.getVersion(), serializer.serialize(original)).isRestored());
+  }
+
+  @Test
+  public void testDeserializeVersion1AsNotRestored() throws IOException {
+    HoodieSourceSplit original = new HoodieSourceSplit(
+        8, "base-path", Option.empty(), "/table/path", "/partition/path",
+        "read_optimized", "19700101000000000", "file-v1", Option.empty());
+    byte[] serialized = serializer.serialize(original.restoredCopy());
+    // Version 1 is version 2 without the trailing restored flag.
+    byte[] version1 = Arrays.copyOf(serialized, serialized.length - 1);
+
+    HoodieSourceSplit deserialized = serializer.deserialize(1, version1);
+
+    assertFalse(deserialized.isRestored());
+    assertEquals(original, deserialized);
   }
 
   @Test
@@ -1207,6 +1238,25 @@ public class TestHoodieSourceSplitSerializer {
     assertEquals(1, cdcDeserialized.getChanges().length);
     assertEquals("20230101000000000", cdcDeserialized.getChanges()[0].getInstant());
     assertEquals(HoodieCDCInferenceCase.BASE_FILE_INSERT, cdcDeserialized.getChanges()[0].getCdcInferCase());
+  }
+
+  @Test
+  public void testSerializeAndDeserializeRestoredCdcSplit() throws IOException {
+    HoodieCDCFileSplit change = new HoodieCDCFileSplit(
+        "20230101000000000", HoodieCDCInferenceCase.BASE_FILE_INSERT, "insert.parquet");
+    HoodieCdcSourceSplit original = new HoodieCdcSourceSplit(
+        12, "/table/path", 128 * 1024 * 1024L, "file-restored-cdc", EMPTY_PARTITION_PATH,
+        new HoodieCDCFileSplit[]{change}, "read_optimized", "20230101000000000");
+    original.updatePosition(1, 5L);
+
+    HoodieSourceSplit deserialized = serializer.deserialize(
+        serializer.getVersion(), serializer.serialize(original.restoredCopy()));
+
+    assertTrue(deserialized instanceof HoodieCdcSourceSplit, "A restored CDC split must stay a CDC split");
+    assertTrue(deserialized.isRestored());
+    assertEquals(1, deserialized.getFileOffset());
+    assertEquals(5L, deserialized.getConsumed());
+    assertEquals(1, ((HoodieCdcSourceSplit) deserialized).getChanges().length);
   }
 
   @Test

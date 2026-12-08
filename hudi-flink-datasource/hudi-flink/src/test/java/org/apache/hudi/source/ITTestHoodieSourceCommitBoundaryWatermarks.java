@@ -101,8 +101,12 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
     Configuration conf = writeTable();
 
     Map<Long, Long> counts = new TreeMap<>();
+    TreeSet<Long> firedBeforeEnd = new TreeSet<>();
     for (Tuple3<Long, Long, Long> window : readWindows(conf, parallelism)) {
       counts.put(window.f0, window.f1);
+      if (window.f2 != Long.MAX_VALUE) {
+        firedBeforeEnd.add(window.f0);
+      }
     }
 
     Map<Long, Long> expected = new TreeMap<>();
@@ -110,28 +114,18 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
       expected.put(START + k * HOUR, (long) PARTITIONS * ROWS_PER_FILE);
     }
     assertEquals(expected, counts);
-  }
 
-  @ParameterizedTest
-  @ValueSource(ints = {1})
-  void testEventTimeWindowsFireBeforeEndOfInput(int parallelism) throws Exception {
-    Configuration conf = writeTable();
-
-    // After commit k is read, the next commit releases (max event time of commits <= k) - lateness,
-    // i.e. k h + 34 min. Window k ends at (k + 1) h, so it fires when commit k + 2 starts; the last
-    // two windows can only fire at end of input.
-    TreeSet<Long> firedBeforeEnd = new TreeSet<>();
-    for (Tuple3<Long, Long, Long> window : readWindows(conf, parallelism)) {
-      if (window.f2 != Long.MAX_VALUE) {
-        firedBeforeEnd.add(window.f0);
+    if (parallelism == 1) {
+      // A single reader reads the commits in order, so windows fire before end of input at known
+      // watermarks. After commit k is read, the next commit releases (max event time of commits
+      // <= k) - lateness, i.e. k h + 34 min. Window k ends at (k + 1) h, so it fires when commit
+      // k + 2 starts; the last two windows can only fire at end of input.
+      TreeSet<Long> expectedFiredBeforeEnd = new TreeSet<>();
+      for (int k = 0; k < COMMITS - 2; k++) {
+        expectedFiredBeforeEnd.add(START + k * HOUR);
       }
+      assertEquals(expectedFiredBeforeEnd, firedBeforeEnd);
     }
-
-    TreeSet<Long> expected = new TreeSet<>();
-    for (int k = 0; k < COMMITS - 2; k++) {
-      expected.add(START + k * HOUR);
-    }
-    assertEquals(expected, firedBeforeEnd);
   }
 
   private Configuration writeTable() throws Exception {

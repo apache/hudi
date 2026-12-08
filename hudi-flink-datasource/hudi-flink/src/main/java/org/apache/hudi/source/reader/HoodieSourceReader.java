@@ -54,7 +54,6 @@ public class HoodieSourceReader<T> extends
   // Set when the source emits commit boundary watermarks.
   @Nullable
   private final CommitBoundaryWatermarkEmitter<T> watermarkEmitter;
-  private boolean started;
 
   public HoodieSourceReader(
           String tableName,
@@ -120,7 +119,6 @@ public class HoodieSourceReader<T> extends
 
   @Override
   public void start() {
-    started = true;
     // We request a split only if we did not get splits during the checkpoint restore.
     // Otherwise, reader restarts will keep requesting more and more splits.
     if (getNumberOfCurrentlyAssignedSplits() == 0) {
@@ -129,13 +127,12 @@ public class HoodieSourceReader<T> extends
   }
 
   @Override
-  public void addSplits(List<HoodieSourceSplit> splits) {
-    if (watermarkEmitter != null && !started) {
-      // Flink adds the splits restored from reader state before it starts the reader, and the
-      // splits assigned by the enumerator afterwards.
-      watermarkEmitter.onSplitsRestored(splits);
-    }
-    super.addSplits(splits);
+  public List<HoodieSourceSplit> snapshotState(long checkpointId) {
+    // Checkpoints the splits marked as restored, so that the watermark emitter tells them apart
+    // from splits assigned by the enumerator, whether Flink adds them before or after start().
+    return super.snapshotState(checkpointId).stream()
+        .map(HoodieSourceSplit::restoredCopy)
+        .collect(Collectors.toList());
   }
 
   @Override
