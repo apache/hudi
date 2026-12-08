@@ -36,6 +36,7 @@ import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.model.PartialUpdateAvroPayload;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
+import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -97,6 +98,7 @@ import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -112,6 +114,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1078,6 +1081,44 @@ public class TestInputFormat {
     assertThat(commits.size(), is(3));
 
     testReadChangelogInternal(commits);
+  }
+
+  @Test
+  void testBoundedCdcWithPartitionFilter() throws Exception {
+    Map<String, String> options = new HashMap<>();
+    options.put(FlinkOptions.QUERY_TYPE.key(), FlinkOptions.QUERY_TYPE_INCREMENTAL);
+    options.put(FlinkOptions.CDC_ENABLED.key(), "true");
+    beforeEach(HoodieTableType.COPY_ON_WRITE, options);
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    TestData.writeData(TestData.DATA_SET_UPDATE_DELETE, conf);
+
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    String start = metaClient.getCommitsTimeline().filterCompletedInstants().firstInstant().get().getCompletionTime();
+    assertPrunedCdcRows(start, EnumSet.allOf(RowKind.class));
+
+    // Overwriting with data in other partitions leaves only replaced file IDs for par1 and par2.
+    conf.set(FlinkOptions.OPERATION, WriteOperationType.INSERT_OVERWRITE_TABLE.value());
+    TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
+    HoodieInstant overwrite = metaClient.reloadActiveTimeline().getWriteTimeline().filterCompletedInstants().lastInstant().get();
+    assertThat(overwrite.getAction(), is(HoodieTimeline.REPLACE_COMMIT_ACTION));
+    assertPrunedCdcRows(overwrite.getCompletionTime(), EnumSet.of(RowKind.DELETE));
+  }
+
+  private void assertPrunedCdcRows(String startCompletionTime, EnumSet<RowKind> expectedKinds) throws IOException {
+    conf.set(FlinkOptions.READ_START_COMMIT, startCompletionTime);
+    tableSource = getTableSource(conf);
+    List<RowData> expected = readData(tableSource.getInputFormat()).stream()
+        .filter(row -> row.getString(4).toString().compareTo("par2") <= 0)
+        .collect(Collectors.toList());
+    assertThat(expected.stream().map(RowData::getRowKind).collect(Collectors.toSet()), is(expectedKinds));
+
+    CallExpression partitionFilter = CallExpression.permanent(
+        BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL,
+        Arrays.asList(new FieldReferenceExpression("partition", DataTypes.STRING(), 0, 4),
+            new ValueLiteralExpression("par2", DataTypes.STRING().notNull())),
+        DataTypes.BOOLEAN());
+    tableSource.applyFilters(Collections.singletonList(partitionFilter));
+    TestData.assertRowDataEquals(readData(tableSource.getInputFormat()), expected);
   }
 
   @Test
