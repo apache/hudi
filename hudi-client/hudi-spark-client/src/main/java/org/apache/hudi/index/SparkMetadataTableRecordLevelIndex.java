@@ -113,7 +113,7 @@ public class SparkMetadataTableRecordLevelIndex extends SparkMetadataTableGlobal
       HoodieTable hoodieTable) {
     HoodiePairData<HoodieKey, HoodieRecordGlobalLocation> keyAndLocations = keyAndExistingLocations.mapToPair(
         entry -> Pair.of(new HoodieKey(entry.getKey(), entry.getValue().getPartitionPath()), entry.getValue()));
-    return HoodieIndexUtils.tagLocationBackToRecords(records, keyAndLocations, false, config, hoodieTable);
+    return HoodieIndexUtils.tagLocationBackToRecords(records, keyAndLocations, HoodieRecord::getKey, false, false, config, hoodieTable);
   }
 
   @Override

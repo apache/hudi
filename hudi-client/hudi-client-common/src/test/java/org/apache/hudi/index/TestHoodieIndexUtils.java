@@ -18,21 +18,13 @@
 
 package org.apache.hudi.index;
 
-import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.data.HoodieListPairData;
 import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
-import org.apache.hudi.common.engine.LocalTaskContextSupplier;
-import org.apache.hudi.common.engine.TaskContextSupplier;
-import org.apache.hudi.common.model.FileSlice;
-import org.apache.hudi.common.model.HoodieBaseFile;
-import org.apache.hudi.common.model.HoodieEmptyRecord;
-import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
-import org.apache.hudi.common.model.HoodieOperation;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -42,19 +34,13 @@ import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
-import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
-import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieMetadataIndexException;
-import org.apache.hudi.exception.HoodieMultipleMatchesException;
-import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.metadata.MetadataPartitionType;
-import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
-import org.apache.hudi.testutils.HoodieWriteableTestTable;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
@@ -73,11 +59,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.Set;
-import java.util.UUID;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static org.apache.hudi.common.config.HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.createSimpleRecord;
@@ -802,7 +785,7 @@ public class TestHoodieIndexUtils {
         Pair.of(new HoodieKey("k1", "p2"), new HoodieRecordGlobalLocation("p2", "001", "file-p2"))));
 
     List<HoodieRecord<IndexedRecord>> tagged = HoodieIndexUtils.tagLocationBackToRecords(
-        incomingRecords, existingLocations, false, config, table).collectAsList();
+        incomingRecords, existingLocations, HoodieRecord::getKey, false, false, config, table).collectAsList();
 
     assertEquals(3, tagged.size());
     Map<String, HoodieRecord<IndexedRecord>> byPartition = tagged.stream()
@@ -819,114 +802,5 @@ public class TestHoodieIndexUtils {
 
     assertFalse(byPartition.get("p3").isCurrentLocationKnown());
     assertEquals(30, ((GenericRecord) byPartition.get("p3").getData()).get("number"));
-  }
-
-  /**
-   * Regression test for issue 20941 on HoodieIndexUtils#groupLocatedRecordsWithMultipleMatches when
-   * globalIndex is false and UPSERT_FAIL_ON_MULTIPLE_MATCHES is enabled on a MOR EVENT_TIME_ORDERING table:
-   * (a) same-key deletes waiting for merged lookup in different partitions are grouped per (partitionPath, recordKey)
-   * without dropping either record or throwing HoodieMultipleMatchesException;
-   * (b) multiple matches for the same key in the same partition throw HoodieMultipleMatchesException carrying
-   * the recordKey extracted from the non-global identity pair.
-   */
-  @Test
-  public void testTagLocationBackToRecordsMorFailOnMultipleMatchesNonGlobal(@TempDir Path tempDir) throws Exception {
-    Properties tableProps = new Properties();
-    tableProps.setProperty(HoodieTableConfig.RECORD_MERGE_MODE.key(), RecordMergeMode.EVENT_TIME_ORDERING.name());
-    tableProps.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "number");
-    HoodieTableMetaClient metaClient = HoodieTestUtils.init(tempDir.toString(), HoodieTableType.MERGE_ON_READ, tableProps);
-    HoodieSchema schema = getSchemaFromResource(TestHoodieIndexUtils.class, "/exampleSchema.avsc", true);
-    Properties writeProps = new Properties();
-    writeProps.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
-    writeProps.setProperty(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), "time");
-    writeProps.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "number");
-    writeProps.setProperty(HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key(), "true");
-    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
-        .withPath(tempDir.toString())
-        .withSchema(schema.toString())
-        .withRecordMergeMode(RecordMergeMode.EVENT_TIME_ORDERING)
-        .withProperties(writeProps)
-        .build();
-
-    HoodieEngineContext context = new HoodieLocalEngineContext(metaClient.getStorageConf());
-    HoodieWriteableTestTable testTable = new HoodieWriteableTestTable(
-        tempDir.toString(), metaClient.getStorage(), metaClient, schema, null, null, Option.of(context));
-    String fileIdP1 = UUID.randomUUID().toString();
-    String fileIdP2 = UUID.randomUUID().toString();
-    TaskContextSupplier taskContextSupplier = new LocalTaskContextSupplier();
-    HoodieRecord<IndexedRecord> existingP1 = createSimpleRecord("k1", "2016-01-31T03:16:41.415Z", 10, Option.of("p1"));
-    HoodieRecord<IndexedRecord> existingP2 = createSimpleRecord("k1", "2016-01-31T03:16:41.415Z", 20, Option.of("p2"));
-    StoragePath filePathP1 = testTable.addCommit("001").withInserts("p1", fileIdP1, Collections.singletonList(existingP1), taskContextSupplier);
-    StoragePath filePathP2 = testTable.addCommit("002").withInserts("p2", fileIdP2, Collections.singletonList(existingP2), taskContextSupplier);
-    String latestCommit = metaClient.reloadActiveTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
-
-    FileSlice sliceP1 = new FileSlice(new HoodieFileGroupId("p1", fileIdP1), "001",
-        new HoodieBaseFile(metaClient.getStorage().getPathInfo(filePathP1)), Collections.emptyList());
-    FileSlice sliceP2 = new FileSlice(new HoodieFileGroupId("p2", fileIdP2), "002",
-        new HoodieBaseFile(metaClient.getStorage().getPathInfo(filePathP2)), Collections.emptyList());
-
-    HoodieIndex mockIndex = mock(HoodieIndex.class);
-    when(mockIndex.isGlobal()).thenReturn(false);
-    when(mockIndex.locatesOnlyMatchingRecords()).thenReturn(true);
-    SyncableFileSystemView mockView = mock(SyncableFileSystemView.class);
-    when(mockView.getLatestMergedFileSlicesBeforeOrOn("p1", latestCommit)).thenAnswer(inv -> Stream.of(sliceP1));
-    when(mockView.getLatestMergedFileSlicesBeforeOrOn("p2", latestCommit)).thenAnswer(inv -> Stream.of(sliceP2));
-    HoodieTable table = mock(HoodieTable.class);
-    when(table.getContext()).thenReturn(context);
-    when(table.getMetaClient()).thenReturn(metaClient);
-    when(table.getConfig()).thenReturn(config);
-    when(table.getIndex()).thenReturn(mockIndex);
-    when(table.getHoodieView()).thenReturn(mockView);
-
-    HoodiePairData<HoodieKey, HoodieRecordGlobalLocation> existingLocations = HoodieListPairData.eager(Arrays.asList(
-        Pair.of(new HoodieKey("k1", "p1"), new HoodieRecordGlobalLocation("p1", "001", fileIdP1)),
-        Pair.of(new HoodieKey("k1", "p2"), new HoodieRecordGlobalLocation("p2", "002", fileIdP2))));
-
-    // (a) Same-key deletes waiting for merged lookup in two different partitions are both preserved without error.
-    HoodieRecord<IndexedRecord> delP1 = new HoodieEmptyRecord<>(
-        new HoodieKey("k1", "p1"), HoodieOperation.DELETE, 100, HoodieRecord.HoodieRecordType.AVRO);
-    HoodieRecord<IndexedRecord> delP2 = new HoodieEmptyRecord<>(
-        new HoodieKey("k1", "p2"), HoodieOperation.DELETE, 100, HoodieRecord.HoodieRecordType.AVRO);
-    List<HoodieRecord<IndexedRecord>> taggedDeletes = HoodieIndexUtils.tagLocationBackToRecords(
-        HoodieListData.eager(Arrays.asList(delP1, delP2)), existingLocations, false, config, table).collectAsList();
-    assertEquals(2, taggedDeletes.size());
-    Map<String, String> partitionToFileId = taggedDeletes.stream()
-        .collect(Collectors.toMap(HoodieRecord::getPartitionPath, r -> r.getCurrentLocation().getFileId()));
-    assertEquals(fileIdP1, partitionToFileId.get("p1"));
-    assertEquals(fileIdP2, partitionToFileId.get("p2"));
-
-    // (b) Two already-tagged records matching the same key in the same partition fail immediately inside
-    // groupLocatedRecordsWithMultipleMatches and report the extracted recordKey ("k1").
-    HoodieRecord<IndexedRecord> updateP1First = createSimpleRecord("k1", "2016-01-31T03:16:41.415Z", 30, Option.of("p1"));
-    HoodieRecord<IndexedRecord> updateP1Second = createSimpleRecord("k1", "2016-01-31T03:16:41.415Z", 40, Option.of("p1"));
-    HoodieException directMatchWrapped = assertThrows(HoodieException.class,
-        () -> HoodieIndexUtils.tagLocationBackToRecords(
-            HoodieListData.eager(Arrays.asList(updateP1First, updateP1Second)), existingLocations, false, config, table)
-            .collectAsList());
-    HoodieMultipleMatchesException directMatchEx = unwrapMultipleMatchesException(directMatchWrapped);
-    assertEquals("k1", directMatchEx.getRecordKey());
-    assertTrue(directMatchEx.getMessage().contains("key k1 in partition p1 and file group " + fileIdP1),
-        directMatchEx.getMessage());
-
-    // Two deletes waiting for merged lookup for the same key in the same partition also fail with the right recordKey.
-    HoodieRecord<IndexedRecord> delP1Second = new HoodieEmptyRecord<>(
-        new HoodieKey("k1", "p1"), HoodieOperation.DELETE, 200, HoodieRecord.HoodieRecordType.AVRO);
-    HoodieException mergedMatchWrapped = assertThrows(HoodieException.class,
-        () -> HoodieIndexUtils.tagLocationBackToRecords(
-            HoodieListData.eager(Arrays.asList(delP1, delP1Second)), existingLocations, false, config, table)
-            .collectAsList());
-    HoodieMultipleMatchesException mergedMatchEx = unwrapMultipleMatchesException(mergedMatchWrapped);
-    assertEquals("k1", mergedMatchEx.getRecordKey());
-    assertTrue(mergedMatchEx.getMessage().contains("key k1 in partition p1 and file group " + fileIdP1),
-        mergedMatchEx.getMessage());
-  }
-
-  private static HoodieMultipleMatchesException unwrapMultipleMatchesException(Throwable thrown) {
-    for (Throwable cause = thrown; cause != null; cause = cause.getCause()) {
-      if (cause instanceof HoodieMultipleMatchesException) {
-        return (HoodieMultipleMatchesException) cause;
-      }
-    }
-    throw new AssertionError("Expected HoodieMultipleMatchesException in cause chain", thrown);
   }
 }
