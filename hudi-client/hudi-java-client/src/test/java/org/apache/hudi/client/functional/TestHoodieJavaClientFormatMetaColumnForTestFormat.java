@@ -169,6 +169,22 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
     assertFalse(columns.containsKey(reserved));
   }
 
+  @Test
+  void testAutomaticColumnStatsExcludeReservedNamesForExistingSchema() throws IOException {
+    String reserved = INSTANT_TIME_COLUMN.toUpperCase(Locale.ROOT);
+    HoodieSchema schema = schemaWithColumn(reserved);
+    HoodieTableMetaClient reader = newTestTable(schema).initTable(storageConf.newInstance(), basePath);
+    HoodieTableMetaClient writer = TestTableFormat.setTableFormatConfigs(reader,
+        Collections.singletonMap(TestTableFormat.INSTANT_TIME_COLUMN_ENABLED, "true"));
+    HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
+        .withMaxColumnsToIndexForColStats(100).build();
+
+    Map<String, HoodieSchema> columns = HoodieTableMetadataUtil.getColumnsToIndex(
+        writer.getTableConfig(), metadataConfig, Lazy.eagerly(Option.of(schema)), false, HoodieIndexVersion.V1);
+    assertTrue(columns.containsKey("rider"));
+    assertFalse(columns.containsKey(reserved));
+  }
+
   private static HoodieSchema schemaWithColumn(String name) {
     return HoodieSchemaUtils.appendFieldsToSchema(HoodieSchema.parse(TRIP_EXAMPLE_SCHEMA),
         Collections.singletonList(HoodieSchemaField.of(name, HoodieSchema.create(HoodieSchemaType.LONG))));
