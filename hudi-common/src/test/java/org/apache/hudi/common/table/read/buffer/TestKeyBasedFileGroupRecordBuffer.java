@@ -44,6 +44,7 @@ import org.apache.hudi.common.table.read.HoodieReadStats;
 import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.storage.StorageConfiguration;
 
@@ -67,6 +68,7 @@ import java.util.UUID;
 import static org.apache.hudi.common.model.DefaultHoodieRecordPayload.DELETE_KEY;
 import static org.apache.hudi.common.model.DefaultHoodieRecordPayload.DELETE_MARKER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -75,6 +77,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
+  private static final long RECORD_SIZE_IN_BYTES = 200L;
   private final IndexedRecord testRecord1 = createTestRecord("1", 1, 1L);
   private final IndexedRecord testRecord1UpdateWithSameTime = createTestRecord("1", 2, 1L);
   private final IndexedRecord testRecord2 = createTestRecord("2", 1, 1L);
@@ -328,6 +331,185 @@ class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
     assertEquals(eventTime ? 2 : 3, readStats.getNumDeletes());
     assertEquals(1, readStats.getNumUpdates());
     fileGroupRecordBuffer.close();
+  }
+
+  /**
+   * A delete of a key a base file holds more than one record of is kept after the first base record with that key was
+   * processed, in a spillable map of its own: that map is memory of the read as well.
+   */
+  @Test
+  void memoryUsageIncludesTheDeletesAppliedToBaseRecords() throws IOException {
+    HoodieReadStats readStats = new HoodieReadStats();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    HoodieReaderContext<IndexedRecord> readerContext = new FixedRecordSizeReaderContext(
+        mock(StorageConfiguration.class), tableConfig, 200L);
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer = buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
+        RecordMergeMode.COMMIT_TIME_ORDERING, Collections.emptyList(), Option.empty());
+
+    // Two base records share key 2, and the delete of that key removes both of them
+    fileGroupRecordBuffer.setBaseFileIterator(ClosableIterator.wrap(Arrays.asList(testRecord2, createTestRecord("2", 4, 1L)).iterator()));
+    HoodieDeleteBlock deleteBlock = mock(HoodieDeleteBlock.class);
+    mockDeleteRecords(deleteBlock, DeleteRecord.create("2", ""));
+    fileGroupRecordBuffer.processDeleteBlock(deleteBlock);
+
+    try {
+      assertTrue(fileGroupRecordBuffer.getMemoryUsageInBytes() > 0L, "the delete of the log block is buffered");
+
+      // Both base records of the key are removed, so nothing is returned and nothing is held for the next record
+      assertFalse(fileGroupRecordBuffer.hasNext());
+      assertEquals(0, fileGroupRecordBuffer.size());
+
+      assertTrue(fileGroupRecordBuffer.getMemoryUsageInBytes() > 0L,
+          "the delete is no longer in the map of log records, but it is held in the map of deletes applied to base records");
+    } finally {
+      fileGroupRecordBuffer.close();
+    }
+  }
+
+  /**
+   * The estimate of the size of a record can be negative, and the spillable map adds it up as it is: a negative number
+   * is never memory, so it is not reported.
+   */
+  @Test
+  void memoryUsageIsNotReportedBelowZeroWhenTheEstimateIsNegative() throws IOException {
+    HoodieReadStats readStats = new HoodieReadStats();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    HoodieReaderContext<IndexedRecord> readerContext = new FixedRecordSizeReaderContext(
+        mock(StorageConfiguration.class), tableConfig, -500L);
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer = buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
+        RecordMergeMode.COMMIT_TIME_ORDERING, Collections.emptyList(), Option.empty());
+
+    fileGroupRecordBuffer.setBaseFileIterator(ClosableIterator.wrap(Collections.<IndexedRecord>emptyList().iterator()));
+    HoodieDataBlock dataBlock = mock(HoodieDataBlock.class);
+    when(dataBlock.getSchema()).thenReturn(SCHEMA);
+    when(dataBlock.getEngineRecordIterator(readerContext))
+        .thenReturn(ClosableIterator.wrap(Collections.<IndexedRecord>singletonList(testRecord1).iterator()));
+    fileGroupRecordBuffer.processDataBlock(dataBlock, Option.empty());
+
+    try {
+      // The map holds the record, whose size estimate is negative
+      assertEquals(1, fileGroupRecordBuffer.size());
+      assertEquals(0L, fileGroupRecordBuffer.getMemoryUsageInBytes());
+    } finally {
+      fileGroupRecordBuffer.close();
+    }
+  }
+
+  /**
+   * A record the buffer holds between hasNext() and next() that it took from the map of log records is still an entry
+   * of that map, which the buffer already reports.
+   */
+  @Test
+  void memoryUsageDoesNotCountARecordOfTheLogMapTwice() throws IOException {
+    HoodieReadStats readStats = new HoodieReadStats();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    HoodieReaderContext<IndexedRecord> readerContext = new FixedRecordSizeReaderContext(
+        mock(StorageConfiguration.class), tableConfig, 200L);
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer = buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
+        RecordMergeMode.COMMIT_TIME_ORDERING, Collections.emptyList(), Option.empty());
+
+    // The base file has no record, so the record of the split comes from the map of log records
+    fileGroupRecordBuffer.setBaseFileIterator(ClosableIterator.wrap(Collections.<IndexedRecord>emptyList().iterator()));
+    HoodieDataBlock dataBlock = mock(HoodieDataBlock.class);
+    when(dataBlock.getSchema()).thenReturn(SCHEMA);
+    when(dataBlock.getEngineRecordIterator(readerContext))
+        .thenReturn(ClosableIterator.wrap(Collections.<IndexedRecord>singletonList(testRecord1).iterator()));
+    fileGroupRecordBuffer.processDataBlock(dataBlock, Option.empty());
+
+    try {
+      long mapMemory = fileGroupRecordBuffer.getMemoryUsageInBytes();
+      assertTrue(mapMemory > 0L);
+
+      assertTrue(fileGroupRecordBuffer.hasNext());
+      assertEquals(mapMemory, fileGroupRecordBuffer.getMemoryUsageInBytes());
+
+      fileGroupRecordBuffer.next();
+      assertEquals(mapMemory, fileGroupRecordBuffer.getMemoryUsageInBytes());
+    } finally {
+      fileGroupRecordBuffer.close();
+    }
+  }
+
+  /**
+   * A map that spilled a part of its records returns the ones it still holds in memory first and reads the others
+   * back from disk: only the former are counted by the size of the map.
+   */
+  @Test
+  void memoryUsageCountsOnlyTheRecordItReadBackFromDisk() throws IOException {
+    HoodieReadStats readStats = new HoodieReadStats();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    HoodieReaderContext<IndexedRecord> readerContext = new FixedRecordSizeReaderContext(
+        mock(StorageConfiguration.class), tableConfig, RECORD_SIZE_IN_BYTES);
+    TypedProperties props = new TypedProperties();
+    // Small enough that the map holds a part of the records in memory and spills the others to disk
+    props.setProperty(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), "500");
+    FileGroupReaderSchemaHandler<IndexedRecord> schemaHandler = mock(FileGroupReaderSchemaHandler.class);
+    when(schemaHandler.getRequiredSchema()).thenReturn(SCHEMA);
+    when(schemaHandler.getSchemaForUpdates()).thenReturn(SCHEMA);
+    when(schemaHandler.getInternalSchema()).thenReturn(InternalSchema.getEmptyInternalSchema());
+    when(schemaHandler.getSchemaEvolutionTransformer(any(), any())).thenReturn(Option.empty());
+    when(schemaHandler.getDeleteContext()).thenReturn(new DeleteContext(props, SCHEMA));
+    readerContext.setSchemaHandler(schemaHandler);
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer = buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
+        RecordMergeMode.COMMIT_TIME_ORDERING, Collections.emptyList(), props, Option.empty());
+
+    fileGroupRecordBuffer.setBaseFileIterator(ClosableIterator.wrap(Collections.<IndexedRecord>emptyList().iterator()));
+    @SuppressWarnings("unchecked")
+    ExternalSpillableMap<Serializable, BufferedRecord<IndexedRecord>> map =
+        (ExternalSpillableMap<Serializable, BufferedRecord<IndexedRecord>>) fileGroupRecordBuffer.getLogRecords();
+    // The iterator of a map that has not spilled reports no value before it returned one
+    assertFalse(map.iterator().isLastValueInMemory());
+
+    HoodieDataBlock dataBlock = mock(HoodieDataBlock.class);
+    when(dataBlock.getSchema()).thenReturn(SCHEMA);
+    when(dataBlock.getEngineRecordIterator(readerContext))
+        .thenReturn(ClosableIterator.wrap(Arrays.asList(testRecord1, testRecord2, testRecord3, testRecord4).iterator()));
+    fileGroupRecordBuffer.processDataBlock(dataBlock, Option.empty());
+
+    try {
+      int inMemory = map.getInMemoryMapNumEntries();
+      int onDisk = map.getDiskBasedMapNumEntries();
+      assertTrue(inMemory > 0);
+      assertTrue(onDisk > 0);
+
+      // The iterator of a map that spilled reports no value before it returned one either
+      ExternalSpillableMap.InMemoryAwareIterator<BufferedRecord<IndexedRecord>> logIterator = map.iterator();
+      assertFalse(logIterator.isLastValueInMemory());
+      logIterator.next();
+      assertTrue(logIterator.isLastValueInMemory());
+
+      long mapMemory = fileGroupRecordBuffer.getMemoryUsageInBytes();
+      int countedByTheMap = 0;
+      int countedOnItsOwn = 0;
+      while (fileGroupRecordBuffer.hasNext()) {
+        long reported = fileGroupRecordBuffer.getMemoryUsageInBytes();
+        if (reported == mapMemory) {
+          countedByTheMap++;
+        } else {
+          // A record that was read back from disk is not an entry of the in-memory map
+          assertEquals(mapMemory + RECORD_SIZE_IN_BYTES, reported);
+          countedOnItsOwn++;
+        }
+        fileGroupRecordBuffer.next();
+        assertEquals(mapMemory, fileGroupRecordBuffer.getMemoryUsageInBytes());
+      }
+      assertEquals(inMemory, countedByTheMap);
+      assertEquals(onDisk, countedOnItsOwn);
+    } finally {
+      fileGroupRecordBuffer.close();
+    }
   }
 
   @ParameterizedTest

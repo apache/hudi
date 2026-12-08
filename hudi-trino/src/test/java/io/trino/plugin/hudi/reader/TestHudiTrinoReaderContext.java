@@ -13,8 +13,15 @@
  */
 package io.trino.plugin.hudi.reader;
 
+import io.trino.metastore.HiveType;
+import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hudi.storage.TrinoStorageConfiguration;
+import io.trino.spi.Page;
+import io.trino.spi.PageBuilder;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.EmptyPageSource;
+import io.trino.spi.connector.SourcePage;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
@@ -34,8 +41,10 @@ import org.apache.hudi.common.table.read.FileGroupReaderSchemaHandler;
 import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.storage.StoragePath;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -43,9 +52,13 @@ import java.io.IOException;
 import java.sql.Timestamp;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.apache.hudi.common.config.RecordMergeMode.EVENT_TIME_ORDERING;
 import static org.apache.hudi.common.table.HoodieTableConfig.RECORD_MERGE_PROPERTY_PREFIX;
+import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.apache.hudi.keygen.constant.KeyGeneratorOptions.KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -96,6 +109,131 @@ class TestHudiTrinoReaderContext
 
         assertThat(readerContext.getRecordContext().getOrderingValue(record, schema, List.of("ordering"))).isEqualTo(expected);
         assertThat(readDelete(readerContext, 1_234_567L).getOrderingValue()).isEqualTo(expected);
+    }
+
+    /**
+     * The records of a native log block are read through a Trino page source built on demand, which nothing else
+     * accounts for: the iterator over them reports the memory of that page source and of the page it holds.
+     */
+    @Test
+    void testLogRecordIteratorReportsTheMemoryItRetains()
+    {
+        HoodieSchema schema = schemaWithOrdering(Schema.create(Schema.Type.LONG));
+        Page page = new Page(1, new IntArrayBlock(1, Optional.empty(), new int[] {1}));
+        long pageSourceMemory = 512L;
+        HudiTrinoReaderContext readerContext = new HudiTrinoReaderContext(
+                new TrinoStorageConfiguration(),
+                tableConfig(),
+                new EmptyPageSource(),
+                List.of(),
+                null,
+                (path, start, length, projection) -> singlePageSource(page, pageSourceMemory),
+                new TypedProperties());
+
+        try (ClosableIterator<IndexedRecord> iterator = readerContext.getFileRecordIterator(
+                new StoragePath("memory:///table/partition/.test-fileid1_20240101000000000.log.1_1-0-1"),
+                0,
+                100,
+                schema,
+                schema,
+                null)) {
+            // Before the first page is read, the iterator holds only the page source
+            assertThat(iterator.getRetainedSizeInBytes()).isEqualTo(pageSourceMemory);
+
+            assertThat(iterator.hasNext()).isTrue();
+
+            // The page the log page source handed over is held here until the records of the next page are read
+            assertThat(iterator.getRetainedSizeInBytes()).isEqualTo(pageSourceMemory + page.getRetainedSizeInBytes());
+        }
+    }
+
+    /**
+     * The page source of the base file is charged by the page source of the split, so the iterator over its records
+     * reports only the page it holds.
+     */
+    @Test
+    void testBaseRecordIteratorReportsOnlyThePageItHolds()
+    {
+        HoodieSchema schema = schemaWithOrdering(Schema.create(Schema.Type.LONG));
+        List<HiveColumnHandle> columnHandles = List.of(
+                createBaseColumn("id", 0, HiveType.HIVE_STRING, VARCHAR, HiveColumnHandle.ColumnType.REGULAR, Optional.empty()),
+                createBaseColumn("ordering", 1, HiveType.HIVE_LONG, BIGINT, HiveColumnHandle.ColumnType.REGULAR, Optional.empty()));
+        PageBuilder pageBuilder = new PageBuilder(List.of(VARCHAR, BIGINT));
+        pageBuilder.declarePosition();
+        VARCHAR.writeString(pageBuilder.getBlockBuilder(0), "key");
+        BIGINT.writeLong(pageBuilder.getBlockBuilder(1), 1L);
+        Page page = pageBuilder.build();
+        HudiTrinoReaderContext readerContext = new HudiTrinoReaderContext(
+                new TrinoStorageConfiguration(),
+                tableConfig(),
+                singlePageSource(page, 512L),
+                columnHandles,
+                null,
+                (path, start, length, projection) -> {
+                    throw new AssertionError("Unexpected parquet read of a log file");
+                },
+                new TypedProperties());
+
+        try (ClosableIterator<IndexedRecord> iterator = readerContext.getFileRecordIterator(
+                new StoragePath("memory:///table/partition/test-fileid1_20240101000000000.parquet"),
+                0,
+                100,
+                schema,
+                schema,
+                null)) {
+            // Nothing is held before the first page is read
+            assertThat(iterator.getRetainedSizeInBytes()).isZero();
+
+            assertThat(iterator.hasNext()).isTrue();
+
+            // The page the base page source handed over is held here; the memory of that page source itself is
+            // charged by the page source of the split
+            assertThat(iterator.getRetainedSizeInBytes()).isEqualTo(page.getRetainedSizeInBytes());
+        }
+    }
+
+    private static ConnectorPageSource singlePageSource(Page page, long memoryUsage)
+    {
+        return new ConnectorPageSource()
+        {
+            private boolean finished;
+
+            @Override
+            public long getCompletedBytes()
+            {
+                return 0;
+            }
+
+            @Override
+            public long getReadTimeNanos()
+            {
+                return 0;
+            }
+
+            @Override
+            public boolean isFinished()
+            {
+                return finished;
+            }
+
+            @Override
+            public SourcePage getNextSourcePage()
+            {
+                finished = true;
+                return SourcePage.create(page);
+            }
+
+            @Override
+            public long getMemoryUsage()
+            {
+                return memoryUsage;
+            }
+
+            @Override
+            public void close()
+            {
+            }
+        };
     }
 
     private static HoodieSchema schemaWithOrdering(Schema orderingSchema)

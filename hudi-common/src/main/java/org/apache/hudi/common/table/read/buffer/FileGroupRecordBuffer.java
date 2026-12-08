@@ -38,6 +38,7 @@ import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.SizeEstimator;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
@@ -83,6 +84,11 @@ abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordBuffer<T
   protected UpdateProcessor<T> updateProcessor;
   protected Iterator<BufferedRecord<T>> logRecordIterator;
   protected BufferedRecord<T> nextRecord;
+  // The size estimator of the records of this buffer, kept because building it walks the schema
+  private final SizeEstimator<BufferedRecord<T>> recordSizeEstimator;
+  // Whether the record nextRecord holds is already counted by what this buffer reports: an entry of the map of log
+  // records it was taken from by an iterator, or the content of the block it was read from
+  protected boolean nextRecordAlreadyCounted;
   protected boolean enablePartialMerging = false;
   protected BufferedRecordMerger<T> bufferedRecordMerger;
   @Getter
@@ -95,6 +101,7 @@ abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordBuffer<T
                                   List<String> orderingFieldNames,
                                   UpdateProcessor<T> updateProcessor) {
     this.readerContext = readerContext;
+    this.recordSizeEstimator = readerContext.getRecordSizeEstimator();
     this.updateProcessor = updateProcessor;
     this.readerSchema = HoodieSchemaCache.intern(readerContext.getSchemaHandler().getRequiredSchema());
     this.recordMergeMode = recordMergeMode;
@@ -160,6 +167,43 @@ abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordBuffer<T
   }
 
   @Override
+  public long getMemoryUsageInBytes() {
+    // The records that spilled to disk are read back one at a time, so only the in-memory map is memory of this
+    // read; a record hasNext() already took out of that map is held until next() hands it over.
+    return getRecordsMemoryUsageInBytes() + nextRecordMemoryUsageInBytes();
+  }
+
+  /**
+   * @return the memory of the map of log records alone, for a buffer that reports the rest of what it holds itself.
+   */
+  protected long getRecordsMemoryUsageInBytes() {
+    // A buffer that reads records another reader holds owns no map of its own; the map can drift below zero when the
+    // estimate of a payload changes between its put and its remove
+    return records == null ? 0L : Math.max(0L, records.getCurrentInMemoryMapSize());
+  }
+
+  /**
+   * @return the memory of the record hasNext() holds until next() hands it over, or 0 when that record is already
+   * counted by the map of log records or by the content of the block it was read from. The estimate walks the object
+   * graph of the record, so a caller that reads many records should not call this once per record.
+   */
+  protected long nextRecordMemoryUsageInBytes() {
+    if (nextRecord == null || nextRecordAlreadyCounted) {
+      return 0L;
+    }
+    return getRecordSizeInBytes(nextRecord);
+  }
+
+  /**
+   * @return the estimated number of bytes a record this buffer holds takes, which the size estimator of the reader
+   * context gives. The estimate walks the object graph of the record, so a caller that reads many records should not
+   * call this once per record.
+   */
+  protected long getRecordSizeInBytes(BufferedRecord<T> record) {
+    return Math.max(0L, recordSizeEstimator.sizeEstimate(record));
+  }
+
+  @Override
   public ClosableIterator<BufferedRecord<T>> getLogRecordIterator() {
     return new LogRecordIterator<>(this);
   }
@@ -204,6 +248,8 @@ abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordBuffer<T
   }
 
   protected boolean hasNextBaseRecord(T baseRecord, BufferedRecord<T> logRecordInfo) throws IOException {
+    // The log record was taken out of the map, and a record of the base file was never in it
+    nextRecordAlreadyCounted = false;
     if (logRecordInfo != null) {
       BufferedRecord<T> baseRecordInfo = BufferedRecords.fromEngineRecord(baseRecord, readerSchema, readerContext.getRecordContext(), orderingFieldNames, false);
       BufferedRecord<T> mergeResult = bufferedRecordMerger.finalMerge(baseRecordInfo, logRecordInfo);
@@ -227,12 +273,25 @@ abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordBuffer<T
 
     while (logRecordIterator.hasNext()) {
       BufferedRecord<T> nextRecordInfo = logRecordIterator.next();
+      nextRecordAlreadyCounted = isLogRecordCountedByTheRecordsMap();
       nextRecord = updateProcessor.processUpdate(nextRecordInfo.getRecordKey(), null, nextRecordInfo, nextRecordInfo.isDelete());
       if (nextRecord != null) {
         return true;
       }
     }
     return false;
+  }
+
+  /**
+   * @return whether the record the iterator over the log records returned last is already counted by the memory of
+   * the map of records this buffer reports. The iterator of that map returns the entries it holds in memory first and
+   * the ones it spilled to disk afterwards, and only the former are part of the memory it reports. A buffer that
+   * iterates over records it does not report, such as one over records another reader holds, counts the record.
+   */
+  @SuppressWarnings("unchecked")
+  protected boolean isLogRecordCountedByTheRecordsMap() {
+    return logRecordIterator instanceof ExternalSpillableMap.InMemoryAwareIterator
+        && ((ExternalSpillableMap.InMemoryAwareIterator<BufferedRecord<T>>) logRecordIterator).isLastValueInMemory();
   }
 
   protected Pair<Function<T, T>, HoodieSchema> getSchemaTransformerWithEvolvedSchema(HoodieDataBlock dataBlock) {
