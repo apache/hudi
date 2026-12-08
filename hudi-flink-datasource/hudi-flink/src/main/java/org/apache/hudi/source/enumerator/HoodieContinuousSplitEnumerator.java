@@ -37,6 +37,7 @@ import javax.annotation.Nullable;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -54,6 +55,19 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
    * this as the starting position.
    */
   private final AtomicReference<HoodieEnumeratorPosition> position;
+
+  /**
+   * Guards the whole lifecycle of one discovery poll.
+   *
+   * <p>{@code discoverSplits} runs on the async worker thread and reads {@link #position}, while
+   * {@code processDiscoveredSplits} applies the result and advances the position on the coordinator
+   * thread. Flink schedules the callable at a fixed rate and posts the handler to the coordinator
+   * mailbox without waiting for it, so a new poll can start before the result of the previous poll
+   * has been applied: both polls would read the same position and emit the same splits twice. A poll
+   * that finds the guard taken is skipped, and the guard is released only after the result of the
+   * poll that took it has been applied.
+   */
+  private final AtomicBoolean discoveryInFlight = new AtomicBoolean(false);
 
   // Read lag metrics, null when the context has no metric group
   private final FlinkStreamReadLagMetrics lagMetrics;
@@ -144,17 +158,27 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     }
   }
 
-  /** A paused discovery needs a fresh timeline when measuring undiscovered lag. */
-  @Nullable
-  private HoodieContinuousSplitBatch discoverSplits() {
+  /**
+   * Discovers the splits of one poll.
+   *
+   * @return the discovered batch, a poll result without a batch when the discovery is paused
+   *         because the assigner already holds too many pending splits, or {@link PollResult#SKIPPED}
+   *         when the result of the previous poll has not been applied yet
+   */
+  private PollResult discoverSplits() {
+    if (!discoveryInFlight.compareAndSet(false, true)) {
+      log.debug("Skip split discovery: the result of the previous discovery is not applied yet");
+      return PollResult.SKIPPED;
+    }
     int pendingSplitNumber = splitProvider.pendingSplitCount();
     if (pendingSplitNumber > scanContext.getMaxPendingSplits()) {
       log.info(
           "Pause split discovery as the assigner already has too many pending splits: {}",
           pendingSplitNumber);
-      return null;
+      // A paused discovery needs a fresh timeline when measuring undiscovered lag.
+      return PollResult.of(null);
     }
-    return splitDiscover.discoverSplits(position.get().getIssuedOffset().orElse(null));
+    return PollResult.of(splitDiscover.discoverSplits(position.get().getIssuedOffset().orElse(null)));
   }
 
   private void refreshUndiscovered(boolean paused) {
@@ -173,7 +197,19 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     });
   }
 
-  private void processDiscoveredSplits(@Nullable HoodieContinuousSplitBatch result, Throwable throwable) {
+  private void processDiscoveredSplits(@Nullable PollResult poll, Throwable throwable) {
+    if (poll != null && poll.skipped) {
+      // The guard stays with the discovery whose result is not applied yet.
+      return;
+    }
+    try {
+      applyDiscoveredSplits(poll == null ? null : poll.batch, throwable);
+    } finally {
+      discoveryInFlight.set(false);
+    }
+  }
+
+  private void applyDiscoveredSplits(@Nullable HoodieContinuousSplitBatch result, Throwable throwable) {
     if (throwable != null) {
       throw new RuntimeException("Failed to discover new splits", throwable);
     }
@@ -208,5 +244,28 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     }
     refreshUndiscovered(false);
     trackSplits(result.getSplits());
+  }
+
+  /**
+   * The outcome of a discovery poll.
+   */
+  private static final class PollResult {
+    /**
+     * A poll that did not run because the result of the previous poll is not applied yet.
+     */
+    private static final PollResult SKIPPED = new PollResult(null, true);
+
+    @Nullable
+    private final HoodieContinuousSplitBatch batch;
+    private final boolean skipped;
+
+    private PollResult(@Nullable HoodieContinuousSplitBatch batch, boolean skipped) {
+      this.batch = batch;
+      this.skipped = skipped;
+    }
+
+    private static PollResult of(@Nullable HoodieContinuousSplitBatch batch) {
+      return new PollResult(batch, false);
+    }
   }
 }

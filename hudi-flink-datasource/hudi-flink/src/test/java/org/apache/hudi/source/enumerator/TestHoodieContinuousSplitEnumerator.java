@@ -52,8 +52,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -61,6 +63,7 @@ import java.util.function.BiFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -918,6 +921,93 @@ public class TestHoodieContinuousSplitEnumerator {
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
   }
 
+  /**
+   * A poll must not start a new discovery before the result of the previous poll has been applied,
+   * otherwise both polls read the same position and emit the same splits twice.
+   */
+  @Test
+  public void testDiscoveryIsSkippedWhileThePreviousResultIsNotApplied() throws Exception {
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Arrays.asList(split1, split2), "20231201000000000", "20231201120000000"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    // The first poll discovers splits, the coordinator thread is busy and has not applied the result yet.
+    context.executeAsyncCallable(0);
+    assertEquals(1, splitDiscover.getDiscoverCallCount());
+
+    // The next poll becomes due before that result is applied: it must not discover again.
+    context.executeAsyncCallable(0);
+    assertEquals(1, splitDiscover.getDiscoverCallCount(),
+        "A poll must not discover while the result of the previous poll is not applied");
+
+    // The handlers run in order: the result of the first poll is applied, the skipped poll does nothing.
+    context.executeAsyncHandler(0);
+    context.executeAsyncHandler(0);
+    assertEquals(2, splitProvider.pendingSplitCount(), "The splits must be published exactly once");
+    assertEquals("20231201120000000",
+        enumerator.snapshotState(1L).getLastEnumeratedInstantOffset().orElse(null));
+
+    // The next poll discovers again, from the advanced position.
+    context.executeAsyncTask(0);
+    assertEquals(2, splitDiscover.getDiscoverCallCount());
+    assertEquals("20231201120000000", splitDiscover.getLastDiscoveredInstant());
+  }
+
+  /**
+   * A paused poll must release the guard, otherwise the discovery would stay blocked forever.
+   */
+  @Test
+  public void testPausedDiscoveryDoesNotBlockTheNextPoll() {
+    HoodieScanContext limitedScanContext = HoodieScanContext.builder()
+        .conf(scanContext.getConf())
+        .path(new StoragePath("/tmp/test"))
+        .rowType(TestConfigurations.ROW_TYPE)
+        .startInstant("20231201000000000")
+        .maxPendingSplits(1)
+        .build();
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split1), "20231201000000000", "20231201120000000"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, limitedScanContext, Option.empty());
+    enumerator.start();
+
+    // The assigner holds more pending splits than the limit, so the poll is paused.
+    splitProvider.onDiscoveredSplits(Arrays.asList(split1, split2));
+    context.executeAsyncTask(0);
+    assertEquals(0, splitDiscover.getDiscoverCallCount(),
+        "Discovery must be paused while the assigner holds too many pending splits");
+
+    // Drain one split so that the pending count no longer exceeds the limit.
+    assertTrue(splitProvider.getNext(0, null).isPresent());
+
+    context.executeAsyncTask(0);
+    assertEquals(1, splitDiscover.getDiscoverCallCount(), "A paused poll must not block the next poll");
+  }
+
+  /**
+   * A failed poll must release the guard, otherwise the discovery would stay blocked forever.
+   */
+  @Test
+  public void testFailedDiscoveryDoesNotBlockTheNextPoll() {
+    splitDiscover.setThrowException(true);
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    assertThrows(RuntimeException.class, () -> context.executeAsyncTask(0));
+    assertEquals(1, splitDiscover.getDiscoverCallCount());
+
+    splitDiscover.setThrowException(false);
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Arrays.asList(split1, split2), "20231201000000000", "20231201120000000"));
+    context.executeAsyncTask(0);
+
+    assertEquals(2, splitDiscover.getDiscoverCallCount(), "A failed poll must not block the next poll");
+    assertEquals(2, splitProvider.pendingSplitCount());
+  }
+
   private static SplitEnumeratorMetricGroup mockMetricGroup(CapturingMetricGroup tableMetricGroup) {
     SplitEnumeratorMetricGroup metricGroup = Mockito.mock(SplitEnumeratorMetricGroup.class);
     Mockito.when(metricGroup.addGroup("table", TABLE_NAME)).thenReturn(tableMetricGroup);
@@ -971,6 +1061,7 @@ public class TestHoodieContinuousSplitEnumerator {
     private HoodieContinuousSplitBatch nextBatch = HoodieContinuousSplitBatch.EMPTY;
     private boolean throwException = false;
     private String lastDiscoveredInstant;
+    private final AtomicInteger discoverCalls = new AtomicInteger(0);
     private Instant undiscoveredTime;
     private BiFunction<String, Boolean, Instant> undiscoveredTimeProvider;
     private final List<Pair<String, Boolean>> undiscoveredCommitsQueries = new ArrayList<>();
@@ -1042,11 +1133,16 @@ public class TestHoodieContinuousSplitEnumerator {
 
     @Override
     public HoodieContinuousSplitBatch discoverSplits(String lastInstant) {
+      discoverCalls.incrementAndGet();
       this.lastDiscoveredInstant = lastInstant;
       if (throwException) {
         throw new RuntimeException("Mock exception during split discovery");
       }
       return nextBatch;
+    }
+
+    public int getDiscoverCallCount() {
+      return discoverCalls.get();
     }
 
     @Override
@@ -1068,6 +1164,7 @@ public class TestHoodieContinuousSplitEnumerator {
     private final Map<Integer, List<HoodieSourceSplit>> assignedSplits = new HashMap<>();
     private final List<Integer> noMoreSplitsSignaled = new ArrayList<>();
     private final List<AsyncTask<?>> asyncTasks = new ArrayList<>();
+    private final Map<Integer, Queue<PendingResult>> pendingResults = new HashMap<>();
     private final AtomicInteger asyncCallCount = new AtomicInteger(0);
     private final boolean returnNullMetricGroup;
     private final SplitEnumeratorMetricGroup metricGroup;
@@ -1114,15 +1211,40 @@ public class TestHoodieContinuousSplitEnumerator {
       }
     }
 
+    /**
+     * Runs the callable of an async task and keeps its result for {@link #executeAsyncHandler(int)},
+     * so that a test can delay the handler the way a busy coordinator thread does.
+     */
     @SuppressWarnings("unchecked")
-    public void executeAsyncTask(int index) {
-      AsyncTask<?> task = asyncTasks.get(index);
+    public <T> T executeAsyncCallable(int index) {
+      AsyncTask<T> task = (AsyncTask<T>) asyncTasks.get(index);
       try {
-        Object result = task.callable.call();
-        ((BiConsumer<Object, Throwable>) task.handler).accept(result, null);
+        T result = task.callable.call();
+        pendingResults.computeIfAbsent(index, k -> new LinkedList<>()).add(new PendingResult(result, null));
+        return result;
       } catch (Exception e) {
-        ((BiConsumer<Object, Throwable>) task.handler).accept(null, e);
+        pendingResults.computeIfAbsent(index, k -> new LinkedList<>()).add(new PendingResult(null, e));
+        return null;
       }
+    }
+
+    /**
+     * Applies the oldest pending result of an async task to its handler.
+     */
+    @SuppressWarnings("unchecked")
+    public void executeAsyncHandler(int index) {
+      AsyncTask<Object> task = (AsyncTask<Object>) asyncTasks.get(index);
+      Queue<PendingResult> pending = pendingResults.get(index);
+      PendingResult result = pending == null ? null : pending.poll();
+      if (result == null) {
+        throw new IllegalStateException("No pending result for async task " + index);
+      }
+      task.handler.accept(result.result, result.error);
+    }
+
+    public void executeAsyncTask(int index) {
+      executeAsyncCallable(index);
+      executeAsyncHandler(index);
     }
 
     @Override
@@ -1189,6 +1311,16 @@ public class TestHoodieContinuousSplitEnumerator {
       AsyncTask(Callable<T> callable, BiConsumer<T, Throwable> handler) {
         this.callable = callable;
         this.handler = handler;
+      }
+    }
+
+    private static class PendingResult {
+      final Object result;
+      final Throwable error;
+
+      PendingResult(Object result, Throwable error) {
+        this.result = result;
+        this.error = error;
       }
     }
   }
