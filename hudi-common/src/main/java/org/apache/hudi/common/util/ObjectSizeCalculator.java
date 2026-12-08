@@ -54,6 +54,8 @@ public class ObjectSizeCalculator {
     //       that the incoming object is serializable. We could have used Java's Instrumentation API, but it
     //       needs an instrumentation agent that can be hooked to the JVM. In lieu of that, we are using JOL.
     //       GraphLayout gives the deep size of an object, including the size of objects that are referenced from the given object.
-    return obj == null ? 0 : GraphLayout.parseInstance(obj).totalSize();
+    // JOL returns a negative total for an object graph it cannot measure, and the spillable map decides on the
+    // estimate whether to spill; a negative size is never memory, so it is not reported.
+    return obj == null ? 0 : Math.max(0L, GraphLayout.parseInstance(obj).totalSize());
   }
 }
