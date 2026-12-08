@@ -28,6 +28,7 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.CleanFileInfo;
 import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.CleanerUtils;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
@@ -211,28 +212,27 @@ public class CleanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I, K,
     ValidationUtils.checkArgument(cleanInstant.getState().equals(HoodieInstant.State.REQUESTED)
         || cleanInstant.getState().equals(HoodieInstant.State.INFLIGHT));
 
-    HoodieInstant inflightInstant = null;
-    try {
-      final HoodieTimer timer = HoodieTimer.start();
-      if (cleanInstant.isRequested()) {
-        inflightInstant = table.getActiveTimeline().transitionCleanRequestedToInflight(cleanInstant);
-      } else {
-        inflightInstant = cleanInstant;
-      }
+    final HoodieTimer timer = HoodieTimer.start();
+    Option<HoodieInstant> inflight = cleanInstant.isRequested() ? transitionRequestedClean(cleanInstant) : Option.of(cleanInstant);
+    if (!inflight.isPresent()) {
+      return null;
+    }
 
-      List<HoodieCleanStat> cleanStats = clean(context, cleanerPlan);
-      HoodieCleanMetadata metadata;
-      if (cleanStats.isEmpty()) {
-        metadata = createEmptyCleanMetadata(cleanerPlan, inflightInstant, timer.endTimer());
-      } else {
-        metadata = CleanerUtils.convertCleanMetadata(
-            inflightInstant.requestedTime(),
-            Option.of(timer.endTimer()),
-            cleanStats,
-            cleanerPlan.getExtraMetadata()
-        );
-      }
-      this.txnManager.beginStateChange(Option.of(inflightInstant), Option.empty());
+    HoodieInstant inflightInstant = inflight.get();
+    List<HoodieCleanStat> cleanStats = clean(context, cleanerPlan);
+    HoodieCleanMetadata metadata;
+    if (cleanStats.isEmpty()) {
+      metadata = createEmptyCleanMetadata(cleanerPlan, inflightInstant, timer.endTimer());
+    } else {
+      metadata = CleanerUtils.convertCleanMetadata(
+          inflightInstant.requestedTime(),
+          Option.of(timer.endTimer()),
+          cleanStats,
+          cleanerPlan.getExtraMetadata()
+      );
+    }
+    this.txnManager.beginStateChange(Option.of(inflightInstant), Option.empty());
+    try {
       // Reload inside the lock so mergeRollingMetadata reads the latest timeline,
       // matching the same contract as mergeRollingMetadata for commit metadata.
       table.getMetaClient().reloadActiveTimeline();
@@ -246,7 +246,29 @@ public class CleanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I, K,
       log.info("Marked clean started on {} as complete", inflightInstant.requestedTime());
       return metadata;
     } finally {
-      this.txnManager.endStateChange(Option.ofNullable(inflightInstant));
+      this.txnManager.endStateChange(Option.of(inflightInstant));
+    }
+  }
+
+  private Option<HoodieInstant> transitionRequestedClean(HoodieInstant requested) {
+    if (!config.getWriteConcurrencyMode().supportsMultiWriter()) {
+      return Option.of(table.getActiveTimeline().transitionCleanRequestedToInflight(requested));
+    }
+
+    // Two writers can both discover the same REQUESTED clean after committing their data.
+    // Serialize only the claim, not file deletion. An INFLIGHT clean discovered on a later run
+    // still follows the usual recovery path if the first cleaner stopped.
+    txnManager.beginStateChange(Option.of(requested), Option.empty());
+    try {
+      HoodieTimeline cleanTimeline = table.getMetaClient().reloadActiveTimeline().getCleanerTimeline();
+      if (cleanTimeline.getInstantsAsStream().anyMatch(instant -> instant.requestedTime().equals(requested.requestedTime())
+          && (instant.isInflight() || instant.isCompleted()))) {
+        log.info("Another writer already advanced clean instant {}", requested);
+        return Option.empty();
+      }
+      return Option.of(table.getActiveTimeline().transitionCleanRequestedToInflight(requested));
+    } finally {
+      txnManager.endStateChange(Option.of(requested));
     }
   }
 
@@ -286,7 +308,7 @@ public class CleanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I, K,
       for (HoodieInstant hoodieInstant : pendingCleanInstants) {
         log.info("Finishing previously unfinished cleaner instant={}", hoodieInstant);
         try {
-          cleanMetadataList.add(runPendingClean(table, hoodieInstant));
+          Option.ofNullable(runPendingClean(table, hoodieInstant)).ifPresent(cleanMetadataList::add);
         } catch (HoodieIOException e) {
           checkIfOtherWriterCommitted(hoodieInstant, e);
         } catch (Exception e) {
