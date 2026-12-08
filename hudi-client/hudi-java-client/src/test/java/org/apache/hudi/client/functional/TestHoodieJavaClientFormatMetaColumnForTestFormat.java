@@ -172,12 +172,14 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
   @Test
   void testAutomaticColumnStatsExcludeReservedNamesForExistingSchema() throws IOException {
     String reserved = INSTANT_TIME_COLUMN.toUpperCase(Locale.ROOT);
-    HoodieSchema schema = schemaWithColumn(reserved);
+    HoodieSchema schema = HoodieSchema.createRecord("format_meta_columns", null, null, Arrays.asList(
+        HoodieSchemaField.of(reserved, HoodieSchema.create(HoodieSchemaType.LONG)),
+        HoodieSchemaField.of("rider", HoodieSchema.create(HoodieSchemaType.STRING))));
     HoodieTableMetaClient reader = newTestTable(schema).initTable(storageConf.newInstance(), basePath);
     HoodieTableMetaClient writer = TestTableFormat.setTableFormatConfigs(reader,
         Collections.singletonMap(TestTableFormat.INSTANT_TIME_COLUMN_ENABLED, "true"));
     HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
-        .withMaxColumnsToIndexForColStats(100).build();
+        .withMaxColumnsToIndexForColStats(1).build();
 
     Map<String, HoodieSchema> columns = HoodieTableMetadataUtil.getColumnsToIndex(
         writer.getTableConfig(), metadataConfig, Lazy.eagerly(Option.of(schema)), false, HoodieIndexVersion.V1);
