@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
-import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
+import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Disabled, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
 
 import java.nio.file.{Files, Path, Paths}
@@ -789,6 +789,46 @@ class TestHoodieDataFrameWriter {
         Assertions.assertEquals(Seq(15, 15, 15, 15), fileGroupsPerTask.toSeq, s"file groups per write task: $fileGroupsPerTask")
       }
       Assertions.assertEquals(1000L, spark.read.format("hudi").load(path).count(), profiler)
+    }
+  }
+
+  private val partitionedRecordIndex = Map(
+    "hoodie.index.type" -> "RECORD_LEVEL_INDEX",
+    "hoodie.metadata.global.record.level.index.enable" -> "false",
+    "hoodie.metadata.record.level.index.enable" -> "true",
+    "hoodie.compact.inline" -> "false")
+
+  /**
+   * An upsert that writes keys stored in p1 into both p1 and p2: a only in p1 with the p2 row newer,
+   * c only in p1 with the p2 row older, and b stored in both partitions.
+   */
+  private val keysInTwoPartitionsOfOneUpsert = Seq(
+    "insert" -> Seq(("a", "p1", 1L, "a1"), ("b", "p1", 1L, "b1"), ("b", "p2", 1L, "b2"), ("c", "p1", 1L, "c1")),
+    "upsert" -> Seq(("a", "p1", 2L, "a1u"), ("a", "p2", 3L, "a2u"), ("b", "p1", 2L, "b1u"), ("b", "p2", 2L, "b2u"),
+      ("c", "p1", 3L, "c1u"), ("c", "p2", 2L, "c2u")))
+
+  @Test
+  def testPartitionedRecordIndexKeepsAKeyOfEachPartitionApart(): Unit = {
+    // The index maps a pair of partition path and record key to a location, so each row of the
+    // upsert updates or inserts the record of its own partition.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val path = tempDir.resolve(s"test_table_key_in_two_partitions_$tableType").toString
+      val opts = partitionedRecordIndex + ("hoodie.datasource.write.table.type" -> tableType)
+      keysInTwoPartitionsOfOneUpsert.foreach { case (operation, rows) => writeHudi(rows, operation, path, opts) }
+      val rows = spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq
+      Assertions.assertEquals(keysInTwoPartitionsOfOneUpsert(1)._2.sorted, rows, tableType)
+    }
+  }
+
+  @Disabled("The record path joins the locations the partitioned record index finds back on the record key alone, "
+    + "so a row of a key the batch also has in another partition is merged into that partition's record")
+  @Test
+  def testPartitionedRecordIndexKeepsAKeyOfEachPartitionApartOnBothPaths(): Unit = {
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      Assertions.assertEquals(keysInTwoPartitionsOfOneUpsert(1)._2.sorted,
+        writeOnBothPaths(s"test_table_key_in_two_partitions_both_$tableType",
+          partitionedRecordIndex + ("hoodie.datasource.write.table.type" -> tableType), keysInTwoPartitionsOfOneUpsert), tableType)
     }
   }
 
