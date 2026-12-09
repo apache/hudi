@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.hudi.execution
 
-import org.apache.spark.{MapOutputTrackerMaster, Partition, Partitioner, PartitionIdPassthrough, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
+import org.apache.spark.{MapOutputTrackerMaster, Partition, Partitioner, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ShuffledRDD}
 import org.apache.spark.shuffle.sort.SortShuffleManager
@@ -179,7 +179,7 @@ object HoodieRoutingShuffle extends Logging {
         (partitioner.getPartition(unsafe.getString(bucketOrdinal)), if (copyRows) unsafe.copy() else unsafe)
       }
     }
-    new ShuffledRDD[Int, InternalRow, InternalRow](pairs, new PartitionIdPassthrough(partitioner.numPartitions))
+    new ShuffledRDD[Int, InternalRow, InternalRow](pairs, new ReducerIdPassthrough(partitioner.numPartitions))
       .setSerializer(new UnsafeRowSerializer(schema.length))
       .map(_._2)
   }
@@ -232,4 +232,9 @@ object HoodieRoutingShuffle extends Logging {
       + s"$totalBytes shuffle bytes, bin target $binSizeBytes bytes")
     RoutingShuffleResult(new HoodieRoutingShuffledRdd(sc, dependency, bins.toArray), totalBytes, bins.size)
   }
+}
+
+/** Takes the key of a shuffled pair as its reducer. */
+private class ReducerIdPassthrough(override val numPartitions: Int) extends Partitioner {
+  override def getPartition(key: Any): Int = key.asInstanceOf[Int]
 }
