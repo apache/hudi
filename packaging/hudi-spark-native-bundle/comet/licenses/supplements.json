@@ -1,0 +1,183 @@
+{
+  "bundled": {
+    "asyncband@0.6.7": ["LICENSE"],
+    "asyncband@0.7.4": ["LICENSE"],
+    "aws-lc-sys@0.45.0": ["aws-lc/LICENSE", "aws-lc/third_party/fiat/LICENSE", "LICENSE"],
+    "bzip2-sys@0.1.13+1.0.8": ["bzip2-1.0.8/LICENSE"],
+    "chrono-tz@0.10.4": ["tz/LICENSE", "LICENSE"],
+    "encoding_rs@0.8.44": ["LICENSE-WHATWG"],
+    "lexical-core@1.0.6": ["LICENSE.md"],
+    "lexical-parse-float@1.0.6": ["LICENSE.md"],
+    "lexical-parse-integer@1.0.6": ["LICENSE.md"],
+    "lexical-write-float@1.0.6": ["LICENSE.md"],
+    "lexical-write-integer@1.0.6": ["LICENSE.md"],
+    "liblzma-sys@0.4.8": ["xz/COPYING", "xz/COPYING.0BSD"],
+    "libm@0.2.16": ["LICENSE.txt"],
+    "librocksdb-sys@0.17.3+10.4.2": [
+      "rocksdb/LICENSE.Apache",
+      "rocksdb/LICENSE.leveldb",
+      "snappy/COPYING",
+      "rocksdb/utilities/transactions/lock/range/range_tree/lib/COPYING.APACHEv2"
+    ],
+    "libz-sys@1.1.33": ["src/zlib/LICENSE"],
+    "lz4-sys@1.11.1+lz4-1.10.0": ["liblz4/lib/LICENSE"],
+    "regex-syntax@0.8.11": ["src/unicode_tables/LICENSE-UNICODE"],
+    "ring@0.17.14": [
+      "src/polyfill/once_cell/LICENSE-APACHE",
+      "src/polyfill/once_cell/LICENSE-MIT",
+      "third_party/fiat/LICENSE",
+      "LICENSE",
+      "LICENSE-BoringSSL",
+      "LICENSE-other-bits"
+    ],
+    "tracing-core@0.1.36": ["src/spin/LICENSE"],
+    "zstd-sys@2.1.0+zstd.1.5.7": ["zstd/LICENSE", "LICENSE.BSD-3-Clause"]
+  },
+  "upstream": [
+    {
+      "packages": [
+        "parquet-variant-compute@59.3.0",
+        "parquet-variant-json@59.3.0",
+        "parquet-variant@59.3.0"
+      ],
+      "sha256": "e5b198d7f809311723889814d99a92f808c69e89a847efa7a7b65270f5fdeae6",
+      "url": "https://github.com/apache/arrow-rs/blob/f90e061326bd821a7af09281d9e92de6f3b603d9/NOTICE.txt"
+    },
+    {
+      "packages": [
+        "aws-config@1.12.0",
+        "aws-runtime@1.9.2",
+        "aws-sdk-sso@1.109.0",
+        "aws-sdk-ssooidc@1.111.0",
+        "aws-sdk-sts@1.114.0",
+        "aws-types@1.6.0"
+      ],
+      "sha256": "d4290ed64c2edd0fce1d84e3f9dfb2881240fe534def76b8cd29ed6af683e287",
+      "url": "https://github.com/awslabs/aws-sdk-rust/blob/653085fbbc4a50138cf955445b65431bea3599d4/NOTICE"
+    },
+    {
+      "packages": ["aws-credential-types@1.3.0", "aws-sigv4@1.5.1"],
+      "sha256": "d4290ed64c2edd0fce1d84e3f9dfb2881240fe534def76b8cd29ed6af683e287",
+      "url": "https://github.com/awslabs/aws-sdk-rust/blob/a42c17b9b323d2250610410ef409fcbf3428ccf5/NOTICE"
+    },
+    {
+      "packages": [
+        "aws-smithy-async@1.3.0",
+        "aws-smithy-http-client@1.4.0",
+        "aws-smithy-http@0.64.0",
+        "aws-smithy-json@0.63.0",
+        "aws-smithy-observability@0.3.0",
+        "aws-smithy-query@0.62.0",
+        "aws-smithy-runtime-api@1.16.0",
+        "aws-smithy-runtime@1.14.0",
+        "aws-smithy-schema@0.2.0",
+        "aws-smithy-types@1.6.3",
+        "aws-smithy-xml@0.62.0"
+      ],
+      "sha256": "d4290ed64c2edd0fce1d84e3f9dfb2881240fe534def76b8cd29ed6af683e287",
+      "url": "https://github.com/smithy-lang/smithy-rs/blob/6665fe66ac6c96b9d74ac99c47dfc3d036cd5a11/NOTICE"
+    },
+    {
+      "packages": ["datasketches@0.3.0"],
+      "sha256": "2a93522cc3e0d15510a70e0e7aaf33dc6a1588c39ca4a5c60c4b0121ed25eaf4",
+      "url": "https://github.com/apache/datasketches-rust/blob/9a80c604bec14b14000fc20d47f9f4b3c2baa5a1/LICENSE"
+    },
+    {
+      "packages": ["datasketches@0.3.0"],
+      "sha256": "91bb25aa2f31e6fb4326f1c2f1cb993a8f4a47e827bbabefbcccc895164f617c",
+      "url": "https://github.com/apache/datasketches-rust/blob/9a80c604bec14b14000fc20d47f9f4b3c2baa5a1/NOTICE"
+    },
+    {
+      "packages": ["hdfs-sys@0.3.1"],
+      "sha256": "bd8d44431e4ce7a8d03d194d6d11f6d1b3206de594885825ef7ce98ee40c456e",
+      "url": "https://github.com/apache/hadoop/blob/aa96f1871bfd858f9bac59cf2a81ec470da649af/NOTICE.txt"
+    },
+    {
+      "packages": ["aws-lc-sys@0.45.0"],
+      "sha256": "088d208b9d22530691f1e9406a85dd7f6f5a42e3cf23d3d6df6582408e3840f7",
+      "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/third_party/jitterentropy/jitterentropy-library/LICENSE"
+    },
+    {
+      "packages": ["jni@0.22.4"],
+      "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
+      "url": "https://github.com/jni-rs/jni-rs/blob/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-MIT"
+    },
+    {
+      "packages": [
+        "fsst@15.0.0",
+        "lance-arrow@15.0.0",
+        "lance-bitpacking@15.0.0",
+        "lance-core@15.0.0",
+        "lance-encoding@15.0.0",
+        "lance-file@15.0.0",
+        "lance-io@15.0.0",
+        "lance-jsonb@15.0.0",
+        "lance-namespace@15.0.0"
+      ],
+      "sha256": "6f4030a4f059f5618cf00375afd8f5d18fe48e0fc2be1c2e98b2c32c90c44938",
+      "url": "https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/LICENSE"
+    },
+    {
+      "packages": ["lance-namespace-reqwest-client@0.13.0"],
+      "sha256": "03c4e02af8cbe96dd3a9bfaac9ee27ec6a8e9a3ee38ed7b290d50495c11eea48",
+      "url": "https://github.com/lance-format/lance-namespace/blob/8528f9f250336e608d6d592287af6ad67a0ef30e/LICENSE"
+    },
+    {
+      "packages": ["object_store_opendal@0.60.5"],
+      "sha256": "132aa705aeb94a1386cb18af8dbd954d1f6b4d3a177611ccb7ab24d20b070d4d",
+      "url": "https://github.com/apache/opendal/blob/fce9cdefdea7c8e54dfbaf3c88c3b6d5ec68146e/LICENSE"
+    },
+    {
+      "packages": ["object_store_opendal@0.58.0"],
+      "sha256": "1b0d18c41da0353bcdc75564e11a26a2fbe86c4c7a426ce17e331b66f1066816",
+      "url": "https://github.com/apache/opendal/blob/4b2a70afede1c09d7a464eb25db0d18e72a145c3/NOTICE"
+    },
+    {
+      "packages": ["object_store_opendal@0.60.5"],
+      "sha256": "1b0d18c41da0353bcdc75564e11a26a2fbe86c4c7a426ce17e331b66f1066816",
+      "url": "https://github.com/apache/opendal/blob/fce9cdefdea7c8e54dfbaf3c88c3b6d5ec68146e/NOTICE"
+    },
+    {
+      "packages": ["alloc-stdlib@0.2.4"],
+      "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
+      "url": "https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE"
+    },
+    {
+      "packages": ["aws-lc-sys@0.45.0"],
+      "sha256": "41c6380384dc6065456d01405ef0b43e5fe39ba1bccc4ec67801cc66142728e5",
+      "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/third_party/s2n-bignum/s2n-bignum-imported/LICENSE"
+    },
+    {
+      "packages": ["base64-simd@0.8.0", "vsimd@0.8.0"],
+      "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+      "url": "https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE"
+    },
+    {
+      "crate_path": "src/mpsc/queue.rs",
+      "lines": [[1, 26]],
+      "packages": ["futures-channel@0.3.34"],
+      "sha256": "22034085dc22050b708a37854e215fc7cbb16d65edc60370cb5d8f4b7faca18e",
+      "url": "https://docs.rs/crate/futures-channel/0.3.34/source/src/mpsc/queue.rs"
+    },
+    {
+      "crate_path": "rocksdb/util/xxhash.h",
+      "lines": [[26, 59]],
+      "packages": ["librocksdb-sys@0.17.3+10.4.2"],
+      "sha256": "df1d356391f717b04cfa093f5a351366c301945a2aa61113fef730a20c93350c",
+      "url": "https://docs.rs/crate/librocksdb-sys/0.17.3+10.4.2/source/rocksdb/util/xxhash.h"
+    },
+    {
+      "crate_path": "rocksdb/util/xxph3.h",
+      "lines": [[5, 37], [656, 688]],
+      "packages": ["librocksdb-sys@0.17.3+10.4.2"],
+      "sha256": "3b43bdb4faa245bfe1179c5ea4c3b2927728ec99e45680180ec23667aabcd6a9",
+      "url": "https://docs.rs/crate/librocksdb-sys/0.17.3+10.4.2/source/rocksdb/util/xxph3.h"
+    },
+    {
+      "lines": [[1, 29]],
+      "packages": ["crc32c@0.6.8"],
+      "sha256": "f449530dc4cf182ab7acdaa4138e3cf8be6a9f1a7eaa7b7baf562c0e4f69af66",
+      "url": "https://github.com/madler/zlib/blob/2fa463bacfff79181df1a5270fb67cc679a53e71/zlib.h"
+    }
+  ]
+}

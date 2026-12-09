@@ -68,7 +68,8 @@ export JAVA_HOME=<jdk-17>
 Requires git, JDK 17, and a Rust toolchain (rustup picks the version from
 Comet's `rust-toolchain.toml`). The checkout and build happen under
 `target/comet-build` by default (`COMET_BUILD_DIR` overrides; point it at a
-cached location in CI). `COMET_SPARK_PROFILE` selects the Comet Spark profile
+cached location in CI). Linux release builds also use Python 3.11+ for the
+[native licenses](#native-licenses). `COMET_SPARK_PROFILE` selects the Comet Spark profile
 (default `spark-3.5`); the default `release` make target compiles for the build
 machine's CPU, so portable artifacts should use Comet's per-platform release
 targets via `COMET_MAKE_TARGET`.
@@ -77,7 +78,7 @@ The bundle then builds against the result with:
 
 ```bash
 mvn clean package -DskipTests -Dspark3.5 \
-  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261208 \
+  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261210 \
   -pl packaging/hudi-spark-native-bundle -am
 ```
 
@@ -86,6 +87,33 @@ provider that extracts Hudi file slices at plan time) to the reactor and to the
 bundle. At runtime the native scan is off until
 `spark.comet.scan.hudi.enabled=true` is set; without it the bundle behaves
 exactly like one built against the published Comet.
+
+## Native licenses
+
+For a Linux release, `build_comet.sh` caches cargo-about 0.9.0, locked Cargo
+dependencies and [supplemental license sources](licenses/supplements.json).
+Downloads of the tool and supplements are checked against pinned SHA-256 digests.
+During packaging, cargo-about runs offline with [about.toml](licenses/about.toml)
+and the `contrib-hudi` feature. The build records the final `libcomet.so` link
+command reported by rustc, preserving Cargo's configured linker. The collector
+matches the Rust archives in that command to their licenses and fails if a
+linked crate is missing or the library digest has changed.
+
+In the shaded JAR, `META-INF/LICENSE` points to the license texts and vendored
+attributions in `META-INF/LICENSE-binary`. Upstream notices are appended to
+`META-INF/NOTICE`. The linked package inventory and Rust standard library
+attributions are under `META-INF/hudi-native/<library-sha256>/`. When changing
+dependencies, review the supplemental sources and verify the bundle on each release architecture.
+
+From `packaging/hudi-spark-native-bundle`, run the tests with Python 3.11+ and
+JDK 17 on `PATH`, or pass a finished JAR to the standalone verifier.
+On Linux with a Rust toolchain, the tests also build an offline Cargo project
+to check custom linker selection.
+
+```bash
+python3 tests/test_native_licenses.py -v
+python3 tests/verify_native_licenses.py target/hudi-spark4.1-native-bundle_2.13-1.3.0-SNAPSHOT.jar
+```
 
 ## Changing the integration
 

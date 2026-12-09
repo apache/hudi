@@ -1,0 +1,70 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+diff --git a/spark/pom.xml b/spark/pom.xml
+--- a/spark/pom.xml
++++ b/spark/pom.xml
+@@ -36,3 +36,4 @@
+   <properties>
++    <hudi.native.license.phase>none</hudi.native.license.phase>
+     <!-- The only published module: the parent pom skips deploying every module -->
+     <maven.deploy.skip>false</maven.deploy.skip>
+@@ -669,4 +670,46 @@
+                     <source>${project.parent.basedir}/contrib/delta/src/test/scala</source>
+                   </sources>
++                </configuration>
++              </execution>
++            </executions>
++          </plugin>
++        </plugins>
++      </build>
++    </profile>
++
++    <profile>
++      <id>hudi-linux-native-licenses</id>
++      <activation>
++        <file>
++          <exists>${basedir}/../dev/hudi-native-licenses/collect.py</exists>
++        </file>
++      </activation>
++      <properties>
++        <hudi.native.license.phase>process-resources</hudi.native.license.phase>
++      </properties>
++    </profile>
++    <profile>
++      <id>release</id>
++      <build>
++        <plugins>
++          <plugin>
++            <groupId>org.codehaus.mojo</groupId>
++            <artifactId>exec-maven-plugin</artifactId>
++            <version>${exec-maven-plugin.version}</version>
++            <executions>
++              <execution>
++                <id>collect-linked-rust-licenses</id>
++                <phase>${hudi.native.license.phase}</phase>
++                <goals><goal>exec</goal></goals>
++                <configuration>
++                  <workingDirectory>${project.basedir}/../native</workingDirectory>
++                  <executable>python3</executable>
++                  <arguments>
++                    <argument>../dev/hudi-native-licenses/collect.py</argument>
++                    <argument>.</argument>
++                    <argument>${jni.dir}/libcomet.link.json</argument>
++                    <argument>${jni.dir}/libcomet.so</argument>
++                    <argument>${project.build.outputDirectory}/META-INF/hudi-native</argument>
++                  </arguments>
+                 </configuration>
+               </execution>
