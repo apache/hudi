@@ -303,12 +303,12 @@ public class HoodieTableMetaClient implements Serializable {
   }
 
   /**
-   * Reloads the index definitions from storage before they are changed. The definitions are written as one file, so a
-   * change applied to the definitions this meta client loaded earlier would drop the definitions that another meta
+   * Reloads the index definitions from storage, for ex before they are changed. The definitions are written as one file,
+   * so a change applied to the definitions this meta client loaded earlier would drop the definitions that another meta
    * client of the table wrote since, for example the secondary index definition that the metadata writer registers
    * during a commit before the commit updates the column stats index definition.
    */
-  private void reloadIndexMetadata() {
+  public void reloadIndexMetadata() {
     StoragePath indexDefinitionPath = new StoragePath(getIndexDefinitionPath());
     try {
       Option<byte[]> bytesOpt = FileIOUtils.readDataFromPath(storage, indexDefinitionPath, true);

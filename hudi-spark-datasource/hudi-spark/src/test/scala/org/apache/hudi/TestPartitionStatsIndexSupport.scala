@@ -125,6 +125,8 @@ class TestPartitionStatsIndexSupport extends HoodieSparkClientTestBase {
       new HoodieIndexMetadata(Map("column_stats" -> definition).asJava)))
     when(metaClient.getTableConfig).thenReturn(tableConfig)
     when(tableConfig.getTableInitialVersion).thenReturn(HoodieTableVersion.NINE)
+    // The stats of string columns are only used from table version 10 on
+    when(tableConfig.getTableVersion).thenReturn(HoodieTableVersion.TEN)
     val fileIndex = mock(classOf[HoodieFileIndex])
     when(fileIndex.getAllQueryPartitionPaths).thenReturn(
       allPartitions.toSeq.map(path => new PartitionPath(path, Array.empty[AnyRef])).asJava)

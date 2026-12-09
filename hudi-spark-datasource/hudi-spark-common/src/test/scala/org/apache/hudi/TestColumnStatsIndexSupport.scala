@@ -19,10 +19,12 @@
 
 package org.apache.hudi
 
-import org.apache.hudi.ColumnStatsIndexSupport.getStatsValidFromInstants
+import org.apache.hudi.ColumnStatsIndexSupport.{getStatsValidFromInstants, isTypeWithUnreliableStats}
+import org.apache.hudi.common.model.HoodieRecord
 import org.apache.hudi.common.schema.internal.{InternalSchema, Types}
 
-import org.junit.jupiter.api.Assertions.assertEquals
+import org.apache.spark.sql.types.{BinaryType, BooleanType, CharType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, TimestampType, VarcharType}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.api.Test
 
 import java.util.TreeMap
@@ -108,5 +110,17 @@ class TestColumnStatsIndexSupport {
     assertEquals(Map.empty, getStatsValidFromInstants(history(100L -> Seq(0 -> "id", 1 -> "value")), None))
     // A query as of an instant before the first version has no version to read with
     assertEquals(Map.empty, getStatsValidFromInstants(history(100L -> Seq(0 -> "id", 1 -> "value")), Some("050")))
+  }
+
+  @Test
+  def testTypesWithUnreliableStats(): Unit = {
+    Seq(FloatType, DoubleType, StringType, BinaryType, CharType(3), VarcharType(3))
+      .foreach(t => assertTrue(isTypeWithUnreliableStats("c", t), t.toString))
+    Seq(IntegerType, LongType, BooleanType, DateType, TimestampType, DecimalType(10, 2))
+      .foreach(t => assertFalse(isTypeWithUnreliableStats("c", t), t.toString))
+    // A record key can be long enough for Parquet to leave out its statistics, unlike the values of other meta columns
+    assertTrue(isTypeWithUnreliableStats(HoodieRecord.RECORD_KEY_METADATA_FIELD, StringType))
+    assertFalse(isTypeWithUnreliableStats(HoodieRecord.COMMIT_TIME_METADATA_FIELD, StringType))
+    assertFalse(isTypeWithUnreliableStats(HoodieRecord.PARTITION_PATH_METADATA_FIELD, StringType))
   }
 }

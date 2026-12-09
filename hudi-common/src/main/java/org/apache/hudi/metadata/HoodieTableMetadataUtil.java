@@ -2207,6 +2207,7 @@ public class HoodieTableMetadataUtil {
   /**
    * Generates partition statistics only for columns with statistics covering every expected base and log file.
    * Incomplete columns produce partition stats delete records to invalidate any previously stored bounds for those columns.
+   * So do columns whose type was changed such that the bounds of older files do not apply to it.
    * The expected file names must come from the file inventory, independently of statistics extraction.
    */
   public static Stream<HoodieRecord> convertMetadataToPartitionStatsRecords(String partitionPath,
@@ -2216,6 +2217,8 @@ public class HoodieTableMetadataUtil {
                                                                            HoodieIndexVersion partitionStatsIndexVersion) {
     Map<String, List<HoodieColumnRangeMetadata<Comparable>>> columnMetadataMap = fileColumnMetadata.stream()
         // Negative counts belong to missing/deleted statistics, whereas all-null and empty files have valid counts.
+        // A file without statistics for a column (see HoodieColumnRangeMetadata#hasStats) is thus left out, so the
+        // column's partition stats are deleted below.
         .filter(range -> range.getValueCount() >= 0 && range.getNullCount() >= 0)
         .collect(Collectors.groupingBy(HoodieColumnRangeMetadata::getColumnName));
     return colsToIndexSchemaMap.keySet().stream().flatMap(column -> {
@@ -2223,7 +2226,8 @@ public class HoodieTableMetadataUtil {
       Set<String> coveredFiles = ranges.stream()
           .map(range -> new StoragePath(range.getFilePath()).getName())
           .collect(Collectors.toSet());
-      if (expectedFileNames.isEmpty() || !coveredFiles.containsAll(expectedFileNames)) {
+      if (expectedFileNames.isEmpty() || !coveredFiles.containsAll(expectedFileNames)
+          || ranges.stream().anyMatch(range -> !canBoundColumn(range, colsToIndexSchemaMap.get(column), partitionStatsIndexVersion))) {
         // Omitting an incomplete update would leave the old, potentially narrower bounds in use.
         return HoodieMetadataPayload.createPartitionStatsRecords(partitionPath,
             Collections.singletonList(HoodieColumnRangeMetadata.stub(partitionPath, column, partitionStatsIndexVersion)), true, true, Option.empty());
@@ -2232,6 +2236,11 @@ public class HoodieTableMetadataUtil {
           partitionPath, column, ranges, colsToIndexSchemaMap, partitionStatsIndexVersion);
       return HoodieMetadataPayload.createPartitionStatsRecords(partitionPath, Collections.singletonList(partitionRange), false, true, Option.empty());
     });
+  }
+
+  private static boolean canBoundColumn(HoodieColumnRangeMetadata<Comparable> range, HoodieSchema columnSchema, HoodieIndexVersion indexVersion) {
+    return (range.getMinValue() == null && range.getMaxValue() == null)
+        || range.getValueMetadata().canBound(getValueMetadata(columnSchema, indexVersion));
   }
 
   public static HoodieIndexDefinition getHoodieIndexDefinition(String indexName, HoodieTableMetaClient metaClient) {
@@ -2339,14 +2348,19 @@ public class HoodieTableMetadataUtil {
     ValueMetadata prevValueMetadata = getValueMetadata(prevColumnStats.getValueType());
     ValueMetadata newValueMetadata = getValueMetadata(newColumnStats.getValueType());
 
-    Comparable minValue = newValueMetadata.standardizeJavaTypeAndPromote(
+    // A null null count, or no min / max for non-null values, marks missing statistics (see
+    // HoodieColumnRangeMetadata#hasStats): the values of that side are unknown, so are those of the merged stats
+    boolean hasStats = prevColumnStats.getNullCount() != null && newColumnStats.getNullCount() != null
+        && !HoodieColumnRangeMetadata.hasUnknownValues(prevColumnStats) && !HoodieColumnRangeMetadata.hasUnknownValues(newColumnStats);
+
+    Comparable minValue = !hasStats ? null : newValueMetadata.standardizeJavaTypeAndPromote(
         (Comparable) Stream.of((Comparable) prevValueMetadata.unwrapValue(prevColumnStats.getMinValue()),
             (Comparable) newValueMetadata.unwrapValue(newColumnStats.getMinValue()))
             .filter(Objects::nonNull)
             .min(Comparator.naturalOrder())
             .orElse(null));
 
-    Comparable maxValue = newValueMetadata.standardizeJavaTypeAndPromote(
+    Comparable maxValue = !hasStats ? null : newValueMetadata.standardizeJavaTypeAndPromote(
         (Comparable) Stream.of(prevValueMetadata.unwrapValue(prevColumnStats.getMaxValue()),
                 (Comparable) newValueMetadata.unwrapValue(newColumnStats.getMaxValue()))
             .filter(Objects::nonNull)
@@ -2359,7 +2373,7 @@ public class HoodieTableMetadataUtil {
         .setMinValue(newValueMetadata.wrapValue(minValue))
         .setMaxValue(newValueMetadata.wrapValue(maxValue))
         .setValueCount(prevColumnStats.getValueCount() + newColumnStats.getValueCount())
-        .setNullCount(prevColumnStats.getNullCount() + newColumnStats.getNullCount())
+        .setNullCount(hasStats ? prevColumnStats.getNullCount() + newColumnStats.getNullCount() : null)
         .setTotalSize(prevColumnStats.getTotalSize() + newColumnStats.getTotalSize())
         .setTotalUncompressedSize(prevColumnStats.getTotalUncompressedSize() + newColumnStats.getTotalUncompressedSize())
         .setValueType(newColumnStats.getValueType())

@@ -34,6 +34,7 @@ import org.apache.hudi.metadata.MetadataPartitionType.{COLUMN_STATS, PARTITION_S
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 import org.apache.hudi.util.JFunction
 
+import org.apache.spark.sql.HoodieCatalystExpressionUtils
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, EqualTo, Expression, GreaterThan, IsNotNull, LessThan, Literal, Or, Upper}
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.apache.spark.sql.types.{IntegerType, StringType}
@@ -674,6 +675,96 @@ class TestPartitionStatsIndexWithSql extends HoodieSparkSqlTestBase {
       assertTrue(filesCountWithNoSkipping == latestDataFilesCount)
     } finally {
       fileIndex.close()
+    }
+  }
+
+  test("Test data skipping on columns whose type changed before the upgrade to table version 10") {
+    // Columns whose old bounds convert to the new type but can be wrong for it, columns whose old bounds do not convert,
+    // and columns dropped and added again with another type
+    for (tableVersion <- Seq(6, 8, 9); indexedColumns <- Seq("int_str,dec_dec,int_dec,int_long,float_double", "date_str,dec_str",
+      "str_int,date_long,double_int")) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf("hoodie.schema.on.read.enable" -> "true",
+          "hoodie.spark.sql.insert.into.operation" -> "bulk_insert",
+          "hoodie.bulkinsert.shuffle.parallelism" -> "1",
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          "hoodie.metadata.index.partition.stats.enable" -> "true",
+          "hoodie.metadata.index.column.stats.column.list" -> indexedColumns) {
+          withSQLConf("hoodie.write.table.version" -> tableVersion.toString, "hoodie.write.auto.upgrade" -> "false") {
+            spark.sql(
+              s"""
+                 | create table $tableName (id int, int_str int, date_str date, dec_str decimal(10,2), dec_dec decimal(10,2),
+                 |   int_dec int, int_long int, float_double float, str_int string, date_long date, double_int double, p string)
+                 | using hudi partitioned by (p)
+                 | tblproperties (type = 'cow', primaryKey = 'id', 'hoodie.write.table.version' = '$tableVersion')
+                 | location '${tmp.getCanonicalPath}/$tableName'
+                 |""".stripMargin)
+            // The range of 9, 50 and 100 is inverted once min and max are strings
+            spark.sql(
+              s"""
+                 | insert into $tableName
+                 | select /*+ coalesce(1) */ id, v, date_add(date'2024-01-01', v), v + 0.25BD, v + 0.25BD, v, v, cast(v + 0.1 as float),
+                 |   concat('abc', v), date_add(date'2024-01-01', v), v + 0.5D, 'b'
+                 | from values (1, 50), (2, 9), (3, 100) as t(id, v)
+                 |""".stripMargin)
+          }
+          Seq("int_str" -> "string", "date_str" -> "string", "dec_str" -> "string", "dec_dec" -> "decimal(14,4)",
+            "int_dec" -> "decimal(14,2)", "int_long" -> "bigint", "float_double" -> "double").foreach {
+            case (column, newType) => spark.sql(s"alter table $tableName alter column $column type $newType")
+          }
+          Seq("str_int" -> "int", "date_long" -> "bigint", "double_int" -> "int").foreach { case (column, newType) =>
+            spark.sql(s"alter table $tableName drop column $column")
+            spark.sql(s"alter table $tableName add columns ($column $newType)")
+          }
+
+          def insertAfterChange(id: Int, partition: String): Unit = withSQLConf("hoodie.write.table.version" -> "10") {
+            spark.sql(s"insert into $tableName (id, int_str, date_str, dec_str, dec_dec, int_dec, int_long, float_double, p, str_int, date_long, double_int) " +
+              s"values ($id, 'x', 'x', 'x', 5000.5, 5000.5, 5000, 5000.5D, '$partition', $id, $id, $id)")
+          }
+
+          def assertRows(): Unit = {
+            // The columns added again only hold the values written since
+            Seq("str_int", "date_long", "double_int").foreach { column =>
+              Seq("false", "true").foreach { skipping =>
+                withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> skipping) {
+                  assertResult(Seq(4), s"`$column = 4` at version $tableVersion, data skipping: $skipping")(
+                    spark.sql(s"select id from $tableName where $column = 4").collect().map(_.getInt(0)).toSeq)
+                }
+              }
+            }
+            Seq("int_str = '50'", "date_str = '2024-02-20'", "dec_str = '50.25'", "dec_dec = 50.25", "int_dec = 50", "int_long = 50",
+              "float_double > 50 and float_double < 51").foreach { predicate =>
+              Seq("false", "true").foreach { skipping =>
+                withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> skipping) {
+                  assertResult(Seq(1), s"`$predicate` at version $tableVersion, data skipping: $skipping")(
+                    spark.sql(s"select id from $tableName where $predicate").collect().map(_.getInt(0)).toSeq)
+                }
+              }
+            }
+          }
+
+          // The first write upgrades the table and rebuilds the indexes, the second one updates the stats of the old partition
+          insertAfterChange(4, "a")
+          val metaClient = createMetaClient(spark, s"${tmp.getCanonicalPath}/$tableName")
+          assertResult(10)(metaClient.getTableConfig.getTableVersion.versionCode)
+          assertTrue(metaClient.getTableConfig.getMetadataPartitions.containsAll(
+            Seq(COLUMN_STATS.getPartitionPath, PARTITION_STATS.getPartitionPath).asJava))
+          assertRows()
+          if (indexedColumns.contains("int_long")) {
+            // A widened column is still used for skipping: neither partition holds 2000
+            Seq("int_long = 2000", "dec_dec = 2000").foreach { predicate =>
+              val fileIndex = HoodieFileIndex(spark, metaClient, None, Map("path" -> metaClient.getBasePath.toString,
+                DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true"))
+              val filter = HoodieCatalystExpressionUtils.resolveExpr(spark, predicate, spark.table(tableName).schema)
+              assertResult(0, s"files for `$predicate` at version $tableVersion")(fileIndex.listFiles(Seq.empty, Seq(filter)).flatMap(_.files).size)
+            }
+          }
+          insertAfterChange(5, "b")
+          assertRows()
+        }
+      }
     }
   }
 

@@ -20,25 +20,38 @@ package org.apache.hudi.table.upgrade;
 
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.versioning.v2.InstantComparatorV2;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.metadata.HoodieIndexVersion;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
+import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -50,7 +63,13 @@ import static org.apache.hudi.table.upgrade.UpgradeDowngradeUtils.TRUE;
 import static org.apache.hudi.table.upgrade.UpgradeDowngradeUtils.convertCompletionTimeToEpoch;
 import static org.apache.hudi.table.upgrade.UpgradeDowngradeUtils.setPropertiesBasedOnMetadataPartitions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -205,5 +224,58 @@ class TestUpgradeDowngradeUtils {
     setPropertiesBasedOnMetadataPartitions(properties, partitions, table);
     assertEquals(TRUE, properties.getString(HoodieMetadataConfig.ENABLE.key()));
     assertEquals(TRUE, properties.getString(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key()));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "NINE, partition_stats",
+      "NINE, column_stats",
+      "NINE, secondary_index_idx",
+      "TEN,  partition_stats",
+      "TEN,  column_stats",
+  })
+  void testRetryDropsWhatAFailedAttemptLeft(HoodieTableVersion tableVersion, String failingPartition, @TempDir Path basePath) throws Exception {
+    HoodieTableMetaClient metaClient = TestNineToTenUpgradeHandler.tableWithColumnStatsAndPartitionStats(basePath, tableVersion);
+    StoragePath metadataBasePath = HoodieTableMetadata.getMetadataTableBasePath(metaClient.getBasePath());
+    String secondaryIndex = "secondary_index_idx";
+    if (tableVersion == HoodieTableVersion.NINE) {
+      metaClient.getStorage().createDirectory(new StoragePath(metadataBasePath, secondaryIndex));
+      metaClient.getTableConfig().setMetadataPartitionState(metaClient, secondaryIndex, true);
+      metaClient.buildIndexDefinition(HoodieIndexDefinition.newBuilder()
+          .withIndexName(secondaryIndex)
+          .withIndexType(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX)
+          .withSourceFields(Collections.singletonList("name"))
+          .withVersion(HoodieIndexVersion.V2)
+          .withIndexOptions(Collections.emptyMap())
+          .build());
+    }
+
+    HoodieTableMetaClient failingMetaClient = spy(HoodieTableMetaClient.reload(metaClient));
+    HoodieStorage failingStorage = spy(metaClient.getStorage());
+    // Lenient, as a strict stub fails the deletes of the other partitions as well
+    lenient().doThrow(new IOException("delete failed")).when(failingStorage).deleteDirectory(new StoragePath(metadataBasePath, failingPartition));
+    doReturn(failingStorage).when(failingMetaClient).getStorage();
+    HoodieMetadataException e = assertThrows(HoodieMetadataException.class, () -> dropIndexes(failingMetaClient));
+    assertEquals("delete failed", e.getCause().getMessage());
+    assertTrue(metaClient.getStorage().exists(new StoragePath(metadataBasePath, failingPartition)));
+
+    dropIndexes(HoodieTableMetaClient.reload(metaClient));
+    TestNineToTenUpgradeHandler.assertColumnStatsAndPartitionStatsDropped(metaClient);
+    HoodieTableMetaClient reloaded = HoodieTableMetaClient.reload(metaClient);
+    assertFalse(reloaded.getTableConfig().getMetadataPartitions().contains(secondaryIndex));
+    assertFalse(reloaded.getIndexForMetadataPartition(secondaryIndex).isPresent());
+    assertFalse(reloaded.getStorage().exists(new StoragePath(metadataBasePath, secondaryIndex)));
+  }
+
+  /**
+   * Drops the indexes the downgrade from the version of the table drops.
+   */
+  private static void dropIndexes(HoodieTableMetaClient metaClient) {
+    HoodieEngineContext context = new HoodieLocalEngineContext(metaClient.getStorageConf());
+    if (metaClient.getTableConfig().getTableVersion() == HoodieTableVersion.NINE) {
+      UpgradeDowngradeUtils.dropNonV1IndexPartitions(context, metaClient, "test");
+    } else {
+      UpgradeDowngradeUtils.dropMetadataPartitions(context, metaClient, UpgradeDowngradeUtils.getColumnStatsAndPartitionStats(metaClient));
+    }
   }
 }

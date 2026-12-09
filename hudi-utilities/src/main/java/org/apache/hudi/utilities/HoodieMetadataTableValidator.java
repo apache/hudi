@@ -1026,7 +1026,32 @@ public class HoodieMetadataTableValidator implements Serializable {
     List<HoodieColumnRangeMetadata<Comparable>> metadataBasedColStats = metadataTableBasedContext.getSortedColumnStatsList(partitionPath, latestFileNames, metadataTableBasedContext.getSchema());
     List<HoodieColumnRangeMetadata<Comparable>> fsBasedColStats = fsBasedContext.getSortedColumnStatsList(partitionPath, latestFileNames, fsBasedContext.getSchema());
 
-    validate(metadataBasedColStats, fsBasedColStats, partitionPath, "column stats");
+    validateColumnStats(metadataBasedColStats, fsBasedColStats, partitionPath);
+  }
+
+  @VisibleForTesting
+  void validateColumnStats(List<HoodieColumnRangeMetadata<Comparable>> metadataBasedColStats,
+                           List<HoodieColumnRangeMetadata<Comparable>> fsBasedColStats, String partitionPath) {
+    validate(withoutBoundsOfNullOnlyChunks(metadataBasedColStats), withoutBoundsOfNullOnlyChunks(fsBasedColStats), partitionPath, "column stats");
+  }
+
+  /**
+   * A column with only nulls has no min / max. Older writers stored 0 / 0 for a numeric one, so they are left out on
+   * both sides.
+   */
+  @VisibleForTesting
+  static List<HoodieColumnRangeMetadata<Comparable>> withoutBoundsOfNullOnlyChunks(List<HoodieColumnRangeMetadata<Comparable>> colStats) {
+    List<HoodieColumnRangeMetadata<Comparable>> result = new ArrayList<>(colStats.size());
+    for (HoodieColumnRangeMetadata<Comparable> range : colStats) {
+      boolean nullOnly = range.getNullCount() >= 0 && range.getNullCount() == range.getValueCount();
+      if (nullOnly && (range.getMinValue() != null || range.getMaxValue() != null)) {
+        result.add(HoodieColumnRangeMetadata.<Comparable>create(range.getFilePath(), range.getColumnName(), null, null,
+            range.getNullCount(), range.getValueCount(), range.getTotalSize(), range.getTotalUncompressedSize(), range.getValueMetadata()));
+      } else {
+        result.add(range);
+      }
+    }
+    return result;
   }
 
   private void validatePartitionStats(HoodieMetadataValidationContext metadataTableBasedContext, Set<String> baseDataFilesForCleaning, List<String> allPartitions) {

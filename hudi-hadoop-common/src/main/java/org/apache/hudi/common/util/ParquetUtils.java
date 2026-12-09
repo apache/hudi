@@ -442,26 +442,39 @@ public class ParquetUtils extends FileFormatUtils {
         metadata.getBlocks().stream().sequential().flatMap(blockMetaData ->
             blockMetaData.getColumns().stream()
                 .filter(f -> columnsToMatch == null || columnsToMatch.contains(f.getPath().toDotString()))
+                // NOTE: Index version 2 has no value type for INT96, so such a column is left out, like a column
+                //       without statistics, instead of failing the read and losing the statistics of every column
+                .filter(f -> indexVersion.lowerThan(HoodieIndexVersion.V2)
+                    || f.getPrimitiveType().getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.INT96)
                 .map(columnChunkMetaData -> {
                   Statistics stats = columnChunkMetaData.getStatistics();
                   ValueMetadata valueMetadata = ValueMetadata.getValueMetadata(columnChunkMetaData.getPrimitiveType(), indexVersion);
                   // Normalize column name to canonical .list.element format for consistent MDT storage
                   String canonicalColumnName = convertArrayToListElement(columnChunkMetaData.getPath().toDotString());
+                  // NOTE: Parquet reads back no min / max for a FLOAT / DOUBLE chunk holding NaN (the in-memory
+                  //       footer of a writer, as passed for log blocks, still holds a NaN max, which keeps every
+                  //       filter), and writes no statistics at all, null count included, for a chunk whose min and
+                  //       max reach 4 KB together. Only a chunk of nulls is bounded without min / max: the values
+                  //       of any other such chunk are unknown.
+                  if (!stats.isNumNullsSet() || (!stats.hasNonNullValue() && stats.getNumNulls() < columnChunkMetaData.getValueCount())) {
+                    return (HoodieColumnRangeMetadata<Comparable>) HoodieColumnRangeMetadata.<Comparable>createWithoutStats(
+                        filePath,
+                        canonicalColumnName,
+                        columnChunkMetaData.getValueCount(),
+                        columnChunkMetaData.getTotalSize(),
+                        columnChunkMetaData.getTotalUncompressedSize(),
+                        valueMetadata);
+                  }
                   return (HoodieColumnRangeMetadata<Comparable>) HoodieColumnRangeMetadata.<Comparable>create(
                       filePath,
                       canonicalColumnName,
-                      convertToNativeJavaType(
-                          columnChunkMetaData.getPrimitiveType(),
-                          stats.genericGetMin(),
-                          valueMetadata),
-                      convertToNativeJavaType(
-                          columnChunkMetaData.getPrimitiveType(),
-                          stats.genericGetMax(),
-                          valueMetadata),
-                      // NOTE: In case when column contains only nulls Parquet won't be creating
-                      //       stats for it instead returning stubbed (empty) object. In that case
-                      //       we have to equate number of nulls to the value count ourselves
-                      stats.isEmpty() ? columnChunkMetaData.getValueCount() : stats.getNumNulls(),
+                      stats.hasNonNullValue()
+                          ? convertToNativeJavaType(columnChunkMetaData.getPrimitiveType(), stats.genericGetMin(), valueMetadata)
+                          : null,
+                      stats.hasNonNullValue()
+                          ? convertToNativeJavaType(columnChunkMetaData.getPrimitiveType(), stats.genericGetMax(), valueMetadata)
+                          : null,
+                      stats.getNumNulls(),
                       columnChunkMetaData.getValueCount(),
                       columnChunkMetaData.getTotalSize(),
                       columnChunkMetaData.getTotalUncompressedSize(),
