@@ -27,7 +27,6 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.cdc.HoodieCDCExtractor;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
-import org.apache.hudi.common.table.cdc.HoodieCDCUtils;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.IncrementalQueryAnalyzer;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
@@ -445,9 +444,9 @@ public class IncrementalInputSplits implements Serializable {
         .lesserThan(HoodieTableVersion.EIGHT);
     return fileSlices.stream().map(fileSlice -> {
       Option<List<String>> logPaths = Option.ofNullable(fileSlice.getLogFiles()
+          .filter(logFile -> !logFile.isCDC())
           .sorted(HoodieLogFile.getLogFileComparator())
           .map(logFile -> logFile.getPath().toString())
-          .filter(logPath -> !logPath.endsWith(HoodieCDCUtils.CDC_LOGFILE_SUFFIX))
           .collect(Collectors.toList()));
       String basePath = fileSlice.getBaseFile().map(BaseFile::getPath).orElse(null);
       // Pre-v8 log file names can carry the base instant while containing blocks from later

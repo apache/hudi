@@ -26,6 +26,7 @@ import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
 import org.apache.hudi.common.table.log.InstantRange;
@@ -44,6 +45,8 @@ import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.sink.partitioner.profile.WriteProfiles;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
+import org.apache.hudi.source.split.HoodieContinuousSplitBatch;
+import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -493,6 +496,51 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
       assertEquals(expectedNames.stream().sorted().collect(Collectors.toList()),
           splits.get(0).getLogPaths().get().stream().map(path -> new StoragePath(path).getName())
               .sorted().collect(Collectors.toList()));
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testIncrementalSplitsExcludeCdcLogs(HoodieTableType tableType) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.TABLE_TYPE, tableType.name());
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.TEN.versionCode());
+    conf.set(FlinkOptions.CDC_ENABLED, true);
+    metaClient = StreamerUtil.initTableIfNotExists(conf);
+
+    String partition = "par1";
+    String instant = "001";
+    String fileId = "file-1";
+    StoragePath baseFile = new StoragePath(FileCreateUtils.createBaseFile(metaClient, partition, instant, fileId));
+    StoragePath partitionPath = baseFile.getParent();
+    HoodieStorage storage = metaClient.getStorage();
+    new HoodiePartitionMetadata(storage, instant, metaClient.getBasePath(), partitionPath, Option.empty()).trySave(partition);
+    String inlineCdc = "." + fileId + "_" + instant + ".log.1_1-0-1.cdc";
+    String logPrefix = fileId + "_1-0-1_" + instant + "_1";
+    storage.createNewFile(new StoragePath(partitionPath, inlineCdc));
+    storage.createNewFile(new StoragePath(partitionPath, logPrefix + ".cdc.parquet"));
+    List<String> expectedLogs = tableType == HoodieTableType.MERGE_ON_READ
+        ? List.of(logPrefix + ".log.parquet", logPrefix + ".deletes.parquet") : Collections.emptyList();
+    for (String log : expectedLogs) {
+      storage.createNewFile(new StoragePath(partitionPath, log));
+    }
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    metadata.setOperationType(tableType == HoodieTableType.MERGE_ON_READ ? WriteOperationType.COMPACT : WriteOperationType.UPSERT);
+    addFileToCommit(metadata, partition, fileId, baseFile);
+    FileCreateUtils.createCommit(metaClient, metaClient.getCommitMetadataSerDe(), instant, Option.of(metadata));
+    metaClient.reloadActiveTimeline();
+
+    conf.set(FlinkOptions.CDC_ENABLED, false);
+    conf.set(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST);
+    IncrementalInputSplits planner = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE).build();
+    for (HoodieContinuousSplitBatch batch : List.of(planner.batchHoodieSourceSplits(metaClient, false),
+        planner.inputHoodieSourceSplits(metaClient, null, false))) {
+      assertEquals(1, batch.getSplits().size());
+      HoodieSourceSplit split = batch.getSplits().iterator().next();
+      assertEquals(baseFile.getName(), new StoragePath(split.getBasePath().get()).getName());
+      assertEquals(expectedLogs, split.getLogPaths().get().stream()
+          .map(path -> new StoragePath(path).getName()).collect(Collectors.toList()));
     }
   }
 
