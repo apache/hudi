@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-labelledby="t d">
+  <title id="t">How a Variant value is encoded</title>
+  <desc id="d">A JSON object is stored as two binary fields. The metadata field holds a dictionary of the field names. The value field holds the data, with a type tag on every element and field names replaced by dictionary ids.</desc>
+  <style>
+    .viz-root { --surface:#ffffff; --ink:#191919; --ink2:#666666; --line:#c2c2c2;
+      --blue:#257de0; --orange:#f47230; --aqua:#00b894; }
+    .bg { fill: var(--surface); }
+    .h { font: 600 16px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .lbl { font: 600 13px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .sub { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink2); }
+    .code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--ink); }
+    .box { fill: none; stroke: var(--line); stroke-width: 1.5; }
+    .meta { fill: var(--aqua); fill-opacity: .12; stroke: var(--aqua); stroke-width: 2; }
+    .val { fill: var(--blue); fill-opacity: .10; stroke: var(--blue); stroke-width: 2; }
+    .cell { fill: var(--surface); stroke: var(--line); stroke-width: 1; }
+    .arrow { stroke: var(--ink2); stroke-width: 2; fill: none; marker-end: url(#ah); }
+    .ah { fill: var(--ink2); }
+  </style>
+  <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="ah" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <g class="viz-root">
+    <rect class="bg" width="960" height="360" rx="8"/>
+
+    <!-- input JSON -->
+    <text class="h" x="32" y="40">A JSON document</text>
+    <rect class="box" x="32" y="56" width="300" height="140" rx="6"/>
+    <text class="code" x="48" y="86">{</text>
+    <text class="code" x="64" y="108">"user_id": 42,</text>
+    <text class="code" x="64" y="130">"event": "click",</text>
+    <text class="code" x="64" y="152">"tags": ["a", "b"]</text>
+    <text class="code" x="48" y="174">}</text>
+    <text class="sub" x="32" y="222">parse_json(...) turns it into one</text>
+    <text class="sub" x="32" y="240">VARIANT value with two binary parts.</text>
+
+    <path class="arrow" d="M340,126 L400,126"/>
+
+    <!-- metadata -->
+    <text class="h" x="412" y="40">metadata</text>
+    <text class="sub" x="490" y="40">field-name dictionary</text>
+    <rect class="meta" x="412" y="56" width="516" height="80" rx="6"/>
+    <rect class="cell" x="428" y="76" width="150" height="40" rx="4"/>
+    <text class="code" x="440" y="101">0 = "event"</text>
+    <rect class="cell" x="590" y="76" width="150" height="40" rx="4"/>
+    <text class="code" x="602" y="101">1 = "tags"</text>
+    <rect class="cell" x="752" y="76" width="160" height="40" rx="4"/>
+    <text class="code" x="764" y="101">2 = "user_id"</text>
+
+    <!-- value -->
+    <text class="h" x="412" y="176">value</text>
+    <text class="sub" x="462" y="176">type-tagged data, keys as dictionary ids</text>
+    <rect class="val" x="412" y="192" width="516" height="120" rx="6"/>
+    <text class="lbl" x="428" y="216">object, 3 fields</text>
+    <rect class="cell" x="428" y="228" width="150" height="64" rx="4"/>
+    <text class="code" x="440" y="254">id 2: int8</text>
+    <text class="code" x="440" y="276">42</text>
+    <rect class="cell" x="590" y="228" width="150" height="64" rx="4"/>
+    <text class="code" x="602" y="254">id 0: string</text>
+    <text class="code" x="602" y="276">"click"</text>
+    <rect class="cell" x="752" y="228" width="160" height="64" rx="4"/>
+    <text class="code" x="764" y="254">id 1: array</text>
+    <text class="code" x="764" y="276">["a", "b"]</text>
+
+    <text class="sub" x="32" y="340">Every row carries its own metadata and value, so rows can have different fields and types without a schema change.</text>
+  </g>
+</svg>
