@@ -115,7 +115,7 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
           sparkAdapter.createVortexFileReader(false, sqlConf, options, configs).getOrElse(null));
     } else {
       baseFileReaderBroadcast = jsc.broadcast(
-          sparkAdapter.createParquetFileReader(false, sqlConf, options, configs));
+          sparkAdapter.createParquetFileReader(returningBatch, sqlConf, options, configs));
     }
     // Broadcast: TableConfig.
     HoodieTableConfig tableConfig = metaClient.getTableConfig();
