@@ -1,3 +1,18 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 name: Comet Spark Tests (experiment)
 
 # Throwaway lane: runs Hudi's Spark 3.5 / Scala 2.12 test suites with Apache DataFusion Comet as the
@@ -11,7 +26,10 @@ name: Comet Spark Tests (experiment)
 #   * -Dsurefire.rerunFailingTestsCount=0 so a flaky-under-Comet test shows up as a failure,
 #   * -Dsurefire.reuseForks=false so a native crash (see COMET_ARGS) costs one test class, not the module,
 #   * tables are written at table version 8 (see HUDI_WRITE_TABLE_VERSION) so the native scan engages,
-#   * no coverage upload; surefire reports are uploaded instead when a job fails.
+#   * no coverage upload; surefire reports are uploaded instead when a job fails,
+#   * every test job runs twice (matrix.lane): `comet` with the flags above, and `baseline` with the
+#     same JDK, table version pin, retry and fork settings but without Comet, so the failures that
+#     only the `comet` lane has are the ones Comet or the native scan cause.
 # build-comet compiles Comet (pinned commit plus the Hudi overlay) once with a portable x86-64-v3
 # native library and hands the installed Maven artifacts to the test jobs through a workflow artifact.
 
@@ -30,9 +48,12 @@ env:
   # artifact, disables surefire retries, and forks one JVM per test class: Comet's native scan of
   # plain parquet on a MiniDFSCluster (hdfs://) segfaults in libhdfs, and with a shared fork that
   # crash would erase every test after it in the module. Passed to every install and test command.
-  COMET_ARGS: -Dcomet.hudi.build -Dcomet.hudi.tests -Ddatafusion.comet.version=1.2.0-hudi-261207.2 -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
+  # Test settings both lanes share; LANE_ARGS (set per job) is COMET_ARGS on the comet lane and
+  # BASELINE_ARGS on the baseline lane.
+  BASELINE_ARGS: -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
+  COMET_ARGS: -Dcomet.hudi.build -Dcomet.hudi.tests -Ddatafusion.comet.version=1.2.0-hudi-261208 -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
   # Keep in sync with COMET_VERSION in packaging/hudi-spark-native-bundle/comet/COMET_PIN.
-  COMET_VERSION: 1.2.0-hudi-261207.2
+  COMET_VERSION: 1.2.0-hudi-261208
   # Table version the tests write. HoodieTableVersion.current() is 10 on this branch while the native
   # Hudi scan (hudi-spark-comet's provider) accepts only 6, 8 and 9, so without this every table a
   # test writes is declined and the hudi-rs path is never exercised. It is applied through Hudi's
@@ -130,8 +151,19 @@ jobs:
     needs: build-comet
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [comet, baseline]
     steps:
       - uses: actions/checkout@v5
+      - name: Select the lane
+        run: |
+          if [ "${{ matrix.lane }}" = comet ]; then
+            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+          else
+            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -140,6 +172,7 @@ jobs:
           architecture: x64
           cache: maven
       - name: Install the Comet Maven artifacts
+        if: matrix.lane == 'comet'
         uses: actions/download-artifact@v4
         with:
           name: comet-m2
@@ -152,27 +185,27 @@ jobs:
           echo "HUDI_CONF_DIR=$RUNNER_TEMP/hudi-conf" >> "$GITHUB_ENV"
       - name: Build Project
         run:
-          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -DskipTests=true -Phudi-platform-service $MVN_ARGS $COMET_ARGS -am -pl hudi-client/hudi-spark-client,hudi-cli
+          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -DskipTests=true -Phudi-platform-service $MVN_ARGS $LANE_ARGS -am -pl hudi-client/hudi-spark-client,hudi-cli
       - name: UT - hudi-client/hudi-spark-client
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-client/hudi-spark-client $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-client/hudi-spark-client $MVN_ARGS $LANE_ARGS
       - name: FT - hudi-client/hudi-spark-client
         if: always()
         run:
-          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-client/hudi-spark-client $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-client/hudi-spark-client $MVN_ARGS $LANE_ARGS
       - name: UT - hudi-cli
         if: always()
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-cli $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-cli $MVN_ARGS $LANE_ARGS
       - name: FT - hudi-cli
         if: always()
         run:
-          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-cli $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -pl hudi-cli $MVN_ARGS $LANE_ARGS
       - name: Upload surefire reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-spark-client-and-cli
+          name: surefire-reports-spark-client-and-cli-${{ matrix.lane }}
           path: '**/target/surefire-reports/**'
           retention-days: 7
 
@@ -180,8 +213,19 @@ jobs:
     needs: build-comet
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [comet, baseline]
     steps:
       - uses: actions/checkout@v5
+      - name: Select the lane
+        run: |
+          if [ "${{ matrix.lane }}" = comet ]; then
+            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+          else
+            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -190,6 +234,7 @@ jobs:
           architecture: x64
           cache: maven
       - name: Install the Comet Maven artifacts
+        if: matrix.lane == 'comet'
         uses: actions/download-artifact@v4
         with:
           name: comet-m2
@@ -202,23 +247,23 @@ jobs:
           echo "HUDI_CONF_DIR=$RUNNER_TEMP/hudi-conf" >> "$GITHUB_ENV"
       - name: Build Project
         run:
-          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -DskipTests=true -Phudi-platform-service -Pthrift-gen-source $MVN_ARGS $COMET_ARGS -am -pl hudi-utilities
+          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -DskipTests=true -Phudi-platform-service -Pthrift-gen-source $MVN_ARGS $LANE_ARGS -am -pl hudi-utilities
       - name: UT - hudi-utilities (TestHoodie*)
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -Dtest="TestHoodie*" -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-utilities $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -Dtest="TestHoodie*" -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-utilities $MVN_ARGS $LANE_ARGS
       - name: UT - hudi-utilities (others)
         if: always()
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -Dtest='!TestHoodie*' -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-utilities $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -Dtest='!TestHoodie*' -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-utilities $MVN_ARGS $LANE_ARGS
       - name: FT - hudi-utilities
         if: always()
         run:
-          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-utilities $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -D"$FLINK_PROFILE" -fae -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-utilities $MVN_ARGS $LANE_ARGS
       - name: Upload surefire reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-utilities
+          name: surefire-reports-utilities-${{ matrix.lane }}
           path: '**/target/surefire-reports/**'
           retention-days: 7
 
@@ -226,8 +271,19 @@ jobs:
     needs: build-comet
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [comet, baseline]
     steps:
       - uses: actions/checkout@v5
+      - name: Select the lane
+        run: |
+          if [ "${{ matrix.lane }}" = comet ]; then
+            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+          else
+            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -236,6 +292,7 @@ jobs:
           architecture: x64
           cache: maven
       - name: Install the Comet Maven artifacts
+        if: matrix.lane == 'comet'
         uses: actions/download-artifact@v4
         with:
           name: comet-m2
@@ -248,15 +305,15 @@ jobs:
           echo "HUDI_CONF_DIR=$RUNNER_TEMP/hudi-conf" >> "$GITHUB_ENV"
       - name: Build Project
         run:
-          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $COMET_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
+          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $LANE_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
       - name: Java UT 1 - Common & Spark
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests $JAVA_UT_FILTER1 -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests $JAVA_UT_FILTER1 -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Upload surefire reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-spark-java-tests-part1
+          name: surefire-reports-spark-java-tests-part1-${{ matrix.lane }}
           path: '**/target/surefire-reports/**'
           retention-days: 7
 
@@ -264,8 +321,19 @@ jobs:
     needs: build-comet
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [comet, baseline]
     steps:
       - uses: actions/checkout@v5
+      - name: Select the lane
+        run: |
+          if [ "${{ matrix.lane }}" = comet ]; then
+            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+          else
+            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -274,6 +342,7 @@ jobs:
           architecture: x64
           cache: maven
       - name: Install the Comet Maven artifacts
+        if: matrix.lane == 'comet'
         uses: actions/download-artifact@v4
         with:
           name: comet-m2
@@ -286,23 +355,23 @@ jobs:
           echo "HUDI_CONF_DIR=$RUNNER_TEMP/hudi-conf" >> "$GITHUB_ENV"
       - name: Build Project
         run:
-          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $COMET_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
+          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $LANE_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
       - name: Quickstart Test
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-examples/hudi-examples-spark $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl hudi-examples/hudi-examples-spark $MVN_ARGS $LANE_ARGS
       - name: Java UT 2 - Common & Spark
         if: always()
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests $JAVA_UT_FILTER2 -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests $JAVA_UT_FILTER2 -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Java FTA - Spark
         if: always()
         run:
-          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Upload surefire reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-spark-java-tests-part2
+          name: surefire-reports-spark-java-tests-part2-${{ matrix.lane }}
           path: '**/target/surefire-reports/**'
           retention-days: 7
 
@@ -310,8 +379,19 @@ jobs:
     needs: build-comet
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [comet, baseline]
     steps:
       - uses: actions/checkout@v5
+      - name: Select the lane
+        run: |
+          if [ "${{ matrix.lane }}" = comet ]; then
+            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+          else
+            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -320,6 +400,7 @@ jobs:
           architecture: x64
           cache: maven
       - name: Install the Comet Maven artifacts
+        if: matrix.lane == 'comet'
         uses: actions/download-artifact@v4
         with:
           name: comet-m2
@@ -332,19 +413,19 @@ jobs:
           echo "HUDI_CONF_DIR=$RUNNER_TEMP/hudi-conf" >> "$GITHUB_ENV"
       - name: Build Project
         run:
-          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $COMET_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
+          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $LANE_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
       - name: Java FTB - Spark
         run:
-          mvn test -Pfunctional-tests-b -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests-b -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Java FTC - Spark
         if: always()
         run:
-          mvn test -Pfunctional-tests-c -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests-c -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Upload surefire reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-spark-java-tests-part3
+          name: surefire-reports-spark-java-tests-part3-${{ matrix.lane }}
           path: '**/target/surefire-reports/**'
           retention-days: 7
 
@@ -352,8 +433,19 @@ jobs:
     needs: build-comet
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [comet, baseline]
     steps:
       - uses: actions/checkout@v5
+      - name: Select the lane
+        run: |
+          if [ "${{ matrix.lane }}" = comet ]; then
+            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+          else
+            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -362,6 +454,7 @@ jobs:
           architecture: x64
           cache: maven
       - name: Install the Comet Maven artifacts
+        if: matrix.lane == 'comet'
         uses: actions/download-artifact@v4
         with:
           name: comet-m2
@@ -374,19 +467,19 @@ jobs:
           echo "HUDI_CONF_DIR=$RUNNER_TEMP/hudi-conf" >> "$GITHUB_ENV"
       - name: Build Project
         run:
-          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $COMET_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
+          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $LANE_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
       - name: Scala UT - DML
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_DML_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_DML_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Scala FT - DML
         if: always()
         run:
-          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_DML_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_DML_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Upload surefire reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-spark-scala-dml-tests
+          name: surefire-reports-spark-scala-dml-tests-${{ matrix.lane }}
           path: '**/target/surefire-reports/**'
           retention-days: 7
 
@@ -394,8 +487,19 @@ jobs:
     needs: build-comet
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [comet, baseline]
     steps:
       - uses: actions/checkout@v5
+      - name: Select the lane
+        run: |
+          if [ "${{ matrix.lane }}" = comet ]; then
+            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+          else
+            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -404,6 +508,7 @@ jobs:
           architecture: x64
           cache: maven
       - name: Install the Comet Maven artifacts
+        if: matrix.lane == 'comet'
         uses: actions/download-artifact@v4
         with:
           name: comet-m2
@@ -416,18 +521,18 @@ jobs:
           echo "HUDI_CONF_DIR=$RUNNER_TEMP/hudi-conf" >> "$GITHUB_ENV"
       - name: Build Project
         run:
-          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $COMET_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
+          mvn clean install -T 2 -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -DskipTests=true $MVN_ARGS $LANE_ARGS -am -pl "hudi-examples/hudi-examples-spark,$SPARK_COMMON_MODULES,$SPARK_MODULES"
       - name: Scala UT - Others
         run:
-          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_OTHERS_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Punit-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_OTHERS_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Scala FT - Others
         if: always()
         run:
-          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_OTHERS_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $COMET_ARGS
+          mvn test -Pfunctional-tests -Pjava17 -D"$SCALA_PROFILE" -D"$SPARK_PROFILE" -fae -Dtest=skipJavaTests $SCALA_TEST_OTHERS_FILTER -Dsurefire.failIfNoSpecifiedTests=false -pl "$SPARK_COMMON_MODULES,$SPARK_MODULES" $MVN_ARGS $LANE_ARGS
       - name: Upload surefire reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-spark-scala-other-tests
+          name: surefire-reports-spark-scala-other-tests-${{ matrix.lane }}
           path: '**/target/surefire-reports/**'
           retention-days: 7
