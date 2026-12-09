@@ -160,10 +160,13 @@ jobs:
       - name: Select the lane
         run: |
           if [ "${{ matrix.lane }}" = comet ]; then
-            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$COMET_ARGS"
+            case "$LANE_ARGS" in *-Dcomet.hudi.tests*) ;; *) echo "comet lane without -Dcomet.hudi.tests" >&2; exit 1 ;; esac
           else
-            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$BASELINE_ARGS"
           fi
+          echo "lane ${{ matrix.lane }}: $LANE_ARGS"
+          echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -222,10 +225,13 @@ jobs:
       - name: Select the lane
         run: |
           if [ "${{ matrix.lane }}" = comet ]; then
-            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$COMET_ARGS"
+            case "$LANE_ARGS" in *-Dcomet.hudi.tests*) ;; *) echo "comet lane without -Dcomet.hudi.tests" >&2; exit 1 ;; esac
           else
-            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$BASELINE_ARGS"
           fi
+          echo "lane ${{ matrix.lane }}: $LANE_ARGS"
+          echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -280,10 +286,13 @@ jobs:
       - name: Select the lane
         run: |
           if [ "${{ matrix.lane }}" = comet ]; then
-            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$COMET_ARGS"
+            case "$LANE_ARGS" in *-Dcomet.hudi.tests*) ;; *) echo "comet lane without -Dcomet.hudi.tests" >&2; exit 1 ;; esac
           else
-            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$BASELINE_ARGS"
           fi
+          echo "lane ${{ matrix.lane }}: $LANE_ARGS"
+          echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -330,10 +339,13 @@ jobs:
       - name: Select the lane
         run: |
           if [ "${{ matrix.lane }}" = comet ]; then
-            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$COMET_ARGS"
+            case "$LANE_ARGS" in *-Dcomet.hudi.tests*) ;; *) echo "comet lane without -Dcomet.hudi.tests" >&2; exit 1 ;; esac
           else
-            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$BASELINE_ARGS"
           fi
+          echo "lane ${{ matrix.lane }}: $LANE_ARGS"
+          echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -388,10 +400,13 @@ jobs:
       - name: Select the lane
         run: |
           if [ "${{ matrix.lane }}" = comet ]; then
-            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$COMET_ARGS"
+            case "$LANE_ARGS" in *-Dcomet.hudi.tests*) ;; *) echo "comet lane without -Dcomet.hudi.tests" >&2; exit 1 ;; esac
           else
-            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$BASELINE_ARGS"
           fi
+          echo "lane ${{ matrix.lane }}: $LANE_ARGS"
+          echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -442,10 +457,13 @@ jobs:
       - name: Select the lane
         run: |
           if [ "${{ matrix.lane }}" = comet ]; then
-            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$COMET_ARGS"
+            case "$LANE_ARGS" in *-Dcomet.hudi.tests*) ;; *) echo "comet lane without -Dcomet.hudi.tests" >&2; exit 1 ;; esac
           else
-            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$BASELINE_ARGS"
           fi
+          echo "lane ${{ matrix.lane }}: $LANE_ARGS"
+          echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -496,10 +514,13 @@ jobs:
       - name: Select the lane
         run: |
           if [ "${{ matrix.lane }}" = comet ]; then
-            echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$COMET_ARGS"
+            case "$LANE_ARGS" in *-Dcomet.hudi.tests*) ;; *) echo "comet lane without -Dcomet.hudi.tests" >&2; exit 1 ;; esac
           else
-            echo "LANE_ARGS=$BASELINE_ARGS" >> "$GITHUB_ENV"
+            LANE_ARGS="$BASELINE_ARGS"
           fi
+          echo "lane ${{ matrix.lane }}: $LANE_ARGS"
+          echo "LANE_ARGS=$LANE_ARGS" >> "$GITHUB_ENV"
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
