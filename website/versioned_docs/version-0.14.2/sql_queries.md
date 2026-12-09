@@ -2,7 +2,7 @@
 title: SQL Queries
 summary: "In this page, we go over querying Hudi tables using SQL"
 toc: true
-last_modified_at: 2026-06-08T16:38:53+08:00
+last_modified_at: 2026-12-08T17:12:15
 ---
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
@@ -22,7 +22,7 @@ Using session properties, you can specify various options around data skipping a
 -- You can turn on any relevant options for data skipping and indexing. 
 -- for e.g. the following turns on data skipping based on column stats
 SET hoodie.enable.data.skipping=true;
-SET hoodie.metadata.column.stats.enable=true;
+SET hoodie.metadata.index.column.stats.enable=true;
 SET hoodie.metadata.enable=true;
 SELECT * FROM hudi_table
 WHERE price > 1.0 and price < 10.0
