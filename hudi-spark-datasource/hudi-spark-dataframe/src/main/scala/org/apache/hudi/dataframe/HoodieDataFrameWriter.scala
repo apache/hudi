@@ -41,8 +41,7 @@ import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplica
 import org.apache.hudi.index.{HoodieIndex, PartitionedRecordIndexFileGroupLookupFunction, SparkHoodieIndexFactory}
 import org.apache.hudi.io.HoodieKeyLocationFetchHandle
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
-import org.apache.hudi.keygen.constant.{KeyGeneratorOptions, KeyGeneratorType}
-import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
+import org.apache.hudi.keygen.constant.KeyGeneratorType
 import org.apache.hudi.metadata.{BucketizedMetadataTableFileGroupIndexParser, HoodieIndexVersion, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metrics.RecordIndexLookupMetrics
 import org.apache.hudi.storage.StoragePath
@@ -61,7 +60,6 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{coalesce, col, hash, input_file_name, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
-import org.apache.spark.sql.hudi.command.SqlKeyGenerator
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
 
@@ -604,18 +602,9 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
                                     writeConfig: HoodieWriteConfig,
                                     metaClient: HoodieTableMetaClient): Boolean = {
     val props = keyGeneratorProps(writeConfig, metaClient)
-    val configuredClass = HoodieSparkKeyGeneratorFactory.getKeyGeneratorClassName(props)
-    val keyGeneratorClass = if (configuredClass == classOf[SqlKeyGenerator].getName) {
-      props.getString(SqlKeyGenerator.ORIGINAL_KEYGEN_CLASS_NAME, null)
-    } else {
-      configuredClass
-    }
-    val userProvided = keyGeneratorClass != null &&
-      KeyGeneratorType.fromClassName(keyGeneratorClass) == KeyGeneratorType.USER_PROVIDED
-    val keyFields = (props.getString(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key, "").split(",") ++
-      props.getString(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key, "").split(",").map(_.split(":")(0)))
-      .map(_.trim).filter(_.nonEmpty)
-    (userProvided && avroRecordsWithoutThisPath(spec, writeConfig)) || !keyFields.forall(resolves(input, _))
+    val userProvided = HoodieKeyGeneratorExpression.keyGeneratorType(props) == KeyGeneratorType.USER_PROVIDED
+    (userProvided && avroRecordsWithoutThisPath(spec, writeConfig)) ||
+      !HoodieKeyGeneratorExpression.keyFields(props).forall(resolves(input, _))
   }
 
   /**
@@ -689,8 +678,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val isDelete = spec.operation == WriteOperationType.DELETE
     val metaColumns = HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.toSet
     val carriesMetaColumns = spec.keysFromMetaColumns || spec.locationFromMetaColumns
-    // The keys are generated from every column of the input; the data files leave out the
-    // partition columns the write drops.
+    // The data files leave out the partition columns the write drops, which the keys may still read.
     val leftOut = (if (carriesMetaColumns) metaColumns else Set.empty[String]) ++ droppedPartitionColumns(spec)
     val dataFields = if (isDelete) {
       Array.empty[StructField]

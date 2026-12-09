@@ -20,12 +20,14 @@ package org.apache.hudi.dataframe
 import org.apache.hudi.{AvroConversionUtils, HoodieSchemaConversionUtils, SparkAdapterSupport}
 import org.apache.hudi.common.config.TypedProperties
 import org.apache.hudi.keygen.{KeyGenUtils, SparkKeyGeneratorInterface}
+import org.apache.hudi.keygen.constant.{KeyGeneratorOptions, KeyGeneratorType}
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
 
 import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Expression, GenericInternalRow, Nondeterministic}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.hudi.command.SqlKeyGenerator
 import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -107,15 +109,77 @@ object HoodieKeyGeneratorExpression extends SparkAdapterSupport {
     StructField(RECORD_KEY_FIELD, StringType, nullable = false),
     StructField(PARTITION_PATH_FIELD, StringType, nullable = false)))
 
-  /** The key generator column over all columns of `input`. */
+  /**
+   * The built-in key generators that read no input beyond the record key and partition path
+   * fields the configuration names.
+   */
+  private val CONFIGURED_FIELDS_ONLY: Set[KeyGeneratorType] = {
+    import KeyGeneratorType._
+    Set(SIMPLE, SIMPLE_AVRO, COMPLEX, COMPLEX_AVRO, TIMESTAMP, TIMESTAMP_AVRO, CUSTOM, CUSTOM_AVRO,
+      NON_PARTITION, NON_PARTITION_AVRO, GLOBAL_DELETE, GLOBAL_DELETE_AVRO)
+  }
+
+  /**
+   * The key generator column over the columns of `input` the key generator reads: for a key
+   * generator in [[CONFIGURED_FIELDS_ONLY]] that reads rows, the top-level columns of its record
+   * key and partition path fields, so a plan that only needs the keys reads only those; every
+   * column otherwise.
+   */
   def column(input: DataFrame,
              keyGenProps: TypedProperties,
              instantTime: String,
              autoGenerateRecordKeys: Boolean,
              avroKeys: Boolean): Column = {
-    val children = input.schema.fieldNames.toSeq.map(name =>
-      sparkAdapter.getExpressionFromColumn(input.col("`" + name.replace("`", "``") + "`")))
+    val fields = (if (avroKeys) None else configuredInputs(input.schema, keyGenProps))
+      .getOrElse(input.schema.fields.toSeq)
+    val children = fields.map(field =>
+      sparkAdapter.getExpressionFromColumn(input.col("`" + field.name.replace("`", "``") + "`")))
     sparkAdapter.createColumnFromExpression(
-      HoodieKeyGeneratorExpression(children, input.schema, keyGenProps, instantTime, autoGenerateRecordKeys, avroKeys))
+      HoodieKeyGeneratorExpression(children, StructType(fields), keyGenProps, instantTime, autoGenerateRecordKeys, avroKeys))
+  }
+
+  /** The type of the key generator `props` configure, or of the one a SqlKeyGenerator wraps. */
+  def keyGeneratorType(props: TypedProperties): KeyGeneratorType = {
+    if (configuresSqlKeyGenerator(props)) {
+      // A SqlKeyGenerator that wraps no key generator computes the keys with ComplexKeyGenerator.
+      Option(props.getString(SqlKeyGenerator.ORIGINAL_KEYGEN_CLASS_NAME, null))
+        .map(KeyGeneratorType.fromClassName).getOrElse(KeyGeneratorType.COMPLEX)
+    } else {
+      KeyGeneratorType.fromClassName(HoodieSparkKeyGeneratorFactory.getKeyGeneratorClassName(props))
+    }
+  }
+
+  /** The record key and partition path fields `props` name, the latter without a CustomKeyGenerator partition type. */
+  def keyFields(props: TypedProperties): Seq[String] =
+    (props.getString(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key, "").split(",") ++
+      props.getString(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key, "").split(",").map(_.split(":")(0)))
+      .map(_.trim).filter(_.nonEmpty).toSeq
+
+  private def configuresSqlKeyGenerator(props: TypedProperties): Boolean =
+    HoodieSparkKeyGeneratorFactory.getKeyGeneratorClassName(props) == classOf[SqlKeyGenerator].getName
+
+  /**
+   * The fields of `schema` a key generator in [[CONFIGURED_FIELDS_ONLY]] reads, in the order of
+   * `schema`: the top-level column of each key field, and for a SqlKeyGenerator also the columns
+   * of its partition schema, which it reads timestamps from. None when the key generator is not
+   * one of those or a key field is not under a column of `schema`.
+   */
+  private def configuredInputs(schema: StructType, props: TypedProperties): Option[Seq[StructField]] = {
+    if (!CONFIGURED_FIELDS_ONLY.contains(keyGeneratorType(props))) {
+      None
+    } else {
+      val keyColumns = keyFields(props).map(_.split("\\.")(0)).toSet
+      val sqlPartitionColumns = if (configuresSqlKeyGenerator(props)) {
+        Option(props.getString(SqlKeyGenerator.PARTITION_SCHEMA, null)).filter(_.nonEmpty)
+          .map(ddl => StructType.fromDDL(ddl).fieldNames.toSet).getOrElse(Set.empty[String])
+      } else {
+        Set.empty[String]
+      }
+      if (keyColumns.forall(schema.fieldNames.contains)) {
+        Some(schema.fields.toSeq.filter(field => keyColumns.contains(field.name) || sqlPartitionColumns.contains(field.name)))
+      } else {
+        None
+      }
+    }
   }
 }

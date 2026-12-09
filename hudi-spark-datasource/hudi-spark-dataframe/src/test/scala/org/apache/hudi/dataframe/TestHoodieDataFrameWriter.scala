@@ -18,13 +18,22 @@
 package org.apache.hudi.dataframe
 
 import org.apache.hudi.{DataSourceWriteOptions, HoodieDataFrameWritePath}
+import org.apache.hudi.common.config.TypedProperties
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.storage.StoragePath
 
-import org.apache.spark.sql.{functions, Row, SaveMode, SparkSession}
+import org.apache.avro.generic.GenericRecord
+import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession, Strategy}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.planning.PhysicalOperation
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
 
@@ -1361,4 +1370,170 @@ class TestHoodieDataFrameWriter {
     Assertions.assertEquals((1L, "x1", "a1"), result("a1"))
     Assertions.assertEquals(1, completedCommits(path))
   }
+
+  /**
+   * Records the columns each planned scan of a Parquet source under `sourceDir` reads, the way
+   * the file source strategy derives them from the projections and filters over the scan.
+   */
+  private class SourceScanRecorder(sourceDir: String) extends Strategy {
+    val readColumns = new java.util.concurrent.ConcurrentLinkedQueue[Set[String]]()
+
+    override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
+      plan match {
+        case PhysicalOperation(projects, filters, relation: LogicalRelation) => relation.relation match {
+          case fs: HadoopFsRelation if fs.location.rootPaths.exists(_.toString.contains(sourceDir)) =>
+            readColumns.add((projects ++ filters).flatMap(_.references.map(_.name)).toSet)
+          case _ =>
+        }
+        case _ =>
+      }
+      Nil
+    }
+  }
+
+  private def writeFrame(df: DataFrame, path: String, options: Map[String, String]): Unit = {
+    val expectedWrites = HoodieDataFrameWriter.writeCount.get() +
+      (if (options(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key).toBoolean) 1 else 0)
+    df.write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(),
+      "the write did not take the expected write path")
+  }
+
+  @Test
+  def testKeyOnlyPassOfARecordIndexReadsOnlyTheKeyColumnsOfTheInput(): Unit = {
+    val path = tempDir.resolve("test_table_key_columns").toString
+    val extraColumns = (0 until 21).map(i => f"c$i%02d")
+    val wideSchema = StructType(schema.fields ++ extraColumns.map(StructField(_, StringType, nullable = false)))
+    def wideSource(name: String, rows: Seq[(String, String, Long, String)]): DataFrame = {
+      val sourcePath = tempDir.resolve(s"key_columns_source_$name").toString
+      spark.createDataFrame(rows.map(r => Row((Seq(r._1, r._2, r._3, r._4) ++ extraColumns.map(_ + "_" + r._1)): _*)).asJava,
+        wideSchema).write.parquet(sourcePath)
+      spark.read.parquet(sourcePath)
+    }
+    val rliOpts = Map(
+      "hoodie.metadata.record.index.enable" -> "true",
+      "hoodie.index.type" -> "RECORD_INDEX")
+    writeFrame(wideSource("insert", Seq(("w1", "p1", 1L, "a1"), ("w2", "p1", 1L, "a2"), ("w3", "p2", 1L, "a3"))),
+      path, writeOptions("insert", rliOpts))
+
+    val recorder = new SourceScanRecorder("key_columns_source_upsert")
+    spark.experimental.extraStrategies = Seq(recorder)
+    try {
+      writeFrame(wideSource("upsert", Seq(("w2", "p1", 5L, "a2-updated"), ("w4", "p2", 2L, "a4"))),
+        path, writeOptions("upsert", rliOpts))
+    } finally {
+      spark.experimental.extraStrategies = Nil
+    }
+
+    val scans = recorder.readColumns.asScala.toSet
+    // The record index lookup reads the keys, the partition path the key generator also derives,
+    // and the ordering field the upfront combine ranks by; the write reads every column.
+    Assertions.assertTrue(scans.contains(Set("key", "partition", "ts")), s"scans of the input: $scans")
+    Assertions.assertTrue(scans.contains(wideSchema.fieldNames.toSet), s"scans of the input: $scans")
+    val result = readAsMap(path)
+    Assertions.assertEquals(Map(
+      "w1" -> (1L, "a1", "w1"), "w2" -> (5L, "a2-updated", "w2"), "w3" -> (1L, "a3", "w3"), "w4" -> (2L, "a4", "w4")), result)
+  }
+
+  @Test
+  def testKeyGeneratorsReadingNestedAndSelectedColumnsWriteWhatTheOtherWritePathDoes(): Unit = {
+    val nestedSchema = StructType(schema.fields ++ Seq(
+      StructField("nested", StructType(Seq(
+        StructField("id", StringType, nullable = false),
+        StructField("region", StringType, nullable = false))), nullable = false),
+      StructField("e1", StringType, nullable = false),
+      StructField("e2", StringType, nullable = false)))
+    def rows(values: (String, String, Long, String, String, String)*): Seq[Row] =
+      values.map(v => Row(v._1, v._2, v._3, v._4, Row(v._5, v._6), "x", "y"))
+    val first = rows(("k1", "p1", 1L, "v1", "n1", "east"), ("k2", "p1", 1L, "v2", "n2", "west"), ("k3", "p2", 1L, "v3", "n3", "east"))
+    val second = rows(("k2", "p1", 5L, "v2-updated", "n2", "west"), ("k4", "p2", 2L, "v4", "n4", "west"))
+    val rliOpts = Map(
+      "hoodie.metadata.record.index.enable" -> "true",
+      "hoodie.index.type" -> "RECORD_INDEX")
+    val updated = Seq(("k1", "v1"), ("k2", "v2-updated"), ("k3", "v3"), ("k4", "v4"))
+    // (name, write options, record key and partition path of k1 to k4)
+    val cases: Seq[(String, Map[String, String], Seq[(String, String)])] = Seq(
+      ("nested", rliOpts ++ Map(
+        DataSourceWriteOptions.RECORDKEY_FIELD.key -> "nested.id",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "nested.region"),
+        Seq(("n1", "east"), ("n2", "west"), ("n3", "east"), ("n4", "west"))),
+      ("custom", rliOpts ++ Map(
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.CustomKeyGenerator",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "nested.region:simple,partition:simple"),
+        Seq(("k1", "east/p1"), ("k2", "west/p1"), ("k3", "east/p2"), ("k4", "west/p2"))),
+      ("timestamp", rliOpts ++ Map(
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+        DataSourceWriteOptions.RECORDKEY_FIELD.key -> "nested.id",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "ts",
+        "hoodie.keygen.timebased.timestamp.type" -> "UNIX_TIMESTAMP",
+        "hoodie.keygen.timebased.output.dateformat" -> "yyyyMMdd",
+        "hoodie.keygen.timebased.timezone" -> "UTC"),
+        Seq(("n1", "19700101"), ("n2", "19700101"), ("n3", "19700101"), ("n4", "19700101"))),
+      ("complex", rliOpts ++ Map(
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.ComplexKeyGenerator",
+        DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key,nested.id",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition,nested.region"),
+        Seq(("key:k1,nested.id:n1", "p1/east"), ("key:k2,nested.id:n2", "p1/west"),
+          ("key:k3,nested.id:n3", "p2/east"), ("key:k4,nested.id:n4", "p2/west"))),
+      // A key generator of the user's reads a column the configuration does not name.
+      ("user", rliOpts + (DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> classOf[KeyWithColumnE1KeyGenerator].getName),
+        Seq(("k1@x", "p1"), ("k2@x", "p1"), ("k3@x", "p2"), ("k4@x", "p2"))))
+
+    cases.foreach { case (name, opts, expectedKeys) =>
+      val tables = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_key_inputs_${name}_$enabled").toString
+        Seq("insert" -> first, "upsert" -> second).zipWithIndex.foreach { case ((operation, batch), i) =>
+          val sourcePath = tempDir.resolve(s"key_inputs_source_${name}_${enabled}_$i").toString
+          spark.createDataFrame(batch.asJava, nestedSchema).write.parquet(sourcePath)
+          writeFrame(spark.read.parquet(sourcePath), path,
+            writeOptions(operation, opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+        }
+        // A partition column reads back from the partition path, which for `ts` is a formatted date.
+        spark.read.format("hudi").load(path).select("_hoodie_record_key", "_hoodie_partition_path", "key", "value")
+          .collect().map(r => (r.getString(0), r.getString(1), r.getString(2), r.getString(3))).sortBy(_._3).toSeq
+      }
+      val expected = expectedKeys.zip(updated).map { case ((recordKey, partitionPath), (key, value)) =>
+        (recordKey, partitionPath, key, value)
+      }
+      Assertions.assertEquals(expected, tables.head, s"key generator case $name")
+      Assertions.assertEquals(tables(1), tables.head, s"key generator case $name")
+    }
+  }
+
+  @Test
+  def testAutoGeneratedKeysWithANestedPartitionFieldWriteWhatTheOtherWritePathDoes(): Unit = {
+    val nestedSchema = StructType(schema.fields :+
+      StructField("nested", StructType(Seq(StructField("region", StringType, nullable = false))), nullable = false))
+    val batches = Seq(
+      Seq(Row("k1", "p1", 1L, "v1", Row("east")), Row("k2", "p1", 1L, "v2", Row("west"))),
+      Seq(Row("k2", "p1", 5L, "v2-again", Row("west")), Row("k3", "p2", 2L, "v3", Row("east"))))
+    val tables = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_auto_keys_nested_$enabled").toString
+      batches.zipWithIndex.foreach { case (batch, i) =>
+        val sourcePath = tempDir.resolve(s"auto_keys_source_${enabled}_$i").toString
+        spark.createDataFrame(batch.asJava, nestedSchema).write.parquet(sourcePath)
+        writeFrame(spark.read.parquet(sourcePath), path,
+          writeOptions("insert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+            DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "nested.region")) - DataSourceWriteOptions.RECORDKEY_FIELD.key)
+      }
+      val written = spark.read.format("hudi").load(path).select("_hoodie_record_key", "_hoodie_partition_path", "key", "value")
+        .collect().map(r => (r.getString(0), r.getString(1), r.getString(2), r.getString(3)))
+      Assertions.assertEquals(written.length, written.map(_._1).distinct.length, "auto-generated record keys are unique")
+      written.map(r => (r._2, r._3, r._4)).sorted.toSeq
+    }
+    Assertions.assertEquals(Seq(("east", "k1", "v1"), ("east", "k3", "v3"), ("west", "k2", "v2"), ("west", "k2", "v2-again")),
+      tables.head)
+    Assertions.assertEquals(tables(1), tables.head)
+  }
+}
+
+/** A key generator of the user's that appends column `e1`, which no key generator option names, to the record key. */
+class KeyWithColumnE1KeyGenerator(props: TypedProperties) extends SimpleKeyGenerator(props) {
+
+  override def getRecordKey(record: GenericRecord): String = super.getRecordKey(record) + "@" + record.get("e1")
+
+  override def getRecordKey(row: Row): String = super.getRecordKey(row) + "@" + row.getAs[String]("e1")
+
+  override def getRecordKey(row: InternalRow, schema: StructType): UTF8String =
+    UTF8String.fromString(super.getRecordKey(row, schema).toString + "@" + row.getString(schema.fieldIndex("e1")))
 }
