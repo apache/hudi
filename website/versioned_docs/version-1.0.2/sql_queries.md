@@ -2,7 +2,7 @@
 title: SQL Queries
 summary: "In this page, we go over querying Hudi tables using SQL"
 toc: true
-last_modified_at: 
+last_modified_at: 2026-12-08T17:12:15
 ---
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
@@ -22,7 +22,7 @@ Using session properties, you can specify options around indexing to optimize qu
 -- You can turn on relevant options for indexing. 
 
 -- Turn on use of column stat index, to perform range queries.
-SET hoodie.metadata.column.stats.enable=true;
+SET hoodie.metadata.index.column.stats.enable=true;
 SELECT * FROM hudi_table
 WHERE price > 1.0 and price < 10.0
 
