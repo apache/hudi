@@ -19,25 +19,29 @@ package org.apache.hudi.dataframe
 
 import org.apache.hudi.{DataSourceWriteOptions, HoodieDataFrameWritePath}
 import org.apache.hudi.common.config.TypedProperties
+import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.avro.generic.GenericRecord
-import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession, Strategy}
+import org.apache.spark.metrics.source.HiveCatalogMetrics
+import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path, Paths}
 
 import scala.collection.JavaConverters._
 
@@ -436,6 +440,64 @@ class TestHoodieDataFrameWriter {
       .select("key", "_hoodie_partition_path", "value").collect()
       .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSet
     Assertions.assertEquals(Set(("s1", "pA", "updated")), rows)
+  }
+
+  @Test
+  def testSimpleIndexTaggingReadsOnlyTheRecordKeysOfTheLatestBaseFiles(): Unit = {
+    val cases = Seq(
+      "simple_cow" -> Map("hoodie.index.type" -> "SIMPLE"),
+      "global_simple_mor" -> Map(
+        "hoodie.index.type" -> "GLOBAL_SIMPLE",
+        "hoodie.simple.index.update.partition.path" -> "false",
+        "hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
+        "hoodie.compact.inline" -> "true",
+        "hoodie.compact.inline.max.delta.commits" -> "1"))
+    cases.foreach { case (name, opts) =>
+      val path = tempDir.resolve(s"test_table_tagging_scan_$name").toString
+      writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p1", 1L, "b1"), ("t3", "p2", 1L, "c1")), "insert", path, opts)
+      writeHudi(Seq(("t1", "p1", 2L, "a2"), ("t3", "p2", 2L, "c2")), "upsert", path, opts)
+      val (latest, all) = baseFileNames(path)
+      Assertions.assertTrue(latest.nonEmpty && all.size > latest.size, s"$name: latest base files $latest of $all")
+
+      val recorder = new TableFileScanRecorder(path)
+      HiveCatalogMetrics.reset()
+      spark.experimental.extraStrategies = Seq(recorder)
+      try {
+        writeHudi(Seq(("t2", "p1", 3L, "b3"), ("t4", "p2", 3L, "d3")), "upsert", path, opts)
+      } finally {
+        spark.experimental.extraStrategies = Nil
+      }
+      Assertions.assertEquals((0L, Set((Set("_hoodie_record_key"), latest))),
+        (HiveCatalogMetrics.METRIC_FILES_DISCOVERED.getCount, recorder.scans.asScala.toSet),
+        s"$name: files listed by Spark, and the data columns and files of the scans of the table's base files")
+      Assertions.assertEquals(Map("t1" -> (2L, "a2", "t1"), "t2" -> (3L, "b3", "t2"), "t3" -> (2L, "c2", "t3"),
+        "t4" -> (3L, "d3", "t4")), readAsMap(path), name)
+    }
+  }
+
+  @Test
+  def testSimpleIndexesTagWhatTheOtherWritePathTags(): Unit = {
+    val nonPartitioned = Map(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
+    // k3 comes with another partition in the second upsert.
+    val writes = Seq(
+      "insert" -> Seq(("k1", "pA", 1L, "v1"), ("k2", "pA", 1L, "v1"), ("k3", "pA", 1L, "v1"), ("k4", "pB", 1L, "v1")),
+      "upsert" -> Seq(("k1", "pA", 2L, "v2"), ("k4", "pB", 2L, "v2"), ("k5", "pB", 2L, "v2")),
+      "upsert" -> Seq(("k1", "pA", 3L, "v3"), ("k3", "pB", 3L, "v3"), ("k6", "pA", 3L, "v3")),
+      "upsert" -> Seq(("k1", "pA", 4L, "v4"), ("k2", "pA", 4L, "v4"), ("k5", "pB", 4L, "v4")))
+    for (indexType <- Seq("SIMPLE", "GLOBAL_SIMPLE"); tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ"); partitioned <- Seq(true, false)) {
+      val name = s"test_table_simple_parity_${indexType}_${tableType}_$partitioned"
+      val compaction = if (tableType == "MERGE_ON_READ") {
+        Map("hoodie.compact.inline" -> "true", "hoodie.compact.inline.max.delta.commits" -> "2")
+      } else {
+        Map.empty[String, String]
+      }
+      val opts = Map("hoodie.index.type" -> indexType, "hoodie.datasource.write.table.type" -> tableType) ++ compaction ++
+        (if (partitioned) Map.empty else nonPartitioned)
+      // Only a partition-local index on a partitioned table keeps a key once per partition.
+      val expected = writes.flatMap(_._2).groupBy(r => if (partitioned && indexType == "SIMPLE") (r._1, r._2) else (r._1, ""))
+        .values.map(_.maxBy(_._3)).toSeq.sorted
+      Assertions.assertEquals(expected, writeOnBothPaths(name, opts, writes), name)
+    }
   }
 
   @Test
@@ -1406,7 +1468,7 @@ class TestHoodieDataFrameWriter {
    * Records the columns each planned scan of a Parquet source under `sourceDir` reads, the way
    * the file source strategy derives them from the projections and filters over the scan.
    */
-  private class SourceScanRecorder(sourceDir: String) extends Strategy {
+  private class SourceScanRecorder(sourceDir: String) extends SparkStrategy {
     val readColumns = new java.util.concurrent.ConcurrentLinkedQueue[Set[String]]()
 
     override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
@@ -1419,6 +1481,49 @@ class TestHoodieDataFrameWriter {
         case _ =>
       }
       Nil
+    }
+  }
+
+  /**
+   * Records, for each planned Parquet scan of the files of the table at `tablePath`, the data
+   * columns it reads and the names of the files it reads.
+   */
+  private class TableFileScanRecorder(tablePath: String) extends SparkStrategy {
+    val scans = new java.util.concurrent.ConcurrentLinkedQueue[(Set[String], Set[String])]()
+
+    override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
+      plan match {
+        case PhysicalOperation(projects, filters, relation: LogicalRelation) => relation.relation match {
+          case fs: HadoopFsRelation if fs.fileFormat.getClass == classOf[ParquetFileFormat]
+            && fs.location.rootPaths.exists(_.toString.contains(tablePath)) =>
+            val referenced = (projects ++ filters).flatMap(_.references.map(_.name)).toSet
+            scans.add((fs.dataSchema.fieldNames.toSet.intersect(referenced),
+              fs.location.inputFiles.map(new StoragePath(_).getName).toSet))
+          case _ =>
+        }
+        case _ =>
+      }
+      Nil
+    }
+  }
+
+  /** The names of the latest base files of the table, and of all its base files. */
+  private def baseFileNames(path: String): (Set[String], Set[String]) = {
+    val all = Files.walk(Paths.get(path)).iterator().asScala
+      .filter(file => file.getFileName.toString.endsWith(".parquet") && !file.toString.contains("/.hoodie"))
+      .toSeq
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    val view = HoodieTableFileSystemView.fileListingBasedFileSystemView(new HoodieLocalEngineContext(metaClient.getStorageConf),
+      metaClient, metaClient.getCommitsTimeline.filterCompletedInstants())
+    try {
+      val latest = all.map(file => Paths.get(path).relativize(file.getParent).toString).distinct
+        .flatMap(partition => view.getLatestBaseFiles(partition).iterator().asScala.map(_.getFileName))
+      (latest.toSet, all.map(_.getFileName.toString).toSet)
+    } finally {
+      view.close()
     }
   }
 

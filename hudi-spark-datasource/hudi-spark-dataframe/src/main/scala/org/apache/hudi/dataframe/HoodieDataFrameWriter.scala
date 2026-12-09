@@ -44,11 +44,11 @@ import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
 import org.apache.hudi.keygen.constant.KeyGeneratorType
 import org.apache.hudi.metadata.{BucketizedMetadataTableFileGroupIndexParser, HoodieIndexVersion, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metrics.RecordIndexLookupMetrics
-import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.table.HoodieTable
 import org.apache.hudi.table.action.HoodieWriteMetadata
 import org.apache.hudi.util.{CommonClientUtils, SparkKeyGenUtils}
 
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.spark.Partitioner
 import org.apache.spark.api.java.JavaRDD
 import org.apache.spark.internal.Logging
@@ -57,11 +57,14 @@ import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils,
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.datasources.HadoopFsRelation
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{coalesce, col, hash, input_file_name, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
+import org.apache.spark.sql.functions.{coalesce, col, hash, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 import java.util.concurrent.atomic.AtomicLong
 
@@ -1084,7 +1087,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
   }
 
   /**
-   * Simple-index-style tagging: read only the meta columns of the latest base files and left
+   * Simple-index-style tagging: read only the record keys of the latest base files and left
    * join the input on (record key, partition path), producing the target file id column (null
    * for inserts).
    */
@@ -1113,7 +1116,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       val existing = if (withPositions && !HoodieSparkUtils.gteqSpark3_5) {
         keyLocationsOfBaseFiles(spark, table, writeConfig, latestBaseFiles)
       } else {
-        keyLocationsFromFileSource(spark, latestBaseFiles.map(_._2.getPath), withPositions)
+        keyLocationsFromFileSource(spark, table, latestBaseFiles, withPositions)
       }
       val keyMatches = prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD) === existing(EXISTING_KEY_COL)
       val condition = if (globalIndex) {
@@ -1126,27 +1129,48 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     }
   }
 
-  /** The keys of base files and where they are, read as the meta columns of the files. */
+  /**
+   * The keys of base files and where they are: the record keys are read from the files, and the
+   * partition path, file id and instant of each file come with it from the file-system view.
+   */
   private def keyLocationsFromFileSource(spark: org.apache.spark.sql.SparkSession,
-                                         baseFilePaths: Seq[String],
+                                         table: HoodieTable[_, _, _, _],
+                                         baseFiles: Seq[(String, HoodieBaseFile)],
                                          withPositions: Boolean): Dataset[Row] = {
-    val fileIdFromName = udf((fileName: String) => FSUtils.getFileId(fileName))
-    val instantFromPath = udf((filePath: String) => FSUtils.getCommitTime(new StoragePath(filePath).getName))
-    // Only the meta columns are read, with their schema given: the other columns of a file need
-    // not be ones the file source of every Spark version can infer.
-    val baseFiles = spark.read.schema(KEY_LOCATION_SCHEMA).parquet(baseFilePaths: _*)
+    val files = baseFiles.map { case (partition, baseFile) =>
+      val location: InternalRow = InternalRow(UTF8String.fromString(partition),
+        UTF8String.fromString(baseFile.getFileId), UTF8String.fromString(baseFile.getCommitTime))
+      (location, fileStatusOf(table, baseFile))
+    }
+    val fileIndex = new KnownFilesIndex(new Path(table.getMetaClient.getBasePath.toUri), BASE_FILE_LOCATION_SCHEMA, files)
+    // Only the record key is read, with its schema given: the other columns of a file need not be
+    // ones the file source of every Spark version can infer.
+    val baseFileRows = spark.baseRelationToDataFrame(HadoopFsRelation(fileIndex, BASE_FILE_LOCATION_SCHEMA,
+      BASE_FILE_KEY_SCHEMA, None, new ParquetFileFormat, Map.empty)(spark))
     // The row index is a hidden column of the file source, which not every read exposes.
-    val position = if (withPositions && resolves(baseFiles, "_metadata.row_index")) {
+    val position = if (withPositions && resolves(baseFileRows, "_metadata.row_index")) {
       col("_metadata.row_index")
     } else {
       lit(null).cast(LongType)
     }
-    baseFiles.select(
+    baseFileRows.select(
       col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(EXISTING_KEY_COL),
-      col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(LOCATED_PARTITION_COL),
-      fileIdFromName(col(HoodieRecord.FILENAME_METADATA_FIELD)).as(TAGGED_FILE_ID_COL),
-      instantFromPath(input_file_name()).as(TAGGED_INSTANT_COL),
+      col(LOCATED_PARTITION_COL),
+      col(TAGGED_FILE_ID_COL),
+      col(TAGGED_INSTANT_COL),
       position.as(TAGGED_POSITION_COL))
+  }
+
+  private def fileStatusOf(table: HoodieTable[_, _, _, _], baseFile: HoodieBaseFile): FileStatus = {
+    // A base file the view knows by its path alone is looked up.
+    val pathInfo = Option(baseFile.getPathInfo)
+      .orElse(if (baseFile.getFileSize < 0) Some(table.getStorage.getPathInfo(baseFile.getStoragePath)) else None)
+    pathInfo match {
+      case Some(info) =>
+        new FileStatus(info.getLength, false, 0, info.getBlockSize, info.getModificationTime, new Path(info.getPath.toUri))
+      case None =>
+        new FileStatus(baseFile.getFileSize, false, 0, 0, 0, new Path(baseFile.getStoragePath.toUri))
+    }
   }
 
   /**
@@ -1368,8 +1392,8 @@ object HoodieDataFrameWriter {
   val ROW_OP_UPSERT = "U"
   val ROW_OP_DELETE = "D"
   private val DELETE_MARKER_COL = HoodieRecord.HOODIE_IS_DELETED_FIELD
-  private val KEY_LOCATION_SCHEMA = StructType(Seq(
-    HoodieRecord.RECORD_KEY_METADATA_FIELD, HoodieRecord.PARTITION_PATH_METADATA_FIELD, HoodieRecord.FILENAME_METADATA_FIELD)
+  private val BASE_FILE_KEY_SCHEMA = StructType(Seq(StructField(HoodieRecord.RECORD_KEY_METADATA_FIELD, StringType)))
+  private val BASE_FILE_LOCATION_SCHEMA = StructType(Seq(LOCATED_PARTITION_COL, TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL)
     .map(StructField(_, StringType)))
   val UPDATE_BUCKET_PREFIX = "u:"
   val MERGE_BUCKET_PREFIX = "s:"
