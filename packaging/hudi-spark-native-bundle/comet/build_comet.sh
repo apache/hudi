@@ -96,6 +96,22 @@ while read -r sha file; do
 done < "$DIR/OVERLAY_MANIFEST"
 
 cd "$BUILD_DIR"
+if [[ $(uname -s) == Linux ]]; then
+  # The Comet Maven build collects these inputs before it packages the Linux library.
+  python3 "$DIR/licenses/prepare.py" "$PWD/dev/target"
+  (cd native && cargo fetch --locked)
+  ln -sfn "$DIR/licenses" dev/hudi-native-licenses
+  # Observe Cargo's release build without replacing any of its configured linkers.
+  COMET_REAL_CARGO="$(command -v cargo)"
+  export COMET_REAL_CARGO
+  mkdir -p dev/target/hudi-license-tools/bin
+  ln -sfn "$DIR/licenses/capture-link" dev/target/hudi-license-tools/bin/cargo
+  export PATH="$PWD/dev/target/hudi-license-tools/bin:$PATH"
+  export COMET_LINK_RECEIPT="$PWD/native/target/release/libcomet.link.json"
+  if [[ -d native/target/release && ! -f "$COMET_LINK_RECEIPT" ]]; then
+    find native/target/release -name libcomet.so -delete
+  fi
+fi
 ./mvnw -q -B versions:set -DnewVersion="$COMET_VERSION" -DgenerateBackupPoms=false -P"$SPARK_PROFILE"
 make "$MAKE_TARGET" PROFILES="-P$SPARK_PROFILE" COMET_FEATURES=contrib-hudi
 

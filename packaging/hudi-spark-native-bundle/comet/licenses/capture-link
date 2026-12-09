@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run Cargo and record rustc's actual link command for the release libcomet.so."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+cargo = os.environ["COMET_REAL_CARGO"]
+args = [cargo, *sys.argv[1:]]
+receipt = Path(os.environ["COMET_LINK_RECEIPT"]).resolve()
+if args[1:2] != ["build"] or "--release" not in args or Path.cwd() / "target/release" != receipt.parent:
+    os.execv(cargo, args)
+
+# Comet's Linux release recipes set RUSTFLAGS for the target CPU. Keep those flags,
+# including Cargo's higher-priority encoded flags when supplied by the builder.
+key, sep = ("CARGO_ENCODED_RUSTFLAGS", "\x1f") if "CARGO_ENCODED_RUSTFLAGS" in os.environ else ("RUSTFLAGS", " ")
+os.environ[key] = sep.join(filter(None, [os.environ.get(key), "--print=link-args"]))
+link = None
+with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as build:
+    for line in build.stdout:
+        if "libcomet.so" not in line and '"@' not in line:
+            if '"-o"' not in line:  # Other rustc link commands can be very long.
+                sys.stdout.write(line)
+            continue
+        words = []
+        for arg in shlex.split(line):
+            words.extend(shlex.split(Path(arg[1:]).read_text()) if arg.startswith("@") else [arg])
+        if "-o" not in words:
+            sys.stdout.write(line)
+            continue
+        output = Path(words[words.index("-o") + 1]).resolve()
+        if output.name == "libcomet.so" and output.is_relative_to(receipt.parent):
+            link = output, [str(Path(arg).resolve()) for arg in words if arg.endswith(".rlib")]
+    if status := build.wait():
+        sys.exit(status)
+
+# Cargo can reuse the previous output and receipt without invoking the linker.
+if link:
+    output, inputs = link
+    if not inputs:
+        sys.exit("No Rust archives found in libcomet.so link")
+    receipt.write_text(json.dumps(
+        {"sha256": hashlib.sha256(output.read_bytes()).hexdigest(), "archives": sorted(set(inputs))}))
+elif (receipt.parent / "libcomet.so").exists() and not receipt.exists():
+    sys.exit("No release libcomet.so link command reported by rustc")
