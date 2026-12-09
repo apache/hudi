@@ -57,6 +57,7 @@ import java.util.stream.Collectors
 import scala.collection.JavaConverters
 import scala.collection.JavaConverters._
 import scala.collection.mutable
+import scala.util.Using
 
 @Tag("functional")
 class TestRecordLevelIndex extends RecordLevelIndexTestBase with SparkDatasetMixin {
@@ -1122,6 +1123,14 @@ class TestRecordLevelIndex extends RecordLevelIndexTestBase with SparkDatasetMix
       .mode(SaveMode.Append)
       .save(basePath)
 
+    val writeConfig = getWriteConfig(options)
+    val p2Locations = Using.resource(metadataWriter(writeConfig)) { writer =>
+      readRecordIndex(writer.getTableMetadata, util.Arrays.asList("1", "2"), HOption.of("p2"))
+    }
+    assertEquals(Set("1", "2"), p2Locations.keySet)
+    assertEquals(p2Locations("1").getFileId, p2Locations("2").getFileId,
+      "Deleting key 2 in p2 must read the file group that also contains key 1")
+
     val crossPartitionDeleteDf = spark.createDataFrame(Seq(
       ("1", "", 500L, "p1", true),
       ("2", "", 500L, "p2", true)
@@ -1133,7 +1142,6 @@ class TestRecordLevelIndex extends RecordLevelIndexTestBase with SparkDatasetMix
       .save(basePath)
 
     assertEquals(Seq(("1", "a2", 200L, "p2")), readRows())
-    val writeConfig = getWriteConfig(options)
     val metadata = metadataWriter(writeConfig).getTableMetadata
     assertEquals(Set.empty[String], readRecordIndex(metadata, util.Arrays.asList("1", "3"), HOption.of("p1")).keySet)
     assertEquals(Set("1"), readRecordIndex(metadata, util.Arrays.asList("1", "2", "3"), HOption.of("p2")).keySet)
