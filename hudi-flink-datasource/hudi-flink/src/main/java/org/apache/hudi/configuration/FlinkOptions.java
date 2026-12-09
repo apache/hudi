@@ -318,9 +318,9 @@ public class FlinkOptions extends HoodieConfig {
       .key("index.rli.cache.size")
       .longType()
       .defaultValue(256L) // default 256 MB
-      .withDescription("Maximum memory allocated for the record level index cache per bucket-assign task.\n"
-          + "The memory size of each individual cache within a checkpoint interval is dynamically calculated based on the \n"
-          + "average memory size of caches for historical checkpoints.");
+      .withDescription("Memory budget for the record level index cache per bucket-assign task. "
+          + "Global index caches are sized from historical checkpoint usage. Partitioned index caches "
+          + "share this budget across record maps and file ID dictionaries.");
 
   @AdvancedConfig
   public static final ConfigOption<Integer> INDEX_RLI_CACHE_CONCURRENT_PARTITIONS_NUM = ConfigOptions
@@ -328,8 +328,8 @@ public class FlinkOptions extends HoodieConfig {
       .intType()
       .defaultValue(2)
       .withDescription("Expected number of partitions whose partitioned RLI caches are updated concurrently. "
-          + "Used to infer the initial memory size for each partition cache as INDEX_RLI_CACHE_SIZE / concurrency "
-          + "when historical cache usage is unavailable.");
+          + "Used with the number of live partitions and their observed usage to divide remaining memory "
+          + "among partition caches.");
 
   @AdvancedConfig
   public static final ConfigOption<Integer> INDEX_RLI_LOOKUP_MINIBATCH_SIZE = ConfigOptions

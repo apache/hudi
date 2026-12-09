@@ -31,10 +31,11 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
-import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.util.CloseableUtils.closeSuppressing;
 
@@ -50,7 +51,7 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
 
   private InputFormat inputFormat;
 
-  private List<InputSplit> inputSplits;
+  private Deque<InputSplit> pendingSplits;
   private boolean splitOpen;
 
   public HoodieLookupTableReader(SerializableSupplier<InputFormat<RowData, ?>> inputFormatSupplier, Configuration conf) {
@@ -75,15 +76,15 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
     this.inputFormat = inputFormatSupplier.get();
     try {
       inputFormat.configure(conf);
-      this.inputSplits = providedSplits == null
-          ? Arrays.stream(inputFormat.createInputSplits(1)).collect(Collectors.toList())
-          : new ArrayList<>(providedSplits);
+      this.pendingSplits = providedSplits == null
+          ? new ArrayDeque<>(Arrays.asList(inputFormat.createInputSplits(1)))
+          : new ArrayDeque<>(providedSplits);
       ((RichInputFormat) inputFormat).openInputFormat();
-      if (!inputSplits.isEmpty()) {
+      if (!pendingSplits.isEmpty()) {
         // Mark the split as open before opening it: a format may acquire resources and then
         // throw, and the cleanup path still needs to call close().
         this.splitOpen = true;
-        inputFormat.open(inputSplits.remove(0));
+        inputFormat.open(pendingSplits.removeFirst());
       }
     } catch (IOException | RuntimeException e) {
       closeSuppressing(this, e);
@@ -100,7 +101,7 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
       if (splitOpen && !inputFormat.reachedEnd()) {
         return (RowData) inputFormat.nextRecord(reuse);
       }
-      if (inputSplits.isEmpty()) {
+      if (pendingSplits.isEmpty()) {
         if (splitOpen) {
           inputFormat.close();
           splitOpen = false;
@@ -113,7 +114,7 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
       }
       this.splitOpen = true;
       try {
-        inputFormat.open(inputSplits.remove(0));
+        inputFormat.open(pendingSplits.removeFirst());
       } catch (IOException | RuntimeException e) {
         closeSuppressing(this, e);
         throw e;
@@ -126,7 +127,7 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
     InputFormat format = this.inputFormat;
     boolean wasSplitOpen = this.splitOpen;
     this.inputFormat = null;
-    this.inputSplits = null;
+    this.pendingSplits = null;
     this.splitOpen = false;
     if (format == null) {
       return;

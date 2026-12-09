@@ -973,7 +973,11 @@ public class TestHoodieParquetInputFormat {
         "the ts column must really be INT96, or this leg proves nothing");
     FileSplit int96Unshredded = fileSplit(int96UnshreddedPath);
     assertDoesNotThrow(() -> HoodieParquetInputFormat.validateNoShreddedVariantRead(int96Unshredded, withInt96));
-    FileSplit int96Shredded = fileSplit(InputFormatTestUtil.writeVariantParquetFile(basePath, "int96_shredded.parquet", true, true));
+    StoragePath int96ShreddedPath = InputFormatTestUtil.writeVariantParquetFile(basePath, "int96_shredded.parquet", true, true);
+    assertEquals(PrimitiveTypeName.INT96,
+        fileSchemaOf(int96ShreddedPath).getType("ts").asPrimitiveType().getPrimitiveTypeName(),
+        "the ts column must really be INT96, or this leg proves nothing");
+    FileSplit int96Shredded = fileSplit(int96ShreddedPath);
     HoodieException int96Failure = assertThrows(HoodieException.class,
         () -> HoodieParquetInputFormat.validateNoShreddedVariantRead(int96Shredded, withInt96));
     assertTrue(int96Failure.getMessage().contains("'v'"),

@@ -25,7 +25,7 @@ import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, Decreasing, Ex
 import org.apache.spark.sql.hudi.dataskipping.rules.DateTimeOrdering
 import org.apache.spark.sql.hudi.dataskipping.rules.DateTimeOrdering.Pattern
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, DateType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{BinaryType, DataType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.api.Test
@@ -125,22 +125,31 @@ class TestDataSkippingStages {
       verdict(Op.In, ten, one))
     assertEquals(Not(Or(And(EqualTo(lo, ten), EqualTo(hi, ten)), And(EqualTo(lo, one), EqualTo(hi, one)))),
       verdict(Op.NotIn, ten, one))
-    // Bug #20430, pinned as is: STARTS WITH checks lo <= p <= hi
-    assertEquals(And(LessThanOrEqual(lo, prefix), GreaterThanOrEqual(hi, prefix)), verdict(Op.StartsWith, prefix))
+    assertEquals(And(GreaterThanOrEqual(hi, prefix), Or(LessThan(lo, prefix), StartsWith(lo, prefix))),
+      verdict(Op.StartsWith, prefix))
     assertEquals(Not(And(StartsWith(lo, prefix), StartsWith(hi, prefix))), verdict(Op.NotStartsWith, prefix))
     assertEquals(Or(IsNull(nulls), GreaterThan(nulls, Literal(0))), verdict(Op.IsNull))
     assertEquals(Or(Or(IsNull(nulls), IsNull(rows)), LessThan(nulls, rows)), verdict(Op.IsNotNull))
   }
 
   @Test
-  def testInSetVerdictBuildsLiterals(): Unit = {
+  def testInSetVerdictBuildsLiteralsOfTheTermType(): Unit = {
     val (lo, hi) = (markers.lo, markers.hi)
-    assertEquals(And(LessThanOrEqual(lo, ten), GreaterThanOrEqual(hi, ten)),
-      Verdict(Leaf(x, Op.InSet(Set(10.0d)), Nil), markers))
-    // Strings are held as UTF8String, which Literal.apply does not accept
-    val prefix = Literal("ab")
-    assertEquals(And(LessThanOrEqual(lo, prefix), GreaterThanOrEqual(hi, prefix)),
-      Verdict(Leaf(x, Op.InSet(Set(UTF8String.fromString("ab"))), Nil), markers))
+    def inSet(term: Expression, value: Any): Expression = Verdict(Leaf(term, Op.InSet(Set(value)), Nil), markers)
+    def mayContain(v: Literal): Expression = And(LessThanOrEqual(lo, v), GreaterThanOrEqual(hi, v))
+
+    assertEquals(mayContain(ten), inSet(x, 10.0d))
+    // Strings are held as UTF8String
+    val s = AttributeReference("s", StringType)()
+    assertEquals(mayContain(Literal("ab")), inSet(s, UTF8String.fromString("ab")))
+    // A DATE is held as an INT of days and a TIMESTAMP as a LONG of micros: typed by the term, not as INT / BIGINT
+    val d = AttributeReference("d", DateType)()
+    assertEquals(mayContain(Literal(19619, DateType)), inSet(d, 19619))
+    val ts = AttributeReference("ts", TimestampType)()
+    assertEquals(mayContain(Literal(1695166849000000L, TimestampType)), inSet(ts, 1695166849000000L))
+    val dec = AttributeReference("dec", DecimalType(10, 2))()
+    assertEquals(mayContain(Literal(Decimal(BigDecimal("1.50"), 10, 2), DecimalType(10, 2))),
+      inSet(dec, Decimal(BigDecimal("1.50"), 3, 2)))
   }
 
   @Test

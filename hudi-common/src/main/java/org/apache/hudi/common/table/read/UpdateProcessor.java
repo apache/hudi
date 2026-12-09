@@ -53,9 +53,17 @@ public interface UpdateProcessor<T> {
 
   /**
    * Counts a base record that a delete removes after an earlier base record with the same key was processed. The change
-   * of the key was already processed with that record, so this one is neither returned nor reported to a callback.
+   * of the key was already processed with that record, so this one is neither returned nor reported to a callback as
+   * a delete, see {@link BaseFileUpdateCallback#onDeletedDuplicate()}.
    */
   default void processDeletedDuplicate() {
+  }
+
+  /**
+   * @return whether {@link #processUpdate} uses the record key of a delete
+   */
+  default boolean readsDeleteKeys() {
+    return true;
   }
 
   static <T> UpdateProcessor<T> create(HoodieReadStats readStats, HoodieReaderContext<T> readerContext,
@@ -89,6 +97,11 @@ public interface UpdateProcessor<T> {
       this.readStats = readStats;
       this.readerContext = readerContext;
       this.emitDeletes = emitDeletes;
+    }
+
+    @Override
+    public boolean readsDeleteKeys() {
+      return emitDeletes;
     }
 
     @Override
@@ -200,6 +213,7 @@ public interface UpdateProcessor<T> {
     @Override
     public void processDeletedDuplicate() {
       delegate.processDeletedDuplicate();
+      callback.onDeletedDuplicate();
     }
   }
 }

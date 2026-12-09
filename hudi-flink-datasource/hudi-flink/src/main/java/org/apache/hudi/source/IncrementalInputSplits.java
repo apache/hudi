@@ -27,7 +27,6 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.cdc.HoodieCDCExtractor;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
-import org.apache.hudi.common.table.cdc.HoodieCDCUtils;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.IncrementalQueryAnalyzer;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
@@ -211,7 +210,7 @@ public class IncrementalInputSplits implements Serializable {
       }
       List<StoragePathInfo> files = WriteProfiles.getFilesFromMetadata(
           path, (org.apache.hadoop.conf.Configuration) metaClient.getStorageConf().unwrap(),
-          metadataList, metaClient.getTableType(), false);
+          metadataList, metaClient.getTableType(), false, readPartitions::contains);
       if (files == null) {
         log.warn("Found deleted files in metadata, falling back to full table scan.");
         // fallback to full table scan
@@ -393,7 +392,7 @@ public class IncrementalInputSplits implements Serializable {
       return Collections.emptyList();
     }
     List<StoragePathInfo> pathInfoList = WriteProfiles.getFilesFromMetadata(
-        path, hadoopConf, metadataList, metaClient.getTableType());
+        path, hadoopConf, metadataList, metaClient.getTableType(), true, readPartitions::contains);
     List<FileSlice> fileSlices = getFileSlices(metaClient, commitTimeline, readPartitions, pathInfoList, queryContext.getMaxCompletionTime(), skipCompaction);
 
     if (fileSlices.isEmpty()) {
@@ -445,9 +444,9 @@ public class IncrementalInputSplits implements Serializable {
         .lesserThan(HoodieTableVersion.EIGHT);
     return fileSlices.stream().map(fileSlice -> {
       Option<List<String>> logPaths = Option.ofNullable(fileSlice.getLogFiles()
+          .filter(logFile -> !logFile.isCDC())
           .sorted(HoodieLogFile.getLogFileComparator())
           .map(logFile -> logFile.getPath().toString())
-          .filter(logPath -> !logPath.endsWith(HoodieCDCUtils.CDC_LOGFILE_SUFFIX))
           .collect(Collectors.toList()));
       String basePath = fileSlice.getBaseFile().map(BaseFile::getPath).orElse(null);
       // Pre-v8 log file names can carry the base instant while containing blocks from later
@@ -466,7 +465,8 @@ public class IncrementalInputSplits implements Serializable {
   private List<MergeOnReadInputSplit> getCdcInputSplits(
       HoodieTableMetaClient metaClient,
       InstantRange instantRange) {
-    HoodieCDCExtractor extractor = new HoodieCDCExtractor(metaClient, instantRange, OptionsResolver.readCDCFromChangelog(this.conf));
+    HoodieCDCExtractor extractor = new HoodieCDCExtractor(metaClient, instantRange, OptionsResolver.readCDCFromChangelog(conf),
+        Option.ofNullable(partitionPruner).map(pruner -> pruner::filter));
     Map<HoodieFileGroupId, List<HoodieCDCFileSplit>> fileSplits = extractor.extractCDCFileSplits();
 
     if (fileSplits.isEmpty()) {

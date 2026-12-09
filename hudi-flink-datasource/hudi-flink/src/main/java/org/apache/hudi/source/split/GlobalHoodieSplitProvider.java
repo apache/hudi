@@ -23,10 +23,14 @@ import org.apache.hudi.common.util.Option;
 import javax.annotation.Nullable;
 
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Split provider that serves splits from a single shared pool, ignoring the requesting subtask id
@@ -54,21 +58,55 @@ import java.util.stream.Collectors;
  * ordering the per-subtask queues use. Thread safe: a {@link PriorityBlockingQueue} backs the pool,
  * so {@link #pendingSplitCount()} can be read from the I/O threads for the unassigned splits gauge
  * while the coordinator thread assigns.
+ *
+ * <p>Splits handed back by a failed reader ({@link #onUnassignedSplits(Collection, int)}) go back to
+ * the shared pool, where any reader still asking can claim them. With {@code pinReturnedSplits},
+ * used for commit boundary watermarks, they are instead served to the same subtask, ahead of the
+ * pool, once it restarts. The restarted reader starts from fresh watermark state, while a
+ * surviving reader may already have read, and emitted watermarks for, later commits than the
+ * returned splits.
  */
 public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   public static final int INITIAL_POOL_CAPACITY = 20;
 
   // Shared pool of unassigned splits, ordered by commit time (oldest first).
   private final Queue<HoodieSourceSplit> pendingSplits;
+  // Splits handed back by failed readers, keyed by the subtask they were assigned to. Only used
+  // with pinReturnedSplits.
+  private final Map<Integer, Queue<HoodieSourceSplit>> returnedSplits;
+  private final boolean pinReturnedSplits;
   private CompletableFuture<Void> availableFuture;
 
   public GlobalHoodieSplitProvider() {
+    this(false);
+  }
+
+  /**
+   * Creates a provider.
+   *
+   * @param pinReturnedSplits whether splits handed back by a failed reader are served to the same
+   *                          subtask once it restarts, ahead of the shared pool, rather than to any
+   *                          reader. Commit boundary watermarks require it.
+   */
+  public GlobalHoodieSplitProvider(boolean pinReturnedSplits) {
     this.pendingSplits =
         new PriorityBlockingQueue<>(INITIAL_POOL_CAPACITY, new HoodieSourceSplitComparator());
+    this.pinReturnedSplits = pinReturnedSplits;
+    this.returnedSplits = pinReturnedSplits ? new ConcurrentHashMap<>() : Collections.emptyMap();
   }
 
   @Override
   public Option<HoodieSourceSplit> getNext(int taskId, @Nullable String hostname) {
+    Queue<HoodieSourceSplit> returned = returnedSplits.get(taskId);
+    if (returned != null) {
+      HoodieSourceSplit split = returned.poll();
+      if (returned.isEmpty()) {
+        returnedSplits.remove(taskId);
+      }
+      if (split != null) {
+        return Option.of(split);
+      }
+    }
     // Work stealing: the subtask id and hostname are intentionally ignored, so any requesting
     // reader gets the next split from the shared pool. Empty means the pool is globally drained;
     // for the static enumerator (shouldWaitForMoreSplits() == false) that correctly triggers
@@ -84,10 +122,27 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
 
   @Override
   public void onUnassignedSplits(Collection<HoodieSourceSplit> splits) {
-    // Splits handed back by a failed reader (addSplitsBack) return to the shared pool and are
-    // picked up by whichever reader asks next, which need not be the failed subtask. Readers that
-    // already received no-more-splits are done, but any reader still asking can claim them.
+    // Without the subtask id the splits can only go back to the shared pool, where any reader still
+    // asking can claim them.
     addSplits(splits);
+  }
+
+  @Override
+  public void onUnassignedSplits(Collection<HoodieSourceSplit> splits, int subtaskId) {
+    if (!pinReturnedSplits) {
+      // Through the one-argument handler, so subclasses that override it still see the splits.
+      onUnassignedSplits(splits);
+      return;
+    }
+    // Splits handed back by a failed reader (addSplitsBack) wait for that subtask to restart and ask
+    // again. Other readers keep draining the shared pool and may finish before it.
+    if (splits.isEmpty()) {
+      return;
+    }
+    returnedSplits
+        .computeIfAbsent(subtaskId, id -> new PriorityBlockingQueue<>(splits.size(), new HoodieSourceSplitComparator()))
+        .addAll(splits);
+    completeAvailableFuturesIfNeeded();
   }
 
   private void addSplits(Collection<HoodieSourceSplit> splits) {
@@ -100,7 +155,11 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
 
   @Override
   public Collection<HoodieSourceSplitState> state() {
-    return pendingSplits.stream()
+    // Returned splits are checkpointed as unassigned, so a restore puts them back into the shared
+    // pool, where they can sort before splits that readers restore from their own state. Commit
+    // boundary watermarks allow for that: a split restored from reader state never releases a
+    // watermark, see CommitBoundaryWatermarkEmitter.
+    return Stream.concat(pendingSplits.stream(), returnedSplits.values().stream().flatMap(Collection::stream))
         .map(split -> new HoodieSourceSplitState(split, HoodieSourceSplitStatus.UNASSIGNED))
         .collect(Collectors.toList());
   }
@@ -115,7 +174,11 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
 
   @Override
   public int pendingSplitCount() {
-    return pendingSplits.size();
+    int count = pendingSplits.size();
+    for (Queue<HoodieSourceSplit> splits : returnedSplits.values()) {
+      count += splits.size();
+    }
+    return count;
   }
 
   @Override
@@ -125,7 +188,7 @@ public class GlobalHoodieSplitProvider implements HoodieSplitProvider {
   }
 
   private synchronized void completeAvailableFuturesIfNeeded() {
-    if (availableFuture != null && !pendingSplits.isEmpty()) {
+    if (availableFuture != null && pendingSplitCount() > 0) {
       availableFuture.complete(null);
       // Cleared only once completed, so a waiter never loses the future it is blocked on.
       availableFuture = null;

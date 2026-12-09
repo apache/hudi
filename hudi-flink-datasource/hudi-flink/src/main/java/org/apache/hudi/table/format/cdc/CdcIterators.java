@@ -33,7 +33,6 @@ import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
-import org.apache.hudi.common.table.cdc.HoodieCDCUtils;
 import org.apache.hudi.common.table.log.HoodieCDCEngineRecordAccessor;
 import org.apache.hudi.common.table.log.HoodieCDCInlineLogRecordIterator;
 import org.apache.hudi.common.table.log.HoodieCDCLogRecord;
@@ -788,10 +787,9 @@ public final class CdcIterators {
           FileSlice fileSlice,
           long maxCompactionMemoryInBytes) {
     Option<List<String>> logPaths = Option.ofNullable(fileSlice.getLogFiles()
+            .filter(logFile -> !logFile.isCDC())
             .sorted(HoodieLogFile.getLogFileComparator())
             .map(logFile -> logFile.getPath().toString())
-            // filter out the cdc logs
-            .filter(p -> !p.endsWith(HoodieCDCUtils.CDC_LOGFILE_SUFFIX))
             .collect(Collectors.toList()));
     String basePath = fileSlice.getBaseFile().map(BaseFile::getPath).orElse(null);
     return new MergeOnReadInputSplit(0, basePath, logPaths, fileSlice.getLatestInstantTime(),

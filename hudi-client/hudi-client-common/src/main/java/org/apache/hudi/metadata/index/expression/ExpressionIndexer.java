@@ -107,9 +107,9 @@ public class ExpressionIndexer extends BaseIndexer {
     List<FileSliceAndPartition> fileSlices = context.latestFileSlices().get();
     List<FileInfoAndPartition> filesToIndex = new ArrayList<>();
     fileSlices.forEach(fsp -> {
-      if (fsp.getFileSlice().getBaseFile().isPresent()) {
-        filesToIndex.add(FileInfoAndPartition.of(fsp.getPartitionPath(), fsp.getFileSlice().getBaseFile().get().getPath(), fsp.getFileSlice().getBaseFile().get().getFileSize()));
-      }
+      // Keep the bootstrap source file of a METADATA_ONLY bootstrap skeleton base file, which holds the data columns
+      fsp.getFileSlice().getBaseFile().ifPresent(baseFile -> filesToIndex.add(FileInfoAndPartition.of(
+          fsp.getPartitionPath(), baseFile.getPath(), baseFile.getFileSize(), baseFile.getBootstrapBaseFile())));
       fsp.getFileSlice().getLogFiles()
           .forEach(hoodieLogFile
               -> filesToIndex.add(FileInfoAndPartition.of(fsp.getPartitionPath(), hoodieLogFile.getPath().toString(), hoodieLogFile.getFileSize())));

@@ -108,6 +108,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.config.HoodieMetadataConfig.DEFAULT_METADATA_POPULATE_META_FIELDS;
 import static org.apache.hudi.common.table.HoodieTableConfig.TIMELINE_HISTORY_PATH;
@@ -125,6 +126,7 @@ import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getInflightMetada
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getPartitionLatestFileSlicesIncludingInflight;
 import static org.apache.hudi.metadata.MetadataPartitionType.COLUMN_STATS;
 import static org.apache.hudi.metadata.MetadataPartitionType.FILES;
+import static org.apache.hudi.metadata.MetadataPartitionType.PARTITION_STATS;
 import static org.apache.hudi.metadata.MetadataPartitionType.RECORD_INDEX;
 import static org.apache.hudi.metadata.MetadataPartitionType.SECONDARY_INDEX;
 import static org.apache.hudi.metadata.MetadataPartitionType.fromPartitionPath;
@@ -500,24 +502,34 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   /**
    * Returns a unique timestamp to use for initializing a MDT partition.
    * <p>
-   * Since commits are immutable, we should use unique timestamps to initialize each partition. For this, we will add a suffix to the given initializationTime
-   * until we find a unique timestamp.
+   * Since commits are immutable, we should use unique timestamps to initialize each partition: the first unused one from SOLO_COMMIT_TIMESTAMP on.
+   * <p>
+   * Once instants of the metadata table are archived, files written by them only count as committed if they are from before the first active instant.
+   * A new timestamp must therefore not be less than the archived ones, or it hides the files of the other partitions. It is taken right before the
+   * first active instant, or after it if that instant also initialized a partition.
    *
    * @param initializationTime Timestamp from dataset to use for initialization
    * @return a unique timestamp for MDT
    */
   String generateUniqueInstantTime(String initializationTime) {
-    // If it's initialized via Async indexer, we don't need to alter the init time.
-    // otherwise yields the timestamp on the fly.
+    // If it's initialized via Async indexer, whose instant is pending, we don't need to alter the init time.
+    // otherwise yields the timestamp on the fly. The instant of a completed indexing is not reused, as the
+    // metadata table already has a commit at that time, which would be rolled back.
     // This function would be called multiple times in a single application if multiple indexes are being
     // initialized one after the other.
-    HoodieTimeline dataIndexTimeline = dataMetaClient.getActiveTimeline().filter(instant -> instant.getAction().equals(HoodieTimeline.INDEXING_ACTION));
+    HoodieTimeline dataIndexTimeline = dataMetaClient.getActiveTimeline().filter(
+        instant -> instant.getAction().equals(HoodieTimeline.INDEXING_ACTION) && !instant.isCompleted());
     if (HoodieTableMetadataUtil.isIndexingCommit(dataIndexTimeline, initializationTime)) {
       return initializationTime;
     }
+    HoodieTimeline writeTimeline = metadataMetaClient.getActiveTimeline().getWriteTimeline();
+    String firstInstantTime = writeTimeline.firstInstant().map(HoodieInstant::requestedTime).orElse(SOLO_COMMIT_TIMESTAMP);
+    boolean initInstantsArchived = !firstInstantTime.startsWith(SOLO_COMMIT_TIMESTAMP);
     for (int offset = 0; ; ++offset) {
-      final String commitInstantTime = HoodieInstantTimeGenerator.instantTimePlusMillis(SOLO_COMMIT_TIMESTAMP, offset);
-      if (!metadataMetaClient.getCommitsTimeline().containsInstant(commitInstantTime)) {
+      final String commitInstantTime = initInstantsArchived
+          ? HoodieInstantTimeGenerator.instantTimeMinusMillis(firstInstantTime, offset + 1)
+          : HoodieInstantTimeGenerator.instantTimePlusMillis(firstInstantTime, offset);
+      if (!writeTimeline.containsInstant(commitInstantTime)) {
         return commitInstantTime;
       }
     }
@@ -756,7 +768,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    * It reads the plan from indexing.requested file and deletes both requested and inflight instants,
    * if the partition path in the plan matches with the given partition path.
    */
-  private static void deletePendingIndexingInstant(HoodieTableMetaClient metaClient, String partitionPath) {
+  public static void deletePendingIndexingInstant(HoodieTableMetaClient metaClient, String partitionPath) {
     InstantGenerator instantGenerator = metaClient.getInstantGenerator();
     metaClient.reloadActiveTimeline().filterPendingIndexTimeline().getInstantsAsStream().filter(instant -> REQUESTED.equals(instant.getState()))
         .forEach(instant -> {
@@ -990,7 +1002,16 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   }
 
   private HoodieData<WriteStatus> prepareAndWriteToNonStreamingPartitions(HoodieCommitMetadata commitMetadata, String instantTime) {
-    Set<String> partitionsToUpdate = getNonStreamingMetadataPartitionsToUpdate();
+    // The partitions the streaming write covered are those of the table config it was set up with
+    Set<MetadataPartitionType> streamedPartitionTypes = new HashSet<>(getStreamingMetadataPartitionsToUpdate().getLeft());
+    // This writer was created before the data write ran, and the async indexer can have started to build an index since.
+    // The indexer takes an instant that is completed in the metadata table as indexed, so this commit, which holds the
+    // table lock, has to update that index too. The update can read the metadata table, so the reader has to see the index
+    // as well: it caches the file slices
+    dataMetaClient.reloadTableConfig();
+    dataMetaClient.reloadIndexMetadata();
+    initMetadataReader();
+    Set<String> partitionsToUpdate = getNonStreamingMetadataPartitionsToUpdate(streamedPartitionTypes);
     List<IndexPartitionAndRecords> mdtPartitionsAndUnTaggedRecords = new BatchMetadataConversionFunction(instantTime, commitMetadata, partitionsToUpdate)
         .convertMetadata();
 
@@ -1000,11 +1021,15 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     return convertEngineSpecificDataToHoodieData(secondaryWriteToMetadataTablePartitions(preppedRecords, instantTime));
   }
 
-  private Set<String> getNonStreamingMetadataPartitionsToUpdate() {
+  private Set<String> getNonStreamingMetadataPartitionsToUpdate(Set<MetadataPartitionType> streamedPartitionTypes) {
     Set<String> toReturn = new HashSet<>();
-    Set<MetadataPartitionType> streamingMDTPartitions = new HashSet<>(getStreamingMetadataPartitionsToUpdate().getLeft());
+    // An enabled index that is left to the async indexer has no file groups to update until the indexer starts to build it.
+    // Compare types, as the partition path of a type can be a prefix only, for ex for expression indexes
+    Set<MetadataPartitionType> partitionTypesToUpdate = getMetadataPartitionsToUpdate().stream()
+        .map(MetadataPartitionType::fromPartitionPath)
+        .collect(Collectors.toSet());
     for (MetadataPartitionType partitionType: enabledIndexerMap.keySet()) {
-      if (!streamingMDTPartitions.contains(partitionType)) {
+      if (!streamedPartitionTypes.contains(partitionType) && partitionTypesToUpdate.contains(partitionType)) {
         toReturn.add(partitionType.getPartitionPath());
       }
     }
@@ -1239,6 +1264,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     // is required to bring back those cleans.
     try {
       initMetadataReader();
+      dropStatsIndexesBuiltAfterRestoredInstant();
       Map<String, List<FileInfo>> partitionFilesToAdd = new HashMap<>();
       Map<String, List<String>> partitionFilesToDelete = new HashMap<>();
       List<String> partitionsToDelete = new ArrayList<>();
@@ -1266,6 +1292,47 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     } catch (IOException e) {
       throw new HoodieMetadataException("IOException during MDT restore sync", e);
     }
+  }
+
+  /**
+   * Drops column stats and partition stats that were built after the instant restored to, for ex by the first write after an
+   * upgrade to table version 10, which deletes the older ones. The table config is not restored and still lists them, so
+   * later writes would fail to update them. The files the restore leaves behind are deleted too, as the instant time they
+   * were built with can be used again.
+   */
+  private void dropStatsIndexesBuiltAfterRestoredInstant() {
+    HoodieTimeline completedInstants = metadataMetaClient.reloadActiveTimeline().filterCompletedInstants();
+    dataMetaClient.reloadTableConfig();
+    Set<String> listedPartitions = dataMetaClient.getTableConfig().getMetadataPartitions();
+    List<String> partitionsToDrop;
+    try (HoodieTableFileSystemView fsView = HoodieTableMetadataUtil.getFileSystemViewForMetadataTable(metadataMetaClient)) {
+      partitionsToDrop = Stream.of(PARTITION_STATS.getPartitionPath(), COLUMN_STATS.getPartitionPath())
+          .filter(listedPartitions::contains)
+          .filter(partition -> {
+            // The restore rolls back the instants completed after the one restored to, but only those still on the active timeline.
+            // It is not known when an archived instant ran if it built the index, so a valid index can be built again as well.
+            List<FileSlice> fileSlices = HoodieTableMetadataUtil.getPartitionLatestFileSlices(metadataMetaClient, Option.of(fsView), partition);
+            return fileSlices.isEmpty() || !fileSlices.stream().allMatch(fileSlice -> completedInstants.containsInstant(fileSlice.getBaseInstantTime()));
+          })
+          .collect(Collectors.toList());
+    }
+    if (partitionsToDrop.isEmpty()) {
+      return;
+    }
+    // Partition stats cannot be updated without column stats
+    if (partitionsToDrop.contains(COLUMN_STATS.getPartitionPath()) && listedPartitions.contains(PARTITION_STATS.getPartitionPath())
+        && !partitionsToDrop.contains(PARTITION_STATS.getPartitionPath())) {
+      partitionsToDrop.add(0, PARTITION_STATS.getPartitionPath());
+    }
+    log.warn("Dropping {} of {}: they were built after the instant restored to. The next write with them enabled builds them again.",
+        partitionsToDrop, dataMetaClient.getBasePath());
+    dataMetaClient.reloadIndexMetadata();
+    partitionsToDrop.forEach(partition -> {
+      HoodieTableMetadataUtil.deleteMetadataTablePartition(dataMetaClient, engineContext, partition, false);
+      if (dataMetaClient.getIndexForMetadataPartition(partition).isPresent()) {
+        dataMetaClient.deleteIndexDefinition(partition);
+      }
+    });
   }
 
   String createRestoreInstantTime() {
