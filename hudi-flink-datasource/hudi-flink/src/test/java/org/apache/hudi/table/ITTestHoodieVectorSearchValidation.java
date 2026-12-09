@@ -24,6 +24,8 @@ import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestTableEnvs;
 
+import org.apache.flink.api.common.RuntimeExecutionMode;
+import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.EnvironmentSettings;
@@ -62,9 +64,19 @@ class ITTestHoodieVectorSearchValidation {
               DataTypes.FIELD("embedding", DataTypes.ARRAY(DataTypes.FLOAT())))
           .notNull();
 
+  private static final DataType QUERY_DATA_TYPE =
+      DataTypes.ROW(
+              DataTypes.FIELD("uuid", DataTypes.STRING().notNull()),
+              DataTypes.FIELD("ts", DataTypes.BIGINT()),
+              DataTypes.FIELD("partition", DataTypes.STRING()),
+              DataTypes.FIELD("query_id", DataTypes.INT()),
+              DataTypes.FIELD("embedding", DataTypes.ARRAY(DataTypes.FLOAT())))
+          .notNull();
+
   @TempDir File tempFile;
 
   private String path;
+  private String queriesPath;
 
   @BeforeEach
   void setUp() throws Exception {
@@ -82,6 +94,20 @@ class ITTestHoodieVectorSearchValidation {
                 1,
                 new GenericArrayData(new float[] {1.0f, 0.0f}))),
         conf);
+
+    queriesPath = new File(tempFile, "queries").toURI().toString();
+    org.apache.flink.configuration.Configuration queryConf =
+        TestConfigurations.getDefaultConf(queriesPath, QUERY_DATA_TYPE);
+    queryConf.set(FlinkOptions.TABLE_TYPE, "COPY_ON_WRITE");
+    TestData.writeData(
+        Collections.singletonList(
+            GenericRowData.of(
+                StringData.fromString("q1"),
+                1L,
+                StringData.fromString("par1"),
+                1,
+                new GenericArrayData(new float[] {1.0f, 0.0f}))),
+        queryConf);
   }
 
   static Stream<Arguments> unsupportedModes() {
@@ -178,6 +204,63 @@ class ITTestHoodieVectorSearchValidation {
                         + ")"));
     String message = exception.getMessage() == null ? exception.toString() : exception.getMessage();
     assertTrue(message.contains("read.streaming.enabled=true"), message);
+  }
+
+  @Test
+  void testStreamingJobWithBoundedDocsIsRejected() {
+    TableEnvironment tableEnv =
+        StreamTableEnvironment.create(
+            StreamExecutionEnvironment.getExecutionEnvironment(),
+            EnvironmentSettings.newInstance().inStreamingMode().build());
+    tableEnv.getConfig().set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
+    tableEnv.executeSql(
+        "CREATE TABLE docs (\n"
+            + "  uuid STRING,\n"
+            + "  ts BIGINT,\n"
+            + "  `partition` STRING,\n"
+            + "  id INT,\n"
+            + "  embedding ARRAY<FLOAT>,\n"
+            + "  PRIMARY KEY (uuid) NOT ENFORCED\n"
+            + ") WITH (\n"
+            + "  'connector' = 'hudi',\n"
+            + "  'path' = '"
+            + path
+            + "',\n"
+            + "  'table.type' = 'COPY_ON_WRITE',\n"
+            + "  'read.streaming.enabled' = 'false'\n"
+            + ")");
+    tableEnv.executeSql(
+        "CREATE TABLE queries (\n"
+            + "  uuid STRING,\n"
+            + "  ts BIGINT,\n"
+            + "  `partition` STRING,\n"
+            + "  query_id INT,\n"
+            + "  embedding ARRAY<FLOAT>,\n"
+            + "  PRIMARY KEY (uuid) NOT ENFORCED\n"
+            + ") WITH (\n"
+            + "  'connector' = 'hudi',\n"
+            + "  'path' = '"
+            + queriesPath
+            + "',\n"
+            + "  'table.type' = 'COPY_ON_WRITE',\n"
+            + "  'read.streaming.enabled' = 'true'\n"
+            + ")");
+
+    RuntimeException exception =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                tableEnv
+                    .executeSql(
+                        "SELECT q.query_id, id, score\n"
+                            + "FROM queries AS q,\n"
+                            + "LATERAL TABLE(\n"
+                            + "  VECTOR_SEARCH(TABLE docs, DESCRIPTOR(embedding), q.embedding, 2)\n"
+                            + ")")
+                    .collect()
+                    .next());
+    String message = exception.getMessage() == null ? exception.toString() : exception.getMessage();
+    assertTrue(message.contains("batch execution only"), message);
   }
 
   private static boolean vectorSearchApiAvailable() {

@@ -44,7 +44,7 @@ class TestHoodieVectorSearchSupport {
 
   @Test
   void testProviderCreatesSyncFunction() {
-    HoodieVectorSearchSupport support = support(true, false);
+    HoodieVectorSearchSupport support = support(true, false, false);
     VectorSearchContext context = context(RuntimeExecutionMode.BATCH);
 
     VectorSearchRuntimeProvider provider = support.getSearchRuntimeProvider(context);
@@ -57,7 +57,7 @@ class TestHoodieVectorSearchSupport {
 
   @Test
   void testNonSnapshotReadIsRejected() {
-    HoodieVectorSearchSupport support = support(false, false);
+    HoodieVectorSearchSupport support = support(false, false, false);
     VectorSearchContext context = context(RuntimeExecutionMode.BATCH);
 
     assertThrows(TableException.class, () -> support.getSearchRuntimeProvider(context));
@@ -65,7 +65,7 @@ class TestHoodieVectorSearchSupport {
 
   @Test
   void testStreamingReadIsRejected() {
-    HoodieVectorSearchSupport support = support(true, true);
+    HoodieVectorSearchSupport support = support(true, true, false);
     VectorSearchContext context = context(RuntimeExecutionMode.BATCH);
 
     assertThrows(TableException.class, () -> support.getSearchRuntimeProvider(context));
@@ -73,7 +73,7 @@ class TestHoodieVectorSearchSupport {
 
   @Test
   void testStreamingRuntimeModeIsRejected() {
-    HoodieVectorSearchSupport support = support(true, false);
+    HoodieVectorSearchSupport support = support(true, false, false);
     VectorSearchContext context = context(RuntimeExecutionMode.STREAMING);
 
     TableException exception =
@@ -83,8 +83,19 @@ class TestHoodieVectorSearchSupport {
   }
 
   @Test
+  void testStreamingExecutionIsRejected() {
+    HoodieVectorSearchSupport support = support(true, false, true);
+    VectorSearchContext context = context(RuntimeExecutionMode.BATCH);
+
+    TableException exception =
+        assertThrows(
+            TableException.class, () -> support.getSearchRuntimeProvider(context));
+    assertTrue(exception.getMessage().contains("batch execution only"));
+  }
+
+  @Test
   void testMultipleSearchColumnsAreRejected() {
-    HoodieVectorSearchSupport support = support(true, false);
+    HoodieVectorSearchSupport support = support(true, false, false);
     VectorSearchContext context =
         new VectorSearchRuntimeProviderContext(
             new int[][] {{1}, {0}}, batchConfig());
@@ -104,7 +115,7 @@ class TestHoodieVectorSearchSupport {
     return config;
   }
 
-  private static HoodieVectorSearchSupport support(boolean snapshotRead, boolean streamingRead) {
+  private static HoodieVectorSearchSupport support(boolean snapshotRead, boolean streamingRead, boolean streamingExecution) {
     return new HoodieVectorSearchSupport() {
       @Override
       public HoodieVectorSearchAlgorithm getVectorSearchAlgorithm(int searchColumnIndex) {
@@ -135,6 +146,11 @@ class TestHoodieVectorSearchSupport {
       }
 
       @Override
+      public boolean isStreamingExecution() {
+        return streamingExecution;
+      }
+
+      @Override
       public DynamicTableSource copy() {
         return this;
       }
@@ -146,4 +162,5 @@ class TestHoodieVectorSearchSupport {
     };
   }
 }
+
 

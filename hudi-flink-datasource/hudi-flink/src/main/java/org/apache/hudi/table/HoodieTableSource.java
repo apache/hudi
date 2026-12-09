@@ -165,6 +165,7 @@ public class HoodieTableSource extends FileIndexReader implements
   private final String defaultPartName;
   private final Configuration conf;
   private final InternalSchemaManager internalSchemaManager;
+  private final boolean streamingExecution;
 
   private int[] requiredPos;
   private long limit;
@@ -179,8 +180,18 @@ public class HoodieTableSource extends FileIndexReader implements
       List<String> partitionKeys,
       String defaultPartName,
       Configuration conf) {
+    this(schema, path, partitionKeys, defaultPartName, conf, false);
+  }
+
+  public HoodieTableSource(
+      SerializableSchema schema,
+      StoragePath path,
+      List<String> partitionKeys,
+      String defaultPartName,
+      Configuration conf,
+      boolean streamingExecution) {
     this(schema, path, partitionKeys, defaultPartName, conf, null, null, null,
-        Option.empty(), null, null, null, null);
+        Option.empty(), null, null, null, null, streamingExecution);
   }
 
   public HoodieTableSource(
@@ -197,6 +208,26 @@ public class HoodieTableSource extends FileIndexReader implements
       @Nullable Long limit,
       @Nullable HoodieTableMetaClient metaClient,
       @Nullable InternalSchemaManager internalSchemaManager) {
+    this(schema, path, partitionKeys, defaultPartName, conf, predicates, columnStatsProbe,
+        partitionPruner, dataBucketFunc, requiredPos, limit, metaClient, internalSchemaManager,
+        false);
+  }
+
+  public HoodieTableSource(
+      SerializableSchema schema,
+      StoragePath path,
+      List<String> partitionKeys,
+      String defaultPartName,
+      Configuration conf,
+      @Nullable List<Predicate> predicates,
+      @Nullable ColumnStatsProbe columnStatsProbe,
+      @Nullable PartitionPruners.PartitionPruner partitionPruner,
+      Option<Function<Integer, Integer>> dataBucketFunc,
+      @Nullable int[] requiredPos,
+      @Nullable Long limit,
+      @Nullable HoodieTableMetaClient metaClient,
+      @Nullable InternalSchemaManager internalSchemaManager,
+      boolean streamingExecution) {
     this.schema = schema;
     this.tableRowType = (RowType) this.schema.toSourceRowDataType().notNull().getLogicalType();
     this.path = path;
@@ -213,6 +244,7 @@ public class HoodieTableSource extends FileIndexReader implements
     this.metaClient = Option.ofNullable(metaClient).orElseGet(() -> StreamerUtil.metaClientForReader(conf, this.hadoopConf.unwrap()));
     this.maxCompactionMemoryInBytes = StreamerUtil.getMaxCompactionMemoryInBytes(conf);
     this.internalSchemaManager = Option.ofNullable(internalSchemaManager).orElseGet(() -> InternalSchemaManager.get(this.hadoopConf, this.metaClient));
+    this.streamingExecution = streamingExecution;
   }
 
   @Override
@@ -388,7 +420,7 @@ public class HoodieTableSource extends FileIndexReader implements
   @Override
   public DynamicTableSource copy() {
     return new HoodieTableSource(schema, path, partitionKeys, defaultPartName,
-        conf, predicates, columnStatsProbe, partitionPruner, dataBucketFunc, requiredPos, limit, metaClient, internalSchemaManager);
+        conf, predicates, columnStatsProbe, partitionPruner, dataBucketFunc, requiredPos, limit, metaClient, internalSchemaManager, streamingExecution);
   }
 
   @Override
@@ -812,6 +844,13 @@ public class HoodieTableSource extends FileIndexReader implements
   }
 
   /**
+   * Returns whether the table source was created for a streaming job.
+   */
+  public boolean isStreamingExecution() {
+    return streamingExecution;
+  }
+
+  /**
    * Returns whether this source reads as a streaming source.
    */
   public boolean isStreamingRead() {
@@ -842,7 +881,8 @@ public class HoodieTableSource extends FileIndexReader implements
             this.requiredPos,
             null,
             this.metaClient,
-            this.internalSchemaManager);
+            this.internalSchemaManager,
+            this.streamingExecution);
     return projected.getInputFormat();
   }
 

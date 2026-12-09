@@ -47,6 +47,8 @@ public interface HoodieVectorSearchSupport extends VectorSearchTableSource {
 
   boolean isStreamingRead();
 
+  boolean isStreamingExecution();
+
   @Override
   default VectorSearchRuntimeProvider getSearchRuntimeProvider(VectorSearchContext context) {
     if (!isSnapshotRead()) {
@@ -55,6 +57,10 @@ public interface HoodieVectorSearchSupport extends VectorSearchTableSource {
     if (isStreamingRead()) {
       throw new TableException(
           "VECTOR_SEARCH on a Hudi table does not support read.streaming.enabled=true");
+    }
+    if (isStreamingExecution()) {
+      throw new TableException(
+          "VECTOR_SEARCH on a Hudi table supports batch execution only");
     }
     RuntimeExecutionMode runtimeMode =
         context.runtimeConfig().getOptional(ExecutionOptions.RUNTIME_MODE).orElse(null);
