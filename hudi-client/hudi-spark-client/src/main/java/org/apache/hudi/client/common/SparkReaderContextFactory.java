@@ -42,6 +42,7 @@ import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.execution.datasources.FileFormat;
+import org.apache.spark.sql.execution.datasources.RowIndexAwareFileReader;
 import org.apache.spark.sql.execution.datasources.SparkColumnarFileReader;
 import org.apache.spark.sql.hudi.MultipleColumnarFileFormatReader;
 import org.apache.spark.sql.hudi.SparkAdapter;
@@ -112,9 +113,13 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
     } else if (metaClient.getTableConfig().getBaseFileFormat() == HoodieFileFormat.VORTEX) {
       baseFileReaderBroadcast = jsc.broadcast(
           sparkAdapter.createVortexFileReader(false, sqlConf, options, configs).getOrElse(null));
+    } else if (returningBatch) {
+      baseFileReaderBroadcast = jsc.broadcast(new RowIndexAwareFileReader(
+          sparkAdapter.createParquetFileReader(true, sqlConf, options, configs),
+          sparkAdapter.createParquetFileReader(false, sqlConf, options, configs)));
     } else {
       baseFileReaderBroadcast = jsc.broadcast(
-          sparkAdapter.createParquetFileReader(returningBatch, sqlConf, options, configs));
+          sparkAdapter.createParquetFileReader(false, sqlConf, options, configs));
     }
     // After the readers are built: building them sets configs the tasks read, such as the read support class.
     configurationBroadcast = jsc.broadcast(new SerializableConfiguration(configs));
