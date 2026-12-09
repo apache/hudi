@@ -23,6 +23,7 @@ import org.apache.hudi.adapter.CollectionInputFormatAdapter;
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.GenericInputSplit;
+import org.apache.flink.core.io.InputSplit;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
@@ -32,6 +33,7 @@ import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -42,7 +44,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Tests for {@link HoodieVectorSearchFunction}. */
+/** Tests for the shared exact vector search implementation. */
 class TestHoodieVectorSearchFunction {
 
   private static final RowType TABLE_ROW_TYPE =
@@ -66,7 +68,7 @@ class TestHoodieVectorSearchFunction {
   @Test
   void testEmptyTableReturnsNoRows() throws Exception {
     HoodieVectorSearchFunction function = function();
-    function.open(null);
+    function.open();
 
     Collection<RowData> results = function.vectorSearch(5, query(1.0f, 0.0f));
 
@@ -84,7 +86,7 @@ class TestHoodieVectorSearchFunction {
             new Configuration(),
             TABLE_ROW_TYPE,
             SEARCH_COLUMN_INDEX);
-    function.open(null);
+    function.open();
 
     assertTrue(function.vectorSearch(5, query(1.0f, 0.0f)).isEmpty());
   }
@@ -98,7 +100,7 @@ class TestHoodieVectorSearchFunction {
             row(3, 0.5f, 0.5f),
             row(4, 0.0f, 1.0f),
             row(5, -1.0f, 0.0f));
-    function.open(null);
+    function.open();
 
     List<RowData> results = new ArrayList<>(function.vectorSearch(3, query(1.0f, 0.0f)));
 
@@ -116,7 +118,7 @@ class TestHoodieVectorSearchFunction {
   void testTopKLargerThanRowCountReturnsAllRows() throws Exception {
     HoodieVectorSearchFunction function =
         function(row(1, 1.0f, 0.0f), row(2, 0.0f, 1.0f));
-    function.open(null);
+    function.open();
 
     List<RowData> results = new ArrayList<>(function.vectorSearch(10, query(1.0f, 0.0f)));
 
@@ -132,7 +134,7 @@ class TestHoodieVectorSearchFunction {
             DOUBLE_ROW_TYPE,
             doubleRow(1, 1.0d, 0.0d),
             doubleRow(2, 0.0d, 1.0d));
-    function.open(null);
+    function.open();
 
     List<RowData> results =
         new ArrayList<>(function.vectorSearch(2, doubleQuery(1.0d, 0.0d)));
@@ -149,7 +151,7 @@ class TestHoodieVectorSearchFunction {
             DOUBLE_ROW_TYPE,
             doubleRow(1, Double.MAX_VALUE, Double.MAX_VALUE),
             doubleRow(2, Double.MAX_VALUE, 0.0d));
-    function.open(null);
+    function.open();
 
     List<RowData> results =
         new ArrayList<>(
@@ -164,6 +166,22 @@ class TestHoodieVectorSearchFunction {
   }
 
   @Test
+  void testDecimalQueryVectorUsesElementValues() throws Exception {
+    HoodieVectorSearchFunction function = function(row(1, 0.0f, 1.0f));
+    function.open();
+
+    RowData decimalQuery =
+        GenericRowData.of(
+            new GenericArrayData(
+                new Object[] {new BigDecimal("0.0"), new BigDecimal("1.0")}));
+    List<RowData> results = new ArrayList<>(function.vectorSearch(1, decimalQuery));
+
+    assertEquals(1, results.size());
+    assertEquals(1, results.get(0).getInt(0));
+    assertEquals(1.0d, results.get(0).getDouble(2), 1e-6);
+  }
+
+  @Test
   void testSnapshotLoadedOnceAndReusedForQueries() throws Exception {
     CountingInputFormat input =
         new CountingInputFormat(
@@ -171,7 +189,7 @@ class TestHoodieVectorSearchFunction {
     HoodieVectorSearchFunction function =
         new HoodieVectorSearchFunction(
             () -> input, new Configuration(), TABLE_ROW_TYPE, SEARCH_COLUMN_INDEX);
-    function.open(null);
+    function.open();
 
     List<RowData> first =
         new ArrayList<>(function.vectorSearch(1, query(1.0f, 0.0f)));
@@ -186,10 +204,34 @@ class TestHoodieVectorSearchFunction {
   }
 
   @Test
+  void testPinnedSplitsAreReusedByFunctionCopies() throws Exception {
+    CountingInputFormat input =
+        new CountingInputFormat(
+            Arrays.asList(row(1, 1.0f, 0.0f), row(2, 0.0f, 1.0f)));
+    Configuration conf = new Configuration();
+    input.configure(conf);
+    List<InputSplit> splits = Arrays.asList(input.createInputSplits(1));
+
+    HoodieVectorSearchFunction first =
+        new HoodieVectorSearchFunction(
+            () -> input, conf, TABLE_ROW_TYPE, SEARCH_COLUMN_INDEX, splits);
+    HoodieVectorSearchFunction second =
+        new HoodieVectorSearchFunction(
+            () -> input, conf, TABLE_ROW_TYPE, SEARCH_COLUMN_INDEX, splits);
+    first.open();
+    second.open();
+
+    assertEquals(1, input.splitCalls);
+    assertEquals(2, input.openCalls);
+    assertEquals(2, first.vectorSearch(2, query(1.0f, 0.0f)).size());
+    assertEquals(2, second.vectorSearch(2, query(0.0f, 1.0f)).size());
+  }
+
+  @Test
   void testNullVectorsAreSkipped() throws Exception {
     HoodieVectorSearchFunction function =
         function(row(1, 1.0f, 0.0f), nullRow(2), row(3, 0.0f, 1.0f));
-    function.open(null);
+    function.open();
 
     List<RowData> results = new ArrayList<>(function.vectorSearch(5, query(1.0f, 0.0f)));
 
@@ -201,7 +243,7 @@ class TestHoodieVectorSearchFunction {
   @Test
   void testZeroVectorScoresZero() throws Exception {
     HoodieVectorSearchFunction function = function(row(1, 0.0f, 0.0f), row(2, 1.0f, 0.0f));
-    function.open(null);
+    function.open();
 
     List<RowData> results = new ArrayList<>(function.vectorSearch(2, query(1.0f, 0.0f)));
 
@@ -211,12 +253,50 @@ class TestHoodieVectorSearchFunction {
   }
 
   @Test
+  void testNonFiniteReferenceVectorIsSkippedBeforeExactMatch() throws Exception {
+    HoodieVectorSearchFunction function =
+        function(row(1, Float.NaN, 0.0f), row(2, 1.0f, 0.0f));
+    function.open();
+
+    List<RowData> results = new ArrayList<>(function.vectorSearch(1, query(1.0f, 0.0f)));
+
+    assertEquals(1, results.size());
+    assertEquals(2, results.get(0).getInt(0));
+    assertEquals(1.0d, results.get(0).getDouble(2), 1e-6);
+  }
+
+  @Test
+  void testNonFiniteQueryVectorIsRejected() throws Exception {
+    HoodieVectorSearchFunction function = function(row(1, 1.0f, 0.0f));
+    function.open();
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> function.vectorSearch(1, query(Float.NaN, 0.0f)));
+  }
+
+  @Test
   void testDimensionMismatchFails() throws Exception {
     HoodieVectorSearchFunction function = function(row(1, 1.0f, 0.0f));
-    function.open(null);
+    function.open();
 
     assertThrows(
         IllegalArgumentException.class, () -> function.vectorSearch(2, query(1.0f, 0.0f, 0.0f)));
+  }
+
+  @Test
+  void testPartialOpenClosesSplitAndPreservesOriginalException() throws Exception {
+    FailingOpenInputFormat input = new FailingOpenInputFormat();
+    HoodieVectorSearchFunction function =
+        new HoodieVectorSearchFunction(
+            () -> input, new Configuration(), TABLE_ROW_TYPE, SEARCH_COLUMN_INDEX);
+
+    IOException exception = assertThrows(IOException.class, function::open);
+
+    assertEquals("open failed", exception.getMessage());
+    assertEquals(1, input.closeCalls);
+    assertEquals(1, exception.getSuppressed().length);
+    assertEquals("close failed", exception.getSuppressed()[0].getMessage());
   }
 
   private static final class CountingInputFormat
@@ -245,6 +325,28 @@ class TestHoodieVectorSearchFunction {
     public void close() throws IOException {
       closeCalls++;
       super.close();
+    }
+  }
+
+  private static final class FailingOpenInputFormat
+      extends CollectionInputFormatAdapter<RowData> {
+    private int closeCalls;
+
+    private FailingOpenInputFormat() {
+      super(
+          Collections.singletonList(row(1, 1.0f, 0.0f)),
+          InternalSerializers.create(TABLE_ROW_TYPE));
+    }
+
+    @Override
+    public void open(GenericInputSplit split) throws IOException {
+      throw new IOException("open failed");
+    }
+
+    @Override
+    public void close() throws IOException {
+      closeCalls++;
+      throw new IOException("close failed");
     }
   }
 

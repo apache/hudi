@@ -18,14 +18,15 @@
 
 package org.apache.hudi.table;
 
-import org.apache.flink.api.common.io.InputFormat;
-import org.apache.flink.configuration.Configuration;
+import org.apache.hudi.common.vector.HoodieVectorSearchAlgorithm;
+
+import org.apache.flink.api.common.RuntimeExecutionMode;
+import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.connector.source.VectorSearchTableSource;
 import org.apache.flink.table.connector.source.search.VectorSearchFunctionProvider;
-import org.apache.flink.table.data.RowData;
-import org.apache.flink.table.types.logical.RowType;
 
+import java.io.IOException;
 import java.util.Arrays;
 
 /**
@@ -37,11 +38,10 @@ import java.util.Arrays;
  */
 public interface HoodieVectorSearchSupport extends VectorSearchTableSource {
 
-  InputFormat<RowData, ?> getVectorSearchInputFormat();
-
-  Configuration getTableConf();
-
-  RowType getTableRowType();
+  /**
+   * Builds the shared algorithm with snapshot splits pinned by the table source.
+   */
+  HoodieVectorSearchAlgorithm getVectorSearchAlgorithm(int searchColumnIndex) throws IOException;
 
   boolean isSnapshotRead();
 
@@ -56,17 +56,24 @@ public interface HoodieVectorSearchSupport extends VectorSearchTableSource {
       throw new TableException(
           "VECTOR_SEARCH on a Hudi table does not support read.streaming.enabled=true");
     }
+    RuntimeExecutionMode runtimeMode =
+        context.runtimeConfig().getOptional(ExecutionOptions.RUNTIME_MODE).orElse(null);
+    if (runtimeMode == RuntimeExecutionMode.STREAMING) {
+      throw new TableException(
+          "VECTOR_SEARCH on a Hudi table supports batch execution only");
+    }
     int[][] searchColumns = context.getSearchColumns();
     if (searchColumns.length != 1 || searchColumns[0].length != 1) {
       throw new TableException(
           "Hudi vector search supports exactly one search column, but got "
               + Arrays.deepToString(searchColumns));
     }
-    return VectorSearchFunctionProvider.of(
-        new HoodieVectorSearchFunction(
-            this::getVectorSearchInputFormat,
-            getTableConf(),
-            getTableRowType(),
-            searchColumns[0][0]));
+    try {
+      return VectorSearchFunctionProvider.of(
+          new HoodieVectorSearchFunctionAdapter(
+              getVectorSearchAlgorithm(searchColumns[0][0])));
+    } catch (IOException e) {
+      throw new TableException("Failed to resolve the Hudi snapshot for VECTOR_SEARCH", e);
+    }
   }
 }

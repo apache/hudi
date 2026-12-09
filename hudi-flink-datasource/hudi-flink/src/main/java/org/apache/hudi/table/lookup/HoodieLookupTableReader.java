@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -45,14 +46,28 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
 
   private final SerializableSupplier<InputFormat<RowData, ?>> inputFormatSupplier;
   private final Configuration conf;
+  private final List<InputSplit> providedSplits;
 
   private InputFormat inputFormat;
 
   private List<InputSplit> inputSplits;
+  private boolean splitOpen;
 
   public HoodieLookupTableReader(SerializableSupplier<InputFormat<RowData, ?>> inputFormatSupplier, Configuration conf) {
+    this(inputFormatSupplier, conf, null);
+  }
+
+  /**
+   * Creates a reader over the given splits. The splits are pinned by the caller so every subtask
+   * reads the same snapshot instead of resolving splits independently.
+   */
+  public HoodieLookupTableReader(
+      SerializableSupplier<InputFormat<RowData, ?>> inputFormatSupplier,
+      Configuration conf,
+      @Nullable List<InputSplit> splits) {
     this.inputFormatSupplier = inputFormatSupplier;
     this.conf = conf;
+    this.providedSplits = splits == null ? null : new ArrayList<>(splits);
   }
 
   public void open() throws IOException {
@@ -60,9 +75,16 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
     this.inputFormat = inputFormatSupplier.get();
     try {
       inputFormat.configure(conf);
-      this.inputSplits = Arrays.stream(inputFormat.createInputSplits(1)).collect(Collectors.toList());
+      this.inputSplits = providedSplits == null
+          ? Arrays.stream(inputFormat.createInputSplits(1)).collect(Collectors.toList())
+          : new ArrayList<>(providedSplits);
       ((RichInputFormat) inputFormat).openInputFormat();
-      inputFormat.open(inputSplits.remove(0));
+      if (!inputSplits.isEmpty()) {
+        // Mark the split as open before opening it: a format may acquire resources and then
+        // throw, and the cleanup path still needs to call close().
+        this.splitOpen = true;
+        inputFormat.open(inputSplits.remove(0));
+      }
     } catch (IOException | RuntimeException e) {
       closeSuppressing(this, e);
       throw e;
@@ -71,35 +93,52 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
 
   @Nullable
   public RowData read(RowData reuse) throws IOException {
-    if (!inputFormat.reachedEnd()) {
-      return (RowData) inputFormat.nextRecord(reuse);
-    } else {
-      while (!inputSplits.isEmpty()) {
-        // release the last itr first.
-        inputFormat.close();
-        inputFormat.open(inputSplits.remove(0));
-        if (!inputFormat.reachedEnd()) {
-          return (RowData) inputFormat.nextRecord(reuse);
+    if (inputFormat == null) {
+      return null;
+    }
+    while (true) {
+      if (splitOpen && !inputFormat.reachedEnd()) {
+        return (RowData) inputFormat.nextRecord(reuse);
+      }
+      if (inputSplits.isEmpty()) {
+        if (splitOpen) {
+          inputFormat.close();
+          splitOpen = false;
         }
+        return null;
+      }
+      if (splitOpen) {
+        inputFormat.close();
+        splitOpen = false;
+      }
+      this.splitOpen = true;
+      try {
+        inputFormat.open(inputSplits.remove(0));
+      } catch (IOException | RuntimeException e) {
+        closeSuppressing(this, e);
+        throw e;
       }
     }
-    return null;
   }
 
   @Override
   public void close() throws IOException {
     InputFormat format = this.inputFormat;
+    boolean wasSplitOpen = this.splitOpen;
     this.inputFormat = null;
     this.inputSplits = null;
+    this.splitOpen = false;
     if (format == null) {
       return;
     }
 
     if (format instanceof RichInputFormat) {
       try (Closeable ignored = ((RichInputFormat) format)::closeInputFormat) {
-        format.close();
+        if (wasSplitOpen) {
+          format.close();
+        }
       }
-    } else {
+    } else if (wasSplitOpen) {
       format.close();
     }
   }

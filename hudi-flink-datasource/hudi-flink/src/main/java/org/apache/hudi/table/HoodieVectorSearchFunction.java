@@ -19,25 +19,31 @@
 package org.apache.hudi.table;
 
 import org.apache.hudi.common.function.SerializableSupplier;
+import org.apache.hudi.common.vector.HoodieVectorSearchAlgorithm;
+import org.apache.hudi.table.lookup.HoodieLookupTableReader;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.common.io.InputFormat;
-import org.apache.flink.api.common.io.RichInputFormat;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.InputSplit;
 import org.apache.flink.table.data.ArrayData;
+import org.apache.flink.table.data.DecimalData;
+import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
-import org.apache.flink.table.functions.FunctionContext;
-import org.apache.flink.table.functions.VectorSearchFunction;
+import org.apache.flink.table.data.binary.BinaryArrayData;
 import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
+import java.io.Serializable;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -52,14 +58,19 @@ import java.util.PriorityQueue;
  * Every {@link #vectorSearch(int, RowData)} call scores those rows by cosine similarity and returns
  * the top-K matches. This is intended for small reference tables; it does not use an index.
  *
- * <p>The returned rows have the table columns in table order followed by a {@code score} column of
- * type {@code DOUBLE}, which is the row type Flink derives for {@code VECTOR_SEARCH}.
+ * <p>The returned rows have the projected table columns in table order followed by a {@code score}
+ * column of type {@code DOUBLE}, which is the row type Flink derives for {@code VECTOR_SEARCH}.
  *
- * <p>Rows whose search column is null or contains a null element are skipped. A zero-norm vector
- * scores {@code 0.0}. A vector whose dimension differs from the query dimension fails the search.
+ * <p>Rows whose search column is null, contains a null element, or contains a non-finite value are
+ * skipped. A zero-norm vector scores {@code 0.0}. A vector whose dimension differs from the query
+ * dimension fails the search.
+ *
+ * <p>This class has no Flink 2.2 vector search API dependency; the version-specific module wraps it
+ * in a {@code VectorSearchFunction}.
  */
 @Slf4j
-public class HoodieVectorSearchFunction extends VectorSearchFunction {
+public class HoodieVectorSearchFunction
+    implements HoodieVectorSearchAlgorithm, Serializable {
 
   private static final long serialVersionUID = 1L;
 
@@ -68,6 +79,7 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
   private final RowType tableRowType;
   private final int searchColumnIndex;
   private final boolean floatVector;
+  private final List<InputSplit> inputSplits;
 
   private transient Object[][] rows;
   private transient double[][] vectors;
@@ -79,15 +91,24 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
       Configuration conf,
       RowType tableRowType,
       int searchColumnIndex) {
+    this(snapshotReader, conf, tableRowType, searchColumnIndex, null);
+  }
+
+  public HoodieVectorSearchFunction(
+      SerializableSupplier<InputFormat<RowData, ?>> snapshotReader,
+      Configuration conf,
+      RowType tableRowType,
+      int searchColumnIndex,
+      @Nullable List<InputSplit> inputSplits) {
     this.snapshotReader = snapshotReader;
     this.conf = conf;
     this.tableRowType = tableRowType;
     this.searchColumnIndex = searchColumnIndex;
     this.floatVector = resolveFloatVector(tableRowType, searchColumnIndex);
+    this.inputSplits = inputSplits;
   }
 
-  @Override
-  public void open(FunctionContext context) throws Exception {
+  public void open() throws Exception {
     this.fieldGetters = new RowData.FieldGetter[tableRowType.getFieldCount()];
     for (int i = 0; i < fieldGetters.length; i++) {
       fieldGetters[i] = RowData.createFieldGetter(tableRowType.getTypeAt(i), i);
@@ -96,6 +117,13 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
   }
 
   @Override
+  public Collection<?> vectorSearch(int topK, Object queryData) throws Exception {
+    if (!(queryData instanceof RowData)) {
+      throw new IllegalArgumentException("Query data must be a Flink RowData");
+    }
+    return vectorSearch(topK, (RowData) queryData);
+  }
+
   public Collection<RowData> vectorSearch(int topK, RowData queryData) throws IOException {
     if (rows == null) {
       throw new IllegalStateException("open() must be called before vectorSearch()");
@@ -108,7 +136,7 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
     if (queryArray == null) {
       return Collections.emptyList();
     }
-    double[] query = toVector(queryArray);
+    double[] query = toQueryVector(queryArray);
     if (query == null || query.length == 0) {
       return Collections.emptyList();
     }
@@ -133,6 +161,9 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
                 query.length, i, vector.length));
       }
       double score = cosine(query, queryNorm, vector, vectorNorms[i]);
+      if (!Double.isFinite(score)) {
+        continue;
+      }
       if (top.size() < heapSize) {
         top.add(new Hit(i, score));
       } else if (top.peek() != null && top.peek().score < score) {
@@ -151,71 +182,45 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
     return results;
   }
 
-  @Override
-  public void close() throws Exception {
+  public void close() {
     this.rows = null;
     this.vectors = null;
     this.vectorNorms = null;
     this.fieldGetters = null;
-    super.close();
   }
 
-  @SuppressWarnings("unchecked")
   private void loadSnapshot() throws IOException {
-    InputFormat<RowData, InputSplit> inputFormat =
-        (InputFormat<RowData, InputSplit>) snapshotReader.get();
-    if (inputFormat == null) {
+    if (snapshotReader.get() == null) {
       this.rows = new Object[0][];
       this.vectors = new double[0][];
       this.vectorNorms = new double[0];
       return;
     }
 
-    inputFormat.configure(conf);
-    boolean richInputFormat = inputFormat instanceof RichInputFormat;
-    if (richInputFormat) {
-      ((RichInputFormat<RowData, InputSplit>) inputFormat).openInputFormat();
-    }
-
     List<Object[]> loadedRows = new ArrayList<>();
     List<double[]> loadedVectors = new ArrayList<>();
     List<Double> loadedNorms = new ArrayList<>();
     TypeSerializer<RowData> serializer = InternalSerializers.create(tableRowType);
+    HoodieLookupTableReader reader = new HoodieLookupTableReader(snapshotReader, conf, inputSplits);
     try {
-      InputSplit[] splits = inputFormat.createInputSplits(1);
-      if (splits != null) {
-        for (InputSplit split : splits) {
-          inputFormat.open(split);
-          try {
-            while (!inputFormat.reachedEnd()) {
-              RowData record = inputFormat.nextRecord(null);
-              if (record == null) {
-                break;
-              }
-              RowData copied = serializer.copy(record);
-              Object[] values = new Object[fieldGetters.length];
-              for (int i = 0; i < fieldGetters.length; i++) {
-                values[i] = fieldGetters[i].getFieldOrNull(copied);
-              }
-              loadedRows.add(values);
-              double[] vector = toVector(copied);
-              if (vector != null) {
-                // Scaling by the largest absolute component keeps the dot product finite for
-                // valid DOUBLE vectors near Double.MAX_VALUE.
-                vector = normalize(vector);
-              }
-              loadedVectors.add(vector);
-              loadedNorms.add(vector == null ? 0.0d : norm(vector));
-            }
-          } finally {
-            inputFormat.close();
-          }
+      reader.open();
+      RowData record;
+      while ((record = reader.read(null)) != null) {
+        RowData copied = serializer.copy(record);
+        Object[] values = new Object[fieldGetters.length];
+        for (int i = 0; i < fieldGetters.length; i++) {
+          values[i] = fieldGetters[i].getFieldOrNull(copied);
         }
+        loadedRows.add(values);
+        double[] vector = toVector(copied);
+        if (vector != null) {
+          vector = normalize(vector);
+        }
+        loadedVectors.add(vector);
+        loadedNorms.add(vector == null ? 0.0d : norm(vector));
       }
     } finally {
-      if (richInputFormat) {
-        ((RichInputFormat<RowData, InputSplit>) inputFormat).closeInputFormat();
-      }
+      reader.close();
     }
 
     this.rows = loadedRows.toArray(new Object[0][]);
@@ -255,9 +260,88 @@ public class HoodieVectorSearchFunction extends VectorSearchFunction {
       if (array.isNullAt(i)) {
         return null;
       }
-      vector[i] = floatVector ? array.getFloat(i) : array.getDouble(i);
+      double value = floatVector ? array.getFloat(i) : array.getDouble(i);
+      if (!Double.isFinite(value)) {
+        return null;
+      }
+      vector[i] = value;
     }
     return vector;
+  }
+
+  /**
+   * Converts the query array using its actual element representation. A SQL literal such as
+   * {@code ARRAY[0.0, 1.0]} is DECIMAL even when the search column is ARRAY&lt;FLOAT&gt;.
+   */
+  @Nullable
+  private double[] toQueryVector(ArrayData array) {
+    int size = array.size();
+    if (size == 0) {
+      return new double[0];
+    }
+    if (array instanceof GenericArrayData) {
+      Object[] boxed = ((GenericArrayData) array).toObjectArray();
+      double[] vector = new double[size];
+      for (int i = 0; i < size; i++) {
+        if (array.isNullAt(i)) {
+          return null;
+        }
+        Double converted = toDouble(boxed[i]);
+        if (converted == null || !Double.isFinite(converted)) {
+          throw new IllegalArgumentException("Query vector contains an unsupported or non-finite value");
+        }
+        vector[i] = converted;
+      }
+      return vector;
+    }
+
+    double[] vector = new double[size];
+    boolean allZero = true;
+    for (int i = 0; i < size; i++) {
+      if (array.isNullAt(i)) {
+        return null;
+      }
+      double value = floatVector ? array.getFloat(i) : array.getDouble(i);
+      if (!Double.isFinite(value)) {
+        throw new IllegalArgumentException("Query vector contains a non-finite value");
+      }
+      vector[i] = value;
+      allZero &= value == 0.0d;
+    }
+    if (!allZero) {
+      return vector;
+    }
+
+    // A SQL literal such as ARRAY[0.0, 1.0] is a DECIMAL array. Its binary layout is not a
+    // float/double array, and the primitive getters above return zero. The unscaled long values
+    // preserve the direction, and cosine similarity is scale-invariant.
+    if (array instanceof BinaryArrayData) {
+      double[] decimal = new double[size];
+      boolean anyNonZero = false;
+      for (int i = 0; i < size; i++) {
+        long unscaled = array.getLong(i);
+        decimal[i] = (double) unscaled;
+        anyNonZero |= unscaled != 0L;
+      }
+      if (anyNonZero) {
+        return decimal;
+      }
+    }
+    return vector;
+  }
+
+  @Nullable
+  private static Double toDouble(Object value) {
+    if (value instanceof Number) {
+      return ((Number) value).doubleValue();
+    }
+    if (value instanceof DecimalData) {
+      return ((DecimalData) value).toBigDecimal().doubleValue();
+    }
+    if (value instanceof BigDecimal) {
+      return ((BigDecimal) value).doubleValue();
+    }
+    return null;
   }
 
   private static double norm(double[] vector) {

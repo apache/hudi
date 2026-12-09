@@ -129,9 +129,14 @@ class ITTestHoodieVectorSearchSQL {
                 + "  'connector' = 'hudi',\n"
                 + "  'path' = '%s',\n"
                 + "  'table.type' = '%s',\n"
+                + "  %s"
                 + "  'read.streaming.enabled' = 'false'\n"
                 + ")",
-            path, tableType));
+            path,
+            tableType,
+            "MERGE_ON_READ".equals(tableType)
+                ? "'hoodie.datasource.merge.type' = 'skip_merge',\n"
+                : ""));
 
     TableResult result =
         tableEnv.executeSql(
@@ -163,6 +168,50 @@ class ITTestHoodieVectorSearchSQL {
     assertTrue((double) updated.getField(1) > (double) remaining.getField(1));
     assertTrue((double) updated.getField(1) > 0.9d);
     assertTrue((double) remaining.getField(1) < 0.1d);
+
+    // The uncast literal is DECIMAL; the query must still score the FLOAT column correctly.
+    TableResult decimalQueryResult =
+        tableEnv.executeSql(
+            "SELECT id, score\n"
+                + "FROM TABLE(\n"
+                + "  VECTOR_SEARCH(\n"
+                + "    TABLE docs,\n"
+                + "    DESCRIPTOR(embedding),\n"
+                + "    ARRAY[0.0, 1.0],\n"
+                + "    10\n"
+                + "  )\n"
+                + ")");
+    List<Row> decimalRows = CollectionUtil.iteratorToList(decimalQueryResult.collect());
+    assertEquals(2, decimalRows.size());
+    Row decimalMatch =
+        decimalRows.stream()
+            .filter(row -> Integer.valueOf(1).equals(row.getField(0)))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("row 1 is missing from the decimal query"));
+    assertTrue((double) decimalMatch.getField(1) > 0.9d);
+
+    // The view projects (id, embedding); the search column index must use that layout, not the
+    // full table layout where index 1 is ts.
+    tableEnv.executeSql("CREATE VIEW docs_view AS SELECT id, embedding FROM docs");
+    TableResult viewResult =
+        tableEnv.executeSql(
+            "SELECT id, score\n"
+                + "FROM TABLE(\n"
+                + "  VECTOR_SEARCH(\n"
+                + "    TABLE docs_view,\n"
+                + "    DESCRIPTOR(embedding),\n"
+                + "    ARRAY[CAST(1.0 AS FLOAT), CAST(0.0 AS FLOAT)],\n"
+                + "    10\n"
+                + "  )\n"
+                + ")");
+    List<Row> viewRows = CollectionUtil.iteratorToList(viewResult.collect());
+    assertEquals(2, viewRows.size());
+    Row viewMatch =
+        viewRows.stream()
+            .filter(row -> Integer.valueOf(2).equals(row.getField(0)))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("row 2 is missing from the projected view"));
+    assertTrue((double) viewMatch.getField(1) > 0.9d);
   }
 
   @ParameterizedTest

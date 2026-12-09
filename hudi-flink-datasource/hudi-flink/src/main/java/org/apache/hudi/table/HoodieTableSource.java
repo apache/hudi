@@ -33,6 +33,7 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.common.vector.HoodieVectorSearchAlgorithm;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsInference;
@@ -94,6 +95,7 @@ import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.fs.Path;
+import org.apache.flink.core.io.InputSplit;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
@@ -116,6 +118,7 @@ import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -752,10 +755,53 @@ public class HoodieTableSource extends FileIndexReader implements
   }
 
   /**
+   * Returns the options for the dedicated vector search reader. Record merging is forced for MoR
+   * tables so {@code skip_merge} cannot return deleted rows or duplicate updates.
+   */
+  public Configuration getVectorSearchConf() {
+    Configuration vectorConf = new Configuration(this.conf);
+    vectorConf.set(FlinkOptions.MERGE_TYPE, FlinkOptions.REALTIME_PAYLOAD_COMBINE);
+    return vectorConf;
+  }
+
+  /**
    * Returns the full table row type, including columns that may have been projected away.
    */
   public RowType getTableRowType() {
     return this.tableRowType;
+  }
+
+  /**
+   * Returns the row type of the current projection. Vector search indexes and returns rows in this
+   * layout so the search column index matches the reader.
+   */
+  public RowType getProducedRowType() {
+    return (RowType) getProducedDataType().notNull().getLogicalType();
+  }
+
+  /**
+   * Builds the shared vector search algorithm. The input splits are resolved once here, on the
+   * client, and pinned into the serialized function so all subtasks and retries read the same
+   * completed snapshot.
+   */
+  public HoodieVectorSearchAlgorithm getVectorSearchAlgorithm(int searchColumnIndex)
+      throws IOException {
+    Configuration vectorConf = getVectorSearchConf();
+    InputFormat<RowData, ?> inputFormat = getVectorSearchInputFormat();
+    List<InputSplit> splits = Collections.emptyList();
+    if (inputFormat != null) {
+      inputFormat.configure(vectorConf);
+      InputSplit[] splitArray = inputFormat.createInputSplits(1);
+      if (splitArray != null) {
+        splits = Arrays.asList(splitArray);
+      }
+    }
+    return new HoodieVectorSearchFunction(
+        this::getVectorSearchInputFormat,
+        vectorConf,
+        getProducedRowType(),
+        searchColumnIndex,
+        splits);
   }
 
   /**
@@ -773,30 +819,31 @@ public class HoodieTableSource extends FileIndexReader implements
   }
 
   /**
-   * Returns a snapshot input format with the full table schema, no pushed-down filters, and no limit.
-   * Vector search needs a stable layout because its function serializes the full row type and reads
-   * the search column by position.
+   * Returns a snapshot input format for the current projection, with no pushed-down filters and no
+   * limit. Vector search needs a stable layout because its function reads the search column by
+   * projected position and returns the same projected columns.
    *
    * <p>This always uses the legacy {@code InputFormat} snapshot reader; {@code read.source-v2.enabled}
    * does not change the vector search path.
    */
   public InputFormat<RowData, ?> getVectorSearchInputFormat() {
-    HoodieTableSource fullProjection =
+    Configuration vectorConf = getVectorSearchConf();
+    HoodieTableSource projected =
         new HoodieTableSource(
             this.schema,
             this.path,
             this.partitionKeys,
             this.defaultPartName,
-            this.conf,
+            vectorConf,
             Collections.emptyList(),
             null,
             null,
             Option.empty(),
-            null,
+            this.requiredPos,
             null,
             this.metaClient,
             this.internalSchemaManager);
-    return fullProjection.getInputFormat();
+    return projected.getInputFormat();
   }
 
   /**
