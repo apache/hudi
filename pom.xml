@@ -3379,12 +3379,14 @@
          On JDK 17 orc-shims adds the shaded hadoop-client-api without hadoop-client-runtime, and
          in modules where it precedes hadoop-common (hudi-spark-client, hudi-cli, hudi-utilities)
          SparkContext creation fails in UserGroupInformation. bot.yml sidesteps this by keeping
-         those modules on JDK 11; Comet's NativeBase is Java 17 bytecode, so this lane cannot. -->
+         those modules on JDK 11; Comet's NativeBase is Java 17 bytecode, so this lane cannot.
+         Activated by -Dcomet.hudi.lane, which both the comet and the baseline lane pass, so the
+         baseline runs on the same class path minus Comet. -->
     <profile>
-      <id>comet-hudi-tests</id>
+      <id>comet-hudi-lane</id>
       <activation>
         <property>
-          <name>comet.hudi.tests</name>
+          <name>comet.hudi.lane</name>
         </property>
       </activation>
       <dependencyManagement>

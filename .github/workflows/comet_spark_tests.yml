@@ -49,9 +49,10 @@ env:
   # plain parquet on a MiniDFSCluster (hdfs://) segfaults in libhdfs, and with a shared fork that
   # crash would erase every test after it in the module. Passed to every install and test command.
   # Test settings both lanes share; LANE_ARGS (set per job) is COMET_ARGS on the comet lane and
-  # BASELINE_ARGS on the baseline lane.
-  BASELINE_ARGS: -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
-  COMET_ARGS: -Dcomet.hudi.build -Dcomet.hudi.tests -Ddatafusion.comet.version=1.2.0-hudi-261208 -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
+  # BASELINE_ARGS on the baseline lane. -Dcomet.hudi.lane turns on the root pom's JDK 17 test class
+  # path repair, which both lanes need.
+  BASELINE_ARGS: -Dcomet.hudi.lane -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
+  COMET_ARGS: -Dcomet.hudi.lane -Dcomet.hudi.build -Dcomet.hudi.tests -Ddatafusion.comet.version=1.2.0-hudi-261208 -Dsurefire.rerunFailingTestsCount=0 -Dsurefire.reuseForks=false
   # Keep in sync with COMET_VERSION in packaging/hudi-spark-native-bundle/comet/COMET_PIN.
   COMET_VERSION: 1.2.0-hudi-261208
   # Table version the tests write. HoodieTableVersion.current() is 10 on this branch while the native
