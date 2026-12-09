@@ -50,7 +50,7 @@ CREATE TABLE my_ai_table (
 TBLPROPERTIES (
     primaryKey = 'id',
     type = 'cow',
-    hoodie.record.merger.impls = 'org.apache.hudi.DefaultSparkRecordMerger',
+    hoodie.write.record.merge.custom.implementation.classes = 'org.apache.hudi.DefaultSparkRecordMerger',
     hoodie.table.base.file.format = 'lance'
 );
 
@@ -63,7 +63,7 @@ CREATE TABLE my_ai_table_mor (
 TBLPROPERTIES (
     primaryKey = 'id',
     type = 'mor',
-    hoodie.record.merger.impls = 'org.apache.hudi.DefaultSparkRecordMerger',
+    hoodie.write.record.merge.custom.implementation.classes = 'org.apache.hudi.DefaultSparkRecordMerger',
     hoodie.table.base.file.format = 'lance'
 );
 ```

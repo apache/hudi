@@ -2,7 +2,7 @@
 title: SQL DDL
 summary: "In this page, we discuss using SQL DDL commands with Hudi"
 toc: true
-last_modified_at: 2026-09-30T18:50:00+08:00
+last_modified_at: 2026-12-08T17:12:15
 ---
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
@@ -181,7 +181,7 @@ CREATE TABLE products (
 TBLPROPERTIES (
     primaryKey = 'product_id',
     type = 'cow',
-    hoodie.record.merger.impls = 'org.apache.hudi.DefaultSparkRecordMerger'
+    hoodie.write.record.merge.custom.implementation.classes = 'org.apache.hudi.DefaultSparkRecordMerger'
 );
 
 -- Other element types
@@ -359,7 +359,7 @@ CREATE TABLE my_ai_table (
 TBLPROPERTIES (
     primaryKey = 'id',
     type = 'cow',
-    hoodie.record.merger.impls = 'org.apache.hudi.DefaultSparkRecordMerger',
+    hoodie.write.record.merge.custom.implementation.classes = 'org.apache.hudi.DefaultSparkRecordMerger',
     hoodie.table.base.file.format = 'lance'
 );
 ```

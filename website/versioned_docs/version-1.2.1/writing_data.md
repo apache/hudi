@@ -1,7 +1,7 @@
 ---
 title: Batch Writes
 keywords: [hudi, incremental, batch, processing]
-last_modified_at: 2026-05-27T00:00:00-00:00
+last_modified_at: 2026-12-08T17:12:15
 ---
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
@@ -539,7 +539,7 @@ Set `hoodie.table.base.file.format=lance` on the write options:
    .format("hudi")
    .option("hoodie.table.name", "my_ai_table")
    .option("hoodie.datasource.write.recordkey.field", "id")
-   .option("hoodie.record.merger.impls",
+   .option("hoodie.write.record.merge.custom.implementation.classes",
            "org.apache.hudi.DefaultSparkRecordMerger")
    .option("hoodie.table.base.file.format", "lance")
    .mode("overwrite")
