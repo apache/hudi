@@ -75,6 +75,7 @@ public class ReflectionUtils {
     try {
       return getClass(clazz).getConstructor(constructorArgTypes).newInstance(constructorArgs);
     } catch (InstantiationException | IllegalAccessException | InvocationTargetException | NoSuchMethodException e) {
+      rethrowIfError(e);
       throw new HoodieException("Unable to instantiate class " + clazz, e);
     }
   }
@@ -274,7 +275,19 @@ public class ReflectionUtils {
     } catch (NoSuchMethodException e) {
       throw new HoodieException(String.format("Unable to find the method %s of the class %s ",  methodName, clazz), e);
     } catch (InvocationTargetException | IllegalAccessException e) {
+      rethrowIfError(e);
       throw new HoodieException(String.format("Unable to invoke the method %s of the class %s ", methodName, clazz), e);
+    }
+  }
+
+  /**
+   * Rethrows the {@link Error}, such as an {@link OutOfMemoryError}, that the reflectively invoked code raised, if any.
+   * Call it before wrapping a reflective failure: wrapped in a {@link HoodieException}, an Error reaches handlers
+   * meant for ordinary failures, which keep running on a JVM in an unknown state and hide the real cause.
+   */
+  public static void rethrowIfError(ReflectiveOperationException e) {
+    if (e instanceof InvocationTargetException && e.getCause() instanceof Error) {
+      throw (Error) e.getCause();
     }
   }
 
