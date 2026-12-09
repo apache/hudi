@@ -815,6 +815,37 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  @Test
+  def testPlainInsertsGetNewFileBucketsByTheirSize(): Unit = {
+    // 100 records of the estimated size fill a base file. A plain insert reads its input in the
+    // last stage before the routing, so its inserts are counted by a pass of their own.
+    val sizing = Map(
+      "hoodie.parquet.max.file.size" -> "10000",
+      "hoodie.copyonwrite.record.size.estimate" -> "100")
+    val nonPartitioned = Map(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
+    // (name, key generator, rows, new-file buckets: ceil(450 / 100) = 5, and 3 * ceil(250 / 100) = 9)
+    val cases = Seq(
+      ("non_partitioned", nonPartitioned, (0 until 450).map(i => (f"n$i%03d", "p0", 1L, "v1")), 5),
+      ("partitioned", Map.empty[String, String],
+        Seq("p0", "p1", "p2").flatMap(p => (0 until 250).map(i => (f"$p-$i%03d", p, 1L, "v1"))), 9))
+    val written = cases.map { case (name, keyGen, rows, _) =>
+      val tableName = s"test_table_plain_insert_sizing_$name"
+      Assertions.assertEquals(rows.sorted, writeOnBothPaths(tableName, sizing ++ keyGen, Seq("insert" -> rows)), name)
+      val newFileTasks = newFileWriteTasks(tempDir.resolve(s"${tableName}_true").toString)
+      Assertions.assertEquals(rows.size.toLong, newFileTasks.values.sum, name)
+      val baseFiles = Seq("true", "false").map(enabled => latestFileByFileGroup(tempDir.resolve(s"${tableName}_$enabled").toString).size)
+      (name, newFileTasks, baseFiles)
+    }
+    // Each new-file bucket gets a write task of its own.
+    Assertions.assertEquals(cases.map(c => c._1 -> c._4), written.map(w => w._1 -> w._2.size),
+      s"inserts per write task ${written.map(w => w._1 -> w._2)}")
+    // A base file per bucket at least, and the handles of both paths roll files over on size.
+    cases.zip(written).foreach { case ((name, _, _, buckets), (_, _, baseFiles)) =>
+      Assertions.assertTrue(baseFiles.head >= buckets && baseFiles.head <= 2 * baseFiles(1),
+        s"$name: base files on the DataFrame and the record path $baseFiles")
+    }
+  }
+
   /** The number of records each write task (by its partition) of the last commit wrote into new file groups. */
   private def newFileWriteTasks(path: String): Map[String, Long] = {
     val metaClient = HoodieTableMetaClient.builder()
