@@ -96,7 +96,6 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
     configs.set(HoodieReaderConfig.BLOB_INLINE_READ_MODE.key(), HoodieReaderConfig.BLOB_INLINE_READ_MODE_CONTENT);
     configs.set(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE().key(), sqlConf.getConfString(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE().key()));
     configs.set(SQLConf.PARQUET_WRITE_LEGACY_FORMAT().key(), sqlConf.getConfString(SQLConf.PARQUET_WRITE_LEGACY_FORMAT().key()));
-    configurationBroadcast = jsc.broadcast(new SerializableConfiguration(configs));
     // Broadcast: BaseFilereader.
     if (metaClient.getTableConfig().isMultipleBaseFileFormatsEnabled()) {
       SparkColumnarFileReader parquetFileReader = sparkAdapter.createParquetFileReader(false, sqlConf, options, configs);
@@ -117,6 +116,8 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
       baseFileReaderBroadcast = jsc.broadcast(
           sparkAdapter.createParquetFileReader(returningBatch, sqlConf, options, configs));
     }
+    // After the readers are built: building them sets configs the tasks read, such as the read support class.
+    configurationBroadcast = jsc.broadcast(new SerializableConfiguration(configs));
     // Broadcast: TableConfig.
     HoodieTableConfig tableConfig = metaClient.getTableConfig();
     tableConfigBroadcast = jsc.broadcast(tableConfig);
