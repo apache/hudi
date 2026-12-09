@@ -33,7 +33,11 @@ public class SimpleSchemaProvider extends SchemaProvider {
     this.sourceSchema = sourceSchema.toAvroSchema();
   }
 
+  /**
+   * @deprecated since 1.2.0, use {@link #getSourceHoodieSchema()} instead.
+   */
   @Override
+  @Deprecated
   public Schema getSourceSchema() {
     return sourceSchema;
   }

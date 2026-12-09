@@ -19,7 +19,7 @@
 
 package org.apache.spark.sql.hudi.dml.others
 
-import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, ScalaAssertionSupport}
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSparkUtils, ScalaAssertionSupport}
 import org.apache.hudi.DataSourceWriteOptions.SPARK_SQL_OPTIMIZED_WRITES
 import org.apache.hudi.common.config.{HoodieReaderConfig, HoodieStorageConfig}
 import org.apache.hudi.common.table.timeline.HoodieTimeline
@@ -40,7 +40,7 @@ import org.slf4j.LoggerFactory
 class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSupport {
   private val log = LoggerFactory.getLogger(getClass)
 
-  test("Test MergeInto Basic") {
+  testWithMergeHandles("Test MergeInto Basic") {
     Seq(true, false).foreach { sparkSqlOptimizedWrites =>
       withRecordType()(withTempDir { tmp =>
         withSparkSqlSessionConfig("hoodie.payload.combined.schema.validate" -> "false",
@@ -182,7 +182,7 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
    *
    * The test also provides test coverage for "Test merge into allowed patterns of assignment clauses".
    */
-  test("Test MergeInto with more than once update actions") {
+  testWithMergeHandles("Test MergeInto with more than once update actions") {
 
     withTempDir { tmp =>
       val targetTable = generateTableName
@@ -311,7 +311,7 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
     spark.sessionState.conf.unsetConf("hoodie.index.type")
   }
 
-  test("Test MergeInto with ignored record") {
+  testWithMergeHandles("Test MergeInto with ignored record") {
     withRecordType()(withTempDir { tmp =>
       withSQLConf("hoodie.payload.combined.schema.validate" -> "true") {
         val sourceTable = generateTableName
@@ -469,6 +469,69 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
               Seq(4, 1, "partition=2023-10-01"),
               Seq(7, 1, "partition=2023-10-01"))
           }
+        }
+      }
+    }
+  }
+
+  testWithMergeHandles("Test MergeInto with global index into a small file group of a MOR table") {
+    withTempDir { tmp =>
+      for (indexType <- Seq("GLOBAL_SIMPLE", "GLOBAL_BLOOM"); mergeMode <- Seq("COMMIT_TIME_ORDERING", "EVENT_TIME_ORDERING")) {
+        withSQLConf("hoodie.index.type" -> indexType) {
+          val targetTable = generateTableName
+          spark.sql(
+            s"""
+               | create table $targetTable (id int, name string, price double, ts long) using hudi
+               | tblproperties (type = 'mor', primaryKey = 'id', orderingFields = 'ts', 'hoodie.record.merge.mode' = '$mergeMode')
+               | location '${tmp.getCanonicalPath}/$targetTable'
+             """.stripMargin)
+          spark.sql(s"insert into $targetTable values (1, 'a1', 10.0, 1000), (2, 'a2', 20.0, 1000), (3, 'a3', 30.0, 1000)")
+          // The updates and the insert share the small file group, so they go through the merge handle
+          spark.sql(
+            s"""
+               | merge into $targetTable t using (
+               |   select 1 as id, 'a1m' as name, 5.0D as price, 2000L as ts
+               |   union all select 2, 'a2m', 6.0D, 2000L
+               |   union all select 3, 'a3m', 7.0D, 500L
+               |   union all select 4, 'a4', 40.0D, 2000L) s
+               | on t.id = s.id
+               | when matched then update set id = s.id, name = s.name, price = s.price + 1, ts = s.ts
+               | when not matched then insert *
+             """.stripMargin)
+          // Event-time ordering keeps the current version of id 3, whose ordering value is higher
+          val expectedId3 = if (mergeMode == "EVENT_TIME_ORDERING") Seq(3, "a3", 30.0, 1000) else Seq(3, "a3m", 8.0, 500)
+          checkAnswer(s"select id, name, price, ts from $targetTable order by id")(
+            Seq(1, "a1m", 6.0, 2000), Seq(2, "a2m", 7.0, 2000), expectedId3, Seq(4, "a4", 40.0, 2000))
+        }
+      }
+    }
+  }
+
+  testWithMergeHandles("Test MergeInto with global index moving a record into a small file group") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        withSQLConf("hoodie.index.type" -> "GLOBAL_SIMPLE") {
+          val targetTable = generateTableName
+          spark.sql(
+            s"""
+               | create table $targetTable (id int, name string, price double, ts long, dt string) using hudi
+               | tblproperties (type = '$tableType', primaryKey = 'id', orderingFields = 'ts')
+               | partitioned by (dt)
+               | location '${tmp.getCanonicalPath}/$targetTable'
+             """.stripMargin)
+          spark.sql(s"insert into $targetTable values (1, 'a1', 10.0, 1000, 'p1'), (2, 'a2', 20.0, 1000, 'p2')")
+          // The moved record and the new one are inserted into the small file group of partition p2
+          spark.sql(
+            s"""
+               | merge into $targetTable t using (
+               |   select 1 as id, 'a1m' as name, 5.0D as price, 2000L as ts, 'p2' as dt
+               |   union all select 3, 'a3', 30.0D, 2000L, 'p2') s
+               | on t.id = s.id
+               | when matched then update set id = s.id, name = s.name, price = s.price + 1, ts = s.ts, dt = s.dt
+               | when not matched then insert *
+             """.stripMargin)
+          checkAnswer(s"select id, name, price, ts, dt from $targetTable order by id")(
+            Seq(1, "a1m", 6.0, 2000, "p2"), Seq(2, "a2", 20.0, 1000, "p2"), Seq(3, "a3", 30.0, 2000, "p2"))
         }
       }
     }
@@ -670,7 +733,7 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
     }
   }
 
-  test("Test MergeInto For PreCombineField") {
+  testWithMergeHandles("Test MergeInto For PreCombineField") {
     withRecordType()(withTempDir { tmp =>
       withSQLConf("hoodie.payload.combined.schema.validate" -> "true", MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key() -> "0") {
         Seq("cow", "mor").foreach { tableType =>
@@ -915,7 +978,7 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
     }
   }
 
-  test("Test MergeInto with combination of delete update insert") {
+  testWithMergeHandles("Test MergeInto with combination of delete update insert") {
     withRecordType()(withTempDir { tmp =>
       withSQLConf("hoodie.payload.combined.schema.validate" -> "true") {
         val sourceTable = generateTableName
@@ -1210,7 +1273,7 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
     })
   }
 
-  test("Test MereInto With Null Fields") {
+  testWithMergeHandles("Test MereInto With Null Fields") {
     withRecordType()(withTempDir { tmp =>
       withSQLConf("hoodie.payload.combined.schema.validate" -> "true") {
         val types = Seq(
@@ -1487,7 +1550,7 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
     }
   }
 
-  test("Test MergeInto with partial update and insert") {
+  testWithMergeHandles("Test MergeInto with partial update and insert") {
     withSQLConf(MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key() -> "0") {
 
 
@@ -1771,6 +1834,43 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
     }
   }
 
+  test("Test MergeInto with not matched by source clause") {
+    // Spark parses the clause since 3.4
+    if (HoodieSparkUtils.gteqSpark3_4) {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (
+             |  id int,
+             |  name string,
+             |  price double,
+             |  ts int
+             | ) using hudi
+             | tblproperties (
+             |  primaryKey = 'id',
+             |  preCombineField = 'ts'
+             | )
+             | location '${tmp.getCanonicalPath}'
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 1000), (2, 'a2', 20.0, 1000)")
+
+        Seq("delete", "update set price = 0.0").foreach { action =>
+          checkExceptionContain(
+            s"""
+               | merge into $tableName t
+               | using (select 1 as id, 'a1n' as name, 11.0 as price, 1001 as ts) s
+               | on t.id = s.id
+               | when matched then update set *
+               | when not matched by source then $action
+             """.stripMargin)("WHEN NOT MATCHED BY SOURCE clause is not supported in MERGE INTO statement on a Hudi table")
+        }
+        checkAnswer(s"select id, name, price, ts from $tableName")(
+          Seq(1, "a1", 10.0, 1000), Seq(2, "a2", 20.0, 1000))
+      }
+    }
+  }
+
   test("Test MergeInto with non existent target table") {
     withTempDir { tmp =>
       val sourceTable = generateTableName
@@ -1786,7 +1886,7 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
          """.stripMargin)
       spark.sql(s"insert into $sourceTable values(1, 'a1', 10, 1000)")
       val nonExistentTable = "hudi_test_table"
-      val exception = intercept[org.apache.spark.sql.AnalysisException] {
+      val exception = intercept[Exception] {
         spark.sql(
           s"""
              | MERGE INTO $nonExistentTable AS target
@@ -1797,6 +1897,13 @@ class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSuppo
              |   ts = source.ts
              | WHEN NOT MATCHED THEN INSERT *
          """.stripMargin)
+      }
+      if (HoodieSparkUtils.gteqSpark4_2) {
+        assert(exception.isInstanceOf[org.apache.spark.SparkException],
+          s"Expected SparkException on Spark 4.2+, but got: ${exception.getClass.getName}")
+      } else {
+        assert(exception.isInstanceOf[org.apache.spark.sql.AnalysisException],
+          s"Expected AnalysisException on Spark < 4.2, but got: ${exception.getClass.getName}")
       }
       assert(exception.getMessage.contains("TABLE_OR_VIEW_NOT_FOUND") ||
         exception.getMessage.contains("Table or view not found"),

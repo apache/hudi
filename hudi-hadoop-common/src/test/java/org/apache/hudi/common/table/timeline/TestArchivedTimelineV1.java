@@ -40,6 +40,7 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.HoodieLogFormat;
 import org.apache.hudi.common.table.log.HoodieLogFormat.Writer;
+import org.apache.hudi.common.table.log.HoodieLogFormatWriter;
 import org.apache.hudi.common.table.log.block.HoodieAvroDataBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
 import org.apache.hudi.common.table.timeline.versioning.clean.CleanPlanV2MigrationHandler;
@@ -50,7 +51,6 @@ import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.util.CompactionUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
-import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathFilter;
 
@@ -445,7 +445,7 @@ public class TestArchivedTimelineV1 extends HoodieCommonTestHarness {
   @ValueSource(strings = {"hudi_0_13_0_archive", "hudi_0_8_0_archive"})
   void shouldReadArchivedFileAndValidateContent(String archivePath) {
     String path = this.getClass().getClassLoader().getResource(archivePath).getPath() + "/.commits_.archive.1_1-0-1";
-    assertDoesNotThrow(() -> readAndValidateArchivedFile(path, metaClient.getStorage()));
+    assertDoesNotThrow(() -> readAndValidateArchivedFile(path));
   }
 
   @Test
@@ -524,9 +524,9 @@ public class TestArchivedTimelineV1 extends HoodieCommonTestHarness {
     assertTrue(archivedTimeline.getInstantDetails(commit05).isPresent(), "commit metadata for ts=05 must be loaded");
   }
 
-  private void readAndValidateArchivedFile(String path, HoodieStorage storage) throws IOException {
+  private void readAndValidateArchivedFile(String path) throws IOException {
     try (HoodieLogFormat.Reader reader = HoodieLogFormat.newReader(
-        storage, new HoodieLogFile(path), HoodieSchema.fromAvroSchema(HoodieArchivedMetaEntry.getClassSchema()))) {
+        metaClient, new HoodieLogFile(path), HoodieSchema.fromAvroSchema(HoodieArchivedMetaEntry.getClassSchema()))) {
 
       while (reader.hasNext()) {
         HoodieLogBlock block = reader.next();
@@ -835,16 +835,23 @@ public class TestArchivedTimelineV1 extends HoodieCommonTestHarness {
   }
 
   private Writer buildWriter(StoragePath archiveFilePath) throws IOException {
-    return HoodieLogFormat.newWriterBuilder().onParentPath(archiveFilePath.getParent())
-        .withFileId(archiveFilePath.getName()).withFileExtension(HoodieArchivedLogFile.ARCHIVE_EXTENSION)
-        .withStorage(metaClient.getStorage()).withInstantTime("").build();
+    return HoodieLogFormatWriter.builder()
+        .withParentPath(archiveFilePath.getParent())
+        .withLogFileId(archiveFilePath.getName())
+        .withFileExtension(HoodieArchivedLogFile.ARCHIVE_EXTENSION)
+        .withStorage(metaClient.getStorage())
+        .withInstantTime("")
+        .build();
   }
 
   private Writer buildWriter(StoragePath archiveFilePath, int logVersion) throws IOException {
-    return HoodieLogFormat.newWriterBuilder().onParentPath(archiveFilePath.getParent())
-        .withFileId(archiveFilePath.getName()).withFileExtension(HoodieArchivedLogFile.ARCHIVE_EXTENSION)
+    return HoodieLogFormatWriter.builder().withParentPath(archiveFilePath.getParent())
+        .withLogFileId(archiveFilePath.getName())
+        .withFileExtension(HoodieArchivedLogFile.ARCHIVE_EXTENSION)
         .withLogVersion(logVersion)
-        .withStorage(metaClient.getStorage()).withInstantTime("").build();
+        .withStorage(metaClient.getStorage())
+        .withInstantTime("")
+        .build();
   }
 
   private void writeArchiveLog(Writer writer, List<IndexedRecord> records) throws Exception {

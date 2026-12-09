@@ -215,6 +215,45 @@ class TestMetadataProcedure extends HoodieSparkProcedureTestBase {
     }
   }
 
+  test("Test Call show_metadata_table_column_stats Procedure on a column without statistics") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""
+           |create table $tableName (
+           |  c1 int,
+           |  c2 double,
+           |  c3 long
+           |) using hudi
+           | location '${tmp.getCanonicalPath}/$tableName'
+           | tblproperties (
+           |  primaryKey = 'c1',
+           |  orderingFields = 'c3',
+           |  hoodie.metadata.enable="true",
+           |  hoodie.metadata.index.column.stats.enable="true"
+           | )
+       """.stripMargin)
+      // Parquet reads no min / max for a DOUBLE chunk holding NaN: the file holds no statistics for c2
+      spark.sql(
+        s"""
+           |insert into table $tableName
+           |values (1, CAST('NaN' AS DOUBLE), 1000), (2, CAST(1.5 AS DOUBLE), 2000)
+           |""".stripMargin)
+
+      val withoutStats = spark.sql(s"""call show_metadata_table_column_stats(table => '$tableName', targetColumns => 'c2')""").collect()
+      assertResult(1)(withoutStats.length)
+      assertResult("null")(withoutStats(0).getAs[String]("min_value"))
+      assertResult("null")(withoutStats(0).getAs[String]("max_value"))
+      assert(withoutStats(0).isNullAt(withoutStats(0).fieldIndex("null_number")))
+
+      val withStats = spark.sql(s"""call show_metadata_table_column_stats(table => '$tableName', targetColumns => 'c3')""").collect()
+      assertResult(1)(withStats.length)
+      assertResult("1000")(withStats(0).getAs[String]("min_value"))
+      assertResult("2000")(withStats(0).getAs[String]("max_value"))
+      assertResult(0L)(withStats(0).getAs[Long]("null_number"))
+    }
+  }
+
   test("Test Call show_metadata_column_stats_overlap Procedure") {
     withTempDir { tmp =>
       val tableName = generateTableName
@@ -270,6 +309,21 @@ class TestMetadataProcedure extends HoodieSparkProcedureTestBase {
           metadataStats(0)(9)
         }
       }
+      // The filter runs against the procedure output schema, where "Average overlap" is a
+      // DoubleType column that a decimal literal has to widen against. See HUDI #19632.
+      val kept = spark.sql(
+        s"""call show_metadata_column_stats_overlap(table => '$tableName', targetColumns => 'c1',
+           | filter => '`Average overlap` >= 0.0')""".stripMargin).collect()
+      assertResult(1) {
+        kept.length
+      }
+      // Average overlap is a mean file count, never negative, so this keeps nothing.
+      val dropped = spark.sql(
+        s"""call show_metadata_column_stats_overlap(table => '$tableName', targetColumns => 'c1',
+           | filter => '`Average overlap` < 0.0')""".stripMargin).collect()
+      assertResult(0) {
+        dropped.length
+      }
     }
   }
 
@@ -298,9 +352,12 @@ class TestMetadataProcedure extends HoodieSparkProcedureTestBase {
 
       // collect metadata stats for table
       val metadataStats = spark.sql(s"""call show_metadata_table_stats(table => '$tableName')""").collect()
-      assertResult(0) {
-        metadataStats.length
-      }
+      assert(
+        metadataStats.exists(row =>
+          row.getString(0) == "partitionCount" && row.getString(1).toInt > 0
+        ),
+        metadataStats.mkString(", ")
+      )
     }
   }
 

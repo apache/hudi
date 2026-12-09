@@ -18,19 +18,20 @@
 
 package org.apache.hudi.source.split;
 
-import lombok.ToString;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.util.Option;
 
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
+import lombok.ToString;
 import org.apache.flink.api.connector.source.SourceSplit;
 
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -96,6 +97,11 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
   @Override
   public String splitId() {
     return String.join(":", String.valueOf(splitNum), fileId);
+  }
+
+  /** Stable across restore when the split number can be reused for a later commit. */
+  public String trackingKey() {
+    return String.join("\0", splitId(), Objects.toString(partitionPath, ""), Objects.toString(latestCommit, ""));
   }
 
   public void consume() {

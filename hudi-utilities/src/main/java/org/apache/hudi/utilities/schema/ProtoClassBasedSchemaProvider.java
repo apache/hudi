@@ -21,8 +21,8 @@ package org.apache.hudi.utilities.schema;
 
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.schema.internal.HoodieSchemaException;
 import org.apache.hudi.common.util.ReflectionUtils;
-import org.apache.hudi.internal.schema.HoodieSchemaException;
 import org.apache.hudi.utilities.config.ProtoClassBasedSchemaProviderConfig;
 import org.apache.hudi.utilities.sources.helpers.ProtoConversionUtil;
 
@@ -78,7 +78,11 @@ public class ProtoClassBasedSchemaProvider extends SchemaProvider {
     }
   }
 
+  /**
+   * @deprecated since 1.2.0, use {@link #getSourceHoodieSchema()} instead.
+   */
   @Override
+  @Deprecated
   public Schema getSourceSchema() {
     if (schema == null) {
       try {
@@ -92,7 +96,11 @@ public class ProtoClassBasedSchemaProvider extends SchemaProvider {
     return schema;
   }
 
+  /**
+   * @deprecated since 1.2.0, use {@link #getTargetHoodieSchema()} instead.
+   */
   @Override
+  @Deprecated
   public Schema getTargetSchema() {
     return getSourceSchema();
   }

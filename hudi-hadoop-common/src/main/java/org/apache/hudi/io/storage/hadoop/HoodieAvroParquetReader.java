@@ -19,23 +19,25 @@
 
 package org.apache.hudi.io.storage.hadoop;
 
-import org.apache.hudi.avro.HoodieAvroUtils;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaRepair;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.util.FileFormatUtils;
 import org.apache.hudi.common.util.HoodieAvroParquetReaderIterator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ParquetReaderIterator;
+import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.io.storage.HoodieAvroFileReader;
-import org.apache.hudi.io.storage.HoodieFileReader;
-import org.apache.hudi.io.storage.HoodieIOFactory;
+import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
+import org.apache.hudi.core.io.storage.HoodieFileReader;
+import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
@@ -43,12 +45,14 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroReadSupport;
 import org.apache.parquet.avro.AvroSchemaConverter;
 import org.apache.parquet.avro.HoodieAvroParquetReaderBuilder;
 import org.apache.parquet.hadoop.ParquetInputFormat;
 import org.apache.parquet.hadoop.ParquetReader;
-import org.apache.parquet.schema.HoodieSchemaRepair;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.schema.MessageType;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -69,6 +73,7 @@ public class HoodieAvroParquetReader extends HoodieAvroFileReader {
   private final HoodieStorage storage;
   private final FileFormatUtils parquetUtils;
   private final List<ParquetReaderIterator> readerIterators = new ArrayList<>();
+  private Option<MessageType> fileParquetSchema = Option.empty();
   private Option<HoodieSchema> fileSchema = Option.empty();
 
   public HoodieAvroParquetReader(HoodieStorage storage, StoragePath path) {
@@ -124,9 +129,19 @@ public class HoodieAvroParquetReader extends HoodieAvroFileReader {
     // Lazy initialization with caching: read schema from parquet file footer on first call,
     // then cache it in fileSchema to avoid repeated I/O on subsequent calls
     return fileSchema.orElseGet(() -> {
-      HoodieSchema schema = parquetUtils.readSchema(storage, path);
+      // Same conversion as ParquetUtils.readSchema, from the footer cached for the variant reconstruction.
+      HoodieSchema schema = getAvroSchemaConverter(storage.getConf().unwrapAs(Configuration.class))
+          .convert(getParquetSchema());
       fileSchema = Option.ofNullable(schema);
       return schema;
+    });
+  }
+
+  private MessageType getParquetSchema() {
+    return fileParquetSchema.orElseGet(() -> {
+      MessageType messageType = ParquetUtils.readFileMetadataOnly(storage, path).getFileMetaData().getSchema();
+      fileParquetSchema = Option.of(messageType);
+      return messageType;
     });
   }
 
@@ -185,20 +200,24 @@ public class HoodieAvroParquetReader extends HoodieAvroFileReader {
     //       sure that in case the file-schema is not equal to read-schema we'd still
     //       be able to read that file (in case projection is a proper one)
     Configuration hadoopConf = storage.getConf().unwrapCopyAs(Configuration.class);
-    HoodieSchema repairedFileSchema = HoodieSchemaRepair.repairLogicalTypes(getSchema(), schema);
+    // If the on-disk file shreds variant columns, read them in their shredded (typed_value-bearing)
+    // shape and reconstruct the unshredded variant per-record below (#18931). null when not needed.
+    HoodieVariantReconstruction reconstruction = HoodieVariantReconstruction.create(getSchema(), getParquetSchema(), schema, storage);
+    HoodieSchema readSchema = reconstruction == null ? schema : reconstruction.intermediateSchema();
+    HoodieSchema repairedFileSchema = HoodieSchemaRepair.repairLogicalTypes(getSchema(), readSchema);
     Option<HoodieSchema> promotedSchema = Option.empty();
-    if (!renamedColumns.isEmpty() || HoodieAvroUtils.recordNeedsRewriteForExtendedAvroTypePromotion(repairedFileSchema.toAvroSchema(), schema.toAvroSchema())) {
+    if (!renamedColumns.isEmpty() || HoodieAvroUtils.recordNeedsRewriteForExtendedAvroTypePromotion(repairedFileSchema.toAvroSchema(), readSchema.toAvroSchema())) {
       AvroReadSupport.setAvroReadSchema(hadoopConf, repairedFileSchema.toAvroSchema());
       AvroReadSupport.setRequestedProjection(hadoopConf, repairedFileSchema.toAvroSchema());
-      promotedSchema = Option.of(schema);
+      promotedSchema = Option.of(readSchema);
     } else {
-      AvroReadSupport.setAvroReadSchema(hadoopConf, schema.toAvroSchema());
-      AvroReadSupport.setRequestedProjection(hadoopConf, schema.toAvroSchema());
+      AvroReadSupport.setAvroReadSchema(hadoopConf, readSchema.toAvroSchema());
+      AvroReadSupport.setRequestedProjection(hadoopConf, readSchema.toAvroSchema());
     }
+    HadoopInputFile inputFile = HadoopInputFile.fromPath(new Path(path.toUri()), hadoopConf);
     ParquetReader<IndexedRecord> reader =
-        new HoodieAvroParquetReaderBuilder<IndexedRecord>(path)
-            .withTableSchema(getAvroSchemaConverter(hadoopConf).convert(schema))
-            .withConf(hadoopConf)
+        ParquetUtils.withHadoopReadOptions(new HoodieAvroParquetReaderBuilder<IndexedRecord>(inputFile)
+                .withTableSchema(getAvroSchemaConverter(hadoopConf).convert(readSchema)), inputFile)
             .set(AvroSchemaConverter.ADD_LIST_ELEMENT_RECORDS, hadoopConf.get(AvroSchemaConverter.ADD_LIST_ELEMENT_RECORDS))
             .set(ParquetInputFormat.STRICT_TYPE_CHECKING, hadoopConf.get(ParquetInputFormat.STRICT_TYPE_CHECKING))
             .build();
@@ -206,7 +225,10 @@ public class HoodieAvroParquetReader extends HoodieAvroFileReader {
         ? new HoodieAvroParquetReaderIterator(reader, promotedSchema.get(), renamedColumns)
         : new ParquetReaderIterator<>(reader);
     readerIterators.add(parquetReaderIterator);
-    return parquetReaderIterator;
+    if (reconstruction == null) {
+      return parquetReaderIterator;
+    }
+    return new CloseableMappingIterator<>(parquetReaderIterator, reconstruction::reconstruct);
   }
 
   @Override

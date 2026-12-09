@@ -18,9 +18,9 @@
 
 package org.apache.hudi.common.model;
 
-import org.apache.hudi.avro.AvroRecordContext;
-import org.apache.hudi.avro.HoodieAvroUtils;
-import org.apache.hudi.avro.JoinedGenericRecord;
+import org.apache.hudi.common.avro.AvroRecordContext;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
+import org.apache.hudi.common.avro.JoinedGenericRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.util.ConfigUtils;
@@ -43,8 +43,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Properties;
-
-import static org.apache.hudi.common.table.HoodieTableConfig.POPULATE_META_FIELDS;
 
 /**
  * This only use by reader returning.
@@ -281,7 +279,11 @@ public class HoodieAvroIndexedRecord extends HoodieRecord<IndexedRecord> {
     GenericRecord record = (GenericRecord) data;
     String key;
     String partition;
-    if (keyGen.isPresent() && !Boolean.parseBoolean(props.getOrDefault(POPULATE_META_FIELDS.key(), POPULATE_META_FIELDS.defaultValue().toString()).toString())) {
+    // Resolve via hoodie.meta.fields.mode — reading the deprecated boolean alone would report
+    // "populated" for a selective-mode table (whose _hoodie_record_key column is null), sending us
+    // down the meta-column branch below and NPE-ing on the null field.
+    boolean recordKeyPopulated = MetaFieldsMode.resolve(props).isRecordKeyPopulated();
+    if (keyGen.isPresent() && !recordKeyPopulated) {
       BaseKeyGenerator keyGeneratorOpt = keyGen.get();
       key = keyGeneratorOpt.getRecordKey(record);
       partition = keyGeneratorOpt.getPartitionPath(record);
@@ -313,7 +315,7 @@ public class HoodieAvroIndexedRecord extends HoodieRecord<IndexedRecord> {
         KeyGeneratorOptions.KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED.defaultValue()));
     return OrderingValues.create(
         orderingFields,
-        field -> (Comparable<?>) HoodieAvroUtils.getNestedFieldVal((GenericRecord) data, field, true, consistentLogicalTimestampEnabled));
+        field -> (Comparable<?>) AvroRecordContext.getOrderingValueFromIndexedRecord(data, field, consistentLogicalTimestampEnabled));
   }
 
   private void decodeRecord(Schema recordSchema) {

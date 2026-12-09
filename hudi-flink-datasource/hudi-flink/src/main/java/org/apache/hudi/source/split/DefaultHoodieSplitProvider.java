@@ -28,7 +28,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
-
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.PriorityBlockingQueue;
@@ -43,6 +42,8 @@ public class DefaultHoodieSplitProvider implements HoodieSplitProvider {
   private final Map<Integer, Queue<HoodieSourceSplit>> pendingSplits;
   private final HoodieSplitAssigner splitAssigner;
   private final SerializableComparator<HoodieSourceSplit> comparator;
+  // Queue mutations hold the provider lock. Discovery and metrics can read the count from other threads.
+  private volatile int pendingSplitCount;
   private CompletableFuture<Void> availableFuture;
 
   /**
@@ -57,15 +58,13 @@ public class DefaultHoodieSplitProvider implements HoodieSplitProvider {
   }
 
   @Override
-  public Option<HoodieSourceSplit> getNext(int subTaskId, @Nullable String hostname) {
-    if (pendingSplits.containsKey(subTaskId)) {
-      Queue<HoodieSourceSplit> splits = pendingSplits.get(subTaskId);
-      if (!splits.isEmpty()) {
-        return Option.of(splits.poll());
-      }
+  public synchronized Option<HoodieSourceSplit> getNext(int subTaskId, @Nullable String hostname) {
+    Queue<HoodieSourceSplit> queue = pendingSplits.get(subTaskId);
+    HoodieSourceSplit split = queue == null ? null : queue.poll();
+    if (split != null) {
+      pendingSplitCount--;
     }
-
-    return Option.empty();
+    return Option.ofNullable(split);
   }
 
   @Override
@@ -78,12 +77,13 @@ public class DefaultHoodieSplitProvider implements HoodieSplitProvider {
     addSplits(splits);
   }
 
-  private void addSplits(Collection<HoodieSourceSplit> splits) {
+  private synchronized void addSplits(Collection<HoodieSourceSplit> splits) {
     for (HoodieSourceSplit split : splits) {
       int taskId = splitAssigner.assign(split);
       Queue<HoodieSourceSplit> queue = pendingSplits.computeIfAbsent(
           taskId, k -> new PriorityBlockingQueue<>(DEFAULT_SPLIT_QUEUE_SIZE, comparator));
       queue.add(split);
+      pendingSplitCount++;
 
       // complete pending future if new splits are discovered
       completeAvailableFuturesIfNeeded();
@@ -104,7 +104,7 @@ public class DefaultHoodieSplitProvider implements HoodieSplitProvider {
   }
 
   @Override
-  public CompletableFuture<Void> isAvailable() {
+  public synchronized CompletableFuture<Void> isAvailable() {
     if (availableFuture == null) {
       availableFuture = new CompletableFuture<>();
     }
@@ -113,7 +113,7 @@ public class DefaultHoodieSplitProvider implements HoodieSplitProvider {
 
   @Override
   public int pendingSplitCount() {
-    return pendingSplits.values().stream().mapToInt(Collection::size).sum();
+    return pendingSplitCount;
   }
 
   @Override
@@ -121,7 +121,7 @@ public class DefaultHoodieSplitProvider implements HoodieSplitProvider {
     throw new UnsupportedOperationException("Pending records is not supported in DefaultSplitProvider.");
   }
 
-  private synchronized void completeAvailableFuturesIfNeeded() {
+  private void completeAvailableFuturesIfNeeded() {
     if (availableFuture != null && !pendingSplits.isEmpty()) {
       availableFuture.complete(null);
     }

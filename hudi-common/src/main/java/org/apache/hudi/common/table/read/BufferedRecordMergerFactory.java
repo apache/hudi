@@ -22,10 +22,13 @@ import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.RecordContext;
+import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.DeleteRecord;
 import org.apache.hudi.common.model.HoodieAvroRecordMerger;
 import org.apache.hudi.common.model.HoodieRecordMerger;
+import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.PartialUpdateMode;
 import org.apache.hudi.common.util.HoodieRecordUtils;
 import org.apache.hudi.common.util.Option;
@@ -33,14 +36,38 @@ import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieIOException;
 
+import lombok.AccessLevel;
+import lombok.NoArgsConstructor;
+
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Factory to create a {@link BufferedRecordMerger}.
  */
+@NoArgsConstructor(access = AccessLevel.PRIVATE)
 public class BufferedRecordMergerFactory {
 
-  private BufferedRecordMergerFactory() {
+  private static final Set<String> BUILT_IN_PAYLOADS = new HashSet<>(Arrays.asList(
+      OverwriteWithLatestAvroPayload.class.getName(), DefaultHoodieRecordPayload.class.getName()));
+
+  /**
+   * Whether merging a log record into a base record of the table needs more than the two records' ordering values:
+   * anything but commit-time or event-time ordering with the built-in merging, such as a custom merger, a payload
+   * class other than the built-in ones, or partial updates. Such merges read whole rows.
+   */
+  public static boolean needsFullRowMerge(HoodieTableConfig tableConfig) {
+    return needsFullRowMerge(tableConfig.getRecordMergeMode(), Option.ofNullable(tableConfig.getPayloadClass()),
+        tableConfig.getPartialUpdateMode());
+  }
+
+  public static boolean needsFullRowMerge(RecordMergeMode mergeMode, Option<String> payloadClass,
+                                          Option<PartialUpdateMode> partialUpdateMode) {
+    return !(mergeMode == RecordMergeMode.COMMIT_TIME_ORDERING || mergeMode == RecordMergeMode.EVENT_TIME_ORDERING)
+        || payloadClass.map(className -> !className.isEmpty() && !BUILT_IN_PAYLOADS.contains(className)).orElse(false)
+        || partialUpdateMode.isPresent();
   }
 
   public static <T> BufferedRecordMerger<T> create(HoodieReaderContext<T> readerContext,
@@ -88,7 +115,8 @@ public class BufferedRecordMergerFactory {
       default:
         if (payloadClasses.isPresent()) {
           if (payloadClasses.get().getRight().equals("org.apache.spark.sql.hudi.command.payload.ExpressionPayload")) {
-            return new ExpressionPayloadRecordMerger<>(readerContext.getRecordContext(), recordMerger, payloadClasses.get().getRight(), readerSchema, props);
+            HoodieSchema mergedRecordSchema = readerContext.getSchemaHandler() == null ? null : readerContext.getSchemaHandler().getMergedRecordSchema();
+            return new ExpressionPayloadRecordMerger<>(readerContext.getRecordContext(), recordMerger, payloadClasses.get().getRight(), readerSchema, props, mergedRecordSchema);
           } else {
             return new CustomPayloadRecordMerger<>(readerContext.getRecordContext(), recordMerger, payloadClasses.get().getLeft(), readerSchema, props);
           }
@@ -109,6 +137,7 @@ public class BufferedRecordMergerFactory {
     }
 
     @Override
+    @Deprecated
     public Option<DeleteRecord> deltaMerge(DeleteRecord deleteRecord, BufferedRecord<T> existingRecord) {
       return Option.of(deleteRecord);
     }
@@ -138,6 +167,9 @@ public class BufferedRecordMergerFactory {
     @Override
     public Option<BufferedRecord<T>> deltaMerge(BufferedRecord<T> newRecord,
                                                 BufferedRecord<T> existingRecord) {
+      if (newRecord.isDelete()) {
+        return Option.of(newRecord);
+      }
       if (existingRecord != null) {
         HoodieSchema newSchema = recordContext.getSchemaFromBufferRecord(newRecord);
         newRecord = partialUpdateHandler.partialMerge(
@@ -153,6 +185,9 @@ public class BufferedRecordMergerFactory {
     @Override
     public BufferedRecord<T> finalMerge(BufferedRecord<T> olderRecord,
                                      BufferedRecord<T> newerRecord) {
+      if (newerRecord.isDelete()) {
+        return newerRecord;
+      }
       HoodieSchema newSchema = recordContext.getSchemaFromBufferRecord(newerRecord);
       newerRecord = partialUpdateHandler.partialMerge(
           newerRecord,
@@ -184,6 +219,7 @@ public class BufferedRecordMergerFactory {
     }
 
     @Override
+    @Deprecated
     public Option<DeleteRecord> deltaMerge(DeleteRecord deleteRecord, BufferedRecord<T> existingRecord) {
       return deltaMergeDeleteRecord(deleteRecord, existingRecord, recordContext);
     }
@@ -215,6 +251,9 @@ public class BufferedRecordMergerFactory {
 
     @Override
     public Option<BufferedRecord<T>> deltaMerge(BufferedRecord<T> newRecord, BufferedRecord<T> existingRecord) {
+      if (newRecord.isDelete()) {
+        return super.deltaMerge(newRecord, existingRecord);
+      }
       if (existingRecord == null) {
         return Option.of(newRecord);
       } else if (shouldKeepNewerRecord(existingRecord, newRecord)) {
@@ -241,6 +280,9 @@ public class BufferedRecordMergerFactory {
 
     @Override
     public BufferedRecord<T> finalMerge(BufferedRecord<T> olderRecord, BufferedRecord<T> newerRecord) {
+      if (newerRecord.isDelete()) {
+        return super.finalMerge(olderRecord, newerRecord);
+      }
       if (newerRecord.isCommitTimeOrderingDelete()) {
         return newerRecord;
       }
@@ -296,6 +338,9 @@ public class BufferedRecordMergerFactory {
 
     @Override
     public Option<BufferedRecord<T>> deltaMerge(BufferedRecord<T> newRecord, BufferedRecord<T> existingRecord) throws IOException {
+      if (newRecord.isDelete()) {
+        return deleteRecordMerger.deltaMerge(newRecord, existingRecord);
+      }
       if (existingRecord == null) {
         return Option.of(newRecord);
       }
@@ -317,12 +362,16 @@ public class BufferedRecordMergerFactory {
     }
 
     @Override
+    @Deprecated
     public Option<DeleteRecord> deltaMerge(DeleteRecord deleteRecord, BufferedRecord<T> existingRecord) {
       return this.deleteRecordMerger.deltaMerge(deleteRecord, existingRecord);
     }
 
     @Override
     public BufferedRecord<T> finalMerge(BufferedRecord<T> olderRecord, BufferedRecord<T> newerRecord) throws IOException {
+      if (newerRecord.isDelete()) {
+        return deleteRecordMerger.finalMerge(olderRecord, newerRecord);
+      }
       // TODO(HUDI-7843): decouple the merging logic from the merger
       //  and use the record merge mode to control how to merge partial updates
       return recordMerger.get().partialMerge(olderRecord, newerRecord, readerSchema, recordContext, props);
@@ -362,11 +411,22 @@ public class BufferedRecordMergerFactory {
    */
   private static class ExpressionPayloadRecordMerger<T> extends CustomPayloadRecordMerger<T> {
     private final HoodieRecordMerger deltaMerger;
+    // null when no record is already merged
+    private final Integer mergedRecordSchemaId;
 
     public ExpressionPayloadRecordMerger(RecordContext<T> recordContext, Option<HoodieRecordMerger> recordMerger, String incomingPayloadClass,
-                                         HoodieSchema readerSchema, TypedProperties props) {
+                                         HoodieSchema readerSchema, TypedProperties props, HoodieSchema mergedRecordSchema) {
       super(recordContext, recordMerger, incomingPayloadClass, readerSchema, props);
       this.deltaMerger = HoodieRecordUtils.mergerToPreCombineMode(recordMerger.get());
+      this.mergedRecordSchemaId = mergedRecordSchema == null ? null : recordContext.encodeSchema(mergedRecordSchema);
+    }
+
+    @Override
+    public BufferedRecord<T> finalMerge(BufferedRecord<T> olderRecord, BufferedRecord<T> newerRecord) throws IOException {
+      if (mergedRecordSchemaId != null && mergedRecordSchemaId.equals(newerRecord.getSchemaId())) {
+        return newerRecord;
+      }
+      return super.finalMerge(olderRecord, newerRecord);
     }
 
     @Override
@@ -441,6 +501,7 @@ public class BufferedRecordMergerFactory {
     public abstract Option<BufferedRecord<T>> deltaMergeRecords(BufferedRecord<T> newRecord, BufferedRecord<T> existingRecord) throws IOException;
 
     @Override
+    @Deprecated
     public Option<DeleteRecord> deltaMerge(DeleteRecord deleteRecord, BufferedRecord<T> existingRecord) {
       BufferedRecord<T> deleteBufferedRecord = BufferedRecords.fromDeleteRecord(deleteRecord, recordContext);
       try {
@@ -470,7 +531,7 @@ public class BufferedRecordMergerFactory {
       return Option.empty();
     }
     Comparable existingOrderingVal = existingRecord.getOrderingValue();
-    Comparable deleteOrderingVal = recordContext.convertOrderingValueToEngineType(deleteRecord.getOrderingValue());
+    Comparable deleteOrderingVal = recordContext.getOrderingValue(deleteRecord);
     // Checks the ordering value does not equal to 0
     // because we use 0 as the default value which means natural order
     boolean chooseExisting = !OrderingValues.isDefault(deleteOrderingVal)

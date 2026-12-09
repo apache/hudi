@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogStorageFormat
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.JoinType
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, Join, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, Join, LogicalPlan, UnresolvedWith}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.internal.SQLConf
 
@@ -78,6 +78,38 @@ trait HoodieCatalystPlansUtils {
    * notMatchedBySourceActions: Seq[MergeAction]) extends BinaryCommand with SupportsSubquery
    */
   def unapplyMergeIntoTable(plan: LogicalPlan): Option[(LogicalPlan, LogicalPlan, Expression)]
+
+  /**
+   * Whether the [[MergeIntoTable]] carries {@code WHEN NOT MATCHED BY SOURCE} actions, which it can
+   * since Spark 3.4.0 (see [[unapplyMergeIntoTable]]).
+   */
+  def hasNotMatchedBySourceActions(plan: LogicalPlan): Boolean
+
+  /**
+   * Resolves the assignments of an {@code UPDATE}, or of an action of a {@code MERGE INTO}, against
+   * the target table the way Spark aligns them for a table supporting row-level operations: an
+   * assignment to a nested field becomes an assignment of its rebuilt top-level struct, and
+   * repeated or conflicting assignments of a field fail the analysis. Without the store assignment
+   * policy, assignments that only set top-level attributes are returned as they are.
+   *
+   * @param attrs                      output attributes of the target table
+   * @param assignments                assignments of the statement or the action
+   * @param isInsert                   whether the assignments belong to an insert action
+   * @param applyStoreAssignmentPolicy whether each value is checked and cast under the store
+   *                                   assignment policy, as for a table supporting row-level operations
+   * @return one assignment for each top-level attribute that the assignments set
+   */
+  def resolveRowLevelAssignments(attrs: Seq[Attribute],
+                                 assignments: Seq[Assignment],
+                                 isInsert: Boolean,
+                                 applyStoreAssignmentPolicy: Boolean): Seq[Assignment]
+
+  /**
+   * Lets an assignment resolve whose value Spark cannot cast to the type of its key, such as a struct
+   * with the fields of the key in another order, so that [[resolveRowLevelAssignments]] checks the
+   * value as written.
+   */
+  def deferAssignmentCast(assignment: Assignment): Assignment
 
   /**
    * Decomposes [[MatchCreateIndex]] into its arguments with accommodation.
@@ -179,4 +211,16 @@ trait HoodieCatalystPlansUtils {
    * [[org.apache.spark.sql.execution.streaming.runtime]] package
    */
   def extractJsonFromSerializedOffset(offset: Any): Option[String]
+
+  /**
+   * Applies `f` to the plan of each CTE definition of an [[UnresolvedWith]]. The CTE definitions are
+   * not children of [[UnresolvedWith]], so plan transforms do not reach them.
+   *
+   * Before Spark 4.1:
+   *   cteRelations: Seq[(String, SubqueryAlias)]
+   *
+   * Since Spark 4.1:
+   *   cteRelations: Seq[(String, SubqueryAlias, Option[Int])]
+   */
+  def transformCteDefinitions(withClause: UnresolvedWith, f: LogicalPlan => LogicalPlan): LogicalPlan
 }

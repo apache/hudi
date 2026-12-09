@@ -126,7 +126,6 @@ class TestRepairsProcedure extends HoodieSparkProcedureTestBase {
       val out = fs.create(path)
       prevProps.store(out, "hudi properties")
       out.close()
-      fs.close()
 
       // create commit instant
       val newProps: URL = this.getClass.getClassLoader.getResource("table-config.properties")
@@ -139,6 +138,7 @@ class TestRepairsProcedure extends HoodieSparkProcedureTestBase {
           |[hoodie.datasource.write.drop.partition.columns,false,false]
           |[hoodie.datasource.write.hive_style_partitioning,true,null]
           |[hoodie.datasource.write.partitionpath.urlencode,false,null]
+          |[hoodie.meta.fields.mode,ALL,null]
           |[hoodie.record.merge.mode,EVENT_TIME_ORDERING,null]
           |[hoodie.table.checksum,,]
           |[hoodie.table.create.schema,,]

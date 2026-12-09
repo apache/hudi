@@ -25,7 +25,6 @@ import org.apache.hudi.avro.model.HoodieCleanMetadata
 import org.apache.hudi.client.SparkRDDWriteClient
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.client.transaction.SimpleConcurrentFileWritesConflictResolutionStrategy
-import org.apache.hudi.client.transaction.lock.InProcessLockProvider
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieFailedWritesCleaningPolicy, HoodieTableType, WriteConcurrencyMode, WriteOperationType}
 import org.apache.hudi.common.table.HoodieTableMetaClient
@@ -34,6 +33,7 @@ import org.apache.hudi.common.table.timeline.TimelineMetadataUtils.deserializeAv
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.recordsToStrings
 import org.apache.hudi.config.{HoodieCleanConfig, HoodieClusteringConfig, HoodieCompactionConfig, HoodieLockConfig, HoodieWriteConfig}
+import org.apache.hudi.core.transaction.lock.InProcessLockProvider
 import org.apache.hudi.exception.HoodieWriteConflictException
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions
 import org.apache.hudi.metadata.{HoodieBackedTableMetadata, MetadataPartitionType}
@@ -41,8 +41,7 @@ import org.apache.hudi.util.{JavaConversions, JFunction}
 
 import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BitwiseOr, EqualNullSafe, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, IsNotNull, IsNull, LessThanOrEqual, Literal, Not, Or}
-import org.apache.spark.sql.hudi.DataSkippingUtils
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BitwiseOr, EqualNullSafe, EqualTo, Expression, GreaterThanOrEqual, IsNotNull, IsNull, LessThanOrEqual, Literal, Not, Or}
 import org.apache.spark.sql.types.StringType
 import org.junit.jupiter.api.{Tag, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
@@ -146,6 +145,25 @@ class TestPartitionStatsIndex extends PartitionStatsIndexTestBase {
     // there should not be any partition stats
     metaClient = HoodieTableMetaClient.reload(metaClient)
     assertFalse(metaClient.getTableConfig.getMetadataPartitions.contains(MetadataPartitionType.PARTITION_STATS.getPartitionPath))
+  }
+
+  /**
+   * Test case to validate that on a partitioned table, partition stats can be disabled independently while column
+   * stats remains enabled: the column stats index is still built but the partition stats index is not.
+   */
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieTableType])
+  def testColumnStatsEnabledWithPartitionStatsDisabled(tableType: HoodieTableType): Unit = {
+    val hudiOpts = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name(),
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key -> "false")
+    doWriteAndValidateDataAndPartitionStats(hudiOpts, operation = DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL, saveMode = SaveMode.Overwrite, validate = false)
+    doWriteAndValidateDataAndPartitionStats(hudiOpts, operation = DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL, saveMode = SaveMode.Append, validate = false)
+    // column stats should be built, but partition stats should not be present in the MDT
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+    val metadataPartitions = metaClient.getTableConfig.getMetadataPartitions
+    assertTrue(metadataPartitions.contains(MetadataPartitionType.COLUMN_STATS.getPartitionPath))
+    assertFalse(metadataPartitions.contains(MetadataPartitionType.PARTITION_STATS.getPartitionPath))
   }
 
   /**
@@ -612,23 +630,23 @@ class TestPartitionStatsIndex extends PartitionStatsIndexTestBase {
     val largeFilter1 = And(largeFilter, IsNull(attribute("c10")))
     validateContainsNullAndValueFilters(largeFilter1, indexedColumns, true)
 
-    // Not(IsNull(...)) → IsNotNull(...)
+    // Not(IsNull(...))
     dataFilter = Not(IsNull(attribute("c1")))
-    // Because pushDownNot should translate Not(IsNull(...)) -> IsNotNull(...)
+    // NOT is looked through, so this is classified like IsNull(c1)
     // The result should be true if c1 is in indexedCols
     validateContainsNullAndValueFilters(dataFilter, Seq("c1"), expectedValue = true)
     // If c1 is not indexed, result should be false
     validateContainsNullAndValueFilters(dataFilter, Seq("c2"), expectedValue = false)
 
-    // Not(IsNotNull(...)) → IsNull(...)
+    // Not(IsNotNull(...))
     dataFilter = Not(IsNotNull(attribute("c2")))
-    // pushDownNot translates Not(IsNotNull(...)) -> IsNull(...)
+    // NOT is looked through, so this is classified like IsNotNull(c2)
     validateContainsNullAndValueFilters(dataFilter, Seq("c2"), expectedValue = true)
 
     // Not(EqualNullSafe(attr, Literal(null, ...)))
     dataFilter = Not(EqualNullSafe(attribute("c3"), Literal("value")))
-    // This doesn’t have a direct pushDownNot pattern unless you explicitly handle it,
-    // but verifying that it doesn’t break your logic is useful.
+    // NOT is looked through; the inner <=> compares against a non-null literal,
+    // so it does not read null counts.
     validateContainsNullAndValueFilters(dataFilter, Seq("c3"), expectedValue = false)
 
     // Double-Negation: Not(Not(IsNull(...)))
@@ -656,7 +674,7 @@ class TestPartitionStatsIndex extends PartitionStatsIndexTestBase {
 
   def validateContainsNullAndValueFilters(dataFilter: Expression, indexedCols: Seq[String],
                                           expectedValue: Boolean): Unit = {
-    assertEquals(expectedValue, DataSkippingUtils.containsNullOrValueCountBasedFilters(dataFilter, indexedCols))
+    assertEquals(expectedValue, PartitionStatsIndexSupport.readsNullOrValueCounts(dataFilter, indexedCols))
   }
 
   private def literal(value: String): Literal = {
@@ -664,19 +682,8 @@ class TestPartitionStatsIndex extends PartitionStatsIndexTestBase {
   }
 
   def generateColStatsExprForGreaterthanOrEquals(colName: String, colValue: String): Expression = {
-    // Mirrors the helper in TestColumnStatsIndexWithSQL — keeps the two test files
-    // in sync around the null-safety OR-guard added by withUnreliableStatsGuard.
-    val innerExpr = And(
-      LessThanOrEqual(UnresolvedAttribute(colName + "_minValue"), literal(colValue)),
-      GreaterThanOrEqual(UnresolvedAttribute(colName + "_maxValue"), literal(colValue))
-    )
-    Or(
-      innerExpr,
-      And(
-        IsNull(UnresolvedAttribute(colName + "_minValue")),
-        GreaterThan(UnresolvedAttribute("valueCount"), UnresolvedAttribute(colName + "_nullCount"))
-      )
-    )
+    val expectedExpr: Expression = GreaterThanOrEqual(UnresolvedAttribute(colName + "_maxValue"), literal(colValue))
+    And(LessThanOrEqual(UnresolvedAttribute(colName + "_minValue"), literal(colValue)), expectedExpr)
   }
 
   def verifyQueryPredicate(hudiOpts: Map[String, String]): Unit = {

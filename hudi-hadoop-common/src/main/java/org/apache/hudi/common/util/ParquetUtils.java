@@ -21,34 +21,43 @@ package org.apache.hudi.common.util;
 
 import org.apache.hudi.avro.HoodieAvroWriteSupport;
 import org.apache.hudi.common.config.HoodieConfig;
+import org.apache.hudi.common.config.HoodieStorageConfig;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.util.collection.ClosableIterator;
-import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.core.io.HoodieParquetConfigInjector;
+import org.apache.hudi.core.io.ParquetZstdCompressionLevelInjector;
+import org.apache.hudi.core.io.storage.HoodieFileWriter;
+import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.MetadataNotFoundException;
-import org.apache.hudi.io.storage.HoodieFileWriter;
-import org.apache.hudi.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.metadata.HoodieIndexVersion;
-import org.apache.hudi.stats.HoodieColumnRangeMetadata;
-import org.apache.hudi.stats.ValueMetadata;
-import org.apache.hudi.stats.ValueType;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
+import org.apache.hudi.metadata.stats.ValueMetadata;
+import org.apache.hudi.metadata.stats.ValueType;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroParquetReader;
 import org.apache.parquet.avro.AvroReadSupport;
+import org.apache.parquet.avro.AvroWriteSupport;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.crypto.DecryptionPropertiesFactory;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetReader;
@@ -56,6 +65,7 @@ import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.DecimalMetadata;
 import org.apache.parquet.schema.MessageType;
@@ -70,6 +80,8 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -77,7 +89,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -97,6 +108,42 @@ import static org.apache.parquet.format.converter.ParquetMetadataConverter.SKIP_
 public class ParquetUtils extends FileFormatUtils {
 
   /**
+   * Whether the write config asks for the legacy two-level Parquet list layout, through
+   * {@link HoodieStorageConfig#PARQUET_WRITE_LEGACY_FORMAT_ENABLED} or {@link AvroWriteSupport#WRITE_OLD_LIST_STRUCTURE}.
+   * Without either the standard three-level layout is written, which can hold a null array element.
+   */
+  public static boolean isLegacyListFormatConfigured(HoodieConfig config) {
+    return Boolean.parseBoolean(config.getStringOrDefault(HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED, "false"))
+        || Boolean.parseBoolean(config.getStringOrDefault(AvroWriteSupport.WRITE_OLD_LIST_STRUCTURE, "false"));
+  }
+
+  /**
+   * Returns the configs of the given config that choose the Parquet list layout a writer of a Parquet log block
+   * writes: the table format and the legacy list layout settings, see {@link #isLegacyListFormatConfigured}.
+   */
+  public static Map<String, String> getListLayoutConfigs(HoodieConfig config) {
+    Map<String, String> configs = new HashMap<>();
+    for (String key : Arrays.asList(HoodieTableConfig.TABLE_FORMAT.key(),
+        HoodieStorageConfig.PARQUET_WRITE_LEGACY_FORMAT_ENABLED.key(), AvroWriteSupport.WRITE_OLD_LIST_STRUCTURE)) {
+      if (config.contains(key)) {
+        configs.put(key, config.getString(key));
+      }
+    }
+    return configs;
+  }
+
+  /**
+   * Applies built-in injectors followed by the user-defined injector to the configurations used by a Parquet writer.
+   */
+  public static Pair<StorageConfiguration, HoodieConfig> injectParquetWriterConfigs(
+      StoragePath path, StorageConfiguration storageConf, HoodieConfig hoodieConfig) {
+    Pair<StorageConfiguration, HoodieConfig> injectedConfigs =
+        ParquetZstdCompressionLevelInjector.INSTANCE.injectConfig(path, storageConf, hoodieConfig);
+    return HoodieParquetConfigInjector.applyConfigInjector(
+        path, injectedConfigs.getLeft(), injectedConfigs.getRight());
+  }
+
+  /**
    * Read the rowKey list matching the given filter, from the given parquet file. If the filter is empty, then this will
    * return all the rowkeys and corresponding positions.
    *
@@ -108,6 +155,98 @@ public class ParquetUtils extends FileFormatUtils {
   @Override
   public Set<Pair<String, Long>> filterRowKeys(HoodieStorage storage, StoragePath filePath, Set<String> filter) {
     return filterParquetRowKeys(storage, new Path(filePath.toUri()), filter, HoodieSchemaUtils.getRecordKeySchema());
+  }
+
+  /**
+   * Read the rowKey list matching the given filter, from the given parquet file. If the filter is empty, then this will
+   * return all the rowkeys and corresponding positions. The rows of a file written by a system other than Hudi carry no
+   * record key; every row is keyed by the file path relative to the table base path and the row position instead.
+   *
+   * @param storage  {@link HoodieStorage} instance.
+   * @param filePath The parquet file path.
+   * @param basePath The table base path.
+   * @param filter   record keys filter
+   * @return Set Set of pairs of row key and position matching candidateRecordKeys
+   */
+  @Override
+  public Set<Pair<String, Long>> filterRowKeys(HoodieStorage storage, StoragePath filePath, StoragePath basePath, Set<String> filter) {
+    Set<Pair<String, Long>> rowKeys = new HashSet<>();
+    long rowPosition = 0;
+    try (ClosableIterator<String> rowKeyIterator = getRowKeyIterator(storage, filePath, basePath)) {
+      while (rowKeyIterator.hasNext()) {
+        String rowKey = rowKeyIterator.next();
+        if (filter.isEmpty() || filter.contains(rowKey)) {
+          rowKeys.add(Pair.of(rowKey, rowPosition));
+        }
+        rowPosition++;
+      }
+    }
+    return rowKeys;
+  }
+
+  /**
+   * Streams the row keys of the given parquet file, which was written by a system other than Hudi and carries no
+   * record key. Every row is keyed by the file path relative to the table base path and the row position, the same
+   * key the secondary index generates for it. Only the row count is read from the file, no column.
+   *
+   * @param storage  {@link HoodieStorage} instance.
+   * @param filePath The parquet file path.
+   * @param basePath The table base path.
+   * @return {@link ClosableIterator} of the row keys in row order
+   */
+  @Override
+  public ClosableIterator<String> getRowKeyIterator(HoodieStorage storage, StoragePath filePath, StoragePath basePath) {
+    String relativeFilePath = FSUtils.getRelativePartitionPath(basePath, filePath);
+    Configuration conf = storage.getConf().unwrapCopyAs(Configuration.class);
+    conf.addResource(storage.newInstance(filePath, storage.getConf()).getConf().unwrapAs(Configuration.class));
+    // the record key schema projects no column of the file, so every row is read as an empty record
+    AvroReadSupport.setAvroReadSchema(conf, HoodieSchemaUtils.getRecordKeySchema().toAvroSchema());
+    AvroReadSupport.setRequestedProjection(conf, HoodieSchemaUtils.getRecordKeySchema().toAvroSchema());
+    try {
+      ParquetReaderIterator<GenericRecord> rowIterator = new ParquetReaderIterator<>(
+          AvroParquetReader.<GenericRecord>builder(new Path(filePath.toUri())).withDataModel(GenericData.get()).withConf(conf).build());
+      return new ClosableIterator<String>() {
+        private long rowPosition = 0;
+
+        @Override
+        public boolean hasNext() {
+          return rowIterator.hasNext();
+        }
+
+        @Override
+        public String next() {
+          rowIterator.next();
+          return ExternalFilePathUtil.generateRecordKeyForRow(relativeFilePath, rowPosition++);
+        }
+
+        @Override
+        public void close() {
+          rowIterator.close();
+        }
+      };
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to read row keys from Parquet " + filePath, e);
+    }
+  }
+
+  /**
+   * Sets the Hadoop read options of a reader built with {@code ParquetReader.Builder(InputFile)} from the
+   * file's {@link Configuration}, as {@code ParquetReader.Builder(Path)} followed by {@code withConf} does,
+   * without creating a new {@link Configuration}. {@code withConf} rebuilds the read options from the
+   * configuration and the builder's {@code path} field, which the {@code InputFile} constructor leaves null.
+   * The decryption properties are the only option that takes the file path, so parquet would hand the
+   * decryption factory a null path; they are resolved here with the file's path instead. On parquet 1.14+
+   * the {@code InputFile} constructor alone builds plain {@code ParquetReadOptions}, which never consult the
+   * {@code parquet.crypto.factory.class} decryption factory.
+   */
+  public static <T> ParquetReader.Builder<T> withHadoopReadOptions(ParquetReader.Builder<T> builder, HadoopInputFile file) {
+    Configuration conf = file.getConfiguration();
+    builder.withConf(conf);
+    DecryptionPropertiesFactory decryptionFactory = DecryptionPropertiesFactory.loadFactory(conf);
+    if (decryptionFactory != null) {
+      builder.withDecryption(decryptionFactory.getFileDecryptionProperties(conf, file.getPath()));
+    }
+    return builder;
   }
 
   public static ParquetMetadata readMetadata(HoodieStorage storage, StoragePath parquetFilePath) {
@@ -142,7 +281,8 @@ public class ParquetUtils extends FileFormatUtils {
    * @return Set of pairs of row key and position matching candidateRecordKeys
    */
   private static Set<Pair<String, Long>> filterParquetRowKeys(HoodieStorage storage,
-                                                              Path filePath, Set<String> filter,
+                                                              Path filePath,
+                                                              Set<String> filter,
                                                               HoodieSchema readSchema) {
     Option<RecordKeysFilterFunction> filterFunction = Option.empty();
     if (filter != null && !filter.isEmpty()) {
@@ -154,11 +294,15 @@ public class ParquetUtils extends FileFormatUtils {
     AvroReadSupport.setRequestedProjection(conf, readSchema.toAvroSchema());
     Set<Pair<String, Long>> rowKeys = new HashSet<>();
     long rowPosition = 0;
-    try (ParquetReader reader = AvroParquetReader.builder(filePath).withConf(conf).build()) {
+    try (ParquetReader reader = AvroParquetReader.builder(filePath).withDataModel(GenericData.get()).withConf(conf).build()) {
       Object obj = reader.read();
       while (obj != null) {
         if (obj instanceof GenericRecord) {
-          String recordKey = ((GenericRecord) obj).get(HoodieRecord.RECORD_KEY_METADATA_FIELD).toString();
+          Object recordKeyValue = ((GenericRecord) obj).get(HoodieRecord.RECORD_KEY_METADATA_FIELD);
+          if (recordKeyValue == null) {
+            throw new HoodieException("Record key is missing in row " + rowPosition + " of " + filePath);
+          }
+          String recordKey = recordKeyValue.toString();
           if (!filterFunction.isPresent() || filterFunction.get().apply(recordKey)) {
             rowKeys.add(Pair.of(recordKey, rowPosition));
           }
@@ -183,23 +327,6 @@ public class ParquetUtils extends FileFormatUtils {
   }
 
   /**
-   * Fetch {@link HoodieKey}s with row positions from the given parquet file.
-   *
-   * @param storage  {@link HoodieStorage} instance.
-   * @param filePath The parquet file path.
-   * @return {@link List} of pairs of {@link HoodieKey} and row position fetched from the parquet file
-   */
-  @Override
-  public ClosableIterator<Pair<HoodieKey, Long>> fetchRecordKeysWithPositions(HoodieStorage storage, StoragePath filePath) {
-    return fetchRecordKeysWithPositions(storage, filePath, Option.empty(), Option.empty());
-  }
-
-  @Override
-  public ClosableIterator<HoodieKey> getHoodieKeyIterator(HoodieStorage storage, StoragePath filePath) {
-    return getHoodieKeyIterator(storage, filePath, Option.empty(), Option.empty());
-  }
-
-  /**
    * Returns a closable iterator for reading the given parquet file.
    *
    * @param storage         {@link HoodieStorage} instance.
@@ -217,7 +344,7 @@ public class ParquetUtils extends FileFormatUtils {
       AvroReadSupport.setAvroReadSchema(conf, readSchema.toAvroSchema());
       AvroReadSupport.setRequestedProjection(conf, readSchema.toAvroSchema());
       ParquetReader<GenericRecord> reader =
-          AvroParquetReader.<GenericRecord>builder(new Path(filePath.toUri())).withConf(conf).build();
+          AvroParquetReader.<GenericRecord>builder(new Path(filePath.toUri())).withDataModel(GenericData.get()).withConf(conf).build();
       return HoodieKeyIterator.getInstance(new ParquetReaderIterator<>(reader), keyGeneratorOpt, partitionPath);
     } catch (IOException e) {
       throw new HoodieIOException("Failed to read from Parquet file " + filePath, e);
@@ -233,12 +360,6 @@ public class ParquetUtils extends FileFormatUtils {
    * @param partitionPath optional partition path for the file, if provided only the record key is read from the file
    * @return {@link List} of pairs of {@link HoodieKey} and row position fetched from the parquet file
    */
-  @Override
-  public ClosableIterator<Pair<HoodieKey, Long>> fetchRecordKeysWithPositions(HoodieStorage storage, StoragePath filePath, Option<BaseKeyGenerator> keyGeneratorOpt, Option<String> partitionPath) {
-    AtomicLong position = new AtomicLong(0);
-    return new CloseableMappingIterator<>(getHoodieKeyIterator(storage, filePath, keyGeneratorOpt, partitionPath), key -> Pair.of(key, position.getAndIncrement()));
-  }
-
   /**
    * Get the schema of the given parquet file.
    */
@@ -293,6 +414,20 @@ public class ParquetUtils extends FileFormatUtils {
     return readColumnStatsFromMetadata(metadata, filePath.getName(), Option.of(columnList), indexVersion);
   }
 
+  @Override
+  public Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> readColumnStatsAndCodecs(HoodieStorage storage,
+                                                                                                StoragePath filePath,
+                                                                                                String column,
+                                                                                                HoodieIndexVersion indexVersion) {
+    ParquetMetadata metadata = readMetadata(storage, filePath);
+    Set<String> codecs = metadata.getBlocks().stream()
+        .flatMap(blockMetaData -> blockMetaData.getColumns().stream())
+        .filter(columnChunkMetaData -> column.equals(columnChunkMetaData.getPath().toDotString()))
+        .map(columnChunkMetaData -> columnChunkMetaData.getCodec().name())
+        .collect(Collectors.toSet());
+    return Pair.of(readColumnStatsFromMetadata(metadata, filePath.getName(), Option.of(Collections.singletonList(column)), indexVersion), codecs);
+  }
+
   public List<HoodieColumnRangeMetadata<Comparable>> readColumnStatsFromMetadata(ParquetMetadata metadata, String filePath, Option<List<String>> columnList, HoodieIndexVersion indexVersion) {
     // Create a set of columns to match, including both canonical (.list.element) and Parquet (.array) formats
     // This handles files written by both Spark (uses .array) and Avro (uses .list.element) writers
@@ -307,47 +442,39 @@ public class ParquetUtils extends FileFormatUtils {
         metadata.getBlocks().stream().sequential().flatMap(blockMetaData ->
             blockMetaData.getColumns().stream()
                 .filter(f -> columnsToMatch == null || columnsToMatch.contains(f.getPath().toDotString()))
+                // NOTE: Index version 2 has no value type for INT96, so such a column is left out, like a column
+                //       without statistics, instead of failing the read and losing the statistics of every column
+                .filter(f -> indexVersion.lowerThan(HoodieIndexVersion.V2)
+                    || f.getPrimitiveType().getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.INT96)
                 .map(columnChunkMetaData -> {
                   Statistics stats = columnChunkMetaData.getStatistics();
                   ValueMetadata valueMetadata = ValueMetadata.getValueMetadata(columnChunkMetaData.getPrimitiveType(), indexVersion);
                   // Normalize column name to canonical .list.element format for consistent MDT storage
                   String canonicalColumnName = convertArrayToListElement(columnChunkMetaData.getPath().toDotString());
-                  // Parquet exposes two orthogonal flags we must respect to decide what to record:
-                  //   - stats.hasNonNullValue() is false when Parquet considers min/max unreliable
-                  //     (notably for FLOAT/DOUBLE columns containing any NaN: parquet-mr clears
-                  //     hasNonNullValue but leaves min/max at their default 0.0). Treating these as
-                  //     valid stats would let data-skipping prune files that actually match.
-                  //   - stats.isNumNullsSet() is false when the underlying Parquet column omitted
-                  //     statistics entirely (e.g. a value exceeded the parquet-mr stats truncation
-                  //     threshold, ~1 KB for binary/string). In that case we have no information
-                  //     about nulls, so we must NOT equate nullCount to valueCount.
-                  boolean minMaxReliable = stats.hasNonNullValue();
-                  Comparable<?> minVal = minMaxReliable
-                      ? convertToNativeJavaType(columnChunkMetaData.getPrimitiveType(), stats.genericGetMin(), valueMetadata)
-                      : null;
-                  Comparable<?> maxVal = minMaxReliable
-                      ? convertToNativeJavaType(columnChunkMetaData.getPrimitiveType(), stats.genericGetMax(), valueMetadata)
-                      : null;
-                  long nullCount;
-                  if (stats.isEmpty()) {
-                    if (stats.isNumNullsSet()) {
-                      // Genuine all-null column: parquet explicitly recorded num_nulls and chose
-                      // not to write min/max for an all-null column.
-                      nullCount = columnChunkMetaData.getValueCount();
-                    } else {
-                      // Statistics fully absent (e.g. truncation): null count is unknown.
-                      // Treat as 0 so data-skipping doesn't conclude "all rows are null".
-                      nullCount = 0;
-                    }
-                  } else {
-                    nullCount = stats.getNumNulls();
+                  // NOTE: Parquet reads back no min / max for a FLOAT / DOUBLE chunk holding NaN (the in-memory
+                  //       footer of a writer, as passed for log blocks, still holds a NaN max, which keeps every
+                  //       filter), and writes no statistics at all, null count included, for a chunk whose min and
+                  //       max reach 4 KB together. Only a chunk of nulls is bounded without min / max: the values
+                  //       of any other such chunk are unknown.
+                  if (!stats.isNumNullsSet() || (!stats.hasNonNullValue() && stats.getNumNulls() < columnChunkMetaData.getValueCount())) {
+                    return (HoodieColumnRangeMetadata<Comparable>) HoodieColumnRangeMetadata.<Comparable>createWithoutStats(
+                        filePath,
+                        canonicalColumnName,
+                        columnChunkMetaData.getValueCount(),
+                        columnChunkMetaData.getTotalSize(),
+                        columnChunkMetaData.getTotalUncompressedSize(),
+                        valueMetadata);
                   }
                   return (HoodieColumnRangeMetadata<Comparable>) HoodieColumnRangeMetadata.<Comparable>create(
                       filePath,
                       canonicalColumnName,
-                      minVal,
-                      maxVal,
-                      nullCount,
+                      stats.hasNonNullValue()
+                          ? convertToNativeJavaType(columnChunkMetaData.getPrimitiveType(), stats.genericGetMin(), valueMetadata)
+                          : null,
+                      stats.hasNonNullValue()
+                          ? convertToNativeJavaType(columnChunkMetaData.getPrimitiveType(), stats.genericGetMax(), valueMetadata)
+                          : null,
+                      stats.getNumNulls(),
                       columnChunkMetaData.getValueCount(),
                       columnChunkMetaData.getTotalSize(),
                       columnChunkMetaData.getTotalUncompressedSize(),
@@ -382,9 +509,33 @@ public class ParquetUtils extends FileFormatUtils {
    */
   @Override
   public List<GenericRecord> readAvroRecords(HoodieStorage storage, StoragePath filePath) {
+    // A schema-less read takes the schema from the file.
+    return readAvroRecords(readConf(storage), filePath);
+  }
+
+  @Override
+  public List<GenericRecord> readAvroRecords(HoodieStorage storage, StoragePath filePath, HoodieSchema schema) {
+    Configuration conf = readConf(storage);
+    AvroReadSupport.setAvroReadSchema(conf, schema.toAvroSchema());
+    return readAvroRecords(conf, filePath);
+  }
+
+  /**
+   * A private copy of the storage configuration, so a read never changes the caller's configuration,
+   * without any read schema or projection a previous caller left on it, so neither leaks into this read.
+   */
+  private static Configuration readConf(HoodieStorage storage) {
+    Configuration conf = storage.getConf().unwrapCopyAs(Configuration.class);
+    conf.unset("parquet.avro.read.schema");
+    conf.unset(AvroReadSupport.AVRO_REQUESTED_PROJECTION);
+    return conf;
+  }
+
+  private static List<GenericRecord> readAvroRecords(Configuration conf, StoragePath filePath) {
     List<GenericRecord> records = new ArrayList<>();
     try (ParquetReader reader = AvroParquetReader.builder(new Path(filePath.toUri()))
-        .withConf(storage.getConf().unwrapAs(Configuration.class)).build()) {
+        .withDataModel(GenericData.get())
+        .withConf(conf).build()) {
       Object obj = reader.read();
       while (obj != null) {
         if (obj instanceof GenericRecord) {
@@ -397,12 +548,6 @@ public class ParquetUtils extends FileFormatUtils {
 
     }
     return records;
-  }
-
-  @Override
-  public List<GenericRecord> readAvroRecords(HoodieStorage storage, StoragePath filePath, HoodieSchema schema) {
-    AvroReadSupport.setAvroReadSchema(storage.getConf().unwrapAs(Configuration.class), schema.toAvroSchema());
-    return readAvroRecords(storage, filePath);
   }
 
   /**
@@ -485,13 +630,14 @@ public class ParquetUtils extends FileFormatUtils {
 
     HoodieFileWriter parquetWriter = HoodieFileWriterFactory.getFileWriter(
         HoodieFileFormat.PARQUET, outputStream, storage, config, writerSchema, recordType);
-    while (recordItr.hasNext()) {
-      HoodieRecord record = recordItr.next();
-      String recordKey = record.getRecordKey(readerSchema, keyFieldName);
-      parquetWriter.write(recordKey, record, writerSchema);
+    try (HoodieFileWriter writerToClose = parquetWriter) {
+      while (recordItr.hasNext()) {
+        HoodieRecord record = recordItr.next();
+        String recordKey = record.getRecordKey(readerSchema, keyFieldName);
+        parquetWriter.write(recordKey, record, writerSchema);
+      }
+      outputStream.flush();
     }
-    outputStream.flush();
-    parquetWriter.close();
     return Pair.of(outputStream, parquetWriter.getFileFormatMetadata());
   }
 

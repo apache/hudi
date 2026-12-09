@@ -90,12 +90,22 @@ public class FlinkCreateHandle<T, I, K, O>
     final StoragePath path = makeNewFilePath(partitionPath, lastDataFileName);
     try {
       if (storage.exists(path)) {
-        log.info("Deleting invalid INSERT file due to task retry: " + lastDataFileName);
+        log.info("Deleting invalid INSERT file due to task retry: {}", lastDataFileName);
         storage.deleteFile(path);
       }
     } catch (IOException e) {
       throw new HoodieException("Error while deleting the INSERT file due to task retry: " + lastDataFileName, e);
     }
+  }
+
+  /**
+   * The Flink writer does not keep the values of the format meta columns of a record it moves to another file group,
+   * as the Flink state index with {@code index.global.enabled} does with a delete and an insert, so the handle stores
+   * none.
+   */
+  @Override
+  protected boolean mayWriteReplacingRecords() {
+    return false;
   }
 
   @Override

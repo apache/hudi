@@ -20,17 +20,19 @@ package org.apache.hudi
 import org.apache.hudi.AutoRecordKeyGenerationUtils.shouldAutoGenerateRecordKeys
 import org.apache.hudi.DataSourceOptionsHelper.allAlternatives
 import org.apache.hudi.DataSourceWriteOptions._
+import org.apache.hudi.common.NativeTableFormat
 import org.apache.hudi.common.config.{DFSPropertiesConfiguration, HoodieCommonConfig, HoodieConfig, TypedProperties}
 import org.apache.hudi.common.config.HoodieMetadataConfig.ENABLE
 import org.apache.hudi.common.config.RecordMergeMode.CUSTOM
-import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieRecord, OverwriteWithLatestAvroPayload, WriteOperationType}
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieRecord, MetaFieldsMode, OverwriteWithLatestAvroPayload, WriteOperationType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion}
 import org.apache.hudi.common.util.StringUtils
 import org.apache.hudi.common.util.StringUtils.isNullOrEmpty
-import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.config.{HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.config.HoodieWriteConfig.{RECORD_MERGE_MODE, SPARK_SQL_MERGE_INTO_PREPPED_KEY}
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.hive.HiveSyncConfigHolder
+import org.apache.hudi.index.HoodieIndex
 import org.apache.hudi.keygen.{NonpartitionedKeyGenerator, SimpleKeyGenerator}
 import org.apache.hudi.keygen.constant.KeyGeneratorType
 import org.apache.hudi.sync.common.HoodieSyncConfig
@@ -53,8 +55,12 @@ object HoodieWriterUtils {
    * Add default options for unspecified write options keys.
    */
   def parametersWithWriteDefaults(parameters: Map[String, String]): Map[String, String] = {
+    // Strip the `spark.` prefix from `spark.hoodie.*` keys so write/hive_sync configs
+    // forwarded from SparkConf reach Hudi under their canonical names. Mirrors what
+    // parametersWithReadDefaults does for the read path.
+    val normalizedParams = DataSourceOptionsHelper.normalizeSparkHoodiePrefix(parameters)
     val globalProps = DFSPropertiesConfiguration.getGlobalProps.asScala
-    val props = TypedProperties.fromMap(parameters.asJava)
+    val props = TypedProperties.fromMap(normalizedParams.asJava)
     val hoodieConfig: HoodieConfig = new HoodieConfig(props)
     hoodieConfig.setDefaultValue(OPERATION)
     hoodieConfig.setDefaultValue(TABLE_TYPE)
@@ -87,7 +93,40 @@ object HoodieWriterUtils {
     hoodieConfig.setDefaultValue(RECONCILE_SCHEMA)
     hoodieConfig.setDefaultValue(DROP_PARTITION_COLUMNS)
     hoodieConfig.setDefaultValue(KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED)
-    Map() ++ hoodieConfig.getProps.asScala ++ globalProps ++ DataSourceOptionsHelper.translateConfigurations(parameters)
+    Map() ++ hoodieConfig.getProps.asScala ++ globalProps ++ DataSourceOptionsHelper.translateConfigurations(normalizedParams)
+  }
+
+  /**
+   * Defaults the index of a partitioned table with a record key whose table format is not native to
+   * [[HoodieIndex.IndexType.GLOBAL_SIMPLE]], which moves a record whose update gives it another partition, as
+   * [[HoodieIndexConfig.SIMPLE_INDEX_UPDATE_PARTITION_PATH_ENABLE]] is on by default. An index type or class
+   * named by the parameters wins.
+   *
+   * @param parameters write parameters, holding the table configs of an existing table.
+   */
+  def withDefaultIndexOfTableFormat(parameters: Map[String, String]): Map[String, String] = {
+    def isSet(keys: String*): Boolean = keys.exists(key => !isNullOrEmpty(parameters.getOrElse(key, null)))
+
+    val tableFormat = parameters.getOrElse(HoodieTableConfig.TABLE_FORMAT.key, HoodieTableConfig.TABLE_FORMAT.defaultValue)
+    if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(tableFormat)
+      && !isSet(HoodieIndexConfig.INDEX_TYPE.key, HoodieIndexConfig.INDEX_CLASS_NAME.key)
+      && isSet(HoodieTableConfig.RECORDKEY_FIELDS.key, RECORDKEY_FIELD.key)
+      && isSet(HoodieTableConfig.PARTITION_FIELDS.key, PARTITIONPATH_FIELD.key)
+      && partitionsByKeyGenerator(parameters)) {
+      parameters + (HoodieIndexConfig.INDEX_TYPE.key -> HoodieIndex.IndexType.GLOBAL_SIMPLE.name)
+    } else {
+      parameters
+    }
+  }
+
+  /**
+   * Whether the key generator the parameters name, if any, writes the table by its partition fields, which a
+   * non-partitioned key generator ignores.
+   */
+  private def partitionsByKeyGenerator(parameters: Map[String, String]): Boolean = {
+    val keyGenClass = getOriginKeyGenerator(parameters)
+    isNullOrEmpty(keyGenClass) ||
+      !isNullOrEmpty(SparkKeyGenUtils.getPartitionColumns(Option(keyGenClass), TypedProperties.fromMap(parameters.asJava)))
   }
 
   /**
@@ -222,7 +261,7 @@ object HoodieWriterUtils {
   }
 
   def validateTableConfig(spark: SparkSession, params: Map[String, String],
-                          tableConfig: HoodieConfig): Unit = {
+                          tableConfig: HoodieTableConfig): Unit = {
     validateTableConfig(spark, params, tableConfig, false)
   }
 
@@ -257,9 +296,45 @@ object HoodieWriterUtils {
    * Detects conflicts between new parameters and existing table configurations
    */
   def validateTableConfig(spark: SparkSession, params: Map[String, String],
-                          tableConfig: HoodieConfig, isOverWriteMode: Boolean): Unit = {
+                          tableConfig: HoodieTableConfig, isOverWriteMode: Boolean): Unit = {
+    // Fail fast on writes that would produce a slash-separated layout with more than one
+    // partition field. The extra path fragments cannot be lined up with the partition columns on
+    // read (HUDI issue #19666), so without this check the write commits cleanly and every
+    // subsequent read of the table fails. Checked regardless of save mode, since an Overwrite
+    // produces the same layout.
+    // NOTE: equalsIgnoreCase rather than toBoolean, since every other reader of this flag goes
+    //       through Boolean.parseBoolean semantics and treats a value like "1" as false, while
+    //       toBoolean would throw on it
+    val slashSeparatedDatePartitioning =
+      params.get(HoodieTableConfig.SLASH_SEPARATED_DATE_PARTITIONING.key).exists(_.equalsIgnoreCase("true")) ||
+        (null != tableConfig && tableConfig.getSlashSeparatedDatePartitioning)
+    if (slashSeparatedDatePartitioning) {
+      // The table config is the source of truth for an existing table; for a new one the
+      // datasource value may still carry the CustomKeyGenerator "field:type" format, which the
+      // comma count is insensitive to
+      val partitionFields = Option(tableConfig)
+        .flatMap(tc => Option(HoodieTableConfig.getPartitionFieldProp(tc).orElse(null)))
+        .filter(_.nonEmpty)
+        .getOrElse(params.getOrElse(PARTITIONPATH_FIELD.key(), ""))
+      val partitionFieldCount = partitionFields.split(",").count(_.trim.nonEmpty)
+      if (partitionFieldCount > 1) {
+        throw new HoodieException(s"${HoodieTableConfig.SLASH_SEPARATED_DATE_PARTITIONING.key} requires"
+          + s" a single partition field, but found $partitionFieldCount: $partitionFields."
+          + " The slash-separated layout of a multi-field partition path cannot be read back."
+          + " Recreate the table with a single date partition field or without this config --"
+          + " an existing table's config cannot be changed in place.")
+      }
+    }
     // If Overwrite is set as save mode, we don't need to do table config validation.
     if (!isOverWriteMode) {
+      // A table without the property writes truncated paths, so a row with fractional seconds would land
+      // under a different partition path than its earlier versions. A persisted value is held by the diff below.
+      val fractionalSecondsKey = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key
+      if (null != tableConfig && !tableConfig.contains(fractionalSecondsKey)
+        && params.get(fractionalSecondsKey).exists(_.equalsIgnoreCase("true"))) {
+        throw new HoodieException(s"$fractionalSecondsKey can only be set when a table is created: this table"
+          + " writes TIMESTAMP partition paths truncated to whole seconds.")
+      }
       val resolver = spark.sessionState.conf.resolver
       val diffConfigs = StringBuilder.newBuilder
       params.foreach { case (key, value) =>
@@ -346,6 +421,32 @@ object HoodieWriterUtils {
           val mergeStrategyId = params.getOrElse(HoodieWriteConfig.RECORD_MERGE_STRATEGY_ID.key(), null)
           if (!StringUtils.isNullOrEmpty(mergeStrategyId)) {
             diffConfigs.append(s"${HoodieTableConfig.RECORD_MERGE_STRATEGY_ID}:\t$mergeStrategyId\tnull\n")
+          }
+        }
+
+        // hoodie.meta.fields.mode is a physical-storage decision baked into files at write time.
+        // Changing it at runtime would silently produce mixed-mode files whose incremental / file
+        // pruning behavior differs between old and new commits. The generic loop above cannot catch
+        // this on its own: it only flags a key when the on-disk value is non-null, so a table
+        // predating the property would let a null → selective transition slip through.
+        //
+        // Compare resolved modes rather than raw presence. A legacy table resolves to ALL or NONE
+        // through its deprecated boolean, so null → COMMIT_TIME_ONLY is still
+        // rejected, while a write that
+        // restates the mode the table already has (mode=ALL against a default table, or mode=NONE
+        // against populate.meta.fields=false) is no longer a spurious conflict. That case matters
+        // because the property is backfilled only by NineToTenUpgradeHandler and current() is
+        // already TEN — a table at v10 without it will never be upgraded again, so rejecting an
+        // explicit restatement would leave it no way to adopt the property at all.
+        val paramsMetaFieldsMode = params.getOrElse(HoodieTableConfig.META_FIELDS_MODE.key(), "")
+        if (paramsMetaFieldsMode.nonEmpty) {
+          val requestedMode = MetaFieldsMode.resolve(params.asJava)
+          val tableMetaFieldsMode = tableConfig.getMetaFieldsMode
+          if (requestedMode != tableMetaFieldsMode) {
+            diffConfigs.append(
+              s"${HoodieTableConfig.META_FIELDS_MODE.key()}:\t$requestedMode\t$tableMetaFieldsMode"
+                + " (immutable at runtime; set only at table creation / hudi-cli / upgrade; "
+                + "existing tables must be recreated to change this)\n")
           }
         }
       }

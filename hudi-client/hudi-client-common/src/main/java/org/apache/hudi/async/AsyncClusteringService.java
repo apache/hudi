@@ -19,7 +19,6 @@
 
 package org.apache.hudi.async;
 
-import org.apache.hudi.client.BaseClusterer;
 import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.common.engine.EngineProperty;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -71,7 +70,7 @@ public abstract class AsyncClusteringService extends HoodieAsyncTableService {
     return Pair.of(CompletableFuture.allOf(IntStream.range(0, maxConcurrentClustering).mapToObj(i -> CompletableFuture.supplyAsync(() -> {
       try {
         // Set Compactor Pool Name for allowing users to prioritize compaction
-        log.info("Setting pool name for clustering to " + CLUSTERING_POOL_NAME);
+        log.info("Setting pool name for clustering to {}", CLUSTERING_POOL_NAME);
         context.setProperty(EngineProperty.CLUSTERING_POOL_NAME, CLUSTERING_POOL_NAME);
         while (!isShutdownRequested()) {
           final String instant = fetchNextAsyncServiceInstant();
@@ -83,14 +82,14 @@ public abstract class AsyncClusteringService extends HoodieAsyncTableService {
         }
         log.info("Clustering executor shutting down properly");
       } catch (InterruptedException ie) {
-        hasError = true;
+        recordFailure(ie);
         log.warn("Clustering executor got interrupted exception! Stopping", ie);
       } catch (IOException e) {
-        hasError = true;
+        recordFailure(e);
         log.error("Clustering executor failed due to IOException", e);
         throw new HoodieIOException(e.getMessage(), e);
       } catch (Exception e) {
-        hasError = true;
+        recordFailure(e);
         log.error("Clustering executor failed", e);
         throw e;
       }
@@ -99,7 +98,8 @@ public abstract class AsyncClusteringService extends HoodieAsyncTableService {
   }
 
   /**
-   * Update the write client to be used for clustering.
+   * Switches the client used by later clustering runs. Does not wait for a clustering that is running: it can run
+   * for a long time, and the writer calling this must not be blocked until it completes.
    */
   public synchronized void updateWriteClient(BaseHoodieWriteClient writeClient) {
     this.clusteringClient.updateWriteClient(writeClient);

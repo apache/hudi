@@ -22,6 +22,8 @@ package org.apache.hudi.common.config;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Properties;
 
@@ -268,5 +270,52 @@ class TestHoodieMetadataConfig {
         HoodieMetadataConfig.newBuilder()
             .withTableServiceManagerEnabled(true)
             .build());
+  }
+
+  @Test
+  void testIndexEntrySizeBytes() {
+    assertFalse(HoodieMetadataConfig.newBuilder().build().getIndexEntrySizeBytes().isPresent());
+    assertEquals(120, HoodieMetadataConfig.newBuilder().withIndexEntrySizeBytes(120).build().getIndexEntrySizeBytes().get());
+  }
+
+  @Test
+  void testIndexEntrySizeBytesTrimsTheValue() {
+    Properties props = new Properties();
+    props.put(HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key(), " 120 ");
+    assertEquals(120, HoodieMetadataConfig.newBuilder().fromProperties(props).build().getIndexEntrySizeBytes().get());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"0", "-5", "abc"})
+  void testIndexEntrySizeBytesRejectsInvalidValuesWhenRead(String size) {
+    Properties props = new Properties();
+    props.put(HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key(), size);
+    // building the config, as readers do, does not check a setting only the index initialization reads
+    HoodieMetadataConfig config = HoodieMetadataConfig.newBuilder().fromProperties(props).build();
+    assertThrows(IllegalArgumentException.class, config::getIndexEntrySizeBytes);
+  }
+
+  @Test
+  void testMetricsConfig() {
+    // Test default value
+    HoodieMetadataConfig config = HoodieMetadataConfig.newBuilder().build();
+    assertFalse(config.isMetricsEnabled());
+
+    Properties props = new Properties();
+    props.put(HoodieMetadataConfig.METRICS_ENABLE.key(), true);
+    config = HoodieMetadataConfig.newBuilder()
+        .fromProperties(props)
+        .build();
+    assertTrue(config.isMetricsEnabled());
+    assertFalse(config.isDetailedMetricsEnabled());
+
+    props = new Properties();
+    props.put(HoodieMetadataConfig.METRICS_ENABLE.key(), true);
+    props.put(HoodieMetadataConfig.ENABLE_DETAILED_METRICS.key(), true);
+    config = HoodieMetadataConfig.newBuilder()
+        .fromProperties(props)
+        .build();
+    assertTrue(config.isMetricsEnabled());
+    assertTrue(config.isDetailedMetricsEnabled());
   }
 }

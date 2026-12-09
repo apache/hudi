@@ -20,6 +20,7 @@
 package org.apache.hudi.metadata;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordDelegate;
 import org.apache.hudi.common.model.HoodieRecordLocation;
@@ -30,7 +31,11 @@ import org.apache.hudi.exception.HoodieMetadataException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.reduceByKeys;
 
 /**
  * Mapper for Record Level Index (RLI).
@@ -45,6 +50,8 @@ public class RecordIndexMapper extends MetadataIndexMapper {
   @Override
   protected List<HoodieRecord> generateRecords(WriteStatus writeStatus) {
     List<HoodieRecord> allRecords = new ArrayList<>();
+    // delegates of one write status share at most a few distinct instants, so memoize the parse
+    Map<String, Long> instantTimeMillisCache = new HashMap<>();
     for (HoodieRecordDelegate recordDelegate : writeStatus.getIndexStats().getWrittenRecordDelegates()) {
       if (!writeStatus.isErrored(recordDelegate.getHoodieKey())) {
         if (recordDelegate.isIgnoreIndexUpdate()) {
@@ -68,7 +75,10 @@ public class RecordIndexMapper extends MetadataIndexMapper {
             // Insert new record case
             hoodieRecord = HoodieMetadataPayload.createRecordIndexUpdate(
                 recordDelegate.getRecordKey(), recordDelegate.getPartitionPath(),
-                newLocation.get().getFileId(), newLocation.get().getInstantTime(), dataWriteConfig.getWritesFileIdEncoding());
+                newLocation.get().getFileId(),
+                instantTimeMillisCache.computeIfAbsent(
+                    newLocation.get().getInstantTime(), HoodieMetadataPayload::parseRecordIndexInstantTime),
+                dataWriteConfig.getWritesFileIdEncoding());
             allRecords.add(hoodieRecord);
           }
         } else {
@@ -79,5 +89,14 @@ public class RecordIndexMapper extends MetadataIndexMapper {
       }
     }
     return allRecords;
+  }
+
+  /**
+   * Fails the write when a record key gets two index entries, as an insert batch that repeats the key does,
+   * before any record index entry is written.
+   */
+  @Override
+  public HoodieData<HoodieRecord> postProcess(HoodieData<HoodieRecord> records) {
+    return reduceByKeys(records, records.deduceNumPartitions(), dataWriteConfig.isRecordLevelIndexEnabled());
   }
 }

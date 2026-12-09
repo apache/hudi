@@ -25,6 +25,7 @@ import org.apache.hudi.source.split.HoodieSplitProvider;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
@@ -33,6 +34,7 @@ import org.apache.flink.api.connector.source.SupportsHandleExecutionAttemptSourc
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -78,7 +80,7 @@ abstract class AbstractHoodieSplitEnumerator
       this.enumeratorMetrics = new FlinkStreamReadMetrics(this.enumeratorContext.metricGroup(), tableName);
       this.enumeratorMetrics.registerMetrics();
     } else {
-      // The metrics group returned from enumeratorContext is null in Flink 1.17.
+      // Some test or runtime contexts can omit the metrics group.
       enumeratorMetrics = null;
     }
   }
@@ -91,7 +93,25 @@ abstract class AbstractHoodieSplitEnumerator
   @Override
   public void handleSplitRequest(int subtaskId, @Nullable String requesterHostname) {
     readersAwaitingSplit.put(subtaskId, requesterHostname);
-    assignSplits();
+    if (!shouldWaitForMoreSplits()) {
+      assignSplits();
+      return;
+    }
+
+    // Continuous splits are pinned to a subtask. Other waiters are served when splits arrive.
+    Option<HoodieSourceSplit> split = splitProvider.getNext(subtaskId, requesterHostname);
+    if (split.isEmpty() && registerCallbackFromSplitProvider()) {
+      // Work may have arrived between the empty poll and the first subscription.
+      split = splitProvider.getNext(subtaskId, requesterHostname);
+    }
+    if (split.isPresent()) {
+      readersAwaitingSplit.remove(subtaskId);
+      if (enumeratorContext.registeredReaders().containsKey(subtaskId)) {
+        assignSplit(subtaskId, split.get());
+      } else {
+        splitProvider.onUnassignedSplits(Collections.singletonList(split.get()));
+      }
+    }
   }
 
   @Override
@@ -100,8 +120,7 @@ abstract class AbstractHoodieSplitEnumerator
       SplitRequestEvent splitRequestEvent = (SplitRequestEvent) sourceEvent;
       log.info("Received request split event from subtask {}", subtaskId);
       splitProvider.onCompletedSplits(splitRequestEvent.finishedSplitIds());
-      readersAwaitingSplit.put(subtaskId, splitRequestEvent.requesterHostname());
-      assignSplits();
+      handleSplitRequest(subtaskId, splitRequestEvent.requesterHostname());
     } else {
       throw new IllegalArgumentException(
           String.format(
@@ -121,6 +140,8 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public void addReader(int subtaskId) {
+    // A reader that replaces a failed attempt must request its own split.
+    readersAwaitingSplit.remove(subtaskId);
     log.info("Add reader for subtask {}", subtaskId);
   }
 
@@ -140,14 +161,27 @@ abstract class AbstractHoodieSplitEnumerator
   }
 
   private void assignSplits() {
+    if (readersAwaitingSplit.isEmpty()) {
+      return;
+    }
+    boolean waitForMoreSplits = shouldWaitForMoreSplits();
+    if (waitForMoreSplits && splitProvider.pendingSplitCount() == 0) {
+      registerCallbackFromSplitProvider();
+      // Recheck after subscribing in case discovery published work in the meantime.
+      if (splitProvider.pendingSplitCount() == 0) {
+        return;
+      }
+    }
+
     log.info("Assigning splits for {} awaiting readers", readersAwaitingSplit.size());
+    Map<Integer, ReaderInfo> registeredReaders = enumeratorContext.registeredReaders();
     Iterator<Map.Entry<Integer, String>> awaitingReader =
         readersAwaitingSplit.entrySet().iterator();
     while (awaitingReader.hasNext()) {
       Map.Entry<Integer, String> nextAwaiting = awaitingReader.next();
       // if the reader that requested another split has failed in the meantime, remove
       // it from the list of waiting readers
-      if (!enumeratorContext.registeredReaders().containsKey(nextAwaiting.getKey())) {
+      if (!registeredReaders.containsKey(nextAwaiting.getKey())) {
         awaitingReader.remove();
         continue;
       }
@@ -156,11 +190,10 @@ abstract class AbstractHoodieSplitEnumerator
       String hostname = nextAwaiting.getValue();
       Option<HoodieSourceSplit> splitOption = splitProvider.getNext(awaitingSubtask, hostname);
       if (splitOption.isPresent()) {
-        log.info("Assign split to subtask {}: {}", awaitingSubtask, splitOption.get());
-        enumeratorContext.assignSplit(splitOption.get(), awaitingSubtask);
+        assignSplit(awaitingSubtask, splitOption.get());
         awaitingReader.remove();
       } else if (splitOption.isEmpty()) {
-        if (shouldWaitForMoreSplits()) {
+        if (waitForMoreSplits) {
           // for continuous split provider callback
           registerCallbackFromSplitProvider();
 
@@ -177,9 +210,15 @@ abstract class AbstractHoodieSplitEnumerator
 
   abstract boolean shouldWaitForMoreSplits();
 
-  private synchronized void registerCallbackFromSplitProvider() {
+  private void assignSplit(int subtaskId, HoodieSourceSplit split) {
+    log.info("Assign split to subtask {}: {}", subtaskId, split);
+    enumeratorContext.assignSplit(split, subtaskId);
+  }
+
+  /** Returns true if this call subscribed to the provider. */
+  private synchronized boolean registerCallbackFromSplitProvider() {
     if (availableFuture.get() != null) {
-      return;
+      return false;
     }
 
     CompletableFuture<Void> future =
@@ -195,5 +234,6 @@ abstract class AbstractHoodieSplitEnumerator
                         }));
     availableFuture.set(future);
     log.debug("Registered callback for future available splits");
+    return true;
   }
 }

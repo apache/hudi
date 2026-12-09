@@ -18,17 +18,21 @@
 
 package org.apache.hudi.metadata;
 
-import lombok.Getter;
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.expression.BindVisitor;
+import org.apache.hudi.common.expression.Expression;
+import org.apache.hudi.common.expression.PartialBindVisitor;
+import org.apache.hudi.common.expression.Predicates;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
+import org.apache.hudi.common.schema.internal.Types;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
@@ -36,15 +40,12 @@ import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieMetadataException;
-import org.apache.hudi.expression.BindVisitor;
-import org.apache.hudi.expression.Expression;
-import org.apache.hudi.expression.PartialBindVisitor;
-import org.apache.hudi.expression.Predicates;
-import org.apache.hudi.internal.schema.Types;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathFilter;
 import org.apache.hudi.storage.StoragePathInfo;
+
+import lombok.Getter;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -200,12 +201,14 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
                 fileInfoPair -> {
                   StoragePath path = fileInfoPair.getKey();
                   if (fileInfoPair.getValue()) {
-                    if (HoodiePartitionMetadata.hasPartitionMetadata(getStorage(), path)) {
+                    if (path.getName().equals(HoodieTableMetaClient.METAFOLDER_NAME)) {
+                      return Pair.of(Option.empty(), Option.empty());
+                    } else if (HoodiePartitionMetadata.hasPartitionMetadata(getStorage(), path)) {
                       return Pair.of(
                           Option.of(FSUtils.getRelativePartitionPath(dataBasePath,
                               path)),
                           Option.empty());
-                    } else if (!path.getName().equals(HoodieTableMetaClient.METAFOLDER_NAME)) {
+                    } else {
                       return Pair.of(Option.empty(), Option.of(path));
                     }
                   } else if (path.getName()

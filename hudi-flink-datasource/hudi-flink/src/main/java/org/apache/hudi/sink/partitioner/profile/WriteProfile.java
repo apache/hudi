@@ -21,12 +21,12 @@ package org.apache.hudi.sink.partitioner.profile;
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.HoodieBaseFile;
-import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.sink.partitioner.BucketAssigner;
 import org.apache.hudi.table.HoodieFlinkTable;
@@ -41,6 +41,7 @@ import org.apache.flink.core.fs.Path;
 import org.apache.hadoop.conf.Configuration;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -78,7 +79,7 @@ public class WriteProfile {
    * The average record size.
    */
   @Getter
-  private long avgSize = -1L;
+  protected long avgSize = -1L;
 
   /**
    * Total records to write for each bucket based on
@@ -103,9 +104,9 @@ public class WriteProfile {
   protected SyncableFileSystemView fsView;
 
   /**
-   * Metadata cache to reduce IO of metadata files.
+   * Cache the bytes and records written per completed instant without retaining its write stats.
    */
-  private final Map<String, HoodieCommitMetadata> metadataCache;
+  private final Map<String, Pair<Long, Long>> commitSizeCache;
 
   /**
    * The engine context.
@@ -117,10 +118,9 @@ public class WriteProfile {
     this.context = context;
     this.basePath = new Path(config.getBasePath());
     this.smallFilesMap = new HashMap<>();
-    this.recordsPerBucket = config.getCopyOnWriteInsertSplitSize();
     this.metaClient = StreamerUtil.createMetaClient(
         config.getBasePath(), context.getStorageConf().unwrapAs(Configuration.class));
-    this.metadataCache = new HashMap<>();
+    this.commitSizeCache = new HashMap<>();
     this.fsView = getFileSystemView();
     // profile the record statistics on construction
     recordProfile();
@@ -134,33 +134,44 @@ public class WriteProfile {
    * Obtains the average record size based on records written during previous commits. Used for estimating how many
    * records pack into one file.
    */
-  private long averageBytesPerRecord() {
-    long avgSize = config.getCopyOnWriteRecordSizeEstimate();
-    long fileSizeThreshold = (long) (config.getRecordSizeEstimationThreshold() * config.getParquetSmallFileLimit());
-    HoodieTimeline commitTimeline = metaClient.getCommitsTimeline().filterCompletedInstants();
+  protected long averageBytesPerRecord() {
+    long avgSize = this.avgSize > 0 ? this.avgSize : config.getCopyOnWriteRecordSizeEstimate();
+    HoodieTimeline commitTimeline = metaClient.getCommitTimeline().filterCompletedInstants();
     if (!commitTimeline.empty()) {
-      // Go over the reverse ordered commits to get a more recent estimate of average record size.
-      Iterator<HoodieInstant> instants = commitTimeline.getReverseOrderedInstants().iterator();
-      while (instants.hasNext()) {
-        HoodieInstant instant = instants.next();
-        final HoodieCommitMetadata commitMetadata =
-            this.metadataCache.computeIfAbsent(
-                instant.requestedTime(),
-                k -> WriteProfiles.getCommitMetadataSafely(config.getTableName(), basePath, instant, commitTimeline)
-                    .orElse(null));
-        if (commitMetadata == null) {
-          continue;
-        }
-        long totalBytesWritten = commitMetadata.fetchTotalBytesWritten();
-        long totalRecordsWritten = commitMetadata.fetchTotalRecordsWritten();
-        if (totalBytesWritten > fileSizeThreshold && totalRecordsWritten > 0) {
-          avgSize = (long) Math.ceil((1.0 * totalBytesWritten) / totalRecordsWritten);
-          break;
-        }
+      long sizeFromCommitMetadata = calculateRecordSizeThroughCommitMetadata(commitTimeline, 1.0D);
+      if (sizeFromCommitMetadata > 0) {
+        avgSize = sizeFromCommitMetadata;
       }
     }
-    log.info("Refresh average bytes per record => " + avgSize);
     return avgSize;
+  }
+
+  protected long calculateRecordSizeThroughCommitMetadata(HoodieTimeline commitTimeline, double fileSizeCalibrationRatio) {
+    long fileSizeThreshold = recordSizeEstimationFileSizeThreshold();
+    // Go over the reverse ordered commits to get a more recent estimate of average record size.
+    Iterator<HoodieInstant> instants = commitTimeline.getReverseOrderedInstants().iterator();
+    while (instants.hasNext()) {
+      HoodieInstant instant = instants.next();
+      Pair<Long, Long> totals =
+          this.commitSizeCache.computeIfAbsent(
+              instant.requestedTime(),
+              k -> WriteProfiles.getCommitMetadataSafely(config.getTableName(), basePath, instant, commitTimeline)
+                  .map(metadata -> Pair.of(metadata.fetchTotalBytesWritten(), metadata.fetchTotalRecordsWritten()))
+                  .orElse(null));
+      if (totals == null) {
+        continue;
+      }
+      long totalBytesWritten = totals.getLeft();
+      long totalRecordsWritten = totals.getRight();
+      if (totalBytesWritten > fileSizeThreshold && totalRecordsWritten > 0) {
+        return (long) Math.ceil((fileSizeCalibrationRatio * totalBytesWritten) / totalRecordsWritten);
+      }
+    }
+    return -1L;
+  }
+
+  private long recordSizeEstimationFileSizeThreshold() {
+    return (long) (0.1D * config.getParquetSmallFileLimit());
   }
 
   /**
@@ -221,17 +232,16 @@ public class WriteProfile {
    * Remove the overdue metadata from the cache
    * whose instant does not belong to the given instants {@code instants}.
    */
-  private void cleanMetadataCache(Stream<HoodieInstant> instants) {
+  private void cleanCommitSizeCache(Stream<HoodieInstant> instants) {
     Set<String> timestampSet = instants.map(HoodieInstant::requestedTime).collect(Collectors.toSet());
-    this.metadataCache.keySet().retainAll(timestampSet);
+    this.commitSizeCache.keySet().retainAll(timestampSet);
   }
 
   private void recordProfile() {
     this.avgSize = averageBytesPerRecord();
-    if (config.shouldAllowMultiWriteOnSameInstant()) {
-      this.recordsPerBucket = config.getParquetMaxFileSize() / avgSize;
-      log.info("Refresh insert records per bucket => " + recordsPerBucket);
-    }
+    log.info("Refresh average bytes per record => {}", avgSize);
+    this.recordsPerBucket = config.getParquetMaxFileSize() / avgSize;
+    log.info("Refresh insert records per bucket => {}", recordsPerBucket);
   }
 
   /**
@@ -254,13 +264,13 @@ public class WriteProfile {
     oldFsView.close();
 
     recordProfile();
-    cleanMetadataCache(this.metaClient.getCommitsTimeline().filterCompletedInstants().getInstantsAsStream());
+    cleanCommitSizeCache(this.metaClient.getCommitsTimeline().filterCompletedInstants().getInstantsAsStream());
     this.smallFilesMap.clear();
     this.reloadedCheckpointId = checkpointId;
   }
 
   @VisibleForTesting
-  public Map<String, HoodieCommitMetadata> getMetadataCache() {
-    return this.metadataCache;
+  public Set<String> getCachedCommitInstants() {
+    return Collections.unmodifiableSet(commitSizeCache.keySet());
   }
 }

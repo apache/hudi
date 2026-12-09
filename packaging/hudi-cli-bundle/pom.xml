@@ -36,7 +36,7 @@
     <jakarta.validation.version>2.0.2</jakarta.validation.version>
     <jline.version>3.21.0</jline.version>
     <hudi.cli.gson.version>2.11.0</hudi.cli.gson.version>
-    <commons-configuration-2.version>2.11.0</commons-configuration-2.version>
+    <commons-configuration-2.version>2.15.0</commons-configuration-2.version>
   </properties>
 
   <build>
@@ -100,6 +100,7 @@
                   <include>org.objenesis:objenesis</include>
 
                   <!-- cli related dependencies -->
+                  <include>com.beust:jcommander</include>
                   <include>com.fasterxml:classmate</include>
                   <include>com.fasterxml.woodstox:woodstox-core</include>
                   <include>com.google.code.gson:gson</include>
@@ -131,6 +132,10 @@
                 </includes>
               </artifactSet>
               <relocations>
+                <relocation>
+                  <pattern>com.beust.jcommander.</pattern>
+                  <shadedPattern>org.apache.hudi.com.beust.jcommander.</shadedPattern>
+                </relocation>
                 <!-- Kryo -->
                 <relocation>
                   <pattern>com.esotericsoftware.kryo.</pattern>

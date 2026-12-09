@@ -22,6 +22,7 @@ import org.apache.hudi.table.format.cow.utils.IntArrayList;
 import org.apache.hudi.table.format.cow.vector.ParquetDecimalVector;
 import org.apache.hudi.table.format.cow.vector.position.LevelDelegation;
 
+import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.formats.parquet.vector.reader.ColumnReader;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.data.columnar.vector.heap.HeapBooleanVector;
@@ -35,7 +36,6 @@ import org.apache.flink.table.data.columnar.vector.heap.HeapShortVector;
 import org.apache.flink.table.data.columnar.vector.heap.HeapTimestampVector;
 import org.apache.flink.table.data.columnar.vector.writable.WritableColumnVector;
 import org.apache.flink.table.types.logical.LogicalType;
-
 import org.apache.parquet.bytes.ByteBufferInputStream;
 import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.bytes.BytesUtils;
@@ -51,8 +51,6 @@ import org.apache.parquet.column.values.rle.RunLengthBitPackingHybridDecoder;
 import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -67,16 +65,17 @@ import static org.apache.parquet.column.ValuesType.VALUES;
  * Reader to read a single primitive leaf column that participates in a nested (Dremel) structure.
  *
  * <p>Vendored from Apache Flink 2.1 (FLINK-35702, {@code
- * org.apache.flink.formats.parquet.vector.reader.NestedPrimitiveColumnReader}). Only the package
- * and the Hudi-local {@link ParquetDecimalVector} / {@link LevelDelegation} / {@link IntArrayList}
- * imports are changed; the algorithm is untouched. The companion Hudi-specific {@code
+ * org.apache.flink.formats.parquet.vector.reader.NestedPrimitiveColumnReader}). On the general
+ * path, only the package and the Hudi-local {@link ParquetDecimalVector} / {@link LevelDelegation} /
+ * {@link IntArrayList} imports are changed; the algorithm is untouched. The companion Hudi-specific {@code
  * Int64TimestampColumnReader} / {@code FixedLenBytesColumnReader} behaviours stay at the leaf-
- * reader creation boundary in {@code ParquetSplitReaderUtil}, not inside this class — keeping it
- * a faithful copy of upstream.
+ * reader creation boundary in {@code ParquetSplitReaderUtil}, not inside this class.
+ *
+ * <p>For INT32 leaves with no repeated ancestor, Hudi decodes directly into the typed Flink
+ * vector instead of staging the values in a list.
  */
+@Slf4j
 public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnVector> {
-  private static final Logger LOG = LoggerFactory.getLogger(NestedPrimitiveColumnReader.class);
-
   private final IntArrayList repetitionLevelList = new IntArrayList(0);
   private final IntArrayList definitionLevelList = new IntArrayList(0);
 
@@ -165,6 +164,41 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
 
   public WritableColumnVector readAndNewVector(int readNumber, WritableColumnVector vector)
       throws IOException {
+    if (descriptor.getMaxRepetitionLevel() == 0
+        && descriptor.getPrimitiveType().getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32) {
+      return readNonRepeatedInt32Vector(readNumber, vector);
+    }
+    return readGenericVector(readNumber, vector);
+  }
+
+  private WritableColumnVector readNonRepeatedInt32Vector(int readNumber, WritableColumnVector vector) throws IOException {
+    switch (logicalType.getTypeRoot()) {
+      case TINYINT:
+        HeapByteVector bytes = new HeapByteVector(readNumber);
+        readInt32Batch(readNumber, bytes, (i, value) -> bytes.vector[i] = (byte) value);
+        return bytes;
+      case SMALLINT:
+        HeapShortVector shorts = new HeapShortVector(readNumber);
+        readInt32Batch(readNumber, shorts, (i, value) -> shorts.vector[i] = (short) value);
+        return shorts;
+      case INTEGER:
+      case DATE:
+      case TIME_WITHOUT_TIME_ZONE:
+        return readIntVector(readNumber);
+      case DECIMAL:
+        return new ParquetDecimalVector(readIntVector(readNumber));
+      default:
+        return readGenericVector(readNumber, vector);
+    }
+  }
+
+  private HeapIntVector readIntVector(int readNumber) throws IOException {
+    HeapIntVector ints = new HeapIntVector(readNumber);
+    readInt32Batch(readNumber, ints, ints::setInt);
+    return ints;
+  }
+
+  private WritableColumnVector readGenericVector(int readNumber, WritableColumnVector vector) throws IOException {
     if (isFirstRow) {
       if (!readValue()) {
         return vector;
@@ -199,36 +233,62 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
     return new LevelDelegation(repetition, definition);
   }
 
-  private boolean readValue() throws IOException {
-    int left = readPageIfNeed();
-    if (left > 0) {
-      // get the values of repetition and definitionLevel
-      readAndSaveRepetitionAndDefinitionLevels();
-      // read the data if it isn't null
-      if (definitionLevel == maxDefLevel) {
-        if (isCurrentPageDictionaryEncoded) {
-          int dictionaryId = dataColumn.readValueDictionaryId();
-          lastValue = dictionaryDecodeValue(logicalType, dictionaryId);
-        } else {
-          lastValue = readPrimitiveTypedRow(logicalType);
-        }
-      } else {
-        lastValue = null;
+  @FunctionalInterface
+  private interface Int32Writer {
+    void set(int index, int value);
+  }
+
+  private void readInt32Batch(int count, WritableColumnVector vector, Int32Writer writer) throws IOException {
+    if (isFirstRow) {
+      advanceLevels();
+      isFirstRow = false;
+    }
+    // The split reader requests exactly one slot per remaining row, up to the batch size.
+    for (int i = 0; i < count; i++) {
+      if (eof) {
+        throw new ParquetDecodingException(String.format(
+            "Unexpected EOF in column %s: decoded %d of %d requested rows", descriptor, i, count));
       }
-      return true;
-    } else {
-      eof = true;
-      return false;
+      if (definitionLevel == maxDefLevel) {
+        int value = isCurrentPageDictionaryEncoded
+            ? dictionary.readInteger(dataColumn.readValueDictionaryId()) : dataColumn.readInteger();
+        writer.set(i, value);
+      } else {
+        vector.setNullAt(i);
+      }
+      // Defer decoding the lookahead payload until its slot is written.
+      advanceLevels();
     }
   }
 
-  private void readAndSaveRepetitionAndDefinitionLevels() {
-    // get the values of repetition and definitionLevel
+  private boolean advanceLevels() throws IOException {
+    if (readPageIfNeed() <= 0) {
+      eof = true;
+      return false;
+    }
     repetitionLevel = repetitionLevelColumn.nextInt();
     definitionLevel = definitionLevelColumn.nextInt();
     valuesRead++;
     repetitionLevelList.add(repetitionLevel);
     definitionLevelList.add(definitionLevel);
+    return true;
+  }
+
+  private boolean readValue() throws IOException {
+    if (!advanceLevels()) {
+      return false;
+    }
+    if (definitionLevel == maxDefLevel) {
+      if (isCurrentPageDictionaryEncoded) {
+        int dictionaryId = dataColumn.readValueDictionaryId();
+        lastValue = dictionaryDecodeValue(logicalType, dictionaryId);
+      } else {
+        lastValue = readPrimitiveTypedRow(logicalType);
+      }
+    } else {
+      lastValue = null;
+    }
+    return true;
   }
 
   private int readPageIfNeed() throws IOException {
@@ -483,6 +543,9 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
 
   protected void readPage() {
     DataPage page = pageReader.readPage();
+    while (page != null && page.getValueCount() == 0) {
+      page = pageReader.readPage();
+    }
 
     if (page == null) {
       return;
@@ -546,13 +609,13 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
     this.definitionLevelColumn = new ValuesReaderIntIterator(dlReader);
     try {
       BytesInput bytes = page.getBytes();
-      LOG.debug("Page size {}  bytes and {} records.", bytes.size(), pageValueCount);
+      log.debug("Page size {}  bytes and {} records.", bytes.size(), pageValueCount);
       ByteBufferInputStream in = bytes.toInputStream();
-      LOG.debug("Reading repetition levels at {}.", in.position());
+      log.debug("Reading repetition levels at {}.", in.position());
       rlReader.initFromPage(pageValueCount, in);
-      LOG.debug("Reading definition levels at {}.", in.position());
+      log.debug("Reading definition levels at {}.", in.position());
       dlReader.initFromPage(pageValueCount, in);
-      LOG.debug("Reading data at {}.", in.position());
+      log.debug("Reading data at {}.", in.position());
       initDataReader(page.getValueEncoding(), in, page.getValueCount());
     } catch (IOException e) {
       throw new ParquetDecodingException(
@@ -567,7 +630,7 @@ public class NestedPrimitiveColumnReader implements ColumnReader<WritableColumnV
     this.definitionLevelColumn =
         newRLEIterator(descriptor.getMaxDefinitionLevel(), page.getDefinitionLevels());
     try {
-      LOG.debug(
+      log.debug(
           "Page data size {} bytes and {} records.", page.getData().size(), pageValueCount);
       initDataReader(
           page.getDataEncoding(), page.getData().toInputStream(), page.getValueCount());

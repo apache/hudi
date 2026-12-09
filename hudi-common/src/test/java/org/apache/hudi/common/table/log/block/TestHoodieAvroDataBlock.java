@@ -26,9 +26,9 @@ import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockContentLocation;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
-import org.apache.hudi.io.ByteBufferBackedInputStream;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.io.ByteArraySeekableDataInputStream;
+import org.apache.hudi.io.ByteBufferBackedInputStream;
 import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -144,6 +144,31 @@ public class TestHoodieAvroDataBlock {
       recordIterator.forEachRemaining(retrievedRecords::add);
 
       verifyRecords(useKeyFilter ? recordsForFilter : records, retrievedRecords);
+    }
+  }
+
+  /**
+   * Reads the block content with a reader schema that drops the record key field, so each record's key is skipped.
+   */
+  @Test
+  void testGetRecordIteratorWithProjectedReaderSchema() throws IOException {
+    List<HoodieRecord> records = generateRandomHoodieRecords(SCHEMA, 100);
+    Map<HeaderMetadataType, String> header = new HashMap<>();
+    header.put(HeaderMetadataType.SCHEMA, SCHEMA.toString());
+    HoodieSchema valueOnly = HoodieSchema.parse("{\"type\": \"record\", \"name\": \"RandomRecord\", \"fields\": [{\"name\": \"value\", \"type\": \"double\"}]}");
+    HoodieAvroDataBlock dataBlock = new HoodieAvroDataBlock(() -> null, Option.of(createHoodieAvroDataBlockContent(SCHEMA, records)), false,
+        NULL_BLOCK_CONTENT_LOCATION, Option.of(valueOnly), header, new HashMap<>(), RECORD_KEY_FIELD);
+
+    try (ClosableIterator<HoodieRecord<Object>> recordIterator = dataBlock.getRecordIterator(HoodieRecord.HoodieRecordType.AVRO)) {
+      List<HoodieRecord> retrievedRecords = new ArrayList<>();
+      recordIterator.forEachRemaining(retrievedRecords::add);
+      assertEquals(records.size(), retrievedRecords.size());
+      for (int i = 0; i < records.size(); i++) {
+        GenericRecord expected = (GenericRecord) records.get(i).getData();
+        GenericRecord actual = (GenericRecord) retrievedRecords.get(i).getData();
+        assertEquals(valueOnly.toAvroSchema(), actual.getSchema());
+        assertEquals(expected.get("value"), actual.get("value"));
+      }
     }
   }
 

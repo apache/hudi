@@ -21,7 +21,7 @@ import org.apache.hudi.DataSourceReadOptions.{QUERY_TYPE, QUERY_TYPE_READ_OPTIMI
 import org.apache.hudi.HoodieConversionUtils.toScalaOption
 import org.apache.hudi.common.config._
 import org.apache.hudi.common.fs.ConsistencyGuardConfig
-import org.apache.hudi.common.model.{HoodieTableType, WriteOperationType}
+import org.apache.hudi.common.model.{HoodieTableType, MetaFieldsMode, WriteOperationType}
 import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.util.{Option, StringUtils}
 import org.apache.hudi.common.util.ConfigUtils.{DELTA_STREAMER_CONFIG_PREFIX, IS_QUERY_AS_RO_TABLE, STREAMER_CONFIG_PREFIX}
@@ -35,6 +35,7 @@ import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory.{getKeyGene
 import org.apache.hudi.sync.common.HoodieSyncConfig
 import org.apache.hudi.util.{JFunction, SparkConfigUtils}
 
+import org.apache.spark.sql.SQLContext
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils => SparkDataSourceUtils}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils
 import org.slf4j.LoggerFactory
@@ -109,14 +110,26 @@ object DataSourceReadOptions {
     .withDocumentation("Start offset to pull data from hoodie streaming source. allow earliest, latest, and " +
       "specified start instant time")
 
+  val STREAMING_MAX_COMMITS_PER_TRIGGER: ConfigProperty[String] = ConfigProperty
+    .key("hoodie.datasource.read.streaming.max.commits.per.trigger")
+    .noDefaultValue()
+    .markAdvanced()
+    .sinceVersion("1.3.0")
+    .withDocumentation("Maximum completed write commits per streaming micro-batch. Must be a positive integer. "
+      + "Unset means unbounded. AvailableNow pins its end offset and drains the backlog in capped batches; "
+      + "Trigger.Once reads all available data. Clean and rollback actions do not count. Commits sharing a completion "
+      + "time cannot be split. This is not a row/byte limit and does not split snapshot fallback or recovery reads. "
+      + "The cap also accepts hoodie.* or spark.hoodie.* SQLConf captured when the source is created; explicit reader options win.")
+
   val START_COMMIT: ConfigProperty[String] = ConfigProperty
     .key("hoodie.datasource.read.begin.instanttime")
     .noDefaultValue()
     .sinceVersion("0.9.0")
     .withDocumentation("Required when `" + QUERY_TYPE.key() + "` is set to `" + QUERY_TYPE_INCREMENTAL_OPT_VAL + "`. "
       + "Represents the completion time to start incrementally pulling data from. The completion time here need not necessarily "
-      + "correspond to an instant on the timeline. New data written with completion_time >= START_COMMIT are fetched out. "
-      + "For e.g: ‘20170901080000’ will get all new data written on or after Sep 1, 2017 08:00AM.")
+      + "correspond to an instant on the timeline. New data written with completion_time > START_COMMIT are fetched out, "
+      + "i.e. the start is exclusive while `hoodie.datasource.read.end.instanttime` is inclusive. "
+      + "For e.g: ‘20170901080000’ will get all new data written after Sep 1, 2017 08:00AM.")
 
   val END_COMMIT: ConfigProperty[String] = ConfigProperty
     .key("hoodie.datasource.read.end.instanttime")
@@ -127,6 +140,28 @@ object DataSourceReadOptions {
       + "completion time from timeline is assumed by default. When specified, new data written with "
       + "completion_time <= END_COMMIT are fetched out. "
       + "Point in time type queries make more sense with begin and end completion times specified.")
+
+  val STREAMING_READ_RECOVERY_STRATEGY: ConfigProperty[String] = ConfigProperty
+    .key("hoodie.datasource.read.streaming.recovery.strategy")
+    .defaultValue("FAIL")
+    .withValidValues("FAIL", "READ_UPTO_LATEST_COMMIT", "READ_LATEST")
+    .sinceVersion("1.3.0")
+    .withDocumentation("Recovery when a saved latest-state streaming offset is archived, cleaned, or reset. "
+      + "The source supports insert/upsert/delete plus compaction and clustering. INSERT OVERWRITE (table or partition), "
+      + "delete_partition writes and partition TTL (including hoodie.partition.ttl.inline) on an upstream table "
+      + "require recovery for downstream consumers. READ_LATEST drops the overwrite's new rows; "
+      + "READ_UPTO_LATEST_COMMIT replays the whole table, including unaffected partitions. "
+      + "FAIL stops with an actionable error and requires sinks to propagate execution errors; keep "
+      + "hoodie.datasource.write.streaming.ignore.failed.batch=false for Hudi sinks. "
+      + "READ_UPTO_LATEST_COMMIT reads a single full snapshot at the "
+      + "batch end, then resumes increments; this may duplicate append rows or retain stale downstream upsert keys. "
+      + "READ_LATEST skips the unread range, accepting data loss. Rebuilding downstream tables and checkpoints "
+      + "together is the safe reset recovery. This strategy overrides incremental full-table-scan fallback after the initial earliest offset. "
+      + "Initial earliest/latest/instant selection still uses hoodie.datasource.streaming.startOffset. "
+      + "Tune hoodie.keep.min.commits and hoodie.keep.max.commits for consumer lag. "
+      + "KEEP_LATEST_FILE_VERSIONS cleaning records no retention boundary, so any new clean deleting files "
+      + "requires recovery even if those files were not needed. For SDP internal reads set "
+      + "spark.hoodie.datasource.read.streaming.recovery.strategy in flow SQLConf. CDC is unchanged.")
 
   val STREAMING_READ_TABLE_VERSION: ConfigProperty[String] = ConfigProperty
     .key("hoodie.datasource.read.streaming.table.version")
@@ -179,6 +214,20 @@ object DataSourceReadOptions {
     .sinceVersion("1.0.1")
     .withDocumentation("Whether to skip clustering instants to avoid reading base files of clustering operations "
       + "for streaming read to improve read performance.")
+
+  val INCREMENTAL_SIZE_ESTIMATION_ENABLE: ConfigProperty[Boolean] = ConfigProperty
+    .key("hoodie.datasource.read.incr.size.estimation.enable")
+    .defaultValue(false)
+    .markAdvanced()
+    .sinceVersion("1.3.0")
+    .withDocumentation("When enabled, the incremental file index reports the total size of the files written by "
+      + "the commits in the queried range, taken from commit metadata, as its sizeInBytes to the Spark planner, "
+      + "which may allow Spark to broadcast small incremental reads. When disabled, it reports "
+      + "spark.sql.defaultSizeInBytes (the default of BaseRelation.sizeInBytes, Long.MaxValue unless configured), "
+      + "matching the pre-1.0 IncrementalRelation and preventing Spark from choosing BroadcastHashJoin for any "
+      + "subexpression that includes the incremental source. Spark's selectivity estimates on filtered "
+      + "subexpressions of the incremental source can otherwise drop below the broadcast threshold, causing "
+      + "broadcast timeouts on large tables.")
 
   val TIME_TRAVEL_AS_OF_INSTANT: ConfigProperty[String] = HoodieCommonConfig.TIMESTAMP_AS_OF
 
@@ -413,6 +462,13 @@ object DataSourceWriteOptions {
   val SPARK_SQL_WRITES_PREPPED_KEY = "_hoodie.spark.sql.writes.prepped";
 
   /**
+   * Config key with boolean value that indicates whether a prepped record written during a Spark SQL UPDATE may
+   * hold partition values other than those of the partition it was read from, so that the write moves it to the
+   * partition of its values.
+   */
+  val SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY = "_hoodie.spark.sql.writes.prepped.moves.records";
+
+  /**
    * May be derive partition path from incoming df if not explicitly set.
    *
    * @param optParams Parameters to be translated
@@ -547,8 +603,13 @@ object DataSourceWriteOptions {
     .defaultValue("true")
     .withInferFunction(
       JFunction.toJavaFunction((config: HoodieConfig) => {
+        // Normalize legacy input into MetaFieldsMode: a config stating only hoodie.meta.fields.mode
+        // has no populate.meta.fields entry, so reading the boolean would take its `true` default,
+        // leave the row writer on, and silently ignore COMBINE_BEFORE_INSERT -- which the comment
+        // below says must not happen.
+        val metaFieldsMode = MetaFieldsMode.resolve(config)
         if (config.getString(OPERATION) == WriteOperationType.BULK_INSERT.value
-          && !config.getBooleanOrDefault(HoodieTableConfig.POPULATE_META_FIELDS)
+          && !metaFieldsMode.toLegacyPopulateMetaFields
           && config.getBooleanOrDefault(HoodieWriteConfig.COMBINE_BEFORE_INSERT)) {
           // need to turn off row writing for BULK_INSERT without meta fields with turned on COMBINE_BEFORE_INSERT to prevent shortcutting and ignoring COMBINE_BEFORE_INSERT setting
           Option.of("false")
@@ -617,7 +678,9 @@ object DataSourceWriteOptions {
     .defaultValue("3")
     .markAdvanced()
     .sinceVersion("0.9.0")
-    .withDocumentation("Config to indicate how many times streaming job should retry for a failed micro batch.")
+    .withDocumentation("Config to indicate how many times streaming job should retry for a failed micro batch. "
+      + "When attempts are exhausted and failed batches are not ignored, the streaming query fails with an exception. "
+      + "The driver JVM remains running; the caller is responsible for restarting the query.")
 
   val STREAMING_RETRY_INTERVAL_MS: ConfigProperty[String] = ConfigProperty
     .key("hoodie.datasource.write.streaming.retry.interval.ms")
@@ -692,6 +755,23 @@ object DataSourceWriteOptions {
       + "in MOR tables with Spark SQL MERGE INTO statement. The data blocks containing partial "
       + "updates have a schema with a subset of fields compared to the full schema of the table.")
 
+  val MERGE_INTO_CARDINALITY_CHECK: ConfigProperty[String] = ConfigProperty
+    .key("hoodie.spark.sql.merge.into.cardinality.check")
+    .noDefaultValue("true for a table of a non-native table format (hoodie.table.format other than native), "
+      + "false otherwise")
+    .markAdvanced()
+    .sinceVersion("1.3.0")
+    .withDocumentation("Whether a Spark SQL MERGE INTO statement fails when more than one source row matches the same "
+      + "target row, as the SQL standard requires. The check applies to a statement with a WHEN MATCHED clause other "
+      + "than a single unconditional DELETE, and shuffles the incoming records by record key after the index lookup. "
+      + "When off, the source rows that match the same target row are combined into one update, by the ordering "
+      + "fields of the table, or in no defined order without them. Unless set, the check is on only for a table of a "
+      + "non-native table format, so a MERGE INTO on a native table keeps combining such source rows. On a table "
+      + "with a record key, the check is not supported with the bucket index, the partitioned record level index and an "
+      + "index class: a statement fails when this is set to true, and runs without the check when it is not set. Setting "
+      + "it to true also fails a statement with insert clauses whose only matched clause is a conditional delete, on a "
+      + "merge-on-read table without ordering fields and with a SIMPLE or BLOOM index.")
+
   val NONE_INSERT_DUP_POLICY = "none"
   val DROP_INSERT_DUP_POLICY = "drop"
   val FAIL_INSERT_DUP_POLICY = "fail"
@@ -702,11 +782,17 @@ object DataSourceWriteOptions {
     .withValidValues(NONE_INSERT_DUP_POLICY, DROP_INSERT_DUP_POLICY, FAIL_INSERT_DUP_POLICY)
     .markAdvanced()
     .sinceVersion("0.14.0")
-    .withDocumentation("**Note** This is only applicable to Spark SQL writing.<br />When operation type is set to \"insert\", users can optionally enforce a dedup policy. This policy will be employed "
-      + " when records being ingested already exists in storage. Default policy is none and no action will be taken. Another option is to choose " +
-      " \"drop\", on which matching records from incoming will be dropped and the rest will be ingested. Third option is \"fail\" which will " +
-      "fail the write operation when same records are re-ingested. In other words, a given record as deduced by the key generation policy " +
-      "can be ingested only once to the target table of interest.")
+    .withDocumentation("**Note** This is only applicable to Spark SQL and Spark datasource writing.<br />When operation type is set to \"insert\", "
+      + "this policy decides what happens to incoming records whose record key the table already holds. \"none\" takes no action and keeps "
+      + "the duplicates. \"drop\" drops the matching incoming records and ingests the rest. \"fail\" fails the write when an incoming "
+      + "record key is already in the table, or appears more than once in the incoming records unless hoodie.combine.before.insert "
+      + "combines them. In other words, a given record as deduced by the key generation policy can be ingested only once to the target table "
+      + "of interest. When the policy is not set, a native table and a table without a record key keep the duplicates, and a table "
+      + "of a non-native table format (hoodie.table.format) with a record key fails the write when a record key appears more than "
+      + "once in the incoming records unless hoodie.combine.before.insert combines them. Only when the write uses the record level "
+      + "index and that index is built does it also fail on a record key the table already holds; with any other index, or before "
+      + "the record level index is built, the default does not keep record keys unique in the table, so set \"fail\" to check the "
+      + "incoming record keys against the table.")
 
   // HIVE SYNC SPECIFIC CONFIGS
   // NOTE: DO NOT USE uppercase for the keys as they are internally lower-cased. Using upper-cases causes
@@ -802,7 +888,9 @@ object DataSourceWriteOptions {
     .defaultValue("true")
     .markAdvanced()
     .sinceVersion("0.14.0")
-    .withDocumentation("Controls whether spark sql prepped update and delete are enabled.")
+    .withDocumentation("Controls whether spark sql prepped update and delete are enabled. Merge-on-read tables "
+      + "with hoodie.write.updates.as.deletes.and.inserts enabled do not use prepped update and delete when they "
+      + "have a primary key, and always use them when they have none.")
 
   val OVERWRITE_MODE: ConfigProperty[String] = ConfigProperty
     .key("hoodie.datasource.overwrite.mode")
@@ -1033,8 +1121,86 @@ object DataSourceOptionsHelper {
   private val log = LoggerFactory.getLogger(DataSourceOptionsHelper.getClass)
 
   // Prefix constants for config normalization
+  private val HOODIE_PREFIX = "hoodie."
   private val SPARK_HOODIE_PREFIX = "spark.hoodie."
   private val SPARK_PREFIX = "spark."
+
+  /**
+   * Collects `hoodie.*` and `spark.hoodie.*` configs from the SparkConf, normalizes the
+   * `spark.hoodie.*` keys to canonical `hoodie.*`, and merges with explicit DataFrame
+   * options. Explicit options win over SparkConf.
+   *
+   * This is the read-path entry point: reads have always picked up session-level `hoodie.*`
+   * confs (e.g. `hoodie.datasource.query.type`), so both prefixes are forwarded here.
+   * Do NOT use this for writes — see `collectSparkHoodieConfs` for why ambient `hoodie.*`
+   * confs must not be forwarded to the write path.
+   *
+   * Example (SparkConf has both prefixes set; explicit options override):
+   * {{{
+   *   SparkConf:  spark.hoodie.X = "a", hoodie.Y = "b"
+   *   optParams:  hoodie.X = "c"
+   *   result:     hoodie.X = "c"   // explicit wins over both prefixes
+   *               hoodie.Y = "b"
+   * }}}
+   */
+  def collectHoodieAndSparkHoodieConfs(sqlContext: SQLContext,
+                                       optParams: Map[String, String]): Map[String, String] =
+    collectConfsByPrefix(sqlContext, optParams, includeHoodiePrefix = true)
+
+  /**
+   * Collects only `spark.hoodie.*` configs from the SparkConf, normalizes them to canonical
+   * `hoodie.*`, and merges with explicit DataFrame options. Explicit options win over SparkConf.
+   *
+   * This is the write-path entry point. It deliberately does NOT forward bare `hoodie.*`
+   * session confs: unlike reads, the DataFrame write path historically honored only the
+   * explicit `.option(...)` map, so injecting ambient `hoodie.*` session state (e.g. a
+   * session-level `hoodie.datasource.write.operation` or `hoodie.logfile.data.block.format`)
+   * would silently change every `df.write`. The bug this addresses (HUDI-#18649) is about
+   * `--conf spark.hoodie.X=Y` being dropped on writes, which only requires forwarding the
+   * `spark.hoodie.*` form.
+   *
+   * Example:
+   * {{{
+   *   SparkConf:  spark.hoodie.X = "a", hoodie.Y = "b"   // bare hoodie.Y is NOT forwarded
+   *   optParams:  hoodie.Z = "c"
+   *   result:     hoodie.X = "a"
+   *               hoodie.Z = "c"
+   * }}}
+   */
+  def collectSparkHoodieConfs(sqlContext: SQLContext,
+                              optParams: Map[String, String]): Map[String, String] =
+    collectConfsByPrefix(sqlContext, optParams, includeHoodiePrefix = false)
+
+  private def collectConfsByPrefix(sqlContext: SQLContext,
+                                   optParams: Map[String, String],
+                                   includeHoodiePrefix: Boolean): Map[String, String] = {
+    val sparkConfs = sqlContext.getAllConfs.filter {
+      case (key, _) =>
+        key.startsWith(SPARK_HOODIE_PREFIX) || (includeHoodiePrefix && key.startsWith(HOODIE_PREFIX))
+    }
+    normalizeSparkHoodiePrefix(sparkConfs) ++ normalizeSparkHoodiePrefix(optParams)
+  }
+
+  /**
+   * Strips the `spark.` prefix from `spark.hoodie.*` keys so downstream code only sees
+   * canonical `hoodie.*` keys. If both `spark.hoodie.X` and `hoodie.X` are present, the
+   * latter wins (explicit options/configs override the SparkConf-prefixed form).
+   *
+   * The function is idempotent: running it on an already-normalized map is a no-op.
+   * Both `collectHoodieAndSparkHoodieConfs` (the entry-point helper) and
+   * `parametersWithReadDefaults` / `parametersWithWriteDefaults` (the per-path defaulting
+   * helpers) call it; this defense-in-depth ensures callers that bypass
+   * `collectHoodieAndSparkHoodieConfs` (e.g., SQL `ALTER TABLE` paths) still get
+   * normalized configs.
+   */
+  def normalizeSparkHoodiePrefix(parameters: Map[String, String]): Map[String, String] = {
+    val rekeyedSparkHoodie = parameters.collect {
+      case (key, value) if key.startsWith(SPARK_HOODIE_PREFIX) =>
+        (key.stripPrefix(SPARK_PREFIX), value)
+    }
+    val nonSparkHoodie = parameters.filterNot(_._1.startsWith(SPARK_HOODIE_PREFIX))
+    rekeyedSparkHoodie ++ nonSparkHoodie
+  }
 
   // put all the configs with alternatives here
   private val allConfigsWithAlternatives = List(
@@ -1132,13 +1298,8 @@ object DataSourceOptionsHelper {
     // 2) spark.hoodie.* (normalized to hoodie.*)
     // 3) hoodie.* / explicit data source options
     // NOTE: If both spark.hoodie.X and hoodie.X are set, hoodie.X wins.
-    val normalizedSparkHoodieConfigs = parameters.collect {
-      case (key, value) if key.startsWith(SPARK_HOODIE_PREFIX) => (key.stripPrefix(SPARK_PREFIX), value)
-    }
-    val paramsWithoutSparkHoodie = parameters.filterNot(_._1.startsWith(SPARK_HOODIE_PREFIX))
-    val paramsWithGlobalProps = DFSPropertiesConfiguration.getGlobalProps.asScala.toMap ++
-      normalizedSparkHoodieConfigs ++
-      paramsWithoutSparkHoodie
+    val normalized = normalizeSparkHoodiePrefix(parameters)
+    val paramsWithGlobalProps = DFSPropertiesConfiguration.getGlobalProps.asScala.toMap ++ normalized
     val queryType = paramsWithGlobalProps.get(IS_QUERY_AS_RO_TABLE)
       .map(is => if (is.toBoolean) QUERY_TYPE_READ_OPTIMIZED_OPT_VAL else QUERY_TYPE_SNAPSHOT_OPT_VAL)
       .getOrElse(paramsWithGlobalProps.getOrElse(QUERY_TYPE.key, QUERY_TYPE.defaultValue()))

@@ -18,12 +18,19 @@
 
 package org.apache.hudi.table;
 
+import org.apache.hudi.adapter.DataStreamScanProviderAdapter;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.EventTimeAvroPayload;
-import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.WriteConcurrencyMode;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.configuration.OptionsResolver;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hive.MultiPartKeysValueExtractor;
 import org.apache.hudi.index.HoodieIndex;
@@ -38,6 +45,7 @@ import org.apache.hudi.utils.TestConfigurations;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.catalog.CatalogTable;
@@ -48,21 +56,30 @@ import org.apache.flink.table.factories.DynamicTableFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Properties;
 
 import static org.apache.hudi.common.config.TimestampKeyGeneratorConfig.TIMESTAMP_OUTPUT_DATE_FORMAT;
 import static org.apache.hudi.common.config.TimestampKeyGeneratorConfig.TIMESTAMP_OUTPUT_TIMEZONE_FORMAT;
 import static org.apache.hudi.common.config.TimestampKeyGeneratorConfig.TIMESTAMP_TYPE_FIELD;
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Test cases for {@link HoodieTableFactory}.
@@ -91,6 +108,8 @@ public class TestHoodieTableFactory {
     this.conf.set(FlinkOptions.PATH, tempFile.getAbsolutePath());
     this.conf.set(FlinkOptions.TABLE_NAME, "t1");
     this.conf.set(FlinkOptions.RECORD_KEY_FIELD, "uuid");
+    this.conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+        HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
     StreamerUtil.initTableIfNotExists(this.conf);
   }
 
@@ -278,6 +297,32 @@ public class TestHoodieTableFactory {
     assertThrows(IllegalArgumentException.class, () -> new HoodieTableFactory().createDynamicTableSink(sourceContext6));
   }
 
+  @ParameterizedTest
+  @EnumSource(value = HoodieIndex.IndexType.class, names = {"GLOBAL_RECORD_LEVEL_INDEX", "RECORD_LEVEL_INDEX"})
+  void testRecordLevelIndexDoesNotSupportMultipleWriters(HoodieIndex.IndexType indexType) {
+    ResolvedSchema schema = SchemaBuilder.instance()
+        .field("f0", DataTypes.INT().notNull())
+        .field("f1", DataTypes.VARCHAR(20))
+        .field("ts", DataTypes.TIMESTAMP(3))
+        .primaryKey("f0")
+        .build();
+
+    Configuration rliConf = new Configuration(this.conf);
+    rliConf.set(FlinkOptions.INDEX_TYPE, indexType.name());
+    rliConf.set(FlinkOptions.OPERATION, "upsert");
+    rliConf.set(FlinkOptions.METADATA_ENABLED, true);
+    rliConf.set(FlinkOptions.INDEX_GLOBAL_ENABLED,
+        indexType == HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX);
+    rliConf.setString(HoodieWriteConfig.WRITE_CONCURRENCY_MODE.key(),
+        WriteConcurrencyMode.OPTIMISTIC_CONCURRENCY_CONTROL.name());
+
+    IllegalArgumentException exception = assertThrows(
+        IllegalArgumentException.class,
+        () -> new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(rliConf, schema, "")));
+    assertThat(exception.getMessage(),
+        containsString("record level index does not support multiple writers"));
+  }
+
   @Test
   void testTableTypeCheck() {
     ResolvedSchema schema = SchemaBuilder.instance()
@@ -319,6 +364,79 @@ public class TestHoodieTableFactory {
     assertDoesNotThrow(() -> new HoodieTableFactory().createDynamicTableSink(sourceContext5));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"partition", "f2", ""})
+  void testComplexKeygenEncodingDoesNotLoadTableConfig(String partitionField) throws Exception {
+    String tablePath = new File(tempFile.getAbsolutePath(), "ckg").getAbsolutePath();
+    Configuration tableConf = new Configuration();
+    tableConf.set(FlinkOptions.PATH, tablePath);
+    tableConf.set(FlinkOptions.TABLE_NAME, "t_ckg");
+    tableConf.set(FlinkOptions.RECORD_KEY_FIELD, "f0");
+    tableConf.set(FlinkOptions.PARTITION_PATH_FIELD, "partition");
+    tableConf.set(FlinkOptions.KEYGEN_CLASS_NAME, ComplexAvroKeyGenerator.class.getName());
+    StreamerUtil.initTableIfNotExists(tableConf);
+    // The table's encoding must not be loaded into the job configuration.
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(tableConf);
+    Properties props = new Properties();
+    props.put(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), "VALUE_ONLY");
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), props);
+
+    Configuration writeConf = new Configuration();
+    writeConf.set(FlinkOptions.PATH, tablePath);
+    writeConf.set(FlinkOptions.TABLE_NAME, "t_ckg");
+    ResolvedSchema schema = SchemaBuilder.instance()
+        .field("f0", DataTypes.INT().notNull())
+        .field("f1", DataTypes.VARCHAR(20))
+        .field("f2", DataTypes.TIMESTAMP(3))
+        .field("partition", DataTypes.VARCHAR(10))
+        .build();
+    final MockContext context1 = MockContext.getInstance(writeConf, schema, partitionField);
+    HoodieTableSource source1 = (HoodieTableSource) new HoodieTableFactory().createDynamicTableSource(context1);
+    HoodieTableSink sink1 = (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(context1);
+    assertThat(source1.getConf().getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), null), is(nullValue()));
+    assertThat(sink1.getConf().getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), null), is(nullValue()));
+
+    // An explicitly configured encoding is preserved regardless of the table's recorded encoding.
+    writeConf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), "FIELD_PREFIXED");
+    final MockContext context2 = MockContext.getInstance(writeConf, schema, partitionField);
+    HoodieTableSink sink2 = (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(context2);
+    assertThat(sink2.getConf().getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), null), is("FIELD_PREFIXED"));
+  }
+
+  @Test
+  void testComplexKeygenEncodingForTableCreatedByTheJob() {
+    String tablePath = new File(tempFile.getAbsolutePath(), "ckg_new").getAbsolutePath();
+    ResolvedSchema schema = SchemaBuilder.instance()
+        .field("f0", DataTypes.INT().notNull())
+        .field("f1", DataTypes.VARCHAR(20))
+        .field("f2", DataTypes.TIMESTAMP(3))
+        .field("partition", DataTypes.VARCHAR(10))
+        .build();
+    // A complex generator class alone does not imply multiple key or partition fields.
+    Configuration complexConf = new Configuration();
+    complexConf.set(FlinkOptions.PATH, tablePath);
+    complexConf.set(FlinkOptions.TABLE_NAME, "t_ckg_new");
+    complexConf.set(FlinkOptions.RECORD_KEY_FIELD, "f0");
+    complexConf.set(FlinkOptions.KEYGEN_CLASS_NAME, ComplexAvroKeyGenerator.class.getName());
+    HoodieTableSink complexSink = (HoodieTableSink) new HoodieTableFactory()
+        .createDynamicTableSink(MockContext.getInstance(complexConf, schema, "partition"));
+    assertThat(complexSink.getConf().getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), null), is(nullValue()));
+
+    // A single record key with multiple partition fields defaults to FIELD_PREFIXED.
+    complexSink = (HoodieTableSink) new HoodieTableFactory()
+        .createDynamicTableSink(MockContext.getInstance(complexConf, schema, Arrays.asList("partition", "f1")));
+    assertThat(complexSink.getConf().getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), null), is("FIELD_PREFIXED"));
+
+    // simple key generator: nothing to record
+    Configuration simpleConf = new Configuration();
+    simpleConf.set(FlinkOptions.PATH, tablePath);
+    simpleConf.set(FlinkOptions.TABLE_NAME, "t_ckg_new");
+    simpleConf.set(FlinkOptions.RECORD_KEY_FIELD, "f0");
+    HoodieTableSink simpleSink = (HoodieTableSink) new HoodieTableFactory()
+        .createDynamicTableSink(MockContext.getInstance(simpleConf, schema, "partition"));
+    assertThat(simpleSink.getConf().getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), null), is(nullValue()));
+  }
+
   @Test
   void testSupplementTableConfig() throws Exception {
     String tablePath = new File(tempFile.getAbsolutePath(), "dummy").getAbsolutePath();
@@ -331,12 +449,16 @@ public class TestHoodieTableFactory {
     tableConf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
     tableConf.set(FlinkOptions.PAYLOAD_CLASS_NAME, "my_payload");
     tableConf.set(FlinkOptions.PARTITION_PATH_FIELD, "partition");
+    tableConf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+        HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
 
     StreamerUtil.initTableIfNotExists(tableConf);
 
     Configuration writeConf = new Configuration();
     writeConf.set(FlinkOptions.PATH, tablePath);
     writeConf.set(FlinkOptions.TABLE_NAME, "t2");
+    writeConf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+        HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
 
     // fallback to table config
     ResolvedSchema schema1 = SchemaBuilder.instance()
@@ -364,6 +486,12 @@ public class TestHoodieTableFactory {
         source1.getConf().get(FlinkOptions.PAYLOAD_CLASS_NAME), is("my_payload"));
     assertThat("payload class not provided, fallback to table config",
         sink1.getConf().get(FlinkOptions.PAYLOAD_CLASS_NAME), is("my_payload"));
+    assertThat("table storage layout should come from table config",
+        source1.getConf().getString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), null),
+        is(HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue()));
+    assertThat("table storage layout should come from table config",
+        sink1.getConf().getString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), null),
+        is(HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue()));
 
     // write config always has higher priority
     // set up a different primary key and pre_combine key with table config options
@@ -396,6 +524,23 @@ public class TestHoodieTableFactory {
         "createDynamicTableSource won't call sanity check");
     assertThrows(HoodieValidationException.class, () -> new HoodieTableFactory().createDynamicTableSink(sourceContext3),
         "f0 is in table config as record key, but missing in input schema");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testStreamingSourceRejectsReadOptimized(boolean useSourceV2) throws IOException {
+    conf.set(FlinkOptions.PATH, new File(tempFile, "mor").getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
+    StreamerUtil.initTableIfNotExists(conf);
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2);
+    conf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_READ_OPTIMIZED);
+
+    HoodieTableSource source = (HoodieTableSource) new HoodieTableFactory().createDynamicTableSource(MockContext.getInstance(conf));
+    DataStreamScanProviderAdapter provider = (DataStreamScanProviderAdapter) source.getScanRuntimeProvider(null);
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    HoodieException error = assertThrows(HoodieException.class, () -> provider.produceDataStream(env));
+    assertThat(error.getMessage(), containsString("Invalid query type : 'read_optimized'"));
   }
 
   @Test
@@ -785,31 +930,193 @@ public class TestHoodieTableFactory {
         (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(this.conf));
     Configuration conf2 = tableSink2.getConf();
     assertThat(conf2.get(FlinkOptions.PRE_COMBINE), is(false));
+
+    // Global RLI setup should not enable index bootstrap implicitly.
+    Configuration globalRLIConf = new Configuration(this.conf);
+    globalRLIConf.set(FlinkOptions.OPERATION, "upsert");
+    globalRLIConf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX.name());
+    globalRLIConf.set(FlinkOptions.METADATA_ENABLED, true);
+    globalRLIConf.set(FlinkOptions.INDEX_GLOBAL_ENABLED, true);
+    HoodieTableSink globalRLISink =
+        (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(globalRLIConf));
+    Configuration globalRLIResolvedConf = globalRLISink.getConf();
+    assertThat(globalRLIResolvedConf.get(FlinkOptions.INDEX_BOOTSTRAP_ENABLED), is(false));
+
+    globalRLIConf.set(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true);
+    HoodieTableSink globalRLIWithBootstrapSink =
+        (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(globalRLIConf));
+    Configuration globalRLIWithBootstrapResolvedConf = globalRLIWithBootstrapSink.getConf();
+    assertThat(globalRLIWithBootstrapResolvedConf.get(FlinkOptions.INDEX_BOOTSTRAP_ENABLED), is(true));
   }
 
   @Test
-  void testLanceFormatNotSupportedByFlink() {
-    // Lance base file format is only supported with the Spark engine.
-    // Both source and sink should reject it with a clear error message.
-    this.conf.setString("hoodie.table.base.file.format", "LANCE");
-    ResolvedSchema schema = SchemaBuilder.instance()
+  void testRecordLevelIndexBootstrapEnabledDefaultsToFalseWhenUnset() {
+    // HoodieTableFactory no longer forces INDEX_BOOTSTRAP_ENABLED for RECORD_LEVEL_INDEX; when the
+    // user never sets it, the option's own default (false) should simply pass through untouched.
+    Configuration rliConf = new Configuration(this.conf);
+    rliConf.set(FlinkOptions.OPERATION, "upsert");
+    rliConf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.RECORD_LEVEL_INDEX.name());
+    rliConf.set(FlinkOptions.METADATA_ENABLED, true);
+    rliConf.set(FlinkOptions.INDEX_GLOBAL_ENABLED, false);
+
+    HoodieTableSink noBootstrapSink =
+        (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(rliConf));
+    assertThat(noBootstrapSink.getConf().get(FlinkOptions.INDEX_BOOTSTRAP_ENABLED), is(false));
+  }
+
+  @Test
+  void testFactoryBuiltSinkKeepsTimeBoundedRLIBootstrapEnabled() {
+    // The user is responsible for turning INDEX_BOOTSTRAP_ENABLED on for time-bounded RLI
+    // bootstrap; HoodieTableFactory must pass that choice through unchanged rather than
+    // overriding it, so the bootstrap pipeline stays reachable.
+    Configuration rliConf = new Configuration(this.conf);
+    rliConf.set(FlinkOptions.OPERATION, "upsert");
+    rliConf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.RECORD_LEVEL_INDEX.name());
+    rliConf.set(FlinkOptions.METADATA_ENABLED, true);
+    rliConf.set(FlinkOptions.INDEX_GLOBAL_ENABLED, false);
+    rliConf.set(FlinkOptions.INDEX_RLI_BACKEND_TYPE, "rocksdb");
+    rliConf.set(FlinkOptions.INDEX_RLI_CACHE_ROCKSDB_BOOTSTRAP_DAYS, 1);
+    rliConf.set(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true);
+
+    HoodieTableSink rliSink =
+        (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(rliConf));
+    Configuration rliResolvedConf = rliSink.getConf();
+
+    assertThat(rliResolvedConf.get(FlinkOptions.INDEX_BOOTSTRAP_ENABLED), is(true));
+    assertTrue(OptionsResolver.isTimeBoundedRLIBootstrapEnabled(rliResolvedConf));
+  }
+
+  @Test
+  void testFactoryDoesNotForceDisableExplicitBootstrapEnabledForRecordLevelIndex() {
+    // Documents the behavior change from this revision: previously the factory always reset
+    // INDEX_BOOTSTRAP_ENABLED to false for RECORD_LEVEL_INDEX. Now a user-set true survives even
+    // when the rocksdb time-bounded config isn't present, though isTimeBoundedRLIBootstrapEnabled
+    // still requires the full rocksdb + bootstrap-days configuration to select the time-bounded
+    // bootstrap operator.
+    Configuration rliConf = new Configuration(this.conf);
+    rliConf.set(FlinkOptions.OPERATION, "upsert");
+    rliConf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.RECORD_LEVEL_INDEX.name());
+    rliConf.set(FlinkOptions.METADATA_ENABLED, true);
+    rliConf.set(FlinkOptions.INDEX_GLOBAL_ENABLED, false);
+    rliConf.set(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true);
+
+    HoodieTableSink rliSink =
+        (HoodieTableSink) new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(rliConf));
+    Configuration rliResolvedConf = rliSink.getConf();
+
+    assertThat(rliResolvedConf.get(FlinkOptions.INDEX_BOOTSTRAP_ENABLED), is(true));
+    assertFalse(OptionsResolver.isTimeBoundedRLIBootstrapEnabled(rliResolvedConf));
+  }
+
+  @Test
+  void testLanceFormatSupportedForFlinkTables() {
+    Configuration lanceConf = new Configuration();
+    lanceConf.set(FlinkOptions.PATH, new File(tempFile, "lance").getAbsolutePath());
+    lanceConf.set(FlinkOptions.TABLE_NAME, "lance_t1");
+    lanceConf.set(FlinkOptions.OPERATION, "insert");
+    lanceConf.setString("hoodie.table.base.file.format", "LANCE");
+    ResolvedSchema appendOnlySchema = SchemaBuilder.instance()
         .field("f0", DataTypes.INT().notNull())
         .field("f1", DataTypes.VARCHAR(20))
         .field("f2", DataTypes.TIMESTAMP(3))
         .field("ts", DataTypes.TIMESTAMP(3))
+        .build();
+    final MockContext appendOnlyContext = MockContext.getInstance(lanceConf, appendOnlySchema, "f2");
+
+    assertDoesNotThrow(() -> new HoodieTableFactory().createDynamicTableSink(appendOnlyContext));
+
+    Configuration morConf = new Configuration(lanceConf);
+    morConf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
+    final MockContext morContext = MockContext.getInstance(morConf, appendOnlySchema, "f2");
+    assertDoesNotThrow(() -> new HoodieTableFactory().createDynamicTableSink(morContext));
+
+    Configuration schemaEvolutionConf = new Configuration(lanceConf);
+    schemaEvolutionConf.setString(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key(), "true");
+    final MockContext schemaEvolutionContext = MockContext.getInstance(schemaEvolutionConf, appendOnlySchema, "f2");
+    HoodieValidationException schemaEvolutionEx = assertThrows(HoodieValidationException.class,
+        () -> new HoodieTableFactory().createDynamicTableSink(schemaEvolutionContext));
+    assertThat(schemaEvolutionEx.getMessage(), is("Flink Lance base-file support does not support schema evolution. Set '"
+        + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + "' = 'false'."));
+
+    ResolvedSchema primaryKeySchema = SchemaBuilder.instance()
+        .field("f0", DataTypes.INT().notNull())
+        .field("f1", DataTypes.VARCHAR(20))
         .primaryKey("f0")
         .build();
-    final MockContext context = MockContext.getInstance(this.conf, schema, "f2");
+    final MockContext primaryKeyContext = MockContext.getInstance(lanceConf, primaryKeySchema, "f1");
+    assertDoesNotThrow(() -> new HoodieTableFactory().createDynamicTableSink(primaryKeyContext));
 
-    // Source path should throw
-    HoodieValidationException sourceEx = assertThrows(HoodieValidationException.class,
-        () -> new HoodieTableFactory().createDynamicTableSource(context));
-    assertThat(sourceEx.getMessage(), is(HoodieFileFormat.LANCE_SPARK_ONLY_ERROR_MSG));
+    Configuration upsertConf = new Configuration(lanceConf);
+    upsertConf.set(FlinkOptions.OPERATION, "upsert");
+    final MockContext upsertContext = MockContext.getInstance(upsertConf, primaryKeySchema, "f1");
+    assertDoesNotThrow(() -> new HoodieTableFactory().createDynamicTableSink(upsertContext));
 
-    // Sink path should throw
-    HoodieValidationException sinkEx = assertThrows(HoodieValidationException.class,
-        () -> new HoodieTableFactory().createDynamicTableSink(context));
-    assertThat(sinkEx.getMessage(), is(HoodieFileFormat.LANCE_SPARK_ONLY_ERROR_MSG));
+    lanceConf.set(FlinkOptions.RECORD_KEY_FIELD, "f0");
+    final MockContext keyedContext = MockContext.getInstance(lanceConf, appendOnlySchema, "f2");
+    assertDoesNotThrow(() -> new HoodieTableFactory().createDynamicTableSink(keyedContext));
+  }
+
+  @Test
+  void testStorageLayoutValidationAndBulkInsertSort() throws IOException {
+    Configuration insertConf = new Configuration();
+    insertConf.set(FlinkOptions.PATH, new File(tempFile, "insert").getAbsolutePath());
+    insertConf.set(FlinkOptions.TABLE_NAME, "t_insert");
+    insertConf.set(FlinkOptions.RECORD_KEY_FIELD, "uuid");
+    insertConf.set(FlinkOptions.OPERATION, "insert");
+    insertConf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+        HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
+    assertThrows(IllegalArgumentException.class,
+        () -> new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(insertConf)));
+
+    Configuration bulkInsertConf = new Configuration();
+    bulkInsertConf.set(FlinkOptions.PATH, new File(tempFile, "bulk_insert").getAbsolutePath());
+    bulkInsertConf.set(FlinkOptions.TABLE_NAME, "t_bulk_insert");
+    bulkInsertConf.set(FlinkOptions.RECORD_KEY_FIELD, "uuid");
+    bulkInsertConf.set(FlinkOptions.OPERATION, "bulk_insert");
+    bulkInsertConf.set(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT, false);
+    bulkInsertConf.set(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT_BY_RECORD_KEY, false);
+    HoodieTableSink lsmSink = (HoodieTableSink) new HoodieTableFactory()
+        .createDynamicTableSink(MockContext.getInstance(bulkInsertConf));
+    assertThat(OptionsResolver.isLsmTreeStorageLayout(lsmSink.getConf()), is(true));
+    assertThat(lsmSink.getConf().get(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT), is(true));
+    assertThat(lsmSink.getConf().get(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT_BY_RECORD_KEY), is(true));
+
+    Configuration defaultBulkInsertConf = new Configuration(bulkInsertConf);
+    defaultBulkInsertConf.set(FlinkOptions.PATH,
+        new File(tempFile, "default_bulk_insert").getAbsolutePath());
+    defaultBulkInsertConf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+        HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    defaultBulkInsertConf.set(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT, false);
+    defaultBulkInsertConf.set(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT_BY_RECORD_KEY, false);
+    HoodieTableSink defaultSink = (HoodieTableSink) new HoodieTableFactory()
+        .createDynamicTableSink(MockContext.getInstance(defaultBulkInsertConf));
+    assertThat(OptionsResolver.isLsmTreeStorageLayout(defaultSink.getConf()), is(false));
+    assertThat(defaultSink.getConf().get(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT), is(false));
+    assertThat(defaultSink.getConf().get(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT_BY_RECORD_KEY), is(false));
+
+    Configuration tableConf = new Configuration();
+    tableConf.set(FlinkOptions.PATH, new File(tempFile, "existing_lsm").getAbsolutePath());
+    tableConf.set(FlinkOptions.TABLE_NAME, "existing_lsm");
+    tableConf.set(FlinkOptions.RECORD_KEY_FIELD, "uuid");
+    tableConf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+        HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
+    StreamerUtil.initTableIfNotExists(tableConf);
+
+    Configuration writeConf = new Configuration();
+    writeConf.set(FlinkOptions.PATH, tableConf.get(FlinkOptions.PATH));
+    writeConf.set(FlinkOptions.TABLE_NAME, tableConf.get(FlinkOptions.TABLE_NAME));
+    writeConf.set(FlinkOptions.OPERATION, "insert");
+    assertThrows(IllegalArgumentException.class,
+        () -> new HoodieTableFactory().createDynamicTableSink(MockContext.getInstance(writeConf)));
+
+    writeConf.set(FlinkOptions.OPERATION, "bulk_insert");
+    writeConf.set(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT, false);
+    writeConf.set(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT_BY_RECORD_KEY, false);
+    HoodieTableSink existingLsmSink = (HoodieTableSink) new HoodieTableFactory()
+        .createDynamicTableSink(MockContext.getInstance(writeConf));
+    assertThat(OptionsResolver.isLsmTreeStorageLayout(existingLsmSink.getConf()), is(true));
+    assertThat(existingLsmSink.getConf().get(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT), is(true));
+    assertThat(existingLsmSink.getConf().get(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT_BY_RECORD_KEY), is(true));
   }
 
   // -------------------------------------------------------------------------

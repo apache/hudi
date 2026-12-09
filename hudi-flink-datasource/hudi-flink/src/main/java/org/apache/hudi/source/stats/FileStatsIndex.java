@@ -24,15 +24,18 @@ import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.common.util.collection.Tuple3;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metadata.ColumnStatsIndexPrefixRawKey;
+import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.util.AvroToRowDataConverters;
 import org.apache.hudi.util.DataTypeUtils;
@@ -46,12 +49,16 @@ import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -64,7 +71,7 @@ import java.util.stream.Collectors;
 import static org.apache.hudi.common.util.ValidationUtils.checkState;
 import static org.apache.hudi.source.stats.ColumnStatsSchemas.COL_STATS_DATA_TYPE;
 import static org.apache.hudi.source.stats.ColumnStatsSchemas.COL_STATS_TARGET_POS;
-import static org.apache.hudi.source.stats.ColumnStatsSchemas.METADATA_DATA_TYPE;
+import static org.apache.hudi.source.stats.ColumnStatsSchemas.METADATA_SCHEMA;
 import static org.apache.hudi.source.stats.ColumnStatsSchemas.ORD_COL_NAME;
 import static org.apache.hudi.source.stats.ColumnStatsSchemas.ORD_FILE_NAME;
 import static org.apache.hudi.source.stats.ColumnStatsSchemas.ORD_MAX_VAL;
@@ -85,6 +92,8 @@ public class FileStatsIndex implements ColumnStatsIndex {
   private final Configuration conf;
   protected HoodieTableMetaClient metaClient;
   private HoodieTableMetadata metadataTable;
+  // Columns whose statistics are left out below table version 10 that a warning named already
+  private final Set<String> loggedUnreliableStatsColumns = ConcurrentHashMap.newKeySet();
 
   public FileStatsIndex(
       String basePath,
@@ -128,13 +137,13 @@ public class FileStatsIndex implements ColumnStatsIndex {
   }
 
   @Override
-  public Set<String> computeCandidateFiles(ColumnStatsProbe probe, List<String> allFiles) {
+  public Set<String> computeCandidateFiles(ColumnStatsProbe probe, List<String> allFiles, List<String> candidatePartitions) {
     if (probe == null || !isIndexAvailable()) {
       return null;
     }
     try {
       String[] targetColumns = probe.getReferencedCols();
-      final List<RowData> statsRows = readColumnStatsIndexByColumns(targetColumns);
+      final List<RowData> statsRows = readColumnStatsIndexByColumns(targetColumns, candidatePartitions);
       return candidatesInMetadataTable(probe, statsRows, allFiles);
     } catch (Throwable t) {
       log.error("Failed to read metadata index: {} for data skipping", getIndexPartitionName(), t);
@@ -269,9 +278,19 @@ public class FileStatsIndex implements ColumnStatsIndex {
         .filter(indexedColumns::contains)
         .collect(Collectors.toCollection(TreeSet::new));
 
+    Set<String> unreliableStatsColumns = getUnreliableStatsColumns(sortedTargetColumns.stream()
+        .filter(column -> isTypeWithUnreliableStats(column, tableFieldTypeMap.get(column)))
+        .collect(Collectors.toList()));
+    unreliableStatsColumns.addAll(getMislabeledTimestampColumns(sortedTargetColumns.stream()
+        .filter(column -> isTimestampMillis(tableFieldTypeMap.get(column)))
+        .collect(Collectors.toList())));
+
     final Map<LogicalType, AvroToRowDataConverters.AvroToRowDataConverter> converters = new ConcurrentHashMap<>();
     Map<StringData, List<RowData>> fileNameToRows = colStats.stream().parallel()
         .filter(row -> sortedTargetColumns.contains(row.getString(ORD_COL_NAME).toString()))
+        // Statistics without min / max for non-null values, whose values are unknown, and those that can be wrong are
+        // left out, so the file has none for the column
+        .filter(row -> !hasUnknownValues(row) && !unreliableStatsColumns.contains(row.getString(ORD_COL_NAME).toString()))
         .map(row -> {
           if (row.isNullAt(ORD_MIN_VAL) && row.isNullAt(ORD_MAX_VAL)) {
             // Corresponding row could be null in either of the 2 cases
@@ -286,6 +305,85 @@ public class FileStatsIndex implements ColumnStatsIndex {
         }).collect(Collectors.groupingBy(rowData -> rowData.getString(ORD_FILE_NAME)));
 
     return Pair.of(foldRowsByFiles(sortedTargetColumns, fileNameToRows), sortedTargetColumns.toArray(new String[0]));
+  }
+
+  /**
+   * Returns the given columns if the table is below version 10, whose writers can have stored wrong statistics for
+   * them, see {@link HoodieColumnRangeMetadata#hasReliableStatsOfAllTypes}: their statistics are left out.
+   */
+  private Set<String> getUnreliableStatsColumns(List<String> columnsOfUnreliableTypes) {
+    if (columnsOfUnreliableTypes.isEmpty()) {
+      return new HashSet<>();
+    }
+    HoodieTableVersion tableVersion = getMetaClient().getTableConfig().getTableVersion();
+    if (HoodieColumnRangeMetadata.hasReliableStatsOfAllTypes(tableVersion)) {
+      return new HashSet<>();
+    }
+    List<String> newColumns = columnsOfUnreliableTypes.stream()
+        .filter(column -> !loggedUnreliableStatsColumns.contains(column))
+        .collect(Collectors.toList());
+    if (!newColumns.isEmpty()) {
+      log.warn("Ignoring {} of columns {} of {}: the table is at version {}, whose writers may have stored wrong statistics for FLOAT, "
+          + "DOUBLE, string and binary columns. Upgrading the table to version 10 rebuilds column_stats and partition_stats and restores "
+          + "data skipping on these columns.",
+          getIndexPartitionName(), newColumns, basePath, tableVersion.versionCode());
+      loggedUnreliableStatsColumns.addAll(newColumns);
+    }
+    return new HashSet<>(columnsOfUnreliableTypes);
+  }
+
+  /**
+   * Returns the given timestamp-millis columns if their partition stats can be wrong: files of a table created below
+   * version 9 can label the millis of such a column as micros, and an index from version V2 on converts the partition
+   * bounds by that label. Column stats and an index of version V1 keep the values as they are in the files. See also
+   * {@link HoodieTableMetadataUtil#getValidIndexedColumns}.
+   */
+  private List<String> getMislabeledTimestampColumns(List<String> timestampMillisColumns) {
+    if (timestampMillisColumns.isEmpty()
+        || !HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS.equals(getIndexPartitionName())
+        || getMetaClient().getTableConfig().getTableInitialVersion().greaterThanOrEquals(HoodieTableVersion.NINE)
+        || HoodieTableMetadataUtil.existingIndexVersionOrDefault(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS, getMetaClient())
+        == HoodieIndexVersion.V1) {
+      return Collections.emptyList();
+    }
+    return timestampMillisColumns;
+  }
+
+  private static boolean isTimestampMillis(@Nullable LogicalType colType) {
+    return colType != null
+        && (colType.getTypeRoot() == LogicalTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE || colType.getTypeRoot() == LogicalTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)
+        && LogicalTypeChecks.getPrecision(colType) <= 3;
+  }
+
+  /**
+   * Whether writers below table version 10 can have stored wrong statistics for the column, of the given type: FLOAT,
+   * DOUBLE, string and binary columns other than those {@link HoodieColumnRangeMetadata#isMetaColumnWithReliableStats}
+   * names.
+   */
+  @VisibleForTesting
+  static boolean isTypeWithUnreliableStats(String column, @Nullable LogicalType colType) {
+    if (colType == null || HoodieColumnRangeMetadata.isMetaColumnWithReliableStats(column)) {
+      return false;
+    }
+    switch (colType.getTypeRoot()) {
+      case FLOAT:
+      case DOUBLE:
+      case CHAR:
+      case VARCHAR:
+      case BINARY:
+      case VARBINARY:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Whether the statistics hold no min / max for non-null values, see {@link HoodieColumnRangeMetadata#hasUnknownValues}.
+   */
+  private static boolean hasUnknownValues(RowData row) {
+    return row.isNullAt(ORD_MIN_VAL) && row.isNullAt(ORD_MAX_VAL) && !row.isNullAt(ORD_NULL_CNT) && !row.isNullAt(ORD_VAL_CNT)
+        && HoodieColumnRangeMetadata.hasUnknownValues(row.getLong(ORD_NULL_CNT), row.getLong(ORD_VAL_CNT));
   }
 
   private static List<RowData> foldRowsByFiles(
@@ -306,10 +404,9 @@ public class FileStatsIndex implements ColumnStatsIndex {
 
       List<Tuple3> columnStats = alignedColumnRowsMap.values().stream().map(row -> {
         if (row == null) {
-          // NOTE: Since we're assuming missing column to essentially contain exclusively
-          //       null values, we set null-count to be equal to value-count (this behavior is
-          //       consistent with reading non-existent columns from Parquet)
-          return Tuple3.of(null, null, valueCount);
+          // Missing statistics do not imply all-null data. A null null-count marks
+          // unknown statistics so the probe can conservatively retain this candidate.
+          return Tuple3.of(null, null, null);
         } else {
           GenericRowData gr = (GenericRowData) row;
           return Tuple3.of(gr.getField(ORD_MIN_VAL), gr.getField(ORD_MAX_VAL), gr.getField(ORD_NULL_CNT));
@@ -384,27 +481,34 @@ public class FileStatsIndex implements ColumnStatsIndex {
     return converter.convert(rawVal);
   }
 
+  /**
+   * Reads statistics for the requested columns and relative partition paths.
+   * Column prefixes limit reads to the referenced columns; partition prefixes further restrict reads after partition pruning.
+   * An empty partition list reads all partitions using column-only prefixes.
+   */
   @VisibleForTesting
-  public List<RowData> readColumnStatsIndexByColumns(String[] targetColumns) {
-    // NOTE: If specific columns have been provided, we can considerably trim down amount of data fetched
-    //       by only fetching Column Stats Index records pertaining to the requested columns.
-    //       Otherwise, we fall back to read whole Column Stats Index
+  public List<RowData> readColumnStatsIndexByColumns(String[] targetColumns, List<String> candidatePartitions) {
     ValidationUtils.checkArgument(targetColumns.length > 0,
         "Column stats is only valid when push down filters have referenced columns");
 
     // Read Metadata Table's column stats Flink's RowData list by
-    //    - Fetching the records by key-prefixes (column names)
+    //    - Fetching the records by key-prefixes (column names and candidate partitions, when provided)
     //    - Deserializing fetched records into [[RowData]]s
-    List<ColumnStatsIndexPrefixRawKey> rawKeys = Arrays.stream(targetColumns)
-        .map(ColumnStatsIndexPrefixRawKey::new)  // Just column name, no partition
-        .collect(Collectors.toList());
+    List<ColumnStatsIndexPrefixRawKey> rawKeys;
+    if (candidatePartitions.isEmpty()) {
+      rawKeys = Arrays.stream(targetColumns).map(ColumnStatsIndexPrefixRawKey::new).collect(Collectors.toList());
+    } else {
+      rawKeys = candidatePartitions.stream().distinct()
+          .flatMap(partition -> Arrays.stream(targetColumns).map(column -> new ColumnStatsIndexPrefixRawKey(column, partition)))
+          .collect(Collectors.toList());
+    }
 
     HoodieData<HoodieRecord<HoodieMetadataPayload>> records =
         getMetadataTable().getRecordsByKeyPrefixes(
             HoodieListData.lazy(rawKeys), getIndexPartitionName(), false);
 
     org.apache.hudi.util.AvroToRowDataConverters.AvroToRowDataConverter converter =
-        AvroToRowDataConverters.createRowConverter((RowType) METADATA_DATA_TYPE.getLogicalType());
+        AvroToRowDataConverters.createRowConverter(METADATA_SCHEMA);
     List<RowData> rows = records.collectAsList().stream().parallel().map(record -> {
           // schema and props are ignored for generating metadata record from the payload
           // instead, the underlying file system, or bloom filter, or columns stats metadata (part of payload) are directly used

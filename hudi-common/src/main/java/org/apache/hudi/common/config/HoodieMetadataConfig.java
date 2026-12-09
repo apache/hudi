@@ -100,6 +100,15 @@ public final class HoodieMetadataConfig extends HoodieConfig {
           + "instead of executing them inline. This prevents the current writer from executing compaction/logcompaction "
           + "on the metadata table, allowing a separate async pipeline to handle them.");
 
+  public static final ConfigProperty<Boolean> INLINE_TABLE_SERVICES_ENABLED = ConfigProperty
+      .key(METADATA_PREFIX + ".inline.table.services.enabled")
+      .defaultValue(true)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("If false, a data table writer does not run clean, compaction or archival on the metadata table "
+          + "inline. For jobs that must not maintain the metadata table, such as a partition delete, "
+          + "and that leave it to the regular writers or a table service platform.");
+
   public static final Set<ActionType> SUPPORTED_TABLE_SERVICE_MANAGER_ACTIONS =
       EnumSet.of(ActionType.compaction, ActionType.logcompaction);
 
@@ -195,6 +204,16 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       .sinceVersion("0.7.0")
       .withDocumentation("Directories matching this regex, will be filtered out when initializing metadata table from lake storage for the first time.");
 
+  public static final ConfigProperty<Boolean> SKIP_ZERO_SIZE_FILES_ON_INITIALIZE = ConfigProperty
+      .key(METADATA_PREFIX + ".skip.zero.size.files.on.initialize")
+      .defaultValue(false)
+      .markAdvanced()
+      .sinceVersion("1.2.1")
+      .withDocumentation("When enabled, zero-size data files encountered while listing the data table during "
+          + "metadata table initialization and restore sync are skipped instead of being recorded in the metadata "
+          + "table. Skipped files remain on storage and are not tracked by the metadata table or the cleaner; "
+          + "remove them manually. The metadata validator will report them as inconsistencies.");
+
   public static final ConfigProperty<Integer> FILE_LISTING_PARALLELISM_VALUE = ConfigProperty
       .key("hoodie.file.listing.parallelism")
       .defaultValue(200)
@@ -235,6 +254,18 @@ public final class HoodieMetadataConfig extends HoodieConfig {
           + "used for pruning files during the index lookups. "
           + "For the Spark engine, this config defaults to true (enabled), overriding the base default of false. "
           + "For Flink and Java engines, this remains false by default.");
+
+  public static final ConfigProperty<Boolean> ENABLE_METADATA_INDEX_PARTITION_STATS = ConfigProperty
+      .key(METADATA_PREFIX + ".index.partition.stats.enable")
+      .defaultValue(true)
+      .markAdvanced()
+      .sinceVersion("1.0.0")
+      .withDocumentation("Enable aggregating the column stats index to the partition level in the metadata table, "
+          + "used to prune partitions during index lookups. Partition stats requires the column stats index "
+          + "(" + METADATA_PREFIX + ".index.column.stats.enable) to be enabled and has no effect when column stats "
+          + "is disabled. This is an advanced option that should generally be left enabled; disabling it while "
+          + "keeping column stats enabled is recommended only for tables composed of externally created files "
+          + "(e.g. file formats integrated through Apache XTable), where partition stats are not generated.");
 
   public static final ConfigProperty<Integer> METADATA_INDEX_COLUMN_STATS_FILE_GROUP_COUNT = ConfigProperty
       .key(METADATA_PREFIX + ".index.column.stats.file.group.count")
@@ -399,6 +430,20 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       .sinceVersion("0.14.0")
       .withDocumentation("The current number of records are multiplied by this number when estimating the number of "
           + "file groups to create automatically. This helps account for growth in the number of records in the dataset.");
+
+  public static final ConfigProperty<String> INDEX_ENTRY_SIZE_BYTES = ConfigProperty
+      .key(METADATA_PREFIX + ".index.entry.size.bytes")
+      .noDefaultValue()
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Size in bytes of an entry of the record index (global or partitioned) or of a secondary index, "
+          + "used with " + RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key() + " to work out the number of file groups when "
+          + "the index is initialized with a file group count that is not fixed. It does not apply to the other metadata "
+          + "table indexes. When not set, the global record index estimates it from the record keys in the footers of its "
+          + "Parquet base files compressed with ZSTD, GZIP, Snappy or LZ4, and the secondary index from a sample of its keys. "
+          + "The partitioned record index, tables without meta fields or with file ids stored as strings, other base files, "
+          + "and estimates that fail use 48 bytes. Keys whose neighbours differ in a few characters can be estimated short; "
+          + "setting this covers them.");
 
   public static final ConfigProperty<Boolean> DEFER_RLI_INIT_FOR_FRESH_TABLE = ConfigProperty
       .key(METADATA_PREFIX + ".record.level.index.defer.init")
@@ -645,7 +690,7 @@ public final class HoodieMetadataConfig extends HoodieConfig {
           + "metadata table. This is used to calculate how many bits should be assigned for the bloom filter "
           + "and the number of hash functions. This is usually set very low (default: 0.000000001), "
           + "we like to tradeoff disk space for lower false positives. If the number of entries "
-          + "added to bloom filter exceeds the configured value (hoodie.metadata.bloom.num_entries), "
+          + "added to bloom filter exceeds the configured value (" + BLOOM_FILTER_NUM_ENTRIES.key() + "), "
           + "then this fpp may not be honored.");
 
   public static final ConfigProperty<String> BLOOM_FILTER_DYNAMIC_MAX_ENTRIES = ConfigProperty
@@ -683,6 +728,15 @@ public final class HoodieMetadataConfig extends HoodieConfig {
           + "with the actual record count stored in the metadata table. This validation runs in a distributed manner "
           + "using the compute engine. Disabled by default as it adds overhead to the initialization process.");
 
+  public static final ConfigProperty<Boolean> ENABLE_DETAILED_METRICS = ConfigProperty
+      .key(METADATA_PREFIX + ".enable.detailed.metrics")
+      .defaultValue(false)
+      .markAdvanced()
+      .sinceVersion("1.2.1")
+      .withDocumentation("Enables detailed metadata table metrics — per-metadata-partition file size and base/log "
+          + "file counts. Emitting these requires building a HoodieTableFileSystemView for the metadata table on "
+          + "the driver, which adds memory pressure at scale; leave disabled unless you need the breakdown.");
+
   public long getMaxLogFileSize() {
     return getLong(MAX_LOG_FILE_SIZE_BYTES_PROP);
   }
@@ -713,6 +767,10 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
   public boolean isTableServiceManagerEnabled() {
     return getBoolean(TABLE_SERVICE_MANAGER_ENABLED);
+  }
+
+  public boolean isInlineTableServicesEnabled() {
+    return getBoolean(INLINE_TABLE_SERVICES_ENABLED);
   }
 
   public String getTableServiceManagerActions() {
@@ -791,6 +849,10 @@ public final class HoodieMetadataConfig extends HoodieConfig {
     return getString(DIR_FILTER_REGEX);
   }
 
+  public boolean shouldSkipZeroSizeFilesOnInitialize() {
+    return getBoolean(SKIP_ZERO_SIZE_FILES_ON_INITIALIZE);
+  }
+
   public boolean shouldIgnoreSpuriousDeletes() {
     return getBoolean(IGNORE_SPURIOUS_DELETES);
   }
@@ -821,6 +883,27 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
   public float getRecordIndexGrowthFactor() {
     return getFloat(RECORD_INDEX_GROWTH_FACTOR_PROP);
+  }
+
+  /**
+   * Returns the entry size set for the record index and secondary indexes, or empty when the entry size is estimated.
+   *
+   * @throws IllegalArgumentException when the size is not a positive number of bytes
+   */
+  public Option<Integer> getIndexEntrySizeBytes() {
+    String value = getString(INDEX_ENTRY_SIZE_BYTES);
+    if (value == null) {
+      return Option.empty();
+    }
+    String invalidValueMessage = INDEX_ENTRY_SIZE_BYTES.key() + " must be a positive number of bytes, but is " + value;
+    int entrySize;
+    try {
+      entrySize = Integer.parseInt(value.trim());
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(invalidValueMessage, e);
+    }
+    checkArgument(entrySize > 0, invalidValueMessage);
+    return Option.of(entrySize);
   }
 
   public long getRecordIndexMaxFileGroupSizeBytes() {
@@ -920,7 +1003,11 @@ public final class HoodieMetadataConfig extends HoodieConfig {
   }
 
   public boolean isPartitionStatsIndexEnabled() {
-    return getBooleanOrDefault(ENABLE_METADATA_INDEX_COLUMN_STATS);
+    // Partition stats are derived from the column stats index, so they can only be enabled when column
+    // stats is enabled. Within that constraint the partition stats flag is honoured: it defaults to true
+    // (mirroring column stats) but can be explicitly disabled, e.g. for tables of externally created files.
+    return getBooleanOrDefault(ENABLE_METADATA_INDEX_COLUMN_STATS)
+        && getBooleanOrDefault(ENABLE_METADATA_INDEX_PARTITION_STATS);
   }
 
   public int getPartitionStatsIndexFileGroupCount() {
@@ -1020,6 +1107,10 @@ public final class HoodieMetadataConfig extends HoodieConfig {
     return subIndexNameToDrop.contains(indexName);
   }
 
+  public boolean isDetailedMetricsEnabled() {
+    return getBoolean(ENABLE_DETAILED_METRICS);
+  }
+
   public static class Builder {
 
     private EngineType engineType = EngineType.SPARK;
@@ -1057,6 +1148,11 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       return this;
     }
 
+    public Builder withInlineTableServicesEnabled(boolean enabled) {
+      metadataConfig.setValue(INLINE_TABLE_SERVICES_ENABLED, String.valueOf(enabled));
+      return this;
+    }
+
     public Builder withTableServiceManagerActions(String actions) {
       if (!actions.isEmpty()) {
         validateTableServiceManagerActions(actions);
@@ -1082,6 +1178,11 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
     public Builder withMetadataIndexColumnStats(boolean enable) {
       metadataConfig.setValue(ENABLE_METADATA_INDEX_COLUMN_STATS, String.valueOf(enable));
+      return this;
+    }
+
+    public Builder withMetadataIndexPartitionStats(boolean enable) {
+      metadataConfig.setValue(ENABLE_METADATA_INDEX_PARTITION_STATS, String.valueOf(enable));
       return this;
     }
 
@@ -1160,6 +1261,11 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       return this;
     }
 
+    public Builder withSkipZeroSizeFilesOnInitialize(boolean skipZeroSizeFiles) {
+      metadataConfig.setValue(SKIP_ZERO_SIZE_FILES_ON_INITIALIZE, String.valueOf(skipZeroSizeFiles));
+      return this;
+    }
+
     public Builder ignoreSpuriousDeletes(boolean validateMetadataPayloadConsistency) {
       metadataConfig.setValue(IGNORE_SPURIOUS_DELETES, String.valueOf(validateMetadataPayloadConsistency));
       return this;
@@ -1209,6 +1315,11 @@ public final class HoodieMetadataConfig extends HoodieConfig {
     public Builder withPartitionedRecordIndexFileGroupCount(int minCount, int maxCount) {
       metadataConfig.setValue(RECORD_LEVEL_INDEX_MIN_FILE_GROUP_COUNT_PROP, String.valueOf(minCount));
       metadataConfig.setValue(RECORD_LEVEL_INDEX_MAX_FILE_GROUP_COUNT_PROP, String.valueOf(maxCount));
+      return this;
+    }
+
+    public Builder withIndexEntrySizeBytes(int sizeInBytes) {
+      metadataConfig.setValue(INDEX_ENTRY_SIZE_BYTES, String.valueOf(sizeInBytes));
       return this;
     }
 
@@ -1349,6 +1460,11 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       return this;
     }
 
+    public Builder enableDetailedMetadataMetrics(boolean enable) {
+      metadataConfig.setValue(ENABLE_DETAILED_METRICS, String.valueOf(enable));
+      return this;
+    }
+
     public HoodieMetadataConfig build() {
       metadataConfig.setDefaultValue(ENABLE, getDefaultMetadataEnable(engineType));
       metadataConfig.setDefaultValue(ENABLE_METADATA_INDEX_COLUMN_STATS, getDefaultColStatsEnable(engineType));
@@ -1435,13 +1551,6 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       }
     }
   }
-
-  /**
-   * The config is now deprecated. Partition stats are configured using the column stats config itself.
-   */
-  @Deprecated
-  public static final String ENABLE_METADATA_INDEX_PARTITION_STATS =
-      METADATA_PREFIX + ".index.partition.stats.enable";
 
   /**
    * @deprecated Use {@link #ENABLE} and its methods.

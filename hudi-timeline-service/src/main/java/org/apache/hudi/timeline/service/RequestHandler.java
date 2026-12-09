@@ -43,6 +43,7 @@ import org.apache.hudi.timeline.service.handlers.FileSliceHandler;
 import org.apache.hudi.timeline.service.handlers.MarkerHandler;
 import org.apache.hudi.timeline.service.handlers.RemotePartitionerHandler;
 import org.apache.hudi.timeline.service.handlers.TimelineHandler;
+import org.apache.hudi.timeline.service.ui.UiTimelineDTO;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -52,6 +53,7 @@ import io.javalin.Javalin;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.http.Context;
 import io.javalin.http.Handler;
+import io.javalin.http.NotFoundResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.security.UserGroupInformation;
 
@@ -60,6 +62,8 @@ import javax.annotation.Nonnull;
 import java.io.IOException;
 import java.security.PrivilegedExceptionAction;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -77,6 +81,22 @@ public class RequestHandler {
   private static final TypeReference<List<String>> LIST_TYPE_REFERENCE = new TypeReference<List<String>>() {
   };
 
+  // Timeline UI API routes, gated behind --enable-ui.
+  private static final String UI_API_BASE = "/ui/api";
+  private static final String UI_TIMELINE_URL = String.format("%s/%s", UI_API_BASE, "timeline/instants/all");
+  private static final String UI_INSTANT_DETAILS_URL = String.format("%s/%s", UI_API_BASE, "timeline/instant");
+  private static final String UI_TABLE_CONFIG_URL = String.format("%s/%s", UI_API_BASE, "table/config");
+  private static final String UI_SCHEMA_HISTORY_URL = String.format("%s/%s", UI_API_BASE, "table/schema/history");
+
+  // Query-param names used only by the Timeline UI API.
+  private static final String INSTANT_ACTION_PARAM = "instantaction";
+  private static final String INSTANT_STATE_PARAM = "instantstate";
+  private static final String LIMIT_PARAM = "limit";
+
+  private static final int DEFAULT_SCHEMA_HISTORY_LIMIT = 200;
+  private static final int MAX_SCHEMA_HISTORY_LIMIT = 1000;
+  private static final int MAX_UNMATCHED_CLIENT_TIMELINES = 1000;
+
   private final TimelineService.Config timelineServiceConfig;
   private final FileSystemViewManager viewManager;
   private final Javalin app;
@@ -87,6 +107,14 @@ public class RequestHandler {
   private RemotePartitionerHandler partitionerHandler;
   private final Registry metricsRegistry = Registry.getRegistry("TimelineService");
   private final ScheduledExecutorService asyncResultService;
+  // Client timelines, as base path and timeline hash, that the local view did not match after a sync.
+  private final Set<String> unmatchedClientTimelines = Collections.synchronizedSet(Collections.newSetFromMap(
+      new LinkedHashMap<String, Boolean>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+          return size() > MAX_UNMATCHED_CLIENT_TIMELINES;
+        }
+      }));
 
   public RequestHandler(Javalin app, StorageConfiguration<?> conf, TimelineService.Config timelineServiceConfig,
                         FileSystemViewManager viewManager) {
@@ -171,6 +199,33 @@ public class RequestHandler {
     return ctx.queryParamAsClass(RemoteHoodieTableFileSystemView.MIN_INSTANT_PARAM, String.class).getOrDefault("");
   }
 
+  private static String getInstantParam(Context ctx) {
+    return ctx.queryParamAsClass(RemoteHoodieTableFileSystemView.INSTANT_PARAM, String.class).getOrThrow(e -> new BadRequestResponse("INSTANT_PARAM is required"));
+  }
+
+  private static String getInstantActionParam(Context ctx) {
+    return ctx.queryParamAsClass(INSTANT_ACTION_PARAM, String.class).getOrThrow(e -> new BadRequestResponse("INSTANT_ACTION_PARAM is required"));
+  }
+
+  private static String getInstantStateParam(Context ctx) {
+    return ctx.queryParamAsClass(INSTANT_STATE_PARAM, String.class).getOrThrow(e -> new BadRequestResponse("INSTANT_STATE_PARAM is required"));
+  }
+
+  // Rejects non-numeric and non-positive limits with a 400; values above the cap are clamped, not rejected.
+  private static int getLimitParam(Context ctx) {
+    int limit;
+    try {
+      limit = Integer.parseInt(
+          ctx.queryParamAsClass(LIMIT_PARAM, String.class).getOrDefault(String.valueOf(DEFAULT_SCHEMA_HISTORY_LIMIT)));
+    } catch (NumberFormatException e) {
+      throw new BadRequestResponse("limit must be an integer");
+    }
+    if (limit <= 0) {
+      throw new BadRequestResponse("limit must be positive");
+    }
+    return Math.min(limit, MAX_SCHEMA_HISTORY_LIMIT);
+  }
+
   private static String getMarkerDirParam(Context ctx) {
     return ctx.queryParamAsClass(MarkerOperation.MARKER_DIR_PATH_PARAM, String.class).getOrDefault("");
   }
@@ -185,6 +240,9 @@ public class RequestHandler {
     registerDataFilesAPI();
     registerFileSlicesAPI();
     registerTimelineAPI();
+    if (timelineServiceConfig.enableUi) {
+      registerUiApi();
+    }
     if (markerHandler != null) {
       registerMarkerAPI();
     }
@@ -239,6 +297,34 @@ public class RequestHandler {
       metricsRegistry.add("TIMELINE", 1);
       TimelineDTO dto = instantHandler.getTimeline(getBasePathParam(ctx));
       writeValueAsString(ctx, dto);
+    }, false));
+  }
+
+  /**
+   * Register the Timeline UI API calls (under /ui/api). Gated behind --enable-ui.
+   */
+  private void registerUiApi() {
+    app.get(UI_TIMELINE_URL, new ViewHandler(ctx -> {
+      metricsRegistry.add("UI_TIMELINE", 1);
+      UiTimelineDTO dto = instantHandler.getUiTimeline(getBasePathParam(ctx));
+      writeValueAsString(ctx, dto);
+    }, false));
+
+    app.get(UI_INSTANT_DETAILS_URL, new ViewHandler(ctx -> {
+      metricsRegistry.add("UI_INSTANT_DETAILS", 1);
+      Object instantDetails = instantHandler.getInstantDetails(getBasePathParam(ctx),
+          getInstantParam(ctx), getInstantActionParam(ctx), getInstantStateParam(ctx));
+      writeValueAsString(ctx, instantDetails);
+    }, false));
+
+    app.get(UI_TABLE_CONFIG_URL, new ViewHandler(ctx -> {
+      metricsRegistry.add("UI_TABLE_CONFIG", 1);
+      writeValueAsString(ctx, instantHandler.getTableConfig(getBasePathParam(ctx)));
+    }, false));
+
+    app.get(UI_SCHEMA_HISTORY_URL, new ViewHandler(ctx -> {
+      metricsRegistry.add("UI_SCHEMA_HISTORY", 1);
+      writeValueAsString(ctx, instantHandler.getSchemaHistory(getBasePathParam(ctx), getLimitParam(ctx)));
     }, false));
   }
 
@@ -614,24 +700,23 @@ public class RequestHandler {
 
           if (refreshCheck) {
             long beginFinalCheck = System.currentTimeMillis();
-            if (isLocalViewBehind(context)) {
-              String lastKnownInstantFromClient = getLastInstantTsParam(context);
-              String timelineHashFromClient = getTimelineHashParam(context);
-              HoodieTimeline localTimeline =
-                  viewManager.getFileSystemView(context.queryParam(RemoteHoodieTableFileSystemView.BASEPATH_PARAM)).getTimeline();
-              if (shouldThrowExceptionIfLocalViewBehind(localTimeline, timelineHashFromClient)) {
-                String errMsg = String.format("Last known instant from client was %s but server has the following timeline %s",
-                        lastKnownInstantFromClient, localTimeline.getInstants());
-                throw new BadRequestResponse(errMsg);
-              }
+            String lastKnownInstantFromClient = getLastInstantTsParam(context);
+            HoodieTimeline localTimeline =
+                viewManager.getFileSystemView(context.queryParam(RemoteHoodieTableFileSystemView.BASEPATH_PARAM)).getTimeline();
+            if (hasTimelineMismatch(localTimeline, lastKnownInstantFromClient, getTimelineHashParam(context))) {
+              String errMsg = String.format("Last known instant from client was %s but server has the following timeline %s",
+                      lastKnownInstantFromClient, localTimeline.getInstants());
+              throw new BadRequestResponse(errMsg);
             }
             long endFinalCheck = System.currentTimeMillis();
             finalCheckTimeTaken = endFinalCheck - beginFinalCheck;
           }
         } catch (RuntimeException re) {
           success = false;
-          if (re instanceof BadRequestResponse) {
-            log.warn("Bad request response due to client view behind server view. {}", re.getMessage());
+          if (re instanceof BadRequestResponse || re instanceof NotFoundResponse) {
+            // Client-side rejections are expected (view behind server, malformed UI params, an instant
+            // that completed between the timeline listing and the click); keep them out of the ERROR log.
+            log.warn("Request {} rejected with {}: {}", context.queryString(), re.getClass().getSimpleName(), re.getMessage());
           } else {
             log.error("Got runtime exception servicing request {}", context.queryString(), re);
           }
@@ -655,14 +740,19 @@ public class RequestHandler {
     }
 
     /**
+     * Determines if the timeline of the local view does not match the client's view.
+     * One more trailing clean on the timeline of the local view is not a mismatch.
+     */
+    private boolean hasTimelineMismatch(HoodieTimeline viewTimeline, String lastKnownInstantFromClient, String timelineHashFromClient) {
+      return isLocalViewBehind(viewTimeline, lastKnownInstantFromClient, timelineHashFromClient)
+          && !matchesAfterRemovingTrailingClean(viewTimeline, timelineHashFromClient);
+    }
+
+    /**
      * Determines if local view of table's timeline is behind that of client's view.
      */
-    private boolean isLocalViewBehind(Context ctx) {
-      String basePath = ctx.queryParam(RemoteHoodieTableFileSystemView.BASEPATH_PARAM);
-      String lastKnownInstantFromClient = getLastInstantTsParam(ctx);
-      String timelineHashFromClient = getTimelineHashParam(ctx);
-      HoodieTimeline localTimeline =
-          viewManager.getFileSystemView(basePath).getTimeline().filterCompletedOrMajorOrMinorCompactionInstants();
+    private boolean isLocalViewBehind(HoodieTimeline viewTimeline, String lastKnownInstantFromClient, String timelineHashFromClient) {
+      HoodieTimeline localTimeline = viewTimeline.filterCompletedOrMajorOrMinorCompactionInstants();
       if (log.isDebugEnabled()) {
         log.debug("Client [ LastTs={}, TimelineHash={}], localTimeline={}",lastKnownInstantFromClient, timelineHashFromClient, localTimeline.getInstants());
       }
@@ -673,7 +763,8 @@ public class RequestHandler {
       }
 
       String localTimelineHash = localTimeline.getTimelineHash();
-      // refresh if timeline hash mismatches
+      // Keep the final consistency check strict so server-ahead responses still activate
+      // PriorityBasedFileSystemView's local fallback (apart from the trailing-clean exception).
       if (!localTimelineHash.equals(timelineHashFromClient)) {
         return true;
       }
@@ -687,35 +778,63 @@ public class RequestHandler {
      */
     private boolean syncIfLocalViewBehind(Context ctx) {
       String basePath = ctx.queryParam(RemoteHoodieTableFileSystemView.BASEPATH_PARAM);
+      String lastKnownInstantFromClient = getLastInstantTsParam(ctx);
+      String timelineHashFromClient = getTimelineHashParam(ctx);
       SyncableFileSystemView view = viewManager.getFileSystemView(basePath);
       synchronized (view) {
-        if (isLocalViewBehind(ctx)) {
-          String lastKnownInstantFromClient = getLastInstantTsParam(ctx);
-          HoodieTimeline localTimeline = viewManager.getFileSystemView(basePath).getTimeline();
-          if (log.isInfoEnabled()) {
-            log.info("Syncing view as client passed last known instant {} as last known instant but server has the following last instant on timeline: {}",
-                lastKnownInstantFromClient, localTimeline.lastInstant());
-          }
-          view.sync();
-          return true;
+        HoodieTimeline localTimeline = view.getTimeline();
+        // The final check already accepts a trailing clean with an otherwise matching timeline.
+        // Other extensions still need a sync: restore may have deleted their extra instants.
+        if (!hasTimelineMismatch(localTimeline, lastKnownInstantFromClient, timelineHashFromClient)) {
+          return false;
         }
+        String clientTimeline = basePath + ":" + timelineHashFromClient;
+        boolean hasLocalFallback = hasLocalFallback(ctx);
+        // The client timeline does not change. If a sync did not make the local view match it, one more sync cannot.
+        if (hasLocalFallback && unmatchedClientTimelines.contains(clientTimeline)) {
+          throw unmatchedClientTimelineResponse(lastKnownInstantFromClient);
+        }
+        if (log.isInfoEnabled()) {
+          log.info("Syncing view as client passed last known instant {} as last known instant but server has the following last instant on timeline: {}",
+              lastKnownInstantFromClient, localTimeline.lastInstant());
+        }
+        view.sync();
+        if (hasTimelineMismatch(view.getTimeline(), lastKnownInstantFromClient, timelineHashFromClient)) {
+          if (unmatchedClientTimelines.add(clientTimeline)) {
+            log.info("A sync did not make the timeline of {} match the client timeline with last known instant {}. "
+                + "Clients with a local fallback that have this timeline now list the files locally", basePath, lastKnownInstantFromClient);
+          }
+          if (hasLocalFallback) {
+            // The final check rejects this request. Reject it now, and the client uses its local view.
+            throw unmatchedClientTimelineResponse(lastKnownInstantFromClient);
+          }
+        }
+        return true;
       }
-      return false;
     }
 
     /**
-     * Determine whether to throw an exception when local view of table's timeline is behind that of client's view.
+     * Determines if the timeline of the local view matches the client's view after the removal of a trailing clean.
      */
-    private boolean shouldThrowExceptionIfLocalViewBehind(HoodieTimeline localTimeline, String timelineHashFromClient) {
+    private boolean matchesAfterRemovingTrailingClean(HoodieTimeline localTimeline, String timelineHashFromClient) {
       Option<HoodieInstant> lastInstant = localTimeline.lastInstant();
       // When performing async clean, we may have one more .clean.completed after lastInstantTs.
-      // In this case, we do not need to throw an exception.
-      return !lastInstant.isPresent() || !lastInstant.get().getAction().equals(HoodieTimeline.CLEAN_ACTION)
-          || !localTimeline.findInstantsBefore(lastInstant.get().requestedTime()).getTimelineHash().equals(timelineHashFromClient);
+      // In this case, the local view is not behind.
+      return lastInstant.isPresent() && lastInstant.get().getAction().equals(HoodieTimeline.CLEAN_ACTION)
+          && localTimeline.findInstantsBefore(lastInstant.get().requestedTime()).getTimelineHash().equals(timelineHashFromClient);
+    }
+
+    private BadRequestResponse unmatchedClientTimelineResponse(String lastKnownInstantFromClient) {
+      return new BadRequestResponse(String.format(
+          "Last known instant from client was %s and a sync did not make the server timeline match the client timeline", lastKnownInstantFromClient));
     }
 
     private boolean isRefreshCheckDisabledInQuery(Context ctx) {
       return Boolean.parseBoolean(ctx.queryParam(RemoteHoodieTableFileSystemView.REFRESH_OFF));
+    }
+
+    private boolean hasLocalFallback(Context ctx) {
+      return Boolean.parseBoolean(ctx.queryParam(RemoteHoodieTableFileSystemView.LOCAL_FALLBACK));
     }
 
     private String getLastInstantTsParam(Context ctx) {

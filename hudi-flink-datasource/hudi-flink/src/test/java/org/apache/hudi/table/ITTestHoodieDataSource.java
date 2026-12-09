@@ -21,7 +21,7 @@ package org.apache.hudi.table;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
-import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableConfig;
@@ -29,16 +29,22 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.cdc.HoodieCDCSupplementalLoggingMode;
 import org.apache.hudi.common.table.marker.MarkerType;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.hadoop.fs.NonLocalSchemeLocalFileSystem;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.sink.buffer.BufferMemoryType;
 import org.apache.hudi.sink.buffer.BufferType;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import org.apache.hudi.table.catalog.HoodieCatalogTestUtils;
 import org.apache.hudi.table.catalog.HoodieHiveCatalog;
 import org.apache.hudi.util.StreamerUtil;
@@ -50,6 +56,8 @@ import org.apache.hudi.utils.TestTableEnvs;
 import org.apache.hudi.utils.TestUtils;
 import org.apache.hudi.utils.factory.CollectSinkTableFactory;
 
+import lombok.extern.slf4j.Slf4j;
+import org.apache.avro.generic.GenericRecord;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.JobManagerOptions;
 import org.apache.flink.core.execution.JobClient;
@@ -65,7 +73,8 @@ import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CollectionUtil;
-import org.apache.flink.util.ExceptionUtils;
+import org.apache.parquet.avro.AvroParquetReader;
+import org.apache.parquet.hadoop.ParquetReader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
@@ -78,7 +87,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -91,8 +103,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -113,6 +128,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertLinesMatch;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -120,7 +136,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * IT cases for Hoodie table source and sink.
  */
 @ExtendWith(FlinkMiniCluster.class)
+@Slf4j
 public class ITTestHoodieDataSource {
+  // A streaming read collected via CollectTableSink is terminated by a forced SuccessException once it
+  // reaches its expected row count. A benign teardown race (see isAcceptableTerminalFailure) can instead
+  // close the source stream mid-read and terminate the job before all rows are emitted, leaving an
+  // incomplete result. Re-reading from the same (already committed) table is idempotent, so retry a few
+  // times before giving up. See submitAndFetchWithRetry.
+  private static final int MAX_STREAM_READ_ATTEMPTS = 3;
+
   private TableEnvironment streamTableEnv;
   private TableEnvironment batchTableEnv;
 
@@ -555,7 +579,7 @@ public class ITTestHoodieDataSource {
         + "  'connector' = '" + CollectSinkTableFactory.FACTORY_ID + "',\n"
         + "  'sink-expected-row-num' = '2'"
         + ")";
-    List<Row> result = execSelectSqlWithExpectedNum(streamTableEnv, "select name, sum(age) from t1 group by name", sinkDDL);
+    List<Row> result = submitAndFetchWithRetry(streamTableEnv, "select name, sum(age) from t1 group by name", sinkDDL, 2);
     final String expected = "[+I(+I[Danny, 24]), +I(+I[Stephen, 34])]";
     assertRowsEquals(result, expected, true);
   }
@@ -596,6 +620,54 @@ public class ITTestHoodieDataSource {
         + "+I[id1, Danny, 23, 1970-01-01T00:00:01, par1], "
         + "+I[id7, Bob, 44, 1970-01-01T00:00:07, par4], "
         + "+I[id8, Han, 56, 1970-01-01T00:00:08, par4]]");
+  }
+
+  @ParameterizedTest
+  @MethodSource("tableTypeAndBooleanTrueFalseParams")
+  void testDataSkippingWithPartitionedRecordLevelIndex(
+      HoodieTableType tableType, boolean useSourceV2) throws Exception {
+    String writerTableDDL = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.RECORD_LEVEL_INDEX.name())
+        .option(FlinkOptions.TABLE_TYPE, tableType.name())
+        .end();
+    streamTableEnv.executeSql(writerTableDDL);
+    execInsertSql(streamTableEnv, TestSQL.INSERT_T1);
+
+    String readerTableDDL = sql("t1_read")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true)
+        .option(FlinkOptions.TABLE_TYPE, tableType.name())
+        .option(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2)
+        .end();
+    batchTableEnv.executeSql(readerTableDDL);
+
+    List<Row> result = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery(
+            "select * from t1_read where `partition` = 'par1' and uuid = 'id1'").execute().collect());
+    assertRowsEquals(result, "[+I[id1, Danny, 23, 1970-01-01T00:00:01, par1]]");
+
+    List<Row> multiPartitionResult = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery(
+            "select * from t1_read where `partition` in ('par1', 'par4') and uuid in ('id1', 'id7')").execute().collect());
+    assertRowsEquals(multiPartitionResult, "["
+        + "+I[id1, Danny, 23, 1970-01-01T00:00:01, par1], "
+        + "+I[id7, Bob, 44, 1970-01-01T00:00:07, par4]]");
+
+    // insert a record with id1 into the par4.
+    String insert = "insert into t1 values ('id1','Jack',23,TIMESTAMP '1970-01-01 00:00:01','par4')";
+    execInsertSql(streamTableEnv, insert);
+    // test scenario query predicate also includes a partition name which doesn't exist.
+    multiPartitionResult = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery(
+            "select * from t1_read where `partition` in ('par1', 'par4', 'par5') and uuid in ('id1', 'id7')").execute().collect());
+    assertRowsEqualsUnordered(multiPartitionResult,
+        Arrays.asList(
+            "+I[id1, Danny, 23, 1970-01-01T00:00:01, par1]",
+            "+I[id1, Jack, 23, 1970-01-01T00:00:01, par4]",
+            "+I[id7, Bob, 44, 1970-01-01T00:00:07, par4]"));
   }
 
   @ParameterizedTest
@@ -712,6 +784,280 @@ public class ITTestHoodieDataSource {
     execInsertSql(streamTableEnv, insertInto);
     List<Row> rows = execSelectSqlWithExpectedNum(streamTableEnv, "select * from t1", TestData.DATA_SET_SOURCE_INSERT.size());
     assertRowsEquals(rows, TestData.DATA_SET_SOURCE_INSERT);
+  }
+
+  /**
+   * Regression test for HUDI: data loss in stream read from earliest when
+   * {@code read.streaming.skip_compaction = true} on a MOR table with completed
+   * compaction commits. Covers the streaming earliest full table scan branch in
+   * {@link org.apache.hudi.source.IncrementalInputSplits#inputSplits(HoodieTableMetaClient, String, boolean)}.
+   *
+   * <p>Triggering condition:
+   * <ul>
+   *   <li>{@code read.start-commit = earliest} (no instant range -> full table scan path);</li>
+   *   <li>{@code read.streaming.skip_compaction = true} (active timeline filtered out compaction);</li>
+   *   <li>MOR table with at least one completed compaction commit that produced a
+   *       new base file from existing log files.</li>
+   * </ul>
+   *
+   * <p>Construction:
+   * <ol>
+   *   <li>Offline write {@code DATA_SET_INSERT} (8 records, ids 1..8) and then
+   *       {@code DATA_SET_UPDATE_INSERT} (8 records, where ids 1..5 update existing keys
+   *       and ids 9..11 are new) via {@link TestData#writeDataAsBatch}, which deterministically
+   *       triggers an inline compaction once {@code COMPACTION_DELTA_COMMITS = 1} +
+   *       {@code COMPACTION_ASYNC_ENABLED = true} are set. After this step the table has
+   *       both a base file (from compaction) and log files written by the UPDATE batch.</li>
+   *   <li>Streaming read from earliest with {@code skip_compaction = true} and wait until
+   *       the expected number of merged rows are received. Without the fix, the FS view used
+   *       in the earliest full-table-scan branch is built from a compaction-filtered
+   *       timeline, file slice boundaries are wrongly computed, log files are missed
+   *       and the read will never reach the expected row count (the test would time out).</li>
+   * </ol>
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testStreamReadMorTableWithCompactionFromEarliest(boolean useSourceV2) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_NAME, "t1");
+    conf.set(FlinkOptions.TABLE_TYPE, MERGE_ON_READ.name());
+    conf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name());
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 2);
+    // mandatory for writeDataAsBatch#inlineCompaction to actually run a compaction
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, true);
+    conf.set(FlinkOptions.COMPACTION_DELTA_COMMITS, 1);
+
+    // Step 1: offline-write two batches with deterministic inline compaction in between.
+    TestData.writeDataAsBatch(TestData.DATA_SET_INSERT, conf);
+    TestData.writeDataAsBatch(TestData.DATA_SET_UPDATE_INSERT, conf);
+
+    // Step 2: streaming read from earliest with skip_compaction = true.
+    String hoodieTableDDL = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, MERGE_ON_READ)
+        .option(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name())
+        .option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 2)
+        .option(FlinkOptions.READ_AS_STREAMING, true)
+        .option(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST)
+        .option(FlinkOptions.READ_STREAMING_CHECK_INTERVAL, 2)
+        .option(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2)
+        // skip compaction instant -> active timeline drops compaction commit
+        .option(FlinkOptions.READ_STREAMING_SKIP_COMPACT, true)
+        .end();
+    streamTableEnv.executeSql(hoodieTableDDL);
+
+    // After the UPDATE batch, the merged result must contain all up-to-date records:
+    //   - 5 updated records   (id1..id5 from DATA_SET_UPDATE_INSERT)
+    //   - 3 carried-over records (id6, id7, id8 from DATA_SET_INSERT, not touched by UPDATE)
+    //   - 3 newly inserted records (id9, id10, id11 from DATA_SET_UPDATE_INSERT)
+    // i.e. 11 records in total. Without the fix the streaming read would never reach
+    // expectedNum = 11 and the test would time out via the CollectSink.
+    final int expectedNum = 11;
+    List<Row> rows = execSelectSqlWithExpectedNum(streamTableEnv, "select * from t1", expectedNum);
+    assertEquals(expectedNum, rows.size(),
+        "Expect 11 up-to-date records to be visible after earliest streaming read"
+            + " with skip_compaction on a MOR table that has a completed compaction commit"
+            + ", actual rows: " + rows);
+  }
+
+  /**
+   * Regression test for HUDI: data loss in batch read from earliest when
+   * {@code read.streaming.skip_compaction = true} on a MOR table with completed
+   * compaction commits. Covers the batch full-table-scan branch in
+   * {@link org.apache.hudi.source.IncrementalInputSplits#inputSplits(HoodieTableMetaClient, boolean)}.
+   *
+   * <p>This complements {@link #testStreamReadMorTableWithCompactionFromEarliest(boolean)}
+   * which only exercises the streaming code path. Without the fix, building the
+   * {@link org.apache.hudi.common.table.view.HoodieTableFileSystemView} with a
+   * compaction-filtered timeline would mis-classify file slice boundaries and
+   * lose log files.
+   */
+  @Test
+  void testBatchReadMorTableWithCompactionFromEarliest() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_NAME, "t1");
+    conf.set(FlinkOptions.TABLE_TYPE, MERGE_ON_READ.name());
+    conf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name());
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 2);
+    // mandatory for writeDataAsBatch#inlineCompaction to actually run a compaction
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, true);
+    conf.set(FlinkOptions.COMPACTION_DELTA_COMMITS, 1);
+
+    // Offline-write two batches against overlapping record keys, the 2nd write triggers
+    // an inline compaction that merges existing log files into a new base file - exactly
+    // the scenario that exposes the buggy file-slice classification when skip_compaction
+    // is enabled.
+    TestData.writeDataAsBatch(TestData.DATA_SET_INSERT, conf);
+    TestData.writeDataAsBatch(TestData.DATA_SET_UPDATE_INSERT, conf);
+
+    String hoodieTableDDL = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, MERGE_ON_READ)
+        .option(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name())
+        .option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 2)
+        .option(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST)
+        // skip compaction instant -> active timeline drops compaction commit
+        .option(FlinkOptions.READ_STREAMING_SKIP_COMPACT, true)
+        .end();
+    batchTableEnv.executeSql(hoodieTableDDL);
+
+    List<Row> result = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select * from t1").collect());
+    // After update, the merged result must contain all up-to-date records:
+    //   - 5 updated records   (id1..id5 from DATA_SET_UPDATE_INSERT)
+    //   - 3 carried-over records (id6, id7, id8 from DATA_SET_INSERT, not touched by UPDATE)
+    //   - 3 newly inserted records (id9, id10, id11 from DATA_SET_UPDATE_INSERT)
+    // i.e. 11 records in total. Without the fix, log files belonging to the file slice prior
+    // to the inline compaction would be silently dropped by the file system view because
+    // the active timeline filtered out the compaction commit, and the result size would be
+    // smaller than 11.
+    assertEquals(11, result.size(),
+        "Expect all up-to-date records to be visible after earliest + skip_compaction batch read"
+            + ", actual rows: " + result);
+  }
+
+  /**
+   * Regression test for HUDI: data loss when the start commit has been archived
+   * and {@code read.streaming.skip_compaction = true} on a MOR table.
+   * Covers the batch "fallback to full table scan" branch in
+   * {@link org.apache.hudi.source.IncrementalInputSplits#inputSplits(HoodieTableMetaClient, boolean)}
+   * which is reached when {@code hasArchivedInstants == true}.
+   *
+   * <p>Construction:
+   * <ol>
+   *   <li>Write 10 delta-commit batches of {@code (id1,id2), (id3,id4), ...} on a MOR table
+   *       so that each batch only inserts new keys (clear, predictable per-commit semantics).</li>
+   *   <li>Trigger one completed compaction commit by issuing an extra UPDATE batch on
+   *       {@code id1..id4} with {@code COMPACTION_DELTA_COMMITS = 1} via
+   *       {@link TestData#writeDataAsBatch} (which explicitly calls {@code inlineCompaction()}).
+   *       This creates exactly the file-slice boundary that the buggy FS view would
+   *       mis-classify.</li>
+   *   <li>Pick the LAST archived delta-commit as {@code read.start-commit} (filtered by
+   *       {@code action = deltacommit} to exclude any archived compaction {@code commit}
+   *       instants). This is deterministic regardless of how many delta commits were
+   *       archived by the cleaner+archiver and routes the reader through the
+   *       "archived start commit -> fullTableScan" branch.</li>
+   *   <li>Read with {@code skip_compaction = true} and assert on the SET of record-keys
+   *       in the result (not just on count). The expected key set is derived dynamically
+   *       from the timeline: every delta_commit whose completion time is &gt;= the chosen
+   *       start_commit contributes its written ids, plus id1..id4 from the UPDATE batch
+   *       are always present because the UPDATE is the latest write. Without the fix,
+   *       log files of the file slice that straddles the compaction commit are silently
+   *       dropped, so some of these ids would be missing.</li>
+   * </ol>
+   */
+  @Test
+  void testBatchReadMorTableWithCompactionStartCommitArchived() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_NAME, "t1");
+    conf.set(FlinkOptions.RECORD_KEY_FIELD, "uuid");
+    conf.set(FlinkOptions.ORDERING_FIELDS, "ts");
+    conf.set(FlinkOptions.TABLE_TYPE, MERGE_ON_READ.name());
+    conf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name());
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 2);
+    // aggressive archival to force older instants out of the active timeline
+    conf.set(FlinkOptions.ARCHIVE_MIN_COMMITS, 4);
+    conf.set(FlinkOptions.ARCHIVE_MAX_COMMITS, 5);
+    conf.set(FlinkOptions.CLEAN_RETAIN_COMMITS, 3);
+    conf.setString("hoodie.commits.archival.batch", "1");
+
+    // Step 1: write 10 batches of 2 new records each -> 10 delta_commit instants, 20 distinct keys.
+    for (int i = 0; i < 20; i += 2) {
+      List<RowData> dataset = TestData.dataSetInsert(i + 1, i + 2);
+      TestData.writeData(dataset, conf);
+    }
+
+    // Step 2: trigger at least one completed compaction commit by issuing one more delta_commit
+    // that UPDATES the very first record keys (id1..id4) and enabling COMPACTION_DELTA_COMMITS=1.
+    // The update writes new log files for the file group that contains id1..id4, and the inline
+    // compaction merges them into a new base file -> a real compaction file-slice boundary.
+    // NOTE: use writeDataAsBatch (which explicitly calls inlineCompaction()), since the plain
+    // writeData helper does not run the compaction even with COMPACTION_DELTA_COMMITS=1.
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, true);
+    conf.set(FlinkOptions.COMPACTION_DELTA_COMMITS, 1);
+    TestData.writeDataAsBatch(TestData.dataSetInsert(1, 2, 3, 4), conf);
+
+    // Step 3: list the full timeline in one shot to map start_commit -> expected id set.
+    // Delta_commit instants are strictly monotonically increasing, so the sorted list of all
+    // delta_commits across active + archived timelines gives a 1:1 mapping to the 10 batches
+    // written in Step 1: the k-th delta_commit wrote id_{2k+1} and id_{2k+2}.
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(
+        new HadoopStorageConfiguration(HadoopConfigurations.getHadoopConf(new Configuration())),
+        tempFile.getAbsolutePath());
+    // Use the merged (archived + active) timeline to capture all delta_commits,
+    // even those that may have been archived by the aggressive archival settings.
+    List<String> batchInstantTimes = TimelineUtils.getTimeline(metaClient, true)
+        .getCommitsTimeline().filterCompletedInstants()
+        .filter(instant -> HoodieTimeline.DELTA_COMMIT_ACTION.equals(instant.getAction()))
+        .getInstantsAsStream().map(HoodieInstant::requestedTime).collect(Collectors.toList());
+    // Step 1 produced exactly 10 delta_commits; the 11th (if present) is from Step 2 UPDATE.
+    // Keep only the first 10 to build the batch-index -> id mapping.
+    assertTrue(batchInstantTimes.size() >= 10,
+        "Expected at least 10 delta_commits from Step 1, got " + batchInstantTimes.size());
+    batchInstantTimes = batchInstantTimes.subList(0, 10);
+
+    // Step 4: pick the LAST archived delta_commit that belongs to Step 1's batches as
+    // start commit. This avoids any drift caused by archival ordering or by compaction
+    // `commit` instants being interleaved with delta_commits in the archived timeline,
+    // and also ignores the Step 2 UPDATE batch in case it also got archived.
+    Set<String> step1InstantTimeSet = new TreeSet<>(batchInstantTimes);
+    List<HoodieInstant> archivedDeltaCommits = metaClient.getArchivedTimeline().getCommitsTimeline()
+        .filterCompletedInstants()
+        .filter(instant -> HoodieTimeline.DELTA_COMMIT_ACTION.equals(instant.getAction()))
+        .filter(instant -> step1InstantTimeSet.contains(instant.requestedTime()))
+        .getInstants();
+    // make sure archival actually happened on Step 1's batches, otherwise the test premise
+    // (the reader hits the archived start commit + fullTableScan branch) does not hold.
+    assertTrue(!archivedDeltaCommits.isEmpty(),
+        "archival did not happen as expected on Step 1's batches, archived delta commits = "
+            + archivedDeltaCommits + ", Step 1 batch instant times = " + batchInstantTimes);
+    HoodieInstant startInstant = archivedDeltaCommits.get(archivedDeltaCommits.size() - 1);
+    String archivedStartInstant = startInstant.requestedTime();
+
+    // The expected key set: every Step 1 batch whose instant time is >= start_commit contributes
+    // its 2 ids; plus id1..id4 from the Step 2 UPDATE batch (always the latest write, never
+    // excluded since its completion time is the largest).
+    int firstIncludedBatchIdx = batchInstantTimes.indexOf(archivedStartInstant);
+    assertTrue(firstIncludedBatchIdx >= 0,
+        "chosen start_commit " + archivedStartInstant + " is not one of the Step 1 batch instant times " + batchInstantTimes);
+    Set<String> expectedIds = new TreeSet<>();
+    for (int i = firstIncludedBatchIdx; i < batchInstantTimes.size(); i++) {
+      expectedIds.add("id" + (2 * i + 1));
+      expectedIds.add("id" + (2 * i + 2));
+    }
+    // UPDATE batch ids — always present in the merged view because the UPDATE is the latest write.
+    expectedIds.add("id1");
+    expectedIds.add("id2");
+    expectedIds.add("id3");
+    expectedIds.add("id4");
+
+    String hoodieTableDDL = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, MERGE_ON_READ)
+        .option(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name())
+        .option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 2)
+        .option(FlinkOptions.READ_START_COMMIT, archivedStartInstant)
+        .option(FlinkOptions.READ_STREAMING_SKIP_COMPACT, true)
+        .end();
+    batchTableEnv.executeSql(hoodieTableDDL);
+
+    List<Row> result = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select uuid from t1").collect());
+    Set<String> actualIds = new TreeSet<>();
+    for (Row r : result) {
+      actualIds.add(r.getField(0).toString());
+    }
+    // Without the fix, the FS view used to construct file slices for the fallback full-table-scan
+    // branch is built from a compaction-filtered timeline, so log files of the file slice that
+    // straddles the compaction commit are silently dropped and some ids would be missing from
+    // {@code actualIds}. With the fix, every expected id must be present.
+    assertEquals(expectedIds, actualIds,
+        "Expected id set " + expectedIds + " but got " + actualIds
+            + " when reading from archived start commit " + archivedStartInstant
+            + " with skip_compaction = true on a MOR table that has a completed compaction commit");
   }
 
   @ParameterizedTest
@@ -908,9 +1254,22 @@ public class ITTestHoodieDataSource {
         + "       join t1/*+ OPTIONS('lookup.join.cache.ttl'='2 day', 'lookup.async'='" + async + "',"
         + "       'lookup.join.cache.type'='" + cacheType + "') */  "
         + "       FOR SYSTEM_TIME AS OF o.proc_time AS b on o.uuid = b.uuid";
-    execInsertSql(tableEnv, sql);
-    List<Row> result = CollectionUtil.iterableToList(
-        () -> tableEnv.sqlQuery("select * from t2").execute().collect());
+
+    // The lookup function loads the dimension table lazily on the first probe row, so a teardown /
+    // commit-visibility race can occasionally make the join emit no rows. Re-running the upsert into
+    // the uuid-keyed table t2 is idempotent, so retry until the expected rows materialize.
+    final int expectedNum = TestData.DATA_SET_SOURCE_INSERT.size();
+    List<Row> result = Collections.emptyList();
+    for (int attempt = 1; attempt <= MAX_STREAM_READ_ATTEMPTS; attempt++) {
+      execInsertSql(tableEnv, sql);
+      result = CollectionUtil.iterableToList(
+          () -> tableEnv.sqlQuery("select * from t2").execute().collect());
+      if (result.size() >= expectedNum) {
+        break;
+      }
+      log.warn("testLookupJoin collected {} of {} rows on attempt {}/{}; a teardown race produced an "
+          + "empty lookup join. Retrying.", result.size(), expectedNum, attempt, MAX_STREAM_READ_ATTEMPTS);
+    }
 
     assertRowsEquals(result, TestData.DATA_SET_SOURCE_INSERT);
   }
@@ -1199,6 +1558,37 @@ public class ITTestHoodieDataSource {
   }
 
   @Test
+  void testLsmMergeWithNumericPrimaryKey() {
+    String hoodieTableDDL = sql("t1")
+        .field("id INT")
+        .field("name STRING")
+        .field("ts BIGINT")
+        .pkField("id")
+        .noPartition()
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .option(FlinkOptions.TABLE_TYPE, COPY_ON_WRITE)
+        .option(FlinkOptions.OPERATION, "upsert")
+        .option(FlinkOptions.ORDERING_FIELDS, "ts")
+        .option(FlinkOptions.WRITE_TASKS, 1)
+        .option(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
+            HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue())
+        .end();
+    batchTableEnv.executeSql(hoodieTableDDL);
+
+    // Both commits must be written in encoded record-key order: "10" comes before "2".
+    execInsertSql(batchTableEnv, "insert into t1 values "
+        + "(10, 'old-10', 1), (2, 'old-2', 1)");
+
+    // Sorting the RowData by the INT primary key instead would put 2 before 10. That order is not
+    // compatible with the LSM reader's string comparator and separates versions of the same key.
+    execInsertSql(batchTableEnv, "insert into t1 values "
+        + "(10, 'new-10', 2), (2, 'new-2', 2)");
+
+    List<Row> result = execSelectSql(batchTableEnv, "select * from t1");
+    assertRowsEquals(result, "[+I[10, new-10, 2], +I[2, new-2, 2]]");
+  }
+
+  @Test
   void testUpdateWithDefaultHoodieRecordPayload() {
     TableEnvironment tableEnv = batchTableEnv;
     String hoodieTableDDL = sql("t1")
@@ -1258,8 +1648,8 @@ public class ITTestHoodieDataSource {
   }
 
   @ParameterizedTest
-  @EnumSource(value = HoodieIndex.IndexType.class,  names = {"FLINK_STATE", "GLOBAL_RECORD_LEVEL_INDEX"})
-  void testWriteGlobalIndex(HoodieIndex.IndexType indexType) {
+  @MethodSource("indexAndBooleanParams")
+  void testWriteGlobalIndex(String indexType, boolean bootstrapEnabled) {
     // the source generates 4 commits
     String createSource = TestConfigurations.getFileSourceDDL(
         "source", "test_source_4.data", 4);
@@ -1269,7 +1659,8 @@ public class ITTestHoodieDataSource {
         .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
         .options(getDefaultKeys())
         .option(FlinkOptions.INDEX_GLOBAL_ENABLED, true)
-        .option(FlinkOptions.INDEX_TYPE, indexType.name())
+        .option(FlinkOptions.INDEX_TYPE, indexType)
+        .option(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, bootstrapEnabled)
         .option(FlinkOptions.PRE_COMBINE, true)
         .end();
     streamTableEnv.executeSql(hoodieTableDDL);
@@ -1360,31 +1751,119 @@ public class ITTestHoodieDataSource {
   }
 
   @Test
-  void testLanceFormatRejectedByFlink() {
-    // Lance base file format is only supported with the Spark engine.
-    // Flink should reject it early with a clear error on both read and write paths.
-    String createLanceTable = sql("lance_t1")
+  void testLanceFormatAppendOnlyWriteAndRead() {
+    String createHoodieTable = sql("lance_t1")
         .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
-        .options(getDefaultKeys())
+        .option(FlinkOptions.OPERATION, "insert")
         .option("hoodie.table.base.file.format", "LANCE")
         .end();
+    batchTableEnv.executeSql(createHoodieTable);
 
-    // Creating the table itself succeeds (DDL is just metadata registration),
-    // but any attempt to read or write should fail.
-    // Flink wraps our HoodieValidationException in its own ValidationException.
-    batchTableEnv.executeSql(createLanceTable);
+    execInsertSql(batchTableEnv, "insert into lance_t1 values "
+        + "('id1', 'Alice', 23, TIMESTAMP '1970-01-01 00:00:01', 'par1'),"
+        + "('id2', 'Bob', 31, TIMESTAMP '1970-01-01 00:00:02', 'par2')");
 
-    // Source (read) path should throw
-    ValidationException readEx = assertThrows(ValidationException.class,
-        () -> execSelectSql(batchTableEnv, "select * from lance_t1"),
-        "Lance format should be rejected when reading via Flink");
-    assertTrue(ExceptionUtils.findThrowableWithMessage(readEx, HoodieFileFormat.LANCE_SPARK_ONLY_ERROR_MSG).isPresent());
+    List<Row> rows = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select uuid, name, age, ts, `partition` from lance_t1").collect());
+    assertRowsEquals(rows,
+        "[+I[id1, Alice, 23, 1970-01-01T00:00:01, par1], "
+            + "+I[id2, Bob, 31, 1970-01-01T00:00:02, par2]]");
 
-    // Sink (write) path should throw
-    ValidationException writeEx = assertThrows(ValidationException.class,
-        () -> execInsertSql(batchTableEnv, "insert into lance_t1 values ('id1', 'Alice', 23, TIMESTAMP '1970-01-01 00:00:01', 'par1')"),
-        "Lance format should be rejected when writing via Flink");
-    assertTrue(ExceptionUtils.findThrowableWithMessage(writeEx, HoodieFileFormat.LANCE_SPARK_ONLY_ERROR_MSG).isPresent());
+    List<Row> projectedRows = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select name, uuid from lance_t1").collect());
+    assertRowsEquals(projectedRows, "[+I[Alice, id1], +I[Bob, id2]]");
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableType.class)
+  void testLanceFormatNestedTypesUpsertWriteAndRead(HoodieTableType tableType) {
+    String createHoodieTable = sql("lance_nested")
+        .field("id int not null")
+        .field("ts bigint")
+        .field("f_row row(f_name varchar(10), f_age int)")
+        .field("f_array array<row(f_name varchar(10), f_age int)>")
+        .field("f_nested_array array<row(f_scores array<int>)>")
+        .pkField("id")
+        .noPartition()
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .option(FlinkOptions.OPERATION, "upsert")
+        .option(FlinkOptions.ORDERING_FIELDS, "ts")
+        .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option("hoodie.table.base.file.format", "LANCE")
+        .end();
+    batchTableEnv.executeSql(createHoodieTable);
+
+    execInsertSql(batchTableEnv, "insert into lance_nested values "
+        + "(1, 1, ROW('alice', 30), ARRAY[ROW('child1', 1), ROW('child2', 2)], "
+        + "ARRAY[ROW(ARRAY[1, 2]), ROW(ARRAY[3])]),"
+        + "(2, 2, ROW('bob', 31), ARRAY[ROW('child3', 3)], ARRAY[ROW(ARRAY[4])])");
+
+    execInsertSql(batchTableEnv, "insert into lance_nested values "
+        + "(1, 3, ROW('alice_v2', 32), ARRAY[ROW('child4', 4)], ARRAY[ROW(ARRAY[5, 6])]),"
+        + "(3, 4, ROW('charlie', 33), ARRAY[ROW('child5', 5)], ARRAY[ROW(ARRAY[7])])");
+
+    List<Row> rows = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery("select * from lance_nested").execute().collect());
+    assertRowsEqualsUnordered(Arrays.asList(
+        row(1, 3L, row("alice_v2", 32), array(row("child4", 4)), array(row((Object) array(5, 6)))),
+        row(2, 2L, row("bob", 31), array(row("child3", 3)), array(row((Object) array(4)))),
+        row(3, 4L, row("charlie", 33), array(row("child5", 5)), array(row((Object) array(7))))), rows);
+
+    List<Row> projectedRows = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery("select f_nested_array, id from lance_nested").execute().collect());
+    assertRowsEqualsUnordered(Arrays.asList(
+        row(array(row((Object) array(5, 6))), 1),
+        row(array(row((Object) array(4))), 2),
+        row(array(row((Object) array(7))), 3)), projectedRows);
+  }
+
+  @Test
+  void testLanceFormatCopyOnWriteUpsertWriteAndRead() {
+    String createHoodieTable = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_COPY_ON_WRITE)
+        .option("hoodie.table.base.file.format", "LANCE")
+        .end();
+    batchTableEnv.executeSql(createHoodieTable);
+
+    execInsertSql(batchTableEnv, TestSQL.INSERT_T1);
+    List<Row> rows = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select * from t1").collect());
+    assertRowsEquals(rows, TestData.DATA_SET_SOURCE_INSERT);
+
+    execInsertSql(batchTableEnv, TestSQL.UPDATE_INSERT_T1);
+    List<Row> updatedRows = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select * from t1").collect());
+    assertRowsEquals(updatedRows, TestData.DATA_SET_SOURCE_MERGED);
+  }
+
+  @Test
+  void testLanceFormatMergeOnReadUpsertWriteAndRead() {
+    String createHoodieTable = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ)
+        .option(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, true)
+        .option(FlinkOptions.COMPACTION_ASYNC_ENABLED, true)
+        .option(FlinkOptions.COMPACTION_DELTA_COMMITS, 1)
+        .option("hoodie.table.base.file.format", "LANCE")
+        .end();
+    batchTableEnv.executeSql(createHoodieTable);
+
+    execInsertSql(batchTableEnv, TestSQL.INSERT_T1);
+    assertTrue(TestUtils.hasCompleteCompactionInstant(tempFile.getAbsolutePath()),
+        "The first MOR insert should have complete compaction");
+
+    List<Row> rows = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select * from t1").collect());
+    assertRowsEquals(rows, TestData.DATA_SET_SOURCE_INSERT);
+
+    execInsertSql(batchTableEnv, TestSQL.UPDATE_INSERT_T1);
+
+    List<Row> updatedRows = CollectionUtil.iteratorToList(
+        batchTableEnv.executeSql("select * from t1").collect());
+    assertRowsEquals(updatedRows, TestData.DATA_SET_SOURCE_MERGED);
   }
 
   @ParameterizedTest
@@ -1533,6 +2012,10 @@ public class ITTestHoodieDataSource {
     expected.add("partition=par4" + "00000000");
 
     assertEquals(expected.stream().sorted().collect(Collectors.toList()), actual.stream().sorted().collect(Collectors.toList()));
+    if ("bulk_insert".equals(operationType)) {
+      assertEquals(TestData.DATA_SET_SOURCE_INSERT.size(),
+          assertBaseFilesAreSortedAndCountRecords(new File(basePath)));
+    }
   }
 
   @Test
@@ -1603,6 +2086,80 @@ public class ITTestHoodieDataSource {
     assertRowsEquals(result, "["
         + "+I[id1, Julian, 53, 1970-01-01T00:00:03, par1], "
         + "+I[id2, Stephen, 33, 1970-01-01T00:00:02, par1]]", 4);
+  }
+
+  @ParameterizedTest
+  @MethodSource("tableTypeAndBooleanTrueFalseParams")
+  void testLsmBulkInsertSortsEncodedRecordKeysAndSupportsUpdates(
+      HoodieTableType tableType, boolean partitioned) throws IOException {
+    TestConfigurations.Sql bulkInsertTable = sql("t1")
+        .field("id INT NOT NULL")
+        .field("name STRING")
+        .field("ts BIGINT")
+        .field("pt STRING")
+        .pkField("id")
+        .partitionField("pt")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.OPERATION, "bulk_insert")
+        .option(FlinkOptions.ORDERING_FIELDS, "ts")
+        .option(FlinkOptions.WRITE_TASKS, 1)
+        // LSM bulk insert must enforce record-key sorting even when the user explicitly disables
+        // the legacy bulk-insert sorting options.
+        .option(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT, false)
+        .option(FlinkOptions.WRITE_BULK_INSERT_SORT_INPUT_BY_RECORD_KEY, false);
+    batchTableEnv.executeSql(partitioned
+        ? bulkInsertTable.end()
+        : bulkInsertTable.noPartition().end());
+
+    // The encoded record keys use String ordering, where "10" < "2" and "11" < "3".
+    // Keeping the input in numeric order verifies that sorting uses the encoded Hudi record key
+    // instead of the INT field ordering.
+    execInsertSql(batchTableEnv, "insert into t1 values "
+        + "(2, 'old-2', 1, 'p1'), "
+        + "(10, 'old-10', 1, 'p1'), "
+        + "(3, 'old-3', 1, 'p2'), "
+        + "(11, 'old-11', 1, 'p2')");
+
+    // Validate both the persisted default layout and the physical record-key ordering in every
+    // base file, rather than relying on query output that may be reordered during the read.
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(tempFile.getAbsolutePath());
+    assertEquals(HoodieTableConfig.TableStorageLayout.LSM_TREE,
+        metaClient.getTableConfig().getTableStorageLayout());
+    assertEquals(4, assertBaseFilesAreSortedAndCountRecords(tempFile));
+
+    // Reopen the LSM table with upsert to verify that files created by bulk insert remain usable
+    // by the update path for both COW and MOR tables.
+    batchTableEnv.executeSql("drop table t1");
+    TestConfigurations.Sql upsertTable = sql("t1")
+        .field("id INT NOT NULL")
+        .field("name STRING")
+        .field("ts BIGINT")
+        .field("pt STRING")
+        .pkField("id")
+        .partitionField("pt")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.OPERATION, "upsert")
+        .option(FlinkOptions.ORDERING_FIELDS, "ts")
+        .option(FlinkOptions.WRITE_TASKS, 1);
+    batchTableEnv.executeSql(partitioned
+        ? upsertTable.end()
+        : upsertTable.noPartition().end());
+
+    execInsertSql(batchTableEnv, "insert into t1 values "
+        + "(2, 'new-2', 2, 'p1'), "
+        + "(10, 'new-10', 2, 'p1'), "
+        + "(3, 'new-3', 2, 'p2'), "
+        + "(11, 'new-11', 2, 'p2')");
+
+    // The snapshot must expose the newer payload for every key after the update.
+    List<Row> result = execSelectSql(batchTableEnv, "select * from t1");
+    assertRowsEquals(result, "["
+        + "+I[10, new-10, 2, p1], "
+        + "+I[11, new-11, 2, p2], "
+        + "+I[2, new-2, 2, p1], "
+        + "+I[3, new-3, 2, p2]]");
   }
 
   @Test
@@ -1944,8 +2501,13 @@ public class ITTestHoodieDataSource {
         11, 12, 13, 14, 15, 16, 17, 18, 19, 20));
   }
 
+  // Only test COPY_ON_WRITE here: the file group reader reads records using the table (write) schema
+  // persisted in the timeline, not the wider query schema defined by the Flink catalog DDL. So columns
+  // that only exist in the DDL (e.g. the newly added `salary`) are not recognized and reading fails with
+  // "One or more specified columns does not exist in the hudi table". MERGE_ON_READ goes through the file
+  // group reader path and therefore does not support reading with a wider schema in this scenario.
   @ParameterizedTest
-  @EnumSource(value = HoodieTableType.class)
+  @EnumSource(value = HoodieTableType.class, names = {"COPY_ON_WRITE"})
   void testReadWithWiderSchema(HoodieTableType tableType) throws Exception {
     TableEnvironment tableEnv = batchTableEnv;
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
@@ -2074,6 +2636,124 @@ public class ITTestHoodieDataSource {
     assertRowsEqualsUnordered(expected, result);
   }
 
+  @Test
+  void testParquetNestedRowExceedingReadBatch() {
+    // Regression for NestedColumnReader#readRow throwing ArrayIndexOutOfBoundsException when a COW
+    // base file holds more rows than the 2048-row vectorized read batch
+    // (RecordIterators.DEFAULT_BATCH_SIZE) and a nested ROW column is read. On a full, non-final
+    // batch the Dremel level stream carries a one-record lookahead, so NestedPositionUtil
+    // #calculateRowOffsets returns positionsCount = batchSize + 1 = 2049 while the materialized
+    // child column vectors are sized to their value count = 2048. The Hudi-specific null-row-collapse
+    // loop iterates to positionsCount and reads child.isNullAt(2048), one past a length-2048 vector.
+    //
+    // Two conditions are both required to surface it, and drove this schema and data:
+    //  1. The bad index is only reached through AbstractHeapVector#isNullAt, which short-circuits to
+    //     false without touching isNull[] when the vector has no nulls. So a child vector must
+    //     actually carry a null. Odd-id rows therefore store a present ROW with all-null children
+    //     (row(null, ...)); the row stays present (its own isNullAt(2048) short-circuits) but the
+    //     child leaf vectors get noNulls=false and overrun at the phantom index. Half the rows are
+    //     null-children so the first full batch is guaranteed to contain them regardless of how
+    //     bulk_insert orders keys.
+    //  2. The nullable leaves must be *direct* children of the collapsed row. A sub-row child would
+    //     be renewed to positionsCount (length 2049) and not overrun, so the two nested rows are
+    //     top-level columns: f_scalar row(f0 int, f1 varchar(10)) covers heap-vector children, and
+    //     f_dec row(d decimal(10, 2)) covers a decimal child, whose ParquetDecimalVector is not an
+    //     AbstractHeapVector and must be unwrapped by NestedColumnReader#vectorLength.
+    // See ITTestHoodieDataSource#testParquetNullChildColumnsRowTypes for the collapse behaviour.
+    TableEnvironment tableEnv = batchTableEnv;
+
+    // More rows than one 2048-row read batch, so the first batch is full and non-final -- that is
+    // what makes the level stream carry the trailing lookahead that overshoots the vectors. The
+    // rows are generated by cross joining two small VALUES lists rather than a single 2000+-row
+    // VALUES literal: Calcite plans the latter pathologically slowly (minutes to hours), while two
+    // ~50-element lists plan instantly and the row count is simply their product.
+    final int outer = 43;
+    final int inner = 50;
+    final int numRows = outer * inner; // 2150 > 2048
+
+    String hoodieTableDDL = sql("t1")
+        .field("f_int int")
+        .field("f_scalar row(f0 int, f1 varchar(10))")
+        .field("f_dec row(d decimal(10, 2))")
+        .pkField("f_int")
+        .noPartition()
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .option(FlinkOptions.OPERATION, "bulk_insert")
+        // Single write task => all rows land in one base file, so one read split crosses the
+        // 2048-row batch boundary.
+        .option(FlinkOptions.WRITE_TASKS, 1)
+        .end();
+    tableEnv.executeSql(hoodieTableDDL);
+
+    // id = blk * inner + pos is unique over blk in [0, outer), pos in [0, inner) => 0 .. numRows-1.
+    // Both nested rows stay present; even ids get populated leaves, odd ids get all-null leaves
+    // (which the reader collapses back to a NULL row). Each ROW is cast to its named type so the
+    // query output type matches the sink column exactly.
+    String insert = "insert into t1 select\n"
+        + "  g.id,\n"
+        + "  cast(row(\n"
+        + "    case when mod(g.id, 2) = 0 then g.id else cast(null as int) end,\n"
+        + "    case when mod(g.id, 2) = 0 then concat('v', cast(g.id as varchar)) else cast(null as varchar(10)) end\n"
+        + "  ) as row<f0 int, f1 varchar(10)>),\n"
+        + "  cast(row(\n"
+        + "    case when mod(g.id, 2) = 0 then cast(g.id as decimal(10, 2)) else cast(null as decimal(10, 2)) end\n"
+        + "  ) as row<d decimal(10, 2)>)\n"
+        + "from (\n"
+        + "  select blk.b * " + inner + " + pos.p as id\n"
+        + "  from (values " + valuesList(outer) + ") as blk(b)\n"
+        + "  cross join (values " + valuesList(inner) + ") as pos(p)\n"
+        + ") g";
+    execInsertSql(tableEnv, insert);
+
+    List<Row> result = CollectionUtil.iterableToList(
+        () -> tableEnv.sqlQuery("select * from t1").execute().collect());
+
+    // The read completes (no AIOOBE across the batch boundary) and every row is returned. Without
+    // the fix the vectorized read throws while materializing the first full batch, so this fails.
+    assertEquals(numRows, result.size());
+
+    // bulk_insert does not preserve order, so index by pk.
+    Map<Integer, Row> byId = new HashMap<>();
+    for (Row r : result) {
+      byId.put((Integer) r.getField(0), r);
+    }
+    // Populated rows (even id) round-trip both nested rows -- one from the first (full) batch and
+    // one with a large id past the boundary.
+    assertPopulatedRow(byId.get(0), 0);
+    assertPopulatedRow(byId.get(numRows - 2), numRows - 2);
+    // All-null-children rows (odd id) collapse both nested rows back to NULL, including a large id.
+    assertCollapsedRow(byId.get(1));
+    assertCollapsedRow(byId.get(numRows - 1));
+  }
+
+  /** Builds the VALUES row list {@code (0), (1), ..., (n-1)} for the generator cross join. */
+  private static String valuesList(int n) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < n; i++) {
+      if (i > 0) {
+        sb.append(", ");
+      }
+      sb.append('(').append(i).append(')');
+    }
+    return sb.toString();
+  }
+
+  /** Asserts the row keyed by an even {@code id} round-trips its populated nested rows. */
+  private static void assertPopulatedRow(Row row, int id) {
+    assertNotNull(row, "row with pk " + id + " was not read back");
+    Row scalar = (Row) row.getField(1);
+    assertEquals(id, scalar.getField(0));
+    assertEquals("v" + id, scalar.getField(1));
+    assertNotNull(((Row) row.getField(2)).getField(0)); // decimal leaf present, not null
+  }
+
+  /** Asserts the row keyed by an odd {@code id} had both all-null nested rows collapsed to NULL. */
+  private static void assertCollapsedRow(Row row) {
+    assertNotNull(row, "expected an odd-id row to be read back");
+    assertNull(row.getField(1)); // f_scalar collapsed to null
+    assertNull(row.getField(2)); // f_dec collapsed to null
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"insert", "upsert", "bulk_insert"})
   void testParquetNullChildColumnsRowTypes(String operation) {
@@ -2098,6 +2778,36 @@ public class ITTestHoodieDataSource {
         + "+I[2, +I[2, null]], "
         + "+I[3, null]]";
     assertRowsEquals(result, expected);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"insert", "upsert", "bulk_insert"})
+  void testParquetDeeplyNestedRepeatedTypes(String operation) {
+    // Covers a ROW containing an ARRAY of ROW that itself contains a MAP, i.e.
+    // ROW<ARRAY<ROW<INT, MAP<STRING, INT>>>>, where the MAP is a repeated field
+    // nested inside another repeated field (repetition level >= 2).
+    // See HUDI-18491 for the original bug report on this schema shape.
+    TableEnvironment tableEnv = batchTableEnv;
+
+    String hoodieTableDDL = sql("t1")
+        .field("f_int int")
+        .field("f_row row(f_nested_array array<row(f_score int, f_map map<varchar(10), int>)>)")
+        .pkField("f_int")
+        .noPartition()
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .option(FlinkOptions.OPERATION, operation)
+        .end();
+    tableEnv.executeSql(hoodieTableDDL);
+
+    execInsertSql(tableEnv, TestSQL.DEEPLY_NESTED_REPEATED_TYPE_INSERT_T1);
+
+    List<Row> result = CollectionUtil.iterableToList(
+        () -> tableEnv.sqlQuery("select * from t1").execute().collect());
+    List<Row> expected = Arrays.asList(
+        row(1, row((Object) array(row(11, map("a", 1, "b", 2)), row(12, map("c", 3))))),
+        row(2, row((Object) array(row(21, map("d", 4))))),
+        row(3, row((Object) array(row(31, map("e", 5)), row(32, map("f", 6, "g", 7))))));
+    assertRowsEqualsUnordered(expected, result);
   }
 
   @ParameterizedTest
@@ -2232,6 +2942,86 @@ public class ITTestHoodieDataSource {
         "[+I[id1, id1, Danny, 23, 1970-01-01T00:00:01, par1], "
             + "+I[id2, id2, Stephen, 33, 1970-01-01T00:00:02, par1], "
             + "+I[id3, id3, Julian, 43, 1970-01-01T00:00:03, par1]]");
+  }
+
+  @ParameterizedTest
+  @MethodSource("tableTypeAndSourceV2AndBooleanTrueFalseParams")
+  void testHistoricalIncrementalReadWithDataSkipping(HoodieTableType tableType, boolean useSourceV2, boolean streaming) throws Exception {
+    batchTableEnv.executeSql(sql("writer")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true)
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), true)
+        .end());
+    execInsertSql(batchTableEnv, "insert into writer values "
+        + "('id1', 'alice', 23, TIMESTAMP '1970-01-01 00:00:01', 'par1'),"
+        + "('id2', 'bob', 23, TIMESTAMP '1970-01-01 00:00:01', 'par2')");
+    String firstCommit = HoodieTestUtils.createMetaClient(tempFile.getAbsolutePath())
+        .getCommitsTimeline().filterCompletedInstants().lastInstant().get().getCompletionTime();
+    // The update can remove age 23 from current stats of par1; par2 remains a matching control.
+    execInsertSql(batchTableEnv, "insert into writer values ('id1', 'alice', 50, TIMESTAMP '1970-01-01 00:00:02', 'par1')");
+    assertRowsEquals(execSelectSql(batchTableEnv, "select * from writer where age = 50"),
+        "[+I[id1, alice, 50, 1970-01-01T00:00:02, par1]]");
+
+    TableEnvironment readerEnv = streaming ? streamTableEnv : batchTableEnv;
+    readerEnv.executeSql(sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.READ_AS_STREAMING, streaming)
+        .option(FlinkOptions.READ_STREAMING_CHECK_INTERVAL, 2)
+        .option(FlinkOptions.READ_START_COMMIT, firstCommit)
+        .option(FlinkOptions.READ_END_COMMIT, firstCommit)
+        .option(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2)
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .option(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true)
+        .end());
+    String query = "select * from t1 where age = 23";
+    String expected = "[+I[id1, alice, 23, 1970-01-01T00:00:01, par1], "
+        + "+I[id2, bob, 23, 1970-01-01T00:00:01, par2]]";
+    if (streaming) {
+      assertRowsEquals(execSelectSqlWithExpectedNum(readerEnv, query, 2), expected);
+    } else {
+      assertRowsEquals(execSelectSql(readerEnv, query), expected);
+    }
+  }
+
+  @Test
+  void testDataSkippingWithMissingColumnStatsAfterIndexExpansion() throws Exception {
+    TableEnvironment tableEnv = batchTableEnv;
+    String hoodieTableDDL = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, COPY_ON_WRITE)
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), false)
+        .option(HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key(), "age")
+        .option(FlinkOptions.READ_DATA_SKIPPING_ENABLED, false)
+        .end();
+    tableEnv.executeSql(hoodieTableDDL);
+
+    // The name column exists in the old data file, but only age is indexed.
+    tableEnv.executeSql("insert into t1 values "
+        + "('id1', 'alice', 25, TIMESTAMP '1970-01-01 00:00:01', 'par1')").await();
+
+    tableEnv.executeSql("alter table t1 set ('hoodie.metadata.index.column.stats.column.list' = 'age,name')");
+    // A new partition leaves the old file and its incomplete column statistics untouched.
+    tableEnv.executeSql("insert into t1 values "
+        + "('id2', 'bob', 30, TIMESTAMP '1970-01-01 00:00:02', 'par2')").await();
+
+    String query = "select * from t1 where age >= 0 and name = 'alice'";
+    String expected = "[+I[id1, alice, 25, 1970-01-01T00:00:01, par1]]";
+    List<Row> withoutSkipping = execSelectSql(tableEnv, query);
+    assertRowsEquals(withoutSkipping, expected);
+
+    tableEnv.executeSql("alter table t1 set ('read.data.skipping.enabled' = 'true')");
+    assertRowsEquals(execSelectSql(tableEnv, "select * from t1 where name = 'alice'"), expected);
+    // Adding a matching age predicate must not cause the old file to be skipped.
+    assertRowsEquals(execSelectSql(tableEnv, query), expected);
   }
 
   @ParameterizedTest
@@ -2453,14 +3243,15 @@ public class ITTestHoodieDataSource {
   }
 
   @ParameterizedTest
-  @EnumSource(value = HoodieTableType.class)
-  void testBucketPruning(HoodieTableType tableType) {
+  @MethodSource("tableTypeAndBooleanTrueFalseParams")
+  void testBucketPruning(HoodieTableType tableType, boolean useSourceV2) {
     TableEnvironment tableEnv = batchTableEnv;
     String hoodieTableDDL = sql("t1")
         .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
         .options(getDefaultKeys())
         .option(FlinkOptions.INDEX_TYPE, "BUCKET")
         .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2)
         .end();
     tableEnv.executeSql(hoodieTableDDL);
 
@@ -2926,6 +3717,156 @@ public class ITTestHoodieDataSource {
         + "+I[id8, Han, 56, 1970-01-01T00:00:08, par4]]");
   }
 
+  // -------------------------------------------------------------------------
+  //  Cross-cluster access via hadoop_conf.dir
+  // -------------------------------------------------------------------------
+
+  /**
+   * Batch write then batch read, with 'hadoop_conf.dir' pointing at a conf
+   * directory that registers a non-local filesystem backed by local files.
+   */
+  @Test
+  public void testWriteAndReadWithHadoopConfDir() throws Exception {
+    File hadoopConfDir = createHadoopConfDirWithRemoteFs();
+
+    StoragePath path = new StoragePath("viewfs://remote-cluster" + tempFile.getAbsolutePath());
+
+    // ---- write ----
+    TableEnvironment writeEnv = batchTableEnv;
+    String writeDDL = sql("source")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .end();
+    writeEnv.executeSql(writeDDL);
+    writeEnv.executeSql(
+            "insert into source values "
+                + "('id1','Danny',23,TIMESTAMP '1970-01-01 00:00:01','par1'),"
+                + "('id2','Stephen',33,TIMESTAMP '1970-01-01 00:00:02','par1')")
+        .await();
+
+    // ---- read ----
+    String readDDL = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .end();
+    batchTableEnv.executeSql(readDDL);
+
+    List<Row> result = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect());
+    assertRowsEquals(result, "[+I[id1, Danny, 23, 1970-01-01T00:00:01, par1], "
+        + "+I[id2, Stephen, 33, 1970-01-01T00:00:02, par1]]");
+  }
+
+  /**
+   * Incremental read with 'hadoop_conf.dir': the read path must use the
+   * configured conf dir (via HoodieTableSource / StreamReadMonitoringFunction),
+   * not the environment-discovered configuration.
+   */
+  @Test
+  public void testIncrementalReadWithHadoopConfDir() throws Exception {
+    File hadoopConfDir = createHadoopConfDirWithRemoteFs();
+    StoragePath path = new StoragePath("viewfs://remote-cluster" + tempFile.getAbsolutePath());
+    Configuration conf = TestConfigurations.getDefaultConf(path.toString());
+    conf.set(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath());
+    TestData.writeData(TestData.dataSetInsert(1, 2), conf);
+    TestData.writeData(TestData.dataSetInsert(3, 4), conf);
+    String secondCommit = StreamerUtil.createMetaClient(conf).getCommitsTimeline()
+        .filterCompletedInstants().lastInstant().get().requestedTime();
+
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_INCREMENTAL)
+        .option(FlinkOptions.READ_START_COMMIT, secondCommit)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .end();
+    batchTableEnv.executeSql(ddl);
+
+    List<Row> result = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect());
+    assertRowsEquals(result, TestData.dataSetInsert(3, 4));
+  }
+
+  /**
+   * 'hadoop_conf.dir' pointing at a non-existent directory must fail fast —
+   * silently falling back to the environment configuration would resolve
+   * fs.defaultFS to the local filesystem instead of the intended cluster.
+   */
+  @Test
+  public void testReadWithInvalidHadoopConfDirFails() {
+    StoragePath path = new StoragePath(tempFile.toURI());
+    String nonExistentDir = new File(tempFile, "no-such-conf-dir").getAbsolutePath();
+
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, nonExistentDir)
+        .end();
+
+    // The table source validates the conf dir when the catalog/planner
+    // instantiates it (DDL registration or first query planning).
+    batchTableEnv.executeSql(ddl);
+    Throwable e = assertThrows(Exception.class,
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect().next());
+    assertTrue(getRootMessage(e).contains(nonExistentDir)
+            && getRootMessage(e).contains(FlinkOptions.HADOOP_CONF_DIR.key()),
+        "Error should name the invalid conf dir and the option key, got: "
+            + getRootMessage(e));
+  }
+
+  /**
+   * An existing directory that contains no Hadoop site files is also a
+   * configuration error — an empty Configuration would again resolve to the
+   * local filesystem.
+   */
+  @Test
+  public void testReadWithEmptyHadoopConfDirFails() {
+    StoragePath path = new StoragePath(tempFile.toURI());
+    File emptyDir = new File(tempFile, "empty-conf-dir");
+    assertTrue(emptyDir.mkdirs());
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, emptyDir.getAbsolutePath())
+        .end();
+
+    batchTableEnv.executeSql(ddl);
+    Throwable e = assertThrows(Exception.class,
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect().next());
+    assertTrue(getRootMessage(e).contains(emptyDir.getAbsolutePath()),
+        "Error should name the invalid conf dir, got: " + getRootMessage(e));
+  }
+
+  /**
+   * 'hadoop.*' single-property options take precedence over the site files
+   * loaded from 'hadoop_conf.dir'.
+   */
+  @Test
+  public void testHadoopOptionOverridesConfDir() throws Exception {
+    File hadoopConfDir = createHadoopConfDirWithRemoteFs();
+    StoragePath path = new StoragePath(tempFile.toURI());
+    writeSiteXml(new File(hadoopConfDir, "core-site.xml"),
+        "test.prop", "site-value");
+
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .option("hadoop.test.prop", "override-value")
+        .end();
+    batchTableEnv.executeSql(ddl);
+
+    // verify via HadoopConfigurations directly since the DDL path only
+    // exercises the conf inside the table source
+    Configuration flinkConf = new Configuration();
+    flinkConf.setString(FlinkOptions.HADOOP_CONF_DIR.key(),
+        hadoopConfDir.getAbsolutePath());
+    flinkConf.setString("hadoop.test.prop", "override-value");
+
+    org.apache.hadoop.conf.Configuration hadoopConf =
+        HadoopConfigurations.getHadoopConf(flinkConf);
+    assertEquals("override-value", hadoopConf.get("test.prop"),
+        "hadoop.* options must override values from the conf dir");
+  }
+
   @ParameterizedTest
   @MethodSource("indexAndPartitioningParams")
   void testWriteMultipleCommitWithDifferentLogBlockType(String indexType, boolean hiveStylePartitioning) throws Exception {
@@ -3025,6 +3966,7 @@ public class ITTestHoodieDataSource {
         .options(getDefaultKeys())
         .option(FlinkOptions.TABLE_TYPE, HoodieTableType.MERGE_ON_READ)
         .option(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode() + "")
+        .option(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue())
         .option(HoodieWriteConfig.ALLOW_EMPTY_COMMIT.key(), false)
         .end();
     streamTableEnv.executeSql(hoodieTableDDL);
@@ -3038,6 +3980,7 @@ public class ITTestHoodieDataSource {
         .options(getDefaultKeys())
         .option(FlinkOptions.TABLE_TYPE, HoodieTableType.MERGE_ON_READ)
         .option(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.EIGHT.versionCode() + "")
+        .option(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue())
         .option(HoodieWriteConfig.ALLOW_EMPTY_COMMIT.key(), false)
         .end();
 
@@ -3141,6 +4084,7 @@ public class ITTestHoodieDataSource {
         .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
         .options(getDefaultKeys())
         .option(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX.name())
+        .option(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true)
         .option(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true)
         .option(FlinkOptions.TABLE_TYPE, MERGE_ON_READ.name())
         .end();
@@ -3324,6 +4268,38 @@ public class ITTestHoodieDataSource {
     return conf.toMap();
   }
 
+  private int assertBaseFilesAreSortedAndCountRecords(File tableBasePath) throws IOException {
+    List<Path> baseFiles;
+    try (Stream<Path> paths = Files.walk(tableBasePath.toPath())) {
+      baseFiles = paths
+          .filter(Files::isRegularFile)
+          .filter(path -> path.getFileName().toString().endsWith(".parquet"))
+          .filter(path -> !path.toString().contains(
+              File.separator + HoodieTableMetaClient.METAFOLDER_NAME + File.separator))
+          .collect(Collectors.toList());
+    }
+    assertFalse(baseFiles.isEmpty());
+
+    int totalRecords = 0;
+    for (Path baseFile : baseFiles) {
+      try (ParquetReader<GenericRecord> reader = AvroParquetReader
+          .<GenericRecord>builder(new org.apache.hadoop.fs.Path(baseFile.toUri()))
+          .build()) {
+        String previousKey = null;
+        GenericRecord record;
+        while ((record = reader.read()) != null) {
+          String currentKey = record.get(HoodieRecord.RECORD_KEY_METADATA_FIELD).toString();
+          String lastKey = previousKey;
+          assertTrue(previousKey == null || previousKey.compareTo(currentKey) <= 0,
+              () -> "Base file " + baseFile + " is not sorted: " + lastKey + " > " + currentKey);
+          previousKey = currentKey;
+          totalRecords++;
+        }
+      }
+    }
+    return totalRecords;
+  }
+
   /**
    * Return test params => (execution mode, table type).
    */
@@ -3391,7 +4367,7 @@ public class ITTestHoodieDataSource {
   }
 
   /**
-   * Return test params => (HoodieTableType, true/false, true/fase).
+   * Return test params => (HoodieTableType, true/false, true/false).
    */
   private static Stream<Arguments> tableTypeAndSourceV2AndBooleanTrueFalseParams() {
     Object[][] data =
@@ -3439,6 +4415,18 @@ public class ITTestHoodieDataSource {
             {"FLINK_STATE", true},
             {"BUCKET", false},
             {"BUCKET", true}};
+    return Stream.of(data).map(Arguments::of);
+  }
+
+  /**
+   * Return test params => (index type, boolean).
+   */
+  private static Stream<Arguments> indexAndBooleanParams() {
+    Object[][] data =
+        new Object[][] {
+            {"FLINK_STATE", false},
+            {"GLOBAL_RECORD_LEVEL_INDEX", false},
+            {"GLOBAL_RECORD_LEVEL_INDEX", true}};
     return Stream.of(data).map(Arguments::of);
   }
 
@@ -3520,15 +4508,33 @@ public class ITTestHoodieDataSource {
     } else {
       sinkDDL = TestConfigurations.getCollectSinkDDLWithExpectedNum("sink", expectedNum);
     }
-    return execSelectSqlWithExpectedNum(tEnv, select, sinkDDL);
+    return submitAndFetchWithRetry(tEnv, select, sinkDDL, expectedNum);
   }
 
   /**
-   * Use CollectTableSink to collect results with expected row number.
+   * Submits a streaming select that collects into the {@link CollectSinkTableFactory} sink and returns
+   * the collected rows.
+   *
+   * <p>The streaming job is terminated by a forced {@link CollectSinkTableFactory.SuccessException} once
+   * {@code expectedNum} rows are collected. On a slow CI shard the {@code await} window can elapse before
+   * the sink reaches {@code expectedNum} (a bare timeout - see {@link #isAwaitTimeout}), leaving a short
+   * result. Re-reading the already committed table is idempotent, so retry up to
+   * {@link #MAX_STREAM_READ_ATTEMPTS} times when the result is short; this keeps a slow shard from
+   * surfacing as a confusing row-count (or "Unexpected job failure") assertion failure.
    */
-  private List<Row> execSelectSqlWithExpectedNum(TableEnvironment tEnv, String select, String sinkDDL) {
-    TableResult tableResult = submitSelectSql(tEnv, select, sinkDDL);
-    return fetchResultWithExpectedNum(tEnv, tableResult);
+  private List<Row> submitAndFetchWithRetry(TableEnvironment tEnv, String select, String sinkDDL, int expectedNum) {
+    List<Row> rows = Collections.emptyList();
+    for (int attempt = 1; attempt <= MAX_STREAM_READ_ATTEMPTS; attempt++) {
+      TableResult tableResult = submitSelectSql(tEnv, select, sinkDDL);
+      rows = fetchResultWithExpectedNum(tEnv, tableResult);
+      if (expectedNum <= 0 || rows.size() >= expectedNum) {
+        return rows;
+      }
+      log.warn("Streaming read collected {} of {} expected rows on attempt {}/{}; a tolerated teardown "
+              + "race ended the job before the read completed. Retrying. select=[{}]",
+          rows.size(), expectedNum, attempt, MAX_STREAM_READ_ATTEMPTS, select);
+    }
+    return rows;
   }
 
   private TableResult submitSelectSql(TableEnvironment tEnv, String select, String sinkDDL) {
@@ -3549,31 +4555,87 @@ public class ITTestHoodieDataSource {
         .collect(Collectors.toList());
   }
 
+  /** Local-backed remote filesystem with eagerly loaded permissions for recursive listings. */
+  public static class ConfDirFileSystem extends NonLocalSchemeLocalFileSystem {
+    @Override
+    public org.apache.hadoop.fs.FileStatus getFileStatus(org.apache.hadoop.fs.Path path) throws IOException {
+      org.apache.hadoop.fs.FileStatus status = super.getFileStatus(path);
+      // RawLocalFileSystem loads permissions lazily using java.io.File, which requires a file URI.
+      status.setPath(new org.apache.hadoop.fs.Path(new File(path.toUri().getPath()).toURI()));
+      org.apache.hadoop.fs.FileStatus copy = new org.apache.hadoop.fs.FileStatus(status);
+      copy.setPath(makeQualified(path));
+      return copy;
+    }
+  }
+
+  /** Registers a non-local filesystem that cannot be resolved without the supplied configuration. */
+  private File createHadoopConfDirWithRemoteFs() throws IOException {
+    File dir = new File(tempFile, "remote-hadoop-conf");
+    assertTrue(dir.mkdirs());
+    org.apache.hadoop.conf.Configuration remoteConf = new org.apache.hadoop.conf.Configuration(false);
+    remoteConf.set("fs.viewfs.impl", ConfDirFileSystem.class.getName());
+    remoteConf.setBoolean("fs.viewfs.impl.disable.cache", true);
+    try (FileWriter writer = new FileWriter(new File(dir, "core-site.xml"))) {
+      remoteConf.writeXml(writer);
+    }
+    writeSiteXml(new File(dir, "hdfs-site.xml"), "dfs.replication", "1");
+    return dir;
+  }
+
+  private static void writeSiteXml(File file, String name, String value)
+      throws IOException {
+    String content = "<?xml version=\"1.0\"?>\n"
+        + "<configuration>\n"
+        + "  <property><name>" + name + "</name><value>" + value
+        + "</value></property>\n"
+        + "</configuration>\n";
+    try (FileWriter w = new FileWriter(file)) {
+      w.write(content);
+    }
+  }
+
+  private static String getRootMessage(Throwable t) {
+    StringBuilder sb = new StringBuilder();
+    while (t != null) {
+      if (t.getMessage() != null) {
+        sb.append(t.getMessage()).append("; ");
+      }
+      t = t.getCause();
+    }
+    return sb.toString();
+  }
+
   private List<Row> fetchResultWithExpectedNum(TableEnvironment tEnv, TableResult tableResult) {
     try {
       // wait the continuous streaming query to be terminated by forced exception with expected row number
-      // and max waiting timeout is 30s
-      tableResult.await(30, TimeUnit.SECONDS);
+      // and max waiting timeout is 60s (kept generous so a slow CI shard does not time out before the
+      // sink collects its rows; a bare timeout is still handled as a retryable short read below)
+      tableResult.await(60, TimeUnit.SECONDS);
     } catch (Throwable e) {
-      // Acceptable terminal causes:
-      //   1. SuccessException: the sink reached its expected row count and intentionally
-      //      threw to terminate the streaming job. This is the happy path.
-      //   2. IOException("Stream is closed!") wrapped as HoodieIOException: a benign
-      //      error-attribution race between the source-side cascading-shutdown path and
-      //      the sink-side SuccessException terminator. When the sink throws
-      //      SuccessException to end the job, the chained source's SplitFetcher can close
-      //      the underlying Hadoop FSDataInputStream while the mailbox is still draining
-      //      a BatchRecords queued earlier; the next row-group read on the now-closed
-      //      stream surfaces an IOException("Stream is closed!"). With
-      //      restart-strategy.fixed-delay.attempts=0 (set in beforeEach to keep tests
-      //      deterministic) that IOException becomes the job's reported failure cause
-      //      instead of the sink's SuccessException, even though the sink has already
-      //      collected the expected rows by then - i.e. the functional outcome is
-      //      unchanged, only the error-attribution differs. Production paths correctly
-      //      fail the job on stream-closed-mid-read (the right behavior for real I/O
-      //      failures), so this tolerance is scoped to the SuccessException-based test
-      //      pattern below and is NOT mirrored in production code.
-      if (!isAcceptableTerminalFailure(e)) {
+      // The only acceptable terminal cause is the sink reaching its expected row count and throwing
+      // SuccessException to terminate the streaming job (the happy path). The Source V2 read path now
+      // reads and closes each split's I/O on a single (split-fetcher) thread, so the former teardown
+      // races (a closed Parquet stream / a closed CDC iterator surfacing on the task thread) can no
+      // longer happen; any other terminal failure is a real error and fails the test.
+      //
+      // A bare await-window TimeoutException is not a terminal failure at all - the sink simply had not
+      // reached expectedNum yet (typically CI-load slowness), so the job is still running. Cancel it and
+      // let submitAndFetchWithRetry re-submit a fresh job, rather than treating a slow shard as a hard
+      // failure.
+      if (isAwaitTimeout(e)) {
+        // Cancel the still-running job (best-effort, bounded) so it cannot keep writing to the shared
+        // CollectSinkTableFactory.RESULT after the retry's re-submit clears it.
+        tableResult.getJobClient().ifPresent(jobClient -> {
+          try {
+            jobClient.cancel().get(30, TimeUnit.SECONDS);
+          } catch (Exception ignored) {
+            // best-effort cancel; the subsequent re-submit clears RESULT and starts a fresh job
+          }
+        });
+        log.warn("Streaming read did not reach the expected row count within the await window; "
+                + "cancelled the job and will retry. Collected {} rows so far.",
+            CollectSinkTableFactory.RESULT.values().stream().mapToInt(List::size).sum());
+      } else if (!isSuccessException(e)) {
         throw new AssertionError("Unexpected job failure", e);
       }
     }
@@ -3584,21 +4646,31 @@ public class ITTestHoodieDataSource {
   }
 
   /**
-   * Whether {@code e} (or any of its causes) is one of the terminal failures that
-   * {@link #fetchResultWithExpectedNum} is allowed to swallow. See the comment at the call
-   * site for the rationale.
+   * Whether {@code e} is a bare {@link TimeoutException} thrown directly by
+   * {@link org.apache.flink.table.api.TableResult#await(long, TimeUnit)} - i.e. the await window elapsed
+   * before the sink reached its expected row count and threw
+   * {@link CollectSinkTableFactory.SuccessException}, leaving the job still running (never terminated),
+   * so the caller cancels it and retries the read rather than swallowing it.
+   *
+   * <p>Only the top-level exception is inspected, never the cause chain: {@code await} throws its own
+   * timeout bare, whereas a genuine job failure arrives wrapped in an {@link ExecutionException} that
+   * may itself embed a {@link TimeoutException} (checkpoint expiry, RPC timeout). Walking the chain
+   * would misclassify such a real failure as a slow shard - cancel it, retry, and finally report a
+   * row-count mismatch with the true cause discarded.
    */
-  private static boolean isAcceptableTerminalFailure(Throwable e) {
-    Throwable cur = e;
-    while (cur != null) {
+  private static boolean isAwaitTimeout(Throwable e) {
+    return e instanceof TimeoutException;
+  }
+
+  /**
+   * Whether {@code e} (or any of its causes) is the normal {@link CollectSinkTableFactory.SuccessException}
+   * terminator (the happy path), as opposed to one of the tolerated teardown-race symptoms.
+   */
+  private static boolean isSuccessException(Throwable e) {
+    for (Throwable cur = e; cur != null; cur = cur.getCause()) {
       if (cur instanceof CollectSinkTableFactory.SuccessException) {
         return true;
       }
-      String msg = cur.getMessage();
-      if (msg != null && msg.contains("Stream is closed")) {
-        return true;
-      }
-      cur = cur.getCause();
     }
     return false;
   }

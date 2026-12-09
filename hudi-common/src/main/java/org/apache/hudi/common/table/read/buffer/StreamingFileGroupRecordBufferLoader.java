@@ -26,7 +26,6 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCache;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableConfig;
-import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.PartialUpdateMode;
 import org.apache.hudi.common.table.read.BaseFileUpdateCallback;
 import org.apache.hudi.common.table.read.BufferedRecord;
@@ -35,7 +34,9 @@ import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.table.read.HoodieReadStats;
 import org.apache.hudi.common.table.read.InputSplit;
 import org.apache.hudi.common.table.read.ReaderParameters;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.UpdateProcessor;
+import org.apache.hudi.common.util.HoodieRecordUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieIOException;
@@ -60,32 +61,45 @@ public class StreamingFileGroupRecordBufferLoader<T> implements FileGroupRecordB
 
   @Override
   public Pair<HoodieFileGroupRecordBuffer<T>, List<String>> getRecordBuffer(HoodieReaderContext<T> readerContext, HoodieStorage storage, InputSplit inputSplit,
-                                                                            List<String> orderingFieldNames, HoodieTableMetaClient hoodieTableMetaClient,
+                                                                            List<String> orderingFieldNames, TableState tableState,
                                                                             TypedProperties props, ReaderParameters readerParameters, HoodieReadStats readStats,
                                                                             Option<BaseFileUpdateCallback<T>> fileGroupUpdateCallback) {
-    HoodieSchema recordSchema = HoodieSchemaCache.intern(getRecordSchema(readerContext, props));
+    HoodieSchema recordSchema = HoodieSchemaCache.intern(getRecordSchema(readerContext, props, readerParameters));
     readerContext.getSchemaHandler().setSchemaForUpdates(recordSchema);
-    HoodieTableConfig tableConfig = hoodieTableMetaClient.getTableConfig();
+    // A MERGE INTO with a global index merges a matched record with its current version while tagging it. The result
+    // carries the table's payload in the table schema and is final: it is buffered in that schema, which is set before
+    // the merger and the update processor are created, so that they keep the row rather than evaluate it.
+    boolean isExpressionPayload = isExpressionPayload(readerContext, props);
+    HoodieSchema mergedRecordSchema = isExpressionPayload
+        ? HoodieSchemaCache.intern(HoodieSchemaUtils.removeMetadataFields(readerContext.getSchemaHandler().getRequiredSchema()))
+        : recordSchema;
+    if (isExpressionPayload) {
+      readerContext.getSchemaHandler().setMergedRecordSchema(mergedRecordSchema);
+    }
+    HoodieTableConfig tableConfig = tableState.getTableConfig();
     Option<PartialUpdateMode> partialUpdateModeOpt = tableConfig.getPartialUpdateMode();
-    UpdateProcessor<T> updateProcessor = UpdateProcessor.create(readStats, readerContext, readerParameters.emitDeletes(), fileGroupUpdateCallback, props);
+    UpdateProcessor<T> updateProcessor = UpdateProcessor.create(readStats, readerContext, readerParameters.isEmitDeletes(), fileGroupUpdateCallback, props);
     FileGroupRecordBuffer<T> recordBuffer;
-    if (readerParameters.sortOutputs()) {
+    if (readerParameters.isSortOutputs()) {
       recordBuffer = new SortedKeyBasedFileGroupRecordBuffer<>(
-          readerContext, hoodieTableMetaClient, readerContext.getMergeMode(), partialUpdateModeOpt, props, orderingFieldNames, updateProcessor);
+          readerContext, readerContext.getMergeMode(), partialUpdateModeOpt, props, orderingFieldNames, updateProcessor);
     } else {
       recordBuffer = new KeyBasedFileGroupRecordBuffer<>(
-          readerContext, hoodieTableMetaClient, readerContext.getMergeMode(), partialUpdateModeOpt, props, orderingFieldNames, updateProcessor);
+          readerContext, readerContext.getMergeMode(), partialUpdateModeOpt, props, orderingFieldNames, updateProcessor);
     }
 
     RecordContext<T> recordContext = readerContext.getRecordContext();
     Iterator<HoodieRecord> recordIterator = inputSplit.getRecordIterator();
     String[] orderingFieldsArray = orderingFieldNames.toArray(new String[0]);
     DeleteContext deleteContext = DeleteContext.fromRecordSchema(props, recordSchema);
+    DeleteContext mergedRecordDeleteContext = isExpressionPayload ? DeleteContext.fromRecordSchema(props, mergedRecordSchema) : deleteContext;
     while (recordIterator.hasNext()) {
       HoodieRecord<T> hoodieRecord = recordIterator.next();
       try {
-        BufferedRecord<T> bufferedRecord = BufferedRecords.fromHoodieRecord(hoodieRecord, recordSchema, recordContext, props, orderingFieldsArray,
-            deleteContext);
+        boolean isMergedRecord = isExpressionPayload && HoodieRecordUtils.isMergedRecordOfExpressionPayloadWrite(hoodieRecord);
+        BufferedRecord<T> bufferedRecord = isMergedRecord
+            ? BufferedRecords.fromHoodieRecord(hoodieRecord, mergedRecordSchema, recordContext, props, orderingFieldsArray, mergedRecordDeleteContext)
+            : BufferedRecords.fromHoodieRecord(hoodieRecord, recordSchema, recordContext, props, orderingFieldsArray, deleteContext);
         recordBuffer.processNextDataRecord(bufferedRecord, bufferedRecord.getRecordKey());
       } catch (IOException e) {
         throw new HoodieIOException("Failed to process next buffered record", e);
@@ -94,13 +108,20 @@ public class StreamingFileGroupRecordBufferLoader<T> implements FileGroupRecordB
     return Pair.of(recordBuffer, Collections.emptyList());
   }
 
-  private static <T> HoodieSchema getRecordSchema(HoodieReaderContext<T> readerContext, TypedProperties props) {
+  private static <T> boolean isExpressionPayload(HoodieReaderContext<T> readerContext, TypedProperties props) {
     Option<Pair<String, String>> payloadClasses = readerContext.getPayloadClasses(props);
-    if (payloadClasses.isPresent() && payloadClasses.get().getRight().equals("org.apache.spark.sql.hudi.command.payload.ExpressionPayload")) {
+    return payloadClasses.isPresent() && HoodieRecordUtils.isExpressionPayloadClass(payloadClasses.get().getRight());
+  }
+
+  private static <T> HoodieSchema getRecordSchema(HoodieReaderContext<T> readerContext, TypedProperties props, ReaderParameters readerParameters) {
+    if (isExpressionPayload(readerContext, props)) {
       String schemaStr = props.getString("hoodie.payload.record.schema");
       return HoodieSchema.parse(schemaStr);
     } else {
-      return HoodieSchemaUtils.removeMetadataFields(readerContext.getSchemaHandler().getRequestedSchema());
+      HoodieSchema recordSchema = HoodieSchemaUtils.removeMetadataFields(readerContext.getSchemaHandler().getRequestedSchema());
+      // The incoming records do not have the format meta columns that are read from the base file either
+      return readerParameters.getFormatMetaColumns().isEmpty()
+          ? recordSchema : HoodieSchemaUtils.removeFields(recordSchema, readerParameters.getFormatMetaColumns());
     }
   }
 }

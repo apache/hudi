@@ -19,6 +19,7 @@
 package org.apache.hudi.table.action.cluster.strategy;
 
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -32,7 +33,10 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.schema.internal.InternalSchema;
+import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.read.FormatMetaColumnHandler;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
@@ -40,8 +44,6 @@ import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieClusteringException;
-import org.apache.hudi.internal.schema.InternalSchema;
-import org.apache.hudi.internal.schema.utils.SerDeHelper;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
@@ -57,7 +59,6 @@ import java.util.stream.Collectors;
 import static org.apache.hudi.common.config.HoodieCommonConfig.DISK_MAP_BITCASK_COMPRESSION_ENABLED;
 import static org.apache.hudi.common.config.HoodieCommonConfig.SPILLABLE_DISK_MAP_TYPE;
 import static org.apache.hudi.common.config.HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE;
-import static org.apache.hudi.common.config.HoodieMemoryConfig.SPILLABLE_MAP_BASE_PATH;
 import static org.apache.hudi.common.config.HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS;
 
 /**
@@ -79,7 +80,7 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
     this.hoodieTable = table;
     this.engineContext = engineContext;
     this.recordType = table.getConfig().getRecordMerger().getRecordType();
-    this.readerSchemaWithMetaFields = HoodieSchemaUtils.addMetadataFields(HoodieSchema.parse(writeConfig.getSchema()));
+    this.readerSchemaWithMetaFields = addMetaFieldsAndFormatMetaColumns(HoodieSchema.parse(writeConfig.getSchema()));
   }
 
   /**
@@ -88,6 +89,34 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
    * Note that commit is not done as part of strategy. commit is callers responsibility.
    */
   public abstract HoodieWriteMetadata<O> performClustering(final HoodieClusteringPlan clusteringPlan, final HoodieSchema schema, final String instantTime);
+
+  /**
+   * Makes the write handles of the given write config store the format meta columns the table format declares,
+   * after the columns of the table, as the records read for clustering have them, see {@link #getFileGroupReader}.
+   */
+  protected void setFormatMetaColumnsWriteSchema(HoodieWriteConfig groupWriteConfig) {
+    List<FormatMetaColumn> formatMetaColumns = hoodieTable.getMetaClient().getTableFormat().getFormatMetaColumns();
+    if (!formatMetaColumns.isEmpty()) {
+      groupWriteConfig.setValue(HoodieWriteConfig.WRITE_SCHEMA_OVERRIDE,
+          HoodieSchemaUtils.appendFormatMetaColumns(HoodieSchema.parse(groupWriteConfig.getWriteSchema()), formatMetaColumns).toString());
+    }
+  }
+
+  /**
+   * Returns the given write schema with the Hudi meta fields and the format meta columns the table format declares,
+   * the schema of the records read for clustering, see {@link #getFileGroupReader}.
+   */
+  protected final HoodieSchema addMetaFieldsAndFormatMetaColumns(HoodieSchema writeSchema) {
+    return HoodieSchemaUtils.addMetadataFields(HoodieSchemaUtils.appendFormatMetaColumns(
+        writeSchema, hoodieTable.getMetaClient().getTableFormat().getFormatMetaColumns()));
+  }
+
+  /**
+   * Fails if the table format declares format meta columns, for a strategy that does not carry them over.
+   */
+  protected void checkNoFormatMetaColumns() {
+    FormatMetaColumn.checkNotDeclared(hoodieTable.getMetaClient().getTableFormat(), getClass());
+  }
 
   protected ClosableIterator<HoodieRecord<T>> getRecordIterator(ReaderContextFactory<T> readerContextFactory, ClusteringOperation operation, String instantTime, long maxMemory) {
     TypedProperties props = getReaderProperties(maxMemory);
@@ -107,8 +136,15 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
 
   protected TypedProperties getReaderProperties(long maxMemory) {
     HoodieWriteConfig config = getWriteConfig();
-    TypedProperties props = new TypedProperties();
-    props.setProperty(SPILLABLE_MAP_BASE_PATH.key(), config.getSpillableMapBasePath());
+    // Seed from the full write config so that merge-related properties (e.g. the custom record
+    // merger impl classes, merge mode and strategy id) are propagated to the file group reader.
+    // Without this, reading source file groups with a CUSTOM merge mode fails to resolve the
+    // configured merger (HUDI-18980). This mirrors the compaction read path.
+    TypedProperties props = TypedProperties.copy(config.getProps());
+    // Don't pin SPILLABLE_MAP_BASE_PATH here: this runs on the driver, and props flow into
+    // executor task closures, so a value resolved here (e.g. via FileIOUtils.getDefaultSpillableMapBasePath())
+    // would apply to every executor regardless of its own local disks. Leaving it unset lets each
+    // consumer (e.g. FileGroupRecordBuffer) resolve it lazily inside the executor.
     props.setProperty(SPILLABLE_DISK_MAP_TYPE.key(), config.getCommonConfig().getSpillableDiskMapType().toString());
     props.setProperty(DISK_MAP_BITCASK_COMPRESSION_ENABLED.key(), Boolean.toString(config.getCommonConfig().isBitCaskDiskMapCompressionEnabled()));
     props.setProperty(MAX_MEMORY_FOR_MERGE.key(), Long.toString(maxMemory));
@@ -138,13 +174,29 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
     return fileSlice;
   }
 
+  /**
+   * Returns a reader of the records of the file slice. When the table format declares format meta columns, the reader
+   * schema has them, the records carried over unchanged from the base file keep their values and the records a log
+   * file changes get their values on write for the given instant.
+   */
   protected static <R> HoodieFileGroupReader<R> getFileGroupReader(HoodieTableMetaClient metaClient, FileSlice fileSlice, HoodieSchema readerSchema, Option<InternalSchema> internalSchemaOption,
                                                                    ReaderContextFactory<R> readerContextFactory, String instantTime,
                                                                    TypedProperties properties, boolean usePosition) {
     HoodieReaderContext<R> readerContext = readerContextFactory.getContext();
-    return HoodieFileGroupReader.<R>newBuilder()
-        .withReaderContext(readerContext).withHoodieTableMetaClient(metaClient).withLatestCommitTime(instantTime)
-        .withFileSlice(fileSlice).withDataSchema(readerSchema).withRequestedSchema(readerSchema).withInternalSchema(internalSchemaOption)
-        .withShouldUseRecordPosition(usePosition).withProps(properties).build();
+    return HoodieFileGroupReader.<R>builder()
+        .withReaderContext(readerContext)
+        .withHoodieTableMetaClient(metaClient)
+        .withLatestCommitTime(instantTime)
+        .withBaseFileOption(fileSlice.getBaseFile())
+        .withLogFiles(fileSlice.getLogFiles())
+        .withPartitionPath(fileSlice.getPartitionPath())
+        .withDataSchema(readerSchema)
+        .withRequestedSchema(readerSchema)
+        .withInternalSchemaOpt(internalSchemaOption)
+        .withShouldUseRecordPosition(usePosition)
+        .withProps(properties)
+        .withFormatMetaColumnHandler(FormatMetaColumnHandler.create(readerContext.getRecordContext(),
+            metaClient.getTableFormat().getFormatMetaColumns(), metaClient, fileSlice.getBaseFile(), instantTime))
+        .build();
   }
 }

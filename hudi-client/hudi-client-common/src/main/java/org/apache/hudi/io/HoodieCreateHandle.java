@@ -24,9 +24,9 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.core.io.storage.HoodieFileWriter;
+import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.exception.HoodieInsertException;
-import org.apache.hudi.io.storage.HoodieFileWriter;
-import org.apache.hudi.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.table.HoodieTable;
 
 import lombok.extern.slf4j.Slf4j;
@@ -74,7 +74,7 @@ public class HoodieCreateHandle<T, I, K, O> extends BaseCreateHandle<T, I, K, O>
 
   @VisibleForTesting
   HoodieFileWriter initializeFileWriter() throws IOException {
-    return HoodieFileWriterFactory.getFileWriter(instantTime, path, hoodieTable.getStorage(), config,
+    return HoodieFileWriterFactory.getFileWriter(instantTime, path, hoodieTable.getStorage(), getFileWriterConfig(),
         writeSchemaWithMetaFields, this.taskContextSupplier, config.getRecordMerger().getRecordType());
   }
 

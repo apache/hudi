@@ -18,6 +18,7 @@
 
 package org.apache.hudi.common.table;
 
+import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
@@ -25,21 +26,27 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.AWSDmsAvroPayload;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.EventTimeAvroPayload;
+import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.model.PartialUpdateAvroPayload;
 import org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload;
 import org.apache.hudi.common.model.debezium.PostgresDebeziumAvroPayload;
+import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.CollectionUtils;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Triple;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.keygen.BaseKeyGenerator;
+import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.storage.HoodieStorage;
-import org.apache.hudi.storage.HoodieStorageUtils;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.tableformat.TestTableFormat;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +55,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -55,8 +63,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -122,6 +130,35 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
     HoodieTableConfig.create(storage, metaPath, properties);
     cfgPath = new StoragePath(metaPath, HoodieTableConfig.HOODIE_PROPERTIES_FILE);
     backupCfgPath = new StoragePath(metaPath, HoodieTableConfig.HOODIE_PROPERTIES_FILE_BACKUP);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"test-format", "TEST-FORMAT", "Test-Format"})
+  void testGetTableFormatMatchesNameIgnoringCase(String configuredName) {
+    HoodieTableConfig config = new HoodieTableConfig();
+    config.setValue(HoodieTableConfig.TABLE_FORMAT, configuredName);
+    assertTrue(config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION) instanceof TestTableFormat);
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = {"native", "NATIVE"})
+  void testGetTableFormatResolvesNative(String configuredName) {
+    HoodieTableConfig config = new HoodieTableConfig();
+    if (configuredName != null) {
+      config.setValue(HoodieTableConfig.TABLE_FORMAT, configuredName);
+    }
+    assertTrue(config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION) instanceof NativeTableFormat);
+  }
+
+  @Test
+  void testGetTableFormatFailsOnUnknownName() {
+    HoodieTableConfig config = new HoodieTableConfig();
+    config.setValue(HoodieTableConfig.TABLE_FORMAT, "missing-format");
+    HoodieException exception = assertThrows(HoodieException.class,
+        () -> config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
+    assertEquals("Table format 'missing-format' set by hoodie.table.format matches none of the table formats found "
+        + "[native, test-format]; add the jar that provides it to the classpath", exception.getMessage());
   }
 
   @Test
@@ -352,12 +389,203 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
     assertEquals("p1", HoodieTableConfig.getPartitionFieldWithoutKeyGenPartitionType(partitionFields.split(",")[0], config));
   }
 
+  /**
+   * The resolution rules themselves are unit-tested in {@code TestHoodieTableConfigMetaFieldsMode} against an
+   * in-memory config. This covers the part that needs real storage: that the mode survives a
+   * {@code hoodie.properties} write / read round trip and still resolves the same way afterwards.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"ALL", "NONE", "COMMIT_TIME_ONLY", "FILE_NAME_ONLY", "COMMIT_TIME_AND_FILE_NAME"})
+  void testMetaFieldsModeSurvivesAPropertiesRoundTrip(String modeName) {
+    MetaFieldsMode mode = MetaFieldsMode.valueOf(modeName);
+    Properties updatedProps = new Properties();
+    updatedProps.setProperty(HoodieTableConfig.META_FIELDS_MODE.key(), mode.name());
+    // Written the way TableBuilder writes it: the legacy boolean is derived from the mode, never
+    // taken from the caller, so hoodie.properties cannot contradict itself.
+    updatedProps.setProperty(HoodieTableConfig.POPULATE_META_FIELDS.key(),
+        String.valueOf(mode.toLegacyPopulateMetaFields()));
+    HoodieTableConfig.update(storage, metaPath, updatedProps);
+
+    HoodieTableConfig config = new HoodieTableConfig(storage, metaPath);
+    assertEquals(mode, config.getMetaFieldsMode());
+    assertEquals(mode.name(), config.getString(HoodieTableConfig.META_FIELDS_MODE));
+    assertEquals(mode.toLegacyPopulateMetaFields(), config.populateMetaFields(),
+        "populateMetaFields() is derived from the mode, so it must agree after a reload");
+    assertEquals(mode.isCommitTimePopulated(), config.isCommitTimePopulated());
+    assertEquals(mode.isFileNamePopulated(), config.isFileNamePopulated());
+  }
+
   @Test
   void testValidateConfigVersion() {
     assertTrue(HoodieTableConfig.validateConfigVersion(HoodieTableConfig.INITIAL_VERSION, HoodieTableVersion.EIGHT));
     assertTrue(HoodieTableConfig.validateConfigVersion(ConfigProperty.key("").noDefaultValue().withDocumentation(""),
         HoodieTableVersion.SIX));
+    assertFalse(HoodieTableConfig.validateConfigVersion(HoodieTableConfig.TABLE_STORAGE_LAYOUT, HoodieTableVersion.NINE));
+    assertTrue(HoodieTableConfig.validateConfigVersion(HoodieTableConfig.TABLE_STORAGE_LAYOUT, HoodieTableVersion.TEN));
     assertFalse(HoodieTableConfig.validateConfigVersion(HoodieTableConfig.INITIAL_VERSION, HoodieTableVersion.SIX));
+  }
+
+  /**
+   * {@code hoodie.meta.fields.mode} must remain valid on every table version 1.x can write, down to
+   * v6. Meta-field population is not a v10 concept: a table that old can carry a selective mode, set
+   * at creation or through the hudi-cli.
+   *
+   * <p>This is a real hazard rather than a hypothetical one. Giving the property a
+   * {@code sinceVersion} would make {@code validateConfigVersion} return false below that version,
+   * and {@code dropInvalidConfigs} then *removes* the property from the loaded config -- so an
+   * older table would silently revert to ALL and start writing meta columns its files do not have.
+   * It reads like tidy housekeeping and would be a data-correctness bug.
+   */
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "EIGHT", "NINE", "TEN"})
+  void testMetaFieldsModeIsValidOnEveryWritableTableVersion(HoodieTableVersion tableVersion) {
+    assertTrue(HoodieTableConfig.validateConfigVersion(HoodieTableConfig.META_FIELDS_MODE, tableVersion),
+        "hoodie.meta.fields.mode must not be version-gated; it would be stripped on " + tableVersion);
+  }
+
+  @Test
+  void testMetaFieldsModeSurvivesConfigVersionDroppingOnAnOldTable() {
+    // End to end through the drop path rather than the predicate alone: a v6 table carrying a
+    // selective mode must still have it after validateConfigVersions runs.
+    HoodieConfig config = new HoodieConfig();
+    config.setValue(HoodieTableConfig.META_FIELDS_MODE, MetaFieldsMode.COMMIT_TIME_ONLY.name());
+    config.setValue(HoodieTableConfig.POPULATE_META_FIELDS, "false");
+    config.setValue(HoodieTableConfig.VERSION, String.valueOf(HoodieTableVersion.SIX.versionCode()));
+
+    HoodieTableConfig.dropInvalidConfigs(config);
+
+    assertEquals(MetaFieldsMode.COMMIT_TIME_ONLY.name(),
+        config.getString(HoodieTableConfig.META_FIELDS_MODE),
+        "the mode must survive on a v6 table -- Uber-style deployments set it there via hudi-cli");
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "EIGHT", "NINE", "TEN"})
+  void testComplexKeyGenEncodingSurvivesConfigVersionDropping(HoodieTableVersion tableVersion) {
+    // the property records what the table's data carries, so it is kept on every table version
+    HoodieConfig config = new HoodieConfig();
+    config.setValue(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING, ComplexKeyGenEncoding.VALUE_ONLY.name());
+    config.setValue(HoodieTableConfig.VERSION, String.valueOf(tableVersion.versionCode()));
+
+    HoodieTableConfig.dropInvalidConfigs(config);
+
+    assertEquals(ComplexKeyGenEncoding.VALUE_ONLY.name(), config.getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING),
+        "the recorded encoding must survive on a " + tableVersion + " table");
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "EIGHT", "NINE", "TEN"})
+  void testTimestampPartitionFractionalSecondsSurvivesConfigVersionDropping(HoodieTableVersion tableVersion) {
+    // loading the table keeps the layout its partition paths were written in, at any table version
+    HoodieConfig config = new HoodieConfig();
+    config.setValue(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS, "true");
+    config.setValue(HoodieTableConfig.VERSION, String.valueOf(tableVersion.versionCode()));
+
+    HoodieTableConfig.dropInvalidConfigs(config);
+
+    assertEquals("true", config.getString(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS));
+  }
+
+  @Test
+  void testNewTableRecordsTimestampPartitionFractionalSeconds() {
+    assertEquals("true", newTableProps(HoodieTableVersion.TEN, "ts", null)
+        .getProperty(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()));
+    // a table created at an older version keeps the layout the writers of that version produce
+    assertEquals("false", newTableProps(HoodieTableVersion.NINE, "ts", null)
+        .getProperty(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()));
+    assertEquals("false", newTableProps(HoodieTableVersion.TEN, "ts", false)
+        .getProperty(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()));
+    // an older writer truncates the fractional seconds, so a table created at an older version cannot keep them
+    assertThrows(IllegalArgumentException.class, () -> newTableProps(HoodieTableVersion.NINE, "ts", true));
+    assertEquals("false", newTableProps(HoodieTableVersion.NINE, "ts", false)
+        .getProperty(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()));
+    assertFalse(newTableProps(HoodieTableVersion.TEN, null, null)
+        .containsKey(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()));
+  }
+
+  @Test
+  void testTableInitializedAgainKeepsItsTimestampPartitionFractionalSeconds() throws IOException {
+    String key = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key();
+    String tablePath = new StoragePath(basePath, "partitioned").toString();
+    HoodieTableMetaClient created = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test-table")
+        .setTableVersion(HoodieTableVersion.TEN)
+        .setPartitionFields("ts")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertEquals("true", created.getTableConfig().getString(key));
+
+    // ALTER TABLE RENAME initializes the table again from its own properties
+    HoodieTableMetaClient renamed = HoodieTableMetaClient.newTableBuilder()
+        .fromProperties(created.getTableConfig().getProps())
+        .setTableName("renamed")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertEquals("true", renamed.getTableConfig().getString(key));
+
+    // A table that records no value truncates, as one written by a release that predates the property, and
+    // taking the default of a new table would move its rows with fractional seconds to other partition paths
+    HoodieTableConfig.delete(renamed.getStorage(), renamed.getMetaPath(), Collections.singleton(key));
+    HoodieTableMetaClient renamedAgain = HoodieTableMetaClient.newTableBuilder()
+        .fromProperties(HoodieTestUtils.createMetaClient(tablePath).getTableConfig().getProps())
+        .setTableName("renamed_again")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertEquals("renamed_again", renamedAgain.getTableConfig().getTableName());
+    assertEquals("ts", renamedAgain.getTableConfig().getProps().getProperty(HoodieTableConfig.PARTITION_FIELDS.key()));
+    assertFalse(renamedAgain.getTableConfig().contains(key));
+
+    // The same holds without the table's properties: an existing table is never given the default
+    HoodieTableMetaClient initializedAgain = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test-table")
+        .setTableVersion(HoodieTableVersion.TEN)
+        .setPartitionFields("ts")
+        .initTable(HoodieTestUtils.getDefaultStorageConf(), tablePath);
+    assertFalse(initializedAgain.getTableConfig().contains(key));
+  }
+
+  private static Properties newTableProps(HoodieTableVersion tableVersion, String partitionFields, Boolean fractionalSeconds) {
+    return HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("test-table")
+        .setTableVersion(tableVersion)
+        .setPartitionFields(partitionFields)
+        .setTimestampPartitionFractionalSeconds(fractionalSeconds)
+        .build();
+  }
+
+  private static Stream<Arguments> tableVersionsAndMetaFieldsModes() {
+    return Stream.of(HoodieTableVersion.SIX, HoodieTableVersion.NINE, HoodieTableVersion.TEN)
+        .flatMap(version -> Arrays.stream(MetaFieldsMode.values())
+            .map(mode -> arguments(version, mode)));
+  }
+
+  /**
+   * {@link HoodieTableConfig#create} must derive and persist the legacy populate boolean below
+   * table version 10 on its own: callers such as the repair-overwrite-props procedure invoke it
+   * directly with user-supplied properties, without going through the table builder that also
+   * derives the boolean. From version 10 the mode alone is recorded.
+   */
+  @ParameterizedTest
+  @MethodSource("tableVersionsAndMetaFieldsModes")
+  void testCreatePersistsLegacyBooleanPerTableVersion(HoodieTableVersion version, MetaFieldsMode mode)
+      throws IOException {
+    StoragePath versionedMetaPath = new StoragePath(basePath,
+        "v" + version.versionCode() + "-" + mode.name() + "/" + HoodieTableMetaClient.METAFOLDER_NAME);
+    Properties props = new Properties();
+    props.setProperty(HoodieTableConfig.NAME.key(), "test-table");
+    props.setProperty(HoodieTableConfig.VERSION.key(), String.valueOf(version.versionCode()));
+    props.setProperty(HoodieTableConfig.META_FIELDS_MODE.key(), mode.name());
+    HoodieTableConfig.create(storage, versionedMetaPath, props);
+
+    HoodieTableConfig persisted = new HoodieTableConfig(storage, versionedMetaPath);
+    if (version.lesserThan(HoodieTableVersion.TEN)) {
+      assertEquals(Boolean.toString(mode.toLegacyPopulateMetaFields()),
+          persisted.getProps().getProperty(HoodieTableConfig.POPULATE_META_FIELDS.key()),
+          "create() must persist the derived boolean below v10 for unpatched readers, " + mode);
+    } else {
+      assertFalse(persisted.getProps().containsKey(HoodieTableConfig.POPULATE_META_FIELDS.key()),
+          "create() must record the mode alone from v10, " + mode);
+    }
   }
 
   @Test
@@ -384,7 +612,7 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
   @Test
   void testDefinedTableConfigs() {
     List<ConfigProperty<?>> configProperties = HoodieTableConfig.definedTableConfigs();
-    assertEquals(44, configProperties.size());
+    assertEquals(48, configProperties.size());
     configProperties.forEach(c -> {
       assertNotNull(c);
       assertFalse(c.doc().isEmpty());
@@ -395,7 +623,7 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
   void testTableMergeProperties() throws IOException {
     // for out of the box, there are no merge properties
     HoodieTableConfig config = new HoodieTableConfig(storage, metaPath);
-    assertTrue(config.getTableMergeProperties().isEmpty());
+    assertTrue(config.getTableMergeProperties(config.getPayloadClass()).isEmpty());
 
     // delete and re-create w/ merge properties
     storage.deleteFile(cfgPath);
@@ -414,7 +642,7 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
     Map<String, String> expectedProps = new HashMap<>();
     expectedProps.put("key1","value1");
     expectedProps.put("key2","value2");
-    assertEquals(expectedProps, config.getTableMergeProperties());
+    assertEquals(expectedProps, config.getTableMergeProperties(config.getPayloadClass()));
   }
 
   private static Stream<Arguments> testInferMergingConfigsForPreV9Table() {
@@ -796,4 +1024,3 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
     assertEquals("Unsupported flow for table versions less than 9", ioException.getMessage().toString());
   }
 }
-

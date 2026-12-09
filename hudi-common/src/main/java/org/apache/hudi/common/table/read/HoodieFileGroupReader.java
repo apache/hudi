@@ -20,23 +20,28 @@
 package org.apache.hudi.common.table.read;
 
 import org.apache.hudi.common.config.HoodieReaderConfig;
+import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.model.BaseFile;
-import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.PartitionPathParser;
+import org.apache.hudi.common.table.log.LogReadAheadStorage;
+import org.apache.hudi.common.table.read.buffer.BatchMatcher;
 import org.apache.hudi.common.table.read.buffer.FileGroupRecordBufferLoader;
 import org.apache.hudi.common.table.read.buffer.HoodieFileGroupRecordBuffer;
+import org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer;
+import org.apache.hudi.common.table.read.buffer.ReusableFileGroupRecordBufferLoader;
 import org.apache.hudi.common.util.ConfigUtils;
-import org.apache.hudi.common.util.Either;
 import org.apache.hudi.common.util.HoodieRecordUtils;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
@@ -44,17 +49,24 @@ import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.EmptyIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieIOException;
-import org.apache.hudi.internal.schema.InternalSchema;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 
-import java.io.Closeable;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Getter;
+
 import java.io.IOException;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -67,9 +79,14 @@ import java.util.stream.Stream;
  * @param <T> The type of engine-specific record representation, e.g.,{@code InternalRow}
  *            in Spark and {@code RowData} in Flink.
  */
-public final class HoodieFileGroupReader<T> implements Closeable {
+@AllArgsConstructor
+public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
+
+  // Rows per batch when the rows of a row-based merge are returned as batches
+  private static final int ROWS_PER_BATCH = 4096;
+
   private final HoodieReaderContext<T> readerContext;
-  private final HoodieTableMetaClient metaClient;
+  private final TableState tableState;
   private final InputSplit inputSplit;
   private final Option<String[]> partitionPathFields;
   private final List<String> orderingFieldNames;
@@ -80,46 +97,165 @@ public final class HoodieFileGroupReader<T> implements Closeable {
   // Core structure to store and process records.
   private HoodieFileGroupRecordBuffer<T> recordBuffer;
   private ClosableIterator<T> baseFileIterator;
+  // Whether the log records are returned with the record keys of deletes, which a delete block header does not carry
+  private boolean readsDeleteKeys = false;
   private final Option<UnaryOperator<T>> outputConverter;
+  @Getter
   private final HoodieReadStats readStats;
   // Callback to run custom logic on updates to the base files for the file group
   private final Option<BaseFileUpdateCallback<T>> fileGroupUpdateCallback;
   // The list of instant times read from the log blocks, this value is used by the log-compaction to allow optimized log-block scans
+  @Getter
   private List<String> validBlockInstants = Collections.emptyList();
   private BufferedRecordConverter<T> bufferedRecordConverter;
+  /**
+   * Maintains the format meta columns of the returned records, null unless the reader is given format meta columns.
+   * It relies on two properties of the reader: a returned record without an operation is a record of the base file
+   * returned unchanged, and the reader returns the merged version of a record of the base file before it reads the
+   * next record of the base file.
+   */
+  private final FormatMetaColumnHandler<T> formatMetaColumnHandler;
 
-  private HoodieFileGroupReader(HoodieReaderContext<T> readerContext, HoodieStorage storage, String tablePath,
-                                String latestCommitTime, HoodieSchema dataSchema, HoodieSchema requestedSchema,
-                                Option<InternalSchema> internalSchemaOpt, HoodieTableMetaClient hoodieTableMetaClient, TypedProperties props,
-                                ReaderParameters readerParameters, InputSplit inputSplit, Option<BaseFileUpdateCallback<T>> updateCallback,
-                                FileGroupRecordBufferLoader<T> recordBufferLoader) {
+  @Builder(setterPrefix = "with")
+  private HoodieFileGroupReader(
+      HoodieReaderContext<T> readerContext,
+      String latestCommitTime,
+      HoodieSchema dataSchema,
+      HoodieSchema requestedSchema,
+      Option<InternalSchema> internalSchemaOpt,
+      @Deprecated HoodieTableMetaClient hoodieTableMetaClient,
+      TableState tableState,
+      HoodieStorage storage,
+      TypedProperties props,
+      Option<HoodieBaseFile> baseFileOption,
+      Stream<HoodieLogFile> logFiles,
+      String partitionPath,
+      Long start,
+      Long length,
+      Iterator<? extends HoodieRecord> recordIterator,
+      Boolean shouldUseRecordPosition,
+      Boolean allowInflightInstants,
+      Boolean emitDelete,
+      Boolean sortOutput,
+      Option<BaseFileUpdateCallback<T>> fileGroupUpdateCallback,
+      FileGroupRecordBufferLoader<T> recordBufferLoader,
+      Option<FormatMetaColumnHandler<T>> formatMetaColumnHandler) {
+
+    // Validations
+    ValidationUtils.checkArgument(readerContext != null, "Reader context is required");
+    ValidationUtils.checkArgument(tableState != null || hoodieTableMetaClient != null, "Table state or meta client is required");
+    ValidationUtils.checkArgument(latestCommitTime != null, "Latest commit time is required");
+    ValidationUtils.checkArgument(dataSchema != null, "Data schema is required");
+    ValidationUtils.checkArgument(requestedSchema != null, "Requested schema is required");
+    ValidationUtils.checkArgument(props != null, "Props is required");
+    ValidationUtils.checkArgument(partitionPath != null, "Partition path is required");
+
+    // Handle defaults
+    if (internalSchemaOpt == null) {
+      internalSchemaOpt = Option.empty();
+    }
+    if (baseFileOption == null) {
+      baseFileOption = Option.empty();
+    }
+    if (start == null) {
+      start = 0L;
+    }
+    if (length == null) {
+      length = Long.MAX_VALUE;
+    }
+    if (shouldUseRecordPosition == null) {
+      shouldUseRecordPosition = false;
+    }
+    if (allowInflightInstants == null) {
+      allowInflightInstants = false;
+    }
+    if (emitDelete == null) {
+      emitDelete = false;
+    }
+    if (sortOutput == null) {
+      sortOutput = false;
+    }
+    if (fileGroupUpdateCallback == null) {
+      fileGroupUpdateCallback = Option.empty();
+    }
+    if (formatMetaColumnHandler == null) {
+      formatMetaColumnHandler = Option.empty();
+    }
+
+    if (tableState == null) {
+      tableState = TableState.fromMetaClient(hoodieTableMetaClient);
+    }
+    String tablePath = tableState.getBasePath().toString();
+
+    // Read with the readerContext's storage configuration unless the caller supplies the storage
+    if (storage == null) {
+      storage = hoodieTableMetaClient != null
+          ? hoodieTableMetaClient.getStorage().newInstance(new StoragePath(tablePath), readerContext.getStorageConfiguration())
+          : HoodieStorageUtils.getStorage(new StoragePath(tablePath), readerContext.getStorageConfiguration());
+    }
+
+    // Handle recordBufferLoader default
+    if (recordBufferLoader == null) {
+      if (recordIterator != null) {
+        recordBufferLoader = FileGroupRecordBufferLoader.createStreamingRecordsBufferLoader();
+      } else {
+        recordBufferLoader = FileGroupRecordBufferLoader.createDefault();
+      }
+    }
+
+    // Build composite objects using static helpers
+    this.readerParameters = ReaderParameters.builder()
+        .shouldUseRecordPosition(shouldUseRecordPosition)
+        .emitDeletes(emitDelete)
+        .sortOutputs(sortOutput)
+        .inflightInstantsAllowed(allowInflightInstants)
+        .formatMetaColumns(formatMetaColumnHandler.map(FormatMetaColumnHandler::getColumnNames).orElse(Collections.emptySet()))
+        .build();
+    this.inputSplit = InputSplit.builder()
+        .baseFileOption(baseFileOption)
+        .logFileStream(logFiles)
+        .recordIterator((Iterator<HoodieRecord>) recordIterator)
+        .partitionPath(partitionPath)
+        .start(start)
+        .length(length)
+        .build();
+
+    // Initialize fields
     this.readerContext = readerContext;
     this.recordBufferLoader = recordBufferLoader;
-    this.fileGroupUpdateCallback = updateCallback;
-    this.metaClient = hoodieTableMetaClient;
+    this.fileGroupUpdateCallback = fileGroupUpdateCallback;
+    this.tableState = tableState;
     this.storage = storage;
-    this.readerParameters = readerParameters;
-    this.inputSplit = inputSplit;
+
     readerContext.setHasLogFiles(this.inputSplit.hasLogFiles());
     readerContext.getRecordContext().setPartitionPath(inputSplit.getPartitionPath());
     if (readerContext.getHasLogFiles() && inputSplit.getStart() != 0) {
       throw new IllegalArgumentException("Filegroup reader is doing log file merge but not reading from the start of the base file");
     }
-    HoodieTableConfig tableConfig = hoodieTableMetaClient.getTableConfig();
-    this.props = ConfigUtils.getMergeProps(props, tableConfig);
+    HoodieTableConfig tableConfig = tableState.getTableConfig();
+    props = ConfigUtils.getMergeProps(props, tableConfig);
+    this.props = props;
     this.partitionPathFields = tableConfig.getPartitionFields();
     readerContext.initRecordMerger(props);
     readerContext.setTablePath(tablePath);
     readerContext.setLatestCommitTime(latestCommitTime);
     boolean isSkipMerge = ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true).equalsIgnoreCase(HoodieReaderConfig.REALTIME_SKIP_MERGE);
-    readerContext.setShouldMergeUseRecordPosition(readerParameters.useRecordPosition() && !isSkipMerge && readerContext.getHasLogFiles() && inputSplit.isParquetBaseFile());
+    readerContext.setShouldMergeUseRecordPosition(readerParameters.shouldUseRecordPosition() && !isSkipMerge && readerContext.getHasLogFiles() && inputSplit.isParquetBaseFile());
     readerContext.setHasBootstrapBaseFile(inputSplit.getBaseFileOption().flatMap(HoodieBaseFile::getBootstrapBaseFile).isPresent());
     readerContext.setSchemaHandler(readerContext.getRecordContext().supportsParquetRowIndex()
-        ? new ParquetRowIndexBasedSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, metaClient)
-        : new FileGroupReaderSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, metaClient));
+        ? new ParquetRowIndexBasedSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, tableState)
+        : new FileGroupReaderSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, tableState));
     this.outputConverter = readerContext.getSchemaHandler().getOutputConverter();
-    this.orderingFieldNames = HoodieRecordUtils.getOrderingFieldNames(readerContext.getMergeMode(), hoodieTableMetaClient);
+    this.orderingFieldNames = HoodieRecordUtils.getOrderingFieldNames(readerContext.getMergeMode(), tableConfig);
     this.readStats = new HoodieReadStats();
+    if (formatMetaColumnHandler.isPresent()) {
+      // The value of a format meta column of a record is resolved from its position in the base file, so the read
+      // has to return every record of the base file, in the order and with the schema of the file
+      ValidationUtils.checkArgument(inputSplit.getStart() == 0 && !readerContext.getHasBootstrapBaseFile()
+              && readerContext.getKeyFilterOpt().isEmpty() && readerContext.getSchemaHandler().getInternalSchema().isEmptySchema(),
+          "Format meta columns cannot be read from a part of a base file, from a bootstrap base file, with a key filter or with schema evolution on read");
+    }
+    this.formatMetaColumnHandler = formatMetaColumnHandler.orElse(null);
   }
 
   /**
@@ -128,15 +264,56 @@ public final class HoodieFileGroupReader<T> implements Closeable {
   private void initRecordIterators() throws IOException {
     ClosableIterator<T> iter = makeBaseFileIterator();
     if (inputSplit.hasNoRecordsToMerge()) {
-      this.baseFileIterator = new CloseableMappingIterator<>(iter, rec -> readerContext.getRecordContext().seal(rec));
+      HoodieSchema requiredSchema = readerContext.getSchemaHandler().getRequiredSchema();
+      this.baseFileIterator = new CloseableMappingIterator<>(iter,
+          rec -> readerContext.getRecordContext().seal(requiredSchema, rec));
     } else {
       this.baseFileIterator = iter;
-      Pair<HoodieFileGroupRecordBuffer<T>, List<String>> initializationResult = recordBufferLoader.getRecordBuffer(
-          readerContext, storage, inputSplit, orderingFieldNames, metaClient, props, readerParameters, readStats, fileGroupUpdateCallback);
-      recordBuffer = initializationResult.getLeft();
-      validBlockInstants = initializationResult.getRight();
+      loadRecordBuffer();
       recordBuffer.setBaseFileIterator(baseFileIterator);
     }
+  }
+
+  /**
+   * Scans the log files into the record buffer.
+   */
+  private void loadRecordBuffer() throws IOException {
+    Pair<HoodieFileGroupRecordBuffer<T>, List<String>> initializationResult;
+    TypedProperties bufferProps = props;
+    if (readsDeleteKeys && props.getBoolean(PositionBasedFileGroupRecordBuffer.SKIP_DELETE_BLOCK_CONTENT, false)) {
+      bufferProps = TypedProperties.copy(props);
+      bufferProps.setProperty(PositionBasedFileGroupRecordBuffer.SKIP_DELETE_BLOCK_CONTENT, "false");
+    }
+    LogReadAheadStorage logReadAhead = startLogReadAhead();
+    try {
+      initializationResult = recordBufferLoader.getRecordBuffer(readerContext, logReadAhead != null ? logReadAhead : storage,
+          inputSplit, orderingFieldNames, tableState, bufferProps, readerParameters, readStats, fileGroupUpdateCallback);
+    } finally {
+      // The log scan is over once the buffer is loaded
+      if (logReadAhead != null) {
+        logReadAhead.close();
+      }
+    }
+    recordBuffer = initializationResult.getLeft();
+    validBlockInstants = initializationResult.getRight();
+  }
+
+  /**
+   * Starts reading the log files ahead of the log scan when {@link HoodieReaderConfig#LOG_READ_AHEAD_BYTES} is positive,
+   * or returns null. Reads that only look up some keys (metadata table lookups, key filters) and reads that do not merge
+   * read the logs in line, since they would not use most of what is read ahead.
+   */
+  private LogReadAheadStorage startLogReadAhead() {
+    long windowBytes = props.getLong(HoodieReaderConfig.LOG_READ_AHEAD_BYTES.key(), HoodieReaderConfig.LOG_READ_AHEAD_BYTES.defaultValue());
+    boolean skipMerge = ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true)
+        .equalsIgnoreCase(HoodieReaderConfig.REALTIME_SKIP_MERGE);
+    // A split built from a record iterator, as for compaction, has no log files to read
+    if (windowBytes <= 0 || inputSplit.hasRecordIterator() || !inputSplit.hasLogFiles() || storage instanceof LogReadAheadStorage
+        || skipMerge || readerContext.getKeyFilterOpt().isPresent() || HoodieTableMetadata.isMetadataTable(tableState.getBasePath())) {
+      return null;
+    }
+    long executorLimitBytes = props.getLong(HoodieReaderConfig.LOG_READ_AHEAD_EXECUTOR_BYTES.key(), Long.MAX_VALUE);
+    return LogReadAheadStorage.create(storage, inputSplit.getLogFiles(), windowBytes, executorLimitBytes);
   }
 
   private ClosableIterator<T> makeBaseFileIterator() throws IOException {
@@ -164,9 +341,13 @@ public final class HoodieFileGroupReader<T> implements Closeable {
           readerContext.getSchemaHandler().getTableSchema(),
           readerContext.getSchemaHandler().getRequiredSchema(), storage);
     }
+    // Resolved before any filter applies, as the values are resolved from the position of a record in the base file,
+    // which needs every record of the file: the read must not push predicates down or skip row groups
+    ClosableIterator<T> baseFileRecords = formatMetaColumnHandler == null ? recordIterator
+        : formatMetaColumnHandler.resolveBaseFileRecords(recordIterator, readerContext.getSchemaHandler().getRequiredSchema());
     return readerContext.getInstantRange().isPresent()
-        ? readerContext.applyInstantRangeFilter(recordIterator)
-        : recordIterator;
+        ? readerContext.applyInstantRangeFilter(baseFileRecords)
+        : baseFileRecords;
   }
 
   private ClosableIterator<T> makeBootstrapBaseFileIterator(HoodieBaseFile baseFile) throws IOException {
@@ -197,7 +378,7 @@ public final class HoodieFileGroupReader<T> implements Closeable {
         for (int i = 0; i < partitionFields.length; i++) {
           String field = partitionFields[i];
           if (dataSchema.getField(field).isPresent()) {
-            filterFieldsAndValues.add(Pair.of(field, readerContext.getRecordContext().convertPartitionValueToEngineType((Comparable) partitionValues[i])));
+            filterFieldsAndValues.add(Pair.of(field, readerContext.getRecordContext().convertValueToEngineType((Comparable) partitionValues[i])));
           }
         }
         return filterFieldsAndValues;
@@ -249,25 +430,17 @@ public final class HoodieFileGroupReader<T> implements Closeable {
   }
 
   /**
-   * @return statistics of reading a file group.
-   */
-  public HoodieReadStats getStats() {
-    return readStats;
-  }
-
-  /**
    * @return The next record after calling {@link #hasNext}.
    */
   BufferedRecord<T> next() {
     BufferedRecord<T> nextVal = recordBuffer == null ? bufferedRecordConverter.convert(baseFileIterator.next()) : recordBuffer.next();
+    if (formatMetaColumnHandler != null) {
+      formatMetaColumnHandler.setValuesOnWriteIfChanged(nextVal);
+    }
     if (outputConverter.isPresent()) {
       return nextVal.project(outputConverter.get());
     }
     return nextVal;
-  }
-
-  public List<String> getValidBlockInstants() {
-    return validBlockInstants;
   }
 
   /**
@@ -302,6 +475,207 @@ public final class HoodieFileGroupReader<T> implements Closeable {
   }
 
   /**
+   * Reads the file group as engine batches of the requested schema through the reader context's {@link BatchSupport}.
+   *
+   * <p>Under commit-time or event-time ordering with the built-in merging, the log records are loaded first and then
+   * merged into the vectorized base file batches: a base row without a log record stays in its batch, matched by its
+   * position in the file when the log blocks carry record positions and by its record key otherwise. Every other
+   * merge, and a slice whose log records cannot be matched that way, is merged row by row and returned as batches.
+   */
+  @SuppressWarnings("unchecked")
+  public <B> ClosableIterator<B> getClosableBatchIterator() throws IOException {
+    BatchSupport<T, B> batchSupport = (BatchSupport<T, B>) readerContext.getBatchSupport()
+        .orElseThrow(() -> new IllegalStateException("The reader context does not read columnar batches"));
+    readerContext.setIteratorMode(IteratorMode.ENGINE_RECORD);
+    if (!canMergeBatches()) {
+      return rowsAsBatches(batchSupport, getClosableIterator());
+    }
+    HoodieSchema requestedSchema = readerContext.getSchemaHandler().getRequestedSchema();
+    RecordMergeMode mergeMode = readerContext.getMergeMode();
+    Option<HoodieBaseFile> baseFile = inputSplit.getBaseFileOption();
+    if (inputSplit.hasNoRecordsToMerge()) {
+      ClosableIterator<B> batches = baseFile.isPresent()
+          ? batchSupport.readBaseFile(baseFile.get(), requestedSchema, true) : new EmptyIterator<>();
+      return new BatchMergeIterator<>(selectAll(batchSupport, batches, requestedSchema.getFields().size()), this);
+    }
+
+    // With record positions, the base file read does not depend on the log records, so it starts during the log scan
+    HoodieSchema earlySchema = null;
+    CompletableFuture<ClosableIterator<B>> earlyBase = null;
+    if (baseFile.isPresent() && readerContext.getShouldMergeUseRecordPosition() && batchSupport.supportsConcurrentOpen()) {
+      earlySchema = baseReadSchema(requestedSchema, PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME, mergeMode);
+      HoodieSchema schema = earlySchema;
+      earlyBase = BaseBatchOpener.open(() -> batchSupport.readBaseFile(baseFile.get(), schema, mergeMode == RecordMergeMode.COMMIT_TIME_ORDERING));
+    }
+    ClosableIterator<B> baseBatches = null;
+    try {
+      loadRecordBuffer();
+      int maxLogRecords = props.getInteger(HoodieReaderConfig.VECTORIZED_MOR_READ_MAX_LOG_RECORDS.key(),
+          HoodieReaderConfig.VECTORIZED_MOR_READ_MAX_LOG_RECORDS.defaultValue());
+      Option<BatchMatcher<T>> matcher = recordBuffer.size() > maxLogRecords ? Option.empty() : recordBuffer.batchMatcher(batchSupport);
+      if (!matcher.isPresent()) {
+        BaseBatchOpener.discard(earlyBase);
+        earlyBase = null;
+        this.baseFileIterator = makeBaseFileIterator();
+        recordBuffer.setBaseFileIterator(baseFileIterator);
+        return rowsAsBatches(batchSupport,
+            new CloseableMappingIterator<>(new HoodieFileGroupReaderIterator<>(this), BufferedRecord::getRecord));
+      }
+      // The matcher holds the log records from here on
+      recordBuffer.close();
+      recordBuffer = null;
+
+      HoodieSchema baseReadSchema = baseReadSchema(requestedSchema, matcher.get().columnName(), mergeMode);
+      if (earlyBase != null) {
+        if (baseReadSchema.equals(earlySchema)) {
+          baseBatches = BaseBatchOpener.await(earlyBase);
+        } else {
+          BaseBatchOpener.discard(earlyBase);
+        }
+        earlyBase = null;
+      }
+      if (baseBatches == null) {
+        baseBatches = baseFile.isPresent()
+            ? batchSupport.readBaseFile(baseFile.get(), baseReadSchema, mergeMode == RecordMergeMode.COMMIT_TIME_ORDERING)
+            : new EmptyIterator<>();
+      }
+      HoodieSchema logSchema = readerContext.getSchemaHandler().getRequiredSchema();
+      BufferedRecordMerger<T> merger = BufferedRecordMergerFactory.create(readerContext, mergeMode, false,
+          readerContext.getRecordMerger(), logSchema, readerContext.getPayloadClasses(props), props, Option.empty());
+      return new BatchMergeIterator<>(new BatchFileGroupMerger<>(batchSupport, baseBatches, matcher.get(), merger, mergeMode,
+          readerContext.getRecordContext(), baseReadSchema, logSchema, requestedSchema, orderingFieldNames, readStats), this);
+    } catch (IOException | RuntimeException e) {
+      // Nothing returned owns the base file or the record buffer yet
+      BaseBatchOpener.discard(earlyBase);
+      if (baseBatches != null) {
+        baseBatches.close();
+      }
+      close();
+      throw e;
+    }
+  }
+
+  /**
+   * Whether the log records of this file group can be merged into base file batches: a snapshot read of a Parquet base
+   * file, or no base file, under commit-time or event-time ordering with the built-in merging.
+   */
+  private boolean canMergeBatches() {
+    if (!props.getBoolean(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key(), HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.defaultValue())) {
+      return false;
+    }
+    boolean skipMerge = ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true)
+        .equalsIgnoreCase(HoodieReaderConfig.REALTIME_SKIP_MERGE);
+    Option<HoodieBaseFile> baseFile = inputSplit.getBaseFileOption();
+    return !skipMerge
+        && (!baseFile.isPresent() || (inputSplit.isParquetBaseFile() && !baseFile.get().getBootstrapBaseFile().isPresent()))
+        && !readerContext.getInstantRange().isPresent()
+        && !readerParameters.isEmitDeletes()
+        && !readerParameters.isSortOutputs()
+        && !fileGroupUpdateCallback.isPresent()
+        // Key-based matching reads the stored record key; nested ordering fields are not columns of a base batch
+        && tableState.getTableConfig().populateMetaFields()
+        && orderingFieldNames.stream().noneMatch(name -> name.contains("."))
+        && !BufferedRecordMergerFactory.needsFullRowMerge(readerContext.getMergeMode(),
+            Option.ofNullable(tableState.getTableConfig().getPayloadClass()), tableState.getTableConfig().getPartialUpdateMode());
+  }
+
+  /**
+   * The base file read of a merge: the requested columns, then the column the log records are matched by and, under
+   * event-time ordering, the ordering fields the requested schema lacks.
+   */
+  private HoodieSchema baseReadSchema(HoodieSchema requestedSchema, String matchColumn, RecordMergeMode mergeMode) {
+    List<String> extraFields = new ArrayList<>();
+    extraFields.add(matchColumn);
+    if (mergeMode == RecordMergeMode.EVENT_TIME_ORDERING) {
+      extraFields.addAll(orderingFieldNames);
+    }
+    HoodieSchema requiredSchema = readerContext.getSchemaHandler().getRequiredSchema();
+    List<HoodieSchemaField> fields = new ArrayList<>();
+    for (HoodieSchemaField field : requestedSchema.getFields()) {
+      fields.add(field);
+    }
+    for (String name : extraFields) {
+      if (!requestedSchema.getField(name).isPresent() && fields.stream().noneMatch(f -> f.name().equals(name))) {
+        fields.add(requiredSchema.getField(name)
+            .orElseThrow(() -> new IllegalStateException("Field " + name + " is not in the required schema of the merge")));
+      }
+    }
+    return readerContext.getSchemaHandler().createSchemaFromFields(fields);
+  }
+
+  private static <T, B> ClosableIterator<B> selectAll(BatchSupport<T, B> batchSupport, ClosableIterator<B> batches,
+                                                      int numColumns) {
+    return new CloseableMappingIterator<>(batches,
+        batch -> batchSupport.select(batch, numColumns, numColumns, null, batchSupport.numRows(batch)));
+  }
+
+  /**
+   * Returns the rows of a row-based read as engine batches, copying each row since the read may reuse it.
+   */
+  private <B> ClosableIterator<B> rowsAsBatches(BatchSupport<T, B> batchSupport, ClosableIterator<T> rows) {
+    HoodieSchema rowSchema = readerContext.getSchemaHandler().getRequestedSchema();
+    return new ClosableIterator<B>() {
+      @Override
+      public boolean hasNext() {
+        return rows.hasNext();
+      }
+
+      @Override
+      public B next() {
+        if (!rows.hasNext()) {
+          throw new NoSuchElementException();
+        }
+        List<T> batch = new ArrayList<>();
+        while (rows.hasNext() && batch.size() < ROWS_PER_BATCH) {
+          batch.add(readerContext.getRecordContext().seal(rowSchema, rows.next()));
+        }
+        return batchSupport.toBatch(batch);
+      }
+
+      @Override
+      public void close() {
+        rows.close();
+      }
+    };
+  }
+
+  /**
+   * Batches from a merge that also close this reader, which holds the record buffer.
+   */
+  private static final class BatchMergeIterator<B> implements ClosableIterator<B> {
+    private final ClosableIterator<B> batches;
+    private final HoodieFileGroupReader<?> reader;
+
+    private BatchMergeIterator(ClosableIterator<B> batches, HoodieFileGroupReader<?> reader) {
+      this.batches = batches;
+      this.reader = reader;
+    }
+
+    @Override
+    public boolean hasNext() {
+      return batches.hasNext();
+    }
+
+    @Override
+    public B next() {
+      return batches.next();
+    }
+
+    @Override
+    public void close() {
+      try {
+        batches.close();
+      } finally {
+        try {
+          reader.close();
+        } catch (IOException e) {
+          throw new HoodieIOException("Failed to close the reader", e);
+        }
+      }
+    }
+  }
+
+  /**
    * @return An iterator over the records that wraps the engine-specific record in a HoodieRecord.
    */
   public ClosableIterator<HoodieRecord<T>> getClosableHoodieRecordIterator() throws IOException {
@@ -317,8 +691,31 @@ public final class HoodieFileGroupReader<T> implements Closeable {
   }
 
   public ClosableIterator<BufferedRecord<T>> getLogRecordsOnly() throws IOException {
+    readsDeleteKeys = true;
     initRecordIterators();
     return recordBuffer.getLogRecordIterator();
+  }
+
+  /**
+   * Reads the log files without opening the base file and returns the buffered log records, for engines that merge
+   * them into base file rows themselves. The records are keyed by base file row position when
+   * {@link HoodieReaderContext#getShouldMergeUseRecordPosition()} is true after this call, and by record key
+   * otherwise.
+   * The map is valid until this reader is closed, and this reader is not iterated after this call.
+   * A reader built with {@link FileGroupRecordBufferLoader#createReusable} is rejected.
+   */
+  public Map<Serializable, BufferedRecord<T>> getLogRecordsByPositionOrKey() throws IOException {
+    ValidationUtils.checkState(recordBuffer == null && baseFileIterator == null, "The log records of this reader are already read");
+    ValidationUtils.checkArgument(!readerParameters.isSortOutputs(), "Log records are not returned for sorted output");
+    // the reusable loader shares one map of log records across readers, and its buffers do not expose that map
+    ValidationUtils.checkArgument(!(recordBufferLoader instanceof ReusableFileGroupRecordBufferLoader),
+        "Log records are not returned for a reader that reuses the log records of another reader");
+    ValidationUtils.checkArgument(!ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true)
+        .equalsIgnoreCase(HoodieReaderConfig.REALTIME_SKIP_MERGE), "Log records are not returned when merging is skipped");
+    loadRecordBuffer();
+    ValidationUtils.checkState(recordBuffer.getBufferType() != HoodieFileGroupRecordBuffer.BufferType.UNMERGED,
+        "Log records are not returned when merging is skipped");
+    return recordBuffer.getLogRecords();
   }
 
   public static class HoodieFileGroupReaderIterator<T> implements ClosableIterator<BufferedRecord<T>> {
@@ -355,175 +752,4 @@ public final class HoodieFileGroupReader<T> implements Closeable {
       }
     }
   }
-
-  public static <T> Builder<T> newBuilder() {
-    return new Builder<>();
-  }
-
-  public static class Builder<T> {
-    private HoodieReaderContext<T> readerContext;
-    private HoodieStorage storage;
-    private String tablePath;
-    private String latestCommitTime;
-    private HoodieSchema dataSchema;
-    private HoodieSchema requestedSchema;
-    private Option<InternalSchema> internalSchemaOpt = Option.empty();
-    private HoodieTableMetaClient hoodieTableMetaClient;
-    private TypedProperties props;
-    private Option<HoodieBaseFile> baseFileOption;
-    private Stream<HoodieLogFile> logFiles;
-    private String partitionPath;
-    private long start = 0;
-    private long length = Long.MAX_VALUE;
-    private Iterator<HoodieRecord> recordIterator;
-    private boolean shouldUseRecordPosition = false;
-    private boolean allowInflightInstants = false;
-    private boolean emitDelete;
-    private boolean sortOutput = false;
-    private Option<BaseFileUpdateCallback<T>> fileGroupUpdateCallback = Option.empty();
-    private FileGroupRecordBufferLoader<T> recordBufferLoader;
-
-    public Builder<T> withReaderContext(HoodieReaderContext<T> readerContext) {
-      this.readerContext = readerContext;
-      return this;
-    }
-
-    public Builder<T> withLatestCommitTime(String latestCommitTime) {
-      this.latestCommitTime = latestCommitTime;
-      return this;
-    }
-
-    public Builder<T> withFileSlice(FileSlice fileSlice) {
-      this.baseFileOption = fileSlice.getBaseFile();
-      this.logFiles = fileSlice.getLogFiles();
-      this.partitionPath = fileSlice.getPartitionPath();
-      return this;
-    }
-
-    public Builder<T> withBaseFileOption(Option<HoodieBaseFile> baseFileOption) {
-      this.baseFileOption = baseFileOption;
-      return this;
-    }
-
-    public Builder<T> withLogFiles(Stream<HoodieLogFile> logFiles) {
-      this.logFiles = logFiles;
-      return this;
-    }
-
-    public Builder<T> withRecordIterator(Iterator<? extends HoodieRecord> recordIterator) {
-      this.recordIterator = (Iterator<HoodieRecord>) recordIterator;
-      this.recordBufferLoader = FileGroupRecordBufferLoader.createStreamingRecordsBufferLoader();
-      return this;
-    }
-
-    public Builder<T> withPartitionPath(String partitionPath) {
-      this.partitionPath = partitionPath;
-      return this;
-    }
-
-    public Builder<T> withDataSchema(HoodieSchema dataSchema) {
-      this.dataSchema = dataSchema;
-      return this;
-    }
-
-    public Builder<T> withRequestedSchema(HoodieSchema requestedSchema) {
-      this.requestedSchema = requestedSchema;
-      return this;
-    }
-
-    public Builder<T> withInternalSchema(Option<InternalSchema> internalSchemaOpt) {
-      this.internalSchemaOpt = internalSchemaOpt;
-      return this;
-    }
-
-    public Builder<T> withHoodieTableMetaClient(HoodieTableMetaClient hoodieTableMetaClient) {
-      this.hoodieTableMetaClient = hoodieTableMetaClient;
-      this.tablePath = hoodieTableMetaClient.getBasePath().toString();
-      return this;
-    }
-
-    public Builder<T> withProps(TypedProperties props) {
-      this.props = props;
-      return this;
-    }
-
-    public Builder<T> withStart(long start) {
-      this.start = start;
-      return this;
-    }
-
-    public Builder<T> withLength(long length) {
-      this.length = length;
-      return this;
-    }
-
-    public Builder<T> withShouldUseRecordPosition(boolean shouldUseRecordPosition) {
-      this.shouldUseRecordPosition = shouldUseRecordPosition;
-      return this;
-    }
-
-    public Builder<T> withAllowInflightInstants(boolean allowInflightInstants) {
-      this.allowInflightInstants = allowInflightInstants;
-      return this;
-    }
-
-    public Builder<T> withEmitDelete(boolean emitDelete) {
-      this.emitDelete = emitDelete;
-      return this;
-    }
-
-    public Builder<T> withFileGroupUpdateCallback(Option<BaseFileUpdateCallback<T>> fileGroupUpdateCallback) {
-      this.fileGroupUpdateCallback = fileGroupUpdateCallback;
-      return this;
-    }
-
-    /**
-     * If true, the output of the merge will be sorted instead of appending log records to end of the iterator if they do not have matching keys in the base file.
-     * This assumes that the base file is already sorted by key.
-     * @param sortOutput whether to sort the output iterator
-     * @return this builder instance
-     */
-    public Builder<T> withSortOutput(boolean sortOutput) {
-      this.sortOutput = sortOutput;
-      return this;
-    }
-
-    public Builder<T> withRecordBufferLoader(FileGroupRecordBufferLoader<T> recordBufferLoader) {
-      this.recordBufferLoader = recordBufferLoader;
-      return this;
-    }
-
-    public HoodieFileGroupReader<T> build() {
-      ValidationUtils.checkArgument(readerContext != null, "Reader context is required");
-      ValidationUtils.checkArgument(hoodieTableMetaClient != null, "Hoodie table meta client is required");
-      ValidationUtils.checkArgument(tablePath != null, "Table path is required");
-      // set the storage with the readerContext's storage configuration
-      this.storage = hoodieTableMetaClient.getStorage().newInstance(new StoragePath(tablePath), readerContext.getStorageConfiguration());
-
-      ValidationUtils.checkArgument(storage != null, "Storage is required");
-      ValidationUtils.checkArgument(latestCommitTime != null, "Latest commit time is required");
-      ValidationUtils.checkArgument(dataSchema != null, "Data schema is required");
-      ValidationUtils.checkArgument(requestedSchema != null, "Requested schema is required");
-      ValidationUtils.checkArgument(props != null, "Props is required");
-      ValidationUtils.checkArgument(baseFileOption != null, "Base file option is required");
-      ValidationUtils.checkArgument(partitionPath != null, "Partition path is required");
-
-      if (recordBufferLoader == null) {
-        recordBufferLoader = FileGroupRecordBufferLoader.createDefault();
-      }
-
-      ReaderParameters readerParameters = ReaderParameters.builder()
-          .shouldUseRecordPosition(shouldUseRecordPosition)
-          .emitDeletes(emitDelete)
-          .sortOutputs(sortOutput)
-          .allowInflightInstants(allowInflightInstants)
-          .build();
-      InputSplit inputSplit = new InputSplit(baseFileOption, recordIterator != null ? Either.right(recordIterator) : Either.left(logFiles == null ? Stream.empty() : logFiles),
-          partitionPath, start, length);
-      return new HoodieFileGroupReader<>(
-          readerContext, storage, tablePath, latestCommitTime, dataSchema, requestedSchema, internalSchemaOpt, hoodieTableMetaClient,
-          props, readerParameters, inputSplit, fileGroupUpdateCallback, recordBufferLoader);
-    }
-  }
-
 }

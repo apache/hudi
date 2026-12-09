@@ -28,6 +28,7 @@ import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
+import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinition;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
@@ -45,7 +46,9 @@ import java.util.stream.Stream;
 
 import static org.apache.hudi.source.ExpressionEvaluators.fromExpression;
 import static org.apache.hudi.source.prune.ColumnStatsProbe.convertColumnStats;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -364,14 +367,43 @@ public class TestExpressionEvaluators {
     Map<String, ColumnStats> stats6 = convertColumnStats(indexRow6, queryFields(2));
     assertFalse(in.eval(stats6), "12 <> null");
 
+    in.bindVals(12, null);
+    assertTrue(in.eval(stats1), "A NULL candidate must not hide a matching value");
+    assertFalse(in.eval(stats5), "A NULL candidate does not match non-null values");
+    assertFalse(in.eval(stats6), "NULL column values do not match");
+
     in.bindVals((Object) null);
-    assertFalse(in.eval(stats1), "It is not possible to test for NULL values with 'in' operator");
+    assertFalse(in.eval(stats1), "An all-NULL list cannot match");
+
+    Object[] largeList = new Object[201];
+    in.bindVals(largeList);
+    assertFalse(in.eval(stats1), "Even a large all-NULL list cannot match");
+    largeList[0] = 12;
+    assertTrue(in.eval(stats1), "A large list with a non-null value is retained");
+  }
+
+  @Test
+  void testInExpressionWithNull() {
+    FieldReferenceExpression ref = new FieldReferenceExpression("f_int", DataTypes.INT(), 2, 2);
+    ValueLiteralExpression twelve = new ValueLiteralExpression(12);
+    for (DataType nullType : Arrays.asList(DataTypes.INT(), DataTypes.NULL())) {
+      ValueLiteralExpression nullLiteral = new ValueLiteralExpression(null, nullType);
+      CallExpression expression = CallExpression.permanent(
+          BuiltInFunctionDefinitions.IN, Arrays.asList(ref, nullLiteral, twelve), DataTypes.BOOLEAN());
+      ExpressionEvaluators.Evaluator evaluator = fromExpression(expression);
+
+      assertTrue(evaluator.eval(convertColumnStats(intIndexRow(11, 13), queryFields(2))));
+      assertFalse(evaluator.eval(convertColumnStats(intIndexRow(13, 14), queryFields(2))));
+      assertFalse(evaluator.eval(convertColumnStats(intIndexRow(null, null), queryFields(2))));
+      CallExpression allNull = CallExpression.permanent(
+          BuiltInFunctionDefinitions.IN, Arrays.asList(ref, nullLiteral), DataTypes.BOOLEAN());
+      assertFalse(fromExpression(allNull).eval(convertColumnStats(intIndexRow(11, 13), queryFields(2))));
+    }
   }
 
   @Test
   void testAlwaysFalse() {
     FieldReferenceExpression ref = new FieldReferenceExpression("f_int", DataTypes.INT(), 2, 2);
-    ValueLiteralExpression nullLiteral = new ValueLiteralExpression(null, DataTypes.INT());
     RowData indexRow = intIndexRow(11, 13);
     Map<String, ColumnStats> stats = convertColumnStats(indexRow, queryFields(2));
     BuiltInFunctionDefinition[] funDefs = new BuiltInFunctionDefinition[] {
@@ -382,15 +414,63 @@ public class TestExpressionEvaluators {
         BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL,
         BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL,
         BuiltInFunctionDefinitions.IN};
-    for (BuiltInFunctionDefinition funDef : funDefs) {
-      CallExpression expr =
-          CallExpression.permanent(
-              funDef,
-              Arrays.asList(ref, nullLiteral),
-              DataTypes.BOOLEAN());
-      // always return false if the literal value is null
-      assertFalse(fromExpression(expr).eval(stats));
+    for (DataType nullType : Arrays.asList(DataTypes.INT(), DataTypes.NULL())) {
+      ValueLiteralExpression nullLiteral = new ValueLiteralExpression(null, nullType);
+      for (BuiltInFunctionDefinition funDef : funDefs) {
+        CallExpression expr = CallExpression.permanent(
+            funDef, Arrays.asList(ref, nullLiteral), DataTypes.BOOLEAN());
+        assertFalse(fromExpression(expr).eval(stats));
+      }
     }
+  }
+
+  @Test
+  void testFromExpressionBuildsCompositeEvaluators() {
+    FieldReferenceExpression ref = new FieldReferenceExpression("f_int", DataTypes.INT(), 2, 2);
+    ValueLiteralExpression twelve = new ValueLiteralExpression(12);
+    ValueLiteralExpression thirteen = new ValueLiteralExpression(13);
+    CallExpression equals = call(BuiltInFunctionDefinitions.EQUALS, ref, twelve);
+    CallExpression greaterThan = call(BuiltInFunctionDefinitions.GREATER_THAN, ref, thirteen);
+    Map<String, ColumnStats> stats = convertColumnStats(intIndexRow(12, 12, 0L), queryFields(2));
+
+    ExpressionEvaluators.Evaluator not = fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.NOT, List.of(equals), DataTypes.BOOLEAN()));
+    ExpressionEvaluators.Evaluator and = fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.AND, Arrays.asList(equals, greaterThan), DataTypes.BOOLEAN()));
+    ExpressionEvaluators.Evaluator or = fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.OR, Arrays.asList(equals, greaterThan), DataTypes.BOOLEAN()));
+
+    assertFalse(not.eval(stats));
+    assertFalse(and.eval(stats));
+    assertTrue(or.eval(stats));
+    assertEquals(2, ((ExpressionEvaluators.Or) or).getEvaluators().length);
+    assertEquals(2, fromExpression(Arrays.<ResolvedExpression>asList(equals, greaterThan)).size());
+  }
+
+  @Test
+  void testFromExpressionHandlesUnaryInAndReversedComparison() {
+    FieldReferenceExpression ref = new FieldReferenceExpression("f_int", DataTypes.INT(), 2, 2);
+    ValueLiteralExpression eleven = new ValueLiteralExpression(11);
+    ValueLiteralExpression twelve = new ValueLiteralExpression(12);
+    Map<String, ColumnStats> stats = convertColumnStats(intIndexRow(12, 13), queryFields(2));
+
+    assertInstanceOf(ExpressionEvaluators.IsNull.class, fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.IS_NULL, List.of(ref), DataTypes.BOOLEAN())));
+    assertInstanceOf(ExpressionEvaluators.IsNotNull.class, fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.IS_NOT_NULL, List.of(ref), DataTypes.BOOLEAN())));
+
+    ExpressionEvaluators.Evaluator in = fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.IN, Arrays.asList(ref, eleven, twelve), DataTypes.BOOLEAN()));
+    assertTrue(in.eval(stats));
+
+    assertInstanceOf(ExpressionEvaluators.GreaterThan.class, fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.LESS_THAN, Arrays.asList(eleven, ref), DataTypes.BOOLEAN())));
+    assertInstanceOf(ExpressionEvaluators.LessThan.class, fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.GREATER_THAN, Arrays.asList(eleven, ref), DataTypes.BOOLEAN())));
+    assertInstanceOf(ExpressionEvaluators.GreaterThanOrEqual.class, fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, Arrays.asList(eleven, ref), DataTypes.BOOLEAN())));
+    assertInstanceOf(ExpressionEvaluators.LessThanOrEqual.class, fromExpression(CallExpression.permanent(
+        BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL, Arrays.asList(eleven, ref), DataTypes.BOOLEAN())));
   }
 
   @ParameterizedTest
@@ -408,6 +488,11 @@ public class TestExpressionEvaluators {
 
   public static Stream<Object> twelveObjects() {
     return Stream.of((byte) 12, (short) 12, 12, 12L, new BigDecimal(12), 12f, 12d);
+  }
+
+  private static CallExpression call(
+      BuiltInFunctionDefinition definition, ResolvedExpression left, ResolvedExpression right) {
+    return CallExpression.permanent(definition, Arrays.asList(left, right), DataTypes.BOOLEAN());
   }
 
   private static RowData intIndexRow(Integer minVal, Integer maxVal) {

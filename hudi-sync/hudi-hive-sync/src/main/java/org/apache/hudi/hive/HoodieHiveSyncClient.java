@@ -18,7 +18,6 @@
 
 package org.apache.hudi.hive;
 
-import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hudi.HoodieVersion;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.schema.HoodieSchema;
@@ -38,6 +37,8 @@ import org.apache.hudi.hive.ddl.HiveQueryDDLExecutor;
 import org.apache.hudi.hive.ddl.HiveSyncMode;
 import org.apache.hudi.hive.ddl.JDBCBasedMetadataOperator;
 import org.apache.hudi.hive.ddl.JDBCExecutor;
+import org.apache.hudi.hive.util.HiveDriverPool;
+import org.apache.hudi.hive.util.HiveMetaStoreClientPool;
 import org.apache.hudi.hive.util.IMetaStoreClientUtil;
 import org.apache.hudi.hive.util.PartitionFilterGenerator;
 import org.apache.hudi.sync.common.HoodieSyncClient;
@@ -45,6 +46,7 @@ import org.apache.hudi.sync.common.model.FieldSchema;
 import org.apache.hudi.sync.common.model.Partition;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
@@ -66,6 +68,8 @@ import static org.apache.hudi.hadoop.utils.HoodieHiveUtils.GLOBALLY_CONSISTENT_R
 import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.getInputFormatClassName;
 import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.getOutputFormatClassName;
 import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.getSerDeClassName;
+import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_BATCHING_ENABLED;
+import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_BATCHING_THREADS;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_MODE;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_USE_SPARK_CATALOG;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_USE_JDBC;
@@ -86,6 +90,15 @@ public class HoodieHiveSyncClient extends HoodieSyncClient {
   private final Map<String, Table> initialTableByName = new HashMap<>();
   DDLExecutor ddlExecutor;
   private IMetaStoreClient client;
+  // Present only when HIVE_SYNC_BATCHING_ENABLED and sync mode is HIVEQL. Owned by
+  // this class; closed in close() before Hive.closeCurrent(). HiveQueryDDLExecutor
+  // uses it only for DROP (Hive Thrift, not Hive Driver) — see HiveMetaStoreClientPool
+  // javadoc.
+  private Option<HiveMetaStoreClientPool> partitionClientPool = Option.empty();
+  // Present only when HIVE_SYNC_BATCHING_ENABLED and sync mode is HIVEQL (explicit
+  // or legacy default). Owned by HiveQueryDDLExecutor; this field is kept for
+  // reference only — close() is delegated through ddlExecutor.close().
+  private Option<HiveDriverPool> partitionDriverPool = Option.empty();
 
   /**
    * JDBC-based metadata operator, lazily initialized on first Thrift
@@ -124,7 +137,7 @@ public class HoodieHiveSyncClient extends HoodieSyncClient {
             ddlExecutor = new HMSDDLExecutor(config, this.client);
             break;
           case HIVEQL:
-            ddlExecutor = new HiveQueryDDLExecutor(config, this.client);
+            ddlExecutor = buildHiveQueryDDLExecutor();
             break;
           case JDBC:
             JDBCExecutor jdbcExecutor = new JDBCExecutor(config);
@@ -142,12 +155,53 @@ public class HoodieHiveSyncClient extends HoodieSyncClient {
           jdbcMetadataOperator = new JDBCBasedMetadataOperator(
               jdbcExecutor.getConnection(), databaseName);
         } else {
-          ddlExecutor = new HiveQueryDDLExecutor(config, this.client);
+          ddlExecutor = buildHiveQueryDDLExecutor();
         }
       }
     } catch (Exception e) {
+      // Construction failed, so no caller can close these resources. This also covers
+      // failures before HiveQueryDDLExecutor enters its own constructor try block.
+      closePartitionPoolsQuietly();
+      closeClient();
       throw new HoodieHiveSyncException("Failed to create HiveMetaStoreClient", e);
     }
+  }
+
+  /**
+   * Closes {@link #client} directly, since Hive no longer closes it once it is out of the cache.
+   * This also releases a client that RetryingMetaStoreClient rebuilt after a transient TException.
+   * Hive.closeCurrent() then closes whatever instance is left in the cache.
+   */
+  private void closeClient() {
+    if (client == null) {
+      return;
+    }
+    try {
+      client.close();
+    } catch (Exception e) {
+      log.warn("Failed to close IMetaStoreClient directly; Hive.closeCurrent() will run anyway", e);
+    }
+    Hive.closeCurrent();
+    client = null;
+  }
+
+  private void closePartitionPoolsQuietly() {
+    partitionDriverPool.ifPresent(pool -> {
+      try {
+        pool.close();
+      } catch (Exception e) {
+        log.warn("Error closing HiveDriverPool during failed sync client construction", e);
+      }
+    });
+    partitionDriverPool = Option.empty();
+    partitionClientPool.ifPresent(pool -> {
+      try {
+        pool.close();
+      } catch (Exception e) {
+        log.warn("Error closing IMetaStoreClient pool during failed sync client construction", e);
+      }
+    });
+    partitionClientPool = Option.empty();
   }
 
   /**
@@ -199,6 +253,37 @@ public class HoodieHiveSyncClient extends HoodieSyncClient {
     } catch (Exception e) {
       throw new HoodieHiveSyncException("Failed to create HiveMetaStoreClient", e);
     }
+  }
+
+  private Option<HiveMetaStoreClientPool> maybeBuildPartitionClientPool(HiveSyncConfig config) {
+    if (!config.getBooleanOrDefault(HIVE_SYNC_BATCHING_ENABLED)) {
+      return Option.empty();
+    }
+    if (config.getBooleanOrDefault(HIVE_SYNC_USE_SPARK_CATALOG)) {
+      // The Spark catalog client is constructed via reflection against a Spark-side
+      // class and isn't compatible with the direct RetryingMetaStoreClient pool path.
+      // Fall back to single-client sequential behavior rather than failing the sync.
+      log.warn("{}=true is not supported with {}=true; falling back to sequential partition drop.",
+          HIVE_SYNC_BATCHING_ENABLED.key(), HIVE_SYNC_USE_SPARK_CATALOG.key());
+      return Option.empty();
+    }
+    int size = config.getIntOrDefault(HIVE_SYNC_BATCHING_THREADS);
+    return Option.of(new HiveMetaStoreClientPool(config, size));
+  }
+
+  private Option<HiveDriverPool> maybeBuildHiveDriverPool(HiveSyncConfig config) {
+    if (!config.getBooleanOrDefault(HIVE_SYNC_BATCHING_ENABLED)) {
+      return Option.empty();
+    }
+    int size = config.getIntOrDefault(HIVE_SYNC_BATCHING_THREADS);
+    return Option.of(new HiveDriverPool(config, size));
+  }
+
+  private HiveQueryDDLExecutor buildHiveQueryDDLExecutor() {
+    partitionDriverPool = maybeBuildHiveDriverPool(config);
+    partitionClientPool = maybeBuildPartitionClientPool(config);
+    return new HiveQueryDDLExecutor(config, client, partitionDriverPool, partitionClientPool,
+        config.getBooleanOrDefault(HIVE_SYNC_USE_SPARK_CATALOG) ? Option.empty() : Option.of(Thread.currentThread()));
   }
 
   private Table getInitialTable(String table) {
@@ -596,10 +681,23 @@ public class HoodieHiveSyncClient extends HoodieSyncClient {
   @Override
   public void close() {
     try {
-      ddlExecutor.close();
-      if (client != null) {
-        Hive.closeCurrent();
-        client = null;
+      try {
+        ddlExecutor.close();
+      } finally {
+        // Close the partition client pool before Hive.closeCurrent() so the
+        // RetryingMetaStoreClient instances held by the pool release their Thrift
+        // sockets without racing the ThreadLocal Hive cleanup. Runs even if
+        // ddlExecutor.close() above threw, so the pool's Thrift sockets and
+        // worker threads aren't leaked.
+        if (partitionClientPool.isPresent()) {
+          try {
+            partitionClientPool.get().close();
+          } catch (Exception e) {
+            log.warn("Error closing IMetaStoreClient pool", e);
+          }
+          partitionClientPool = Option.empty();
+        }
+        closeClient();
       }
     } catch (Exception e) {
       log.error("Could not close connection ", e);
@@ -697,6 +795,17 @@ public class HoodieHiveSyncClient extends HoodieSyncClient {
         }
       }
     });
+    if (!ddlExecutor.supportsUpdatingPartitionColumnComments()) {
+      List<String> skippedPartitionFields = config.getSplitStrings(META_SYNC_PARTITION_FIELDS).stream()
+          .map(partitionField -> partitionField.toLowerCase(Locale.ROOT))
+          .filter(alterComments::containsKey)
+          .collect(Collectors.toList());
+      if (!skippedPartitionFields.isEmpty()) {
+        log.debug("Cannot update comments of partition columns {} of {} in query based sync modes, use hms sync mode instead",
+            skippedPartitionFields, tableName);
+        skippedPartitionFields.forEach(alterComments::remove);
+      }
+    }
     if (alterComments.isEmpty()) {
       log.info("No comment difference of {} ", tableName);
       return false;

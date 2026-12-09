@@ -52,6 +52,7 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class TestUpdateProcessor {
@@ -127,9 +128,21 @@ class TestUpdateProcessor {
   }
 
   @Test
+  void testDeletedDuplicateIsCountedAndReportedToTheCallback() {
+    HoodieReadStats readStats = new HoodieReadStats();
+    BaseFileUpdateCallback<IndexedRecord> updateCallback = mock(BaseFileUpdateCallback.class);
+    UpdateProcessor<IndexedRecord> updateProcessor = new UpdateProcessor.CallbackProcessor<>(updateCallback, new UpdateProcessor.StandardUpdateProcessor<>(readStats, readerContext, false));
+    updateProcessor.processDeletedDuplicate();
+    verifyReadStats(readStats, 0, 0, 1);
+    verify(updateCallback).onDeletedDuplicate();
+    verifyNoMoreInteractions(updateCallback);
+  }
+
+  @Test
   void testHandleInsert() {
     when(readerContext.getRecordContext()).thenReturn(recordContext);
-    when(recordContext.seal(any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(0));
+    when(recordContext.getSchemaFromBufferRecord(any())).thenReturn(SCHEMA);
+    when(recordContext.seal(any(), any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(1));
     BufferedRecord<IndexedRecord> previous = null;
     BufferedRecord<IndexedRecord> merged = getRecord("value2", null);
     BufferedRecord<IndexedRecord> expected = getRecord("value2", HoodieOperation.INSERT);
@@ -146,7 +159,8 @@ class TestUpdateProcessor {
   @ValueSource(booleans = {true, false})
   void testHandleInsertWithPayload(boolean shouldIgnore) {
     when(readerContext.getRecordContext()).thenReturn(recordContext);
-    when(recordContext.seal(any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(0));
+    when(recordContext.getSchemaFromBufferRecord(any())).thenReturn(SCHEMA);
+    when(recordContext.seal(any(), any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(1));
     BufferedRecord<IndexedRecord> previous = null;
     BufferedRecord<IndexedRecord> merged = getRecord("value2", null);
     BufferedRecord<IndexedRecord> expected = getRecord("value2", HoodieOperation.INSERT);
@@ -184,7 +198,8 @@ class TestUpdateProcessor {
   @ValueSource(booleans = {true, false})
   void testHandleNoUpdate(boolean usePayload) {
     when(readerContext.getRecordContext()).thenReturn(recordContext);
-    when(recordContext.seal(any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(0));
+    when(recordContext.getSchemaFromBufferRecord(any())).thenReturn(SCHEMA);
+    when(recordContext.seal(any(), any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(1));
     BufferedRecord<IndexedRecord> previous = getRecord("value2", null);
     BufferedRecord<IndexedRecord> merged = previous;
     HoodieReadStats readStats = new HoodieReadStats();
@@ -206,7 +221,8 @@ class TestUpdateProcessor {
   @ValueSource(booleans = {true, false})
   void testHandleUpdate(boolean usePayload) {
     when(readerContext.getRecordContext()).thenReturn(recordContext);
-    when(recordContext.seal(any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(0));
+    when(recordContext.getSchemaFromBufferRecord(any())).thenReturn(SCHEMA);
+    when(recordContext.seal(any(), any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(1));
     BufferedRecord<IndexedRecord> previous = getRecord("value1", null);
     BufferedRecord<IndexedRecord> merged = getRecord("value2", null);
     BufferedRecord<IndexedRecord> expected = getRecord("value2", HoodieOperation.UPDATE_AFTER);

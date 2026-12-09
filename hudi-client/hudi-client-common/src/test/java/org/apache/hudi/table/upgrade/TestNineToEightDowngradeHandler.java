@@ -19,7 +19,6 @@
 
 package org.apache.hudi.table.upgrade;
 
-import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -80,8 +79,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class TestNineToEightDowngradeHandler {
@@ -265,23 +262,10 @@ class TestNineToEightDowngradeHandler {
           any(HoodieTableVersion.class)
       )).thenAnswer(invocation -> null); // Do nothing
       
-      // Mock the dropNonV1SecondaryIndexPartitions to simulate dropping V2 indexes
-      mockedUtils.when(() -> UpgradeDowngradeUtils.dropNonV1IndexPartitions(
-          eq(config),
-          eq(context),
-          eq(table),
-          eq(upgradeDowngradeHelper),
-          any(String.class)
-      )).thenAnswer(invocation -> {
-        // Get the write client and call dropIndex with expected partitions
-        BaseHoodieWriteClient writeClient = upgradeDowngradeHelper.getWriteClient(config, context);
-        List<String> partitionsToDrop = Arrays.asList("secondary_index_v2");
-        writeClient.dropIndex(partitionsToDrop);
-        return null;
-      });
+      mockedUtils.when(() -> UpgradeDowngradeUtils.dropNonV1IndexPartitions(eq(context), eq(metaClient), any(String.class))).thenCallRealMethod();
 
       // Arrange
-      // Mock index definitions: one V1, one V2, one V3
+      // Mock index definitions: a V1 and a V2 secondary index, and V2 column stats
       Map<String, HoodieIndexDefinition> indexDefs = new HashMap<>();
       indexDefs.put(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath() + "v1", HoodieIndexDefinition.newBuilder()
           .withIndexName(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath() + "v1")
@@ -291,11 +275,6 @@ class TestNineToEightDowngradeHandler {
       indexDefs.put(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath() + "v2", HoodieIndexDefinition.newBuilder()
           .withIndexName(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath() + "v2")
           .withIndexType(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath())
-          .withVersion(HoodieIndexVersion.V2)
-          .build());
-      indexDefs.put(MetadataPartitionType.FILES.getPartitionPath(), HoodieIndexDefinition.newBuilder()
-          .withIndexName(MetadataPartitionType.FILES.getPartitionPath())
-          .withIndexType(MetadataPartitionType.FILES.getPartitionPath())
           .withVersion(HoodieIndexVersion.V2)
           .build());
       indexDefs.put(MetadataPartitionType.COLUMN_STATS.getPartitionPath(), HoodieIndexDefinition.newBuilder()
@@ -309,20 +288,20 @@ class TestNineToEightDowngradeHandler {
       when(metaClient.getIndexMetadata()).thenReturn(Option.of(metadata));
       when(metaClient.getTableConfig()).thenReturn(tableConfig);
       Set<String> mdtPartitions = new HashSet<>(indexDefs.keySet());
+      mdtPartitions.add(MetadataPartitionType.FILES.getPartitionPath());
       when(tableConfig.getMetadataPartitions()).thenReturn(mdtPartitions);
-
-      // Mock write client
-      BaseHoodieWriteClient writeClient = mock(BaseHoodieWriteClient.class);
-      when(upgradeDowngradeHelper.getWriteClient(config, context)).thenReturn(writeClient);
 
       // Act
       handler.downgrade(config, context, "20240101120000", upgradeDowngradeHelper);
 
-      // Assert: dropIndex should be called with only index with version v2 or higher.
+      // Assert: only the indexes of version v2 or higher are dropped.
       ArgumentCaptor<List<String>> argumentCaptor = ArgumentCaptor.forClass(List.class);
-      verify(writeClient, times(1)).dropIndex(argumentCaptor.capture());
+      mockedUtils.verify(() -> UpgradeDowngradeUtils.dropMetadataPartitions(eq(context), eq(metaClient), argumentCaptor.capture()));
       List<String> capturedIndexes = argumentCaptor.getValue();
-      assertEquals(new HashSet<>(Arrays.asList("secondary_index_v2")), new HashSet<>(capturedIndexes));
+      assertEquals(Arrays.asList(
+          MetadataPartitionType.COLUMN_STATS.getPartitionPath(),
+          MetadataPartitionType.PARTITION_STATS.getPartitionPath(),
+          MetadataPartitionType.SECONDARY_INDEX.getPartitionPath() + "v2"), capturedIndexes.stream().sorted().collect(Collectors.toList()));
     }
   }
 
@@ -338,13 +317,7 @@ class TestNineToEightDowngradeHandler {
           any(HoodieTableVersion.class)
       )).thenAnswer(invocation -> null);
 
-      mockedUtils.when(() -> UpgradeDowngradeUtils.dropNonV1IndexPartitions(
-          eq(config),
-          eq(context),
-          eq(table),
-          eq(upgradeDowngradeHelper),
-          any(String.class)
-      )).thenCallRealMethod();
+      mockedUtils.when(() -> UpgradeDowngradeUtils.dropNonV1IndexPartitions(eq(context), eq(metaClient), any(String.class))).thenCallRealMethod();
 
       // Mocking index definitions: col_stats V2 is present but partition_stats is NOT in index.json
       Map<String, HoodieIndexDefinition> indexDefs = new HashMap<>();
@@ -365,24 +338,15 @@ class TestNineToEightDowngradeHandler {
       mdtPartitions.add(MetadataPartitionType.PARTITION_STATS.getPartitionPath()); // partition_stats exists but not in index.json
       when(tableConfig.getMetadataPartitions()).thenReturn(mdtPartitions);
 
-      // Mocking getIndexForMetadataPartition to return the index definition for col_stats but empty for partition_stats
-      when(metaClient.getIndexForMetadataPartition(MetadataPartitionType.COLUMN_STATS.getPartitionPath()))
-          .thenReturn(Option.of(indexDefs.get(MetadataPartitionType.COLUMN_STATS.getPartitionPath())));
-      when(metaClient.getIndexForMetadataPartition(MetadataPartitionType.PARTITION_STATS.getPartitionPath()))
-          .thenReturn(Option.empty()); // partition_stats has no index definition
-
-      BaseHoodieWriteClient writeClient = mock(BaseHoodieWriteClient.class);
-      when(upgradeDowngradeHelper.getWriteClient(config, context)).thenReturn(writeClient);
-
       handler.downgrade(config, context, "20240101120000", upgradeDowngradeHelper);
 
       ArgumentCaptor<List<String>> argumentCaptor = ArgumentCaptor.forClass(List.class);
-      verify(writeClient, times(1)).dropIndex(argumentCaptor.capture());
+      mockedUtils.verify(() -> UpgradeDowngradeUtils.dropMetadataPartitions(eq(context), eq(metaClient), argumentCaptor.capture()));
       List<String> capturedIndexes = argumentCaptor.getValue();
-      assertEquals(new HashSet<>(Arrays.asList(
-          MetadataPartitionType.COLUMN_STATS.getPartitionPath(),
-          MetadataPartitionType.PARTITION_STATS.getPartitionPath()
-      )), new HashSet<>(capturedIndexes));
+      // Partition stats go first, as the column stats definition tells a retry what is left to drop
+      assertEquals(Arrays.asList(
+          MetadataPartitionType.PARTITION_STATS.getPartitionPath(),
+          MetadataPartitionType.COLUMN_STATS.getPartitionPath()), capturedIndexes);
     }
   }
 
@@ -398,13 +362,7 @@ class TestNineToEightDowngradeHandler {
           any(HoodieTableVersion.class)
       )).thenAnswer(invocation -> null);
 
-      mockedUtils.when(() -> UpgradeDowngradeUtils.dropNonV1IndexPartitions(
-          eq(config),
-          eq(context),
-          eq(table),
-          eq(upgradeDowngradeHelper),
-          any(String.class)
-      )).thenCallRealMethod();
+      mockedUtils.when(() -> UpgradeDowngradeUtils.dropNonV1IndexPartitions(eq(context), eq(metaClient), any(String.class))).thenCallRealMethod();
 
       // Mocking index definitions: col_stats and partition_stats both have V1 (created in V8, upgraded to V9)
       Map<String, HoodieIndexDefinition> indexDefs = new HashMap<>();
@@ -430,19 +388,10 @@ class TestNineToEightDowngradeHandler {
       mdtPartitions.add(MetadataPartitionType.PARTITION_STATS.getPartitionPath());
       when(tableConfig.getMetadataPartitions()).thenReturn(mdtPartitions);
 
-      // Mocking getIndexForMetadataPartition to return V1 index definitions
-      when(metaClient.getIndexForMetadataPartition(MetadataPartitionType.COLUMN_STATS.getPartitionPath()))
-          .thenReturn(Option.of(indexDefs.get(MetadataPartitionType.COLUMN_STATS.getPartitionPath())));
-      when(metaClient.getIndexForMetadataPartition(MetadataPartitionType.PARTITION_STATS.getPartitionPath()))
-          .thenReturn(Option.of(indexDefs.get(MetadataPartitionType.PARTITION_STATS.getPartitionPath())));
-
-      BaseHoodieWriteClient writeClient = mock(BaseHoodieWriteClient.class);
-      when(upgradeDowngradeHelper.getWriteClient(config, context)).thenReturn(writeClient);
-
       handler.downgrade(config, context, "20240101120000", upgradeDowngradeHelper);
 
-      // Verify that dropIndex is not called at all since there are no V2 indexes to drop
-      verify(writeClient, times(0)).dropIndex(any());
+      // Verify that nothing is dropped since there are no V2 indexes
+      mockedUtils.verify(() -> UpgradeDowngradeUtils.dropMetadataPartitions(context, metaClient, Collections.emptyList()));
     }
   }
 }

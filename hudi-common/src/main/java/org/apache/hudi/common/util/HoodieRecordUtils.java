@@ -50,7 +50,10 @@ import org.apache.avro.generic.GenericRecord;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -63,6 +66,7 @@ import java.util.stream.Stream;
  * A utility class for HoodieRecord.
  */
 public class HoodieRecordUtils {
+  private static final String EXPRESSION_PAYLOAD_CLASS = "org.apache.spark.sql.hudi.command.payload.ExpressionPayload";
   private static final Map<String, Constructor<?>> CONSTRUCTOR_CACHE = new ConcurrentHashMap<>();
   private static final Map<String, Constructor<?>> CONSTRUCTOR_CACHE_WITH_ORDERING_VALUE = new ConcurrentHashMap<>();
   private static final Set<String> DEPRECATED_PAYLOADS = Stream.of(
@@ -119,6 +123,19 @@ public class HoodieRecordUtils {
     return DEPRECATED_PAYLOADS.contains(recordPayloadClass);
   }
 
+  public static boolean isExpressionPayloadClass(String recordPayloadClass) {
+    return EXPRESSION_PAYLOAD_CLASS.equals(recordPayloadClass);
+  }
+
+  /**
+   * Whether an incoming record of a write that uses the ExpressionPayload (a Spark SQL MERGE INTO) is already merged
+   * with its current version. A global index merges a matched record while tagging it, and the result carries the
+   * table's payload, or an empty payload or no data for a delete, instead of the ExpressionPayload of the source records.
+   */
+  public static boolean isMergedRecordOfExpressionPayloadWrite(HoodieRecord<?> record) {
+    return record.getData() == null || !isExpressionPayloadClass(record.getData().getClass().getName());
+  }
+
   /**
    * Instantiate a given class with an avro record payload.
    */
@@ -156,14 +173,14 @@ public class HoodieRecordUtils {
     }
   }
 
-  public static HoodieRecord createHoodieRecord(GenericRecord data, Comparable orderingVal, HoodieKey hKey, String payloadClass, boolean requiresPayload, Boolean isDelete) {
-    return createHoodieRecord(data, orderingVal, hKey, payloadClass, null, Option.empty(), requiresPayload, isDelete);
+  public static HoodieRecord createHoodieRecord(GenericRecord data, Comparable orderingVal, HoodieKey hKey, String payloadClass, Boolean isDelete) {
+    return createHoodieRecord(data, orderingVal, hKey, payloadClass, null, Option.empty(), isDelete);
   }
 
   public static HoodieRecord createHoodieRecord(GenericRecord data, Comparable orderingVal, HoodieKey hKey,
-                                                String payloadClass, HoodieOperation hoodieOperation, Option<HoodieRecordLocation> recordLocation, boolean requiresPayload, Boolean isDelete) {
+                                                String payloadClass, HoodieOperation hoodieOperation, Option<HoodieRecordLocation> recordLocation, Boolean isDelete) {
     HoodieRecord record;
-    if (!requiresPayload && isPayloadClassDeprecated(payloadClass)) {
+    if (isPayloadClassDeprecated(payloadClass)) {
       record = new HoodieAvroIndexedRecord(hKey, data, orderingVal, hoodieOperation, isDelete);
     } else {
       HoodieRecordPayload payload = HoodieRecordUtils.loadPayload(payloadClass, data, orderingVal);
@@ -174,14 +191,14 @@ public class HoodieRecordUtils {
   }
 
   public static HoodieRecord createHoodieRecord(GenericRecord data, HoodieKey hKey,
-                                                String payloadClass, boolean requiresPayload, Boolean isDelete) {
-    return createHoodieRecord(data, hKey, payloadClass, Option.empty(), requiresPayload, isDelete);
+                                                String payloadClass, Boolean isDelete) {
+    return createHoodieRecord(data, hKey, payloadClass, Option.empty(), isDelete);
   }
 
   public static HoodieRecord createHoodieRecord(GenericRecord data, HoodieKey hKey,
-                                                String payloadClass, Option<HoodieRecordLocation> recordLocation, boolean requiresPayload, Boolean isDelete) {
+                                                String payloadClass, Option<HoodieRecordLocation> recordLocation, Boolean isDelete) {
     HoodieRecord record;
-    if (!requiresPayload && isPayloadClassDeprecated(payloadClass)) {
+    if (isPayloadClassDeprecated(payloadClass)) {
       record = new HoodieAvroIndexedRecord(hKey, data, null, (HoodieOperation) null, isDelete);
     } else {
       HoodieRecordPayload payload = HoodieRecordUtils.loadPayload(payloadClass, data);
@@ -218,6 +235,18 @@ public class HoodieRecordUtils {
       return record.getCurrentLocation().getInstantTime();
     }
     return null;
+  }
+
+  /**
+   * Returns an iterator over the input records sorted by record key in UTF-8 byte order. Callers
+   * use this to feed HFile-backed writers ({@code requireSortedRecords()}), and HFiles order keys
+   * by their raw UTF-8 bytes, not String (UTF-16) order.
+   */
+  public static <T> Iterator<HoodieRecord<T>> sortRecordsByRecordKey(Iterator<HoodieRecord<T>> records) {
+    List<HoodieRecord<T>> sortedRecords = new ArrayList<>();
+    records.forEachRemaining(sortedRecords::add);
+    sortedRecords.sort(Comparator.comparing(HoodieRecord::getRecordKey, StringUtils.UTF8_LEXICOGRAPHIC_COMPARATOR));
+    return sortedRecords.iterator();
   }
 
   public static List<String> getOrderingFieldNames(RecordMergeMode mergeMode,

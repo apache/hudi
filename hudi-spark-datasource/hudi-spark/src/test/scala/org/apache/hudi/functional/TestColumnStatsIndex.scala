@@ -46,7 +46,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, GreaterThan, IsNull, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, GreaterThan, Literal, Or}
 import org.apache.spark.sql.hudi.DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr
 import org.apache.spark.sql.types._
 import org.junit.jupiter.api._
@@ -699,6 +699,8 @@ class TestColumnStatsIndex extends ColumnStatIndexTestBase {
 
     val expectedColStatsSourcePath = if (testCase.tableType == HoodieTableType.COPY_ON_WRITE) {
       "index/colstats/cow-bootstrap1-column-stats-index-table.json"
+    } else if (HoodieTableVersion.fromVersionCode(testCase.tableVersion).greaterThanOrEquals(HoodieTableVersion.TEN)) {
+      "index/colstats/mor-bootstrap1-column-stats-index-table-v10.json"
     } else {
       "index/colstats/mor-bootstrap1-column-stats-index-table.json"
     }
@@ -734,6 +736,8 @@ class TestColumnStatsIndex extends ColumnStatIndexTestBase {
     // trigger one more upsert and compaction (w/ MOR table) and validate.
     val expectedColStatsSourcePath1 = if (testCase.tableType == HoodieTableType.COPY_ON_WRITE) {
       "index/colstats/cow-bootstrap2-column-stats-index-table.json"
+    } else if (HoodieTableVersion.fromVersionCode(testCase.tableVersion).greaterThanOrEquals(HoodieTableVersion.TEN)) {
+      "index/colstats/mor-bootstrap2-column-stats-index-table-v10.json"
     } else {
       "index/colstats/mor-bootstrap2-column-stats-index-table.json"
     }
@@ -1403,17 +1407,8 @@ class TestColumnStatsIndex extends ColumnStatIndexTestBase {
         GreaterThan(AttributeReference("c4", StringType, nullable = true)(), Literal("c4 filed value"))
       )
 
-      // `c1 > 1` translates to `c1_maxValue > 1`, wrapped with a null-safety OR-guard
-      // for files whose stats are unreliable (NaN-poisoned or value-size truncated):
-      // see DataSkippingUtils.withUnreliableStatsGuard. c4 is not indexed → TrueLiteral.
       val expectedAndConditionIndexedFilter = And(
-        Or(
-          GreaterThan(UnresolvedAttribute("c1_maxValue"), Literal(1)),
-          And(
-            IsNull(UnresolvedAttribute("c1_minValue")),
-            GreaterThan(UnresolvedAttribute("valueCount"), UnresolvedAttribute("c1_nullCount"))
-          )
-        ),
+        GreaterThan(UnresolvedAttribute("c1_maxValue"), Literal(1)),
         Literal(true)
       )
 
@@ -1510,6 +1505,7 @@ object TestColumnStatsIndex {
     java.util.stream.Stream.of(Seq(
       Arguments.arguments("6"),
       Arguments.arguments("8"),
+      Arguments.arguments("9"),
       Arguments.arguments(currentVersionCode)
     )
       : _*)

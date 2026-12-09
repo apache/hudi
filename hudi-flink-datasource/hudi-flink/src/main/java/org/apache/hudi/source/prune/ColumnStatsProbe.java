@@ -35,9 +35,12 @@ import org.apache.flink.table.types.logical.TimestampType;
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.source.ExpressionEvaluators.fromExpression;
 
@@ -51,6 +54,9 @@ public class ColumnStatsProbe implements Serializable {
 
   private final String[] referencedCols;
   private final List<ExpressionEvaluators.Evaluator> evaluators;
+  // The columns each evaluator references, in the order of the evaluators
+  @Getter(AccessLevel.NONE)
+  private final List<String[]> evaluatorCols;
 
   /**
    * Filters the index row with specific data filters and query fields.
@@ -61,8 +67,11 @@ public class ColumnStatsProbe implements Serializable {
    */
   public boolean test(RowData indexRow, RowType.RowField[] queryFields) {
     Map<String, ColumnStats> columnStatsMap = convertColumnStats(indexRow, queryFields);
-    for (ExpressionEvaluators.Evaluator evaluator : evaluators) {
-      if (!evaluator.eval(columnStatsMap)) {
+    for (int i = 0; i < evaluators.size(); i++) {
+      // A filter on a column with missing statistics can match, rather than treating unknown values as nulls. All
+      // filters have to match, so the others can still exclude the candidate.
+      boolean hasStats = Arrays.stream(evaluatorCols.get(i)).allMatch(columnStatsMap::containsKey);
+      if (hasStats && !evaluators.get(i).eval(columnStatsMap)) {
         return false;
       }
     }
@@ -79,9 +88,15 @@ public class ColumnStatsProbe implements Serializable {
       return null;
     }
     List<ExpressionEvaluators.Evaluator> evaluators = fromExpression(filters);
-    return new ColumnStatsProbe(referencedCols, evaluators);
+    List<String[]> evaluatorCols = filters.stream()
+        .map(filter -> ExpressionUtils.referencedColumns(Collections.singletonList(filter)))
+        .collect(Collectors.toList());
+    return new ColumnStatsProbe(referencedCols, evaluators, evaluatorCols);
   }
 
+  /**
+   * Returns the statistics of the query fields by name, without the fields the index row holds no statistics for.
+   */
   public static Map<String, ColumnStats> convertColumnStats(RowData indexRow, RowType.RowField[] queryFields) {
     if (indexRow == null || queryFields == null) {
       throw new IllegalArgumentException("Index Row and query fields could not be null.");
@@ -89,7 +104,12 @@ public class ColumnStatsProbe implements Serializable {
     Map<String, ColumnStats> mapping = new LinkedHashMap<>();
     for (int i = 0; i < queryFields.length; i++) {
       String name = queryFields[i].getName();
+      // The row starts with file name and value count, followed by (min, max, null count) per column.
       int startPos = 2 + i * 3;
+      if (indexRow.isNullAt(startPos + 2)) {
+        // A null null count marks missing statistics
+        continue;
+      }
       LogicalType colType = queryFields[i].getType();
       Object minVal = indexRow.isNullAt(startPos) ? null : getValAsJavaObj(indexRow, startPos, colType);
       Object maxVal = indexRow.isNullAt(startPos + 1) ? null : getValAsJavaObj(indexRow, startPos + 1, colType);

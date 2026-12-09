@@ -69,7 +69,9 @@ public class NestedPositionUtil {
       }
     }
     if (nullValuesCount == 0) {
-      return new RowPosition(null, fieldDefinitionLevels.length);
+      // Diverges from Flink, which returns fieldDefinitionLevels.length here: that also counts the
+      // skipped values of a last field that is an array, one per element instead of one per row.
+      return new RowPosition(null, nullRowFlags.size());
     }
     return new RowPosition(nullRowFlags.toArray(), nullRowFlags.size());
   }
@@ -87,8 +89,8 @@ public class NestedPositionUtil {
    *
    * @param field field that contains array/map column message include max repetition level and
    *     definition level.
-   * @param definitionLevels int array with each value's repetition level.
-   * @param repetitionLevels int array with each value's definition level.
+   * @param definitionLevels int array with each value's definition level.
+   * @param repetitionLevels int array with each value's repetition level.
    * @return {@link CollectionPosition} contains collections offset array, length array and isNull
    *     array.
    */

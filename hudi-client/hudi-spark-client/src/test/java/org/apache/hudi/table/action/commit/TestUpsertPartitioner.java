@@ -36,6 +36,7 @@ import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.io.MergeContext;
 import org.apache.hudi.table.HoodieSparkCopyOnWriteTable;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.WorkloadProfile;
@@ -45,12 +46,17 @@ import org.apache.hudi.testutils.HoodieClientTestBase;
 
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import scala.Tuple2;
 
@@ -142,12 +148,12 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
     float bucket0Weight = 0.2f;
     InsertBucketCumulativeWeightPair pair = insertBuckets.remove(0);
     pair.getKey().weight = bucket0Weight;
-    pair.setValue(new Double(bucket0Weight));
+    pair.setValue(Double.valueOf(bucket0Weight));
     insertBuckets.add(0, pair);
 
     InsertBucketCumulativeWeightPair pair1 = insertBuckets.remove(1);
     pair1.getKey().weight = 1 - bucket0Weight;
-    pair1.setValue(new Double(1));
+    pair1.setValue(Double.valueOf(1));
     insertBuckets.add(1, pair1);
 
     Map<Integer, Integer> partition2numRecords = new HashMap<Integer, Integer>();
@@ -197,10 +203,16 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
     SparkBucketInfoGetter bucketInfoGetter = partitioner.getSparkBucketInfoGetter();
     assertEquals(BucketType.UPDATE, bucketInfoGetter.getBucketInfo(0).bucketType,
         "Bucket 0 is UPDATE");
+    assertEquals(100, bucketInfoGetter.getBucketInfo(0).getNumUpdates(),
+        "Bucket 0 should have 100 numUpdates");
     assertEquals(BucketType.INSERT, bucketInfoGetter.getBucketInfo(1).bucketType,
         "Bucket 1 is INSERT");
+    assertEquals(0, bucketInfoGetter.getBucketInfo(1).getNumUpdates(),
+        "INSERT bucket 1 should have 0 numUpdates");
     assertEquals(BucketType.INSERT, bucketInfoGetter.getBucketInfo(2).bucketType,
         "Bucket 2 is INSERT");
+    assertEquals(0, bucketInfoGetter.getBucketInfo(2).getNumUpdates(),
+        "INSERT bucket 2 should have 0 numUpdates");
     assertEquals(3, insertBuckets.size(), "Total of 3 insert buckets");
 
     Double[] weights = { 0.5, 0.25, 0.25};
@@ -215,6 +227,8 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
     bucketInfoGetter = partitioner.getSparkBucketInfoGetter();
     assertEquals(BucketType.UPDATE, bucketInfoGetter.getBucketInfo(0).bucketType,
         "Bucket 0 is UPDATE");
+    assertEquals(100, bucketInfoGetter.getBucketInfo(0).getNumUpdates(),
+        "Bucket 0 should have 100 numUpdates");
     assertEquals(BucketType.INSERT, bucketInfoGetter.getBucketInfo(1).bucketType,
         "Bucket 1 is INSERT");
     assertEquals(BucketType.INSERT, bucketInfoGetter.getBucketInfo(2).bucketType,
@@ -262,6 +276,8 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
             "Bucket 0 is UPDATE");
     assertEquals("2", bucketInfoGetter.getBucketInfo(0).fileIdPrefix,
             "Should be assigned to only file id not pending compaction which is 2");
+    assertEquals(0, bucketInfoGetter.getBucketInfo(0).getNumUpdates(),
+        "Small file UPDATE bucket with only inserts should have 0 numUpdates");
   }
 
   @Test
@@ -340,6 +356,8 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
             "Bucket 0 should be UPDATE");
     assertEquals("fg1", bucketInfoGetter.getBucketInfo(0).fileIdPrefix,
             "Insert should be assigned to fg1");
+    assertEquals(0, bucketInfoGetter.getBucketInfo(0).getNumUpdates(),
+        "Small file UPDATE bucket with only inserts should have 0 numUpdates");
   }
 
   @Test
@@ -385,6 +403,65 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
         partitioner.getBucketInfos());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testUpsertPartitionerWithSmallFileHandlingSkipsFilesWithPartialUpdates(boolean partialUpdates) throws Exception {
+    final String partitionPath = DEFAULT_PARTITION_PATHS[0];
+    FileCreateUtilsLegacy.createBaseFile(basePath, partitionPath, "002", "fg-1", 1024);
+    FileCreateUtilsLegacy.createBaseFile(basePath, partitionPath, "002", "fg-2", 1024);
+    FileCreateUtilsLegacy.createBaseFile(basePath, partitionPath, "002", "fg-3", 1024);
+    FileCreateUtilsLegacy.createCommit(basePath, "002");
+
+    // The small file that takes the partial update takes no inserts, the others still do
+    Set<String> expected = partialUpdates ? new HashSet<>(Arrays.asList("fg-1", "fg-3"))
+        : new HashSet<>(Arrays.asList("fg-1", "fg-2", "fg-3"));
+    assertEquals(expected, getSmallFileIdsWithUpdateIn(partitionPath, "fg-2", 3, partialUpdates));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testUpsertPartitionerWithSmallFileHandlingSkipsFilesWithPartialUpdatesBeforeCandidatesLimit(boolean partialUpdates)
+      throws Exception {
+    final String partitionPath = DEFAULT_PARTITION_PATHS[0];
+    FileCreateUtilsLegacy.createBaseFile(basePath, partitionPath, "002", "fg-1", 512);
+    FileCreateUtilsLegacy.createBaseFile(basePath, partitionPath, "002", "fg-2", 1024);
+    FileCreateUtilsLegacy.createBaseFile(basePath, partitionPath, "002", "fg-3", 1536);
+    FileCreateUtilsLegacy.createCommit(basePath, "002");
+
+    // With a limit of one candidate, the next smallest file takes the inserts when the smallest takes the partial update
+    Set<String> expected = Collections.singleton(partialUpdates ? "fg-2" : "fg-1");
+    assertEquals(expected, getSmallFileIdsWithUpdateIn(partitionPath, "fg-1", 1, partialUpdates));
+  }
+
+  /**
+   * Returns the small files of a delta commit partitioner for three inserts and an update of a record in the given
+   * file group.
+   */
+  private Set<String> getSmallFileIdsWithUpdateIn(String partitionPath, String updatedFileId, int candidatesLimit,
+                                                  boolean partialUpdates) throws Exception {
+    HoodieWriteConfig.Builder configBuilder = makeHoodieClientConfigBuilder()
+        .withMergeSmallFileGroupCandidatesLimit(candidatesLimit)
+        .withStorageConfig(HoodieStorageConfig.newBuilder().parquetMaxFileSize(2048).build());
+    if (partialUpdates) {
+      configBuilder.withProps(Collections.singletonMap(HoodieWriteConfig.WRITE_PARTIAL_UPDATE_SCHEMA.key(), SCHEMA.toString()));
+    }
+    HoodieWriteConfig config = configBuilder.build();
+
+    HoodieTestDataGenerator dataGenerator = new HoodieTestDataGenerator(new String[] {partitionPath});
+    List<HoodieRecord> records = new ArrayList<>(dataGenerator.generateInserts("003", 3));
+    HoodieRecord update = dataGenerator.generateInserts("003", 1).get(0);
+    update.unseal();
+    update.setCurrentLocation(new HoodieRecordLocation("002", updatedFileId));
+    update.seal();
+    records.add(update);
+    WorkloadProfile profile = new WorkloadProfile(buildProfile(jsc.parallelize(records)));
+    HoodieSparkTable<?> table = HoodieSparkTable.create(config, context, HoodieTableMetaClient.reload(this.metaClient));
+
+    SparkUpsertDeltaCommitPartitioner<?> partitioner =
+        new SparkUpsertDeltaCommitPartitioner<>(profile, context, table, config, WriteOperationType.UPSERT);
+    return new HashSet<>(partitioner.getSmallFileIds());
+  }
+
   private HoodieWriteConfig.Builder makeHoodieClientConfigBuilder() {
     // Prepare the AvroParquetIO
     return HoodieWriteConfig.newBuilder().withPath(basePath).withSchema(SCHEMA.toString());
@@ -392,8 +469,8 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
 
   @Test
   void testMapAndListBasedSparkBucketInfoGetter() {
-    List<BucketInfo> bucketInfos = Arrays.asList(new BucketInfo(BucketType.UPDATE, "bucket1", "partition1"),
-        new BucketInfo(BucketType.UPDATE, "bucket2", "partition2"));
+    List<BucketInfo> bucketInfos = Arrays.asList(new BucketInfo(BucketType.UPDATE, "bucket1", "partition1", 42),
+        new BucketInfo(BucketType.UPDATE, "bucket2", "partition2", 99));
     Map<Integer, BucketInfo> bucketInfoMap = new HashMap<>();
     bucketInfoMap.put(0, bucketInfos.get(0));
     bucketInfoMap.put(1, bucketInfos.get(1));
@@ -401,14 +478,18 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
     ListBasedSparkBucketInfoGetter listGetter = new ListBasedSparkBucketInfoGetter(bucketInfos);
     assertEquals(bucketInfos.get(0), getter.getBucketInfo(0));
     assertEquals(bucketInfos.get(0), listGetter.getBucketInfo(0));
+    assertEquals(42, getter.getBucketInfo(0).getNumUpdates());
+    assertEquals(42, listGetter.getBucketInfo(0).getNumUpdates());
     assertEquals(bucketInfos.get(1), getter.getBucketInfo(1));
     assertEquals(bucketInfos.get(1), listGetter.getBucketInfo(1));
+    assertEquals(99, getter.getBucketInfo(1).getNumUpdates());
+    assertEquals(99, listGetter.getBucketInfo(1).getNumUpdates());
   }
 
   @Test
   void testInsertOverwriteBucketInfoGetter() {
     BucketInfo insertInfo = new BucketInfo(BucketType.INSERT, "bucket1", "partition1");
-    BucketInfo updateInfo = new BucketInfo(BucketType.UPDATE, "bucket2", "partition2");
+    BucketInfo updateInfo = new BucketInfo(BucketType.UPDATE, "bucket2", "partition2", 75);
     Map<Integer, BucketInfo> map = new HashMap<>();
     map.put(0, insertInfo);
     map.put(1, updateInfo);
@@ -420,5 +501,7 @@ public class TestUpsertPartitioner extends HoodieClientTestBase {
     assertEquals(BucketType.INSERT, result.getBucketType());
     assertEquals(updateInfo.getPartitionPath(), result.getPartitionPath());
     assertNotEquals(updateInfo.getFileIdPrefix(), result.getFileIdPrefix());
+    assertEquals(MergeContext.UNKNOWN_NUM_UPDATES, result.getNumUpdates(),
+        "insert-overwrite rebuilds the bucket as INSERT and drops the profiled count");
   }
 }

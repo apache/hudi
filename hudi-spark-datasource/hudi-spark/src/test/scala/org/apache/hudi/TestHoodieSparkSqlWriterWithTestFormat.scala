@@ -30,6 +30,7 @@ import org.apache.hudi.execution.bulkinsert.BulkInsertSortMode
 import org.apache.hudi.functional.TestBootstrap
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.keygen.{ComplexKeyGenerator, NonpartitionedKeyGenerator, SimpleKeyGenerator}
+import org.apache.hudi.tableformat.TestTableFormat
 import org.apache.hudi.testutils.DataSourceTestUtils
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
@@ -106,7 +107,7 @@ class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
     // fetch all records from parquet files generated from write to hudi
     val actualDf = sqlContext.read.parquet(fullPartitionPaths(0), fullPartitionPaths(1), fullPartitionPaths(2))
     if (!populateMetaFields) {
-      List(0, 1, 2, 3, 4).foreach(i => assertEquals(0, actualDf.select(HoodieRecord.HOODIE_META_COLUMNS.get(i)).filter(entry => !(entry.mkString(",").equals(""))).count()))
+      assertNoMetaFieldsPopulated(actualDf)
     }
     // remove metadata columns so that expected and actual DFs can be compared as is
     val trimmedDf = dropMetaFields(actualDf)
@@ -205,7 +206,7 @@ class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
    * Test case for disable and enable meta fields.
    */
   @Test
-  def testDisableAndEnableMetaFields(): Unit = {
+  def testLegacyBooleanDoesNotOverrideDisabledMetaFields(): Unit = {
     testBulkInsertWithSortMode(BulkInsertSortMode.NONE, populateMetaFields = false)
     //create a new table
     val fooTableModifier = commonTableModifier.updated("hoodie.bulkinsert.shuffle.parallelism", "4")
@@ -220,14 +221,10 @@ class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
     val structType = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(schema)
     val inserts = DataSourceTestUtils.generateRandomRows(1000)
     val df = spark.createDataFrame(sc.parallelize(inserts.asScala.toSeq), structType)
-    try {
-      // write to Hudi
-      HoodieSparkSqlWriter.write(sqlContext, SaveMode.Append, fooTableModifier, df)
-      fail("Should have thrown exception")
-    } catch {
-      case e: HoodieException => assertTrue(e.getMessage.startsWith("Config conflict"))
-      case e: Exception => fail(e);
-    }
+    HoodieSparkSqlWriter.write(sqlContext, SaveMode.Append, fooTableModifier, df)
+
+    assertEquals(MetaFieldsMode.NONE,
+      createMetaClient(spark, tempBasePath).getTableConfig.getMetaFieldsMode)
   }
 
   /**
@@ -290,6 +287,48 @@ class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
     // remove metadata columns so that expected and actual DFs can be compared as is
     val trimmedDf = dropMetaFields(actualDf)
     assert(df.except(trimmedDf).count() == 0)
+  }
+
+  /**
+   * Test case for an upsert that gives records another partition: the index of a partitioned table of a non-native
+   * format with a record key defaults to a global one, which moves them, unless an index type is set.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testUpsertMovesRecordsAcrossPartitions(defaultIndex: Boolean): Unit = {
+    // The test format keeps the completed instants by base path, which a read qualifies
+    val tablePath = s"file:$tempBasePath"
+    val tableOpts = commonTableModifier
+      .updated("path", tablePath)
+      .updated(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+      .updated(HoodieTableConfig.TABLE_FORMAT.key, "test-format")
+      .updated(TestTableFormat.METADATA_TABLE_ENABLED, "true") ++
+      (if (defaultIndex) Map.empty else Map(HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE"))
+
+    val structType = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(DataSourceTestUtils.getStructTypeExampleSchema)
+    val df = spark.createDataFrame(sc.parallelize(convertRowListToSeq(DataSourceTestUtils.generateRandomRows(30))), structType)
+      .dropDuplicates("_row_key")
+    HoodieSparkSqlWriter.write(sqlContext, SaveMode.Append, tableOpts, df)
+    val recordCount = df.count()
+    val stayingCount = df.where(s"partition = '${HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH}'").count()
+    assertTrue(stayingCount < recordCount)
+
+    val movedDf = df.withColumn("partition", org.apache.spark.sql.functions.lit(HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH))
+    // The default index of the upsert follows from the table format, record key and partition field the table stores
+    val upsertOpts = if (defaultIndex) {
+      tableOpts -- Seq(HoodieTableConfig.TABLE_FORMAT.key, DataSourceWriteOptions.RECORDKEY_FIELD.key, DataSourceWriteOptions.PARTITIONPATH_FIELD.key)
+    } else {
+      tableOpts
+    }
+    HoodieSparkSqlWriter.write(sqlContext, SaveMode.Append, upsertOpts, movedDf)
+
+    val partitionPaths = spark.read.format("hudi").load(tablePath).select("_hoodie_partition_path").collect().map(_.getString(0))
+    if (defaultIndex) {
+      assertEquals(recordCount, partitionPaths.length)
+      assertEquals(Set(HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH), partitionPaths.toSet)
+    } else {
+      assertEquals(2 * recordCount - stayingCount, partitionPaths.length)
+    }
   }
 
   /**
@@ -489,6 +528,13 @@ class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
       .setPartitionFields(fooTableParams(DataSourceWriteOptions.PARTITIONPATH_FIELD.key))
       .setKeyGeneratorClassProp(fooTableParams.getOrElse(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key,
         DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.defaultValue()))
+    // Forward the meta-field setting the caller is about to write with; see the same fix in
+    // TestHoodieSparkSqlWriter. Without it the table is created as ALL while the writer asks for
+    // NONE, which the write client now rejects -- meta-field population is a table property.
+    if (fooTableParams.contains(HoodieTableConfig.POPULATE_META_FIELDS.key)) {
+      tableMetaClientBuilder.setPopulateMetaFields(
+        java.lang.Boolean.valueOf(fooTableParams(HoodieTableConfig.POPULATE_META_FIELDS.key)))
+    }
     if (fooTableParams.contains(HoodieWriteConfig.WRITE_PAYLOAD_CLASS_NAME.key)) {
       tableMetaClientBuilder.setPayloadClassName(fooTableParams(HoodieWriteConfig.WRITE_PAYLOAD_CLASS_NAME.key))
     }
@@ -534,6 +580,24 @@ class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
       .options(options)
       .option(HoodieWriteConfig.TBL_NAME.key, tableName1)
       .mode(SaveMode.Append).save(tablePath1)
+  }
+
+  @Test
+  def testTableFormatConfigsKeptAtTableCreation(): Unit = {
+    val _spark = spark
+    import _spark.implicits._
+    val formatConfigKey = s"${HoodieTableConfig.TABLE_FORMAT.key}.test-format.catalog"
+    val (tableName, tablePath) = ("hoodie_table_format_configs", s"$tempBasePath" + "_1")
+    Seq((1, "a1", 1000L)).toDF("id", "name", "ts").write.format("hudi")
+      .option(DataSourceWriteOptions.RECORDKEY_FIELD.key, "id")
+      .option(HoodieTableConfig.ORDERING_FIELDS.key, "ts")
+      .option(HoodieTableConfig.TABLE_FORMAT.key, "test-format")
+      .option(formatConfigKey, "value1")
+      .option(HoodieWriteConfig.TBL_NAME.key, tableName)
+      .mode(SaveMode.Overwrite).save(tablePath)
+
+    assertEquals("value1", TestTableFormat.getInitProperties(tableName).getProperty(formatConfigKey))
+    assertEquals("value1", createMetaClient(spark, tablePath).getTableConfig.getProps.getProperty(formatConfigKey))
   }
 
   @Test

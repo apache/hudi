@@ -29,13 +29,13 @@ import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
 import org.apache.hudi.avro.model.HoodieSavepointMetadata;
-import org.apache.hudi.client.HoodieColumnStatsIndexUtils;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.HoodiePendingRollbackInfo;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
+import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.ConsistencyGuard;
 import org.apache.hudi.common.fs.ConsistencyGuard.FileVisibility;
@@ -82,6 +82,7 @@ import org.apache.hudi.exception.HoodieMetadataException;
 import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.exception.SchemaCompatibilityException;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.metadata.HoodieMetadataWriteUtils;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataWriter;
 import org.apache.hudi.metadata.MetadataPartitionType;
@@ -757,7 +758,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
             .collect(Collectors.toList()),
         partitionFilePair -> {
           final HoodieStorage storage = metaClient.getStorage();
-          log.info("Deleting invalid data file=" + partitionFilePair);
+          log.info("Deleting invalid data file={}", partitionFilePair);
           // Delete
           try {
             StoragePath pathToDelete = new StoragePath(partitionFilePair.getValue());
@@ -828,7 +829,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
           throw new HoodieDuplicateDataFileDetectedException("Duplicate data files detected " + invalidDataPaths);
         }
 
-        log.info("Removing duplicate files created due to task retries before committing. Paths=" + invalidDataPaths);
+        log.info("Removing duplicate files created due to task retries before committing. Paths={}", invalidDataPaths);
         Map<String, List<Pair<String, String>>> invalidPathsByPartition = invalidDataPaths.stream()
             .map(dp ->
                 Pair.of(new StoragePath(basePath, dp).getParent().toString(),
@@ -948,17 +949,65 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
   }
 
   /**
-   * Validates that columns with secondary indexes are not evolved in an incompatible way.
+   * Ensure that the current writerSchema, the new schema of an explicit schema change such as {@code ALTER TABLE},
+   * does not evolve, rename or drop a column that has a secondary index.
    *
-   * @param tableSchema the current table schema
-   * @param writerSchema the new writer schema
-   * @param indexMetadata the index metadata containing all index definitions
-   * @throws SchemaCompatibilityException if a secondary index column has incompatible evolution
+   * Unlike {@link #validateSchema()}, the writerSchema is not checked for compatibility with the latest schema of
+   * this dataset: a schema change renames or drops columns on purpose. So this check does not depend on
+   * {@link HoodieWriteConfig#SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP} or {@link HoodieWriteConfig#AVRO_SCHEMA_VALIDATE_ENABLE}.
+   */
+  public void validateAlterSchema() throws SchemaCompatibilityException {
+    Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
+    if (indexMetadata.isEmpty()
+        || getActiveTimeline().getCommitsTimeline().filterCompletedInstants().empty()
+        || StringUtils.isNullOrEmpty(config.getSchema())
+    ) {
+      // Check not required
+      return;
+    }
+
+    try {
+      TableSchemaResolver schemaResolver = new TableSchemaResolver(getMetaClient());
+      Option<HoodieSchema> existingTableSchemaOpt = schemaResolver.getTableSchemaIfPresent(false);
+      if (existingTableSchemaOpt.isEmpty()) {
+        return;
+      }
+
+      HoodieSchema writerSchema = HoodieSchemaUtils.createHoodieWriteSchema(config.getSchema(), false);
+      HoodieSchema tableSchema = HoodieSchemaUtils.addMetadataFields(existingTableSchemaOpt.get());
+      validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata.get(), false);
+    } catch (SchemaCompatibilityException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new SchemaCompatibilityException("Failed to read schema/check compatibility for base path " + metaClient.getBasePath(), e);
+    }
+  }
+
+  /**
+   * Same as {@link #validateSecondaryIndexSchemaEvolution(HoodieSchema, HoodieSchema, HoodieIndexMetadata, boolean)},
+   * with secondary index columns allowed to be missing from the writer schema.
    */
   static void validateSecondaryIndexSchemaEvolution(
       HoodieSchema tableSchema,
       HoodieSchema writerSchema,
       HoodieIndexMetadata indexMetadata) throws SchemaCompatibilityException {
+    validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata, true);
+  }
+
+  /**
+   * Validates that columns with secondary indexes are not evolved in an incompatible way.
+   *
+   * @param tableSchema the current table schema
+   * @param writerSchema the new writer schema
+   * @param indexMetadata the index metadata containing all index definitions
+   * @param allowMissingColumns whether a secondary index column may be missing from the writer schema
+   * @throws SchemaCompatibilityException if a secondary index column has incompatible evolution
+   */
+  static void validateSecondaryIndexSchemaEvolution(
+      HoodieSchema tableSchema,
+      HoodieSchema writerSchema,
+      HoodieIndexMetadata indexMetadata,
+      boolean allowMissingColumns) throws SchemaCompatibilityException {
     
     // Filter for secondary index definitions
     List<HoodieIndexDefinition> secondaryIndexDefs = indexMetadata.getIndexDefinitions().values().stream()
@@ -998,6 +1047,13 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
       // Use HoodieSchemaCompatibility's field lookup logic to handle aliases
       HoodieSchemaField writerField = HoodieSchemaCompatibility.lookupWriterField(writerSchema, tableField);
       
+      if (writerField == null && !allowMissingColumns) {
+        throw new SchemaCompatibilityException(String.format(
+            "Column '%s' has secondary index '%s' and cannot be renamed or dropped. "
+            + "Please drop the secondary index before renaming or dropping the column.",
+            columnName, indexName));
+      }
+
       if (writerField != null && !tableField.schema().equals(writerField.schema())) {
         // Check if this is just making the field nullable/non-nullable, which is safe from SI perspective
         HoodieSchema nonNullTableField = tableField.schema().getNonNullType();
@@ -1052,7 +1108,8 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
   }
 
   public boolean requireSortedRecords() {
-    return getBaseFileFormat() == HoodieFileFormat.HFILE;
+    return getBaseFileFormat() == HoodieFileFormat.HFILE
+        || getMetaClient().getTableConfig().isLSMTreeStorageLayout();
   }
 
   public HoodieEngineContext getContext() {
@@ -1143,16 +1200,16 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
     if (!config.isAutoDeleteMdtPartitionsEnabled()) {
       return;
     }
-    Stream.of(MetadataPartitionType.getValidValues()).forEach(partitionType -> {
+    Stream.of(MetadataPartitionType.getValidValues(metaClient.getTableConfig().getTableVersion())).forEach(partitionType -> {
       if (shouldDeleteMetadataPartition(partitionType)) {
         try {
-          log.info("Deleting metadata partition because it is disabled in writer: " + partitionType.name());
+          log.info("Deleting metadata partition because it is disabled in writer: {}", partitionType.name());
           if (metadataPartitionExists(metaClient.getBasePath(), context, partitionType.getPartitionPath())) {
             deleteMetadataPartition(metaClient.getBasePath(), context, partitionType.getPartitionPath());
           }
           if (partitionType == MetadataPartitionType.COLUMN_STATS) {
             // delete index definition as well
-            HoodieColumnStatsIndexUtils.deleteColumnStatsIndexDefinition(getMetaClient());
+            HoodieMetadataWriteUtils.deleteColumnStatsIndexDefinition(getMetaClient());
           }
           clearMetadataTablePartitionsConfig(Option.of(partitionType), false);
         } catch (HoodieMetadataException e) {
@@ -1279,5 +1336,12 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
     // question: should we just return null when context is serialized as null? the mismatch reader context would throw anyway.
     return (ReaderContextFactory<T>) getContext().getReaderContextFactoryForWrite(metaClient, config.getRecordMerger().getRecordType(),
         config.getProps());
+  }
+
+  /**
+   * Returns the record context used by the write path.
+   */
+  public RecordContext<?> getRecordContextForWrite() {
+    return getReaderContextFactoryForWrite().getContext().getRecordContext();
   }
 }

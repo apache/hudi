@@ -23,8 +23,7 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 
 import java.util.Date;
 import java.util.List;
@@ -33,9 +32,8 @@ import java.util.stream.Collectors;
 /**
  * Utility methods for table service operations (compaction, clustering, log compaction).
  */
+@Slf4j
 public class TableServiceUtils {
-
-  private static final Logger LOG = LoggerFactory.getLogger(TableServiceUtils.class);
 
   /**
    * Find a stale inflight instant that has exceeded the max processing time.
@@ -157,16 +155,5 @@ public class TableServiceUtils {
    */
   public static boolean isStale(long startTimeMs, long maxProcessingTimeMs, long currentTimeMs) {
     return startTimeMs + maxProcessingTimeMs < currentTimeMs;
-  }
-
-  /**
-   * Check if an instant start time is stale based on max processing time, using current system time.
-   *
-   * @param startTimeMs         the instant start time in milliseconds
-   * @param maxProcessingTimeMs the max processing time threshold in milliseconds
-   * @return true if the instant is stale, false otherwise
-   */
-  public static boolean isStale(long startTimeMs, long maxProcessingTimeMs) {
-    return isStale(startTimeMs, maxProcessingTimeMs, System.currentTimeMillis());
   }
 }

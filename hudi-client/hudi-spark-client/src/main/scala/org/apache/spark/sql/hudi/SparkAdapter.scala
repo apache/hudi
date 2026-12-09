@@ -20,15 +20,17 @@ package org.apache.spark.sql.hudi
 
 import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping}
 import org.apache.hudi.client.model.HoodieInternalRow
+import org.apache.hudi.common.avro.VariantShreddingSchemaInferrer
 import org.apache.hudi.common.model.FileSlice
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit
 import org.apache.hudi.common.util.{Option => HOption}
+import org.apache.hudi.exception.HoodieMultipleMatchesException
 import org.apache.hudi.storage.StorageConfiguration
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.parquet.schema.{MessageType, Type}
+import org.apache.parquet.schema.{GroupType, MessageType, Type, Types}
 import org.apache.parquet.schema.Type.Repetition
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.rdd.RDD
@@ -242,6 +244,20 @@ trait SparkAdapter extends Serializable {
                             sqlConf: SQLConf,
                             options: Map[String, String],
                             hadoopConf: Configuration): Option[SparkColumnarFileReader]
+
+  /**
+   * Get Vortex file reader
+   *
+   * @param vectorized true if vectorized reading is not prohibited due to schema, reading mode, etc
+   * @param sqlConf    the [[SQLConf]] used for the read
+   * @param options    passed as a param to the file format
+   * @param hadoopConf some configs will be set for the hadoopConf
+   * @return Vortex file reader wrapped in Option; None if Vortex format is not supported in current Spark version (i.e 3.3, 3.4)
+   */
+  def createVortexFileReader(vectorized: Boolean,
+                             sqlConf: SQLConf,
+                             options: Map[String, String],
+                             hadoopConf: Configuration): Option[SparkColumnarFileReader]
 
   /**
    * Build the [[HoodieParquetReadSupport]] for a parquet read. Spark 4.0 overrides to return
@@ -471,6 +487,14 @@ trait SparkAdapter extends Serializable {
   ): Type
 
   /**
+   * Applies the Parquet VARIANT logical type annotation to a shredded variant group builder so
+   * external readers recognize the column as a Variant. Only meaningful on parquet 1.16+
+   * (Spark 4.1+); the default leaves the builder unchanged because the annotation type does not
+   * exist on earlier parquet (Spark 3.x never shreds variants, Spark 4.0 ships parquet 1.15.2).
+   */
+  def applyVariantLogicalType(builder: Types.GroupBuilder[GroupType]): Types.GroupBuilder[GroupType] = builder
+
+  /**
    * Checks if a StructType represents a shredded Variant schema (has special shredding metadata).
    * This is used during writing to identify columns that need special shredding handling.
    *
@@ -483,19 +507,49 @@ trait SparkAdapter extends Serializable {
   def isVariantShreddingStruct(structType: StructType): Boolean
 
   /**
-   * Checks if a StructType is the result of Spark 4.1's PushVariantIntoScan rewriting — i.e.,
-   * every child field carries `VariantMetadata` describing a pushed-down variant extraction.
-   *
-   * Returns false on Spark versions earlier than 4.1 (the rewriting only happens there).
+   * Checks if a StructType is the result of PushVariantIntoScan rewriting, i.e. every child field
+   * carries `VariantMetadata` describing a pushed-down variant extraction. The rewrite exists on
+   * every Spark 4.x and runs whenever spark.sql.variant.pushVariantIntoScan is on (off by default
+   * on 4.0, on from 4.1), so every 4.x adapter recognises the shape; whether the version can read
+   * it is [[validateVariantProjectionReadable]]'s question. Returns false on Spark 3.x, which has
+   * no VariantType.
    */
   def isVariantProjectionStruct(structType: StructType): Boolean = false
 
   /**
-   * If `sparkRequiredSchema` contains any field that's a Spark 4.1 variant projection struct
-   * (i.e., the same-named field in `sparkDataSchema` is `VariantType`), returns a row
-   * transformer that takes an InternalRow in the data-schema shape (with full variants) and
-   * produces an InternalRow in the required-schema shape (with each variant column projected
-   * to its requested struct via VariantGet).
+   * True when `dataType` is a variant projection struct or holds one below a struct path: the two
+   * places PushVariantIntoScan puts them (the root of the relation output and STRUCT members), so
+   * an array element or a map value never matches. The reader context's schema overlay and the
+   * adapter's row projector both key off this, and they have to agree on it.
+   */
+  def containsVariantProjection(dataType: DataType): Boolean = dataType match {
+    case st: StructType =>
+      isVariantProjectionStruct(st) || st.fields.exists(f => containsVariantProjection(f.dataType))
+    case _ => false
+  }
+
+  /**
+   * Fails the read when `schema`, the data schema of a scan, carries a variant projection struct
+   * this Spark version cannot evaluate. Spark 4.0 rewrites a variant column exactly as 4.1 does
+   * once the conf is on, but its readers do not evaluate the projection and Hudi does not align
+   * log records to it, so a read there would fall through to the schema-change path instead of
+   * failing. The data schema rather than the required one: the rule rewrites every variant column
+   * of the relation, requested or not. The Spark 4.0 adapter overrides this to throw; every other
+   * version reads the shape (4.1+) or never sees it (3.x). See
+   * https://github.com/apache/hudi/issues/20032.
+   */
+  def validateVariantProjectionReadable(schema: StructType): Unit = ()
+
+  /**
+   * If `sparkRequiredSchema` contains any Spark 4.1 variant projection struct (i.e., the
+   * same-named field in `sparkDataSchema` is `VariantType`), returns a row transformer that
+   * takes an InternalRow in the data-schema shape (with full variants) and produces an
+   * InternalRow in the required-schema shape (with each variant projected to its requested
+   * struct via VariantGet).
+   *
+   * Projection structs are looked for at the root and below any STRUCT path, the same places
+   * PushVariantIntoScan puts them; a variant that is an array element or a map value keeps its
+   * native VariantType on both sides and is passed through (#19775).
    *
    * Used on the MOR log-file path: log records carry the full variant on disk, but the merger
    * expects rows aligned to the post-PushVariantIntoScan required schema. Returns None when
@@ -503,6 +557,23 @@ trait SparkAdapter extends Serializable {
    */
   def buildVariantProjector(sparkDataSchema: StructType,
                             sparkRequiredSchema: StructType): Option[InternalRow => InternalRow] = None
+
+  /**
+   * Rewrites each top-level VariantType field of `schema` into the full-variant projection
+   * struct that PushVariantIntoScan would request for whole-variant access: a single child
+   * field "0" of VariantType carrying `VariantMetadata` for path "$". Internal (non-catalyst)
+   * reads of parquet base files request that shape so they read a shredded file through the
+   * same contract as a rewritten user query (#19556); the caller restores native VariantType
+   * by projecting child 0 of each rewritten field. The shape is a contract, not a reader
+   * requirement: on Spark 4.1+ the parquet reader reconstructs a shredded variant for a native
+   * VariantType request too, at any depth, which is why only top-level fields are rewritten
+   * and variants nested in structs, arrays and maps are read natively (#19775). A request in
+   * the physical {metadata, value} struct shape is what reads a shredded group as value=null.
+   *
+   * Returns None when the schema has no top-level VariantType field or the Spark version has
+   * no shredded-read support (Spark 3.x / 4.0).
+   */
+  def buildFullVariantReadSchema(schema: StructType): Option[StructType] = None
 
   /**
    * Generates a shredded Variant schema and marks it with write shredding metadata.
@@ -534,6 +605,14 @@ trait SparkAdapter extends Serializable {
   ): BiConsumer[SpecializedGetters, Integer]
 
   /**
+   * Extracts the raw binaries of a variant column value from a row, as defensive copies.
+   * Used to sample variant binaries for shredding-schema inference.
+   *
+   * Returns null when the value is null or the Spark version has no variant support (3.x).
+   */
+  def extractVariantBinary(row: SpecializedGetters, ordinal: Int): VariantShreddingSchemaInferrer.VariantSample = null
+
+  /**
    * Creates a [[HoodieMemoryStream]] wrapper around Spark's MemoryStream.
    * This abstracts the package differences between Spark versions:
    * - Spark 3.x/4.0: org.apache.spark.sql.execution.streaming.MemoryStream
@@ -545,6 +624,19 @@ trait SparkAdapter extends Serializable {
    * @return A [[HoodieMemoryStream]] wrapper
    */
   def createMemoryStream[T: Encoder](id: Int, sparkSession: SparkSession): HoodieMemoryStream[T]
+
+  /**
+   * The exception a Spark SQL MERGE INTO fails with when more than one source row matches the same target row,
+   * in the shape this Spark version gives its own MERGE_CARDINALITY_VIOLATION error, which Spark 3.5 introduced.
+   * Without the error class, it is the given exception.
+   */
+  def mergeCardinalityViolation(multipleMatches: HoodieMultipleMatchesException): Throwable = multipleMatches
+
+  /**
+   * Whether the type holds, at any depth, a string whose collation does not compare or order by its UTF-8 bytes,
+   * for ex `STRING COLLATE UTF8_LCASE`. Spark 3 has no collations.
+   */
+  def hasNonBinaryCollation(dataType: DataType): Boolean = false
 }
 
 /**

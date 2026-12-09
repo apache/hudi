@@ -19,19 +19,21 @@
 
 package org.apache.hudi.utilities.deltastreamer;
 
+import org.apache.hudi.DefaultSparkRecordMerger;
 import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.common.config.HoodieCommonConfig;
+import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
-import org.apache.hudi.common.table.checkpoint.StreamerCheckpointV2;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
@@ -41,6 +43,7 @@ import org.apache.hudi.common.util.TestAvroOrcUtils;
 import org.apache.hudi.common.util.collection.Triple;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieClusteringConfig;
+import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.hive.HiveSyncConfigHolder;
 import org.apache.hudi.hive.MultiPartKeysValueExtractor;
 import org.apache.hudi.hive.testutils.HiveTestService;
@@ -57,6 +60,7 @@ import org.apache.hudi.utilities.streamer.HoodieStreamer;
 import org.apache.hudi.utilities.testutils.KafkaTestUtils;
 import org.apache.hudi.utilities.testutils.UtilitiesTestBase;
 
+import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.Schema;
 import org.apache.hadoop.fs.Path;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -67,8 +71,6 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -78,22 +80,27 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
+import static org.apache.hudi.common.table.checkpoint.StreamerCheckpointV2.STREAMER_CHECKPOINT_KEY_V2;
 import static org.apache.hudi.common.table.timeline.InstantComparison.GREATER_THAN;
 import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.createMetaClient;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@Slf4j
 public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
-
-  private static final Logger LOG = LoggerFactory.getLogger(HoodieDeltaStreamerTestBase.class);
 
   static final Random RANDOM = new Random();
   static final String PROPS_FILENAME_TEST_SOURCE = "test-source.properties";
@@ -551,7 +558,8 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
   void assertRecordCount(long expected, String tablePath, SQLContext sqlContext) {
     sqlContext.clearCache();
     long recordCount = sqlContext.read().options(hudiOpts).format("org.apache.hudi").load(tablePath).count();
-    assertEquals(expected, recordCount);
+    // Named, so a one-line failure report says which of the near-identical count helpers it came from.
+    assertEquals(expected, recordCount, () -> "assertRecordCount(" + tablePath + ")");
   }
 
   void assertDistinctRecordCount(long expected, String tablePath, SQLContext sqlContext) {
@@ -573,7 +581,7 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
     sqlContext.read().options(hudiOpts).format("org.apache.hudi").load(tablePath).registerTempTable("tmp_trips");
     long recordCount =
         sqlContext.sql("select * from tmp_trips where haversine_distance is not NULL").count();
-    assertEquals(expected, recordCount);
+    assertEquals(expected, recordCount, () -> "assertDistanceCount(" + tablePath + ")");
   }
 
   void assertDistanceCountWithExactValue(long expected, String tablePath, SQLContext sqlContext) {
@@ -604,6 +612,15 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
   }
 
   public static class TestHelpers {
+
+    /**
+     * Default bound for {@link #waitFor(BooleanSupplier)}; generous, since it only exists to stop a hung poll
+     * running forever.
+     */
+    private static final long WAIT_FOR_TIMEOUT_SECS = 120;
+
+    /** The cadence production callers poll at; the helper's own tests pass a faster one of their own. */
+    private static final long POLL_INTERVAL_MS = 2000;
 
     static HoodieDeltaStreamer.Config makeDropAllConfig(String basePath, WriteOperationType op) {
       return makeConfig(basePath, op, Collections.singletonList(TestHoodieDeltaStreamer.DropAllTransformer.class.getName()));
@@ -706,33 +723,37 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
     static void assertAtleastNCompactionCommits(int minExpected, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage, tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().getCommitAndReplaceTimeline().filterCompletedInstants();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numCompactionCommits = timeline.countInstants();
-      assertTrue(minExpected <= numCompactionCommits, "Got=" + numCompactionCommits + ", exp >=" + minExpected);
+      assertTrue(minExpected <= numCompactionCommits,
+          "assertAtleastNCompactionCommits: Got=" + numCompactionCommits + ", exp >=" + minExpected);
     }
 
     static void assertAtleastNDeltaCommits(int minExpected, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().getDeltaCommitTimeline().filterCompletedInstants();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numDeltaCommits = timeline.countInstants();
-      assertTrue(minExpected <= numDeltaCommits, "Got=" + numDeltaCommits + ", exp >=" + minExpected);
+      assertTrue(minExpected <= numDeltaCommits,
+          "assertAtleastNDeltaCommits: Got=" + numDeltaCommits + ", exp >=" + minExpected);
     }
 
     static void assertAtleastNCompactionCommitsAfterCommit(int minExpected, String lastSuccessfulCommit, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().getCommitAndReplaceTimeline().findInstantsAfter(lastSuccessfulCommit).filterCompletedInstants();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numCompactionCommits = timeline.countInstants();
-      assertTrue(minExpected <= numCompactionCommits, "Got=" + numCompactionCommits + ", exp >=" + minExpected);
+      assertTrue(minExpected <= numCompactionCommits,
+          "assertAtleastNCompactionCommitsAfterCommit: Got=" + numCompactionCommits + ", exp >=" + minExpected);
     }
 
     static void assertAtleastNDeltaCommitsAfterCommit(int minExpected, String lastSuccessfulCommit, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.reloadActiveTimeline().getDeltaCommitTimeline().findInstantsAfter(lastSuccessfulCommit).filterCompletedInstants();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numDeltaCommits = timeline.countInstants();
-      assertTrue(minExpected <= numDeltaCommits, "Got=" + numDeltaCommits + ", exp >=" + minExpected);
+      assertTrue(minExpected <= numDeltaCommits,
+          "assertAtleastNDeltaCommitsAfterCommit: Got=" + numDeltaCommits + ", exp >=" + minExpected);
     }
 
     static HoodieInstant assertCommitMetadata(String expected, String tablePath, int totalCommits)
@@ -742,30 +763,133 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
       HoodieInstant lastInstant = timeline.lastInstant().get();
       HoodieCommitMetadata commitMetadata = timeline.readCommitMetadata(lastInstant);
       assertEquals(totalCommits, timeline.countInstants());
+      assertEquals(expected, commitMetadata.getMetadata(HoodieStreamer.CHECKPOINT_KEY));
+      assertNull(commitMetadata.getMetadata(STREAMER_CHECKPOINT_KEY_V2));
+      return lastInstant;
+    }
+
+    static HoodieInstant assertCommitMetadataForIncrSource(String expected, String tablePath, int totalCommits)
+        throws IOException {
+      HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
+      HoodieTimeline timeline = meta.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+      HoodieInstant lastInstant = timeline.lastInstant().get();
+      HoodieCommitMetadata commitMetadata = timeline.readCommitMetadata(lastInstant);
+      assertEquals(totalCommits, timeline.countInstants());
       if (meta.getTableConfig().getTableVersion().greaterThanOrEquals(HoodieTableVersion.EIGHT)) {
-        assertEquals(expected, commitMetadata.getMetadata(StreamerCheckpointV2.STREAMER_CHECKPOINT_KEY_V2));
+        assertEquals(expected, commitMetadata.getMetadata(STREAMER_CHECKPOINT_KEY_V2));
+        assertNull(commitMetadata.getMetadata(HoodieStreamer.CHECKPOINT_KEY));
       } else {
         assertEquals(expected, commitMetadata.getMetadata(HoodieStreamer.CHECKPOINT_KEY));
+        assertNull(commitMetadata.getMetadata(STREAMER_CHECKPOINT_KEY_V2));
       }
       return lastInstant;
     }
 
+    /**
+     * Polls {@code condition} until it holds, the deltastreamer future finishes, or the timeout expires.
+     *
+     * <p>On timeout the last error the condition threw is attached to the failure, so the report names the
+     * assertion that never held rather than only this method.
+     */
     static void waitTillCondition(Function<Boolean, Boolean> condition, Future dsFuture, long timeoutInSecs) throws Exception {
-      Future<Boolean> res = Executors.newSingleThreadExecutor().submit(() -> {
-        boolean ret = false;
-        while (!ret && !dsFuture.isDone()) {
-          try {
-            Thread.sleep(2000);
-            ret = condition.apply(true);
-            LOG.info("Condition completed successfully");
-          } catch (Throwable error) {
-            LOG.debug("Got error waiting for condition", error);
-            ret = false;
+      waitTillCondition(condition, dsFuture, timeoutInSecs, POLL_INTERVAL_MS);
+    }
+
+    /** The poll interval is a parameter only so this helper's own tests need not spend the production cadence. */
+    static void waitTillCondition(Function<Boolean, Boolean> condition, Future dsFuture, long timeoutInSecs,
+                                  long pollIntervalMs) throws Exception {
+      AtomicReference<Throwable> lastError = new AtomicReference<>();
+      AtomicInteger completedEvaluations = new AtomicInteger();
+      ExecutorService executor = Executors.newSingleThreadExecutor();
+      try {
+        Future<Boolean> res = executor.submit(() -> {
+          boolean ret = false;
+          // The executor check matters as well as the interrupt flag: the interrupt from shutdownNow is
+          // delivered once, and a condition that swallows it would otherwise leave the flag clear and keep
+          // this thread polling for the lifetime of the JVM.
+          while (!ret && !dsFuture.isDone() && !Thread.currentThread().isInterrupted() && !executor.isShutdown()) {
+            try {
+              Thread.sleep(pollIntervalMs);
+              ret = condition.apply(true);
+              completedEvaluations.incrementAndGet();
+              if (ret) {
+                log.info("Condition completed successfully");
+              }
+            } catch (InterruptedException interrupted) {
+              // Thread.sleep clears the interrupt flag when it throws, so catching this with everything
+              // else would re-enter the loop. Restore the flag and stop; this is not a condition failure,
+              // so it is deliberately not recorded as one.
+              Thread.currentThread().interrupt();
+              break;
+            } catch (Throwable error) {
+              log.debug("Got error waiting for condition", error);
+              lastError.set(error);
+              completedEvaluations.incrementAndGet();
+              ret = false;
+            }
           }
+          return ret;
+        });
+        try {
+          Boolean satisfied = res.get(timeoutInSecs, TimeUnit.SECONDS);
+          // Not a failure - the caller surfaces the streamer's own outcome - but the wait should still say
+          // what it was waiting for instead of looking like success.
+          if (!Boolean.TRUE.equals(satisfied)) {
+            // Read in the same order as the timeout path below, so describeProgress's note on the read
+            // order holds for both callers. The worker has finished here, so neither can be stale.
+            int completed = completedEvaluations.get();
+            Throwable last = lastError.get();
+            log.warn("Wait ended without the condition holding: {}. {}",
+                dsFuture.isDone() ? "the deltastreamer future finished" : "the polling thread was stopped",
+                describeProgress(last, completed));
+          }
+        } catch (TimeoutException e) {
+          int completed = completedEvaluations.get();
+          Throwable last = lastError.get();
+          Throwable cause = last == null ? e : last;
+          AssertionError failure = new AssertionError(describeTimeout(last, completed, timeoutInSecs), cause);
+          if (cause != e) {
+            // The condition's own error is the more useful cause, but the fact that this was a timeout is
+            // still part of the diagnosis, so it is carried along rather than dropped.
+            failure.addSuppressed(e);
+          }
+          throw failure;
         }
-        return ret;
-      });
-      res.get(timeoutInSecs, TimeUnit.SECONDS);
+      } finally {
+        // stop the polling thread: this method runs once per continuous-mode test, so a leak accumulates
+        executor.shutdownNow();
+      }
+    }
+
+    /**
+     * Builds the timeout report. Which of the three shapes it takes is the whole diagnostic: an error the
+     * condition threw, a condition that never completed an evaluation, or one that kept returning false.
+     */
+    static String describeTimeout(Throwable last, int completed, long timeoutInSecs) {
+      return String.format("Condition was not met within %d seconds. %s", timeoutInSecs,
+          describeProgress(last, completed));
+    }
+
+    /** The progress half of the report on its own, so an exit that is not a timeout can say the same thing. */
+    static String describeProgress(Throwable last, int completed) {
+      String detail;
+      if (last != null) {
+        // Tested first because the worker records the error before it increments the counter: a timeout
+        // landing between the two would otherwise report that no evaluation completed. lastError is only
+        // ever set, never cleared, so its presence is decisive in every interleaving. The reader takes the
+        // counter first, the opposite order, so any skew between the two reads lands in this branch - a real
+        // error reported with a possibly stale count - rather than in the "returned false without throwing"
+        // branch, which would deny an error that did happen.
+        detail = String.format("%d evaluations completed; the last failure reported was: %s", completed, last);
+      } else if (completed == 0) {
+        // Distinguishes a condition that is stuck part-way through its first evaluation - a hung Spark
+        // read, say - from one that simply kept returning false.
+        detail = "No evaluation of the condition completed, so it was still running or never started.";
+      } else {
+        detail = String.format("%d evaluations completed and returned false without throwing, "
+            + "so there is no further detail.", completed);
+      }
+      return detail;
     }
 
     /**
@@ -773,11 +897,24 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
      * @param booleanSupplier Boolean supplier
      */
     static void waitFor(BooleanSupplier booleanSupplier) {
+      waitFor(booleanSupplier, WAIT_FOR_TIMEOUT_SECS);
+    }
+
+    static void waitFor(BooleanSupplier booleanSupplier, long timeoutSecs) {
+      // Bounded, and the interrupt is restored rather than swallowed: this runs inside conditions passed to
+      // waitTillCondition, so swallowing it would defeat the stop that shutdownNow signals.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSecs);
       while (!booleanSupplier.getAsBoolean()) {
+        // Subtraction rather than a bare comparison: nanoTime is only meaningful as a difference, so this is
+        // the form its javadoc documents as overflow-safe.
+        if (System.nanoTime() - deadline > 0) {
+          throw new AssertionError(String.format("Condition did not hold within %d seconds", timeoutSecs));
+        }
         try {
           Thread.sleep(5);
-        } catch (Throwable error) {
-          LOG.debug("Got error waiting for condition", error);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError("Interrupted while waiting for condition", interrupted);
         }
       }
     }
@@ -785,63 +922,63 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
     static void assertAtLeastNCommits(int minExpected, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().filterCompletedInstants();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numDeltaCommits = timeline.countInstants();
-      assertTrue(minExpected <= numDeltaCommits, "Got=" + numDeltaCommits + ", exp >=" + minExpected);
+      assertTrue(minExpected <= numDeltaCommits, "assertAtLeastNCommits: Got=" + numDeltaCommits + ", exp >=" + minExpected);
     }
 
     static void assertAtLeastNReplaceCommits(int minExpected, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().getCompletedReplaceTimeline();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numDeltaCommits = timeline.countInstants();
-      assertTrue(minExpected <= numDeltaCommits, "Got=" + numDeltaCommits + ", exp >=" + minExpected);
+      assertTrue(minExpected <= numDeltaCommits, "assertAtLeastNReplaceCommits: Got=" + numDeltaCommits + ", exp >=" + minExpected);
     }
 
     static void assertPendingIndexCommit(String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.reloadActiveTimeline().getAllCommitsTimeline().filterPendingIndexTimeline();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numIndexCommits = timeline.countInstants();
-      assertEquals(1, numIndexCommits, "Got=" + numIndexCommits + ", exp=1");
+      assertEquals(1, numIndexCommits, "assertPendingIndexCommit: Got=" + numIndexCommits + ", exp=1");
     }
 
     static void assertCompletedIndexCommit(String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.reloadActiveTimeline().getAllCommitsTimeline().filterCompletedIndexTimeline();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numIndexCommits = timeline.countInstants();
-      assertEquals(1, numIndexCommits, "Got=" + numIndexCommits + ", exp=1");
+      assertEquals(1, numIndexCommits, "assertCompletedIndexCommit: Got=" + numIndexCommits + ", exp=1");
     }
 
     static void assertNoReplaceCommits(String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().getCompletedReplaceTimeline();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numDeltaCommits = timeline.countInstants();
-      assertEquals(0, numDeltaCommits, "Got=" + numDeltaCommits + ", exp =" + 0);
+      assertEquals(0, numDeltaCommits, "assertNoReplaceCommits: Got=" + numDeltaCommits + ", exp =" + 0);
     }
 
     static void assertAtLeastNClusterRequests(int minExpected, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().filterPendingClusteringTimeline();
-      LOG.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numDeltaCommits = timeline.countInstants();
-      assertTrue(minExpected <= numDeltaCommits, "Got=" + numDeltaCommits + ", exp >=" + minExpected);
+      assertTrue(minExpected <= numDeltaCommits, "assertAtLeastNClusterRequests: Got=" + numDeltaCommits + ", exp >=" + minExpected);
     }
 
     static void assertAtLeastNCommitsAfterRollback(int minExpectedRollback, int minExpectedCommits, String tablePath) {
       HoodieTableMetaClient meta = createMetaClient(storage.getConf(), tablePath);
       HoodieTimeline timeline = meta.getActiveTimeline().getRollbackTimeline().filterCompletedInstants();
-      LOG.info("Rollback Timeline Instants={}", meta.getActiveTimeline().getInstants());
+      log.info("Rollback Timeline Instants={}", meta.getActiveTimeline().getInstants());
       int numRollbackCommits = timeline.countInstants();
-      assertTrue(minExpectedRollback <= numRollbackCommits, "Got=" + numRollbackCommits + ", exp >=" + minExpectedRollback);
+      assertTrue(minExpectedRollback <= numRollbackCommits, "assertAtLeastNCommitsAfterRollback: Got=" + numRollbackCommits + ", exp >=" + minExpectedRollback);
       HoodieInstant firstRollback = timeline.getInstants().get(0);
       //
       HoodieTimeline commitsTimeline = meta.getActiveTimeline().filterCompletedInstants()
           .filter(instant -> compareTimestamps(instant.requestedTime(), GREATER_THAN, firstRollback.requestedTime()));
       int numCommits = commitsTimeline.countInstants();
-      assertTrue(minExpectedCommits <= numCommits, "Got=" + numCommits + ", exp >=" + minExpectedCommits);
+      assertTrue(minExpectedCommits <= numCommits, "assertAtLeastNCommitsAfterRollback: Got=" + numCommits + ", exp >=" + minExpectedCommits);
     }
   }
 
@@ -861,5 +998,51 @@ public class HoodieDeltaStreamerTestBase extends UtilitiesTestBase {
 
   protected void syncOnce(HoodieStreamer.Config cfg, Option<TypedProperties> properties) throws Exception {
     syncOnce(new HoodieStreamer(cfg, jsc, properties));
+  }
+
+  protected void addRecordMerger(HoodieRecordType type, List<String> hoodieConfig) {
+    if (type == HoodieRecordType.SPARK) {
+      Map<String, String> opts = new HashMap<>();
+      opts.put(HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key(), DefaultSparkRecordMerger.class.getName());
+      opts.put(HoodieStorageConfig.LOGFILE_DATA_BLOCK_FORMAT.key(), "parquet");
+      opts.put(HoodieWriteConfig.RECORD_MERGE_MODE.key(), RecordMergeMode.EVENT_TIME_ORDERING.name());
+      for (Map.Entry<String, String> entry : opts.entrySet()) {
+        hoodieConfig.add(String.format("%s=%s", entry.getKey(), entry.getValue()));
+      }
+      hudiOpts.putAll(opts);
+    }
+  }
+
+  protected void prepareJsonKafkaDFSSource(String propsFileName, String autoResetValue, String topicName) throws IOException {
+    prepareJsonKafkaDFSSource(propsFileName, autoResetValue, topicName, null, false);
+  }
+
+  protected void prepareJsonKafkaDFSSource(String propsFileName, String autoResetValue, String topicName, Map<String, String> extraProps, boolean shouldAddOffsets) throws IOException {
+    // Properties used for testing delta-streamer with JsonKafka source
+    TypedProperties props = new TypedProperties();
+    populateAllCommonProps(props, basePath, testUtils.brokerAddress());
+    props.setProperty("include", "base.properties");
+    props.setProperty("hoodie.embed.timeline.server", "false");
+    props.setProperty("hoodie.datasource.write.recordkey.field", "_row_key");
+    props.setProperty("hoodie.datasource.write.partitionpath.field", "driver");
+    props.setProperty("hoodie.streamer.source.dfs.root", JSON_KAFKA_SOURCE_ROOT);
+    props.setProperty("hoodie.streamer.source.kafka.topic", topicName);
+    props.setProperty("hoodie.streamer.source.kafka.checkpoint.type", kafkaCheckpointType);
+    props.setProperty("hoodie.streamer.schemaprovider.source.schema.file", basePath + "/source_uber.avsc");
+    props.setProperty("hoodie.streamer.schemaprovider.target.schema.file", basePath + "/target_uber.avsc");
+    props.setProperty("auto.offset.reset", autoResetValue);
+    if (extraProps != null && !extraProps.isEmpty()) {
+      extraProps.forEach(props::setProperty);
+    }
+    props.setProperty(HoodieStreamerConfig.KAFKA_APPEND_OFFSETS.key(),
+        Boolean.toString(shouldAddOffsets));
+    UtilitiesTestBase.Helpers.savePropsToDFS(props, storage, basePath + "/" + propsFileName);
+  }
+
+  protected void syncAndAssertRecordCount(HoodieDeltaStreamer.Config cfg, Integer expected, String tableBasePath, String metadata, Integer totalCommits) throws Exception {
+    syncOnce(cfg);
+    assertRecordCount(expected, tableBasePath, sqlContext);
+    assertDistanceCount(expected, tableBasePath, sqlContext);
+    TestHelpers.assertCommitMetadata(metadata, tableBasePath, totalCommits);
   }
 }

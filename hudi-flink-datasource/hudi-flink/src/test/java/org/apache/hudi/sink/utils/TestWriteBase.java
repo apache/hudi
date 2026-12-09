@@ -20,6 +20,7 @@ package org.apache.hudi.sink.utils;
 
 import org.apache.hudi.client.HoodieFlinkWriteClient;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -33,16 +34,16 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.sink.event.CommitAckEvent;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
-import org.apache.hudi.sink.partitioner.index.IndexBackend;
 import org.apache.hudi.sink.partitioner.index.GlobalRecordLevelIndexBackend;
+import org.apache.hudi.sink.partitioner.index.IndexBackend;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestUtils;
-import org.apache.hudi.metadata.HoodieTableMetadata;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
@@ -586,7 +587,7 @@ public class TestWriteBase {
             }
           } else {
             if (ignoreLogs) {
-              if (!file.getName().startsWith(".")) {
+              if (FSUtils.isBaseFile(file.getName())) {
                 return true;
               }
             } else {
@@ -616,6 +617,16 @@ public class TestWriteBase {
 
     public TestHarness checkWrittenDataCOW(Map<String, List<String>> expected) throws IOException {
       TestData.checkWrittenDataCOW(this.baseFile, expected);
+      return this;
+    }
+
+    /**
+     * Checks base-file records without Hudi metadata fields.
+     */
+    public TestHarness checkWrittenDataNoMeta(
+        Map<String, String> expected,
+        int partitions) throws IOException {
+      TestData.checkWrittenData(this.baseFile, expected, partitions, TestData::filterOutVariablesWithoutHudiMetadata);
       return this;
     }
 

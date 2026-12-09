@@ -38,8 +38,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -307,6 +307,19 @@ public class TestHoodieListDataPairData {
     List<Pair<String, Pair<String, String>>> result = joined.collectAsList();
 
     assertEquals(expected, result, "Join result does not match expected output");
+  }
+
+  @Test
+  void testJoinOfEagerDataKeepsEveryPair() {
+    // The stream of eager data is parallel
+    List<Pair<Integer, Integer>> leftData = IntStream.range(0, 10000).mapToObj(i -> Pair.of(i % 3, i)).collect(Collectors.toList());
+    List<Pair<Integer, Pair<Integer, String>>> expected = leftData.stream().filter(pair -> pair.getKey() == 0)
+        .map(pair -> Pair.of(0, Pair.of(pair.getValue(), "matched"))).collect(Collectors.toList());
+    for (int i = 0; i < 10; i++) {
+      HoodiePairData<Integer, Pair<Integer, String>> joined = HoodieListPairData.eager(leftData)
+          .join(HoodieListPairData.eager(Collections.singletonList(Pair.of(0, "matched"))));
+      assertEquals(expected, joined.collectAsList());
+    }
   }
 
   @Test

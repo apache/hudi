@@ -27,41 +27,29 @@ import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.client.RunsTableService;
 import org.apache.hudi.client.WriteStatus;
-import org.apache.hudi.common.config.HoodieConfig;
-import org.apache.hudi.common.config.HoodieMetadataConfig;
-import org.apache.hudi.common.data.HoodieListData;
-import org.apache.hudi.common.model.ActionType;
 import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.engine.HoodieEngineContext;
-import org.apache.hudi.common.engine.HoodieReaderContext;
-import org.apache.hudi.common.engine.ReaderContextFactory;
+import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.function.SerializableBiFunction;
 import org.apache.hudi.common.function.SerializableFunction;
+import org.apache.hudi.common.model.ActionType;
 import org.apache.hudi.common.model.FileSlice;
-import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroup;
 import org.apache.hudi.common.model.HoodieFileGroupId;
-import org.apache.hudi.common.model.HoodieIndexDefinition;
-import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
-import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
-import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.schema.HoodieSchemaCache;
-import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.log.HoodieLogFormat;
-import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
-import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
-import org.apache.hudi.common.table.read.HoodieFileGroupReader;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
@@ -69,11 +57,12 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantGenerator;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.CompactionUtils;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.HoodieTimer;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
-import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
@@ -81,76 +70,66 @@ import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieIndexException;
 import org.apache.hudi.exception.HoodieMetadataException;
 import org.apache.hudi.exception.TableNotFoundException;
-import org.apache.hudi.index.record.HoodieRecordIndex;
-import org.apache.hudi.internal.schema.InternalSchema;
-import org.apache.hudi.internal.schema.utils.SerDeHelper;
-import org.apache.hudi.io.storage.HoodieAvroFileReader;
-import org.apache.hudi.io.storage.HoodieIOFactory;
-import org.apache.hudi.metadata.HoodieTableMetadataUtil.DirectoryInfo;
+import org.apache.hudi.metadata.index.EngineIndexerSupport;
+import org.apache.hudi.metadata.index.Indexer;
+import org.apache.hudi.metadata.index.IndexerFactory;
+import org.apache.hudi.metadata.index.model.DataPartitionAndRecords;
+import org.apache.hudi.metadata.index.model.IndexCleanContext;
+import org.apache.hudi.metadata.index.model.IndexInitializationContext;
+import org.apache.hudi.metadata.index.model.IndexInitializationPlan;
+import org.apache.hudi.metadata.index.model.IndexPartitionAndRecords;
+import org.apache.hudi.metadata.index.model.IndexRestoreContext;
+import org.apache.hudi.metadata.index.model.IndexUpdateContext;
+import org.apache.hudi.metadata.model.DirectoryInfo;
+import org.apache.hudi.metadata.model.FileInfo;
+import org.apache.hudi.metadata.model.FileSliceAndPartition;
 import org.apache.hudi.storage.HoodieStorage;
-import org.apache.hudi.storage.HoodieStorageUtils;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.BulkInsertPartitioner;
-import org.apache.hudi.util.Lazy;
 
 import lombok.Getter;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.config.HoodieMetadataConfig.DEFAULT_METADATA_POPULATE_META_FIELDS;
-import static org.apache.hudi.common.schema.HoodieSchemaUtils.getRecordKeySchema;
 import static org.apache.hudi.common.table.HoodieTableConfig.TIMELINE_HISTORY_PATH;
 import static org.apache.hudi.common.table.timeline.HoodieInstant.State.REQUESTED;
 import static org.apache.hudi.common.table.timeline.HoodieTimeline.COMMIT_ACTION;
 import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN_OR_EQUALS;
 import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
+import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.createEmptyFileGroupLogFile;
 import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.createMetadataWriteConfig;
 import static org.apache.hudi.metadata.HoodieTableMetadata.METADATA_TABLE_NAME_SUFFIX;
 import static org.apache.hudi.metadata.HoodieTableMetadata.SOLO_COMMIT_TIMESTAMP;
-import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX_PREFIX;
-import static org.apache.hudi.metadata.HoodieTableMetadataUtil.createRecordIndexDefinition;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.existingIndexVersionOrDefault;
-import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getExpressionIndexPartitionsToInit;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getInflightMetadataPartitions;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getPartitionLatestFileSlicesIncludingInflight;
-import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getProjectedSchemaForExpressionIndex;
-import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getSecondaryIndexPartitionsToInit;
-import static org.apache.hudi.metadata.HoodieTableMetadataUtil.readRecordKeysFromBaseFiles;
-import static org.apache.hudi.metadata.MetadataPartitionType.BLOOM_FILTERS;
 import static org.apache.hudi.metadata.MetadataPartitionType.COLUMN_STATS;
-import static org.apache.hudi.metadata.MetadataPartitionType.EXPRESSION_INDEX;
 import static org.apache.hudi.metadata.MetadataPartitionType.FILES;
 import static org.apache.hudi.metadata.MetadataPartitionType.PARTITION_STATS;
 import static org.apache.hudi.metadata.MetadataPartitionType.RECORD_INDEX;
 import static org.apache.hudi.metadata.MetadataPartitionType.SECONDARY_INDEX;
 import static org.apache.hudi.metadata.MetadataPartitionType.fromPartitionPath;
-import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.convertWriteStatsToSecondaryIndexRecords;
-import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.readSecondaryKeysFromFileSlices;
 
 /**
  * Writer implementation backed by an internal hudi table. Partition and file listing are saved within an internal MOR table
@@ -159,18 +138,13 @@ import static org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils.readS
  *
  * @param <I> Type of input for the write client
  */
+@Slf4j
 public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTableMetadataWriter<I, O>, RunsTableService {
-
-  static final Logger LOG = LoggerFactory.getLogger(HoodieBackedTableMetadataWriter.class);
 
   // Virtual keys support for metadata table. This Field is
   // from the metadata payload schema.
   private static final String RECORD_KEY_FIELD_NAME = HoodieMetadataPayload.KEY_FIELD_NAME;
 
-  // Average size of a record saved within the record index.
-  // Record index has a fixed size schema. This has been calculated based on experiments with default settings
-  // for block size (1MB), compression (GZ) and disabling the hudi metadata fields.
-  private static final int RECORD_INDEX_AVERAGE_RECORD_SIZE = 48;
   private transient BaseHoodieWriteClient<?, I, ?, O> writeClient;
 
   protected HoodieWriteConfig metadataWriteConfig;
@@ -184,7 +158,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   private boolean hasPartitionsStateChanged = false;
   protected final transient HoodieEngineContext engineContext;
   @Getter
-  protected final List<MetadataPartitionType> enabledPartitionTypes;
+  protected final transient Map<MetadataPartitionType, Indexer> enabledIndexerMap;
+  protected final transient EngineIndexerSupport engineIndexerSupport;
 
   // Is the MDT bootstrapped and ready to be read from
   @Getter
@@ -196,8 +171,9 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
                                             HoodieWriteConfig writeConfig,
                                             HoodieFailedWritesCleaningPolicy failedWritesCleaningPolicy,
                                             HoodieEngineContext engineContext,
+                                            EngineIndexerSupport engineIndexerSupport,
                                             Option<String> inflightInstantTimestamp) {
-    this(storageConf, writeConfig, failedWritesCleaningPolicy, engineContext, inflightInstantTimestamp, false);
+    this(storageConf, writeConfig, failedWritesCleaningPolicy, engineContext, engineIndexerSupport, inflightInstantTimestamp, false);
   }
 
   /**
@@ -214,6 +190,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
                                             HoodieWriteConfig writeConfig,
                                             HoodieFailedWritesCleaningPolicy failedWritesCleaningPolicy,
                                             HoodieEngineContext engineContext,
+                                            EngineIndexerSupport engineIndexerSupport,
                                             Option<String> inflightInstantTimestamp,
                                             boolean streamingWritesEnabled) {
     this.dataWriteConfig = writeConfig;
@@ -223,22 +200,19 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     this.dataMetaClient = HoodieTableMetaClient.builder().setConf(storageConf.newInstance())
         .setBasePath(dataWriteConfig.getBasePath())
         .setTimeGeneratorConfig(dataWriteConfig.getTimeGeneratorConfig()).build();
-    this.enabledPartitionTypes = getEnabledPartitions(dataWriteConfig.getMetadataConfig(), dataMetaClient);
+    this.enabledIndexerMap = IndexerFactory.getEnabledIndexerMap(engineContext, dataWriteConfig, dataMetaClient, engineIndexerSupport);
+    this.engineIndexerSupport = engineIndexerSupport;
     if (writeConfig.isMetadataTableEnabled()) {
       this.metadataWriteConfig = createMetadataWriteConfig(writeConfig, failedWritesCleaningPolicy, dataMetaClient.getTableConfig().getTableVersion());
       try {
         initRegistry();
         initialized = initializeIfNeeded(dataMetaClient, inflightInstantTimestamp);
       } catch (IOException e) {
-        LOG.error("Failed to initialize metadata table", e);
+        log.error("Failed to initialize metadata table", e);
       }
     }
     ValidationUtils.checkArgument(!initialized || this.metadata != null, "MDT Reader should have been opened post initialization");
     this.streamingWritesEnabled = streamingWritesEnabled;
-  }
-
-  List<MetadataPartitionType> getEnabledPartitions(HoodieMetadataConfig metadataConfig, HoodieTableMetaClient metaClient) {
-    return MetadataPartitionType.getEnabledPartitions(metadataConfig, metaClient);
   }
 
   private void mayBeReinitMetadataReader() {
@@ -289,26 +263,26 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   protected boolean initializeIfNeeded(HoodieTableMetaClient dataMetaClient,
                                        Option<String> inflightInstantTimestamp) throws IOException {
     HoodieTimer timer = HoodieTimer.start();
-    List<MetadataPartitionType> metadataPartitionsToInit = new ArrayList<>(MetadataPartitionType.getValidValues().length);
+    Map<MetadataPartitionType, Indexer> indexerMapForPartitionsToInit = new HashMap<>();
 
     try {
       boolean exists = metadataTableExists(dataMetaClient);
       if (!exists) {
         // FILES partition is always required
-        metadataPartitionsToInit.add(FILES);
+        indexerMapForPartitionsToInit.put(FILES, enabledIndexerMap.get(FILES));
       }
 
       // check if any of the enabled partition types needs to be initialized
       // NOTE: It needs to be guarded by async index config because if that is enabled then initialization happens through the index scheduler.
       if (!dataWriteConfig.isMetadataAsyncIndex()) {
         Set<String> completedPartitions = dataMetaClient.getTableConfig().getMetadataPartitions();
-        LOG.info("Async metadata indexing disabled and following partitions already initialized: {}", completedPartitions);
-        this.enabledPartitionTypes.stream()
-            .filter(p -> !completedPartitions.contains(p.getPartitionPath()) && !FILES.equals(p))
-            .forEach(metadataPartitionsToInit::add);
+        log.info("Async metadata indexing disabled and following partitions already initialized: {}", completedPartitions);
+        this.enabledIndexerMap.entrySet().stream()
+            .filter(e -> !completedPartitions.contains(e.getKey().getPartitionPath()) && FILES != e.getKey())
+            .forEach(e -> indexerMapForPartitionsToInit.put(e.getKey(), e.getValue()));
       }
 
-      if (metadataPartitionsToInit.isEmpty()) {
+      if (indexerMapForPartitionsToInit.isEmpty()) {
         // No partitions left to initialize, since all the metadata enabled partitions are either initialized before
         // or current in the process of initialization.
         initMetadataReader();
@@ -318,14 +292,14 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       // If there is no commit on the dataset yet, use the SOLO_COMMIT_TIMESTAMP as the instant time for initial commit
       // Otherwise, we use the timestamp of the latest completed action.
       String dataTableInstantTime = dataMetaClient.getActiveTimeline().filterCompletedInstants().lastInstant().map(HoodieInstant::requestedTime).orElse(SOLO_COMMIT_TIMESTAMP);
-      if (!initializeFromFilesystem(dataTableInstantTime, metadataPartitionsToInit, inflightInstantTimestamp)) {
-        LOG.error("Failed to initialize MDT from filesystem");
+      if (!initializeFromFilesystem(dataTableInstantTime, indexerMapForPartitionsToInit, inflightInstantTimestamp)) {
+        log.error("Failed to initialize MDT from filesystem");
         return false;
       }
       metrics.ifPresent(m -> m.updateMetrics(HoodieMetadataMetrics.INITIALIZE_STR, timer.endTimer()));
       return true;
     } catch (IOException | HoodieIOException e) {
-      LOG.error("Failed to initialize metadata table. Disabling the writer.", e);
+      log.error("Failed to initialize metadata table. Disabling the writer.", e);
       return false;
     }
   }
@@ -343,7 +317,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
             .setBasePath(metadataWriteConfig.getBasePath())
             .setTimeGeneratorConfig(dataWriteConfig.getTimeGeneratorConfig()).build();
         if (DEFAULT_METADATA_POPULATE_META_FIELDS != metadataMetaClient.getTableConfig().populateMetaFields()) {
-          LOG.info("Re-initiating metadata table properties since populate meta fields have changed");
+          log.info("Re-initiating metadata table properties since populate meta fields have changed");
           metadataMetaClient = initializeMetaClient();
         }
       } catch (TableNotFoundException e) {
@@ -357,7 +331,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
     if (reInitialize) {
       metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.REBOOTSTRAP_STR, 1));
-      LOG.info("Deleting Metadata Table directory so that it can be re-initialized");
+      log.info("Deleting Metadata Table directory so that it can be re-initialized");
       HoodieTableMetadataUtil.deleteMetadataTable(dataMetaClient, engineContext, false);
       exists = false;
     }
@@ -378,7 +352,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    */
   private boolean isBootstrapNeeded(Option<HoodieInstant> latestMetadataInstant) {
     if (!latestMetadataInstant.isPresent()) {
-      LOG.warn("Metadata Table will need to be re-initialized as no instants were found");
+      log.warn("Metadata Table will need to be re-initialized as no instants were found");
       return true;
     }
     return false;
@@ -391,11 +365,13 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   /**
    * Initialize the Metadata Table by listing files and partitions from the file system.
    *
-   * @param dataTableInstantTime     Timestamp to use for the commit
-   * @param partitionsToInit         List of MDT partitions to initialize
-   * @param inflightInstantTimestamp Current action instant responsible for this initialization
+   * @param dataTableInstantTime          timestamp to use for the commit
+   * @param indexerMapForPartitionsToInit map of metadata partition type to indexer for partitions to initialize
+   * @param inflightInstantTimestamp      current action instant responsible for this initialization
    */
-  private boolean initializeFromFilesystem(String dataTableInstantTime, List<MetadataPartitionType> partitionsToInit, Option<String> inflightInstantTimestamp) throws IOException {
+  private boolean initializeFromFilesystem(String dataTableInstantTime,
+                                           Map<MetadataPartitionType, Indexer> indexerMapForPartitionsToInit,
+                                           Option<String> inflightInstantTimestamp) throws IOException {
     Set<String> pendingDataInstants = getPendingDataInstants(dataMetaClient);
     if (!shouldInitializeFromFilesystem(pendingDataInstants, inflightInstantTimestamp)) {
       return false;
@@ -404,8 +380,6 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     // FILES partition is always required and is initialized first
     boolean filesPartitionAvailable = dataMetaClient.getTableConfig().isMetadataPartitionAvailable(FILES);
     if (!filesPartitionAvailable) {
-      partitionsToInit.remove(FILES);
-      partitionsToInit.add(0, FILES);
       // Initialize the metadata table for the first time
       metadataMetaClient = initializeMetaClient();
     } else {
@@ -420,7 +394,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     }
 
     // Already initialized partitions can be ignored
-    partitionsToInit.removeIf(metadataPartition -> dataMetaClient.getTableConfig().isMetadataPartitionAvailable((metadataPartition)));
+    indexerMapForPartitionsToInit.keySet().removeIf(
+        metadataPartition -> dataMetaClient.getTableConfig().isMetadataPartitionAvailable(metadataPartition));
 
     // Get a complete list of files and partitions from the file system or from already initialized FILES partition of MDT
     List<DirectoryInfo> partitionInfoList;
@@ -429,113 +404,93 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     } else {
       // if auto initialization is enabled, then we need to list all partitions from the file system
       if (dataWriteConfig.getMetadataConfig().shouldAutoInitialize()) {
-        partitionInfoList = listAllPartitionsFromFilesystem(dataTableInstantTime, pendingDataInstants);
+        partitionInfoList = listAllPartitionsFromFilesystem(dataTableInstantTime, pendingDataInstants,
+            dataWriteConfig.getMetadataConfig().shouldSkipZeroSizeFilesOnInitialize());
       } else {
         // if auto initialization is disabled, we can return an empty list
         partitionInfoList = Collections.emptyList();
       }
     }
-    Map<String, Map<String, Long>> partitionIdToAllFilesMap = partitionInfoList.stream()
-        .map(p -> {
-          String partitionName = HoodieTableMetadataUtil.getPartitionIdentifierForFilesPartition(p.getRelativePath());
-          return Pair.of(partitionName, p.getFilenameToSizeMap());
-        })
-        .collect(Collectors.toMap(Pair::getKey, Pair::getValue));
+    Map<String, List<FileInfo>> partitionIdToAllFilesMap = DirectoryInfo.getPartitionToFileInfo(partitionInfoList);
+    Lazy<List<FileSliceAndPartition>> lazyMergedFileSlices = getLazyMergedFileSlices();
 
-    // validate that each index is eligible to be initialized
-    Iterator<MetadataPartitionType> iterator = partitionsToInit.iterator();
-    while (iterator.hasNext()) {
-      MetadataPartitionType partitionType = iterator.next();
-      if (partitionType == PARTITION_STATS && !dataMetaClient.getTableConfig().isTablePartitioned()) {
-        // Partition stats index cannot be enabled for a non-partitioned table
-        iterator.remove();
-        this.enabledPartitionTypes.remove(partitionType);
-      }
+    // FILES partition should always be initialized first if enabled
+    if (!filesPartitionAvailable) {
+      initializeMetadataPartition(FILES, indexerMapForPartitionsToInit.get(FILES),
+          dataTableInstantTime, partitionIdToAllFilesMap, lazyMergedFileSlices);
     }
 
-    // For a fresh table, defer RLI initialization
-    if (dataWriteConfig.getMetadataConfig().shouldDeferRliInitForFreshTable() && this.enabledPartitionTypes.contains(RECORD_INDEX)
-        && dataMetaClient.getActiveTimeline().filterCompletedInstants().countInstants() == 0) {
-      this.enabledPartitionTypes.remove(RECORD_INDEX);
-      partitionsToInit.remove(RECORD_INDEX);
-    }
-
-    Lazy<List<Pair<String, FileSlice>>> lazyLatestMergedPartitionFileSliceList = getLazyLatestMergedPartitionFileSliceList();
-    for (MetadataPartitionType partitionType : partitionsToInit) {
-      // Find the commit timestamp to use for this partition. Each initialization should use its own unique commit time.
-      String instantTimeForPartition = generateUniqueInstantTime(dataTableInstantTime);
-      String partitionTypeName = partitionType.name();
-      LOG.info("Initializing MDT partition {} at instant {}", partitionTypeName, instantTimeForPartition);
-      String relativePartitionPath;
-      Pair<Integer, HoodieData<HoodieRecord>> fileGroupCountAndRecordsPair;
-      Lazy<Option<HoodieSchema>> tableSchema = Lazy.lazily(() -> HoodieTableMetadataUtil.tryResolveSchemaForTable(dataMetaClient));
-      try {
-        switch (partitionType) {
-          case FILES:
-            fileGroupCountAndRecordsPair = initializeFilesPartition(partitionIdToAllFilesMap);
-            initializeFilegroupsAndCommit(partitionType, FILES.getPartitionPath(), fileGroupCountAndRecordsPair, instantTimeForPartition);
-            break;
-          case BLOOM_FILTERS:
-            fileGroupCountAndRecordsPair = initializeBloomFiltersPartition(dataTableInstantTime, partitionIdToAllFilesMap);
-            initializeFilegroupsAndCommit(partitionType, BLOOM_FILTERS.getPartitionPath(), fileGroupCountAndRecordsPair, instantTimeForPartition);
-            break;
-          case COLUMN_STATS:
-            Pair<List<String>, Pair<Integer, HoodieData<HoodieRecord>>> colStatsColumnsAndRecord = initializeColumnStatsPartition(partitionIdToAllFilesMap, tableSchema);
-            fileGroupCountAndRecordsPair = colStatsColumnsAndRecord.getValue();
-            initializeFilegroupsAndCommit(partitionType, COLUMN_STATS.getPartitionPath(), fileGroupCountAndRecordsPair, instantTimeForPartition, colStatsColumnsAndRecord.getKey());
-            break;
-          case RECORD_INDEX:
-            boolean isPartitionedRLI = dataWriteConfig.isRecordLevelIndexEnabled();
-            initializeFilegroupsAndCommitToRecordIndexPartition(instantTimeForPartition, lazyLatestMergedPartitionFileSliceList, isPartitionedRLI);
-            break;
-          case EXPRESSION_INDEX:
-            Set<String> expressionIndexPartitionsToInit = getExpressionIndexPartitionsToInit(partitionType, dataWriteConfig.getMetadataConfig(), dataMetaClient);
-            if (expressionIndexPartitionsToInit.size() != 1) {
-              if (expressionIndexPartitionsToInit.size() > 1) {
-                LOG.warn("Skipping expression index initialization as only one expression index bootstrap at a time is supported for now. Provided: {}", expressionIndexPartitionsToInit);
-              }
-              continue;
-            }
-            relativePartitionPath = expressionIndexPartitionsToInit.iterator().next();
-            fileGroupCountAndRecordsPair = initializeExpressionIndexPartition(relativePartitionPath, dataTableInstantTime, lazyLatestMergedPartitionFileSliceList, tableSchema);
-            initializeFilegroupsAndCommit(partitionType, relativePartitionPath, fileGroupCountAndRecordsPair, instantTimeForPartition);
-            break;
-          case PARTITION_STATS:
-            // For PARTITION_STATS, COLUMN_STATS should also be enabled
-            if (!dataWriteConfig.isMetadataColumnStatsIndexEnabled()) {
-              LOG.debug("Skipping partition stats initialization as column stats index is not enabled. Please enable {}",
-                  HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key());
-              continue;
-            }
-            fileGroupCountAndRecordsPair = initializePartitionStatsIndex(lazyLatestMergedPartitionFileSliceList, tableSchema);
-            initializeFilegroupsAndCommit(partitionType, PARTITION_STATS.getPartitionPath(), fileGroupCountAndRecordsPair, instantTimeForPartition);
-            break;
-          case SECONDARY_INDEX:
-            Set<String> secondaryIndexPartitionsToInit = getSecondaryIndexPartitionsToInit(partitionType, dataWriteConfig.getMetadataConfig(), dataMetaClient);
-            if (secondaryIndexPartitionsToInit.size() != 1) {
-              if (secondaryIndexPartitionsToInit.size() > 1) {
-                LOG.warn("Skipping secondary index initialization as only one secondary index bootstrap at a time is supported for now. Provided: {}", secondaryIndexPartitionsToInit);
-              }
-              continue;
-            }
-            relativePartitionPath = secondaryIndexPartitionsToInit.iterator().next();
-            fileGroupCountAndRecordsPair = initializeSecondaryIndexPartition(relativePartitionPath, lazyLatestMergedPartitionFileSliceList);
-            initializeFilegroupsAndCommit(partitionType, relativePartitionPath, fileGroupCountAndRecordsPair, instantTimeForPartition);
-            break;
-          default:
-            throw new HoodieMetadataException(String.format("Unsupported MDT partition type: %s", partitionType));
-        }
-      } catch (Exception e) {
-        String metricKey = partitionType.getPartitionPath() + "_" + HoodieMetadataMetrics.BOOTSTRAP_ERR_STR;
-        metrics.ifPresent(m -> m.setMetric(metricKey, 1));
-        String errMsg = String.format("Bootstrap on %s partition failed for %s",
-            partitionType.getPartitionPath(), metadataMetaClient.getBasePath());
-        LOG.error(errMsg, e);
-        throw new HoodieMetadataException(errMsg, e);
-      }
-      hasPartitionsStateChanged = true;
-    }
+    indexerMapForPartitionsToInit.entrySet().stream().filter(e -> e.getKey() != FILES).forEach(
+        e -> {
+          try {
+            initializeMetadataPartition(e.getKey(), e.getValue(), dataTableInstantTime, partitionIdToAllFilesMap, lazyMergedFileSlices);
+          } catch (IOException ex) {
+            throw new HoodieMetadataException("Failed to initialize metadata partition: " + e.getKey(), ex);
+          }
+        });
     return true;
+  }
+
+  private void initializeMetadataPartition(
+      MetadataPartitionType partitionType,
+      Indexer indexer,
+      String dataTableInstantTime,
+      Map<String, List<FileInfo>> partitionToAllFilesMap,
+      Lazy<List<FileSliceAndPartition>> lazyMergedFileSlices) throws IOException {
+    String instantTimeForPartition = generateUniqueInstantTime(dataTableInstantTime);
+    // initialize metadata partitions
+    List<IndexInitializationPlan> initializationList;
+    try {
+      IndexInitializationContext initializationContext = IndexInitializationContext.of(
+          dataTableInstantTime,
+          instantTimeForPartition,
+          partitionToAllFilesMap,
+          lazyMergedFileSlices,
+          Lazy.lazily(() -> HoodieTableMetadataUtil.tryResolveSchemaForTable(dataMetaClient)));
+      initializationList = indexer.buildInitialization(initializationContext);
+      if (initializationList.isEmpty()) {
+        log.info("Skip building {} index in metadata table", partitionType.getPartitionPath());
+        return;
+      }
+
+      ValidationUtils.checkArgument(initializationList.size() == 1,
+          "Only support the initialization of one partition per index type "
+              + "(HUDI-9358 for the feature support)");
+
+      IndexInitializationPlan initializationPlan = initializationList.get(0);
+      final int numFileGroup = initializationPlan.totalFileGroups();
+      String relativePartitionPath = initializationPlan.indexPartitionName();
+      log.info("Initializing {} index with {} file groups", relativePartitionPath, numFileGroup);
+
+      HoodieTimer partitionInitTimer = HoodieTimer.start();
+      clearExistingMetadataPartition(relativePartitionPath);
+      List<HoodieData<HoodieRecord>> recordsPerDataPartition = new ArrayList<>();
+      for (DataPartitionAndRecords dataPartitionAndRecords: initializationPlan.dataPartitionAndRecords()) {
+        initializeFileGroups(dataMetaClient, partitionType, instantTimeForPartition,
+            dataPartitionAndRecords.numFileGroups(), relativePartitionPath, dataPartitionAndRecords.dataPartition());
+        recordsPerDataPartition.add(dataPartitionAndRecords.indexRecords());
+      }
+      // Union once: on Spark, folding with HoodieData#union nests one UnionRDD per data partition,
+      // and the resulting lineage overflows the stack on tables with many partitions (partitioned RLI).
+      HoodieData<HoodieRecord> records = engineContext.union(recordsPerDataPartition);
+
+      bulkCommit(instantTimeForPartition, relativePartitionPath, records, initializationPlan.indexParser());
+
+      indexer.postInitialization(metadataMetaClient, records, numFileGroup, relativePartitionPath);
+      dataMetaClient.getTableConfig().setMetadataPartitionState(dataMetaClient, relativePartitionPath, true);
+      // initialize metadata reader
+      initMetadataReader();
+      long totalInitTime = partitionInitTimer.endTimer();
+      log.info("Initializing {} index in metadata table took {} in ms", partitionType, totalInitTime);
+    } catch (Exception e) {
+      String metricKey = partitionType.getPartitionPath() + "_" + HoodieMetadataMetrics.BOOTSTRAP_ERR_STR;
+      metrics.ifPresent(m -> m.setMetric(metricKey, 1));
+      String errMsg = String.format("Bootstrap on %s partition failed for %s",
+          partitionType.getPartitionPath(), metadataMetaClient.getBasePath());
+      log.error(errMsg, e);
+      throw new HoodieMetadataException(errMsg, e);
+    }
+    hasPartitionsStateChanged = true;
   }
 
   /**
@@ -547,154 +502,42 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   /**
    * Returns a unique timestamp to use for initializing a MDT partition.
    * <p>
-   * Since commits are immutable, we should use unique timestamps to initialize each partition. For this, we will add a suffix to the given initializationTime
-   * until we find a unique timestamp.
+   * Since commits are immutable, we should use unique timestamps to initialize each partition: the first unused one from SOLO_COMMIT_TIMESTAMP on.
+   * <p>
+   * Once instants of the metadata table are archived, files written by them only count as committed if they are from before the first active instant.
+   * A new timestamp must therefore not be less than the archived ones, or it hides the files of the other partitions. It is taken right before the
+   * first active instant, or after it if that instant also initialized a partition.
    *
    * @param initializationTime Timestamp from dataset to use for initialization
    * @return a unique timestamp for MDT
    */
   String generateUniqueInstantTime(String initializationTime) {
-    // If it's initialized via Async indexer, we don't need to alter the init time.
-    // otherwise yields the timestamp on the fly.
+    // If it's initialized via Async indexer, whose instant is pending, we don't need to alter the init time.
+    // otherwise yields the timestamp on the fly. The instant of a completed indexing is not reused, as the
+    // metadata table already has a commit at that time, which would be rolled back.
     // This function would be called multiple times in a single application if multiple indexes are being
     // initialized one after the other.
-    HoodieTimeline dataIndexTimeline = dataMetaClient.getActiveTimeline().filter(instant -> instant.getAction().equals(HoodieTimeline.INDEXING_ACTION));
+    HoodieTimeline dataIndexTimeline = dataMetaClient.getActiveTimeline().filter(
+        instant -> instant.getAction().equals(HoodieTimeline.INDEXING_ACTION) && !instant.isCompleted());
     if (HoodieTableMetadataUtil.isIndexingCommit(dataIndexTimeline, initializationTime)) {
       return initializationTime;
     }
+    HoodieTimeline writeTimeline = metadataMetaClient.getActiveTimeline().getWriteTimeline();
+    String firstInstantTime = writeTimeline.firstInstant().map(HoodieInstant::requestedTime).orElse(SOLO_COMMIT_TIMESTAMP);
+    boolean initInstantsArchived = !firstInstantTime.startsWith(SOLO_COMMIT_TIMESTAMP);
     for (int offset = 0; ; ++offset) {
-      final String commitInstantTime = HoodieInstantTimeGenerator.instantTimePlusMillis(SOLO_COMMIT_TIMESTAMP, offset);
-      if (!metadataMetaClient.getCommitsTimeline().containsInstant(commitInstantTime)) {
+      final String commitInstantTime = initInstantsArchived
+          ? HoodieInstantTimeGenerator.instantTimeMinusMillis(firstInstantTime, offset + 1)
+          : HoodieInstantTimeGenerator.instantTimePlusMillis(firstInstantTime, offset);
+      if (!writeTimeline.containsInstant(commitInstantTime)) {
         return commitInstantTime;
       }
     }
   }
 
-  private Pair<Integer, HoodieData<HoodieRecord>> initializePartitionStatsIndex(
-      Lazy<List<Pair<String, FileSlice>>> lazyLatestMergedPartitionFileSliceList,
-      Lazy<Option<HoodieSchema>> tableSchemaOpt) {
-    HoodieData<HoodieRecord> records = HoodieTableMetadataUtil.convertFilesToPartitionStatsRecords(
-        engineContext, lazyLatestMergedPartitionFileSliceList.get(), dataWriteConfig.getMetadataConfig(),
-        dataMetaClient, tableSchemaOpt, Option.of(dataWriteConfig.getRecordMerger().getRecordType()));
-    final int fileGroupCount = dataWriteConfig.getMetadataConfig().getPartitionStatsIndexFileGroupCount();
-    return Pair.of(fileGroupCount, records);
-  }
-
-  private Pair<List<String>, Pair<Integer, HoodieData<HoodieRecord>>> initializeColumnStatsPartition(Map<String, Map<String, Long>> partitionIdToAllFilesMap,
-                                                                                                     Lazy<Option<HoodieSchema>> tableSchema) {
-    final int fileGroupCount = dataWriteConfig.getMetadataConfig().getColumnStatsIndexFileGroupCount();
-    if (partitionIdToAllFilesMap.isEmpty()) {
-      return Pair.of(Collections.emptyList(), Pair.of(fileGroupCount, engineContext.emptyHoodieData()));
-    }
-    HoodieIndexVersion columnStatsIndexVersion = existingIndexVersionOrDefault(PARTITION_NAME_COLUMN_STATS, dataMetaClient);
-    // Find the columns to index
-    final List<String> columnsToIndex = new ArrayList<>(HoodieTableMetadataUtil.getColumnsToIndex(dataMetaClient.getTableConfig(),
-        dataWriteConfig.getMetadataConfig(), tableSchema, true,
-        Option.of(dataWriteConfig.getRecordMerger().getRecordType()), columnStatsIndexVersion).keySet());
-
-    if (columnsToIndex.isEmpty()) {
-      // this can only happen if meta fields are disabled and cols to index is not explicitly overridden.
-      return Pair.of(columnsToIndex, Pair.of(fileGroupCount, engineContext.emptyHoodieData()));
-    }
-
-    LOG.info("Indexing {} columns for column stats index", columnsToIndex.size());
-
-    // during initialization, we need stats for base and log files.
-    HoodieData<HoodieRecord> records = HoodieTableMetadataUtil.convertFilesToColumnStatsRecords(engineContext, Collections.emptyMap(), partitionIdToAllFilesMap,
-        dataMetaClient, dataWriteConfig.getMetadataConfig(),
-        dataWriteConfig.getColumnStatsIndexParallelism(),
-        dataWriteConfig.getMetadataConfig().getMaxReaderBufferSize(),
-        columnsToIndex);
-
-    return Pair.of(columnsToIndex, Pair.of(fileGroupCount, records));
-  }
-
-  private Pair<Integer, HoodieData<HoodieRecord>> initializeBloomFiltersPartition(String createInstantTime, Map<String, Map<String, Long>> partitionIdToAllFilesMap) {
-    HoodieData<HoodieRecord> records = HoodieTableMetadataUtil.convertFilesToBloomFilterRecords(
-        engineContext, Collections.emptyMap(), partitionIdToAllFilesMap, createInstantTime, dataMetaClient,
-        dataWriteConfig.getBloomIndexParallelism(), dataWriteConfig.getBloomFilterType());
-
-    final int fileGroupCount = dataWriteConfig.getMetadataConfig().getBloomFilterIndexFileGroupCount();
-    return Pair.of(fileGroupCount, records);
-  }
-
-  /**
-   * Generates expression index records
-   *
-   * @param partitionFilePathAndSizeTriplet Triplet of file path, file size and partition name to which file belongs
-   * @param indexDefinition                 Hoodie Index Definition for the expression index for which records need to be generated
-   * @param metaClient                      Hoodie Table Meta Client
-   * @param parallelism                     Parallelism to use for engine operations
-   * @param tableSchema                     Schema of the table
-   * @param readerSchema                    Schema of reader
-   * @param storageConf                     Storage Config
-   * @param instantTime                     Instant time
-   * @return HoodieData wrapper of expression index HoodieRecords
-   */
-  protected abstract HoodieData<HoodieRecord> getExpressionIndexRecords(List<Pair<String, Pair<String, Long>>> partitionFilePathAndSizeTriplet,
-                                                                        HoodieIndexDefinition indexDefinition,
-                                                                        HoodieTableMetaClient metaClient,
-                                                                        int parallelism, HoodieSchema tableSchema, HoodieSchema readerSchema,
-                                                                        StorageConfiguration<?> storageConf,
-                                                                        String instantTime);
-
   protected abstract EngineType getEngineType();
 
-  private Pair<Integer, HoodieData<HoodieRecord>> initializeExpressionIndexPartition(
-      String indexName, String dataTableInstantTime, Lazy<List<Pair<String, FileSlice>>> lazyLatestMergedPartitionFileSliceList,
-      Lazy<Option<HoodieSchema>> tableSchemaOpt) {
-    HoodieIndexDefinition indexDefinition = getIndexDefinition(indexName);
-    ValidationUtils.checkState(indexDefinition != null, "Expression Index definition is not present for index " + indexName);
-    List<Pair<String, FileSlice>> partitionFileSlicePairs = lazyLatestMergedPartitionFileSliceList.get();
-    List<Pair<String, Pair<String, Long>>> partitionFilePathSizeTriplet = new ArrayList<>();
-    partitionFileSlicePairs.forEach(entry -> {
-      if (entry.getValue().getBaseFile().isPresent()) {
-        partitionFilePathSizeTriplet.add(Pair.of(entry.getKey(), Pair.of(entry.getValue().getBaseFile().get().getPath(), entry.getValue().getBaseFile().get().getFileSize())));
-      }
-      entry.getValue().getLogFiles()
-          .forEach(hoodieLogFile -> partitionFilePathSizeTriplet.add(Pair.of(entry.getKey(), Pair.of(hoodieLogFile.getPath().toString(), hoodieLogFile.getFileSize()))));
-    });
-
-    int fileGroupCount = dataWriteConfig.getMetadataConfig().getExpressionIndexFileGroupCount();
-    if (partitionFileSlicePairs.isEmpty()) {
-      return Pair.of(fileGroupCount, engineContext.emptyHoodieData());
-    }
-    int parallelism = Math.min(partitionFilePathSizeTriplet.size(), dataWriteConfig.getMetadataConfig().getExpressionIndexParallelism());
-    HoodieSchema tableSchema = tableSchemaOpt.get().orElseThrow(() -> new HoodieMetadataException("Table schema is not available for expression index initialization"));
-    HoodieSchema readerSchema = getProjectedSchemaForExpressionIndex(indexDefinition, dataMetaClient, tableSchema);
-    return Pair.of(fileGroupCount, getExpressionIndexRecords(partitionFilePathSizeTriplet, indexDefinition, dataMetaClient, parallelism, tableSchema, readerSchema, storageConf, dataTableInstantTime));
-  }
-
-  HoodieIndexDefinition getIndexDefinition(String indexName) {
-    return HoodieTableMetadataUtil.getHoodieIndexDefinition(indexName, dataMetaClient);
-  }
-
-  private Pair<Integer, HoodieData<HoodieRecord>> initializeSecondaryIndexPartition(
-      String indexName, Lazy<List<Pair<String, FileSlice>>> lazyLatestMergedPartitionFileSliceList) {
-    HoodieIndexDefinition indexDefinition = getIndexDefinition(indexName);
-    ValidationUtils.checkState(indexDefinition != null, "Secondary Index definition is not present for index " + indexName);
-    List<Pair<String, FileSlice>> partitionFileSlicePairs = lazyLatestMergedPartitionFileSliceList.get();
-
-    int parallelism = Math.min(partitionFileSlicePairs.size(), dataWriteConfig.getMetadataConfig().getSecondaryIndexParallelism());
-    HoodieData<HoodieRecord> records = readSecondaryKeysFromFileSlices(
-        engineContext,
-        partitionFileSlicePairs,
-        parallelism,
-        this.getClass().getSimpleName(),
-        dataMetaClient,
-        indexDefinition,
-        dataWriteConfig.getProps());
-
-    // Initialize the file groups - using the same estimation logic as that of record index
-    final int fileGroupCount = HoodieTableMetadataUtil.estimateFileGroupCount(RECORD_INDEX, records::count,
-        RECORD_INDEX_AVERAGE_RECORD_SIZE, dataWriteConfig.getGlobalRecordLevelIndexMinFileGroupCount(),
-        dataWriteConfig.getGlobalRecordLevelIndexMaxFileGroupCount(), dataWriteConfig.getRecordIndexGrowthFactor(),
-        dataWriteConfig.getRecordIndexMaxFileGroupSizeBytes());
-
-    return Pair.of(fileGroupCount, records);
-  }
-
-  private Lazy<List<Pair<String, FileSlice>>> getLazyLatestMergedPartitionFileSliceList() {
+  private Lazy<List<FileSliceAndPartition>> getLazyMergedFileSlices() {
     return Lazy.lazily(() -> {
       String latestInstant = dataMetaClient.getActiveTimeline().filterCompletedAndCompactionInstants().lastInstant()
           .map(HoodieInstant::requestedTime).orElse(SOLO_COMMIT_TIMESTAMP);
@@ -702,326 +545,14 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
         // Collect the list of latest file slices present in each partition
         List<String> partitions = metadata.getAllPartitionPaths();
         fsView.loadAllPartitions();
-        List<Pair<String, FileSlice>> partitionFileSlicePairs = new ArrayList<>();
+        List<FileSliceAndPartition> fileSlices = new ArrayList<>();
         partitions.forEach(partition -> fsView.getLatestMergedFileSlicesBeforeOrOn(partition, latestInstant)
-            .forEach(fs -> partitionFileSlicePairs.add(Pair.of(partition, fs))));
-        return partitionFileSlicePairs;
+            .forEach(fileSlice -> fileSlices.add(FileSliceAndPartition.of(partition, fileSlice))));
+        return fileSlices;
       } catch (IOException e) {
         throw new HoodieIOException("Cannot get the latest merged file slices", e);
       }
     });
-  }
-
-  void initializeFilegroupsAndCommit(MetadataPartitionType partitionType,
-                                     String relativePartitionPath,
-                                     Pair<Integer, HoodieData<HoodieRecord>> fileGroupCountAndRecordsPair,
-                                     String instantTimeForPartition) throws IOException {
-    initializeFilegroupsAndCommit(partitionType, relativePartitionPath, fileGroupCountAndRecordsPair,
-        instantTimeForPartition, Collections.emptyList());
-  }
-
-  void initializeFilegroupsAndCommit(MetadataPartitionType partitionType,
-                                     String relativePartitionPath,
-                                     Pair<Integer, HoodieData<HoodieRecord>> fileGroupCountAndRecordsPair,
-                                     String instantTimeForPartition,
-                                     List<String> columnsToIndex) throws IOException {
-    String partitionTypeName = partitionType.name();
-    LOG.info("Initializing {} index with {} mappings", partitionTypeName, fileGroupCountAndRecordsPair.getKey());
-    HoodieTimer partitionInitTimer = HoodieTimer.start();
-
-    // Generate the file groups
-    final int fileGroupCount = fileGroupCountAndRecordsPair.getKey();
-    ValidationUtils.checkArgument(fileGroupCount > 0, "FileGroup count for MDT partition " + partitionTypeName + " should be > 0");
-    clearExistingMetadataPartition(relativePartitionPath);
-    initializeFileGroups(dataMetaClient, partitionType, instantTimeForPartition, fileGroupCount, relativePartitionPath, Option.empty());
-
-    // Perform the commit using bulkCommit
-    HoodieData<HoodieRecord> records = fileGroupCountAndRecordsPair.getValue();
-    bulkCommit(instantTimeForPartition, relativePartitionPath, records, new DefaultMetadataTableFileGroupIndexParser(fileGroupCount));
-    if (partitionType == COLUMN_STATS) {
-      // initialize Col Stats index definition
-      updateColumnsToIndexWithColStats(columnsToIndex);
-    }
-    dataMetaClient.getTableConfig().setMetadataPartitionState(dataMetaClient, relativePartitionPath, true);
-    // initialize the metadata reader again so the MDT partition can be read after initialization
-    initMetadataReader();
-    long totalInitTime = partitionInitTimer.endTimer();
-    LOG.info("Initializing {} index in metadata table took {} in ms", partitionTypeName, totalInitTime);
-  }
-
-  private void initializeFilegroupsAndCommitToRecordIndexPartition(String commitTimeForPartition,
-                                                                   Lazy<List<Pair<String, FileSlice>>> lazyLatestMergedPartitionFileSliceList, boolean isPartitionedRLI) throws IOException {
-    createRecordIndexDefinition(dataMetaClient, Collections.singletonMap(HoodieRecordIndex.IS_PARTITIONED_OPTION, String.valueOf(isPartitionedRLI)));
-    HoodieData<HoodieRecord> recordIndexRecords;
-    int fileGroupCount;
-    if (isPartitionedRLI) {
-      Pair<Integer, HoodieData<HoodieRecord>> fgCountAndRecords = initializeFilegroupsAndCommitToPartitionedRecordIndexPartition(commitTimeForPartition, lazyLatestMergedPartitionFileSliceList);
-      fileGroupCount = fgCountAndRecords.getKey();
-      recordIndexRecords = fgCountAndRecords.getValue();
-    } else {
-      Pair<Integer, HoodieData<HoodieRecord>> fgCountAndRecordIndexRecords = initializeRecordIndexPartition(lazyLatestMergedPartitionFileSliceList.get(),
-          dataWriteConfig.getMetadataConfig().getRecordIndexMaxParallelism());
-      fileGroupCount = fgCountAndRecordIndexRecords.getKey();
-      recordIndexRecords = fgCountAndRecordIndexRecords.getRight();
-      initializeFilegroupsAndCommit(RECORD_INDEX, RECORD_INDEX.getPartitionPath(), fgCountAndRecordIndexRecords, commitTimeForPartition);
-    }
-    // Validate record index after commit if validation is enabled
-    if (dataWriteConfig.getMetadataConfig().isRecordIndexInitializationValidationEnabled()) {
-      validateRecordIndex(recordIndexRecords, fileGroupCount);
-    }
-    recordIndexRecords.unpersist();
-  }
-
-  private Pair<Integer, HoodieData<HoodieRecord>> initializeFilegroupsAndCommitToPartitionedRecordIndexPartition(String commitTimeForPartition,
-                                                                              Lazy<List<Pair<String, FileSlice>>> lazyLatestMergedPartitionFileSliceList) throws IOException {
-    Map<String, List<Pair<String, FileSlice>>> partitionFileSlicePairsMap = lazyLatestMergedPartitionFileSliceList.get().stream()
-        .collect(Collectors.groupingBy(Pair::getKey));
-    Map<String, Pair<Integer, HoodieData<HoodieRecord>>> fileGroupCountAndRecordsPairMap = new HashMap<>(partitionFileSlicePairsMap.size());
-    int maxParallelismPerHudiPartition = partitionFileSlicePairsMap.isEmpty() ? 1 : Math.max(1, dataWriteConfig.getMetadataConfig().getRecordIndexMaxParallelism() / partitionFileSlicePairsMap.size());
-    for (String partition : partitionFileSlicePairsMap.keySet()) {
-      LOG.info("Initializing partitioned record index from data partition {}", partition);
-      fileGroupCountAndRecordsPairMap.put(partition, initializeRecordIndexPartition(partitionFileSlicePairsMap.get(partition), maxParallelismPerHudiPartition));
-    }
-
-    int totalFileGroupCount = fileGroupCountAndRecordsPairMap.values().stream().mapToInt(Pair::getLeft).sum();
-    if (LOG.isInfoEnabled()) {
-      LOG.info("Initializing partitioned record index with {} mappings", totalFileGroupCount);
-    }
-
-    HoodieTimer partitionInitTimer = HoodieTimer.start();
-
-    // Generate the file groups
-    HoodieData<HoodieRecord> records = engineContext.emptyHoodieData();
-    clearExistingMetadataPartition(RECORD_INDEX.getPartitionPath());
-    TreeMap<String, Integer> partitionSizes = new TreeMap<>();
-    for (String dataPartition : fileGroupCountAndRecordsPairMap.keySet()) {
-      Pair<Integer, HoodieData<HoodieRecord>> fileGroupCountAndRecordsPair = fileGroupCountAndRecordsPairMap.get(dataPartition);
-      ValidationUtils.checkArgument(fileGroupCountAndRecordsPair.getKey() > 0, "FileGroup count for partitioned RLI data partition " + dataPartition + " should be > 0");
-      partitionSizes.put(dataPartition, fileGroupCountAndRecordsPair.getKey());
-      initializeFileGroups(dataMetaClient, RECORD_INDEX, commitTimeForPartition, fileGroupCountAndRecordsPair.getKey(), RECORD_INDEX.getPartitionPath(), Option.of(dataPartition));
-      records = records.union(fileGroupCountAndRecordsPair.getValue());
-    }
-
-    // Perform the commit using bulkCommit
-    bulkCommit(commitTimeForPartition, RECORD_INDEX.getPartitionPath(), records,  new BucketizedMetadataTableFileGroupIndexParser(partitionSizes));
-    dataMetaClient.getTableConfig().setMetadataPartitionState(dataMetaClient, RECORD_INDEX.getPartitionPath(), true);
-    // initialize the metadata reader again so the MDT partition can be read after initialization
-    initMetadataReader();
-    long totalInitTime = partitionInitTimer.endTimer();
-    LOG.info("Initializing partitioned record index in metadata table took {} in ms", totalInitTime);
-    return Pair.of(totalFileGroupCount, records);
-  }
-
-  private Pair<Integer, HoodieData<HoodieRecord>> initializeRecordIndexPartition(
-      List<Pair<String, FileSlice>> latestMergedPartitionFileSliceList,
-      int recordIndexMaxParallelism) {
-    LOG.info("Initializing record index from {} file slices", latestMergedPartitionFileSliceList.size());
-    HoodieData<HoodieRecord> records = readRecordKeysFromFileSliceSnapshot(
-        engineContext,
-        latestMergedPartitionFileSliceList,
-        recordIndexMaxParallelism,
-        this.getClass().getSimpleName(),
-        dataMetaClient,
-        dataWriteConfig);
-
-    // Initialize the file groups
-    final int fileGroupCount = estimateFileGroupCount(records);
-    LOG.info("Initializing record index with {} file groups.", fileGroupCount);
-    return Pair.of(fileGroupCount, records);
-  }
-
-  private int estimateFileGroupCount(HoodieData<HoodieRecord> records) {
-    int minFileGroupCount;
-    int maxFileGroupCount;
-    if (dataWriteConfig.isRecordLevelIndexEnabled()) {
-      minFileGroupCount = dataWriteConfig.getRecordLevelIndexMinFileGroupCount();
-      maxFileGroupCount = dataWriteConfig.getRecordLevelIndexMaxFileGroupCount();
-    } else {
-      minFileGroupCount = dataWriteConfig.getGlobalRecordLevelIndexMinFileGroupCount();
-      maxFileGroupCount = dataWriteConfig.getGlobalRecordLevelIndexMaxFileGroupCount();
-    }
-    Supplier<Long> recordCountSupplier = () -> {
-      records.persist("MEMORY_AND_DISK_SER");
-      long count = records.count();
-      LOG.info("Initializing record index with {} mappings", count);
-      return count;
-    };
-    return HoodieTableMetadataUtil.estimateFileGroupCount(
-        MetadataPartitionType.RECORD_INDEX,
-        recordCountSupplier,
-        RECORD_INDEX_AVERAGE_RECORD_SIZE,
-        minFileGroupCount,
-        maxFileGroupCount,
-        dataWriteConfig.getRecordIndexGrowthFactor(),
-        dataWriteConfig.getRecordIndexMaxFileGroupSizeBytes()
-    );
-  }
-
-  /**
-   * Validates the record index after bootstrap by comparing the expected record count with the actual
-   * record count stored in the metadata table. The validation is performed in a distributed manner
-   * using the engine context to count records from HFiles in parallel.
-   *
-   * @param recordIndexRecords the HoodieData containing the expected records
-   * @param fileGroupCount the expected number of file groups
-   */
-  private void validateRecordIndex(HoodieData<HoodieRecord> recordIndexRecords, int fileGroupCount) {
-    String partitionName = MetadataPartitionType.RECORD_INDEX.getPartitionPath();
-    HoodieTableFileSystemView fsView = HoodieTableMetadataUtil.getFileSystemViewForMetadataTable(metadataMetaClient);
-    try {
-      // Use merged file slices to handle cases with pending compactions
-      List<FileSlice> fileSlices = HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(metadataMetaClient, fsView, partitionName);
-
-      // Filter to only file slices with base files and extract their storage paths
-      List<StoragePath> baseFilePaths = fileSlices.stream()
-          .filter(fs -> fs.getBaseFile().isPresent())
-          .map(fs -> fs.getBaseFile().get().getStoragePath())
-          .collect(Collectors.toList());
-
-      // Count records in a distributed manner using the engine context
-      long totalRecords = countRecordsInHFiles(baseFilePaths);
-      long expectedRecordCount = recordIndexRecords.count();
-
-      ValidationUtils.checkArgument(totalRecords == expectedRecordCount, "Record Count Validation failed with "
-          + totalRecords + " present in record index vs the expected " + expectedRecordCount);
-      LOG.info(String.format("Record index initialized on %d shards (expected = %d) with %d records (expected = %d)",
-          fileSlices.size(), fileGroupCount, totalRecords, expectedRecordCount));
-    } finally {
-      fsView.close();
-    }
-  }
-
-  /**
-   * Counts the total number of records in HFiles in a distributed manner.
-   *
-   * @param baseFilePaths list of storage paths to HFiles
-   * @return total number of records across all HFiles
-   */
-  private long countRecordsInHFiles(List<StoragePath> baseFilePaths) {
-    if (baseFilePaths.isEmpty()) {
-      return 0L;
-    }
-
-    int parallelism = Math.min(baseFilePaths.size(), dataWriteConfig.getMetadataConfig().getRecordIndexMaxParallelism());
-    StorageConfiguration<?> storageConfBroadcast = storageConf;
-    HoodieFileFormat baseFileFormat = metadataMetaClient.getTableConfig().getBaseFileFormat();
-
-    return engineContext.parallelize(baseFilePaths, parallelism)
-        .mapPartitions(pathIterator -> {
-          long count = 0L;
-          while (pathIterator.hasNext()) {
-            StoragePath path = pathIterator.next();
-            try {
-              HoodieStorage storage = HoodieStorageUtils.getStorage(path, storageConfBroadcast);
-              HoodieConfig readerConfig = new HoodieConfig();
-              HoodieAvroFileReader reader = (HoodieAvroFileReader) HoodieIOFactory.getIOFactory(storage)
-                  .getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
-                  .getFileReader(readerConfig, path, baseFileFormat, Option.empty());
-              try {
-                count += reader.getTotalRecords();
-              } finally {
-                reader.close();
-              }
-            } catch (IOException e) {
-              throw new HoodieIOException("Error reading total records from file " + path, e);
-            }
-          }
-          return Collections.singletonList(count).iterator();
-        }, true)
-        .collectAsList()
-        .stream()
-        .mapToLong(Long::longValue)
-        .sum();
-  }
-
-  /**
-   * Fetch record locations from FileSlice snapshot.
-   *
-   * @param engineContext             context ot use.
-   * @param partitionFileSlicePairs   list of pairs of partition and file slice.
-   * @param recordIndexMaxParallelism parallelism to use.
-   * @param activeModule              active module of interest.
-   * @param metaClient                metaclient instance to use.
-   * @param dataWriteConfig           write config to use.
-   * @return
-   */
-  private static <T> HoodieData<HoodieRecord> readRecordKeysFromFileSliceSnapshot(HoodieEngineContext engineContext,
-                                                                                  List<Pair<String, FileSlice>> partitionFileSlicePairs,
-                                                                                  int recordIndexMaxParallelism,
-                                                                                  String activeModule,
-                                                                                  HoodieTableMetaClient metaClient,
-                                                                                  HoodieWriteConfig dataWriteConfig) {
-    if (partitionFileSlicePairs.isEmpty()) {
-      return engineContext.emptyHoodieData();
-    }
-
-    Option<String> instantTime = metaClient.getActiveTimeline().getCommitsTimeline()
-        .filterCompletedInstants()
-        .lastInstant()
-        .map(HoodieInstant::requestedTime);
-    if (!instantTime.isPresent()) {
-      return engineContext.emptyHoodieData();
-    }
-
-    engineContext.setJobStatus(activeModule, "Record Index: reading record keys from " + partitionFileSlicePairs.size() + " file slices");
-    final int parallelism = Math.min(partitionFileSlicePairs.size(), recordIndexMaxParallelism);
-    ReaderContextFactory<T> readerContextFactory = engineContext.getReaderContextFactory(metaClient);
-    return engineContext.parallelize(partitionFileSlicePairs, parallelism).flatMap(partitionAndFileSlice -> {
-      final String partition = partitionAndFileSlice.getKey();
-      final FileSlice fileSlice = partitionAndFileSlice.getValue();
-      final String fileId = fileSlice.getFileId();
-      HoodieReaderContext<T> readerContext = readerContextFactory.getContext();
-      HoodieSchema dataSchema = HoodieSchemaCache.intern(HoodieSchemaUtils.addMetadataFields(HoodieSchema.parse(dataWriteConfig.getWriteSchema()), dataWriteConfig.allowOperationMetadataField()));
-      HoodieSchema requestedSchema = metaClient.getTableConfig().populateMetaFields() ? getRecordKeySchema()
-          : HoodieSchemaUtils.projectSchema(dataSchema, Arrays.asList(metaClient.getTableConfig().getRecordKeyFields().orElse(new String[0])));
-      Option<InternalSchema> internalSchemaOption = SerDeHelper.fromJson(dataWriteConfig.getInternalSchema());
-      HoodieFileGroupReader<T> fileGroupReader = HoodieFileGroupReader.<T>newBuilder()
-          .withReaderContext(readerContext)
-          .withHoodieTableMetaClient(metaClient)
-          .withFileSlice(fileSlice)
-          .withLatestCommitTime(instantTime.get())
-          .withDataSchema(dataSchema)
-          .withRequestedSchema(requestedSchema)
-          .withInternalSchema(internalSchemaOption)
-          .withShouldUseRecordPosition(false)
-          .withProps(metaClient.getTableConfig().getProps())
-          .build();
-      String baseFileInstantTime = fileSlice.getBaseInstantTime();
-      return new CloseableMappingIterator<>(fileGroupReader.getClosableIterator(), record -> {
-        String recordKey = readerContext.getRecordContext().getRecordKey(record, requestedSchema);
-        return HoodieMetadataPayload.createRecordIndexUpdate(recordKey, partition, fileId,
-            baseFileInstantTime, 0);
-      });
-    });
-  }
-
-  private Pair<Integer, HoodieData<HoodieRecord>> initializeFilesPartition(Map<String, Map<String, Long>> partitionIdToAllFilesMap) {
-    // FILES partition uses a single file group
-    final int fileGroupCount = 1;
-
-    Set<String> partitions = partitionIdToAllFilesMap.keySet();
-    final int totalDataFilesCount = partitionIdToAllFilesMap.values().stream().mapToInt(Map::size).sum();
-    LOG.info("Committing total {} partitions and {} files to metadata", partitions.size(), totalDataFilesCount);
-
-    // Record which saves the list of all partitions
-    HoodieRecord record = HoodieMetadataPayload.createPartitionListRecord(partitions);
-    HoodieData<HoodieRecord> allPartitionsRecord = engineContext.parallelize(Collections.singletonList(record), 1);
-    if (partitionIdToAllFilesMap.isEmpty()) {
-      return Pair.of(fileGroupCount, allPartitionsRecord);
-    }
-
-    // Records which save the file listing of each partition
-    engineContext.setJobStatus(this.getClass().getSimpleName(), "Creating records for metadata FILES partition");
-    HoodieData<HoodieRecord> fileListRecords = engineContext.parallelize(
-            new ArrayList<>(partitionIdToAllFilesMap.entrySet()), partitionIdToAllFilesMap.size())
-        .map(partitionInfo -> {
-          Map<String, Long> fileNameToSizeMap = partitionInfo.getValue();
-          return HoodieMetadataPayload.createPartitionFilesRecord(
-              partitionInfo.getKey(), fileNameToSizeMap, Collections.emptyList());
-        });
-    ValidationUtils.checkState(fileListRecords.count() == partitions.size());
-
-    return Pair.of(fileGroupCount, allPartitionsRecord.union(fileListRecords));
   }
 
   private Set<String> getPendingDataInstants(HoodieTableMetaClient dataMetaClient) {
@@ -1047,6 +578,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
         .setArchiveLogFolder(getTimelineHistoryPath())
         .setPayloadClassName(HoodieMetadataPayload.class.getName())
         .setBaseFileFormat(HoodieFileFormat.HFILE.toString())
+        .setTableStorageLayout(getMetadataTableStorageLayout(getEngineType(), dataWriteConfig.getWriteVersion()))
         .setRecordKeyFields(RECORD_KEY_FIELD_NAME)
         .setPopulateMetaFields(DEFAULT_METADATA_POPULATE_META_FIELDS)
         .setKeyGeneratorClassProp(HoodieTableMetadataKeyGenerator.class.getCanonicalName())
@@ -1059,14 +591,27 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
         .build();
   }
 
+  static String getMetadataTableStorageLayout(EngineType engineType, HoodieTableVersion tableVersion) {
+    // Return null for all other cases so TableBuilder does not persist the property. The table config
+    // still resolves the absent property to the default layout, while preserving the existing on-disk
+    // configuration for other engines and older table versions.
+    return engineType == EngineType.FLINK && tableVersion.greaterThanOrEquals(HoodieTableVersion.TEN)
+        ? HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue()
+        : null;
+  }
+
   /**
    * Function to find hoodie partitions and list files in them in parallel.
    *
    * @param initializationTime  Files which have a timestamp after this are neglected
    * @param pendingDataInstants Pending instants on data set
+   * @param skipZeroSizeFiles   Whether zero-size data files should be skipped during listing, per
+   *                            hoodie.metadata.skip.zero.size.files.on.initialize. Both the initialize path and the
+   *                            restore-sync relisting pass the config so zero-size files are treated consistently;
+   *                            otherwise restore would re-add to the metadata table the files skipped at initialization.
    * @return List consisting of {@code DirectoryInfo} for each partition found.
    */
-  private List<DirectoryInfo> listAllPartitionsFromFilesystem(String initializationTime, Set<String> pendingDataInstants) {
+  private List<DirectoryInfo> listAllPartitionsFromFilesystem(String initializationTime, Set<String> pendingDataInstants, boolean skipZeroSizeFiles) {
     if (dataMetaClient.getActiveTimeline().countInstants() == 0) {
       return Collections.emptyList();
     }
@@ -1078,6 +623,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     StorageConfiguration<?> storageConf = dataMetaClient.getStorageConf();
     final String dirFilterRegex = dataWriteConfig.getMetadataConfig().getDirectoryFilterRegex();
     StoragePath storageBasePath = dataMetaClient.getBasePath();
+    long totalZeroSizeFiles = 0;
 
     while (!pathsToList.isEmpty()) {
       // In each round we will list a section of directories
@@ -1091,16 +637,17 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       List<DirectoryInfo> processedDirectories = engineContext.map(pathsToProcess, path -> {
         HoodieStorage storage = HoodieStorageUtils.getStorage(path, storageConf);
         String relativeDirPath = FSUtils.getRelativePartitionPath(storageBasePath, path);
-        return new DirectoryInfo(relativeDirPath, storage.listDirectEntries(path), initializationTime, pendingDataInstants);
+        return new DirectoryInfo(relativeDirPath, storage.listDirectEntries(path), initializationTime, pendingDataInstants, true, skipZeroSizeFiles);
       }, numDirsToList);
 
       // If the listing reveals a directory, add it to queue. If the listing reveals a hoodie partition, add it to
       // the results.
       for (DirectoryInfo dirInfo : processedDirectories) {
+        totalZeroSizeFiles += dirInfo.getZeroSizeFileCount();
         if (!dirFilterRegex.isEmpty()) {
           final String relativePath = dirInfo.getRelativePath();
           if (!relativePath.isEmpty() && relativePath.matches(dirFilterRegex)) {
-            LOG.info("Ignoring directory {} which matches the filter regex {}", relativePath, dirFilterRegex);
+            log.info("Ignoring directory {} which matches the filter regex {}", relativePath, dirFilterRegex);
             continue;
           }
         }
@@ -1115,6 +662,10 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       }
     }
 
+    if (totalZeroSizeFiles > 0) {
+      final long zeroSizeCount = totalZeroSizeFiles;
+      metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.SKIPPED_ZERO_SIZE_FILES_ON_INITIALIZE_STR, zeroSizeCount));
+    }
     return partitionsToBootstrap;
   }
 
@@ -1161,45 +712,36 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     // the bulkInsert.
     final String msg = String.format("Creating %d file groups for partition %s with base fileId %s at instant time %s",
         fileGroupCount, relativePartitionPath, metadataPartition.getFileIdPrefix(), instantTime);
-    LOG.info(msg);
+    log.info(msg);
     final List<String> fileGroupFileIds = IntStream.range(0, fileGroupCount)
         .mapToObj(i -> HoodieTableMetadataUtil.getFileIDForFileGroup(metadataPartition, i, relativePartitionPath, dataPartitionName))
         .collect(Collectors.toList());
     ValidationUtils.checkArgument(fileGroupFileIds.size() == fileGroupCount);
     engineContext.setJobStatus(this.getClass().getSimpleName(), msg);
+    final TaskContextSupplier taskContextSupplier = engineContext.getTaskContextSupplier();
     engineContext.foreach(fileGroupFileIds, fileGroupFileId -> {
       try {
-        final Map<HeaderMetadataType, String> blockHeader = Collections.singletonMap(HeaderMetadataType.INSTANT_TIME, instantTime);
-
-        final HoodieDeleteBlock block = new HoodieDeleteBlock(Collections.emptyList(), blockHeader);
-
-        try (HoodieLogFormat.Writer writer = HoodieLogFormat.newWriterBuilder()
-            .onParentPath(FSUtils.constructAbsolutePath(metadataWriteConfig.getBasePath(), relativePartitionPath))
-            .withFileId(fileGroupFileId)
-            .withInstantTime(instantTime)
-            .withLogVersion(HoodieLogFile.LOGFILE_BASE_VERSION)
-            .withFileSize(0L)
-            .withSizeThreshold(metadataWriteConfig.getLogFileMaxSize())
-            .withStorage(dataMetaClient.getStorage())
-            .withLogWriteToken(HoodieLogFormat.DEFAULT_WRITE_TOKEN)
-            .withTableVersion(metadataWriteConfig.getWriteVersion())
-            .withFileExtension(HoodieLogFile.DELTA_EXTENSION).build()) {
-          writer.appendBlock(block);
-        }
-      } catch (InterruptedException e) {
-        throw new HoodieException(String.format("Failed to created fileGroup %s for partition %s", fileGroupFileId, relativePartitionPath), e);
+        createEmptyFileGroupLogFile(
+            dataMetaClient.getStorage(),
+            FSUtils.constructAbsolutePath(metadataWriteConfig.getBasePath(), relativePartitionPath),
+            fileGroupFileId,
+            instantTime,
+            taskContextSupplier,
+            metadataWriteConfig);
+      } catch (IOException | InterruptedException e) {
+        throw new HoodieException(String.format("Failed to create file group %s for partition %s", fileGroupFileId, relativePartitionPath), e);
       }
     }, fileGroupFileIds.size());
   }
 
-  void clearExistingMetadataPartition(String relativePartitionPath) throws IOException {
+  private void clearExistingMetadataPartition(String relativePartitionPath) throws IOException {
     // Remove all existing file groups or leftover files in the partition
     final StoragePath partitionPath = new StoragePath(metadataWriteConfig.getBasePath(), relativePartitionPath);
     HoodieStorage storage = metadataMetaClient.getStorage();
     try {
       final List<StoragePathInfo> existingFiles = storage.listDirectEntries(partitionPath);
       if (!existingFiles.isEmpty()) {
-        LOG.info("Deleting all existing files found in MDT partition {}", relativePartitionPath);
+        log.info("Deleting all existing files found in MDT partition {}", relativePartitionPath);
         storage.deleteDirectory(partitionPath);
         ValidationUtils.checkState(!storage.exists(partitionPath),
             "Failed to delete MDT partition " + relativePartitionPath);
@@ -1211,11 +753,11 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
   public void dropMetadataPartitions(List<String> metadataPartitions) throws IOException {
     for (String partitionPath : metadataPartitions) {
-      LOG.info("Deleting Metadata Table partition: {}", partitionPath);
+      log.info("Deleting Metadata Table partition: {}", partitionPath);
       dataMetaClient.getStorage()
           .deleteDirectory(new StoragePath(metadataWriteConfig.getBasePath(), partitionPath));
       // delete corresponding pending indexing instant file in the timeline
-      LOG.info("Deleting pending indexing instant from the timeline for partition: {}", partitionPath);
+      log.info("Deleting pending indexing instant from the timeline for partition: {}", partitionPath);
       deletePendingIndexingInstant(dataMetaClient, partitionPath);
     }
     closeInternal();
@@ -1226,7 +768,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    * It reads the plan from indexing.requested file and deletes both requested and inflight instants,
    * if the partition path in the plan matches with the given partition path.
    */
-  private static void deletePendingIndexingInstant(HoodieTableMetaClient metaClient, String partitionPath) {
+  public static void deletePendingIndexingInstant(HoodieTableMetaClient metaClient, String partitionPath) {
     InstantGenerator instantGenerator = metaClient.getInstantGenerator();
     metaClient.reloadActiveTimeline().filterPendingIndexTimeline().getInstantsAsStream().filter(instant -> REQUESTED.equals(instant.getState()))
         .forEach(instant -> {
@@ -1238,7 +780,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
               metaClient.getActiveTimeline().deleteInstantFileIfExists(instantGenerator.getIndexInflightInstant(instant.requestedTime()));
             }
           } catch (IOException e) {
-            LOG.error("Failed to delete the instant file corresponding to {}", instant);
+            log.error("Failed to delete the instant file corresponding to {}", instant);
           }
         });
   }
@@ -1248,7 +790,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    * Updates of different commit metadata uses the same method to convert to HoodieRecords and hence.
    */
   interface ConvertMetadataFunction {
-    Map<String, HoodieData<HoodieRecord>> convertMetadata();
+    List<IndexPartitionAndRecords> convertMetadata();
   }
 
   /**
@@ -1261,9 +803,10 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     Set<String> partitionsToUpdate = getMetadataPartitionsToUpdate();
     if (initialized && metadata != null) {
       // convert metadata and filter only the entries whose partition path are in partitionsToUpdate
-      Map<String, HoodieData<HoodieRecord>> partitionRecordsMap = convertMetadataFunction.convertMetadata().entrySet().stream()
-          .filter(entry -> partitionsToUpdate.contains(entry.getKey())).collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-      commit(instantTime, partitionRecordsMap);
+      List<IndexPartitionAndRecords> partitionRecords = convertMetadataFunction.convertMetadata().stream()
+          .filter(entry -> partitionsToUpdate.contains(entry.indexPartitionName()))
+          .collect(Collectors.toList());
+      commit(instantTime, partitionRecords);
     }
   }
 
@@ -1279,13 +822,13 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       return partitionsToUpdate;
     }
     // fallback to all enabled partitions if table config returned no partitions
-    LOG.debug("There are no partitions to update according to table config. Falling back to enabled partition types in the write config.");
-    return getEnabledPartitionTypes().stream().map(MetadataPartitionType::getPartitionPath).collect(Collectors.toSet());
+    log.debug("There are no partitions to update according to table config. Falling back to enabled partition types in the write config.");
+    return enabledIndexerMap.keySet().stream().map(MetadataPartitionType::getPartitionPath).collect(Collectors.toSet());
   }
 
   public void buildMetadataPartitions(HoodieEngineContext engineContext, List<HoodieIndexPartitionInfo> indexPartitionInfos, String instantTime) throws IOException {
     if (indexPartitionInfos.isEmpty()) {
-      LOG.debug("No partition to index in the plan");
+      log.debug("No partition to index in the plan");
       return;
     }
     String indexUptoInstantTime = indexPartitionInfos.get(0).getIndexUptoInstant();
@@ -1293,12 +836,12 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     List<MetadataPartitionType> partitionTypes = new ArrayList<>();
     indexPartitionInfos.forEach(indexPartitionInfo -> {
       String relativePartitionPath = indexPartitionInfo.getMetadataPartitionPath();
-      LOG.info("Creating a new metadata index for partition '{}' under path {} upto instant {}",
+      log.info("Creating a new metadata index for partition '{}' under path {} upto instant {}",
           relativePartitionPath, metadataWriteConfig.getBasePath(), indexUptoInstantTime);
 
       // return early and populate enabledPartitionTypes correctly (check in initialCommit)
       MetadataPartitionType partitionType = fromPartitionPath(relativePartitionPath);
-      if (!enabledPartitionTypes.contains(partitionType)) {
+      if (!enabledIndexerMap.containsKey(partitionType)) {
         throw new HoodieIndexException(String.format("Indexing for metadata partition: %s is not enabled", partitionType));
       }
       partitionTypes.add(partitionType);
@@ -1309,7 +852,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     dataMetaClient.getTableConfig().setMetadataPartitionsInflight(dataMetaClient, partitionPaths);
 
     // initialize partitions
-    initializeFromFilesystem(instantTime, partitionTypes, Option.empty());
+    initializeFromFilesystem(instantTime, partitionTypes.stream().collect(Collectors.toMap(Function.identity(), enabledIndexerMap::get)), Option.empty());
   }
 
   public void startCommit(String instantTime) {
@@ -1317,9 +860,9 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
     if (!metadataMetaClient.getActiveTimeline().getCommitsTimeline().containsInstant(instantTime)) {
       // if this is a new commit being applied to metadata for the first time
-      LOG.info("New commit at {} being applied to metadata table", instantTime);
+      log.info("New commit at {} being applied to metadata table", instantTime);
     } else {
-      LOG.error("Rolling back already inflight commit in Metadata table {} ", instantTime);
+      log.error("Rolling back already inflight commit in Metadata table {} ", instantTime);
       getWriteClient().rollback(instantTime);
     }
 
@@ -1401,7 +944,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   private Pair<List<MetadataPartitionType>, Set<String>> getStreamingMetadataPartitionsToUpdate() {
     Set<MetadataPartitionType> mdtPartitionsToTag = new HashSet<>();
     // Add record index
-    if (enabledPartitionTypes.contains(RECORD_INDEX)) {
+    if (enabledIndexerMap.containsKey(RECORD_INDEX)) {
       mdtPartitionsToTag.add(RECORD_INDEX);
     }
     // Add secondary indexes
@@ -1444,6 +987,13 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
   @Override
   public void completeStreamingCommit(String instantTime, HoodieEngineContext context, List<HoodieWriteStat> partialWriteStats, HoodieCommitMetadata metadata) {
+    checkClusteringKeepsRecordKeys(metadata);
+    if (metadataMetaClient.getActiveTimeline().filterCompletedInstants().containsInstant(instantTime)) {
+      log.info("Skipping streaming metadata commit completion for already completed instant {}", instantTime);
+      getWriteClient().postCommit(instantTime);
+      return;
+    }
+
     List<HoodieWriteStat> allWriteStats = new ArrayList<>(partialWriteStats);
     // update metadata for left over partitions which does not have streaming writes support.
     allWriteStats.addAll(prepareAndWriteToNonStreamingPartitions(metadata, instantTime).map(WriteStatus::getStat).collectAsList());
@@ -1452,8 +1002,17 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   }
 
   private HoodieData<WriteStatus> prepareAndWriteToNonStreamingPartitions(HoodieCommitMetadata commitMetadata, String instantTime) {
-    Set<String> partitionsToUpdate = getNonStreamingMetadataPartitionsToUpdate();
-    Map<String, HoodieData<HoodieRecord>> mdtPartitionsAndUnTaggedRecords = new BatchMetadataConversionFunction(instantTime, commitMetadata, partitionsToUpdate)
+    // The partitions the streaming write covered are those of the table config it was set up with
+    Set<MetadataPartitionType> streamedPartitionTypes = new HashSet<>(getStreamingMetadataPartitionsToUpdate().getLeft());
+    // This writer was created before the data write ran, and the async indexer can have started to build an index since.
+    // The indexer takes an instant that is completed in the metadata table as indexed, so this commit, which holds the
+    // table lock, has to update that index too. The update can read the metadata table, so the reader has to see the index
+    // as well: it caches the file slices
+    dataMetaClient.reloadTableConfig();
+    dataMetaClient.reloadIndexMetadata();
+    initMetadataReader();
+    Set<String> partitionsToUpdate = getNonStreamingMetadataPartitionsToUpdate(streamedPartitionTypes);
+    List<IndexPartitionAndRecords> mdtPartitionsAndUnTaggedRecords = new BatchMetadataConversionFunction(instantTime, commitMetadata, partitionsToUpdate)
         .convertMetadata();
 
     // write to mdt table for non-streaming mdt partitions
@@ -1462,11 +1021,15 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     return convertEngineSpecificDataToHoodieData(secondaryWriteToMetadataTablePartitions(preppedRecords, instantTime));
   }
 
-  private Set<String> getNonStreamingMetadataPartitionsToUpdate() {
+  private Set<String> getNonStreamingMetadataPartitionsToUpdate(Set<MetadataPartitionType> streamedPartitionTypes) {
     Set<String> toReturn = new HashSet<>();
-    Set<MetadataPartitionType> streamingMDTPartitions = new HashSet<>(getStreamingMetadataPartitionsToUpdate().getLeft());
-    for (MetadataPartitionType partitionType: enabledPartitionTypes) {
-      if (!streamingMDTPartitions.contains(partitionType)) {
+    // An enabled index that is left to the async indexer has no file groups to update until the indexer starts to build it.
+    // Compare types, as the partition path of a type can be a prefix only, for ex for expression indexes
+    Set<MetadataPartitionType> partitionTypesToUpdate = getMetadataPartitionsToUpdate().stream()
+        .map(MetadataPartitionType::fromPartitionPath)
+        .collect(Collectors.toSet());
+    for (MetadataPartitionType partitionType: enabledIndexerMap.keySet()) {
+      if (!streamedPartitionTypes.contains(partitionType) && partitionTypesToUpdate.contains(partitionType)) {
         toReturn.add(partitionType.getPartitionPath());
       }
     }
@@ -1525,10 +1088,26 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    */
   @Override
   public void update(HoodieCommitMetadata commitMetadata, String instantTime) {
+    checkClusteringKeepsRecordKeys(commitMetadata);
     mayBeReinitMetadataReader();
     maybeInitializeNewFileGroupsForPartitionedRLI(commitMetadata, instantTime);
     processAndCommit(instantTime, new BatchMetadataConversionFunction(instantTime, commitMetadata, getMetadataPartitionsToUpdate()));
     closeInternal();
+  }
+
+  /**
+   * Fails when a clustering commit reaches a table without record keys that has a record index or a secondary index.
+   * Those indexes key the rows of such a table by file path and row position, and clustering rewrites the rows into
+   * new files, so neither index could follow them. The check runs ahead of both the streaming and the batch update
+   * path, because the streaming path never reaches the indexers for these two partitions.
+   */
+  private void checkClusteringKeepsRecordKeys(HoodieCommitMetadata commitMetadata) {
+    if (commitMetadata.getOperationType() != WriteOperationType.CLUSTER || getStreamingMetadataPartitionsToUpdate().getLeft().isEmpty()) {
+      return;
+    }
+    ValidationUtils.checkState(dataMetaClient.getTableConfig().hasRecordKey(),
+        "Table " + dataMetaClient.getBasePath() + " cannot be clustered because it has no record key: the record index and the "
+            + "secondary index key its rows by file path and row position, which clustering changes");
   }
 
   /**
@@ -1539,23 +1118,35 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    * @param instantTime    Timestamp for the mdt commit
    */
   private void maybeInitializeNewFileGroupsForPartitionedRLI(HoodieCommitMetadata commitMetadata, String instantTime) {
-    if (dataWriteConfig.isRecordLevelIndexEnabled()) {
+    if (isPartitionedRecordIndexInitialized()) {
       Set<String> partitionsTouchedByInflightCommit = new HashSet<>(commitMetadata.getPartitionToWriteStats().keySet());
       initializeNewFileGroupsForPartitionedRLIHelper(partitionsTouchedByInflightCommit, instantTime);
     }
   }
 
   private void maybeInitializeNewFileGroupsForPartitionedRLI(HoodieData<WriteStatus> writeStatus, String instantTime) {
-    if (dataWriteConfig.isRecordLevelIndexEnabled()) {
+    if (isPartitionedRecordIndexInitialized()) {
       Set<String> partitionsTouchedByInflightCommit = new HashSet<>(writeStatus.map(WriteStatus::getPartitionPath).collectAsList());
       initializeNewFileGroupsForPartitionedRLIHelper(partitionsTouchedByInflightCommit, instantTime);
     }
   }
 
   private void maybeInitializeNewFileGroupsForPartitionedRLI(Set<String> partitionsTouchedByInflightCommit, String instantTime) {
-    if (dataWriteConfig.isRecordLevelIndexEnabled()) {
+    if (isPartitionedRecordIndexInitialized()) {
       initializeNewFileGroupsForPartitionedRLIHelper(partitionsTouchedByInflightCommit, instantTime);
     }
+  }
+
+  /**
+   * New partitions get record index file groups only once the partitioned record index exists or is being built by the
+   * async indexer. Until then, for instance while its initialization is deferred, there is nothing to add them to, and
+   * the build sizes every partition itself.
+   */
+  private boolean isPartitionedRecordIndexInitialized() {
+    HoodieTableConfig tableConfig = dataMetaClient.getTableConfig();
+    return dataWriteConfig.isRecordLevelIndexEnabled()
+        && (tableConfig.isMetadataPartitionAvailable(RECORD_INDEX)
+        || tableConfig.getMetadataPartitionsInflight().contains(RECORD_INDEX.getPartitionPath()));
   }
 
   private void initializeNewFileGroupsForPartitionedRLIHelper(Set<String> partitionsTouchedByInflightCommit, String instantTime) {
@@ -1572,7 +1163,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
         initMetadataReader();
       }
     } catch (IOException e) {
-      LOG.error("Failed to initialize newly added partitions for the partitioned record index", e);
+      log.error("Failed to initialize newly added partitions for the partitioned record index", e);
       throw new HoodieMetadataException("Failed to initialize newly added partitions for the partitioned record index", e);
     }
   }
@@ -1592,102 +1183,19 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     }
 
     @Override
-    public Map<String, HoodieData<HoodieRecord>> convertMetadata() {
-      Map<String, HoodieData<HoodieRecord>> partitionToRecordMap =
-          HoodieMetadataWriteUtils.convertMetadataToRecords(
-              engineContext, dataWriteConfig, commitMetadata, instantTime, dataMetaClient, getTableMetadata(),
-              dataWriteConfig.getMetadataConfig(),
-              partitionsToUpdate, dataWriteConfig.getBloomFilterType(),
-              dataWriteConfig.getBloomIndexParallelism(), dataWriteConfig.getWritesFileIdEncoding(), getEngineType(),
-              Option.of(dataWriteConfig.getRecordMerger().getRecordType()));
-
-      // Updates for record index are created by parsing the WriteStatus which is a hudi-client object. Hence, we cannot yet move this code
-      // to the HoodieTableMetadataUtil class in hudi-common.
-      if (partitionsToUpdate.contains(RECORD_INDEX.getPartitionPath())) {
-        HoodieData<HoodieRecord> additionalUpdates = getRecordIndexAdditionalUpserts(partitionToRecordMap.get(RECORD_INDEX.getPartitionPath()), commitMetadata);
-        partitionToRecordMap.put(RECORD_INDEX.getPartitionPath(), partitionToRecordMap.get(RECORD_INDEX.getPartitionPath()).union(additionalUpdates));
-      }
-      if (partitionsToUpdate.stream().anyMatch(partition -> partition.startsWith(EXPRESSION_INDEX.getPartitionPath()))) {
-        updateExpressionIndexIfPresent(commitMetadata, instantTime, partitionToRecordMap);
-      }
-      if (partitionsToUpdate.stream().anyMatch(partition -> partition.startsWith(SECONDARY_INDEX.getPartitionPath()))) {
-        updateSecondaryIndexIfPresent(commitMetadata, partitionToRecordMap, instantTime);
-      }
-      return partitionToRecordMap;
+    public List<IndexPartitionAndRecords> convertMetadata() {
+      return partitionsToUpdate.stream()
+          .map(MetadataPartitionType::fromPartitionPath)
+          .distinct()
+          .flatMap(partitionType -> {
+            Indexer indexer = enabledIndexerMap.get(partitionType);
+            ValidationUtils.checkArgument(indexer != null,
+                String.format("Index partition type %s should be included in the enabled index partitions: %s",
+                    partitionType, enabledIndexerMap.keySet()));
+            return indexer.buildUpdate(IndexUpdateContext.of(instantTime, getTableMetadata(),
+                Lazy.lazily(() -> getMetadataView()), commitMetadata)).stream();
+          }).collect(Collectors.toList());
     }
-  }
-
-  /**
-   * Update expression index from {@link HoodieCommitMetadata}.
-   */
-  private void updateExpressionIndexIfPresent(HoodieCommitMetadata commitMetadata, String instantTime,
-                                              Map<String, HoodieData<HoodieRecord>> partitionToRecordMap) {
-    if (!MetadataPartitionType.EXPRESSION_INDEX.isMetadataPartitionAvailable(dataMetaClient)) {
-      return;
-    }
-    dataMetaClient.getTableConfig().getMetadataPartitions()
-        .stream()
-        .filter(partition -> partition.startsWith(HoodieTableMetadataUtil.PARTITION_NAME_EXPRESSION_INDEX_PREFIX))
-        .forEach(partition -> {
-          HoodieData<HoodieRecord> expressionIndexRecords;
-          try {
-            expressionIndexRecords = getExpressionIndexUpdates(commitMetadata, partition, instantTime);
-          } catch (Exception e) {
-            throw new HoodieMetadataException(String.format("Failed to get expression index updates for partition %s", partition), e);
-          }
-          partitionToRecordMap.put(partition, expressionIndexRecords);
-        });
-  }
-
-  /**
-   * Loads the file slices touched by the commit due to given instant time and returns the records for the expression index.
-   *
-   * @param commitMetadata {@code HoodieCommitMetadata}
-   * @param indexPartition partition name of the expression index
-   * @param instantTime    timestamp at of the current update commit
-   */
-  protected HoodieData<HoodieRecord> getExpressionIndexUpdates(HoodieCommitMetadata commitMetadata, String indexPartition, String instantTime) throws Exception {
-    throw new UnsupportedOperationException("Expression Index only supported with SPARK engine.");
-  }
-
-  private void updateSecondaryIndexIfPresent(HoodieCommitMetadata commitMetadata, Map<String, HoodieData<HoodieRecord>> partitionToRecordMap,
-                                             String instantTime) {
-    boolean secondaryIndexMetadataPartitionAvailable = SECONDARY_INDEX.isMetadataPartitionAvailable(dataMetaClient);
-    if (!secondaryIndexMetadataPartitionAvailable) {
-      return;
-    }
-    // If write operation type based on commit metadata is COMPACT or CLUSTER then no need to update,
-    // because these operations do not change the secondary key - record key mapping.
-    WriteOperationType operationType = commitMetadata.getOperationType();
-    if (operationType.isInsertOverwriteOrDeletePartition()) {
-      throw new HoodieIndexException(String.format("Can not perform operation %s on secondary index", operationType));
-    } else if (operationType == WriteOperationType.COMPACT || operationType == WriteOperationType.CLUSTER) {
-      return;
-    }
-
-    dataMetaClient.getTableConfig().getMetadataPartitions()
-        .stream()
-        .filter(partition -> partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX))
-        .forEach(partition -> {
-          HoodieData<HoodieRecord> secondaryIndexRecords;
-          try {
-            secondaryIndexRecords = getSecondaryIndexUpdates(commitMetadata, partition, instantTime);
-          } catch (Exception e) {
-            throw new HoodieMetadataException("Failed to get secondary index updates for partition " + partition, e);
-          }
-          partitionToRecordMap.put(partition, secondaryIndexRecords);
-        });
-  }
-
-  private HoodieData<HoodieRecord> getSecondaryIndexUpdates(HoodieCommitMetadata commitMetadata, String indexPartition, String instantTime) {
-    List<HoodieWriteStat> allWriteStats = commitMetadata.getPartitionToWriteStats().values().stream()
-        .flatMap(Collection::stream).collect(Collectors.toList());
-    // Return early if there are no write stats.
-    if (allWriteStats.isEmpty() || WriteOperationType.isCompactionOrClustering(commitMetadata.getOperationType())) {
-      return engineContext.emptyHoodieData();
-    }
-    HoodieIndexDefinition indexDefinition = getIndexDefinition(indexPartition);
-    return convertWriteStatsToSecondaryIndexRecords(allWriteStats, instantTime, indexDefinition, dataWriteConfig.getMetadataConfig(), dataMetaClient, engineContext, dataWriteConfig);
   }
 
   /**
@@ -1699,9 +1207,12 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   @Override
   public void update(HoodieCleanMetadata cleanMetadata, String instantTime) {
     mayBeReinitMetadataReader();
-    processAndCommit(instantTime, () -> HoodieTableMetadataUtil.convertMetadataToRecords(engineContext,
-        cleanMetadata, instantTime, dataMetaClient, dataWriteConfig.getMetadataConfig(), enabledPartitionTypes,
-        dataWriteConfig.getBloomIndexParallelism(), Option.of(dataWriteConfig.getRecordMerger().getRecordType())));
+    processAndCommit(instantTime, () -> {
+      // for index partitions not needed to handle, `buildClean` will return an empty list.
+      return enabledIndexerMap.entrySet().stream()
+          .flatMap(entry -> entry.getValue().buildClean(IndexCleanContext.of(instantTime, cleanMetadata)).stream())
+          .collect(Collectors.toList());
+    });
     closeInternal();
   }
 
@@ -1727,7 +1238,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       throw new HoodieIOException(String.format("Deserialization of restore plan failed whose restore instant time is %s in data table", instantTime), e);
     }
     final String restoreToInstantTime = restorePlan.getSavepointToRestoreTimestamp();
-    LOG.info("Triggering restore to {} in metadata table", restoreToInstantTime);
+    log.info("Triggering restore to {} in metadata table", restoreToInstantTime);
 
     // fetch the earliest commit to retain and ensure the base file prior to the time to restore is present
     List<HoodieFileGroup> filesGroups = metadata.getMetadataFileSystemView().getAllFileGroups(FILES.getPartitionPath()).collect(Collectors.toList());
@@ -1741,7 +1252,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
     // Restore requires the existing pipelines to be shutdown. So we can safely scan the dataset to find the current
     // list of files in the filesystem.
-    List<DirectoryInfo> dirInfoList = listAllPartitionsFromFilesystem(instantTime, Collections.emptySet());
+    List<DirectoryInfo> dirInfoList = listAllPartitionsFromFilesystem(instantTime, Collections.emptySet(),
+        dataWriteConfig.getMetadataConfig().shouldSkipZeroSizeFilesOnInitialize());
     Map<String, DirectoryInfo> dirInfoMap = dirInfoList.stream().collect(Collectors.toMap(DirectoryInfo::getRelativePath, Function.identity()));
     dirInfoList.clear();
 
@@ -1752,7 +1264,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     // is required to bring back those cleans.
     try {
       initMetadataReader();
-      Map<String, Map<String, Long>> partitionFilesToAdd = new HashMap<>();
+      dropStatsIndexesBuiltAfterRestoredInstant();
+      Map<String, List<FileInfo>> partitionFilesToAdd = new HashMap<>();
       Map<String, List<String>> partitionFilesToDelete = new HashMap<>();
       List<String> partitionsToDelete = new ArrayList<>();
       fetchOutofSyncFilesRecordsFromMetadataTable(dirInfoMap, partitionFilesToAdd, partitionFilesToDelete, partitionsToDelete);
@@ -1763,18 +1276,17 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       // or a new timestamp which we use for MDT clean, compaction etc.
       String syncCommitTime = createRestoreInstantTime();
       processAndCommit(syncCommitTime, () -> {
-        // For Files partition.
-        Map<String, HoodieData<HoodieRecord>> partitionRecords = new HashMap<>();
-        partitionRecords.putAll(HoodieTableMetadataUtil.convertMissingPartitionRecords(engineContext,
-            partitionsToDelete, partitionFilesToAdd, partitionFilesToDelete, syncCommitTime));
-        // For ColumnStats partition if enabled.
+        // build update records for Files And COLUMN_STATS partition.
+        List<MetadataPartitionType> indexPartitions = new ArrayList<>();
+        indexPartitions.add(FILES);
         if (dataMetaClient.getTableConfig().getMetadataPartitions().contains(COLUMN_STATS.getPartitionPath())) {
-          partitionRecords.putAll(convertToColumnStatsRecord(
-              partitionFilesToAdd, partitionFilesToDelete, engineContext, dataMetaClient,
-              dataWriteConfig.getMetadataConfig(), Option.of(dataWriteConfig.getRecordMerger().getRecordType()),
-              dataWriteConfig.getMetadataConfig().getColumnStatsIndexParallelism()));
+          indexPartitions.add(COLUMN_STATS);
         }
-        return partitionRecords;
+        return indexPartitions.stream().flatMap(indexPartition -> {
+          Indexer filesIndexer = this.enabledIndexerMap.get(indexPartition);
+          ValidationUtils.checkArgument(filesIndexer != null, indexPartition + " index should be enabled.");
+          return filesIndexer.buildRestore(IndexRestoreContext.of(syncCommitTime, partitionsToDelete, partitionFilesToAdd, partitionFilesToDelete)).stream();
+        }).collect(Collectors.toList());
       });
       closeInternal();
     } catch (IOException e) {
@@ -1782,37 +1294,45 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     }
   }
 
-  static Map<String, HoodieData<HoodieRecord>> convertToColumnStatsRecord(Map<String, Map<String, Long>> partitionFilesToAdd,
-                                                                          Map<String, List<String>> partitionFilesToDelete,
-                                                                          HoodieEngineContext engineContext,
-                                                                          HoodieTableMetaClient dataMetaClient,
-                                                                          HoodieMetadataConfig metadataConfig,
-                                                                          Option<HoodieRecord.HoodieRecordType> recordTypeOpt,
-                                                                          int columnStatsIndexParallelism) {
-    if (partitionFilesToDelete.isEmpty() && partitionFilesToAdd.isEmpty()) {
-      return Collections.emptyMap();
+  /**
+   * Drops column stats and partition stats that were built after the instant restored to, for ex by the first write after an
+   * upgrade to table version 10, which deletes the older ones. The table config is not restored and still lists them, so
+   * later writes would fail to update them. The files the restore leaves behind are deleted too, as the instant time they
+   * were built with can be used again.
+   */
+  private void dropStatsIndexesBuiltAfterRestoredInstant() {
+    HoodieTimeline completedInstants = metadataMetaClient.reloadActiveTimeline().filterCompletedInstants();
+    dataMetaClient.reloadTableConfig();
+    Set<String> listedPartitions = dataMetaClient.getTableConfig().getMetadataPartitions();
+    List<String> partitionsToDrop;
+    try (HoodieTableFileSystemView fsView = HoodieTableMetadataUtil.getFileSystemViewForMetadataTable(metadataMetaClient)) {
+      partitionsToDrop = Stream.of(PARTITION_STATS.getPartitionPath(), COLUMN_STATS.getPartitionPath())
+          .filter(listedPartitions::contains)
+          .filter(partition -> {
+            // The restore rolls back the instants completed after the one restored to, but only those still on the active timeline.
+            // It is not known when an archived instant ran if it built the index, so a valid index can be built again as well.
+            List<FileSlice> fileSlices = HoodieTableMetadataUtil.getPartitionLatestFileSlices(metadataMetaClient, Option.of(fsView), partition);
+            return fileSlices.isEmpty() || !fileSlices.stream().allMatch(fileSlice -> completedInstants.containsInstant(fileSlice.getBaseInstantTime()));
+          })
+          .collect(Collectors.toList());
     }
-    Lazy<Option<HoodieSchema>> tableSchema =
-        Lazy.lazily(() -> HoodieTableMetadataUtil.tryResolveSchemaForTable(dataMetaClient));
-    final List<String> columnsToIndex = new ArrayList<>(HoodieTableMetadataUtil.getColumnsToIndex(
-        dataMetaClient.getTableConfig(),
-        metadataConfig,
-        tableSchema,
-        false,
-        recordTypeOpt,
-        HoodieTableMetadataUtil.existingIndexVersionOrDefault(PARTITION_NAME_COLUMN_STATS, dataMetaClient)).keySet());
-    if (columnsToIndex.isEmpty()) {
-      LOG.info("Since there are no columns to index, stop to generate ColumnStats records.");
-      return Collections.emptyMap();
+    if (partitionsToDrop.isEmpty()) {
+      return;
     }
-    HoodieData<HoodieRecord> records = HoodieTableMetadataUtil.convertFilesToColumnStatsRecords(
-        engineContext, partitionFilesToDelete,
-        partitionFilesToAdd, dataMetaClient,
-        metadataConfig,
-        columnStatsIndexParallelism,
-        metadataConfig.getMaxReaderBufferSize(),
-        columnsToIndex);
-    return Collections.singletonMap(COLUMN_STATS.getPartitionPath(), records);
+    // Partition stats cannot be updated without column stats
+    if (partitionsToDrop.contains(COLUMN_STATS.getPartitionPath()) && listedPartitions.contains(PARTITION_STATS.getPartitionPath())
+        && !partitionsToDrop.contains(PARTITION_STATS.getPartitionPath())) {
+      partitionsToDrop.add(0, PARTITION_STATS.getPartitionPath());
+    }
+    log.warn("Dropping {} of {}: they were built after the instant restored to. The next write with them enabled builds them again.",
+        partitionsToDrop, dataMetaClient.getBasePath());
+    dataMetaClient.reloadIndexMetadata();
+    partitionsToDrop.forEach(partition -> {
+      HoodieTableMetadataUtil.deleteMetadataTablePartition(dataMetaClient, engineContext, partition, false);
+      if (dataMetaClient.getIndexForMetadataPartition(partition).isPresent()) {
+        dataMetaClient.deleteIndexDefinition(partition);
+      }
+    });
   }
 
   String createRestoreInstantTime() {
@@ -1841,12 +1361,12 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
         if (deltaCommitInstant.isCompleted()) {
           validateRollback(deltaCommitInstant);
         }
-        LOG.info("Rolling back MDT deltacommit {}", commitToRollbackInstantTime);
+        log.info("Rolling back MDT deltacommit {}", commitToRollbackInstantTime);
         if (!getWriteClient().rollback(commitToRollbackInstantTime, instantTime)) {
           throw new HoodieMetadataException(String.format("Failed to rollback deltacommit at %s", commitToRollbackInstantTime));
         }
       } else {
-        LOG.info("Ignoring rollback of instant {} at {}. The commit to rollback is not found in MDT",
+        log.info("Ignoring rollback of instant {} at {}. The commit to rollback is not found in MDT",
             commitToRollbackInstantTime, instantTime);
       }
       closeInternal();
@@ -1882,6 +1402,9 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   public void close() throws Exception {
     if (metadata != null) {
       metadata.close();
+      // Keep the closed reader reference: guarded update paths use its presence to proceed and
+      // mayBeReinitMetadataReader() detects the closed file-system view and reopens the reader.
+      // Nullifying it here would silently skip subsequent metadata updates, such as rollbacks.
     }
     if (writeClient != null) {
       writeClient.close();
@@ -1896,10 +1419,10 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   /**
    * Commit the {@code HoodieRecord}s to Metadata Table as a new delta-commit.
    *
-   * @param instantTime         - Action instant time for this commit
-   * @param partitionRecordsMap - Map of partition type to its records to commit
+   * @param instantTime      - Action instant time for this commit
+   * @param partitionRecords - List of the partition type and its records to commit
    */
-  protected abstract void commit(String instantTime, Map<String, HoodieData<HoodieRecord>> partitionRecordsMap);
+  protected abstract void commit(String instantTime, List<IndexPartitionAndRecords> partitionRecords);
 
   /**
    * Converts the input records to the input format expected by the write client.
@@ -1911,10 +1434,10 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
   protected abstract HoodieData<WriteStatus> convertEngineSpecificDataToHoodieData(O records);
 
-  protected void commitInternal(String instantTime, Map<String, HoodieData<HoodieRecord>> partitionRecordsMap, boolean isInitializing,
+  protected void commitInternal(String instantTime, List<IndexPartitionAndRecords> partitionRecords, boolean isInitializing,
                                 Option<BulkInsertPartitioner> bulkInsertPartitioner) {
     ValidationUtils.checkState(metadataMetaClient != null, "Metadata table is not fully initialized yet.");
-    Pair<HoodieData<HoodieRecord>, List<HoodieFileGroupId>> result = tagRecordsWithLocation(partitionRecordsMap, isInitializing);
+    Pair<HoodieData<HoodieRecord>, List<HoodieFileGroupId>> result = tagRecordsWithLocation(partitionRecords, isInitializing);
     HoodieData<HoodieRecord> preppedRecords = result.getKey();
     I preppedRecordInputs = convertHoodieDataToEngineSpecificData(preppedRecords);
 
@@ -1924,7 +1447,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
     if (!metadataMetaClient.getActiveTimeline().getCommitsTimeline().containsInstant(instantTime)) {
       // if this is a new commit being applied to metadata for the first time
-      LOG.info("New commit at {} being applied to MDT.", instantTime);
+      log.info("New commit at {} being applied to MDT.", instantTime);
     } else {
       // this code path refers to a re-attempted commit that:
       //   1. got committed to metadata table, but failed in datatable.
@@ -1936,7 +1459,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       // already part of completed commit. So, we have to manually rollback the completed instant and proceed.
       Option<HoodieInstant> alreadyCompletedInstant = metadataMetaClient.getActiveTimeline().filterCompletedInstants().filter(entry -> entry.requestedTime().equals(instantTime))
           .lastInstant();
-      LOG.info("{} completed commit at {} being applied to MDT.",
+      log.info("{} completed commit at {} being applied to MDT.",
           alreadyCompletedInstant.isPresent() ? "Already" : "Partially", instantTime);
 
       // Rollback the previous commit
@@ -1959,7 +1482,11 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     metadataMetaClient.reloadActiveTimeline();
 
     // Update total size of the metadata and count of base/log files
-    metrics.ifPresent(m -> m.updateSizeMetrics(metadataMetaClient, metadata, dataMetaClient.getTableConfig().getMetadataPartitions()));
+    metrics.ifPresent(m -> {
+      if (m.isDetailedMetricsEnabled()) {
+        m.updateSizeMetrics(metadataMetaClient, metadata, dataMetaClient.getTableConfig().getMetadataPartitions());
+      }
+    });
   }
 
   protected abstract void bulkInsertAndCommit(BaseHoodieWriteClient<?, I, ?, O> writeClient, String instantTime, I preppedRecordInputs, Option<BulkInsertPartitioner> bulkInsertPartitioner);
@@ -2012,14 +1539,14 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    * @return Pair of {@link HoodieData} of {@link HoodieRecord} referring to the prepared records to be ingested to metadata table and
    * List of {@link HoodieFileGroupId} containing all file groups from the partitions being written in metadata table.
    */
-  protected Pair<HoodieData<HoodieRecord>, List<HoodieFileGroupId>> tagRecordsWithLocation(Map<String, HoodieData<HoodieRecord>> partitionRecordsMap, boolean isInitializing) {
+  protected Pair<HoodieData<HoodieRecord>, List<HoodieFileGroupId>> tagRecordsWithLocation(List<IndexPartitionAndRecords> partitionRecords, boolean isInitializing) {
     // The result set
     HoodieData<HoodieRecord> allPartitionRecords = engineContext.emptyHoodieData();
     try (HoodieTableFileSystemView fsView = HoodieTableMetadataUtil.getFileSystemViewForMetadataTable(metadataMetaClient)) {
       List<HoodieFileGroupId> hoodieFileGroupIdList = new ArrayList<>();
-      for (Map.Entry<String, HoodieData<HoodieRecord>> entry : partitionRecordsMap.entrySet()) {
-        final String partitionPath = entry.getKey();
-        HoodieData<HoodieRecord> records = entry.getValue();
+      for (IndexPartitionAndRecords entry : partitionRecords) {
+        final String partitionPath = entry.indexPartitionName();
+        HoodieData<HoodieRecord> records = entry.indexRecords();
         boolean isNonGlobalRLI = Objects.equals(partitionPath, RECORD_INDEX.getPartitionPath()) && dataWriteConfig.isRecordLevelIndexEnabled();
         List<FileSlice> fileSlices =
             HoodieTableMetadataUtil.getPartitionLatestFileSlices(metadataMetaClient, Option.ofNullable(fsView), partitionPath);
@@ -2121,13 +1648,13 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       // Do timeline validation before scheduling compaction/logCompaction operations.
       if (validateCompactionScheduling(inFlightInstantTimestamp, lastInstant.get().requestedTime())) {
         String latestDeltacommitTime = lastInstant.get().requestedTime();
-        LOG.info("Latest deltacommit time found is {}, running compaction operations.", latestDeltacommitTime);
+        log.info("Latest deltacommit time found is {}, running compaction operations.", latestDeltacommitTime);
         compactIfNecessary(writeClient, Option.of(latestDeltacommitTime));
       }
       writeClient.archive();
-      LOG.info("All the table services operations on MDT completed successfully");
+      log.info("All the table services operations on MDT completed successfully");
     } catch (Exception e) {
-      LOG.error("Exception in running table services on metadata table", e);
+      log.error("Exception in running table services on metadata table", e);
       allTableServicesExecutedSuccessfullyOrSkipped = false;
       if (dataWriteConfig.getMetadataConfig().shouldFailOnTableServiceFailures()) {
         throw e;
@@ -2161,7 +1688,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       boolean ranServices = false;
       if (activeTimeline.filterPendingCompactionTimeline().countInstants() > 0) {
         if (writeClient.shouldDelegateToTableServiceManager(writeClient.getConfig(), ActionType.compaction)) {
-          LOG.info("Skipping pending compactions on MDT as they are delegated to table service manager.");
+          log.info("Skipping pending compactions on MDT as they are delegated to table service manager.");
         } else {
           writeClient.runAnyPendingCompactions();
           ranServices = true;
@@ -2169,7 +1696,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       }
       if (activeTimeline.filterPendingLogCompactionTimeline().countInstants() > 0) {
         if (writeClient.shouldDelegateToTableServiceManager(writeClient.getConfig(), ActionType.logcompaction)) {
-          LOG.info("Skipping pending log compactions on MDT as they are delegated to table service manager.");
+          log.info("Skipping pending log compactions on MDT as they are delegated to table service manager.");
         } else {
           writeClient.runAnyPendingLogCompactions();
           ranServices = true;
@@ -2213,31 +1740,31 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     boolean skipCompactions = metadataMetaClient.getActiveTimeline().filterCompletedInstants().containsInstant(compactionInstantTime);
     try {
       if (skipCompactions) {
-        LOG.info("Compaction with same {} time is already present in the timeline.", compactionInstantTime);
+        log.info("Compaction with same {} time is already present in the timeline.", compactionInstantTime);
       } else if (writeClient.scheduleCompactionAtInstant(compactionInstantTime, Option.empty())) {
-        LOG.info("Compaction is scheduled for timestamp {}", compactionInstantTime);
+        log.info("Compaction is scheduled for timestamp {}", compactionInstantTime);
         if (shouldDelegateToTableServiceManager(metadataWriteConfig, ActionType.compaction)) {
-          LOG.info("Skipping execution of compaction on MDT as it is delegated to table service manager.");
+          log.info("Skipping execution of compaction on MDT as it is delegated to table service manager.");
         } else {
           writeClient.compact(compactionInstantTime, true);
         }
       }
     } catch (Exception e) {
       metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.COMPACTION_FAILURES, 1));
-      LOG.error("Error in scheduling and executing compaction in metadata table", e);
+      log.error("Error in scheduling and executing compaction in metadata table", e);
       throw e;
     }
 
     try {
       if (skipCompactions) {
-        LOG.info("Compaction with same {} time is already present in the timeline.", compactionInstantTime);
+        log.info("Compaction with same {} time is already present in the timeline.", compactionInstantTime);
       } else if (metadataWriteConfig.isLogCompactionEnabled()) {
         // Schedule and execute log compaction with new instant time.
         Option<String> scheduledLogCompaction = writeClient.scheduleLogCompaction(Option.empty());
         if (scheduledLogCompaction.isPresent()) {
-          LOG.info("Log compaction is scheduled for timestamp {}", scheduledLogCompaction.get());
+          log.info("Log compaction is scheduled for timestamp {}", scheduledLogCompaction.get());
           if (shouldDelegateToTableServiceManager(metadataWriteConfig, ActionType.logcompaction)) {
-            LOG.info("Skipping execution of log compaction on MDT as it is delegated to table service manager.");
+            log.info("Skipping execution of log compaction on MDT as it is delegated to table service manager.");
           } else {
             writeClient.logCompact(scheduledLogCompaction.get(), true);
           }
@@ -2245,7 +1772,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       }
     } catch (Exception e) {
       metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.LOG_COMPACTION_FAILURES, 1));
-      LOG.error("Error in scheduling and executing logcompaction in metadata table", e);
+      log.error("Error in scheduling and executing logcompaction in metadata table", e);
       throw e;
     }
   }
@@ -2287,7 +1814,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       Option<HoodieInstant> pendingCompactionInstant =
           metadataMetaClient.getActiveTimeline().filterPendingCompactionTimeline().firstInstant();
       if (pendingLogCompactionInstant.isPresent() || pendingCompactionInstant.isPresent()) {
-        LOG.info("Not scheduling compaction or logCompaction, since a pending compaction instant {} or logCompaction {} instant is present",
+        log.info("Not scheduling compaction or logCompaction, since a pending compaction instant {} or logCompaction {} instant is present",
             pendingCompactionInstant, pendingLogCompactionInstant);
         return false;
       }
@@ -2295,7 +1822,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     return true;
   }
 
-  private void fetchOutofSyncFilesRecordsFromMetadataTable(Map<String, DirectoryInfo> dirInfoMap, Map<String, Map<String, Long>> partitionFilesToAdd,
+  private void fetchOutofSyncFilesRecordsFromMetadataTable(Map<String, DirectoryInfo> dirInfoMap, Map<String, List<FileInfo>> partitionFilesToAdd,
                                                            Map<String, List<String>> partitionFilesToDelete, List<String> partitionsToDelete) throws IOException {
 
     for (String partition : metadata.fetchAllPartitionPaths()) {
@@ -2319,11 +1846,11 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
         List<String> mdtFiles = metadataFiles.stream().map(mdtFile -> mdtFile.getPath().getName()).collect(Collectors.toList());
         List<String> filesDeleted = metadataFiles.stream().map(f -> f.getPath().getName())
             .filter(n -> !fsFiles.containsKey(n)).collect(Collectors.toList());
-        Map<String, Long> filesToAdd = new HashMap<>();
+        List<FileInfo> filesToAdd = new ArrayList<>();
         // new files could be added to DT due to restore that just happened which may not be tracked in RestoreMetadata.
         dirInfoMap.get(partition).getFilenameToSizeMap().forEach((k, v) -> {
           if (!mdtFiles.contains(k)) {
-            filesToAdd.put(k, v);
+            filesToAdd.add(FileInfo.of(k, v));
           }
         });
         if (!filesToAdd.isEmpty()) {
@@ -2333,53 +1860,6 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
           partitionFilesToDelete.put(partitionId, filesDeleted);
         }
       }
-    }
-  }
-
-  private HoodieData<HoodieRecord> getRecordIndexReplacedRecords(HoodieReplaceCommitMetadata replaceCommitMetadata) {
-    HoodieTableFileSystemView fsView = getMetadataView();
-    List<Pair<String, HoodieBaseFile>> partitionBaseFilePairs = replaceCommitMetadata
-        .getPartitionToReplaceFileIds()
-        .keySet().stream()
-        .flatMap(partition -> fsView.getLatestBaseFiles(partition).map(f -> Pair.of(partition, f)))
-        .collect(Collectors.toList());
-    return readRecordKeysFromBaseFiles(
-        engineContext,
-        dataWriteConfig,
-        partitionBaseFilePairs,
-        true,
-        dataWriteConfig.getMetadataConfig().getRecordIndexMaxParallelism(),
-        dataMetaClient.getBasePath(),
-        storageConf,
-        this.getClass().getSimpleName(),
-        dataWriteConfig.isRecordLevelIndexEnabled());
-  }
-
-  private HoodieData<HoodieRecord> getRecordIndexAdditionalUpserts(HoodieData<HoodieRecord> updatesFromWriteStatuses, HoodieCommitMetadata commitMetadata) {
-    WriteOperationType operationType = commitMetadata.getOperationType();
-    if (operationType == WriteOperationType.INSERT_OVERWRITE) {
-      // load existing records from replaced filegroups and left anti join overwriting records
-      // return partition-level unmatched records (with newLocation being null) to be deleted from RLI
-      return getRecordIndexReplacedRecords((HoodieReplaceCommitMetadata) commitMetadata)
-          .mapToPair(r -> Pair.of(r.getKey(), r))
-          .leftOuterJoin(updatesFromWriteStatuses.mapToPair(r -> Pair.of(r.getKey(), r)))
-          .values()
-          .filter(p -> !p.getRight().isPresent())
-          .map(Pair::getLeft);
-    } else if (operationType == WriteOperationType.INSERT_OVERWRITE_TABLE) {
-      // load existing records from replaced filegroups and left anti join overwriting records
-      // return globally unmatched records (with newLocation being null) to be deleted from RLI
-      return getRecordIndexReplacedRecords((HoodieReplaceCommitMetadata) commitMetadata)
-          .mapToPair(r -> Pair.of(r.getRecordKey(), r))
-          .leftOuterJoin(updatesFromWriteStatuses.mapToPair(r -> Pair.of(r.getRecordKey(), r)))
-          .values()
-          .filter(p -> !p.getRight().isPresent())
-          .map(Pair::getLeft);
-    } else if (operationType == WriteOperationType.DELETE_PARTITION) {
-      // all records from the target partition(s) to be deleted from RLI
-      return getRecordIndexReplacedRecords((HoodieReplaceCommitMetadata) commitMetadata);
-    } else {
-      return engineContext.emptyHoodieData();
     }
   }
 

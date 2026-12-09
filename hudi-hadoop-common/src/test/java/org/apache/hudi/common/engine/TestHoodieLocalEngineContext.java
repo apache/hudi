@@ -19,6 +19,7 @@
 package org.apache.hudi.common.engine;
 
 import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.data.HoodieListPairData;
 import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.function.SerializableFunction;
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
@@ -150,24 +152,42 @@ public class TestHoodieLocalEngineContext {
         ImmutablePair.of("key1", 42),
         ImmutablePair.of("key2", 17)
     );
-    
+
     HoodiePairData<String, Integer> pairData = HoodieListPairData.lazy(singleValuePairs);
-    
+
     // Create a function that just returns the values
     SerializableFunction<Iterator<Integer>, Iterator<Integer>> func = iterator -> {
       List<Integer> values = new ArrayList<>();
       iterator.forEachRemaining(values::add);
       return values.iterator();
     };
-    
+
     List<String> shardIndices = Arrays.asList("key1", "key2");
     HoodieData<Integer> result = context.mapGroupsByKey(pairData, func, shardIndices, false);
-    
+
     List<Integer> resultList = result.collectAsList();
-    
+
     // Verify the results
     assertEquals(2, resultList.size());
     assertTrue(resultList.contains(42));
     assertTrue(resultList.contains(17));
   }
-} 
+
+  @Test
+  void testUnion() {
+    assertTrue(context.union(Collections.<HoodieData<Integer>>emptyList()).isEmpty());
+
+    HoodieData<Integer> single = context.union(Collections.singletonList(HoodieListData.lazy(Arrays.asList(1, 2))));
+    assertEquals(Arrays.asList(1, 2), single.collectAsList());
+
+    HoodieData<Integer> union = context.union(Arrays.asList(
+        context.parallelize(Arrays.asList(1, 2)),
+        context.emptyHoodieData(),
+        HoodieListData.lazy(Arrays.asList(3, 4)),
+        context.parallelize(Collections.singletonList(5))));
+    assertEquals(Arrays.asList(1, 2, 3, 4, 5), union.collectAsList());
+    // The result bears the eager semantic of emptyHoodieData(), even over lazy inputs
+    assertEquals(5, union.count());
+    assertEquals(Arrays.asList(1, 2, 3, 4, 5), union.collectAsList());
+  }
+}

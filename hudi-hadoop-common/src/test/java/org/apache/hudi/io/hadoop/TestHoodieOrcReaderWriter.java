@@ -19,39 +19,48 @@
 
 package org.apache.hudi.io.hadoop;
 
-import org.apache.hudi.avro.HoodieBloomFilterWriteSupport;
+import org.apache.hudi.common.avro.HoodieBloomFilterWriteSupport;
 import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.bloom.BloomFilterFactory;
 import org.apache.hudi.common.bloom.BloomFilterTypeCode;
 import org.apache.hudi.common.config.HoodieStorageConfig;
-import org.apache.hudi.common.engine.TaskContextSupplier;
+import org.apache.hudi.common.engine.LocalTaskContextSupplier;
+import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
-import org.apache.hudi.io.storage.HoodieAvroFileReader;
-import org.apache.hudi.io.storage.HoodieIOFactory;
-import org.apache.hudi.io.storage.HoodieOrcConfig;
+import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
+import org.apache.hudi.core.io.storage.HoodieAvroFileWriter;
+import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
+import org.apache.hudi.core.io.storage.HoodieIOFactory;
+import org.apache.hudi.core.io.storage.HoodieOrcConfig;
 import org.apache.hudi.io.storage.hadoop.HoodieAvroOrcWriter;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.orc.CompressionKind;
 import org.apache.orc.OrcFile;
 import org.apache.orc.Reader;
-import org.mockito.Mockito;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
-import java.util.function.Supplier;
+import java.util.Collections;
+import java.util.Map;
 
-import static org.apache.hudi.avro.HoodieBloomFilterWriteSupport.HOODIE_AVRO_BLOOM_FILTER_METADATA_KEY;
+import static org.apache.hudi.common.avro.HoodieBloomFilterWriteSupport.HOODIE_AVRO_BLOOM_FILTER_METADATA_KEY;
+import static org.apache.hudi.common.testutils.SchemaTestUtil.getHoodieSchemaFromResource;
 import static org.apache.hudi.common.util.ConfigUtils.DEFAULT_HUDI_CONFIG_FOR_READER;
-import static org.apache.hudi.io.storage.HoodieOrcConfig.AVRO_SCHEMA_METADATA_KEY;
+import static org.apache.hudi.core.io.storage.HoodieOrcConfig.AVRO_SCHEMA_METADATA_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.when;
 
 public class TestHoodieOrcReaderWriter extends TestHoodieReaderWriterBase {
 
@@ -69,12 +78,8 @@ public class TestHoodieOrcReaderWriter extends TestHoodieReaderWriterBase {
     int orcBlockSize = Integer.parseInt(HoodieStorageConfig.ORC_BLOCK_SIZE.defaultValue());
     int maxFileSize = Integer.parseInt(HoodieStorageConfig.ORC_FILE_MAX_SIZE.defaultValue());
     HoodieOrcConfig config = new HoodieOrcConfig(conf, CompressionKind.ZLIB, orcStripSize, orcBlockSize, maxFileSize, filter);
-    TaskContextSupplier mockTaskContextSupplier = Mockito.mock(TaskContextSupplier.class);
-    Supplier<Integer> partitionSupplier = Mockito.mock(Supplier.class);
-    when(mockTaskContextSupplier.getPartitionIdSupplier()).thenReturn(partitionSupplier);
-    when(partitionSupplier.get()).thenReturn(10);
     String instantTime = "000";
-    return new HoodieAvroOrcWriter(instantTime, getFilePath(), config, schema, mockTaskContextSupplier);
+    return new HoodieAvroOrcWriter(instantTime, getFilePath(), config, schema, new LocalTaskContextSupplier());
   }
 
   @Override
@@ -108,5 +113,44 @@ public class TestHoodieOrcReaderWriter extends TestHoodieReaderWriterBase {
       assertEquals("struct<_row_key:string,time:string,number:int,driver:struct<driver_name:string,list:array<int>,map:map<string,string>>>",
           orcReader.getSchema().toString());
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"log, false", "deletes, false", "base, true"})
+  void testNativeLogBloomPolicy(String fileType, boolean expectedBloom) throws Exception {
+    HoodieSchema schema = HoodieSchema.parse("{\"type\":\"record\",\"name\":\"test\",\"fields\":["
+        + "{\"name\":\"_hoodie_record_key\",\"type\":\"string\"}]}");
+    HoodieStorageConfig config = HoodieStorageConfig.newBuilder().build();
+    config.setValue("hoodie.index.type", "GLOBAL_BLOOM");
+    String fileName = "base".equals(fileType) ? "file-1_1-0-1_001.orc"
+        : FSUtils.makeNativeLogFileName("file-1", "1-0-1", "002", 1, fileType, HoodieFileFormat.ORC);
+    StoragePath path = new StoragePath(tempDir.toString(), fileName);
+    HoodieStorage storage = HoodieTestUtils.getStorage(path);
+    GenericRecord record = new GenericData.Record(schema.toAvroSchema());
+    record.put("_hoodie_record_key", "key-1");
+    try (HoodieAvroFileWriter writer = (HoodieAvroFileWriter) HoodieFileWriterFactory.getFileWriter(
+        "002", path, storage, config, schema, new LocalTaskContextSupplier(), HoodieRecordType.AVRO)) {
+      writer.writeAvro("key-1", record);
+    }
+    try (Reader reader = OrcFile.createReader(new Path(path.toUri()), OrcFile.readerOptions(storage.getConf().unwrapAs(Configuration.class)))) {
+      assertEquals(expectedBloom, reader.hasMetadataValue(HOODIE_AVRO_BLOOM_FILTER_METADATA_KEY));
+      assertEquals(expectedBloom, reader.hasMetadataValue(HoodieBloomFilterWriteSupport.HOODIE_MIN_RECORD_KEY_FOOTER));
+      assertEquals(expectedBloom, reader.hasMetadataValue(HoodieBloomFilterWriteSupport.HOODIE_MAX_RECORD_KEY_FOOTER));
+      assertEquals(1L, reader.getNumberOfRows());
+    }
+  }
+
+  @Test
+  public void testAddFooterMetadata() throws Exception {
+    HoodieSchema schema = getHoodieSchemaFromResource(TestHoodieOrcReaderWriter.class, "/exampleSchema.avsc");
+    try (HoodieAvroFileWriter writer = createWriter(schema, true)) {
+      writer.addFooterMetadata(Collections.singletonMap("custom.footer.key", "custom-footer-value"));
+    }
+
+    HoodieStorage storage = HoodieTestUtils.getStorage(getFilePath());
+    Map<String, String> footer = HoodieIOFactory.getIOFactory(storage)
+        .getFileFormatUtils(HoodieFileFormat.ORC)
+        .readFooter(storage, true, getFilePath(), "custom.footer.key");
+    assertEquals("custom-footer-value", footer.get("custom.footer.key"));
   }
 }

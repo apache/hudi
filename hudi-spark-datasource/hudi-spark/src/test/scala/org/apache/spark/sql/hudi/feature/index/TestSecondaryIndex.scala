@@ -21,10 +21,10 @@ package org.apache.spark.sql.hudi.feature.index
 
 import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSparkUtils}
 import org.apache.hudi.DataSourceWriteOptions._
-import org.apache.hudi.common.config.{HoodieMetadataConfig, RecordMergeMode}
+import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieStorageConfig, RecordMergeMode}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.WriteOperationType
-import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, TableSchemaResolver}
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.testutils.{HoodieTestDataGenerator, HoodieTestUtils}
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.recordsToStrings
 import org.apache.hudi.config.{HoodieClusteringConfig, HoodieCompactionConfig, HoodieWriteConfig}
@@ -35,14 +35,14 @@ import org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.spark.sql.SaveMode
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{ExclusiveSuite, HoodieSparkSqlTestBase}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertNotNull, assertTrue}
 
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
 
-class TestSecondaryIndex extends HoodieSparkSqlTestBase {
+class TestSecondaryIndex extends HoodieSparkSqlTestBase with ExclusiveSuite {
 
   var instantTime: AtomicInteger = new AtomicInteger(1)
   val metadataOpts: Map[String, String] = Map(
@@ -197,11 +197,11 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
 
   /**
    * Test case to verify that secondary indexes are automatically dropped when a table is upgraded
-   * from version 8 to version 9. This test:
+   * from version 8 to the current table version. This test:
    * 1. Creates a table with version 8
    * 2. Creates secondary indexes on 'name' and 'price' columns
    * 3. Verifies the indexes are created successfully
-   * 4. Upgrades the table to version 9
+   * 4. Upgrades the table to the current table version
    * 5. Verifies that the secondary indexes are retained
    * 6. Tests this behavior for both COW and MOR table types
    */
@@ -215,7 +215,8 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
       val indexDefs = metaClient.getIndexMetadata.get().getIndexDefinitions
       indexDefs.forEach((indexName, idxDef) => {
         if (indexName == "column_stats") {
-          assertEquals(idxDef.getVersion, HoodieIndexVersion.V1)
+          // The upgrade to version 10 rebuilds the column stats index
+          assertEquals(if (tblVersion < 10) HoodieIndexVersion.V1 else HoodieIndexVersion.V2, idxDef.getVersion)
         } else if (indexName.startsWith("secondary_index_")) {
           assertEquals(idxDef.getVersion.versionCode(), idxVersion)
         }
@@ -265,6 +266,7 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
           val tableName = generateTableName
           val basePath = s"${tmp.getCanonicalPath}/$tableName"
           withSQLConf("hoodie.embed.timeline.server" -> "false",
+            "hoodie.write.table.version" -> "8",
             "hoodie.spark.sql.insert.into.operation" -> "upsert") {
 
             // Create table with version 8
@@ -310,8 +312,9 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
               Seq(3, "a3", 30, 1000)
             ))
 
-            // Upgrade table to version 9 and verify secondary indexes are dropped
-            withSparkSqlSessionConfig(s"hoodie.write.table.version" -> "9") {
+            val currentVersion = HoodieTableVersion.current().versionCode()
+            // Upgrade table to current version and verify secondary indexes are retained
+            withSparkSqlSessionConfig("hoodie.write.table.version" -> currentVersion.toString) {
               // Update a record to trigger version upgrade
               spark.sql(s"insert into $tableName values(1, 'a1', 11, 1001)")
               // Both indexes should be shown
@@ -327,14 +330,65 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
                 Seq(3, "a3", 30, 1000)
               )
               verifyData(tableName, expected)
-              verifyIndexVersion(basePath, 9, 1)
+              verifyIndexVersion(basePath, currentVersion, 1)
 
-              // Verify that secondary indexes are dropped after upgrade
-              dropRecreateIdxAndValidate(tableName, basePath, 9, 2, dropRecreate = true, expected)
+              // Verify that recreated secondary indexes use the current index version after upgrade
+              dropRecreateIdxAndValidate(tableName, basePath, currentVersion, 2, dropRecreate = true, expected)
             }
           }
         }
       }
+    }
+  }
+
+  // The secondary index takes its file group count from an entry size estimated from a sample of its keys, which matches,
+  // without far overshooting, the bytes its entries take in the HFiles.
+  test("Secondary index file groups follow the estimated entry size") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val basePath = s"${tmp.getCanonicalPath}/$tableName"
+      val rows = 200000L
+      val maxFileGroupBytes = 1024 * 1024L
+      val growthFactor = HoodieMetadataConfig.RECORD_INDEX_GROWTH_FACTOR_PROP.defaultValue().toDouble
+      spark.sql(
+        s"""
+           |create table $tableName (id string, city string, ts long) using hudi
+           |tblproperties (
+           |  primaryKey = 'id',
+           |  orderingFields = 'ts',
+           |  'hoodie.metadata.enable' = 'true',
+           |  'hoodie.metadata.global.record.level.index.enable' = 'true'
+           |)
+           |location '$basePath'
+           |""".stripMargin)
+      spark.sql(
+        s"""
+           |insert into $tableName
+           |select concat_ws('-', substr(h, 1, 8), substr(h, 9, 4), substr(h, 13, 4), substr(h, 17, 4), substr(h, 21, 12)),
+           |  concat('city_', cast(id % 50 as string)), id
+           |from (select id, sha2(cast(id as string), 256) as h from range($rows))
+           |""".stripMargin)
+      // 1MB file groups, so that the 200k entries spread over several; the HFile bloom filters, which take a few bytes
+      // an entry in files this small, are left out so that the HFile sizes are those of the entries
+      withSQLConf(
+        HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_MIN_FILE_GROUP_COUNT_PROP.key -> "1",
+        HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_MAX_FILE_GROUP_COUNT_PROP.key -> "1000",
+        HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key -> maxFileGroupBytes.toString,
+        HoodieStorageConfig.HFILE_WITH_BLOOM_FILTER_ENABLED.key -> "false") {
+        spark.sql(s"create index idx_city on $tableName (city)")
+      }
+
+      val metaClient = HoodieTableMetaClient.builder().setBasePath(basePath).setConf(HoodieTestUtils.getDefaultStorageConf).build()
+      val indexDir = new StoragePath(metaClient.getMetaPath, s"metadata/${PARTITION_NAME_SECONDARY_INDEX}_idx_city")
+      val hfiles = metaClient.getStorage.listDirectEntries(indexDir).asScala.filter(f => FSUtils.isBaseFile(f.getPath))
+      // the index is initialized in one commit, so each file group has one base file holding its share of the entries
+      val actualEntrySize = hfiles.map(_.getLength).sum.toDouble / rows
+      val fileGroups = hfiles.map(f => FSUtils.getFileId(f.getPath.getName)).distinct.size
+      // the estimate is a whole number of bytes, so it can fall up to a byte short of an exact one
+      val coveringFileGroups = (math.floor(actualEntrySize).toInt to (1.5 * actualEntrySize).toInt)
+        .map(size => math.max(1L, (rows * growthFactor).toLong / (maxFileGroupBytes / size)).toInt).toSet
+      assertTrue(coveringFileGroups.contains(fileGroups),
+        s"$fileGroups file groups for entries of $actualEntrySize bytes, expected one of $coveringFileGroups")
     }
   }
 
@@ -690,7 +744,9 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
   private def loadInitialBatchAndCreateSecondaryIndex(tableName: String, basePath: String, dataGen: HoodieTestDataGenerator, numInserts: Integer = 50) = {
     val initialRecords = recordsToStrings(dataGen.generateInserts(getInstantTime, numInserts, true)).asScala
     val initialDf = spark.read.json(spark.sparkContext.parallelize(initialRecords.toSeq, 2))
-    val hudiOpts = commonOpts ++ Map(TABLE_TYPE.key -> "MERGE_ON_READ", HoodieWriteConfig.TBL_NAME.key -> tableName)
+    val hudiOpts = commonOpts ++ Map(
+      TABLE_TYPE.key -> "MERGE_ON_READ",
+      HoodieWriteConfig.TBL_NAME.key -> tableName)
     initialDf.write.format("hudi")
       .options(hudiOpts)
       .option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
@@ -1173,6 +1229,25 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase {
           spark.sql(s"ALTER TABLE $tableName ALTER COLUMN quantity2 TYPE double")
         }
         validateSchemaEvolutionException(caughtAlterException, "quantity2", "secondary_index_idx_quantity2")
+        // The column drop config skips the checks of the write path, but not this one
+        withSQLConf(HoodieWriteConfig.SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP.key -> "true") {
+          val caughtAlterWithColumnDropException = intercept[Exception] {
+            spark.sql(s"ALTER TABLE $tableName ALTER COLUMN quantity2 TYPE double")
+          }
+          validateSchemaEvolutionException(caughtAlterWithColumnDropException, "quantity2", "secondary_index_idx_quantity2")
+        }
+        // Renaming or dropping the column would leave the index on a column that no longer exists
+        Seq(s"ALTER TABLE $tableName RENAME COLUMN quantity2 TO quantity3", s"ALTER TABLE $tableName DROP COLUMN quantity2").foreach { ddl =>
+          checkExceptionContain(ddl)("Column 'quantity2' has secondary index 'secondary_index_idx_quantity2' and cannot be renamed or dropped")
+        }
+        // The check runs before the ALTER starts its commit, so the rejected ALTERs leave no instant behind
+        val timeline = HoodieTableMetaClient.builder()
+          .setBasePath(basePath)
+          .setConf(HoodieTestUtils.getDefaultStorageConf)
+          .build()
+          .getActiveTimeline
+        assertTrue(timeline.filterInflightsAndRequested().empty(),
+          s"Pending instants after the rejected ALTERs: ${timeline.filterInflightsAndRequested().getInstants}")
 
         // Try data source write evolution on quantity1 - should fail because of secondary index
         val caughtDSWriteException = intercept[Exception] {

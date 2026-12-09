@@ -38,7 +38,7 @@ import org.apache.hudi.util.JavaConversions
 
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BitwiseOr, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, IsNull, LessThanOrEqual, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BitwiseOr, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, LessThanOrEqual, Literal, Or}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.hudi.DataSkippingUtils
 import org.apache.spark.sql.types.StringType
@@ -301,7 +301,7 @@ class TestColumnStatsIndexWithSQL extends ColumnStatIndexTestBase {
 
   def translateIntoColStatsExprAndValidate(dataFilter: Expression, indexedCols: Seq[String], expectedExpr: Expression,
                                            expectTrueLiteral: Boolean): Unit = {
-    val transformedExpr = DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr(dataFilter, false, indexedCols)
+    val transformedExpr = DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr(dataFilter, indexedCols)
     assertTrue(expectedExpr.equals(transformedExpr))
     if (expectTrueLiteral) {
       assertTrue(expectedExpr.equals(TrueLiteral))
@@ -311,20 +311,8 @@ class TestColumnStatsIndexWithSQL extends ColumnStatIndexTestBase {
   }
 
   def generateColStatsExprForGreaterthanOrEquals(colName: String, colValue: String): Expression = {
-    // `colName = colValue` translates to `min <= V AND max >= V`, wrapped with the
-    // null-safety OR-guard introduced by DataSkippingUtils.withUnreliableStatsGuard
-    // for files whose stats are unreliable (NaN-poisoned or value-size truncated).
-    val innerExpr = And(
-      LessThanOrEqual(UnresolvedAttribute(colName + "_minValue"), literal(colValue)),
-      GreaterThanOrEqual(UnresolvedAttribute(colName + "_maxValue"), literal(colValue))
-    )
-    Or(
-      innerExpr,
-      And(
-        IsNull(UnresolvedAttribute(colName + "_minValue")),
-        GreaterThan(UnresolvedAttribute("valueCount"), UnresolvedAttribute(colName + "_nullCount"))
-      )
-    )
+    val expectedExpr: Expression = GreaterThanOrEqual(UnresolvedAttribute(colName + "_maxValue"), literal(colValue))
+    And(LessThanOrEqual(UnresolvedAttribute(colName + "_minValue"), literal(colValue)), expectedExpr)
   }
 
   @ParameterizedTest
@@ -505,7 +493,7 @@ class TestColumnStatsIndexWithSQL extends ColumnStatIndexTestBase {
     // Number of files obtained if file index has include log files as true is double of number of parquet files
     val numberOfParquetFiles = 9
     assertEquals(numberOfParquetFiles * 2, files.size)
-    assertEquals(numberOfParquetFiles, files.count(f => f.endsWith("parquet")))
+    assertEquals(numberOfParquetFiles, files.count(f => FSUtils.isBaseFile(f)))
 
     fileIndex = HoodieFileIndex(spark, metaClient, None, commonOpts + ("path" -> basePath), includeLogFiles = false)
     files = cis.getPrunedPartitionsAndFileNames(fileIndex, fileSlices._2)._2

@@ -18,7 +18,7 @@
 
 package org.apache.hudi.common.model;
 
-import org.apache.hudi.avro.HoodieAvroUtils;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieException;
 
@@ -84,6 +84,15 @@ public abstract class BaseAvroPayload implements Serializable, KryoSerializable 
    * {@link HoodieRecord#SENTINEL}
    */
   public boolean canProduceSentinel() {
+    return false;
+  }
+
+  /**
+   * Defines whether this implementation of {@link HoodieRecordPayload} decides with the properties of the write handle
+   * that writes the record whether the record is a delete, so that {@link #isDeleted} answers false for such a record
+   * before that.
+   */
+  public boolean decidesDeleteOnWrite() {
     return false;
   }
 

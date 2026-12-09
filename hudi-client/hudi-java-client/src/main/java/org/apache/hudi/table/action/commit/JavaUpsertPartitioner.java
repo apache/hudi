@@ -24,6 +24,7 @@ import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecordLocation;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -93,9 +94,8 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
     assignUpdates(workloadProfile);
     assignInserts(workloadProfile, context);
 
-    log.info("Total Buckets :" + totalBuckets + ", buckets info => " + bucketInfoMap + ", \n"
-        + "Partition to insert buckets => " + partitionPathToInsertBucketInfos + ", \n"
-        + "UpdateLocations mapped to buckets =>" + updateLocationToBucket);
+    log.info("Total Buckets :{}, buckets info => {}, \nPartition to insert buckets => {}, \nUpdateLocations mapped to buckets =>{}",
+        totalBuckets, bucketInfoMap, partitionPathToInsertBucketInfos, updateLocationToBucket);
   }
 
   private void assignUpdates(WorkloadProfile profile) {
@@ -105,7 +105,7 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
       WorkloadStat outputWorkloadStats = profile.getOutputPartitionPathStatMap().getOrDefault(partitionStat.getKey(), new WorkloadStat());
       for (Map.Entry<String, Pair<String, Long>> updateLocEntry :
           partitionStat.getValue().getUpdateLocationToCount().entrySet()) {
-        addUpdateBucket(partitionStat.getKey(), updateLocEntry.getKey());
+        addUpdateBucket(partitionStat.getKey(), updateLocEntry.getKey(), updateLocEntry.getValue().getValue());
         if (profile.hasOutputWorkLoadStats()) {
           HoodieRecordLocation hoodieRecordLocation = new HoodieRecordLocation(updateLocEntry.getValue().getKey(), updateLocEntry.getKey());
           outputWorkloadStats.addUpdates(hoodieRecordLocation, updateLocEntry.getValue().getValue());
@@ -117,10 +117,10 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
     }
   }
 
-  private int addUpdateBucket(String partitionPath, String fileIdHint) {
+  private int addUpdateBucket(String partitionPath, String fileIdHint, long numUpdates) {
     int bucket = totalBuckets;
     updateLocationToBucket.put(fileIdHint, bucket);
-    BucketInfo bucketInfo = new BucketInfo(BucketType.UPDATE, fileIdHint, partitionPath);
+    BucketInfo bucketInfo = new BucketInfo(BucketType.UPDATE, fileIdHint, partitionPath, numUpdates);
     bucketInfoMap.put(totalBuckets, bucketInfo);
     totalBuckets++;
     return bucket;
@@ -132,7 +132,7 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
     long averageRecordSize =
         averageBytesPerRecord(table.getMetaClient().getActiveTimeline().getCommitAndReplaceTimeline().filterCompletedInstants(),
             config);
-    log.info("AvgRecordSize => " + averageRecordSize);
+    log.info("AvgRecordSize => {}", averageRecordSize);
 
     Map<String, List<SmallFile>> partitionSmallFilesMap =
         getSmallFilesForPartitions(new ArrayList<String>(partitionPaths), context);
@@ -145,7 +145,7 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
         List<SmallFile> smallFiles = partitionSmallFilesMap.getOrDefault(partitionPath, new ArrayList<>());
         this.smallFiles.addAll(smallFiles);
 
-        log.info("For partitionPath : " + partitionPath + " Small Files => " + smallFiles);
+        log.info("For partitionPath : {} Small Files => {}", partitionPath, smallFiles);
 
         long totalUnassignedInserts = pStat.getNumInserts();
         List<Integer> bucketNumbers = new ArrayList<>();
@@ -160,10 +160,11 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
             int bucket;
             if (updateLocationToBucket.containsKey(smallFile.location.getFileId())) {
               bucket = updateLocationToBucket.get(smallFile.location.getFileId());
-              log.info("Assigning " + recordsToAppend + " inserts to existing update bucket " + bucket);
+              log.info("Assigning {} inserts to existing update bucket {}", recordsToAppend, bucket);
             } else {
-              bucket = addUpdateBucket(partitionPath, smallFile.location.getFileId());
-              log.info("Assigning " + recordsToAppend + " inserts to new update bucket " + bucket);
+              // the bucket receives inserts only, so no tagged updates are expected
+              bucket = addUpdateBucket(partitionPath, smallFile.location.getFileId(), 0L);
+              log.info("Assigning {} inserts to new update bucket {}", recordsToAppend, bucket);
             }
             if (profile.hasOutputWorkLoadStats()) {
               outputWorkloadStats.addInserts(smallFile.location, recordsToAppend);
@@ -182,8 +183,7 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
           }
 
           int insertBuckets = (int) Math.ceil((1.0 * totalUnassignedInserts) / insertRecordsPerBucket);
-          log.info("After small file assignment: unassignedInserts => " + totalUnassignedInserts
-              + ", totalInsertBuckets => " + insertBuckets + ", recordsPerBucket => " + insertRecordsPerBucket);
+          log.info("After small file assignment: unassignedInserts => {}, totalInsertBuckets => {}, recordsPerBucket => {}", totalUnassignedInserts, insertBuckets, insertRecordsPerBucket);
           for (int b = 0; b < insertBuckets; b++) {
             bucketNumbers.add(totalBuckets);
             if (b < insertBuckets - 1) {
@@ -191,7 +191,8 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
             } else {
               recordsPerBucket.add(totalUnassignedInserts - (insertBuckets - 1) * insertRecordsPerBucket);
             }
-            BucketInfo bucketInfo = new BucketInfo(BucketType.INSERT, FSUtils.createNewFileIdPfx(), partitionPath);
+            // INSERT buckets carry no tagged updates, so the count is a known zero rather than unknown
+            BucketInfo bucketInfo = new BucketInfo(BucketType.INSERT, FSUtils.createNewFileIdPfx(), partitionPath, 0L);
             bucketInfoMap.put(totalBuckets, bucketInfo);
             if (profile.hasOutputWorkLoadStats()) {
               outputWorkloadStats.addInserts(new HoodieRecordLocation(HoodieWriteStat.NULL_COMMIT, bucketInfo.getFileIdPrefix()), recordsPerBucket.get(recordsPerBucket.size() - 1));
@@ -210,7 +211,7 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
           currentCumulativeWeight += bkt.weight;
           insertBuckets.add(new InsertBucketCumulativeWeightPair(bkt, currentCumulativeWeight));
         }
-        log.info("Total insert buckets for partition path " + partitionPath + " => " + insertBuckets);
+        log.info("Total insert buckets for partition path {} => {}", partitionPath, insertBuckets);
         partitionPathToInsertBucketInfos.put(partitionPath, insertBuckets);
       }
       if (profile.hasOutputWorkLoadStats()) {
@@ -238,6 +239,13 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
    * Returns a list of small files in the given partition path.
    */
   protected List<SmallFile> getSmallFiles(String partitionPath) {
+    if (config.shouldWriteUpdatesAsDeletesAndInserts()
+        && table.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ) {
+      // Small-file handling routes records into existing file groups through merges or log
+      // appends, but this write mode requires updates to append positional deletes and inserts
+      // to land in base files of file groups chosen by the insert partitioner
+      return Collections.emptyList();
+    }
 
     // smallFiles only for partitionPath
     List<SmallFile> smallFileLocations = new ArrayList<>();
@@ -259,6 +267,15 @@ public class JavaUpsertPartitioner<T> implements Partitioner  {
       }
     }
 
+    if (table.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ && config.shouldWritePartialUpdates()
+        && !table.getIndex().canIndexLogFiles()) {
+      // The merge that packs inserts into a small base file takes every record of its file group, and would take
+      // the partial updates this write makes to the records of the file for full records
+      Set<String> updatedFileIds = workloadProfile.getWorkloadStat(partitionPath).getUpdateLocationToCount().keySet();
+      return smallFileLocations.stream()
+          .filter(smallFile -> !updatedFileIds.contains(smallFile.location.getFileId()))
+          .collect(Collectors.toList());
+    }
     return smallFileLocations;
   }
 

@@ -19,8 +19,8 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
+import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.common.util.{Option => HOption}
-import org.apache.hudi.internal.schema.InternalSchema
 import org.apache.hudi.io.storage.HoodieSparkParquetReader.ENABLE_LOGICAL_TIMESTAMP_REPAIR
 
 import org.apache.hadoop.conf.Configuration
@@ -171,13 +171,7 @@ class Spark41ParquetReader(enableVectorizedReader: Boolean,
 
       val attemptId = new TaskAttemptID(new TaskID(new JobID(), TaskType.MAP, 0), 0)
       val hadoopAttemptContext =
-        new TaskAttemptContextImpl(schemaEvolutionUtils.getHadoopConfClone(footerFileMetaData, enableVectorizedReader), attemptId)
-
-      // Try to push down filters when filter push-down is enabled.
-      // Notice: This push-down is RowGroups level, not individual records.
-      pushed.foreach {
-        ParquetInputFormat.setFilterPredicate(hadoopAttemptContext.getConfiguration, _)
-      }
+        new TaskAttemptContextImpl(schemaEvolutionUtils.getFileReadConf(footerFileMetaData, enableVectorizedReader, pushed), attemptId)
       if (enableVectorizedReader) {
         buildVectorizedIterator(
           hadoopAttemptContext, split, file.partitionValues, partitionSchema, convertTz,

@@ -26,7 +26,9 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.InvalidTableException;
 import org.apache.hudi.sync.common.HoodieSyncClient;
 import org.apache.hudi.sync.common.HoodieSyncTool;
@@ -43,6 +45,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.conf.HiveConf;
 
+import java.io.FileNotFoundException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +54,8 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN;
+import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 import static org.apache.hudi.common.util.StringUtils.nonEmpty;
 import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.getInputFormatClassName;
 import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.getOutputFormatClassName;
@@ -63,6 +68,7 @@ import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SKIP_RO_SUFFIX_FOR_
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SUPPORT_TIMESTAMP_TYPE;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_AS_DATA_SOURCE_TABLE;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_COMMENT;
+import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_DETAILED_METRICS_ENABLED;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_OMIT_METADATA_FIELDS;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_SCHEMA_STRING_LENGTH_THRESHOLD;
 import static org.apache.hudi.hive.HiveSyncConfigHolder.HIVE_SYNC_TABLE_STRATEGY;
@@ -73,11 +79,12 @@ import static org.apache.hudi.hive.util.HiveSchemaUtil.getSchemaDifference;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_BASE_FILE_FORMAT;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_BASE_PATH;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_CONDITIONAL_SYNC;
-import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_TOUCH_PARTITIONS_ENABLED;
+import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_FORCE_RECREATE_TABLE;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_INCREMENTAL;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_PARTITION_FIELDS;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_SNAPSHOT_WITH_TABLE_NAME;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_SPARK_VERSION;
+import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_TOUCH_PARTITIONS_ENABLED;
 import static org.apache.hudi.sync.common.util.TableUtils.tableId;
 
 /**
@@ -106,6 +113,11 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
 
   private String hiveSyncTableStrategy;
 
+  private final boolean detailedMetricsEnabled;
+
+  // never null, so getSyncMetrics() also works when no sync ran, e.g. when the metastore client could not be created
+  private HoodieHiveSyncStats syncMetrics;
+
   public HiveSyncTool(Properties props, Configuration hadoopConf) {
     this(props, hadoopConf, Option.empty());
   }
@@ -125,6 +137,8 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     }
 
     this.config = new HiveSyncConfig(props, hadoopConfForSync);
+    this.detailedMetricsEnabled = config.getBooleanOrDefault(HIVE_SYNC_DETAILED_METRICS_ENABLED);
+    this.syncMetrics = new HoodieHiveSyncStats(detailedMetricsEnabled);
     HoodieTableMetaClient metaClient = metaClientOption.orElseGet(() -> buildMetaClient(config));
     initSyncClient(config, metaClient);
     // initSyncClient leaves syncClient as null
@@ -186,7 +200,28 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     }
   }
 
+  /**
+   * Returns whether the metastore client was created. It is not when creating it failed and
+   * {@code hoodie.datasource.hive_sync.ignore_exceptions} is set, in which case a sync does nothing.
+   */
+  public boolean isSyncClientInitialized() {
+    return syncClient != null;
+  }
+
+  /**
+   * Returns what the last {@link #syncHoodieTable()} did, including when it failed.
+   */
+  public HoodieHiveSyncStats getSyncMetrics() {
+    return syncMetrics;
+  }
+
   protected void doSync() {
+    // the durations add up across the Hive tables of one sync, so start fresh rather than adding to the previous sync's
+    syncMetrics = new HoodieHiveSyncStats(detailedMetricsEnabled);
+    syncMetrics.timeTotal(this::syncTables);
+  }
+
+  private void syncTables() {
     // create database if needed
     checkAndCreateDatabase();
 
@@ -211,7 +246,14 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
             syncHoodieTable(snapshotTableName, true, false);
             // sync origin table for MOR
             if (config.getBoolean(META_SYNC_SNAPSHOT_WITH_TABLE_NAME)) {
-              syncHoodieTable(tableName, true, false);
+              if (config.getBoolean(HIVE_SKIP_RO_SUFFIX_FOR_READ_OPTIMIZED_TABLE)) {
+                log.warn("{}=true claims the bare table name '{}' for the read-optimized view; "
+                        + "ignoring {} for this table (the real-time view remains registered as '{}').",
+                    HIVE_SKIP_RO_SUFFIX_FOR_READ_OPTIMIZED_TABLE.key(), tableId(databaseName, tableName),
+                    META_SYNC_SNAPSHOT_WITH_TABLE_NAME.key(), snapshotTableName);
+              } else {
+                syncHoodieTable(tableName, true, false);
+              }
             }
         }
         break;
@@ -239,9 +281,9 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     log.info("Trying to sync hoodie table {} with base path {} of type {}", tableName, syncClient.getBasePath(), syncClient.getTableType());
 
     final boolean tableExists = syncClient.tableExists(tableName);
-    // if table exists and location of the metastore table doesn't match the hoodie base path, recreate the table
-    if (tableExists && !FSUtils.comparePathsWithoutScheme(syncClient.getBasePath(), syncClient.getTableLocation(tableName))) {
-      log.info("basepath is updated for the table {}", tableName);
+    // recreate the table if it exists and either its metastore location no longer matches the hoodie base path,
+    // or a full recreate was explicitly requested
+    if (tableExists && shouldRecreateTableBeforeSync(tableName)) {
       recreateAndSyncHiveTable(tableName, useRealtimeInputFormat, readAsOptimized);
       return;
     }
@@ -252,7 +294,7 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
       return;
     }
     // Get the parquet schema for this table looking at the latest commit
-    HoodieSchema schema = syncClient.getStorageSchema(!config.getBoolean(HIVE_SYNC_OMIT_METADATA_FIELDS));
+    HoodieSchema schema = readStorageSchema();
 
     boolean schemaChanged;
     boolean propertiesChanged;
@@ -268,7 +310,8 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
 
       boolean partitionsChanged = validateAndSyncPartitions(tableName, tableExists);
       boolean meetSyncConditions = schemaChanged || propertiesChanged || partitionsChanged;
-      if (!config.getBoolean(META_SYNC_CONDITIONAL_SYNC) || meetSyncConditions) {
+      if (!config.getBoolean(META_SYNC_CONDITIONAL_SYNC) || meetSyncConditions
+          || isLastCommitTimeSyncedBehindTimelineMidpoint(tableName)) {
         syncClient.updateLastCommitTimeSynced(tableName);
       }
       syncClient.updateHoodieWriterVersion(tableName);
@@ -281,6 +324,33 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
         throw new HoodieHiveSyncException("failed to sync the table " + tableName, ex);
       }
     }
+  }
+
+  /**
+   * Whether last commit time synced trails the midpoint of the completed commit instants.
+   * Advancing it at the midpoint bounds how far it can fall behind, capping the archived-timeline
+   * scans a stale value forces on every conditional-sync round.
+   */
+  @VisibleForTesting
+  boolean isLastCommitTimeSyncedBehindTimelineMidpoint(String tableName) {
+    Option<String> lastCommitTimeSynced = syncClient.getLastCommitTimeSynced(tableName);
+    if (!lastCommitTimeSynced.isPresent()) {
+      return false;
+    }
+    // Completed commits only: getCommitsTimeline() excludes non-commit actions (clean, rollback),
+    // and filterCompletedInstants() excludes inflight instants.
+    List<HoodieInstant> completedCommits =
+        syncClient.getMetaClient().getCommitsTimeline().filterCompletedInstants().getInstants();
+    if (completedCommits.isEmpty()) {
+      return false;
+    }
+    String midpointInstantTime = completedCommits.get(completedCommits.size() / 2).requestedTime();
+    return compareTimestamps(lastCommitTimeSynced.get(), LESSER_THAN, midpointInstantTime);
+  }
+
+  private HoodieSchema readStorageSchema() {
+    return syncMetrics.timeSchemaRead(
+        () -> syncClient.getStorageSchema(!config.getBoolean(HIVE_SYNC_OMIT_METADATA_FIELDS)));
   }
 
   private boolean isAlreadySynced(String tableName) {
@@ -314,7 +384,8 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     }
   }
 
-  private boolean validateAndSyncPartitions(String tableName, boolean tableExists) {
+  @VisibleForTesting
+  boolean validateAndSyncPartitions(String tableName, boolean tableExists) {
     boolean syncIncremental = isIncrementalSync();
     Option<String> lastCommitTimeSynced = (tableExists && syncIncremental)
         ? syncClient.getLastCommitTimeSynced(tableName) : Option.empty();
@@ -340,16 +411,42 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
           config.getString(META_SYNC_BASE_PATH), config.getHadoopFileSystem());
       partitionsChanged = syncAllPartitions(tableName);
     } else {
-      List<String> writtenPartitionsSince = syncClient.getWrittenPartitionsSince(lastCommitTimeSynced, lastCommitCompletionTimeSynced);
+      List<String> writtenPartitionsSince;
+      Set<String> droppedPartitions;
+      try {
+        writtenPartitionsSince = syncMetrics.timePartitionScan(
+            () -> syncClient.getWrittenPartitionsSince(lastCommitTimeSynced, lastCommitCompletionTimeSynced));
+        // find dropped partitions, if any, in the latest commit
+        droppedPartitions = syncMetrics.timePartitionScan(
+            () -> syncClient.getDroppedPartitionsSince(lastCommitTimeSynced, lastCommitCompletionTimeSynced));
+      } catch (HoodieIOException e) {
+        if (!hasFileNotFoundCause(e)) {
+          throw e;
+        }
+        log.warn("Instants since last commit time synced {} were archived while reading the timeline. Listing all partitions in {}",
+            lastCommitTimeSynced.get(), config.getString(META_SYNC_BASE_PATH), e);
+        return syncAllPartitions(tableName);
+      }
       log.info("Storage partitions scan complete. Found {}", writtenPartitionsSince.size());
-
-      // Sync the partitions if needed
-      // find dropped partitions, if any, in the latest commit
-      Set<String> droppedPartitions = syncClient.getDroppedPartitionsSince(lastCommitTimeSynced, lastCommitCompletionTimeSynced);
       log.info("Partitions dropped since last sync: {}", droppedPartitions.size());
+      // Sync the partitions if needed
       partitionsChanged = syncPartitions(tableName, writtenPartitionsSince, droppedPartitions);
     }
     return partitionsChanged;
+  }
+
+  /**
+   * A timeline read that fails because the archiver removed the instant file carries a FileNotFoundException in
+   * its cause chain, directly from the open or wrapped by the Avro or JSON reader on a lazy read. Listing all
+   * partitions on storage is then the right answer; any other read failure is a real error.
+   */
+  private static boolean hasFileNotFoundCause(Throwable throwable) {
+    for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
+      if (cause instanceof FileNotFoundException) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private boolean isIncrementalSync() {
@@ -360,14 +457,32 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     return config.getBooleanOrDefault(RECREATE_HIVE_TABLE_ON_ERROR);
   }
 
+  /**
+   * Whether the metastore table (assumed to already exist) should be dropped and recreated before the normal
+   * sync runs, either because a full recreate was explicitly requested, or because its stored location no
+   * longer matches the hoodie base path.
+   */
+  private boolean shouldRecreateTableBeforeSync(String tableName) {
+    if (config.getBooleanOrDefault(META_SYNC_FORCE_RECREATE_TABLE)) {
+      log.info("Force recreating the table {} since {} is set to true", tableName, META_SYNC_FORCE_RECREATE_TABLE.key());
+      return true;
+    }
+    if (!FSUtils.comparePathsWithoutScheme(syncClient.getBasePath(), syncClient.getTableLocation(tableName))) {
+      log.info("basepath is updated for the table {}", tableName);
+      return true;
+    }
+    return false;
+  }
+
   private void recreateAndSyncHiveTable(String tableName, boolean useRealtimeInputFormat, boolean readAsOptimized) {
     log.info("recreating and syncing the table {}", tableName);
     Timer.Context timerContext = metrics.getRecreateAndSyncTimer();
-    HoodieSchema schema = syncClient.getStorageSchema(!config.getBoolean(HIVE_SYNC_OMIT_METADATA_FIELDS));
+    HoodieSchema schema = readStorageSchema();
     try {
       createOrReplaceTable(tableName, useRealtimeInputFormat, readAsOptimized, schema);
       syncAllPartitions(tableName);
       syncClient.updateLastCommitTimeSynced(tableName);
+      syncClient.updateHoodieWriterVersion(tableName);
       if (Objects.nonNull(timerContext)) {
         long durationInNs = timerContext.stop();
         metrics.updateRecreateAndSyncDurationInMs(durationInNs);
@@ -393,7 +508,8 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     Map<String, String> tableProperties = ConfigUtils.toMap(config.getString(HIVE_TABLE_PROPERTIES));
     if (config.getBoolean(HIVE_SYNC_AS_DATA_SOURCE_TABLE)) {
       Map<String, String> sparkTableProperties = SparkDataSourceTableUtils.getSparkTableProperties(config.getSplitStrings(META_SYNC_PARTITION_FIELDS),
-          config.getStringOrDefault(META_SYNC_SPARK_VERSION), config.getIntOrDefault(HIVE_SYNC_SCHEMA_STRING_LENGTH_THRESHOLD), schema);
+          config.getStringOrDefault(META_SYNC_SPARK_VERSION), config.getIntOrDefault(HIVE_SYNC_SCHEMA_STRING_LENGTH_THRESHOLD), schema,
+          config.getBoolean(HIVE_SYNC_COMMENT));
       tableProperties.putAll(sparkTableProperties);
     }
     return tableProperties;
@@ -437,6 +553,7 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     } else {
       log.info("Schema difference found for {}. Updated schema: {}", tableName, schema);
       syncClient.updateTableSchema(tableName, schema, schemaDiff);
+      syncMetrics.markSchemaEvolved();
       schemaChanged = true;
     }
 
@@ -491,7 +608,7 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
       }
 
       List<Partition> allPartitionsInMetastore = syncClient.getAllPartitions(tableName);
-      List<String> allPartitionsOnStorage = syncClient.getAllPartitionPathsOnStorage();
+      List<String> allPartitionsOnStorage = syncMetrics.timePartitionScan(syncClient::getAllPartitionPathsOnStorage);
       return syncPartitions(
           tableName,
           syncClient.getPartitionEvents(allPartitionsInMetastore, allPartitionsOnStorage));
@@ -539,6 +656,7 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
     if (!newPartitions.isEmpty()) {
       log.info("New Partitions {}", newPartitions);
       syncClient.addPartitionsToTable(tableName, newPartitions);
+      syncMetrics.recordPartitionsAdded(newPartitions.size());
     }
 
     List<String> updatePartitions = filterPartitions(partitionEventList, PartitionEventType.UPDATE);
@@ -555,7 +673,7 @@ public class HiveSyncTool extends HoodieSyncTool implements AutoCloseable {
 
     List<String> touchPartitions = config.getBoolean(META_SYNC_TOUCH_PARTITIONS_ENABLED) ? filterPartitions(partitionEventList, PartitionEventType.TOUCH) : Collections.emptyList();
     if (!touchPartitions.isEmpty()) {
-      log.info("Touch Partitions " + touchPartitions);
+      log.info("Touch Partitions {}", touchPartitions);
       syncClient.touchPartitionsToTable(tableName, touchPartitions);
     }
 

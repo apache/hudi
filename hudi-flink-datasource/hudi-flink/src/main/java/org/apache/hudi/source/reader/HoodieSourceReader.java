@@ -18,21 +18,25 @@
 
 package org.apache.hudi.source.reader;
 
-import org.apache.flink.api.connector.source.SourceReaderContext;
-import org.apache.flink.connector.base.source.reader.RecordEmitter;
-import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
-
+import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.VisibleForTesting;
+import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
+import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.connector.base.source.reader.RecordEmitter;
+import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * The reader implementation of Hoodie Source.
@@ -40,16 +44,36 @@ import java.util.Map;
  */
 public class HoodieSourceReader<T> extends
         SingleThreadMultiplexSourceReaderBase<HoodieRecordWithPosition<T>, T, HoodieSourceSplit, HoodieSourceSplit> {
+  private final FlinkStreamReadMetrics readerMetrics;
+
   public HoodieSourceReader(
           String tableName,
           RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> recordEmitter,
           HoodieScanContext scanContext,
           SourceReaderContext context,
-          SplitReaderFunction<T> readerFunction,
+          SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
           SerializableComparator<HoodieSourceSplit> splitComparator) {
-    super(() -> new HoodieSourceSplitReader<>(tableName, context, readerFunction, splitComparator,
+    this(createReaderMetrics(context, tableName), recordEmitter, scanContext, context, readerFunctionSupplier, splitComparator);
+  }
+
+  @VisibleForTesting
+  HoodieSourceReader(
+          FlinkStreamReadMetrics readerMetrics,
+          RecordEmitter<HoodieRecordWithPosition<T>, T, HoodieSourceSplit> recordEmitter,
+          HoodieScanContext scanContext,
+          SourceReaderContext context,
+          SerializableSupplier<SplitReaderFunction<T>> readerFunctionSupplier,
+          SerializableComparator<HoodieSourceSplit> splitComparator) {
+    super(() -> new HoodieSourceSplitReader<>(readerMetrics, readerFunctionSupplier, splitComparator,
             scanContext.getLimit() == RecordLimiter.NO_LIMIT ? Option.empty() : Option.of(new RecordLimiter(scanContext.getLimit()))),
         recordEmitter, scanContext.getConf(), context);
+    this.readerMetrics = readerMetrics;
+  }
+
+  private static FlinkStreamReadMetrics createReaderMetrics(SourceReaderContext context, String tableName) {
+    FlinkStreamReadMetrics readerMetrics = new FlinkStreamReadMetrics(context.metricGroup(), tableName);
+    readerMetrics.registerMetrics();
+    return readerMetrics;
   }
 
   @Override
@@ -57,13 +81,19 @@ public class HoodieSourceReader<T> extends
     // We request a split only if we did not get splits during the checkpoint restore.
     // Otherwise, reader restarts will keep requesting more and more splits.
     if (getNumberOfCurrentlyAssignedSplits() == 0) {
-      requestSplit(Collections.emptyList());
+      requestSplit(Collections.emptyList(), Collections.emptyList());
     }
   }
 
   @Override
   protected void onSplitFinished(Map<String, HoodieSourceSplit> finishedSplitIds) {
-    requestSplit(new ArrayList<>(finishedSplitIds.keySet()));
+    // Called on the task thread after all records of the splits are emitted, unlike the split
+    // reader, which finishes a split on the fetcher thread while its last batches are still queued.
+    finishedSplitIds.keySet().forEach(readerMetrics::finishSplit);
+    Collection<String> finishedSplitKeys = finishedSplitIds.values().stream()
+        .map(HoodieSourceSplit::trackingKey)
+        .collect(Collectors.toList());
+    requestSplit(new ArrayList<>(finishedSplitIds.keySet()), finishedSplitKeys);
   }
 
   @Override
@@ -76,7 +106,7 @@ public class HoodieSourceReader<T> extends
     return hoodieSourceSplit;
   }
 
-  private void requestSplit(Collection<String> finishedSplitIds) {
-    context.sendSourceEventToCoordinator(new SplitRequestEvent(finishedSplitIds));
+  private void requestSplit(Collection<String> finishedSplitIds, Collection<String> finishedSplitKeys) {
+    context.sendSourceEventToCoordinator(new SplitRequestEvent(finishedSplitIds, finishedSplitKeys, null));
   }
 }

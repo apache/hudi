@@ -18,12 +18,10 @@
 
 package org.apache.hudi.sink.partitioner.index;
 
-import org.apache.flink.runtime.clusterframework.types.ResourceID;
-import org.apache.flink.runtime.metrics.NoOpMetricRegistry;
-import org.apache.flink.runtime.metrics.groups.TaskManagerMetricGroup;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.metrics.FlinkIndexBackendMetrics;
 import org.apache.hudi.sink.event.Correspondent;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
@@ -31,10 +29,18 @@ import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestUtils;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.metrics.Gauge;
+import org.apache.flink.metrics.MetricGroup;
+import org.apache.flink.runtime.clusterframework.types.ResourceID;
+import org.apache.flink.runtime.metrics.NoOpMetricRegistry;
+import org.apache.flink.runtime.metrics.groups.TaskManagerMetricGroup;
+import org.apache.flink.runtime.state.FunctionInitializationContext;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -42,14 +48,17 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.UUID;
 
+import static org.apache.hudi.common.model.HoodieTableType.COPY_ON_WRITE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-
-import static org.apache.hudi.common.model.HoodieTableType.COPY_ON_WRITE;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -72,6 +81,37 @@ public class TestGlobalRecordLevelIndexBackend {
     StreamerUtil.initTableIfNotExists(conf);
   }
 
+  @ParameterizedTest
+  @ValueSource(longs = {-1L, 42L})
+  void testFactoryRetainsUncommittedLocations(long checkpointId) throws Exception {
+    conf.set(FlinkOptions.INDEX_TYPE, "GLOBAL_RECORD_LEVEL_INDEX");
+    conf.set(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, false);
+    conf.set(FlinkOptions.INDEX_RLI_CACHE_SIZE, 1L);
+    FunctionInitializationContext context = mock(FunctionInitializationContext.class);
+    when(context.isRestored()).thenReturn(checkpointId >= 0);
+    when(context.getRestoredCheckpointId()).thenReturn(checkpointId >= 0 ? OptionalLong.of(checkpointId) : OptionalLong.empty());
+
+    try (GlobalRecordLevelIndexBackend backend = (GlobalRecordLevelIndexBackend) IndexBackendFactory.create(conf, context)) {
+      HoodieRecordGlobalLocation location = new HoodieRecordGlobalLocation("par1", "001", "file1");
+      backend.update("uncommitted", location);
+      for (int i = 0; i < 1500; i++) {
+        backend.update("first_" + i, new HoodieRecordGlobalLocation("par1", "001", UUID.randomUUID().toString()));
+      }
+      backend.onCheckpoint(checkpointId + 1);
+      Correspondent correspondent = mock(Correspondent.class);
+      // The writer's first batch after restore is still awaiting its Hudi commit.
+      when(correspondent.requestInflightInstants()).thenReturn(Collections.singletonMap(checkpointId, "001"));
+      backend.onCheckpointComplete(correspondent, checkpointId + 1);
+
+      // Force cache eviction pressure while the first batch remains uncommitted.
+      for (int i = 0; i < 4000; i++) {
+        backend.update("next_" + i, new HoodieRecordGlobalLocation("par1", "002", UUID.randomUUID().toString()));
+      }
+      backend.onCheckpoint(checkpointId + 2);
+      assertEquals(location, backend.get("uncommitted"), "Uncommitted locations must survive cache cleaning");
+    }
+  }
+
   @Test
   void testRecordLevelIndexBackend() throws Exception {
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
@@ -86,10 +126,12 @@ public class TestGlobalRecordLevelIndexBackend {
       assertEquals("par1", location.getPartitionPath());
       assertEquals(firstCommitTime, location.getInstantTime());
 
+      HoodieRecordGlobalLocation location1 = globalRecordLevelIndexBackend.get("id1");
+      assertEquals(location1, location);
+
       // get record location with non existed key
       location = globalRecordLevelIndexBackend.get(Collections.singletonList("new_key")).get("new_key");
       assertNull(location);
-      assertThrows(UnsupportedOperationException.class, () -> globalRecordLevelIndexBackend.get("id1"));
 
       // get records locations for multiple record keys
       Map<String, HoodieRecordGlobalLocation> locations = globalRecordLevelIndexBackend.get(Arrays.asList("id1", "id2", "id3"));
@@ -131,6 +173,7 @@ public class TestGlobalRecordLevelIndexBackend {
     conf.set(FlinkOptions.INDEX_RLI_CACHE_SIZE, 1L);
 
     try (GlobalRecordLevelIndexBackend globalRecordLevelIndexBackend = new GlobalRecordLevelIndexBackend(conf, -1)) {
+      globalRecordLevelIndexBackend.registerMetrics(TaskManagerMetricGroup.createTaskManagerMetricGroup(registry, "localhost", ResourceID.generate()));
 
       for (int i = 0; i < 1500; i++) {
         globalRecordLevelIndexBackend.update("id1_" + i,
@@ -197,18 +240,6 @@ public class TestGlobalRecordLevelIndexBackend {
   }
 
   @Test
-  void testLookupWithoutMetricsRegistrationIsNullSafe() throws Exception {
-    // Verifies that the if (metrics != null) guards in get(List) don't throw even when
-    // registerMetrics was never called.
-    try (GlobalRecordLevelIndexBackend backend = new GlobalRecordLevelIndexBackend(conf, -1)) {
-      HoodieRecordGlobalLocation location = new HoodieRecordGlobalLocation("par1", "000000001", "file-id-1");
-      backend.update("null_metrics_key", location);
-      Map<String, HoodieRecordGlobalLocation> result = backend.get(Collections.singletonList("null_metrics_key"));
-      assertEquals(location, result.get("null_metrics_key"));
-    }
-  }
-
-  @Test
   void testRegisterMetricsIsIdempotent() throws Exception {
     // The second registerMetrics call must be a no-op and must not throw.
     try (GlobalRecordLevelIndexBackend backend = new GlobalRecordLevelIndexBackend(conf, -1)) {
@@ -221,5 +252,85 @@ public class TestGlobalRecordLevelIndexBackend {
       backend.update("idempotent_key", location);
       assertEquals(location, backend.get(Collections.singletonList("idempotent_key")).get("idempotent_key"));
     }
+  }
+
+  @Test
+  void testGetUpdatesCacheHitRatioGauge() throws Exception {
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+
+    try (GlobalRecordLevelIndexBackend backend = new GlobalRecordLevelIndexBackend(conf, -1)) {
+      Map<String, Gauge<?>> gauges = new HashMap<>();
+      backend.registerMetrics(captureGauges(gauges));
+
+      Gauge<?> hitRatioGauge = gauges.get(FlinkIndexBackendMetrics.LOOKUP_CACHE_HIT_RATIO);
+      assertNotNull(hitRatioGauge);
+      // no lookups yet: gauge is at its initial value.
+      assertEquals(0.0D, ((Double) hitRatioGauge.getValue()).doubleValue());
+
+      // first lookup for two known + one unknown key: 0 / 3 hit ratio, then the two known keys
+      // are populated into the cache by the metadata table fallback.
+      Map<String, HoodieRecordGlobalLocation> firstLookup =
+          backend.get(Arrays.asList("id1", "id2", "missing_key"));
+      assertEquals(2, firstLookup.size());
+      assertEquals(0.0D, ((Double) hitRatioGauge.getValue()).doubleValue());
+
+      // second lookup: id1 and id2 are now cached so they should be hits; missing_key remains a miss.
+      // ratio = 2 hits / (2 hits + 1 miss).
+      backend.get(Arrays.asList("id1", "id2", "missing_key"));
+      assertEquals(2.0D / 3.0D, ((Double) hitRatioGauge.getValue()).doubleValue());
+    }
+  }
+
+  @Test
+  void testRegisterMetricsRegistersHitRatioGauge() throws Exception {
+    try (GlobalRecordLevelIndexBackend backend = new GlobalRecordLevelIndexBackend(conf, -1)) {
+      Map<String, Gauge<?>> gauges = new HashMap<>();
+      backend.registerMetrics(captureGauges(gauges));
+
+      assertTrue(gauges.containsKey(FlinkIndexBackendMetrics.LOOKUP_CACHE_HIT_RATIO));
+      assertEquals(0.0D, ((Double) gauges.get(FlinkIndexBackendMetrics.LOOKUP_CACHE_HIT_RATIO).getValue()).doubleValue());
+    }
+  }
+
+  @Test
+  void testGetUpdatesCacheHitRatioGaugeForCachedLookup() throws Exception {
+    // Cache-only variant of testGetUpdatesCacheHitRatioGauge: pre-populates the cache
+    // so the metadata-table fallback is skipped, which keeps the test from depending on
+    // any writer/runtime setup while still exercising the get(List) -> gauge wire-up.
+    try (GlobalRecordLevelIndexBackend backend = new GlobalRecordLevelIndexBackend(conf, -1)) {
+      Map<String, Gauge<?>> gauges = new HashMap<>();
+      backend.registerMetrics(captureGauges(gauges));
+
+      Gauge<?> hitRatioGauge = gauges.get(FlinkIndexBackendMetrics.LOOKUP_CACHE_HIT_RATIO);
+      assertNotNull(hitRatioGauge);
+      // no lookups yet: gauge is at its initial value.
+      assertEquals(0.0D, ((Double) hitRatioGauge.getValue()).doubleValue());
+
+      HoodieRecordGlobalLocation location1 = new HoodieRecordGlobalLocation("par1", "000000001", "file-id-1");
+      HoodieRecordGlobalLocation location2 = new HoodieRecordGlobalLocation("par1", "000000001", "file-id-2");
+      backend.update("cached_key_1", location1);
+      backend.update("cached_key_2", location2);
+
+      // all keys served from the in-memory cache: ratio = 2 / 2 = 1.0.
+      Map<String, HoodieRecordGlobalLocation> result =
+          backend.get(Arrays.asList("cached_key_1", "cached_key_2"));
+      assertEquals(2, result.size());
+      assertEquals(1.0D, ((Double) hitRatioGauge.getValue()).doubleValue());
+
+      // a second, single-key cached lookup keeps the ratio at 1.0.
+      backend.get(Collections.singletonList("cached_key_1"));
+      assertEquals(1.0D, ((Double) hitRatioGauge.getValue()).doubleValue());
+    }
+  }
+
+  private static MetricGroup captureGauges(Map<String, Gauge<?>> sink) {
+    MetricGroup metricGroup = mock(MetricGroup.class);
+    doAnswer(invocation -> {
+      String name = invocation.getArgument(0);
+      Gauge<?> gauge = invocation.getArgument(1);
+      sink.put(name, gauge);
+      return gauge;
+    }).when(metricGroup).gauge(anyString(), any(Gauge.class));
+    return metricGroup;
   }
 }

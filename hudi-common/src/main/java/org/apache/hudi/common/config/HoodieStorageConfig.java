@@ -125,6 +125,50 @@ public class HoodieStorageConfig extends HoodieConfig {
           + "reader for footer/metadata operations (schema, bloom filter). Independent of the "
           + "data allocator since metadata allocations are small and short-lived.");
 
+  public static final ConfigProperty<Boolean> HFILE_WITH_BLOOM_FILTER_ENABLED = ConfigProperty
+      .key("hoodie.hfile.bloom.filter.enabled")
+      .defaultValue(true)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Control whether to write bloom filter or not to HFile.");
+
+  public static final ConfigProperty<String> VORTEX_MAX_FILE_SIZE = ConfigProperty
+      .key("hoodie.vortex.max.file.size")
+      .defaultValue(String.valueOf(120 * 1024 * 1024))
+      .markAdvanced()
+      .withDocumentation("Target file size in bytes for Vortex base files.");
+
+  public static final ConfigProperty<String> VORTEX_WRITE_ALLOCATOR_SIZE_BYTES = ConfigProperty
+      .key("hoodie.vortex.write.allocator.size.bytes")
+      .defaultValue(String.valueOf(256 * 1024 * 1024))
+      .markAdvanced()
+      .withDocumentation("Maximum size in bytes of the Arrow child allocator used by the Vortex "
+          + "writer for buffering in-flight batch data. Must be large enough that the Arrow "
+          + "buffer's power-of-2 doubling growth never requests a buffer exceeding this cap, "
+          + "otherwise writes fail with OutOfMemoryException.");
+
+  public static final ConfigProperty<String> VORTEX_WRITE_FLUSH_BYTE_WATERMARK = ConfigProperty
+      .key("hoodie.vortex.write.flush.byte.watermark")
+      .defaultValue(String.valueOf(96 * 1024 * 1024))
+      .markAdvanced()
+      .withDocumentation("Byte-size watermark on the Vortex writer's in-flight Arrow buffers; "
+          + "the writer flushes the current batch when the sum of FieldVector buffer sizes "
+          + "reaches this value, in addition to the row-count batch threshold.");
+
+  public static final ConfigProperty<String> VORTEX_READ_ALLOCATOR_SIZE_BYTES = ConfigProperty
+      .key("hoodie.vortex.read.allocator.size.bytes")
+      .defaultValue(String.valueOf(256 * 1024 * 1024))
+      .markAdvanced()
+      .withDocumentation("Maximum size in bytes of the Arrow child allocator used by the Vortex "
+          + "reader for per-read data buffers.");
+
+  public static final ConfigProperty<String> VORTEX_READ_METADATA_ALLOCATOR_SIZE_BYTES = ConfigProperty
+      .key("hoodie.vortex.read.metadata.allocator.size.bytes")
+      .defaultValue(String.valueOf(8 * 1024 * 1024))
+      .markAdvanced()
+      .withDocumentation("Maximum size in bytes of the Arrow child allocator used by the Vortex "
+          + "reader for footer/metadata operations (schema, bloom filter).");
+
   public static final ConfigProperty<Boolean> HFILE_WRITER_TO_ALLOW_DUPLICATES = ConfigProperty
       .key("hoodie.hfile.writes.allow.duplicates")
       .defaultValue(false)
@@ -171,8 +215,20 @@ public class HoodieStorageConfig extends HoodieConfig {
   // Default compression codec for parquet
   public static final ConfigProperty<String> PARQUET_COMPRESSION_CODEC_NAME = ConfigProperty
       .key("hoodie.parquet.compression.codec")
-      .defaultValue("gzip")
-      .withDocumentation("Compression Codec for parquet files");
+      .noDefaultValue("ZSTD for Flink and Spark 3.5 or newer; GZIP for Java and older Spark versions")
+      .withDocumentation("Compression codec for Parquet base and native log files. The default is ZSTD for Flink "
+          + "and Spark 3.5 or newer, and GZIP for Java and older Spark versions. Spark 3.3 and 3.4 use a "
+          + "non-vectorized file-group reader affected by PARQUET-2160 when reading ZSTD files, which can leak "
+          + "off-heap memory; upgrade to Spark 3.5 or newer before using ZSTD. An explicitly configured value "
+          + "always takes precedence over the engine default.");
+
+  public static final ConfigProperty<Integer> LOGFILE_PARQUET_COMPRESSION_CODEC_ZSTD_LEVEL = ConfigProperty
+      .key("hoodie.logfile.parquet.compression.codec.zstd.level")
+      .defaultValue(1)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Zstandard compression level for native Parquet log files. This setting overrides "
+          + "parquet.compression.codec.zstd.level from the storage configuration for native log files.");
 
   public static final ConfigProperty<Boolean> PARQUET_DICTIONARY_ENABLED = ConfigProperty
       .key("hoodie.parquet.dictionary.enabled")
@@ -188,11 +244,15 @@ public class HoodieStorageConfig extends HoodieConfig {
           + "For example, decimal values will be written in Parquet's fixed-length byte array format which other systems such as Apache Hive and Apache Impala use. "
           + "If false, the newer format in Parquet will be used. For example, decimals will be written in int-based format.");
 
+  @Deprecated
   public static final ConfigProperty<String> PARQUET_OUTPUT_TIMESTAMP_TYPE = ConfigProperty
       .key("hoodie.parquet.outputtimestamptype")
       .defaultValue("TIMESTAMP_MICROS")
       .markAdvanced()
-      .withDocumentation("Sets spark.sql.parquet.outputTimestampType. Parquet timestamp type to use when Spark writes data to Parquet files.");
+      .deprecatedAfter("1.1.0")
+      .withDocumentation("No effect since 1.1.0. Both the Spark row writer and the Avro Parquet writer derive the "
+          + "Parquet timestamp unit from the writer schema's logical type (timestamp-micros or timestamp-millis), "
+          + "so declare the precision in the writer schema (for example via hoodie.write.schema) instead.");
 
   // SPARK-38094 Spark 3.3 checks if this field is enabled. Hudi has to provide this or there would be NPE thrown
   // Would ONLY be effective with Spark 3.3+
@@ -211,7 +271,84 @@ public class HoodieStorageConfig extends HoodieConfig {
       .markAdvanced()
       .sinceVersion("0.15.0")
       .withDocumentation("Control whether to write bloom filter or not. Default true. "
-          + "We can set to false in non bloom index cases for CPU resource saving.");
+          + "We can set to false in non bloom index cases for CPU resource saving. "
+          + "Native Parquet log files do not write record-key bloom filters.");
+
+  public static final ConfigProperty<Boolean> PARQUET_VARIANT_WRITE_SHREDDING_ENABLED = ConfigProperty
+      .key("hoodie.parquet.variant.write.shredding.enabled")
+      .defaultValue(true)
+      .sinceVersion("1.1.0")
+      .withDocumentation("Controls whether variant columns are written in shredded format. "
+          + "When enabled (default), variant columns are written in shredded format with typed_value "
+          + "columns when the write schema carries shredding information or when "
+          + "hoodie.parquet.variant.shredding.schema.inference.enabled (on by default) infers one for "
+          + "a top-level column. When disabled, variant columns are always written "
+          + "in unshredded format regardless of the schema. "
+          + "Equivalent to Spark's spark.sql.variant.writeShredding.enabled.");
+
+  public static final ConfigProperty<String> PARQUET_VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST = ConfigProperty
+      .key("hoodie.parquet.variant.force.shredding.schema.for.test")
+      .noDefaultValue()
+      .markAdvanced()
+      .sinceVersion("1.1.0")
+      .withDocumentation("Test-only: forces a specific shredding schema for all variant columns. Not intended "
+          + "for production use; it exists solely to exercise the shredding write path in tests, mirroring "
+          + "Spark's internal spark.sql.variant.forceShreddingSchemaForTest. "
+          + "The value should be a DDL-format schema string (e.g., 'a int, b string, c decimal(15, 1)'). "
+          + "When set and write shredding is enabled, this schema overrides the schema-driven shredding "
+          + "configuration for all variant columns. Applies to variant columns at any depth on both the "
+          + "Spark row write path and the Avro record write path: top-level columns and struct members, "
+          + "including members of structs nested under arrays and maps. A variant that is directly an "
+          + "array element or a map value is not forced; it shreds only when the write schema itself "
+          + "declares a typed_value there.");
+
+  public static final ConfigProperty<Boolean> PARQUET_VARIANT_ALLOW_READING_SHREDDED = ConfigProperty
+      .key("hoodie.parquet.variant.allow.reading.shredded")
+      .defaultValue(true)
+      .sinceVersion("1.1.0")
+      .withDocumentation("Controls whether shredded variant data can be read. "
+          + "When enabled (default), the reader will reconstruct variant values from shredded components. "
+          + "When disabled, only unshredded variant data can be read. "
+          + "Equivalent to Spark's spark.sql.variant.allowReadingShredded.");
+
+  public static final ConfigProperty<String> PARQUET_VARIANT_SHREDDING_PROVIDER_CLASS = ConfigProperty
+      .key("hoodie.parquet.variant.shredding.provider.class")
+      .noDefaultValue()
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Fully-qualified class name of the VariantShreddingProvider implementation "
+          + "used to shred variant values at write time in the Avro record path. "
+          + "The provider parses variant binary data and populates typed_value columns. "
+          + "When not set, the provider is auto-detected from the classpath.");
+
+  public static final ConfigProperty<Boolean> PARQUET_VARIANT_SHREDDING_SCHEMA_INFERENCE_ENABLED = ConfigProperty
+      .key("hoodie.parquet.variant.shredding.schema.inference.enabled")
+      .defaultValue(true)
+      .sinceVersion("1.3.0")
+      .withDocumentation("Infers the shredding schema of variant columns that have no explicit "
+          + "typed_value in the write schema, per parquet file, from a sample of the records written "
+          + "to that file, mirroring Spark 4.1's spark.sql.variant.inferShreddingSchema (also on by "
+          + "default there). Takes effect only when a Spark 4.1+ writer is on the classpath; other "
+          + "writers (Spark 3.x, Spark 4.0, Flink, Java) ignore it and write unshredded. Applies to "
+          + "every parquet file the writer produces: base files and, on table version 10+, the native "
+          + "parquet log files of MOR tables (each infers its own schema). Data blocks inside "
+          + "Avro-format log files, whether Avro or parquet (hoodie.logfile.data.block.format), stay "
+          + "unshredded and shred at compaction. Applies to top-level variant columns only; a variant "
+          + "nested inside a struct, array or map stays unshredded. Shredded files can only be read "
+          + "back by Spark 4.1+: Spark 4.0, Spark 3.x, Hive and Flink readers fail fast on them, so "
+          + "disable this option (or hoodie.parquet.variant.write.shredding.enabled) on tables those "
+          + "engines read, and rewrite already shredded files by clustering with "
+          + "hoodie.parquet.variant.write.shredding.enabled=false - that key, not this one, is what "
+          + "strips typed_value from a schema read back off shredded files - to return to the "
+          + "unshredded layout. This is a write config rather than a table config: SQL DML and "
+          + "procedures called by table name pick it up from the table's catalog properties, while "
+          + "path-based procedures, the DataSource writer and the streamer must be handed it "
+          + "explicitly when a non-default value is wanted. Up to 4096 records or 64MB are buffered "
+          + "per open file writer before the writer is created, on top of parquet's own row-group "
+          + "buffer, so size executor memory for concurrently open handles accordingly. Ignored when "
+          + "hoodie.parquet.variant.force.shredding.schema.for.test is set, when write shredding "
+          + "is disabled, or when the table has a schema-on-read internal schema "
+          + "(hoodie.internal.schema).");
 
   public static final ConfigProperty<Boolean> WRITE_UTC_TIMEZONE = ConfigProperty
       .key("hoodie.parquet.write.utc-timezone.enabled")
@@ -321,7 +458,7 @@ public class HoodieStorageConfig extends HoodieConfig {
       .markAdvanced()
       .sinceVersion("0.15.0")
       .withDocumentation("The fully-qualified class name of the factory class to return readers and writers of files used "
-          + "by Hudi. The provided class should implement `org.apache.hudi.io.storage.HoodieIOFactory`.");
+          + "by Hudi. The provided class should implement `org.apache.hudi.core.io.storage.HoodieIOFactory`.");
 
   public static final ConfigProperty<String> HOODIE_PARQUET_CONFIG_INJECTOR_CLASS = ConfigProperty
       .key("hoodie.parquet.write.config.injector.class")
@@ -424,7 +561,7 @@ public class HoodieStorageConfig extends HoodieConfig {
    * @deprecated Use {@link #PARQUET_COMPRESSION_CODEC_NAME} and its methods instead
    */
   @Deprecated
-  public static final String DEFAULT_PARQUET_COMPRESSION_CODEC = PARQUET_COMPRESSION_CODEC_NAME.defaultValue();
+  public static final String DEFAULT_PARQUET_COMPRESSION_CODEC = "zstd";
   /**
    * @deprecated Use {@link #HFILE_COMPRESSION_ALGORITHM_NAME} and its methods instead
    */
@@ -524,6 +661,11 @@ public class HoodieStorageConfig extends HoodieConfig {
       return this;
     }
 
+    public Builder logFileParquetCompressionCodecZstdLevel(int zstdLevel) {
+      storageConfig.setValue(LOGFILE_PARQUET_COMPRESSION_CODEC_ZSTD_LEVEL, String.valueOf(zstdLevel));
+      return this;
+    }
+
     public Builder parquetDictionaryEnabled(boolean enable) {
       storageConfig.setValue(PARQUET_DICTIONARY_ENABLED, String.valueOf(enable));
       return this;
@@ -534,6 +676,12 @@ public class HoodieStorageConfig extends HoodieConfig {
       return this;
     }
 
+    /**
+     * @deprecated since 1.1.0; the config has no effect. Both the Spark row writer and the Avro
+     *     Parquet writer take the Parquet timestamp unit from the writer schema's logical type, so
+     *     declare the precision in the writer schema instead.
+     */
+    @Deprecated
     public Builder parquetOutputTimestampType(String parquetOutputTimestampType) {
       storageConfig.setValue(PARQUET_OUTPUT_TIMESTAMP_TYPE, parquetOutputTimestampType);
       return this;
@@ -546,6 +694,26 @@ public class HoodieStorageConfig extends HoodieConfig {
 
     public Builder parquetBloomFilterEnable(boolean parquetBloomFilterEnable) {
       storageConfig.setValue(PARQUET_WITH_BLOOM_FILTER_ENABLED, String.valueOf(parquetBloomFilterEnable));
+      return this;
+    }
+
+    public Builder hfileBloomFilterEnable(boolean hfileBloomFilterEnable) {
+      storageConfig.setValue(HFILE_WITH_BLOOM_FILTER_ENABLED, String.valueOf(hfileBloomFilterEnable));
+      return this;
+    }
+
+    public Builder parquetVariantWriteShreddingEnabled(boolean enabled) {
+      storageConfig.setValue(PARQUET_VARIANT_WRITE_SHREDDING_ENABLED, String.valueOf(enabled));
+      return this;
+    }
+
+    public Builder parquetVariantAllowReadingShredded(boolean allowed) {
+      storageConfig.setValue(PARQUET_VARIANT_ALLOW_READING_SHREDDED, String.valueOf(allowed));
+      return this;
+    }
+
+    public Builder parquetVariantShreddingSchemaInferenceEnabled(boolean enabled) {
+      storageConfig.setValue(PARQUET_VARIANT_SHREDDING_SCHEMA_INFERENCE_ENABLED, String.valueOf(enabled));
       return this;
     }
 
@@ -566,6 +734,11 @@ public class HoodieStorageConfig extends HoodieConfig {
 
     public Builder lanceMaxFileSize(long maxFileSize) {
       storageConfig.setValue(LANCE_MAX_FILE_SIZE, String.valueOf(maxFileSize));
+      return this;
+    }
+
+    public Builder vortexMaxFileSize(long maxFileSize) {
+      storageConfig.setValue(VORTEX_MAX_FILE_SIZE, String.valueOf(maxFileSize));
       return this;
     }
 

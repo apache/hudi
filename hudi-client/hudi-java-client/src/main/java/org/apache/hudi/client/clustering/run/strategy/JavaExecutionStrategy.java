@@ -23,7 +23,6 @@ import org.apache.hudi.avro.model.HoodieClusteringGroup;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.JavaTaskContextSupplier;
-import org.apache.hudi.util.LazyConcatenatingIterator;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -35,10 +34,11 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.LazyConcatenatingIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.execution.bulkinsert.JavaBulkInsertInternalPartitionerFactory;
 import org.apache.hudi.execution.bulkinsert.JavaCustomColumnsSortPartitioner;
-import org.apache.hudi.io.IOUtils;
+import org.apache.hudi.io.MergeUtils;
 import org.apache.hudi.table.BulkInsertPartitioner;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
@@ -47,6 +47,7 @@ import org.apache.hudi.table.action.cluster.strategy.ClusteringExecutionStrategy
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -69,6 +70,9 @@ public abstract class JavaExecutionStrategy<T>
   @Override
   public HoodieWriteMetadata<HoodieData<WriteStatus>> performClustering(
       HoodieClusteringPlan clusteringPlan, HoodieSchema schema, String instantTime) {
+    if (!writesFormatMetaColumns()) {
+      checkNoFormatMetaColumns();
+    }
     // execute clustering for each group and collect WriteStatus
     List<WriteStatus> writeStatusList = new ArrayList<>();
     clusteringPlan.getInputGroups().forEach(
@@ -101,6 +105,15 @@ public abstract class JavaExecutionStrategy<T>
       final List<HoodieFileGroupId> fileGroupIdList, final boolean preserveHoodieMetadata);
 
   /**
+   * Returns whether {@link #performClusteringWithRecordList} writes the format meta columns of the records it is
+   * given, see {@link #setFormatMetaColumnsWriteSchema}. Clustering fails before writing for a table format that
+   * declares format meta columns when it does not.
+   */
+  protected boolean writesFormatMetaColumns() {
+    return false;
+  }
+
+  /**
    * Create {@link BulkInsertPartitioner} based on strategy params.
    *
    * @param strategyParams Strategy parameters containing columns to sort the data by when clustering.
@@ -109,8 +122,11 @@ public abstract class JavaExecutionStrategy<T>
    */
   protected BulkInsertPartitioner<List<HoodieRecord<T>>> getPartitioner(Map<String, String> strategyParams, HoodieSchema schema) {
     if (strategyParams.containsKey(PLAN_STRATEGY_SORT_COLUMNS.key())) {
+      // Trim: the config and inline paths pass the list through verbatim (`id, ts`), while the
+      // partitioner looks up the column names as given.
       return new JavaCustomColumnsSortPartitioner(
-          strategyParams.get(PLAN_STRATEGY_SORT_COLUMNS.key()).split(","),
+          Arrays.stream(strategyParams.get(PLAN_STRATEGY_SORT_COLUMNS.key()).split(","))
+              .map(String::trim).toArray(String[]::new),
           HoodieSchemaUtils.addMetadataFields(schema), getWriteConfig());
     } else {
       return JavaBulkInsertInternalPartitionerFactory.get(getWriteConfig().getBulkInsertSortMode());
@@ -124,7 +140,7 @@ public abstract class JavaExecutionStrategy<T>
       HoodieClusteringGroup clusteringGroup, Map<String, String> strategyParams,
       boolean preserveHoodieMetadata, String instantTime) {
     List<HoodieRecord<T>> inputRecords = readRecordsForGroup(clusteringGroup, instantTime);
-    HoodieSchema readerSchema = HoodieSchemaUtils.addMetadataFields(HoodieSchema.parse(getWriteConfig().getSchema()));
+    HoodieSchema readerSchema = addMetaFieldsAndFormatMetaColumns(HoodieSchema.parse(getWriteConfig().getSchema()));
     List<HoodieFileGroupId> inputFileIds = clusteringGroup.getSlices().stream()
         .map(info -> new HoodieFileGroupId(info.getPartitionPath(), info.getFileId()))
         .collect(Collectors.toList());
@@ -139,7 +155,7 @@ public abstract class JavaExecutionStrategy<T>
     List<ClusteringOperation> clusteringOps = clusteringGroup.getSlices().stream().map(ClusteringOperation::create).collect(Collectors.toList());
     HoodieWriteConfig config = getWriteConfig();
     List<HoodieRecord<T>> records = new ArrayList<>();
-    long maxMemoryPerCompaction = IOUtils.getMaxMemoryPerCompaction(new JavaTaskContextSupplier(), config);
+    long maxMemoryPerCompaction = MergeUtils.getMaxMemoryPerCompaction(new JavaTaskContextSupplier(), config);
     log.info("MaxMemoryPerCompaction run as part of clustering => {}", maxMemoryPerCompaction);
 
     List<Supplier<ClosableIterator<HoodieRecord<T>>>> suppliers = new ArrayList<>(clusteringOps.size());
