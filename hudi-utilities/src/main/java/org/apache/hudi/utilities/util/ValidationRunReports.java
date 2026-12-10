@@ -19,6 +19,7 @@
 package org.apache.hudi.utilities.util;
 
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
 
 import java.io.Serializable;
 
@@ -36,6 +37,10 @@ import java.io.Serializable;
  *
  * <p>A usable handle can still carry only the duplicate-base-file dimension's findings, when the
  * FS-MDT comparison did not run; {@link #isFsMdtDiffAssessed()} says which.
+ *
+ * <p>The record index dimension concludes on its own and in either mode; its outcome, tally and
+ * report directory are in {@link #getRecordIndexResult()}, present whenever it ran. The flags above
+ * describe the file-slice dimensions' documents only.
  */
 public final class ValidationRunReports implements Serializable {
 
@@ -49,11 +54,21 @@ public final class ValidationRunReports implements Serializable {
   private final boolean reconciliationRefused;
   private final boolean skipped;
   private final boolean fsMdtDiffAssessed;
+  private final Option<RecordIndexDimension.Result> recordIndexResult;
 
   private ValidationRunReports(String runId, Option<String> mismatchDir,
                                Option<String> diffAdjudicatedDir, Option<String> suspectsDir,
                                Option<String> adjudicatedDir, boolean reconciliationRefused,
                                boolean skipped, boolean fsMdtDiffAssessed) {
+    this(runId, mismatchDir, diffAdjudicatedDir, suspectsDir, adjudicatedDir, reconciliationRefused, skipped,
+        fsMdtDiffAssessed, Option.empty());
+  }
+
+  private ValidationRunReports(String runId, Option<String> mismatchDir,
+                               Option<String> diffAdjudicatedDir, Option<String> suspectsDir,
+                               Option<String> adjudicatedDir, boolean reconciliationRefused,
+                               boolean skipped, boolean fsMdtDiffAssessed,
+                               Option<RecordIndexDimension.Result> recordIndexResult) {
     this.runId = runId;
     this.mismatchDir = mismatchDir;
     this.diffAdjudicatedDir = diffAdjudicatedDir;
@@ -62,6 +77,7 @@ public final class ValidationRunReports implements Serializable {
     this.reconciliationRefused = reconciliationRefused;
     this.skipped = skipped;
     this.fsMdtDiffAssessed = fsMdtDiffAssessed;
+    this.recordIndexResult = recordIndexResult;
   }
 
   /** The three-directory form, for a caller that writes no FS-MDT adjudicated document. */
@@ -107,6 +123,21 @@ public final class ValidationRunReports implements Serializable {
         runId, Option.empty(), Option.empty(), Option.empty(), Option.empty(), false, true, false);
   }
 
+  /**
+   * A run on which no file-slice dimension wrote a report (fail-fast, or both switched off), carrying
+   * only the record index outcome. Its empty file-slice slots say nothing about those dimensions.
+   */
+  public static ValidationRunReports recordIndexOnly(String runId, RecordIndexDimension.Result recordIndexResult) {
+    return new ValidationRunReports(runId, Option.empty(), Option.empty(), Option.empty(), Option.empty(), false,
+        false, false, Option.of(recordIndexResult));
+  }
+
+  /** This handle with the record index dimension's outcome attached. */
+  public ValidationRunReports withRecordIndexResult(RecordIndexDimension.Result result) {
+    return new ValidationRunReports(runId, mismatchDir, diffAdjudicatedDir, suspectsDir, adjudicatedDir,
+        reconciliationRefused, skipped, fsMdtDiffAssessed, Option.of(result));
+  }
+
   public String getRunId() {
     return runId;
   }
@@ -149,6 +180,14 @@ public final class ValidationRunReports implements Serializable {
     return fsMdtDiffAssessed;
   }
 
+  /**
+   * What the record index dimension concluded: its outcome (and, for INCONCLUSIVE, the cause), tally
+   * and report directory. Empty when it was switched off or a fail-fast file-slice failure pre-empted it.
+   */
+  public Option<RecordIndexDimension.Result> getRecordIndexResult() {
+    return recordIndexResult;
+  }
+
   /** Whether a consumer may act on this run's findings. */
   public boolean isUsable() {
     return !reconciliationRefused && !skipped;
@@ -159,6 +198,7 @@ public final class ValidationRunReports implements Serializable {
     return "ValidationRunReports{runId=" + runId + ", mismatchDir=" + mismatchDir
         + ", diffAdjudicatedDir=" + diffAdjudicatedDir + ", suspectsDir=" + suspectsDir
         + ", adjudicatedDir=" + adjudicatedDir + ", reconciliationRefused=" + reconciliationRefused
-        + ", skipped=" + skipped + ", fsMdtDiffAssessed=" + fsMdtDiffAssessed + '}';
+        + ", skipped=" + skipped + ", fsMdtDiffAssessed=" + fsMdtDiffAssessed
+        + ", recordIndexResult=" + recordIndexResult + '}';
   }
 }

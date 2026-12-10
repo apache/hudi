@@ -61,6 +61,8 @@ import org.apache.hudi.utilities.util.ValidationMode;
 import org.apache.hudi.utilities.util.ValidationRunReports;
 import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
 import org.apache.hudi.utilities.util.recordindex.RecordIndexReportWriter;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexRunSettings;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexTally;
 
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.util.LongAccumulator;
@@ -131,9 +133,6 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
 
   /** What the last exhaustive run wrote; empty in fail-fast mode or if no writing phase ran. */
   private Option<ValidationRunReports> runReports = Option.empty();
-
-  /** The record index dimension's conclusion; empty unless {@code --validate-record-index-v2} ran. */
-  private transient Option<RecordIndexDimension.Result> recordIndexResult = Option.empty();
 
   private transient HoodieTableMetaClient metaClient;
 
@@ -251,11 +250,6 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     return runReports;
   }
 
-  /** Empty when {@code --validate-record-index-v2} is off or the run stopped before the dimension. */
-  public Option<RecordIndexDimension.Result> getRecordIndexResult() {
-    return recordIndexResult;
-  }
-
   public boolean hasValidationFailure() {
     for (Throwable throwable : throwables) {
       if (throwable instanceof HoodieValidationException) {
@@ -266,7 +260,6 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   }
 
   public boolean run() {
-    recordIndexResult = Option.empty();
     // Config errors surface before anything is read and do not depend on the table existing.
     validateConfig();
     if (metaClient == null) {
@@ -303,56 +296,102 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   }
 
   /**
-   * Runs the file-slice dimensions, then the record index dimension, which takes its own pin. Its
-   * INCONCLUSIVE, PINNING_SKIPPED and NOT_APPLICABLE outcomes pass; only FAIL changes the verdict.
-   * In exhaustive mode a file-slice dimension that concludes by raising still lets the record index
-   * dimension run; its exception is rethrown afterwards.
+   * Concludes each switched-on dimension, then decides the run's verdict in {@link #decideVerdict}.
+   * The record index dimension runs after the file-slice dimensions and takes its own pin; a
+   * file-slice failure pre-empts it in fail-fast mode only.
    */
   private boolean validate() throws Exception {
-    boolean fileDimensions;
-    HoodieValidationException fileDimensionsRaised = null;
+    FileDimensionsConclusion files = concludeFileDimensions();
+    boolean recordIndexRuns = cfg.validateRecordIndexLocations
+        && (!files.raised.isPresent() || parseValidationMode(cfg.validationMode) == ValidationMode.EXHAUSTIVE);
+    return decideVerdict(files, recordIndexRuns ? Option.of(concludeRecordIndexDimension()) : Option.empty());
+  }
+
+  /** How the file-slice dimensions concluded: the verdict they returned, or the failure they raised. */
+  private static final class FileDimensionsConclusion {
+    private final boolean verdict;
+    private final Option<HoodieValidationException> raised;
+
+    private FileDimensionsConclusion(boolean verdict, Option<HoodieValidationException> raised) {
+      this.verdict = verdict;
+      this.raised = raised;
+    }
+  }
+
+  /** How the record index dimension concluded: its result, or what it threw instead of concluding. */
+  private static final class RecordIndexConclusion {
+    private final Option<RecordIndexDimension.Result> result;
+    private final Option<Exception> error;
+
+    private RecordIndexConclusion(Option<RecordIndexDimension.Result> result, Option<Exception> error) {
+      this.result = result;
+      this.error = error;
+    }
+  }
+
+  /**
+   * Runs the file-slice dimensions unchanged and captures how they concluded; they raise only what
+   * {@link #validateFileDimensions} has always raised, after their reports are written.
+   */
+  private FileDimensionsConclusion concludeFileDimensions() throws Exception {
+    if (!(cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles)) {
+      return new FileDimensionsConclusion(true, Option.empty());
+    }
     try {
-      fileDimensions = !(cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles) || validateFileDimensions();
+      return new FileDimensionsConclusion(validateFileDimensions(), Option.empty());
     } catch (HoodieValidationException e) {
-      if (!cfg.validateRecordIndexV2 || parseValidationMode(cfg.validationMode) != ValidationMode.EXHAUSTIVE) {
-        throw e;
-      }
-      fileDimensionsRaised = e;
-      fileDimensions = false;
+      return new FileDimensionsConclusion(false, Option.of(e));
     }
-    if (!cfg.validateRecordIndexV2) {
-      return fileDimensions;
-    }
-    RecordIndexDimension.Result rli;
+  }
+
+  private RecordIndexConclusion concludeRecordIndexDimension() {
     try {
-      rli = doRecordIndexValidation(new HoodieSparkEngineContext(jsc));
+      return new RecordIndexConclusion(Option.of(doRecordIndexValidation(new HoodieSparkEngineContext(jsc))),
+          Option.empty());
     } catch (Exception e) {
-      if (fileDimensionsRaised == null) {
-        throw e;
-      }
-      fileDimensionsRaised.addSuppressed(e);
-      throw fileDimensionsRaised;
+      return new RecordIndexConclusion(Option.empty(), Option.of(e));
     }
-    recordIndexResult = Option.of(rli);
-    if (rli.getOutcome() != RecordIndexDimension.Outcome.FAIL) {
+  }
+
+  /**
+   * The one place the run's verdict is decided. A file-slice failure is raised first, so an operator
+   * reads it before the record index's; the record index's failure (findings, or an exhaustive run
+   * that reached no verdict) is collected, then raised unless {@code --ignore-failed}.
+   */
+  private boolean decideVerdict(FileDimensionsConclusion files, Option<RecordIndexConclusion> recordIndex)
+      throws Exception {
+    Option<RecordIndexDimension.Result> rli = recordIndex.isPresent() ? recordIndex.get().result : Option.empty();
+    Option<Exception> rliError = recordIndex.isPresent() ? recordIndex.get().error : Option.empty();
+    rli.ifPresent(this::publishRecordIndexResult);
+    Option<HoodieValidationException> rliFailure = rli.isPresent() ? rli.get().getFailure() : Option.empty();
+    rliFailure.ifPresent(throwables::add);
+    if (files.raised.isPresent()) {
+      rliError.ifPresent(files.raised.get()::addSuppressed);
+      throw files.raised.get();
+    }
+    if (rliError.isPresent()) {
+      throw rliError.get();
+    }
+    if (rliFailure.isPresent()) {
+      if (!cfg.ignoreFailed) {
+        throw rliFailure.get();
+      }
+      return false;
+    }
+    return files.verdict;
+  }
+
+  /** Logs the record index outcome and attaches it to the run's handle, creating one if none was written. */
+  private void publishRecordIndexResult(RecordIndexDimension.Result rli) {
+    if (rli.getOutcome() == RecordIndexDimension.Outcome.FAIL) {
+      LOG.warn("Metadata table validation (v2) of the record index failed for table {} (report: {})", cfg.basePath,
+          rli.getReportDir().orElse("none"));
+    } else {
       LOG.info("Record index validation (v2) of table {} concluded {}", cfg.basePath, rli.getOutcome());
-      if (fileDimensionsRaised != null) {
-        throw fileDimensionsRaised;
-      }
-      return fileDimensions;
     }
-    HoodieValidationException failure = new HoodieValidationException(
-        RecordIndexDimension.failureMessage(cfg.basePath, rli.getTally()));
-    LOG.warn("Metadata table validation (v2) of the record index failed for table {} (report: {})", cfg.basePath,
-        rli.getReportDir().orElse("none"));
-    throwables.add(failure);
-    if (fileDimensionsRaised != null) {
-      throw fileDimensionsRaised;
-    }
-    if (!cfg.ignoreFailed) {
-      throw failure;
-    }
-    return false;
+    runReports = Option.of(runReports.isPresent()
+        ? runReports.get().withRecordIndexResult(rli)
+        : ValidationRunReports.recordIndexOnly(resolveRunId(), rli));
   }
 
   /**
@@ -684,39 +723,48 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
       return RecordIndexDimension.Result.notApplicable(cfg.basePath, metaClient.getTableConfig());
     }
     String basePath = metaClient.getBasePath().toString();
+    ValidationMode validationMode = parseValidationMode(cfg.validationMode);
+    // Shares the file-slice dimensions' run directory when they wrote one.
+    String runId = runReports.map(ValidationRunReports::getRunId).orElseGet(this::resolveRunId);
+    String outputRoot = StringUtils.isNullOrEmpty(cfg.validationOutputRoot) ? basePath : cfg.validationOutputRoot;
+    Option<String> reportDir = validationMode == ValidationMode.EXHAUSTIVE
+        ? Option.of(RecordIndexReportWriter.reportDir(outputRoot, cfg.validationOutputDir, runId))
+        : Option.empty();
+    RecordIndexRunSettings settings = RecordIndexRunSettings.from(cfg, validationMode, props, reportDir, runId);
+
     HoodieWriteConfig writeConfig = servedViewWriteConfig(basePath,
         HoodieMetadataConfig.newBuilder().enable(true).build());
     EmbeddedTimelineService timelineService =
         EmbeddedTimelineServerHelper.createEmbeddedTimelineService(engineContext, writeConfig);
-    RecordIndexSnapshot snapshot = new RecordIndexSnapshot(engineContext, writeConfig, basePath, timelineService);
+    RecordIndexSnapshotAttempt attempt = new RecordIndexSnapshotAttempt(
+        new MetadataSnapshot(engineContext, writeConfig, basePath, Collections.emptyList(), timelineService),
+        engineContext, writeConfig);
     try {
-      PinResult pin = pinMetadataSnapshot(snapshot);
-      if (!pin.isPinned()) {
-        return RecordIndexDimension.Result.pinningSkipped(cfg.basePath, pin.getAttempts());
+      PinResult pinned = pinMetadataSnapshot(attempt);
+      if (!pinned.isPinned()) {
+        return RecordIndexDimension.Result.inconclusive(settings, new Inconclusive(InconclusiveCause.RLI_PINNING_SKIPPED,
+            "the active timeline changed during every one of the " + pinned.getAttempts()
+                + " attempts to pin the record index snapshot"), new RecordIndexTally(0));
       }
-      if (!snapshot.pin.isApplicable()) {
-        return RecordIndexDimension.Result.notApplicable(cfg.basePath, metaClient.getTableConfig());
+      RecordIndexDimension.PinCapture capture = attempt.capturedPin();
+      switch (capture.getKind()) {
+        case NOT_APPLICABLE:
+          return RecordIndexDimension.Result.notApplicable(cfg.basePath, metaClient.getTableConfig());
+        case UNUSABLE:
+          return RecordIndexDimension.Result.inconclusive(settings,
+              new Inconclusive(InconclusiveCause.RLI_PIN_UNUSABLE, capture.getUnusableReason()), new RecordIndexTally(0));
+        default:
+          break;
       }
-      phaseObserver.afterRecordIndexSnapshotPinned(pin.getTimeline());
-
-      ValidationMode validationMode = parseValidationMode(cfg.validationMode);
-      // Shares the file-slice dimensions' run directory when they wrote one.
-      String runId = runReports.map(ValidationRunReports::getRunId).orElseGet(this::resolveRunId);
-      String outputRoot = StringUtils.isNullOrEmpty(cfg.validationOutputRoot) ? basePath : cfg.validationOutputRoot;
-      Option<String> reportDir = validationMode == ValidationMode.EXHAUSTIVE
-          ? Option.of(RecordIndexReportWriter.reportDir(outputRoot, cfg.validationOutputDir, runId))
-          : Option.empty();
-      // The view storage config is read only now: the service a pinning retry created is the live one.
-      RecordIndexDimension.Context ctx = new RecordIndexDimension.Context(validationMode, cfg.basePath, metaClient,
-          writeConfig.getViewStorageConfig(), props, cfg.recordIndexReadParallelism, cfg.recordIndexRowsPerTask,
-          Math.max(0, cfg.numRecordIndexErrorSamples), reportDir, runId);
-      return RecordIndexDimension.run(jsc, engineContext, ctx, snapshot.pin, () -> {
+      RecordIndexDimension.Pin pin = capture.getPin();
+      phaseObserver.afterRecordIndexSnapshotPinned(pin.getData().getTPrev());
+      return RecordIndexDimension.run(engineContext, settings, pin, () -> {
         phaseObserver.beforeRecordIndexPostScanTimelineRead();
         return readTimelineThroughASeparateMetaClient();
       });
     } finally {
       try {
-        snapshot.currentService().stopForBasePath(basePath);
+        attempt.snapshot.currentService().stopForBasePath(basePath);
       } catch (Exception e) {
         LOG.warn("Could not stop the record index timeline service for table {}; the validation verdict is "
             + "unaffected", cfg.basePath, e);
@@ -1036,7 +1084,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
    * The metadata snapshot one pinning attempt builds: the driver-hosted, metadata-table-backed file
    * system view, served through Hudi's embedded timeline server.
    */
-  private class MetadataSnapshot implements SnapshotAttempt {
+  private final class MetadataSnapshot implements SnapshotAttempt {
 
     private final HoodieSparkEngineContext engineContext;
     private final HoodieWriteConfig writeConfig;
@@ -1106,37 +1154,51 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   }
 
   /**
-   * The record index dimension's pinning attempt: the served data view, warmed for every partition
-   * the metadata table lists, plus the RLI side, all captured inside the stability bracket.
+   * The record index dimension's pinning attempt: the served data view, plus both sides of the record
+   * index pin, captured inside the stability bracket.
    */
-  private final class RecordIndexSnapshot extends MetadataSnapshot {
+  private final class RecordIndexSnapshotAttempt implements SnapshotAttempt {
 
-    private final HoodieSparkEngineContext listingContext;
-    private RecordIndexDimension.Pin pin;
+    private final MetadataSnapshot snapshot;
+    private final HoodieSparkEngineContext engineContext;
+    private final HoodieWriteConfig writeConfig;
+    // The latest attempt's capture; the pinning loop accepts at most the last attempt it made.
+    private RecordIndexDimension.PinCapture lastCapture;
 
-    RecordIndexSnapshot(HoodieSparkEngineContext engineContext, HoodieWriteConfig writeConfig, String basePath,
-                        EmbeddedTimelineService timelineService) {
-      super(engineContext, writeConfig, basePath, Collections.emptyList(), timelineService);
-      this.listingContext = engineContext;
+    RecordIndexSnapshotAttempt(MetadataSnapshot snapshot, HoodieSparkEngineContext engineContext,
+                               HoodieWriteConfig writeConfig) {
+      this.snapshot = snapshot;
+      this.engineContext = engineContext;
+      this.writeConfig = writeConfig;
     }
 
     @Override
-    public HoodieTimeline buildSnapshot() {
-      HoodieTimeline tPrev = super.buildSnapshot();
+    public HoodieTimeline buildSnapshot() throws IOException {
+      HoodieTimeline tPrev = snapshot.buildSnapshot();
       // Read after T_prev, so a record index build finishing in the bracket also moves T_mid.
       metaClient.reloadTableConfig();
-      List<String> partitions = Collections.emptyList();
-      long slices = 0;
-      if (RecordIndexDimension.isApplicable(metaClient.getTableConfig())) {
-        // Listed and loaded inside the bracket: a partition added before T_prev must not be missed.
-        partitions = FSUtils.getAllPartitionPaths(listingContext, metaClient, true);
-        SyncableFileSystemView view = currentService().getViewManager().getFileSystemView(metaClient);
-        for (String partition : partitions) {
-          slices += view.getLatestFileSlices(partition).count();
-        }
-      }
-      pin = RecordIndexDimension.Pin.capture(tPrev, metaClient, partitions, slices);
+      // The view storage config names the service this attempt's view is served by.
+      lastCapture = RecordIndexDimension.Pin.capture(tPrev, metaClient,
+          snapshot.currentService().getViewManager().getFileSystemView(metaClient),
+          writeConfig.getViewStorageConfig(), engineContext);
       return tPrev;
+    }
+
+    @Override
+    public HoodieTimeline reReadTimeline() {
+      return snapshot.reReadTimeline();
+    }
+
+    @Override
+    public void discardSnapshot() throws IOException {
+      lastCapture = null;
+      snapshot.discardSnapshot();
+    }
+
+    /** What the accepted attempt captured; call only once {@link #pinMetadataSnapshot} has pinned. */
+    RecordIndexDimension.PinCapture capturedPin() {
+      ValidationUtils.checkState(lastCapture != null, "the record index snapshot was not pinned");
+      return lastCapture;
     }
   }
 
@@ -1472,8 +1534,8 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
           "The v2 validator supports single-shot runs only; drop --continuous or use the v1 validator");
     }
     ValidationUtils.checkArgument(
-        cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles || cfg.validateRecordIndexV2,
-        "--validate-fs-mdt-diff, --validate-duplicate-base-files and --validate-record-index-v2 are "
+        cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles || cfg.validateRecordIndexLocations,
+        "--validate-fs-mdt-diff, --validate-duplicate-base-files and --validate-record-index-locations are "
             + "all off, so this run would validate nothing and report success; turn at least one "
             + "of them on");
     parseServerViewStorageType(cfg.fsViewStorageType);
@@ -1525,15 +1587,17 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
               + String.join(", ", requested) + "; drop those options or use the v1 validator "
               + "(omit --use-validator-v2) so they are actually performed");
     }
-    if (cfg.validateRecordIndexV2) {
-      ValidationUtils.checkArgument(cfg.recordIndexRowsPerTask > 0,
-          "--record-index-rows-per-task must be positive; got " + cfg.recordIndexRowsPerTask);
-      ValidationUtils.checkArgument(cfg.recordIndexReadParallelism > 0,
-          "--record-index-read-parallelism must be positive; got " + cfg.recordIndexReadParallelism);
+    if (cfg.validateRecordIndexLocations) {
+      ValidationUtils.checkArgument(cfg.numRecordIndexErrorSamples >= 0,
+          "--num-record-index-error-samples must not be negative; got " + cfg.numRecordIndexErrorSamples);
+      ValidationUtils.checkArgument(cfg.recordIndexLocationsRowsPerTask > 0,
+          "--record-index-locations-rows-per-task must be positive; got " + cfg.recordIndexLocationsRowsPerTask);
+      ValidationUtils.checkArgument(cfg.recordIndexLocationsReadParallelism > 0,
+          "--record-index-locations-read-parallelism must be positive; got " + cfg.recordIndexLocationsReadParallelism);
     }
     if (cfg.validateRecordIndexCount || cfg.validateRecordIndexContent) {
       LOG.warn("--validate-record-index-count and --validate-record-index-content are v1 options and "
-          + "the v2 validator ignores them; use --validate-record-index-v2 to validate the record "
+          + "the v2 validator ignores them; use --validate-record-index-locations to validate the record "
           + "index with v2.");
     }
   }

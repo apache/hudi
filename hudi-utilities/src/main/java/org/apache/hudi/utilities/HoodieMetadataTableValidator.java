@@ -381,13 +381,13 @@ public class HoodieMetadataTableValidator implements Serializable {
     public boolean validateBloomFilters = false;
 
     @Parameter(names = {"--validate-record-index-count"},
-        description = "Validate the number of entries in the record index, which should be equal "
+        description = "v1 validator only. Validate the number of entries in the record index, which should be equal "
             + "to the number of record keys in the latest snapshot of the table",
         required = false)
     public boolean validateRecordIndexCount = true;
 
     @Parameter(names = {"--validate-record-index-content"},
-        description = "Validate the content of the record index so that each record key should "
+        description = "v1 validator only. Validate the content of the record index so that each record key should "
             + "have the correct location, and there is no additional or missing entry",
         required = false)
     public boolean validateRecordIndexContent = true;
@@ -398,7 +398,8 @@ public class HoodieMetadataTableValidator implements Serializable {
     public boolean validateSecondaryIndex = false;
 
     @Parameter(names = {"--num-record-index-error-samples"},
-        description = "Number of error samples to show for record index validation",
+        description = "Read by both validators. Number of error samples to show for record index validation; "
+            + "the v2 validator keeps this many per verdict and rejects a negative value",
         required = false)
     public int numRecordIndexErrorSamples = 100;
 
@@ -455,32 +456,32 @@ public class HoodieMetadataTableValidator implements Serializable {
         + "--validate-fs-mdt-diff and --validate-duplicate-base-files must be true.")
     public boolean validateFsMdtDiff = true;
 
-    @Parameter(names = {"--validate-record-index-v2"}, arity = 1, description = "v2 validator only. "
+    @Parameter(names = {"--validate-record-index-locations"}, arity = 1, description = "v2 validator only. "
         + "Compare the record level index against the record keys and locations in the data "
         + "table's latest file slices. Runs only on a table whose record_index metadata partition is "
         + "completed and not being rebuilt, on a table that populates meta fields; otherwise it is "
-        + "recorded as not applicable and passes. A run that reaches no verdict passes too: INCONCLUSIVE "
-        + "(logged under MDT_VALIDATOR_RLI_INCONCLUSIVE) and PINNING_SKIPPED (logged under "
-        + "MDT_VALIDATOR_RLI_PINNING_SKIPPED). Listing and warming every partition happens inside the pin "
-        + "bracket, so a very busy large table may PINNING_SKIP. Executors need local disk for the key "
+        + "recorded as not applicable and passes. A run that reaches no verdict is INCONCLUSIVE with a "
+        + "cause and follows --validation-mode: fail-fast logs the cause's MDT_VALIDATOR_RLI_*_SKIPPED marker "
+        + "and passes, exhaustive fails. Listing every partition happens inside the pin bracket, so a very "
+        + "busy large table may not pin. Executors need local disk for the key "
         + "rows of both sides (the sort shuffle). It checks the index against the file slices the "
         + "metadata table's files partition lists; --validate-fs-mdt-diff checks that listing against "
         + "storage. Defaults to off. "
         + "Distinct from --validate-record-index-count and --validate-record-index-content, which the v1 "
         + "validator reads and the v2 validator does not.")
-    public boolean validateRecordIndexV2 = false;
+    public boolean validateRecordIndexLocations = false;
 
-    @Parameter(names = {"--record-index-rows-per-task"}, description = "v2 validator only. Target "
+    @Parameter(names = {"--record-index-locations-rows-per-task"}, description = "v2 validator only. Target "
         + "number of records per task when sizing the shuffle that joins data table keys against "
         + "the record level index, estimated from the record index rows the latest metadata table "
         + "compaction wrote; lower it to cut per-task memory on a large table. Executor local disk "
         + "must hold the key rows of both sides (the sort shuffle).")
-    public long recordIndexRowsPerTask = 2_000_000L;
+    public long recordIndexLocationsRowsPerTask = 2_000_000L;
 
-    @Parameter(names = {"--record-index-read-parallelism"}, description = "v2 validator only. "
+    @Parameter(names = {"--record-index-locations-read-parallelism"}, description = "v2 validator only. "
         + "Upper bound on the tasks that read record keys and locations out of the data table's "
         + "latest file slices during record level index validation.")
-    public int recordIndexReadParallelism = 200;
+    public int recordIndexLocationsReadParallelism = 200;
 
     @Parameter(names = {"--fs-view-storage-type"}, description = "Storage type for the driver-hosted "
         + "file system view used by the v2 validator: SPILLABLE_DISK (on-heap up to the configured fraction "
@@ -530,7 +531,9 @@ public class HoodieMetadataTableValidator implements Serializable {
     @Parameter(names = {"--parallelism", "-pl"}, description = "Parallelism for valuation", required = false)
     public int parallelism = 200;
 
-    @Parameter(names = {"--record-index-parallelism", "-rpl"}, description = "Parallelism for validating record index", required = false)
+    @Parameter(names = {"--record-index-parallelism", "-rpl"}, description = "v1 validator only. Parallelism for "
+        + "validating record index; the v2 validator sizes with --record-index-locations-read-parallelism and "
+        + "--record-index-locations-rows-per-task", required = false)
     public int recordIndexParallelism = 100;
 
     @Parameter(names = {"--ignore-failed", "-ig"}, description = "Ignore metadata validate failure and continue.", required = false)
@@ -589,9 +592,9 @@ public class HoodieMetadataTableValidator implements Serializable {
           + "   --record-index-parallelism " + recordIndexParallelism + ", \n"
           + "   --validate-fs-mdt-diff " + validateFsMdtDiff + ", \n"
           + "   --validate-duplicate-base-files " + validateDuplicateBaseFiles + ", \n"
-          + "   --validate-record-index-v2 " + validateRecordIndexV2 + ", \n"
-          + "   --record-index-rows-per-task " + recordIndexRowsPerTask + ", \n"
-          + "   --record-index-read-parallelism " + recordIndexReadParallelism + ", \n"
+          + "   --validate-record-index-locations " + validateRecordIndexLocations + ", \n"
+          + "   --record-index-locations-rows-per-task " + recordIndexLocationsRowsPerTask + ", \n"
+          + "   --record-index-locations-read-parallelism " + recordIndexLocationsReadParallelism + ", \n"
           + "   --spark-master " + sparkMaster + ", \n"
           + "   --spark-memory " + sparkMemory + ", \n"
           + "   --assumeDatePartitioning-memory " + assumeDatePartitioning + ", \n"
@@ -630,9 +633,9 @@ public class HoodieMetadataTableValidator implements Serializable {
           && Objects.equals(recordIndexParallelism, config.recordIndexParallelism)
           && Objects.equals(validateFsMdtDiff, config.validateFsMdtDiff)
           && Objects.equals(validateDuplicateBaseFiles, config.validateDuplicateBaseFiles)
-          && Objects.equals(validateRecordIndexV2, config.validateRecordIndexV2)
-          && Objects.equals(recordIndexRowsPerTask, config.recordIndexRowsPerTask)
-          && Objects.equals(recordIndexReadParallelism, config.recordIndexReadParallelism)
+          && Objects.equals(validateRecordIndexLocations, config.validateRecordIndexLocations)
+          && Objects.equals(recordIndexLocationsRowsPerTask, config.recordIndexLocationsRowsPerTask)
+          && Objects.equals(recordIndexLocationsReadParallelism, config.recordIndexLocationsReadParallelism)
           && Objects.equals(ignoreFailed, config.ignoreFailed)
           && Objects.equals(sparkMaster, config.sparkMaster)
           && Objects.equals(sparkMemory, config.sparkMemory)
@@ -649,8 +652,8 @@ public class HoodieMetadataTableValidator implements Serializable {
           validateSecondaryIndex, validateRecordIndexCount, validateRecordIndexContent, numRecordIndexErrorSamples,
           viewStorageTypeForFSListing, viewStorageTypeForMetadata,
           minValidateIntervalSeconds, parallelism, recordIndexParallelism, ignoreFailed,
-          validateFsMdtDiff, validateDuplicateBaseFiles, validateRecordIndexV2, recordIndexRowsPerTask,
-          recordIndexReadParallelism,
+          validateFsMdtDiff, validateDuplicateBaseFiles, validateRecordIndexLocations, recordIndexLocationsRowsPerTask,
+          recordIndexLocationsReadParallelism,
           sparkMaster, sparkMemory, assumeDatePartitioning, logDetailMaxLength, propsFilePath, configs);
     }
   }
@@ -707,7 +710,7 @@ public class HoodieMetadataTableValidator implements Serializable {
       log.info("Delegating to HoodieMetadataTableValidatorV2 (three dimensions: the FS-MDT file "
           + "slice comparison, switched with --validate-fs-mdt-diff, and duplicate base file "
           + "detection, switched with --validate-duplicate-base-files, both on by default; and "
-          + "record level index validation, switched with --validate-record-index-v2, off by default)");
+          + "record level index validation, switched with --validate-record-index-locations, off by default)");
       // Hand over the resolved --props/--hoodie-conf overrides and the meta client whose active
       // timeline is already loaded: constructing v2 with (jsc, cfg) alone made it rebuild both, so
       // an injected meta client was ignored and the timeline was read twice. metaClientOpt may be

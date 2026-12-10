@@ -48,6 +48,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.utilities.HoodieMetadataTableValidator;
 import org.apache.hudi.utilities.HoodieMetadataTableValidatorV2;
+import org.apache.hudi.utilities.util.InconclusiveCause;
 import org.apache.hudi.utilities.util.MismatchReportWriter;
 import org.apache.hudi.utilities.util.ValidationMode;
 import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
@@ -60,6 +61,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -76,6 +78,7 @@ import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -396,8 +399,8 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     RliRun run = run(validator);
     assertTrue(compare(latestMetadataCompaction(), mdtCompactionBefore) > 0, "the metadata table must have compacted");
     assertTrue(attempts[0] >= 2, "the first attempt must be refused");
-    assertTrue(run.result.getOutcome() == Outcome.PASS || run.result.getOutcome() == Outcome.PINNING_SKIPPED,
-        run.result.toString());
+    assertTrue(run.result.getOutcome() == Outcome.PASS || (run.result.getOutcome() == Outcome.INCONCLUSIVE
+        && run.result.getInconclusive().get().getCause() == InconclusiveCause.RLI_PINNING_SKIPPED), run.result.toString());
     assertTrue(run.passed);
     assertEquals(0, run.result.getTally().findingCount());
   }
@@ -432,13 +435,12 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
   }
 
   private static void assertInconclusiveOnAMissingFile(RliRun run) {
-    run.assertOutcome(Outcome.INCONCLUSIVE);
+    String reason = run.assertInconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING);
     assertTrue(run.passed);
-    String reason = run.result.getReason().get();
     assertTrue(reason.contains("could not read"), reason);
     assertTrue(reason.contains("FileNotFoundException") || reason.contains("NoSuchFileException"), reason);
     assertTrue(reason.contains("the scan outlasted cleaner retention or a pinned file was removed"), reason);
-    assertTrue(run.logged(RecordIndexDimension.INCONCLUSIVE_MARKER));
+    assertTrue(run.logged(InconclusiveCause.RLI_PINNED_FILE_MISSING.marker()));
   }
 
   @ParameterizedTest
@@ -457,10 +459,10 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
       }
     });
     RliRun run = run(validator);
-    run.assertOutcome(Outcome.INCONCLUSIVE);
+    String reason = run.assertInconclusive(InconclusiveCause.RLI_REVERTED_DURING_SCAN);
     assertTrue(run.passed);
-    assertTrue(run.result.getReason().get().contains(latest), run.result.getReason().get());
-    assertTrue(run.logged(RecordIndexDimension.INCONCLUSIVE_MARKER));
+    assertTrue(reason.contains(latest), reason);
+    assertTrue(run.logged(InconclusiveCause.RLI_REVERTED_DURING_SCAN.marker()));
   }
 
   // ------------------------------------------------------------------ applicability and isolation
@@ -501,10 +503,61 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
       }
     };
     RliRun run = run(validator);
-    run.assertOutcome(Outcome.PINNING_SKIPPED);
+    String reason = run.assertInconclusive(InconclusiveCause.RLI_PINNING_SKIPPED);
     assertTrue(run.passed);
-    assertTrue(run.result.getReason().get().contains("every one of the 3 attempts"), run.result.getReason().get());
-    assertTrue(run.logged(RecordIndexDimension.PINNING_SKIPPED_MARKER));
+    assertTrue(reason.contains("every one of the 3 attempts"), reason);
+    assertTrue(run.logged(InconclusiveCause.RLI_PINNING_SKIPPED.marker()));
+    assertTrue(validator.getThrowables().isEmpty(), String.valueOf(validator.getThrowables()));
+  }
+
+  /**
+   * Exhaustive: a record index dimension that never pinned fails the run rather than reading as clean,
+   * and the handle tells that failure from a corruption one. With --ignore-failed it returns false.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void exhaustiveUnpinnableRecordIndexFails(boolean ignoreFailed) throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.EXHAUSTIVE, false);
+    config.ignoreFailed = ignoreFailed;
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc, config, new Properties()) {
+      @Override
+      protected PinResult pinMetadataSnapshot(SnapshotAttempt attempt) throws IOException {
+        return super.pinMetadataSnapshot(neverStable(attempt));
+      }
+    };
+    RliRun run = run(validator);
+    assertFalse(run.passed);
+    String reason = run.assertInconclusive(InconclusiveCause.RLI_PINNING_SKIPPED);
+    assertTrue(reason.contains("every one of the 3 attempts"), reason);
+    HoodieValidationException failure = run.result.getFailure().get();
+    assertTrue(failure.getMessage().startsWith(InconclusiveCause.RLI_PINNING_SKIPPED.messagePrefix()), failure.getMessage());
+    assertTrue(validator.getThrowables().contains(failure), String.valueOf(validator.getThrowables()));
+    if (ignoreFailed) {
+      assertNull(run.thrown, String.valueOf(run.thrown));
+    } else {
+      assertSame(failure, run.thrown);
+    }
+    assertFalse(run.logged(InconclusiveCause.RLI_PINNING_SKIPPED.marker()), "exhaustive raises instead of skipping");
+  }
+
+  /** Exhaustive: a record index scan that lost a pinned file fails the run rather than reading as clean. */
+  @Test
+  void exhaustiveDeletedPinnedFileFails() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.EXHAUSTIVE, false);
+    config.ignoreFailed = false;
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc, config, new Properties());
+    validator.setPhaseObserver(afterPin(tPrev -> deleteFromStorage(twoLatestBaseFilesInOnePartition().get(0).getStoragePath())));
+    RliRun run = run(validator);
+    assertFalse(run.passed);
+    assertTrue(run.thrown instanceof HoodieValidationException, String.valueOf(run.thrown));
+    String reason = run.assertInconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING);
+    assertTrue(reason.contains("could not read"), reason);
+    assertSame(run.result.getFailure().get(), run.thrown);
+    assertTrue(run.thrown.getMessage().startsWith(InconclusiveCause.RLI_PINNED_FILE_MISSING.messagePrefix()),
+        run.thrown.getMessage());
+    assertFalse(run.result.getReportDir().isPresent());
   }
 
   /** Exhaustive: a file-slice dimension that raises a real finding still lets the RLI dimension run. */
@@ -576,8 +629,8 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
   void smallRowsPerTaskStillCompletes(HoodieTableType type, boolean partitioned) throws Exception {
     createTable(type, partitioned);
     HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.FAIL_FAST, false);
-    config.recordIndexRowsPerTask = 10;
-    config.recordIndexReadParallelism = 2;
+    config.recordIndexLocationsRowsPerTask = 10;
+    config.recordIndexLocationsReadParallelism = 2;
     Properties props = new Properties();
     props.setProperty(HoodieMetadataConfig.MAX_READER_MEMORY_PROP.key(), String.valueOf(1024 * 1024));
     props.setProperty(HoodieCommonConfig.SPILLABLE_DISK_MAP_TYPE.key(), "BITCASK");

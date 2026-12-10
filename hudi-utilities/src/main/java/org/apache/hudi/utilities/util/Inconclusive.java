@@ -20,6 +20,8 @@ package org.apache.hudi.utilities.util;
 
 import org.apache.hudi.common.util.ValidationUtils;
 
+import java.io.Serializable;
+
 /**
  * Why one run reached no verdict: the cause, and the reading that established it.
  *
@@ -27,7 +29,9 @@ import org.apache.hudi.common.util.ValidationUtils;
  * the beacon, and the reason is the only thing that tells an operator which archive version moved
  * or how many tasks re-listed.
  */
-public final class Inconclusive {
+public final class Inconclusive implements Serializable {
+
+  private static final long serialVersionUID = 1L;
 
   private final InconclusiveCause cause;
   private final String reason;

@@ -39,7 +39,9 @@ import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.utilities.HoodieMetadataTableValidator;
 import org.apache.hudi.utilities.HoodieMetadataTableValidatorV2;
 import org.apache.hudi.utilities.util.DuplicateBaseFileDimension;
+import org.apache.hudi.utilities.util.InconclusiveCause;
 import org.apache.hudi.utilities.util.ValidationMode;
+import org.apache.hudi.utilities.util.ValidationRunReports;
 import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
 import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension.Outcome;
 
@@ -213,7 +215,7 @@ abstract class ValidatorV2RecordIndexTestBase extends ValidatorV2FunctionalTestB
 
   protected HoodieMetadataTableValidator.Config rliConfig(ValidationMode mode, boolean fileDimensions) {
     HoodieMetadataTableValidator.Config config = validatorConfig(mode, true, "", "", fileDimensions, fileDimensions);
-    config.validateRecordIndexV2 = true;
+    config.validateRecordIndexLocations = true;
     return config;
   }
 
@@ -257,7 +259,7 @@ abstract class ValidatorV2RecordIndexTestBase extends ValidatorV2FunctionalTestB
       }
     }, logged);
     return new RliRun(raised[0] == null && passed[0], raised[0], logged,
-        validator.getRecordIndexResult().orElse(null));
+        validator.getRunReports().flatMap(ValidationRunReports::getRecordIndexResult).orElse(null));
   }
 
   protected static final class RliRun {
@@ -276,6 +278,13 @@ abstract class ValidatorV2RecordIndexTestBase extends ValidatorV2FunctionalTestB
     void assertOutcome(Outcome expected) {
       assertNotNull(result, "the record index dimension did not conclude; thrown: " + thrown);
       assertEquals(expected, result.getOutcome(), result + "; thrown: " + thrown);
+    }
+
+    /** No verdict, for {@code cause}; the reason is returned for the caller's own checks. */
+    String assertInconclusive(InconclusiveCause cause) {
+      assertOutcome(Outcome.INCONCLUSIVE);
+      assertEquals(cause, result.getInconclusive().get().getCause(), result.toString());
+      return result.getInconclusive().get().getReason();
     }
 
     boolean logged(String marker) {

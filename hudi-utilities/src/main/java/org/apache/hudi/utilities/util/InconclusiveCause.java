@@ -58,7 +58,50 @@ public enum InconclusiveCause {
           + "timeline this run pins to, so the FS-MDT comparison reached no verdict and no findings "
           + "were written for it",
       Branch.MTV_RECOMPUTE_EXHAUSTIVE_FAILED,
-      Branch.MTV_RECOMPUTE_FAIL_FAST_SKIPPED);
+      Branch.MTV_RECOMPUTE_FAIL_FAST_SKIPPED),
+
+  /** The active timeline moved under every attempt to pin the record index snapshot. */
+  RLI_PINNING_SKIPPED(
+      "MDT_VALIDATOR_RLI_PINNING_SKIPPED",
+      "Could not pin the record index snapshot to a stable timeline for ",
+      RecordIndexTail.TAIL,
+      Branch.MTV_RLI_PINNING_EXHAUSTIVE_FAILED,
+      Branch.MTV_RLI_PINNING_FAIL_FAST_SKIPPED),
+
+  /**
+   * The record index snapshot pinned but cannot be read at it: no file group, file groups of both
+   * layouts, or no metadata table instant valid at the pinned data timeline.
+   */
+  RLI_PIN_UNUSABLE(
+      "MDT_VALIDATOR_RLI_PIN_UNUSABLE_SKIPPED",
+      "The pinned record index snapshot cannot be read for ",
+      RecordIndexTail.TAIL,
+      Branch.MTV_RLI_PIN_UNUSABLE_EXHAUSTIVE_FAILED,
+      Branch.MTV_RLI_PIN_UNUSABLE_FAIL_FAST_SKIPPED),
+
+  /**
+   * A file the pin listed was gone when the record index scan read it: the scan outlasted cleaner
+   * retention, or storage lost a file the metadata table still lists.
+   */
+  RLI_PINNED_FILE_MISSING(
+      "MDT_VALIDATOR_RLI_FILE_MISSING_SKIPPED",
+      "A pinned file was missing while validating the record index of ",
+      RecordIndexTail.TAIL,
+      Branch.MTV_RLI_FILE_MISSING_EXHAUSTIVE_FAILED,
+      Branch.MTV_RLI_FILE_MISSING_FAIL_FAST_SKIPPED),
+
+  /** A rollback or restore started during the record index scan and may have reverted what it read. */
+  RLI_REVERTED_DURING_SCAN(
+      "MDT_VALIDATOR_RLI_REVERT_SKIPPED",
+      "A rollback or restore ran while validating the record index of ",
+      RecordIndexTail.TAIL,
+      Branch.MTV_RLI_REVERT_EXHAUSTIVE_FAILED,
+      Branch.MTV_RLI_REVERT_FAIL_FAST_SKIPPED);
+
+  private static final class RecordIndexTail {
+    private static final String TAIL = ". The record index dimension therefore reached no verdict and no "
+        + "findings were written for it";
+  }
 
   private final String marker;
   private final String messagePrefix;

@@ -51,6 +51,7 @@ import org.apache.hudi.utilities.util.ValidationMode;
 import org.apache.hudi.utilities.util.Verdict;
 
 import com.beust.jcommander.JCommander;
+import com.beust.jcommander.Parameter;
 import org.apache.spark.SparkException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -58,9 +59,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -226,7 +229,7 @@ public class TestHoodieMetadataTableValidatorV2Classification {
     config.basePath = "file:/tmp/validates-nothing";
     config.validateFsMdtDiff = false;
     config.validateDuplicateBaseFiles = false;
-    config.validateRecordIndexV2 = false;
+    config.validateRecordIndexLocations = false;
     HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(
         null, config, new Properties(), Option.of(mock(HoodieTableMetaClient.class)));
 
@@ -236,7 +239,7 @@ public class TestHoodieMetadataTableValidatorV2Classification {
     assertTrue(thrown.getMessage().contains("--validate-fs-mdt-diff"), thrown.getMessage());
     assertTrue(thrown.getMessage().contains("--validate-duplicate-base-files"),
         thrown.getMessage());
-    assertTrue(thrown.getMessage().contains("--validate-record-index-v2"), thrown.getMessage());
+    assertTrue(thrown.getMessage().contains("--validate-record-index-locations"), thrown.getMessage());
   }
 
   /** Record index validation alone is a complete run, whatever the two file-slice switches say. */
@@ -248,58 +251,92 @@ public class TestHoodieMetadataTableValidatorV2Classification {
       config.basePath = "file:/tmp/rli-only";
       config.validateFsMdtDiff = switches[0];
       config.validateDuplicateBaseFiles = switches[1];
-      config.validateRecordIndexV2 = true;
+      config.validateRecordIndexLocations = true;
       new HoodieMetadataTableValidatorV2(
           null, config, new Properties(), Option.of(mock(HoodieTableMetaClient.class)))
           .validateConfig();
     }
   }
 
-  /** Sizing knobs that would divide by zero or schedule no task are refused before anything is read. */
+  /**
+   * Sizing knobs that would divide by zero or schedule no task, and a negative sample count, are
+   * refused before anything is read.
+   */
   @Test
-  void nonPositiveRecordIndexSizingIsRejected() {
-    for (int knob = 0; knob < 2; knob++) {
+  void invalidRecordIndexSizingIsRejected() {
+    String[] flags = {"--record-index-locations-rows-per-task", "--record-index-locations-read-parallelism",
+        "--num-record-index-error-samples"};
+    for (int knob = 0; knob < flags.length; knob++) {
       HoodieMetadataTableValidator.Config config = new HoodieMetadataTableValidator.Config();
       config.basePath = "file:/tmp/rli-sizing";
-      config.validateRecordIndexV2 = true;
+      config.validateRecordIndexLocations = true;
       if (knob == 0) {
-        config.recordIndexRowsPerTask = 0;
+        config.recordIndexLocationsRowsPerTask = 0;
+      } else if (knob == 1) {
+        config.recordIndexLocationsReadParallelism = -1;
       } else {
-        config.recordIndexReadParallelism = -1;
+        config.numRecordIndexErrorSamples = -1;
       }
       HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(
           null, config, new Properties(), Option.of(mock(HoodieTableMetaClient.class)));
       IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, validator::validateConfig);
-      assertTrue(thrown.getMessage().contains(knob == 0 ? "--record-index-rows-per-task"
-          : "--record-index-read-parallelism"), thrown.getMessage());
+      assertTrue(thrown.getMessage().contains(flags[knob]), thrown.getMessage());
     }
+    HoodieMetadataTableValidator.Config zeroSamples = new HoodieMetadataTableValidator.Config();
+    zeroSamples.basePath = "file:/tmp/rli-sizing";
+    zeroSamples.validateRecordIndexLocations = true;
+    zeroSamples.numRecordIndexErrorSamples = 0;
+    new HoodieMetadataTableValidatorV2(null, zeroSamples, new Properties(), Option.of(mock(HoodieTableMetaClient.class)))
+        .validateConfig();
     HoodieMetadataTableValidator.Config off = new HoodieMetadataTableValidator.Config();
     off.basePath = "file:/tmp/rli-sizing";
-    off.recordIndexRowsPerTask = 0;
+    off.recordIndexLocationsRowsPerTask = 0;
     new HoodieMetadataTableValidatorV2(null, off, new Properties(), Option.of(mock(HoodieTableMetaClient.class)))
         .validateConfig();
+  }
+
+  /** Each record index flag's help names the validator that reads it, so v1 and v2 knobs are not mixed up. */
+  @Test
+  void recordIndexFlagHelpNamesItsValidator() {
+    Map<String, String> help = new HashMap<>();
+    for (Field field : HoodieMetadataTableValidator.Config.class.getFields()) {
+      Parameter parameter = field.getAnnotation(Parameter.class);
+      if (parameter != null) {
+        Arrays.stream(parameter.names()).forEach(name -> help.put(name, parameter.description()));
+      }
+    }
+    for (String v2 : new String[] {"--validate-record-index-locations", "--record-index-locations-rows-per-task",
+        "--record-index-locations-read-parallelism"}) {
+      assertTrue(help.get(v2).startsWith("v2 validator only."), v2 + ": " + help.get(v2));
+    }
+    for (String v1 : new String[] {"--validate-record-index-count", "--validate-record-index-content",
+        "--record-index-parallelism"}) {
+      assertTrue(help.get(v1).startsWith("v1 validator only."), v1 + ": " + help.get(v1));
+    }
+    assertTrue(help.get("--num-record-index-error-samples").startsWith("Read by both validators."),
+        help.get("--num-record-index-error-samples"));
   }
 
   @Test
   void recordIndexV2DefaultsAndParsing() {
     HoodieMetadataTableValidator.Config defaults = new HoodieMetadataTableValidator.Config();
-    assertFalse(defaults.validateRecordIndexV2);
-    assertEquals(2_000_000L, defaults.recordIndexRowsPerTask);
-    assertEquals(200, defaults.recordIndexReadParallelism);
+    assertFalse(defaults.validateRecordIndexLocations);
+    assertEquals(2_000_000L, defaults.recordIndexLocationsRowsPerTask);
+    assertEquals(200, defaults.recordIndexLocationsReadParallelism);
 
     HoodieMetadataTableValidator.Config parsed = new HoodieMetadataTableValidator.Config();
     JCommander.newBuilder().addObject(parsed).build().parse("--base-path", "file:/tmp/t",
-        "--validate-record-index-v2", "true", "--record-index-rows-per-task", "10",
-        "--record-index-read-parallelism", "7");
-    assertTrue(parsed.validateRecordIndexV2);
-    assertEquals(10L, parsed.recordIndexRowsPerTask);
-    assertEquals(7, parsed.recordIndexReadParallelism);
-    assertTrue(parsed.toString().contains("--validate-record-index-v2 true"), parsed.toString());
+        "--validate-record-index-locations", "true", "--record-index-locations-rows-per-task", "10",
+        "--record-index-locations-read-parallelism", "7");
+    assertTrue(parsed.validateRecordIndexLocations);
+    assertEquals(10L, parsed.recordIndexLocationsRowsPerTask);
+    assertEquals(7, parsed.recordIndexLocationsReadParallelism);
+    assertTrue(parsed.toString().contains("--validate-record-index-locations true"), parsed.toString());
     HoodieMetadataTableValidator.Config sameButOff = new HoodieMetadataTableValidator.Config();
     JCommander.newBuilder().addObject(sameButOff).build().parse("--base-path", "file:/tmp/t",
-        "--record-index-rows-per-task", "10", "--record-index-read-parallelism", "7");
+        "--record-index-locations-rows-per-task", "10", "--record-index-locations-read-parallelism", "7");
     assertNotEquals(sameButOff, parsed);
-    sameButOff.validateRecordIndexV2 = true;
+    sameButOff.validateRecordIndexLocations = true;
     assertEquals(sameButOff, parsed);
     assertEquals(sameButOff.hashCode(), parsed.hashCode());
   }

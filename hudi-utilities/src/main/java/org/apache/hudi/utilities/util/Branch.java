@@ -209,6 +209,22 @@ public enum Branch {
   MTV_RECOMPUTE_FAIL_FAST_SKIPPED,
   /** An exhaustive run that phase 1 recomputed after its barrier: refused. */
   MTV_RECOMPUTE_EXHAUSTIVE_FAILED,
+  /** The record index snapshot unpinnable, fail-fast: the record index dimension passes unvalidated. */
+  MTV_RLI_PINNING_FAIL_FAST_SKIPPED,
+  /** The same, in exhaustive mode, which raises. */
+  MTV_RLI_PINNING_EXHAUSTIVE_FAILED,
+  /** The pinned record index snapshot cannot be read, fail-fast: passes unvalidated. */
+  MTV_RLI_PIN_UNUSABLE_FAIL_FAST_SKIPPED,
+  /** The same, in exhaustive mode, which raises. */
+  MTV_RLI_PIN_UNUSABLE_EXHAUSTIVE_FAILED,
+  /** A pinned file vanished during the record index scan, fail-fast: passes unvalidated. */
+  MTV_RLI_FILE_MISSING_FAIL_FAST_SKIPPED,
+  /** The same, in exhaustive mode, which raises. */
+  MTV_RLI_FILE_MISSING_EXHAUSTIVE_FAILED,
+  /** A rollback or restore reverted a pinned instant during the record index scan, fail-fast: passes unvalidated. */
+  MTV_RLI_REVERT_FAIL_FAST_SKIPPED,
+  /** The same, in exhaustive mode, which raises. */
+  MTV_RLI_REVERT_EXHAUSTIVE_FAILED,
 
   // ------------------------------------------------------- InstantMembershipResolver (m())
 
