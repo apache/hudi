@@ -48,7 +48,9 @@ import org.apache.hudi.utilities.util.MismatchRecord;
 import org.apache.hudi.utilities.util.PendingServiceState;
 import org.apache.hudi.utilities.util.ServiceActivityDelta;
 import org.apache.hudi.utilities.util.ValidationMode;
+import org.apache.hudi.utilities.util.ValidationRunReports;
 import org.apache.hudi.utilities.util.Verdict;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
 
 import com.beust.jcommander.JCommander;
 import com.beust.jcommander.Parameter;
@@ -293,6 +295,28 @@ public class TestHoodieMetadataTableValidatorV2Classification {
     off.recordIndexLocationsRowsPerTask = 0;
     new HoodieMetadataTableValidatorV2(null, off, new Properties(), Option.of(mock(HoodieTableMetaClient.class)))
         .validateConfig();
+  }
+
+  /**
+   * A handle carrying only the record index outcome is not usable: a consumer asking only
+   * {@code isUsable()} must not read its empty file-slice slots as a clean table.
+   */
+  @Test
+  void recordIndexOnlyHandleIsNotUsable() {
+    RecordIndexDimension.Result rli = RecordIndexDimension.Result.notApplicable("file:/tmp/t", "no index");
+    ValidationRunReports rliOnly = ValidationRunReports.recordIndexOnly("run-1", rli);
+    assertFalse(rliOnly.isUsable(), rliOnly.toString());
+    assertFalse(rliOnly.isFileSliceAssessed(), rliOnly.toString());
+    assertFalse(rliOnly.isFsMdtDiffAssessed(), rliOnly.toString());
+    assertFalse(rliOnly.wasSkipped(), rliOnly.toString());
+    assertSame(rli, rliOnly.getRecordIndexResult().get());
+
+    ValidationRunReports clean = ValidationRunReports.of("run-1", Option.empty(), Option.empty(), Option.empty());
+    assertTrue(clean.isFileSliceAssessed());
+    assertTrue(clean.withRecordIndexResult(rli).isUsable(), "attaching the record index outcome keeps a usable handle usable");
+    assertTrue(ValidationRunReports.withoutFsMdtDiff("run-1", Option.empty(), Option.empty()).isFileSliceAssessed());
+    assertFalse(ValidationRunReports.skipped("run-1").withRecordIndexResult(rli).isUsable());
+    assertFalse(ValidationRunReports.refused("run-1").withRecordIndexResult(rli).isFileSliceAssessed());
   }
 
   /** Each record index flag's help names the validator that reads it, so v1 and v2 knobs are not mixed up. */
