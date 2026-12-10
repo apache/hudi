@@ -94,12 +94,21 @@ public final class ValidationFailures {
     }
     Option<String> infraReason = matchInfraFailure(e);
     if (infraReason.isPresent()) {
-      return new HoodieException(
-          INFRA_FAILURE_MARKER + " reason=" + infraReason.get()
-              + " - the cluster running this validation went away; the metadata table was not found"
-              + " to be inconsistent", e);
+      return infrastructureFailure(infraReason.get(), e);
     }
     return e instanceof RuntimeException ? (RuntimeException) e : new HoodieException(e);
+  }
+
+  /**
+   * The infrastructure failure for {@code e}, whatever its cause chain holds. For a caller that has
+   * already taken every validation finding out of {@code e}'s path.
+   *
+   * @param infraReason the signature {@link #matchInfraFailure} matched
+   */
+  public static HoodieException infrastructureFailure(String infraReason, Exception e) {
+    return new HoodieException(INFRA_FAILURE_MARKER + " reason=" + infraReason
+        + " - the cluster running this validation went away; the metadata table was not found"
+        + " to be inconsistent", e);
   }
 
   /**

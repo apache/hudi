@@ -48,6 +48,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieLockConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.StoragePath;
@@ -862,6 +863,57 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     assertEquals(live.size(), run.result.getTally().count(RecordIndexVerdict.MATCH));
     assertTrue(validator.getThrowables().stream().anyMatch(t -> t.getMessage().contains("Could not pin the metadata snapshot")),
         String.valueOf(validator.getThrowables()));
+  }
+
+  /**
+   * A finding a file-slice dimension raises from inside a Spark job, behind a teardown, is still a
+   * finding: --ignore-failed collects it and the record index dimension still runs.
+   */
+  @Test
+  void ignoredFindingRaisedFromASparkJobIsCollected() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    HoodieValidationException divergence = new HoodieValidationException("simulated divergence");
+    int[] pins = {0};
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc,
+        rliConfig(ValidationMode.FAIL_FAST, true), new Properties()) {
+      @Override
+      protected PinResult pinMetadataSnapshot(SnapshotAttempt attempt) throws IOException {
+        if (pins[0]++ == 0) {
+          throw new HoodieException("Job aborted due to stage failure: ExecutorLostFailure (executor 2 exited)",
+              divergence);
+        }
+        return super.pinMetadataSnapshot(attempt);
+      }
+    };
+    RliRun run = run(validator);
+    assertNull(run.thrown);
+    assertFalse(run.passed);
+    assertEquals(Collections.singletonList(divergence), validator.getThrowables());
+    assertTrue(validator.hasValidationFailure());
+    run.assertOutcome(Outcome.PASS);
+  }
+
+  /** The record index dimension reports findings in its result, so a validation exception it throws is an error. */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void recordIndexThrowingAValidationExceptionIsAnError(boolean ignoreFailed) throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.FAIL_FAST, false);
+    config.ignoreFailed = ignoreFailed;
+    HoodieValidationException thrownByTheDimension = new HoodieValidationException("simulated internal check");
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc, config, new Properties()) {
+      @Override
+      protected PinResult pinMetadataSnapshot(SnapshotAttempt attempt) {
+        throw thrownByTheDimension;
+      }
+    };
+    RliRun run = run(validator);
+    assertTrue(run.thrown instanceof HoodieException && !(run.thrown instanceof HoodieValidationException),
+        String.valueOf(run.thrown));
+    assertSame(thrownByTheDimension, run.thrown.getCause().getCause(), String.valueOf(run.thrown));
+    assertTrue(validator.getThrowables().isEmpty(), String.valueOf(validator.getThrowables()));
+    assertFalse(validator.hasValidationFailure());
+    assertFalse(run.logged("Metadata table validation (v2) failed"));
   }
 
   @Test

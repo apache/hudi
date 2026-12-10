@@ -275,7 +275,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     try {
       return validate();
     } catch (HoodieValidationException ve) {
-      // Only what decideVerdict chose to raise reaches here.
+      // Only decideVerdict's raises reach here: validate() turns every other one into a conclusion or an error.
       LOG.error("Metadata table validation (v2) failed for table: {}", cfg.basePath, ve);
       throw ve;
     } catch (Exception e) {
@@ -287,7 +287,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
                 + "finished. The metadata table was NOT found to be inconsistent; this is not a data "
                 + "correctness issue and the next scheduled run will validate the table again.",
             INFRA_FAILURE_MARKER, cfg.basePath, infraReason.get(), e);
-        throw classifyFailure(e);
+        throw ValidationFailures.infrastructureFailure(infraReason.get(), e);
       }
       throw new HoodieException("Unable to run metadata table validation (v2) in " + cfg.basePath, e);
     }
@@ -300,7 +300,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
    */
   private boolean validate() throws Exception {
     FileDimensionsConclusion files = cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles
-        ? validateFileDimensions() : FileDimensionsConclusion.passed(true);
+        ? concludeFileDimensions() : FileDimensionsConclusion.passed(true);
     boolean recordIndexRuns = cfg.validateRecordIndexLocations
         && (!stopsTheRun(files) || parseValidationMode(cfg.validationMode) == ValidationMode.EXHAUSTIVE);
     return decideVerdict(files, recordIndexRuns ? Option.of(concludeRecordIndexDimension()) : Option.empty());
@@ -354,6 +354,22 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     }
   }
 
+  /**
+   * The file-slice dimensions' conclusion. A finding a dimension raised, possibly from inside a Spark
+   * job, becomes a failure here so {@link #decideVerdict} applies {@code --ignore-failed} to it.
+   */
+  private FileDimensionsConclusion concludeFileDimensions() throws Exception {
+    try {
+      return validateFileDimensions();
+    } catch (Exception e) {
+      RuntimeException classified = classifyFailure(e);
+      if (classified instanceof HoodieValidationException) {
+        return FileDimensionsConclusion.failed((HoodieValidationException) classified);
+      }
+      throw e;
+    }
+  }
+
   /** Whether the file-slice dimensions' conclusion ends the run with a raise. */
   private boolean stopsTheRun(FileDimensionsConclusion files) {
     return !files.failures.isEmpty() && !cfg.ignoreFailed;
@@ -376,7 +392,11 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     rliError.ifPresent(suppressed::add);
     boolean filesPassed = decideFileDimensions(files, suppressed);
     if (rliError.isPresent()) {
-      throw rliError.get();
+      // The dimension reports findings in its result, so whatever it threw is an error, even a validation exception.
+      throw rliError.get() instanceof HoodieValidationException
+          ? new HoodieException("Record index validation (v2) of " + cfg.basePath + " threw instead of concluding",
+              rliError.get())
+          : rliError.get();
     }
     if (rliFailure.isPresent()) {
       if (!cfg.ignoreFailed) {
