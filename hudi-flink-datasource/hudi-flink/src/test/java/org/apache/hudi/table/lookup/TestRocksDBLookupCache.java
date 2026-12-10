@@ -18,6 +18,8 @@
 
 package org.apache.hudi.table.lookup;
 
+import org.apache.hudi.common.util.collection.RocksDBDAO;
+
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.table.data.GenericRowData;
@@ -33,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedConstruction;
 
 import java.io.File;
 import java.io.IOException;
@@ -44,6 +47,10 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 /**
  * Tests for {@link RocksDBLookupCache}.
@@ -148,6 +155,38 @@ class TestRocksDBLookupCache {
         assertNull(cache.getRows(missing));
         cache.clear();
       }
+    }
+  }
+
+  @Test
+  void testDuplicateOrderAfterSerializingLongerKey() throws Exception {
+    RowType keyType = RowType.of(new VarCharType(VarCharType.MAX_LENGTH));
+    RowType rowType = RowType.of(new IntType());
+    RowData longKey = key("z".repeat(128));
+    RowData shortKey = key("x");
+    try (RocksDBLookupCache cache = new RocksDBLookupCache(
+        InternalSerializers.create(keyType), InternalSerializers.create(rowType), tempFile.getAbsolutePath())) {
+      for (int i = 0; i <= 10; i++) {
+        cache.addRow(i == 1 || i == 10 ? shortKey : longKey, GenericRowData.of(i));
+      }
+      assertEquals(Arrays.asList(1, 10),
+          cache.getRows(shortKey).stream().map(row -> row.getInt(0)).collect(Collectors.toList()));
+    }
+  }
+
+  @Test
+  void testWideKeysTriggerBatchFlush() throws Exception {
+    RowType keyType = RowType.of(new VarBinaryType(VarBinaryType.MAX_LENGTH));
+    RowType rowType = RowType.of(new IntType());
+    RowData wideKey = GenericRowData.of(new byte[512 * 1024]);
+    try (MockedConstruction<RocksDBDAO> daos = mockConstruction(RocksDBDAO.class);
+         RocksDBLookupCache cache = new RocksDBLookupCache(
+             InternalSerializers.create(keyType), InternalSerializers.create(rowType), tempFile.getAbsolutePath())) {
+      RocksDBDAO dao = daos.constructed().get(0);
+      cache.addRow(wideKey, GenericRowData.of(1));
+      verify(dao, never()).writeBatch(any());
+      cache.addRow(wideKey, GenericRowData.of(2));
+      verify(dao).writeBatch(any());
     }
   }
 

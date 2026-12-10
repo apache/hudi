@@ -80,7 +80,11 @@ public class RocksDBLookupCache implements LookupCache {
   @Override
   public void addRow(RowData key, RowData row) throws IOException {
     serializeKeyPrefix(key);
-    keyOutputBuffer.writeBytes(Long.toString(rowCounter++));
+    String counter = Long.toString(rowCounter++);
+    // Flink's writeBytes(String) can advance past the digits and expose stale buffer contents.
+    for (int i = 0; i < counter.length(); i++) {
+      keyOutputBuffer.writeByte(counter.charAt(i));
+    }
     writeBuffer.add(rocksDBDAO, keyOutputBuffer.getCopyOfBuffer(), serializeRow(row));
   }
 
