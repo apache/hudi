@@ -17,7 +17,7 @@
 
 package org.apache.hudi
 
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, BitwiseOr, Cast, DateAdd, DateDiff, DateFormatClass, DateSub, Divide, Exp, Expression, FromUnixTime, FromUTCTimestamp, GetTimestamp, Literal, Log, Lower, Multiply, ParseToDate, ParseToTimestamp, Rand, ShiftLeft, Sqrt, ToUnixTimestamp, ToUTCTimestamp, UnixTimestamp, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, BitwiseOr, Cast, DateAdd, DateDiff, DateFormatClass, DateSub, DayOfMonth, Divide, Exp, Expression, FromUnixTime, FromUTCTimestamp, GetTimestamp, Length, Literal, Log, Lower, Multiply, ParseToDate, ParseToTimestamp, Rand, ShiftLeft, ShiftRight, Sqrt, Subtract, ToUnixTimestamp, ToUTCTimestamp, TruncDate, UnaryMinus, UnixTimestamp, Upper}
 import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, TermRange}
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, TimestampType}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
@@ -73,8 +73,15 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
     assertEquals(Some(dblAttr), matched(Multiply(dblAttr, Literal(2.0d))))
     assertEquals(Some(dblAttr), matched(Multiply(Literal(2.0d), dblAttr)))
     assertEquals(Some(intAttr), matched(Divide(intAttr, Literal(2))))
-    assertEquals(Some(intAttr), matched(BitwiseOr(intAttr, Literal(1))))
-    assertEquals(Some(intAttr), matched(BitwiseOr(Literal(1), intAttr)))
+    assertEquals(Some(longAttr), matched(ShiftRight(longAttr, Literal(2))))
+  }
+
+  @Test
+  def testBitwiseOrDoesNotPreserveOrdering(): Unit = {
+    // 1 < 2, but 1 | 2 = 3 > 2 | 2 = 2, whichever side the constant is on.
+    assertEquals(None, matched(BitwiseOr(intAttr, Literal(2))))
+    assertEquals(None, matched(BitwiseOr(Literal(2), intAttr)))
+    assertEquals(None, matched(BitwiseOr(intAttr, intAttr)))
   }
 
   @Test
@@ -106,6 +113,14 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
     assertEquals(Some(false), guarded(Add(fltAttr, Literal(1.0f)), fltAttr))
     assertEquals(Some(false), guarded(Multiply(Literal(2.0f), fltAttr), fltAttr))
     assertEquals(Some(false), guarded(Add(Cast(longAttr, DoubleType), Literal(1.0d)), longAttr))
+    // A date adds or subtracts its int number of days, which wraps around in either mode, so the range
+    // is guarded too, with int limits for a smallint number of days as well.
+    assertEquals(Some(true), guarded(DateAdd(dateAttr, Literal(1)), dateAttr))
+    assertEquals(Some(true), guarded(DateAdd(dateAttr, Literal(1.toShort)), dateAttr))
+    assertEquals(Some(true), guarded(DateSub(dateAttr, Literal(Int.MinValue)), dateAttr))
+    assertEquals(Some(true), guarded(DateDiff(dateAttr, Literal(java.sql.Date.valueOf("2022-03-07"))), dateAttr))
+    // An unresolved number of days outside an int has no limits within it.
+    assertEquals(None, guarded(DateAdd(dateAttr, Literal(Long.MaxValue)), dateAttr))
   }
 
   @Test
@@ -164,6 +179,37 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
     assertEquals(Some(dateAttr), matched(DateSub(dateAttr, Literal(1))))
     // DateDiff(end, start) = end - start preserves the ordering of its end date.
     assertEquals(Some(dateAttr), matched(DateDiff(dateAttr, Literal(java.sql.Date.valueOf("2022-03-07")))))
+  }
+
+  @Test
+  def testDateArithmeticAndShiftRightRequireConstantOtherOperand(): Unit = {
+    // date_add(d, dayofmonth(d)) maps 2024-01-31 to 2024-03-02, past the 2024-02-02 of the later
+    // 2024-02-01, so an operand referencing the column must not match.
+    assertEquals(None, matched(DateAdd(dateAttr, DayOfMonth(dateAttr))))
+    assertEquals(None, matched(DateSub(dateAttr, UnaryMinus(DayOfMonth(dateAttr)))))
+    assertEquals(None, matched(DateDiff(dateAttr, TruncDate(dateAttr, Literal("MM")))))
+    // A bigint shifts by the low 6 bits of the amount: shiftright(64, 64) = 64 > shiftright(65, 65) = 32.
+    assertEquals(None, matched(ShiftRight(longAttr, longAttr)))
+    // Data skipping re-evaluates the operand against the min/max bounds, so it must be a constant.
+    assertEquals(None, matched(DateAdd(dateAttr, Cast(Rand(Literal(0L)), IntegerType))))
+    assertEquals(None, matched(ShiftRight(longAttr, Cast(Rand(Literal(0L)), IntegerType))))
+    // A foldable operand is accepted, as the optimizer would fold it into a literal.
+    assertEquals(Some(dateAttr), matched(DateAdd(dateAttr, Add(Literal(1), Literal(2)))))
+    assertEquals(Some(dateAttr), matched(DateSub(dateAttr, Add(Literal(1), Literal(2)))))
+    assertEquals(Some(longAttr), matched(ShiftRight(longAttr, Add(Literal(1), Literal(2)))))
+  }
+
+  @Test
+  def testLeftRequiresConstantLength(): Unit = {
+    def left(str: Expression, len: Expression): Expression = new org.apache.spark.sql.catalyst.expressions.Left(str, len)
+    // left(s, length(s) - 1) maps 'ab' to 'a', but the larger 'b' to '', so a length referencing the
+    // column must not match.
+    assertEquals(None, matched(left(strAttr, Subtract(Length(strAttr), Literal(1)))))
+    // Data skipping re-evaluates the length against the min/max bounds, so it must be a constant.
+    assertEquals(None, matched(left(strAttr, Cast(Rand(Literal(0L)), IntegerType))))
+    // A foldable length is accepted, as the optimizer would fold it into a literal.
+    assertEquals(Some(strAttr), matched(left(strAttr, Literal(2))))
+    assertEquals(Some(strAttr), matched(left(strAttr, Add(Literal(1), Literal(1)))))
   }
 
   @Test
@@ -247,6 +293,8 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
       assertEquals(Some(tsAttr), matched(DateFormatClass(tsAttr, Literal(pattern), newYork)), pattern)
       assertEquals(Some(longAttr), matched(FromUnixTime(longAttr, Literal(pattern), newYork)), pattern)
     }
+    // In America/St_Johns the local date has run backwards, so a date-only pattern is guarded per file there.
+    assertEquals(Some(tsAttr), matched(DateFormatClass(tsAttr, Literal("yyyy-MM-dd"), Some("America/St_Johns"))))
     // PST resolves to America/Los_Angeles; Kolkata has no DST but historical offset changes.
     assertEquals(None, matched(DateFormatClass(tsAttr, Literal("yyyy-MM-dd HH:mm"), Some("PST"))))
     assertEquals(None, matched(DateFormatClass(tsAttr, Literal("yyyy-MM-dd HH:mm"), Some("Asia/Kolkata"))))
@@ -255,6 +303,7 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
     assertEquals(None, matched(DateFormatClass(tsAttr, Literal(null, StringType), newYork)))
     assertEquals(None, matched(DateFormatClass(tsAttr, Literal("yyyy-MM-dd HH:mm"), Some("Not/AZone"))))
     assertEquals(None, matched(DateFormatClass(tsAttr, Literal("yyyy-MM-dd HH:mm"), None)))
+    assertEquals(None, matched(FromUnixTime(longAttr, Literal("yyyy-MM-dd"), None)))
   }
 
   @Test
@@ -342,9 +391,13 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
     assertEquals(None, matched(Cast(dateAttr, StringType)))
     assertEquals(None, matched(Cast(dateAttr, IntegerType)))
     assertEquals(None, matched(Cast(boolAttr, DecimalType(1, 1))))
-    // A date maps to the start of its day, and truncating a timestamp to its date is non-decreasing.
+    // A date maps to the start of its day.
     assertEquals(Some(dateAttr), matched(Cast(dateAttr, TimestampType)))
-    assertEquals(Some(tsAttr), matched(Cast(tsAttr, DateType)))
+    // A timestamp's local date runs backwards where the clocks fell back across midnight, so it is
+    // ranged with a per-file guard there (America/St_Johns), and not at all without a time zone.
+    assertEquals(Some(false), guarded(Cast(tsAttr, DateType, Some("UTC")), tsAttr))
+    assertEquals(Some(true), guarded(Cast(tsAttr, DateType, Some("America/St_Johns")), tsAttr))
+    assertEquals(None, matched(Cast(tsAttr, DateType)))
     // The default string and binary both compare by bytes.
     assertEquals(Some(binAttr), matched(Cast(binAttr, StringType)))
     // Boolean to bigint keeps false < true as 0 < 1, and an identity cast is always allowed.

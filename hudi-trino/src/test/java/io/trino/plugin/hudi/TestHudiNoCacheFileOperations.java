@@ -33,11 +33,14 @@ import java.util.Map;
 import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.getFileLocation;
 import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.isTrinoSchemaOrPermissions;
 import static io.trino.plugin.hudi.testing.ResourceHudiTablesInitializer.TestingTable.HUDI_MULTI_FG_PT_V8_MOR;
+import static io.trino.plugin.hudi.testing.ResourceHudiTablesInitializer.TestingTable.HUDI_TIMESTAMP_KEYGEN_PT_EPOCH_TO_YYYY_MM_DD_HH_V8_MOR;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.DATA;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.INDEX_DEFINITION;
+import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.LOG;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.METADATA_TABLE;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.METADATA_TABLE_PROPERTIES;
 import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.TABLE_PROPERTIES;
+import static io.trino.plugin.hudi.util.FileOperationUtils.FileType.TIMELINE;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 import static java.util.stream.Collectors.toCollection;
 
@@ -80,6 +83,8 @@ public class TestHudiNoCacheFileOperations
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 2)
                         .add(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES))
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 2)
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", LOG))
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", TIMELINE))
                         .build());
 
         assertFileSystemAccesses(
@@ -89,6 +94,8 @@ public class TestHudiNoCacheFileOperations
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 2)
                         .add(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES))
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 2)
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", LOG))
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", TIMELINE))
                         .build());
     }
 
@@ -100,20 +107,44 @@ public class TestHudiNoCacheFileOperations
                 "INNER JOIN " + HUDI_MULTI_FG_PT_V8_MOR + " t2 ON t1.id = t2.id " +
                 "WHERE t2.price <= 102";
 
+        // Both sides read all 4 base files: the stats of DOUBLE columns are not trusted below table version 10
         assertFileSystemAccesses(query,
                 ImmutableMultiset.<FileOperationUtils.FileOperation>builder()
-                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 6)
+                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 8)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 4)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES), 2)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 4)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", LOG), 2)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TIMELINE), 2)
                         .build());
 
         assertFileSystemAccesses(query,
                 ImmutableMultiset.<FileOperationUtils.FileOperation>builder()
-                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 6)
+                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 8)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 4)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES), 2)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 4)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", LOG), 2)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TIMELINE), 2)
+                        .build());
+    }
+
+    @Test
+    public void testRealtimeMergeSplitsReuseHandleSchema()
+    {
+        // Several of its file slices have log files and take the merge path. Workers merge with the schema the handle
+        // carries (tableSchemaStr) instead of resolving it per split, so timeline and log reads do not grow with the
+        // split count: resolving per split read the timeline 5 times and log files 20 times here
+        @Language("SQL") String query = "SELECT * FROM " + HUDI_TIMESTAMP_KEYGEN_PT_EPOCH_TO_YYYY_MM_DD_HH_V8_MOR.getRtTableName();
+        assertFileSystemAccesses(
+                query,
+                ImmutableMultiset.<FileOperationUtils.FileOperation>builder()
+                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 5)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 7)
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES))
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 7)
+                        .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", LOG), 16)
+                        .add(new FileOperationUtils.FileOperation("InputFile.newStream", TIMELINE))
                         .build());
     }
 

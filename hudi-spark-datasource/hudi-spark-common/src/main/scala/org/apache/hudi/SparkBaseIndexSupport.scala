@@ -35,7 +35,8 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Expression, PredicateHelper}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
-import org.apache.spark.sql.hudi.DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr
+import org.apache.spark.sql.hudi.DataSkippingUtils.{translateIntoColumnStatsIndexFilterExpr, translateIntoExpressionIndexFilterExpr}
+import org.apache.spark.sql.hudi.dataskipping.ExpressionIndexSource
 
 import scala.collection.JavaConverters._
 import scala.util.control.Breaks.{break, breakable}
@@ -70,9 +71,9 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
       computeCandidateFileNames(fileIndex, queryFilters, queryReferencedColumns, prunedPartitionsAndFileSlices, shouldPushDownFilesFilter)
     } catch {
       case NonFatal(e) =>
-        spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
-          case DataSkippingFailureMode.Fallback.value => Option.empty
-          case DataSkippingFailureMode.Strict.value => throw e;
+        DataSkippingFailureMode.fromConf(spark, e) match {
+          case DataSkippingFailureMode.Fallback => Option.empty
+          case DataSkippingFailureMode.Strict => throw e;
         }
     }
   }
@@ -106,7 +107,8 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
   }
 
   protected def getCandidateFiles(indexDf: DataFrame, queryFilters: Seq[Expression], fileNamesFromPrunedPartitions: Set[String],
-                                  getValidIndexedColumnsFunc: HoodieIndexDefinition => Seq[String], isExpressionIndex: Boolean = false,
+                                  getValidIndexedColumnsFunc: HoodieIndexDefinition => Seq[String],
+                                  expressionIndexSource: Option[ExpressionIndexSource] = None,
                                   indexDefinitionOpt: Option[HoodieIndexDefinition] = Option.empty): Set[String] = {
     val indexDefinition : HoodieIndexDefinition = if (indexDefinitionOpt.isDefined) {
       indexDefinitionOpt.get
@@ -116,17 +118,12 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
     }
 
     val validIndexedColumns = getValidIndexedColumnsFunc.apply(indexDefinition)
-    val candidateFilter = buildCandidateFilter(indexDf, queryFilters, validIndexedColumns, isExpressionIndex)
+    val candidateFilter = buildCandidateFilter(indexDf, queryFilters, validIndexedColumns, expressionIndexSource)
     if (candidateFilter.isEmpty) {
       // No translated predicate can prune files, so avoid scanning the index.
       fileNamesFromPrunedPartitions
     } else {
-      val prunedCandidateFileNames =
-        indexDf.where(candidateFilter.get)
-          .select(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME)
-          .collect()
-          .map(_.getString(0))
-          .toSet
+      val (allIndexedFileNames, prunedCandidateFileNames) = collectIndexedAndMatchingNames(indexDf, candidateFilter.get)
 
       // NOTE: Col-Stats Index isn't guaranteed to have complete set of statistics for every
       //       base-file or log file: since it's bound to clustering, which could occur asynchronously
@@ -135,11 +132,6 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
       //       To close that gap, we manually compute the difference b/w all indexed (by col-stats-index)
       //       files and all outstanding base-files or log files, and make sure that all base files and
       //       log file not represented w/in the index are included in the output of this method
-      val allIndexedFileNames =
-      indexDf.select(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME)
-        .collect()
-        .map(_.getString(0))
-        .toSet
       val notIndexedFileNames = fileNamesFromPrunedPartitions -- allIndexedFileNames
 
       prunedCandidateFileNames ++ notIndexedFileNames
@@ -147,14 +139,27 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
   }
 
   /**
+   * Returns the names of all rows of a transposed index view and of the rows `candidateFilter` keeps,
+   * read in a single pass.
+   */
+  protected def collectIndexedAndMatchingNames(indexDf: DataFrame, candidateFilter: Column): (Set[String], Set[String]) = {
+    val rows = indexDf.select(indexDf.col(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME), candidateFilter).collect()
+    // A NULL verdict excludes the row, as it would in a WHERE clause
+    (rows.map(_.getString(0)).toSet, rows.filter(row => !row.isNullAt(1) && row.getBoolean(1)).map(_.getString(0)).toSet)
+  }
+
+  /**
    * Builds a conservative filter shared by file and partition statistics indexes.
    * A null null-count marks missing statistics, whereas null min/max values can also describe an all-null column.
    */
   protected def buildCandidateFilter(indexDf: DataFrame, queryFilters: Seq[Expression], validIndexedColumns: Seq[String],
-                                     isExpressionIndex: Boolean = false): Option[Column] = {
+                                     expressionIndexSource: Option[ExpressionIndexSource] = None): Option[Column] = {
     // Only split top-level AND predicates; keep OR and NOT subtrees intact.
     val indexFilters = queryFilters.flatMap(SparkBaseIndexSupport.splitConjuncts)
-      .map(translateIntoColumnStatsIndexFilterExpr(_, isExpressionIndex, validIndexedColumns))
+      .map(filter => expressionIndexSource match {
+        case Some(source) => translateIntoExpressionIndexFilterExpr(filter, source)
+        case None => translateIntoColumnStatsIndexFilterExpr(filter, indexedCols = validIndexedColumns)
+      })
       .filterNot(_.equals(TrueLiteral))
     if (indexFilters.isEmpty) {
       None

@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -96,6 +97,11 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
   @Override
   public String splitId() {
     return String.join(":", String.valueOf(splitNum), fileId);
+  }
+
+  /** Stable across restore when the split number can be reused for a later commit. */
+  public String trackingKey() {
+    return String.join("\0", splitId(), Objects.toString(partitionPath, ""), Objects.toString(latestCommit, ""));
   }
 
   public void consume() {

@@ -46,6 +46,7 @@ import javax.annotation.Nonnull;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -387,6 +388,25 @@ public abstract class FileFormatUtils {
                                                                                           StoragePath filePath,
                                                                                           List<String> columnList,
                                                                                           HoodieIndexVersion indexVersion);
+
+  /**
+   * Reads the column statistics of a column together with the names of the compression codecs its chunks are written
+   * with, from a single read of the file metadata.
+   *
+   * @param storage      {@link HoodieStorage} instance.
+   * @param filePath     the data file path.
+   * @param column       the column to read.
+   * @param indexVersion the index version of the statistics.
+   * @return the column statistics, and the codec names, which are empty when the format does not record a codec per
+   * column or the file has no such column.
+   * @throws UnsupportedOperationException when the format does not support column statistics.
+   */
+  public Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> readColumnStatsAndCodecs(HoodieStorage storage,
+                                                                                                StoragePath filePath,
+                                                                                                String column,
+                                                                                                HoodieIndexVersion indexVersion) {
+    return Pair.of(readColumnStatsFromMetadata(storage, filePath, Collections.singletonList(column), indexVersion), Collections.emptySet());
+  }
 
   /**
    * @return The subclass's {@link HoodieFileFormat}.

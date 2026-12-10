@@ -346,6 +346,92 @@ class TestDataSkippingUtils extends HoodieSparkClientTestBase with SparkAdapterS
     }
   }
 
+  @Test
+  def testLocalDateAcrossMidnightFallBack(): Unit = {
+    withSqlConf(SESSION_LOCAL_TIMEZONE.key -> "America/St_Johns") {
+      // At 02:31Z on 2009-11-01 the clocks went from 00:01 NDT back to 23:01 NST of the previous day, so 02:30:30Z
+      // renders as 2009-11-01 but 02:31Z as 2009-10-31. Re-applying a date rendering over min/max stats puts the max
+      // below the min and would wrongly prune file_1 for either date; must keep the file
+      val acrossFallBack = IndexRow("file_1", valueCount = 2,
+        A_minValue = 1257042630L, A_maxValue = 1257042660L, A_nullCount = 0, // epoch seconds of C's bounds
+        C_minValue = new Timestamp(1257042630000L), // 2009-11-01 02:30:30Z
+        C_maxValue = new Timestamp(1257042660000L), // 2009-11-01 02:31:00Z, the first instant after the fall-back
+        C_nullCount = 0)
+      // Files that do not span the fall-back are still pruned
+      val afterFallBack = IndexRow("file_2", valueCount = 2,
+        A_minValue = 1257042660L, A_maxValue = 1257043200L, A_nullCount = 0,
+        C_minValue = new Timestamp(1257042660000L), // 2009-11-01 02:31:00Z, renders as 2009-10-31
+        C_maxValue = new Timestamp(1257043200000L), // 2009-11-01 02:40:00Z, renders as 2009-10-31
+        C_nullCount = 0)
+      val earlierDay = IndexRow("file_3", valueCount = 2,
+        A_minValue = 1256904000L, A_maxValue = 1256907600L, A_nullCount = 0,
+        C_minValue = new Timestamp(1256904000000L), // 2009-10-30 12:00Z
+        C_maxValue = new Timestamp(1256907600000L), // 2009-10-30 13:00Z
+        C_nullCount = 0)
+      val files = Seq(acrossFallBack, afterFallBack, earlierDay)
+      Seq(
+        "date_format(C, 'yyyy-MM-dd') = '2009-10-31'" -> Seq("file_1", "file_2"),
+        "date_format(C, 'yyyy-MM-dd') = '2009-11-01'" -> Seq("file_1"),
+        "from_unixtime(A, 'yyyy-MM-dd') = '2009-10-31'" -> Seq("file_1", "file_2"),
+        "CAST(C AS DATE) IN (DATE'2009-10-29', DATE'2009-10-31')" -> Seq("file_1", "file_2"),
+        "date_add(CAST(C AS DATE), 1) = DATE'2009-11-01'" -> Seq("file_1", "file_2")
+      ).foreach { case (filter, expected) =>
+        assertEquals(expected, applyFilterExpr(resolveExpr(spark, filter, sourceTableSchema), files), filter)
+      }
+      // to_date reaches data skipping as the cast it stands for, once the optimizer replaced it. Two dates: with one,
+      // the optimizer turns IN into "=", which Spark 3.5+ rewrites into a range on C itself
+      assertEquals(Seq("file_1", "file_2"),
+        lookupThroughFullOptimizer("to_date(C) IN (DATE'2009-10-29', DATE'2009-10-31')", files))
+
+      // The same date at both ends does not rule out a row of the previous date in between
+      val aroundFallBack = IndexRow("file_4", valueCount = 3,
+        C_minValue = new Timestamp(1257042630000L), // 2009-11-01 02:30:30Z, renders as 2009-11-01
+        C_maxValue = new Timestamp(1257046800000L), // 2009-11-01 03:40:00Z, renders as 2009-11-01
+        C_nullCount = 0)
+      assertEquals(Seq("file_4"), applyFilterExpr(
+        resolveExpr(spark, "NOT (date_format(C, 'yyyy-MM-dd') = '2009-11-01')", sourceTableSchema), Seq(aroundFallBack)))
+    }
+  }
+
+  @Test
+  def testLocalDateGuardToleratesFailingBounds(): Unit = {
+    // America/Phoenix ran its date backwards twice in 1944, so the cast to the local date is guarded there, and the
+    // guard reads both bounds of the cast's input, while "<" only needs the min. The max of each file overflows,
+    // which must not fail the lookup. Without its max, file_1 may span the first instant, so it is kept: its min
+    // renders as 1944-01-01, but a row 30 seconds later renders as 1943-12-31. The min of file_2 is past both
+    // instants, which settles the guard without the max, so file_2 is still pruned
+    withSqlConf(SESSION_LOCAL_TIMEZONE.key -> "America/Phoenix") {
+      assertEquals(Seq("file_1"), applyFilterExpr(
+        resolveExpr(spark, "CAST(from_utc_timestamp(C, '+08:00') AS DATE) < DATE'1944-01-01'", sourceTableSchema),
+        filesWithFailingMax))
+    }
+  }
+
+  @Test
+  def testFormatGuardToleratesFailingBounds(): Unit = {
+    // Formatting is guarded in every zone, to years 0001 to 9999, and that guard reads both bounds too. The lookup
+    // must not fail; as the guard needs the max, both files are kept
+    withSqlConf(SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      assertEquals(Seq("file_1", "file_2"), applyFilterExpr(
+        resolveExpr(spark, "date_format(from_utc_timestamp(C, '+08:00'), 'yyyy-MM-dd') < '2000-01-01'", sourceTableSchema),
+        filesWithFailingMax))
+    }
+  }
+
+  // Shifting the max of these files, the largest timestamp, by from_utc_timestamp overflows
+  private def filesWithFailingMax: Seq[IndexRow] = {
+    val failingMax = new Timestamp(Long.MaxValue / 1000) // in year 294247
+    Seq(
+      IndexRow("file_1", valueCount = 2,
+        C_minValue = new Timestamp(-820547970000L), // 1943-12-31 22:00:30Z, shifted to 06:00:30Z on 1944-01-01
+        C_maxValue = failingMax,
+        C_nullCount = 0),
+      IndexRow("file_2", valueCount = 2,
+        C_minValue = new Timestamp(978307200000L), // 2001-01-01 00:00Z
+        C_maxValue = failingMax,
+        C_nullCount = 0))
+  }
+
   @ParameterizedTest
   @MethodSource(Array("testStringsLookupFilterExpressionsSource"))
   def testStringsLookupFilterExpressions(sourceExpr: Expression, input: Seq[IndexRow], output: Seq[String]): Unit = {
@@ -479,6 +565,20 @@ object TestDataSkippingUtils {
   private val NyFallBackEdt0130 = new Timestamp(1793511000000L) // 2026-11-01 05:30Z
   private val NyFallBackEst0110 = new Timestamp(1793513400000L) // 2026-11-01 06:10Z
 
+  // The last day of a month and the first day of the next: dayofmonth drops from 31 to 1
+  private val fileAcrossMonthEnd = IndexRow("file_1", valueCount = 2,
+    C_minValue = new Timestamp(1706702400000L), // 2024-01-31 12:00Z
+    C_maxValue = new Timestamp(1706788800000L), // 2024-02-01 12:00Z
+    C_nullCount = 0)
+
+  // A file whose CAST(C AS DATE) spans the given days since the epoch in UTC (for ex, -1 is 1969-12-31),
+  // at noon so that the date does not depend on the time of day
+  private def fileOfDays(fileName: String, minDay: Int, maxDay: Int): IndexRow =
+    IndexRow(fileName, valueCount = 2,
+      C_minValue = new Timestamp((minDay * 24L + 12) * 3600000L),
+      C_maxValue = new Timestamp((maxDay * 24L + 12) * 3600000L),
+      C_nullCount = 0)
+
   def dottedColumnStatsPredicates(): java.util.stream.Stream[Arguments] = {
     val cases = Seq(
       ("A >= 0 AND `profile.name` = 'alice'", Set("missing", "matching"), false),
@@ -520,9 +620,19 @@ object TestDataSkippingUtils {
         Seq(
           IndexRow("file_1", valueCount = 1, B_minValue = "aba", B_maxValue = "adf", B_nullCount = 1), // may contain strings starting w/ "abc"
           IndexRow("file_2", valueCount = 1, B_minValue = "adf", B_maxValue = "azy", B_nullCount = 0),
-          IndexRow("file_3", valueCount = 1, B_minValue = "aaa", B_maxValue = "aba", B_nullCount = 0)
+          IndexRow("file_3", valueCount = 1, B_minValue = "aaa", B_maxValue = "aba", B_nullCount = 0),
+          // every value starts w/ "abc", so the min sorts after "abc"
+          IndexRow("file_4", valueCount = 2, B_minValue = "abc123", B_maxValue = "abc345", B_nullCount = 0),
+          IndexRow("file_5", valueCount = 1, B_minValue = "abc", B_maxValue = "abc", B_nullCount = 0),
+          IndexRow("file_6", valueCount = 2, B_minValue = "abb", B_maxValue = "abc", B_nullCount = 0),
+          IndexRow("file_7", valueCount = 2, B_minValue = "abc9", B_maxValue = "abd", B_nullCount = 0),
+          // past every string starting w/ "abc"
+          IndexRow("file_8", valueCount = 2, B_minValue = "abd", B_maxValue = "abz", B_nullCount = 0),
+          // before every string starting w/ "abc"
+          IndexRow("file_9", valueCount = 2, B_minValue = "ab", B_maxValue = "abbz", B_nullCount = 0),
+          IndexRow("file_10", valueCount = 2, B_minValue = "a", B_maxValue = "ab", B_nullCount = 0)
         ),
-        Seq("file_1")),
+        Seq("file_1", "file_4", "file_5", "file_6", "file_7")),
       arguments(
         Not(sparkAdapter.getExpressionFromColumn(col("B").startsWith("abc"))),
         Seq(
@@ -623,7 +733,8 @@ object TestDataSkippingUtils {
   def testMiscLookupFilterExpressionsSource(): java.util.stream.Stream[Arguments] = {
     java.util.stream.Stream.of(
       arguments(
-        InSet(UnresolvedAttribute("A"), HashSet(0, 1)),
+        // InSet holds Catalyst internal values typed by its child: A is a BIGINT, so the values are Longs
+        InSet(UnresolvedAttribute("A"), HashSet(0L, 1L)),
         Seq(
           IndexRow("file_1", valueCount = 1, 1, 2, 0),
           IndexRow("file_2", valueCount = 1, -1, 1, 0),
@@ -646,6 +757,20 @@ object TestDataSkippingUtils {
             C_nullCount = 0)
         ),
         Seq("file_2")),
+      arguments(
+        // Composite expression: file_1's formatted min "2022-03-07" sorts after the prefix "2022-03"
+        sparkAdapter.getExpressionFromColumn(date_format(col("C"), "yyyy-MM-dd").startsWith("2022-03")),
+        Seq(
+          IndexRow("file_1", valueCount = 2,
+            C_minValue = new Timestamp(1646625048000L), // 03/07/2022
+            C_maxValue = new Timestamp(1646797848000L), // 03/09/2022
+            C_nullCount = 0),
+          IndexRow("file_2", valueCount = 2,
+            C_minValue = new Timestamp(1648900800000L), // 04/02/2022
+            C_maxValue = new Timestamp(1648987200000L), // 04/03/2022
+            C_nullCount = 0)
+        ),
+        Seq("file_1")),
       arguments(
         // An infinite factor turns the zero min into NaN (0 * Infinity), which sorts above every
         // number, so the translated bound A_minValue * Infinity <= Infinity is false and would
@@ -1381,7 +1506,74 @@ object TestDataSkippingUtils {
             C_maxValue = new Timestamp(1793494800000L), // 2026-11-01 01:00Z
             C_nullCount = 0)
         ),
-        Seq("file_1"))
+        Seq("file_1")),
+      // BitwiseOr is not order-preserving, even with a constant: 1 | 2 = 3, but the larger 2 | 2 = 2.
+      // Re-applying it over min/max stats would wrongly prune file_1 even though its row 1 matches; must
+      // fall back to always-true, keeping the file
+      arguments(
+        "(A | 2) = 3",
+        Seq(IndexRow("file_1", valueCount = 2, A_minValue = 1, A_maxValue = 2, A_nullCount = 0)),
+        Seq("file_1")),
+      arguments(
+        "(2 | A) = 3",
+        Seq(IndexRow("file_1", valueCount = 2, A_minValue = 1, A_maxValue = 2, A_nullCount = 0)),
+        Seq("file_1")),
+      // A bigint shifts by the low 6 bits of the amount, so shiftright(A, A) maps 64 to 64, but the larger
+      // 65 to 32. Re-applying it over min/max stats would wrongly prune file_1 even though its row 64
+      // matches; must fall back to always-true, keeping the file
+      arguments(
+        "shiftright(A, A) = 64",
+        Seq(IndexRow("file_1", valueCount = 2, A_minValue = 64, A_maxValue = 65, A_nullCount = 0)),
+        Seq("file_1")),
+      // date_add(d, dayofmonth(d)) maps 2024-01-31 to 2024-03-02, but the later 2024-02-01 to 2024-02-02.
+      // Re-applying it over min/max stats would wrongly prune file_1 even though its 2024-01-31 row matches;
+      // must fall back to always-true, keeping the file. Same for date_sub and datediff with an operand
+      // that depends on the column
+      arguments(
+        "date_add(CAST(C AS DATE), dayofmonth(C)) = DATE'2024-03-02'",
+        Seq(fileAcrossMonthEnd),
+        Seq("file_1")),
+      arguments(
+        "date_sub(CAST(C AS DATE), -dayofmonth(C)) = DATE'2024-03-02'",
+        Seq(fileAcrossMonthEnd),
+        Seq("file_1")),
+      arguments(
+        "datediff(CAST(C AS DATE), trunc(CAST(C AS DATE), 'MM')) = 30",
+        Seq(fileAcrossMonthEnd),
+        Seq("file_1")),
+      // With a constant operand, they still translate and prune
+      arguments(
+        "shiftright(A, 1) > 10",
+        Seq(
+          IndexRow("file_1", valueCount = 2, A_minValue = 1, A_maxValue = 20, A_nullCount = 0),
+          IndexRow("file_2", valueCount = 2, A_minValue = 30, A_maxValue = 40, A_nullCount = 0)
+        ),
+        Seq("file_2")),
+      arguments(
+        "datediff(CAST(C AS DATE), DATE'2024-01-01') = 30",
+        Seq(
+          fileAcrossMonthEnd,
+          IndexRow("file_2", valueCount = 2,
+            C_minValue = new Timestamp(1709294400000L), // 2024-03-01 12:00Z
+            C_maxValue = new Timestamp(1709380800000L), // 2024-03-02 12:00Z
+            C_nullCount = 0)
+        ),
+        Seq("file_1")),
+      // left(B, length(B) - 1) maps 'ab' to 'a', but the larger 'b' to ''. Re-applying it over min/max
+      // stats would wrongly prune file_1 even though its 'ab' row matches; must fall back to always-true,
+      // keeping the file. Only OptimizeIn runs here, so left is not rewritten into substring (#19479)
+      arguments(
+        "left(B, length(B) - 1) = 'a'",
+        Seq(IndexRow("file_1", valueCount = 2, B_minValue = "ab", B_maxValue = "b", B_nullCount = 0)),
+        Seq("file_1")),
+      // With a constant length, it still translates and prunes
+      arguments(
+        "left(B, 1) = 'c'",
+        Seq(
+          IndexRow("file_1", valueCount = 2, B_minValue = "ab", B_maxValue = "b", B_nullCount = 0),
+          IndexRow("file_2", valueCount = 2, B_minValue = "ca", B_maxValue = "cb", B_nullCount = 0)
+        ),
+        Seq("file_2"))
     )
   }
 
@@ -1482,7 +1674,35 @@ object TestDataSkippingUtils {
         Seq(
           IndexRow("file_1", valueCount = 2, A_minValue = 1, A_maxValue = Long.MaxValue, A_nullCount = 0)
         ),
-        Seq("file_1"))
+        Seq("file_1")),
+      // date_add, date_sub and datediff add or subtract a date's int number of days without an overflow
+      // check, even in ANSI mode. date_add(d, 2147483647) maps 1969-12-31 (day -1) to day 2147483646, but
+      // 1970-01-02 (day 1) wraps around to day -2147483648, before 2024-01-01: re-applying it over min/max
+      // stats would wrongly prune file_2, whose 1970-01-02 row matches. At the limit (file_1, up to
+      // 1970-01-01) no day wraps around and the file prunes; one past it (file_2) may, and is kept
+      arguments(
+        "date_add(CAST(C AS DATE), 2147483647) < DATE'2024-01-01'",
+        Seq(fileOfDays("file_1", -1, 0), fileOfDays("file_2", -1, 1)),
+        Seq("file_2")),
+      // A negative number of days wraps around the other way: 1969-12-30 (day -2) maps to day 2147483647
+      arguments(
+        "date_add(CAST(C AS DATE), -2147483647) > DATE'2024-01-01'",
+        Seq(fileOfDays("file_1", -1, 0), fileOfDays("file_2", -2, 0)),
+        Seq("file_2")),
+      arguments(
+        "date_sub(CAST(C AS DATE), 2147483647) > DATE'2024-01-01'",
+        Seq(fileOfDays("file_1", -1, 0), fileOfDays("file_2", -2, 0)),
+        Seq("file_2")),
+      arguments(
+        "date_sub(CAST(C AS DATE), -2147483647) < DATE'2024-01-01'",
+        Seq(fileOfDays("file_1", -1, 0), fileOfDays("file_2", -1, 1)),
+        Seq("file_2")),
+      // datediff(d, start) is d - start: from a start date of day -2147483647, 1970-01-02 (day 1) wraps
+      // around to -2147483648 days
+      arguments(
+        "datediff(CAST(C AS DATE), date_sub(DATE'1970-01-01', 2147483647)) < 0",
+        Seq(fileOfDays("file_1", -1, 0), fileOfDays("file_2", -1, 1)),
+        Seq("file_2"))
     )
   }
 }

@@ -19,16 +19,18 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex}
+import org.apache.hudi.{BloomFiltersIndexSupport, DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex}
 import org.apache.hudi.DataSourceWriteOptions._
-import org.apache.hudi.common.config.{HoodieMetadataConfig, TypedProperties}
+import org.apache.hudi.HoodieConversionUtils.toScalaOption
+import org.apache.hudi.common.bloom.BloomFilter
+import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieStorageConfig, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{FileSlice, HoodieTableType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.recordsToStrings
 import org.apache.hudi.common.util.hash.{FileIndexID, PartitionIndexID}
-import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.config.{HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.metadata.{HoodieMetadataPayload, HoodieTableMetadata}
 import org.apache.hudi.testutils.HoodieSparkClientTestBase
 import org.apache.hudi.util.{JavaConversions, JFunction}
@@ -38,7 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, E
 import org.apache.spark.sql.functions.{col, not}
 import org.apache.spark.sql.types.StringType
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
-import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
 
@@ -67,6 +69,10 @@ class TestBloomFiltersIndexSupport extends HoodieSparkClientTestBase {
     HoodieTableConfig.ORDERING_FIELDS.key -> "timestamp",
     HoodieTableConfig.POPULATE_META_FIELDS.key -> "true"
   ) ++ metadataOpts
+  // Disabling column stats also disables partition stats, which could otherwise prune on _row_key first.
+  private val bloomPruningOpts = commonOpts ++ Map(
+    HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "false",
+    DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true")
   var mergedDfList: List[DataFrame] = List.empty
 
   @BeforeEach
@@ -122,6 +128,104 @@ class TestBloomFiltersIndexSupport extends HoodieSparkClientTestBase {
 
     createTempTable(hudiOpts)
     verifyQueryPredicate(hudiOpts, "_row_key")
+  }
+
+  /**
+   * Regression for #20668: base-file blooms do not cover new keys in logs. A negative base
+   * bloom must not prune a whole base+log slice, and log-only slices must also survive.
+   * Layout: base-and-log = base(a) + log(b), base-only = base(c), log-only = log(d).
+   */
+  @Test
+  def testBloomFiltersIndexWithLogOnlyKeys(): Unit = {
+    val session = spark
+    import session.implicits._
+
+    // One bucket sends b to a's file group. Disable other query indexes and compaction
+    // so that metadata bloom pruning is tested against records that remain in logs.
+    val opts = bloomPruningOpts ++ Map(
+      TABLE_TYPE.key -> MOR_TABLE_TYPE_OPT_VAL,
+      HoodieIndexConfig.INDEX_TYPE.key -> "BUCKET",
+      HoodieIndexConfig.BUCKET_INDEX_NUM_BUCKETS.key -> "1",
+      HoodieIndexConfig.BUCKET_QUERY_INDEX.key -> "false",
+      "hoodie.compact.inline" -> "false",
+      "hoodie.compact.schedule.inline" -> "false")
+
+    Seq(("a", "base-and-log", 1L), ("c", "base-only", 1L)).toDF("_row_key", "partition", "timestamp")
+      .write.format("hudi").options(opts)
+      .option(OPERATION.key, INSERT_OVERWRITE_OPERATION_OPT_VAL).mode(SaveMode.Overwrite).save(basePath)
+    Seq(("b", "base-and-log", 2L)).toDF("_row_key", "partition", "timestamp")
+      .write.format("hudi").options(opts)
+      .option(OPERATION.key, UPSERT_OPERATION_OPT_VAL).mode(SaveMode.Append).save(basePath)
+    // A new bucket would create a base file; INMEMORY allows a genuine log-only insert.
+    Seq(("d", "log-only", 2L)).toDF("_row_key", "partition", "timestamp")
+      .write.format("hudi").options(opts)
+      .option(HoodieIndexConfig.INDEX_TYPE.key, "INMEMORY")
+      .option(OPERATION.key, INSERT_OPERATION_OPT_VAL).mode(SaveMode.Append).save(basePath)
+
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+    assertFalse(latestBaseBloom(opts, "base-and-log").get.mightContain("b"), "A bloom false positive would mask the pruning bug")
+
+    // The reader's declared index need not match the writer that produced the logs.
+    val readOpts = opts + (HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE")
+    val fileIndex = HoodieFileIndex(spark, metaClient, None, readOpts + ("path" -> basePath), includeLogFiles = true)
+    val filters = Seq(EqualTo(attribute("_row_key"), Literal("b")))
+    val retained = fileIndex.filterFileSlices(filters, Seq.empty)
+    val slices = retained.flatMap(_._2)
+    assertEquals(Set("base-and-log", "log-only"), slices.map(_.getPartitionPath).toSet)
+    assertTrue(slices.forall(_.hasLogFiles))
+    assertTrue(slices.find(_.getPartitionPath == "log-only").get.getBaseFile.isEmpty)
+
+    // When only log-bearing slices remain, bloom must yield to the next index.
+    val bloomIndex = new BloomFiltersIndexSupport(spark, getWriteConfig(readOpts).getMetadataConfig, metaClient)
+    assertEquals(None, bloomIndex.computeCandidateFileNames(fileIndex, filters, Seq("_row_key"), retained, shouldPushDownFilesFilter = false))
+
+    def query(keys: Seq[String], skipping: Boolean = true): Set[String] = {
+      spark.read.format("hudi").options(readOpts)
+        .option(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key, skipping.toString)
+        .load(basePath).filter(col("_row_key").isin(keys: _*)).select("_row_key").as[String].collect().toSet
+    }
+
+    // Without skipping all four keys are visible. Bloom pruning must preserve both log keys
+    // and the base record a in the retained base+log slice (not just its log files).
+    val allKeys = Seq("a", "b", "c", "d")
+    assertEquals(allKeys.toSet, query(allKeys, skipping = false))
+    assertEquals(allKeys.toSet, query(allKeys))
+    assertEquals(Set("b"), query(Seq("b")))
+    assertEquals(Set("d"), query(Seq("d")))
+  }
+
+  @Test
+  def testBaseSliceWithMissingBloomIsRetained(): Unit = {
+    val session = spark
+    import session.implicits._
+
+    def insert(key: String, partition: String, writeBloom: Boolean, mode: SaveMode): Unit = {
+      Seq((key, partition, 1L)).toDF("_row_key", "partition", "timestamp")
+        .write.format("hudi").options(bloomPruningOpts).option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
+        .option(HoodieStorageConfig.PARQUET_WITH_BLOOM_FILTER_ENABLED.key, writeBloom).mode(mode).save(basePath)
+    }
+    insert("a", "indexed", writeBloom = true, mode = SaveMode.Overwrite)
+    insert("b", "unindexed", writeBloom = false, mode = SaveMode.Append)
+
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+    assertFalse(latestBaseBloom(bloomPruningOpts, "indexed").get.mightContain("b"))
+    assertTrue(latestBaseBloom(bloomPruningOpts, "unindexed").isEmpty)
+
+    // A negative bloom rules out the indexed slice; a missing bloom cannot rule out the other slice.
+    val fileIndex = HoodieFileIndex(spark, metaClient, None, bloomPruningOpts + ("path" -> basePath))
+    val retained = fileIndex.filterFileSlices(Seq(EqualTo(attribute("_row_key"), Literal("b"))), Seq.empty).flatMap(_._2)
+    assertEquals(Seq("unindexed"), retained.map(_.getPartitionPath))
+  }
+
+  private def latestBaseBloom(opts: Map[String, String], partition: String): Option[BloomFilter] = {
+    val tableMetadata = metadata(getWriteConfig(opts), context)
+    val view = new HoodieTableFileSystemView(tableMetadata, metaClient, metaClient.getActiveTimeline)
+    try {
+      val baseFile = view.getLatestBaseFiles(partition).findFirst().get()
+      toScalaOption(tableMetadata.getBloomFilter(partition, baseFile.getFileName))
+    } finally {
+      view.close()
+    }
   }
 
   private def createTempTable(hudiOpts: Map[String, String]): Unit = {

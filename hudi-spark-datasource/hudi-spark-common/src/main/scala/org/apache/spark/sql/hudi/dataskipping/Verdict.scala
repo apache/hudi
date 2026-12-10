@@ -19,13 +19,16 @@ package org.apache.spark.sql.hudi.dataskipping
 
 import org.apache.spark.sql.catalyst.expressions.{And, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, IsNull, LessThan, LessThanOrEqual, Literal, Not, Or, PredicateHelper, StartsWith}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
-import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Stage 4 (Verdict): given the term's range in a file, could any row of the file pass `term OP value`?
  *
  * Invariant: TRUE whenever unsure. A negated op (NotEq / NotIn / NotStartsWith) only drops a file
  * whose every value fails, which is NOT the negation of the positive verdict.
+ *
+ * NOTE: The values of an [[Op.InSet]] are Catalyst internal ones, typed by the term: a DATE is an INT
+ *       of days, a TIMESTAMP a LONG of microseconds, a STRING a UTF8String. Their literals take the
+ *       term's type, as [[Literal#apply]] would infer INT / BIGINT, which do not compare with the stats.
  */
 object Verdict extends PredicateHelper {
 
@@ -40,11 +43,10 @@ object Verdict extends PredicateHelper {
     case Op.GtEq => GreaterThanOrEqual(r.hi, single(leaf))
 
     case Op.In => anyOf(leaf.values.map(v => mayContain(r, v)))
-    case Op.InSet(values) => anyOf(values.toSeq.map(toLiteral).map(v => mayContain(r, v)))
+    case Op.InSet(values) => anyOf(values.toSeq.map(v => mayContain(r, Literal(v, leaf.term.dataType))))
     case Op.NotIn => Not(anyOf(leaf.values.map(v => onlyContains(r, v))))
 
-    // Bug #20430: checks `lo <= p AND hi >= p`, which drops a file whose min extends `p` (min 'abcd' > 'abc')
-    case Op.StartsWith => mayContain(r, single(leaf))
+    case Op.StartsWith => mayStartWith(r, single(leaf))
     case Op.NotStartsWith =>
       val prefix = single(leaf)
       Not(And(StartsWith(r.lo, prefix), StartsWith(r.hi, prefix)))
@@ -70,15 +72,15 @@ object Verdict extends PredicateHelper {
   private def mayContain(r: TermRange, v: Expression): Expression =
     And(LessThanOrEqual(r.lo, v), GreaterThanOrEqual(r.hi, v))
 
+  // Some value of the file may start with `p`. The strings starting with `p` form one run in binary
+  // order that begins at `p`, so the file overlaps it when `hi >= p` and `lo` is below the run's end,
+  // i.e. `lo < p` or `lo` itself starts with `p`. A min such as 'abc1' sorts after 'abc' yet starts with it.
+  private def mayStartWith(r: TermRange, p: Expression): Expression =
+    And(GreaterThanOrEqual(r.hi, p), Or(LessThan(r.lo, p), StartsWith(r.lo, p)))
+
   // Every value of the file equals `v`: lo = v = hi
   private def onlyContains(r: TermRange, v: Expression): Expression =
     And(EqualTo(r.lo, v), EqualTo(r.hi, v))
 
   private def single(leaf: Leaf): Expression = leaf.values.head
-
-  // NOTE: [[Literal#apply]] does not accept [[UTF8String]], so strings are converted first
-  private def toLiteral(value: Any): Literal = value match {
-    case str: UTF8String => Literal(str.toString)
-    case _ => Literal(value)
-  }
 }

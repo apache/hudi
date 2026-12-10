@@ -36,6 +36,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.util.CommonClientUtils;
 
 import java.io.IOException;
 import java.util.Map;
@@ -89,7 +90,7 @@ public class HoodieNativeCDCLogger<T> implements HoodieCDCLogWriter<BufferedReco
         commitTime,
         partitionPath,
         storage,
-        config,
+        CommonClientUtils.getFileWriterConfig(config, tableConfig),
         cdcSchema,
         tableConfig.getBaseFileFormat(),
         parentPath,

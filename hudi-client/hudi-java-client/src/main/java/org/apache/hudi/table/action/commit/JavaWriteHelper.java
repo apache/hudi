@@ -29,13 +29,17 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.read.BufferedRecordMerger;
 import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.table.HoodieTable;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public class JavaWriteHelper<T,R> extends BaseWriteHelper<T, List<HoodieRecord<T>>,
     List<HoodieKey>, List<WriteStatus>, R> {
@@ -55,6 +59,37 @@ public class JavaWriteHelper<T,R> extends BaseWriteHelper<T, List<HoodieRecord<T
   @Override
   protected List<HoodieRecord<T>> tag(List<HoodieRecord<T>> dedupedRecords, HoodieEngineContext context, HoodieTable<T, List<HoodieRecord<T>>, List<HoodieKey>, List<WriteStatus>> table) {
     return table.getIndex().tagLocation(HoodieListData.eager(dedupedRecords), context, table).collectAsList();
+  }
+
+  @Override
+  protected List<HoodieRecord<T>> updatesAsDeletesAndInserts(List<HoodieRecord<T>> taggedRecords,
+                                                             String instantTime,
+                                                             HoodieEngineContext context,
+                                                             HoodieTable<T, List<HoodieRecord<T>>, List<HoodieKey>, List<WriteStatus>> table,
+                                                             int configuredShuffleParallelism) {
+    HoodieWriteConfig config = table.getConfig();
+    TypedProperties props = config.getProps();
+    final HoodieSchema schema = HoodieSchema.parse(config.getSchema());
+    DeleteContext deleteContext = DeleteContext.fromRecordSchema(props, schema);
+    Map<HoodieKey, HoodieRecord<T>> latestByKey = new LinkedHashMap<>();
+    taggedRecords.forEach(
+        record -> latestByKey.merge(record.getKey(), record, JavaWriteHelper::latestLocation));
+    // Whether a new version of the record goes to another file group is evaluated once per record
+    List<Pair<HoodieRecord<T>, Boolean>> recordsAndNewVersions = latestByKey.values().stream()
+        .map(record -> Pair.of(record, record.isCurrentLocationKnown() && !record.isDelete(deleteContext, props)))
+        .collect(Collectors.toList());
+    return ReplacedFormatMetaColumns.set(HoodieListData.eager(recordsAndNewVersions), table).collectAsList().stream().flatMap(recordAndNewVersion -> {
+      HoodieRecord<T> record = recordAndNewVersion.getLeft();
+      if (!recordAndNewVersion.getRight()) {
+        return Stream.of(record);
+      }
+      HoodieRecord<T> deleteRecord = HoodieDeleteHelper.createDeleteRecord(config, record.getKey());
+      deleteRecord.setIgnoreIndexUpdate(true);
+      HoodieIndexUtils.tagRecord(deleteRecord, record.getCurrentLocation());
+      HoodieRecord<T> insertRecord = record.newInstance(record.getKey());
+      insertRecord.setReplacedFormatMetaColumnValues(record.getReplacedFormatMetaColumnValues());
+      return Stream.of(deleteRecord, insertRecord);
+    }).collect(Collectors.toList());
   }
 
   @Override

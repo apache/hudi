@@ -103,6 +103,14 @@ public class FlinkOptions extends HoodieConfig {
       .noDefaultValue()
       .withDescription("Table name to register to Hive metastore");
 
+  public static final ConfigOption<String> UID_SUFFIX = ConfigOptions
+      .key("uid-suffix")
+      .stringType()
+      .noDefaultValue()
+      .withDescription("Overrides the automatic counter in operator UIDs for this source or sink. "
+          + "When restoring a savepoint, use an empty string to match an unnumbered UID or the original number "
+          + "to match a numbered UID. Use distinct suffixes for repeated uses of the same table in one job.");
+
   public static final String TABLE_TYPE_COPY_ON_WRITE = HoodieTableType.COPY_ON_WRITE.name();
   public static final String TABLE_TYPE_MERGE_ON_READ = HoodieTableType.MERGE_ON_READ.name();
   public static final ConfigOption<String> TABLE_TYPE = ConfigOptions
@@ -310,9 +318,9 @@ public class FlinkOptions extends HoodieConfig {
       .key("index.rli.cache.size")
       .longType()
       .defaultValue(256L) // default 256 MB
-      .withDescription("Maximum memory allocated for the record level index cache per bucket-assign task.\n"
-          + "The memory size of each individual cache within a checkpoint interval is dynamically calculated based on the \n"
-          + "average memory size of caches for historical checkpoints.");
+      .withDescription("Memory budget for the record level index cache per bucket-assign task. "
+          + "Global index caches are sized from historical checkpoint usage. Partitioned index caches "
+          + "share this budget across record maps and file ID dictionaries.");
 
   @AdvancedConfig
   public static final ConfigOption<Integer> INDEX_RLI_CACHE_CONCURRENT_PARTITIONS_NUM = ConfigOptions
@@ -320,8 +328,8 @@ public class FlinkOptions extends HoodieConfig {
       .intType()
       .defaultValue(2)
       .withDescription("Expected number of partitions whose partitioned RLI caches are updated concurrently. "
-          + "Used to infer the initial memory size for each partition cache as INDEX_RLI_CACHE_SIZE / concurrency "
-          + "when historical cache usage is unavailable.");
+          + "Used with the number of live partitions and their observed usage to divide remaining memory "
+          + "among partition caches.");
 
   @AdvancedConfig
   public static final ConfigOption<Integer> INDEX_RLI_LOOKUP_MINIBATCH_SIZE = ConfigOptions
@@ -1510,11 +1518,13 @@ public class FlinkOptions extends HoodieConfig {
           .defaultValue(false)
           .withDescription("Whether to enable async lookup join.");
 
+  /** @deprecated Async lookup uses one worker per function. */
+  @Deprecated
   public static final ConfigOption<Integer> LOOKUP_ASYNC_THREAD_NUMBER =
       key("lookup.async-thread-number")
           .intType()
-          .defaultValue(16)
-          .withDescription("The thread number for lookup async.");
+          .defaultValue(1)
+          .withDescription("Deprecated. Async lookup uses one worker per function and ignores this option.");
 
   public static final ConfigOption<String> LOOKUP_JOIN_CACHE_TYPE =
       key("lookup.join.cache.type")
