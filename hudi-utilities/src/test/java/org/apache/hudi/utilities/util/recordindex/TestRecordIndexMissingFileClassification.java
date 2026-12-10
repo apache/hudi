@@ -16,7 +16,6 @@
  * limitations under the License.
  */
 
-
 package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.model.FileSlice;
@@ -61,7 +60,7 @@ class TestRecordIndexMissingFileClassification {
   }
 
   @Test
-  void aFailedListingCheckIsNotReportedAsRetention() {
+  void failedListingCheckIsNotReportedAsRetention() {
     Inconclusive inconclusive = RecordIndexDimension.classifyMissingFiles(settings, failures, missing, 5L, () -> {
       throw new IOException("timeline unreadable");
     });
