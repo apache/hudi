@@ -17,7 +17,7 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataFrameWriteSpec, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSparkSqlWriter, HoodieWriterUtils}
+import org.apache.hudi.{DataFrameWriteSpec, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSparkSqlWriter, HoodieWriterUtils, SparkAdapterSupport}
 import org.apache.hudi.common.config.TypedProperties
 import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.fs.FSUtils
@@ -1957,6 +1957,37 @@ class TestHoodieDataFrameWriter {
       Assertions.assertEquals("recordKey value: \"null\" for field: \"key\" cannot be null or empty.", messages.head, name)
       Assertions.assertEquals(messages(1), messages.head, name)
     }
+  }
+
+  @Test
+  def testStreamedRowsWithMetaColumnsGetTheirOwnMetaColumns(): Unit = {
+    val sparkSession = spark
+    import sparkSession.implicits._
+    // Rows of a streamed Hudi table bring along the meta columns of that table.
+    val rows = Seq(("other1", "q1", "s1", "p1", 1L, "a1"), ("other2", "q2", "s2", "p2", 1L, "a2"))
+    val tables = Seq("true", "false").zipWithIndex.map { case (enabled, i) =>
+      val path = tempDir.resolve(s"test_table_streamed_meta_$enabled").toString
+      val input = SparkAdapterSupport.sparkAdapter.createMemoryStream[(String, String, String, String, Long, String)](i, spark)
+      input.addData(rows)
+      val expectedWrites = HoodieDataFrameWriter.writeCount.get() + (if (enabled.toBoolean) 1 else 0)
+      val query = input.toDS().toDF("_hoodie_record_key", "_hoodie_partition_path", "key", "partition", "ts", "value")
+        .writeStream.format("hudi")
+        .options(writeOptions("upsert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+        .option("checkpointLocation", tempDir.resolve(s"streamed_meta_checkpoint_$enabled").toString)
+        .start(path)
+      try {
+        query.processAllAvailable()
+      } finally {
+        query.stop()
+      }
+      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(), "the write did not take the expected write path")
+      val written = spark.read.format("hudi").load(path)
+      Assertions.assertEquals(written.schema.fieldNames.distinct.toSeq, written.schema.fieldNames.toSeq)
+      written.select("_hoodie_record_key", "_hoodie_partition_path", "key", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getString(2), r.getLong(3), r.getString(4))).sorted.toSeq
+    }
+    Assertions.assertEquals(Seq(("s1", "p1", "s1", 1L, "a1"), ("s2", "p2", "s2", 1L, "a2")), tables.head)
+    Assertions.assertEquals(tables(1), tables.head)
   }
 }
 

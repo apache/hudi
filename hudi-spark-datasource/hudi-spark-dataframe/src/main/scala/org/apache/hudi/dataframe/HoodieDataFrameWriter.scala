@@ -832,10 +832,9 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
                            instantTime: String): PreparedRows = {
     val tableConfig = metaClient.getTableConfig
     val isDelete = spec.operation == WriteOperationType.DELETE
-    val metaColumns = HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.toSet
-    val carriesMetaColumns = spec.keysFromMetaColumns || spec.locationFromMetaColumns
+    // The meta columns of the input, which a streamed Hudi table brings along, are written from the keys.
     // The data files leave out the partition columns the write drops, which the keys may still read.
-    val leftOut = (if (carriesMetaColumns) metaColumns else Set.empty[String]) ++ droppedPartitionColumns(spec)
+    val leftOut = HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.toSet ++ droppedPartitionColumns(spec)
     val dataFields = if (isDelete) {
       Array.empty[StructField]
     } else {
