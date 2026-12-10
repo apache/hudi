@@ -72,6 +72,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -567,13 +568,28 @@ public final class RecordIndexDimension {
   private static Inconclusive missingFileInconclusive(HoodieEngineContext engineContext, RecordIndexRunSettings settings,
                                                       Pin pin, ReadFailures failures, List<MissingSlice> missing,
                                                       long scanMs) {
+    return classifyMissingFiles(settings, failures, missing, scanMs, () -> stillListed(engineContext, pin, missing));
+  }
+
+  /**
+   * The conclusion for missing pinned files, given the check of which ones are still listed. When that
+   * check fails the cause is unknown, so the reason names neither retention nor a retry.
+   */
+  @VisibleForTesting
+  static Inconclusive classifyMissingFiles(RecordIndexRunSettings settings, ReadFailures failures,
+                                           List<MissingSlice> missing, long scanMs,
+                                           Callable<List<MissingSlice>> stillListedCheck) {
     List<MissingSlice> listed;
     try {
-      listed = stillListed(engineContext, pin, missing);
+      listed = stillListedCheck.call();
     } catch (Exception e) {
-      LOG.warn("Could not tell whether the missing file slices {} of table {} are still listed; reporting them as "
-          + "outlasted retention", missing, settings.getBasePath(), e);
-      listed = Collections.emptyList();
+      LOG.warn("Could not tell whether the missing file slices {} of table {} are still listed", missing,
+          settings.getBasePath(), e);
+      return new Inconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING, failures.count()
+          + " read task(s) could not read a pinned file slice after a " + scanMs + " ms scan (missing: " + missing
+          + "; first: " + String.join("; ", failures.samples()) + "); the validator could not classify why, because "
+          + "checking whether the metadata table still lists these slices failed (" + e + "); run with "
+          + "--validate-fs-mdt-diff to compare the metadata table's listing with storage");
     }
     if (listed.isEmpty()) {
       return new Inconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING, readFailedReason(settings, failures, scanMs));

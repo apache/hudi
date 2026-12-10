@@ -89,7 +89,9 @@ public enum InconclusiveCause {
 
   /**
    * A file the pin listed was gone when the record index scan read it, and a fresh timeline no longer
-   * lists its file slice as latest: the scan outlasted cleaner retention.
+   * lists its file slice as latest: the scan outlasted cleaner retention. Also raised, with its own
+   * reason, when checking the fresh timeline fails. A lost file whose slice is superseded before that
+   * check reads as retention: the check sees only the current listing, not why the file went.
    */
   RLI_PINNED_FILE_MISSING(
       "MDT_VALIDATOR_RLI_FILE_MISSING_SKIPPED",
