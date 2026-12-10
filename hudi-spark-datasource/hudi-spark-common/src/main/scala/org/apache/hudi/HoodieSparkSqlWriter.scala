@@ -492,7 +492,7 @@ class HoodieSparkSqlWriterInternal {
             val dataFrameWriteSpec = DataFrameWriteSpec(operation, schemaEvolutionOpts, tableMetaClient, df.schema, None,
               preppedSparkSqlWrites || preppedWriteOperation, preppedSparkSqlWrites || preppedWriteOperation,
               streamingWritesParamsOpt.isDefined)
-            val dataFrameWritePath = HoodieDataFrameWritePath.select(dataFrameWriteSpec)
+            val dataFrameWritePath = DataFrameWritePath.select(dataFrameWriteSpec)
             val deleteOpts = schemaEvolutionOpts ++ dataFrameWritePath.map(_.clientOptions(dataFrameWriteSpec)).getOrElse(Map.empty)
             // A client that is reused across writes gets the latest table schema upfront, so that a later change of the
             // table schema is detected. Otherwise the client sets it on its first delete.
@@ -554,7 +554,7 @@ class HoodieSparkSqlWriterInternal {
             val partitionsFromOptions = parameters.contains(DataSourceWriteOptions.PARTITIONS_TO_DELETE.key())
             val dataFrameWriteSpec = DataFrameWriteSpec(operation, parameters, tableMetaClient, df.schema, None,
               keysFromMetaColumns = false, locationFromMetaColumns = false, streamingWritesParamsOpt.isDefined)
-            val dataFrameWritePath = if (partitionsFromOptions) None else HoodieDataFrameWritePath.select(dataFrameWriteSpec)
+            val dataFrameWritePath = if (partitionsFromOptions) None else DataFrameWritePath.select(dataFrameWriteSpec)
             // Get list of partitions to delete, unless the DataFrame write path derives it from the rows
             val partitionsToDelete: Option[java.util.List[String]] = if (partitionsFromOptions) {
               val partitionColsToDelete = parameters(DataSourceWriteOptions.PARTITIONS_TO_DELETE.key()).split(",")
@@ -623,7 +623,7 @@ class HoodieSparkSqlWriterInternal {
             val dataFrameWriteSpec = DataFrameWriteSpec(operation, schemaEvolutionOpts, tableMetaClient, df.schema, Some(writerSchema),
               preppedSparkSqlWrites || preppedWriteOperation,
               preppedSparkSqlWrites || preppedWriteOperation || preppedSparkSqlMergeInto, streamingWritesParamsOpt.isDefined)
-            val dataFrameWritePath = if (rowWriterBulkInsert) None else HoodieDataFrameWritePath.select(dataFrameWriteSpec)
+            val dataFrameWritePath = if (rowWriterBulkInsert) None else DataFrameWritePath.select(dataFrameWriteSpec)
             val finalOpts = schemaEvolutionOpts ++ dataFrameWritePath.map(_.clientOptions(dataFrameWriteSpec)).getOrElse(Map.empty)
             val client = reusableWriteClient(hoodieWriteClient, streamingWritesParamsOpt, processedDataSchema.toString, finalOpts)
               .getOrElse {
@@ -1075,7 +1075,7 @@ class HoodieSparkSqlWriterInternal {
    * Runs the record write on the DataFrame write path and commits it. Mirrors [[bulkInsertAsRow]]:
    * the instant is started here, and the commit and everything after it are shared with the other paths.
    */
-  private def writeAsDataFrame(writePath: HoodieDataFrameWritePath,
+  private def writeAsDataFrame(writePath: DataFrameWritePath,
                                spec: DataFrameWriteSpec,
                                writeClient: SparkRDDWriteClient[_],
                                parameters: Map[String, String],

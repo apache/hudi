@@ -17,7 +17,7 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataFrameWriteSpec, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSparkSqlWriter, HoodieWriterUtils, SparkAdapterSupport}
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSparkSqlWriter, HoodieWriterUtils, SparkAdapterSupport}
 import org.apache.hudi.common.config.TypedProperties
 import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.fs.FSUtils
@@ -31,7 +31,7 @@ import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.avro.generic.GenericRecord
-import org.apache.spark.{HoodieListenerBusUtils, HoodieShuffleFilesUtils}
+import org.apache.spark.{ListenerBusTestUtils, ShuffleFilesTestUtils}
 import org.apache.spark.metrics.source.HiveCatalogMetrics
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
@@ -73,7 +73,7 @@ class TestHoodieDataFrameWriter {
   def setUp(): Unit = {
     // A stale hudi-spark-common on the classpath (e.g. reinstalled from another branch) cannot
     // reach this module, and every write below would silently exercise the RDD write path.
-    Assertions.assertTrue(HoodieDataFrameWritePath.isAvailable,
+    Assertions.assertTrue(DataFrameWritePath.isAvailable,
       "hudi-spark-common on the test classpath does not resolve the DataFrame write path; "
         + "rebuild it from this branch")
     spark = SparkSession.builder()
@@ -809,9 +809,9 @@ class TestHoodieDataFrameWriter {
     writeHudi(rows, "insert", path, opts + (HoodieDataFrameWriter.INSERT_BUCKETS_PER_PARTITION -> "4"))
     Assertions.assertEquals(4L, spark.read.format("hudi").load(path).select("_hoodie_file_name").distinct().count())
 
-    val before = HoodieShuffleFilesUtils.reducersByShuffle().keySet
+    val before = ShuffleFilesTestUtils.reducersByShuffle().keySet
     writeHudi(rows.map(row => (row._1, row._2, 2L, "updated")), "upsert", path, opts)
-    val reducers = HoodieShuffleFilesUtils.reducersByShuffle().filter(shuffle => !before.contains(shuffle._1)).values.toSet
+    val reducers = ShuffleFilesTestUtils.reducersByShuffle().filter(shuffle => !before.contains(shuffle._1)).values.toSet
     // The routing by file group has the most: eight for each of the four latest base files the
     // tagging joins against, and one for the inserts of each of its (at most two) map tasks.
     Assertions.assertTrue(reducers.nonEmpty && reducers.max > 32 && reducers.max <= 34,
@@ -891,7 +891,7 @@ class TestHoodieDataFrameWriter {
     spark.sparkContext.addSparkListener(listener)
     try {
       writeHudi(upserts, "upsert", path)
-      HoodieListenerBusUtils.waitUntilEmpty(spark.sparkContext)
+      ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
     } finally {
       spark.sparkContext.removeSparkListener(listener)
     }

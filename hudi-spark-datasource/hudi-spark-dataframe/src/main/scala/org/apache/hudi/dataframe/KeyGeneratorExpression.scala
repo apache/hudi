@@ -50,7 +50,7 @@ import org.apache.spark.unsafe.types.UTF8String
  *                              some null and empty key fields, is given to it as an Avro record,
  *                              which on a write of Avro records makes the key or raises the error.
  */
-case class HoodieKeyGeneratorExpression(children: Seq[Expression],
+case class KeyGeneratorExpression(children: Seq[Expression],
                                         inputSchema: StructType,
                                         keyGenProps: TypedProperties,
                                         instantTime: String,
@@ -63,7 +63,7 @@ case class HoodieKeyGeneratorExpression(children: Seq[Expression],
 
   override def nullable: Boolean = false
 
-  override def dataType: DataType = HoodieKeyGeneratorExpression.OUTPUT_TYPE
+  override def dataType: DataType = KeyGeneratorExpression.OUTPUT_TYPE
 
   override protected def initializeInternal(partitionIndex: Int): Unit = {
     val props = TypedProperties.copy(keyGenProps)
@@ -94,7 +94,7 @@ case class HoodieKeyGeneratorExpression(children: Seq[Expression],
   /** The keys of a row converted to an Avro record, for a key generator that reads Avro records. */
   private def avroKeysOf(keyGenerator: KeyGenerator): InternalRow => InternalRow = {
     val avroSchema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(
-      inputSchema, HoodieKeyGeneratorExpression.AVRO_RECORD_NAME, HoodieKeyGeneratorExpression.AVRO_RECORD_NAMESPACE)
+      inputSchema, KeyGeneratorExpression.AVRO_RECORD_NAME, KeyGeneratorExpression.AVRO_RECORD_NAMESPACE)
     val toAvro = AvroConversionUtils.createInternalRowToAvroConverter(inputSchema, avroSchema, nullable = false)
     row => {
       val key = keyGenerator.getKey(toAvro(row))
@@ -116,7 +116,7 @@ case class HoodieKeyGeneratorExpression(children: Seq[Expression],
     copy(children = newChildren)
 }
 
-object HoodieKeyGeneratorExpression extends SparkAdapterSupport {
+object KeyGeneratorExpression extends SparkAdapterSupport {
 
   private val AVRO_RECORD_NAME = "hoodie_source"
   private val AVRO_RECORD_NAMESPACE = "hoodie.source"
@@ -155,7 +155,7 @@ object HoodieKeyGeneratorExpression extends SparkAdapterSupport {
     val children = fields.map(field =>
       sparkAdapter.getExpressionFromColumn(input.col("`" + field.name.replace("`", "``") + "`")))
     sparkAdapter.createColumnFromExpression(
-      HoodieKeyGeneratorExpression(children, StructType(fields), keyGenProps, instantTime, autoGenerateRecordKeys, avroKeys,
+      KeyGeneratorExpression(children, StructType(fields), keyGenProps, instantTime, autoGenerateRecordKeys, avroKeys,
         avroKeysOfRefusedRows))
   }
 

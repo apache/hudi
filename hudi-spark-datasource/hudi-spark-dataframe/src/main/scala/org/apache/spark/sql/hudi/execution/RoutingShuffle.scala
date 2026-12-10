@@ -133,7 +133,7 @@ object HoodieSqlExecution {
  * buckets to, the map stage can run on its own, and the write tasks are then planned from the
  * map output statistics (free metadata every shuffle produces) on the driver.
  */
-object HoodieRoutingShuffle extends Logging {
+object RoutingShuffle extends Logging {
 
   /**
    * The shuffle of rows to the reducers the partitioner maps their routing buckets to, the way a

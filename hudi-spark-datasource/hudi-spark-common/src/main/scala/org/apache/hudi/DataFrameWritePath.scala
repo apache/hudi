@@ -64,7 +64,7 @@ case class DataFrameWriteResult(writeResult: HoodieWriteResult,
  * started instant and the write statuses handed to the commit. The implementation lives in the
  * hudi-spark-dataframe module, which depends on this one, so it is resolved by name.
  */
-trait HoodieDataFrameWritePath {
+trait DataFrameWritePath {
 
   /** Why the write cannot run on this path, if it cannot. */
   def unsupportedReason(spec: DataFrameWriteSpec): Option[String]
@@ -82,7 +82,7 @@ trait HoodieDataFrameWritePath {
             df: DataFrame): DataFrameWriteResult
 }
 
-object HoodieDataFrameWritePath {
+object DataFrameWritePath {
 
   private val log = LoggerFactory.getLogger(getClass)
 
@@ -91,10 +91,10 @@ object HoodieDataFrameWritePath {
   /** Prefix of the log line that reports a write staying on the RDD write path. */
   val FALLBACK_LOG_PREFIX = "DataFrame write path not used: "
 
-  private lazy val implementation: Option[HoodieDataFrameWritePath] = {
+  private lazy val implementation: Option[DataFrameWritePath] = {
     try {
       Some(getClass.getClassLoader.loadClass(IMPLEMENTATION_CLASS)
-        .getDeclaredConstructor().newInstance().asInstanceOf[HoodieDataFrameWritePath])
+        .getDeclaredConstructor().newInstance().asInstanceOf[DataFrameWritePath])
     } catch {
       case _: ClassNotFoundException => None
     }
@@ -106,7 +106,7 @@ object HoodieDataFrameWritePath {
    * The DataFrame write path for the write, when it is enabled and supports the write;
    * otherwise the write stays on the RDD write path.
    */
-  def select(spec: DataFrameWriteSpec): Option[HoodieDataFrameWritePath] = {
+  def select(spec: DataFrameWriteSpec): Option[DataFrameWritePath] = {
     val enabled = spec.parameters.getOrElse(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key,
       DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.defaultValue.toString).toBoolean
     if (!enabled) {

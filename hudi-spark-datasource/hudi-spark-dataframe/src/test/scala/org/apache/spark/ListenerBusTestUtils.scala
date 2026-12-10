@@ -18,7 +18,7 @@
 package org.apache.spark
 
 /** Access to the listener bus of a context, which is private to Spark. */
-object HoodieListenerBusUtils {
+object ListenerBusTestUtils {
 
   /** Waits until the listeners have seen every event posted so far. */
   def waitUntilEmpty(sc: SparkContext): Unit = sc.listenerBus.waitUntilEmpty()

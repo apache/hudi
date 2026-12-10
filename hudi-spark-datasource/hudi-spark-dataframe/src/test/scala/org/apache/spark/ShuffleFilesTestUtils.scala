@@ -18,7 +18,7 @@
 package org.apache.spark
 
 /** Access to the shuffle files of the local block manager, which is private to Spark. */
-object HoodieShuffleFilesUtils {
+object ShuffleFilesTestUtils {
 
   /** The number of reducers of each shuffle the local block manager holds an index file of, by shuffle id. */
   def reducersByShuffle(): Map[Int, Int] =

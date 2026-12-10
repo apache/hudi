@@ -17,7 +17,7 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, SparkAdapterSupport}
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, SparkAdapterSupport}
 import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient, WriteStatus}
 import org.apache.hudi.client.clustering.update.strategy.{SparkAllowUpdateStrategy, SparkRejectUpdateStrategy}
 import org.apache.hudi.client.utils.SparkValidatorUtils
@@ -64,7 +64,7 @@ import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{coalesce, col, hash, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
 import org.apache.spark.sql.hudi.command.MergeIntoKeyGenerator
-import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieRoutingShuffle, HoodieSqlExecution, MapStageStats, ShuffleRead, ShuffleReadsRdd}
+import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieSqlExecution, MapStageStats, RoutingShuffle, ShuffleRead, ShuffleReadsRdd}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -82,7 +82,7 @@ import scala.collection.JavaConverters._
  * write as per-bucket tasks driving the row-based write handles. Table setup, the commit and
  * everything after it stay with the caller.
  */
-class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSupport with Logging {
+class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport with Logging {
 
   import HoodieDataFrameWriter._
 
@@ -245,10 +245,10 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val writeConfig = client.getConfig
     val metaClient = spec.metaClient
     val input = executable(df)
-    val keys = HoodieKeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
+    val keys = KeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
       !metaClient.getTableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient),
       avroRecordsWithoutThisPath(spec, writeConfig))
-    val partitions = input.select(keys.getField(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD))
+    val partitions = input.select(keys.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
       .distinct().collect().map(_.getString(0)).toSeq
     countWrite(writeConfig.getBasePath)
     DataFrameWriteResult(client.deletePartitions(partitions.asJava, instantTime))
@@ -400,7 +400,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     }
     val partitioner = new BucketRangePartitioner(pinned, insertReducers, INSERT_BUCKET_PREFIX, insertOffsets)
     val plannedShuffle = withBucket.map(rows =>
-      HoodieRoutingShuffle.dependency(rows.queryExecution.toRdd, rows.schema, bucketOrdinal, partitioner))
+      RoutingShuffle.dependency(rows.queryExecution.toRdd, rows.schema, bucketOrdinal, partitioner))
     val shuffles = located.map(_.shuffle).toSeq ++ plannedShuffle
     val plannedIndex = shuffles.length - 1
 
@@ -415,15 +415,15 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
         val stats = HoodieSqlExecution.withExecutionId(withBucket.get.queryExecution,
           s"hudi dataframe write: prepare, tag and profile ($operation)") {
           withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage with sizing profile ($operation)") {
-            HoodieRoutingShuffle.runMapStage(shuffle)
+            RoutingShuffle.runMapStage(shuffle)
           }
         }
         val sizeRatio = readShuffleSizeRatio(table.getMetaClient)
         val binSize = math.max(1L, (writeConfig.getParquetMaxFileSize * sizeRatio).toLong)
-        (stats.toSeq.flatMap(s => HoodieRoutingShuffle.sizedBins(plannedIndex, shuffle, s, partitioner.pinnedReducers,
+        (stats.toSeq.flatMap(s => RoutingShuffle.sizedBins(plannedIndex, shuffle, s, partitioner.pinnedReducers,
           insertReducers, binSize)).map(Seq(_)), stats.map(_.totalBytes))
       case Some(shuffle) =>
-        val maps = HoodieRoutingShuffle.mapTasks(shuffle)
+        val maps = RoutingShuffle.mapTasks(shuffle)
         ((0 until partitioner.numPartitions).map(reducer => Seq(ShuffleRead(plannedIndex, reducer, 0, maps))), None)
     }
     val writeTasks = assignWriteTasks(plannedTasks, pinned, partitioner.pinnedReducers, located, routing,
@@ -760,9 +760,9 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
                                     writeConfig: HoodieWriteConfig,
                                     metaClient: HoodieTableMetaClient): Boolean = {
     val props = keyGeneratorProps(writeConfig, metaClient)
-    val userProvided = HoodieKeyGeneratorExpression.keyGeneratorType(props) == KeyGeneratorType.USER_PROVIDED
+    val userProvided = KeyGeneratorExpression.keyGeneratorType(props) == KeyGeneratorType.USER_PROVIDED
     (userProvided && avroRecordsWithoutThisPath(spec, writeConfig)) ||
-      !HoodieKeyGeneratorExpression.keyFields(props).forall(resolves(input, _))
+      !KeyGeneratorExpression.keyFields(props).forall(resolves(input, _))
   }
 
   /**
@@ -846,10 +846,10 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
 
     val keys = if (spec.keysFromMetaColumns) {
       struct(
-        col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(HoodieKeyGeneratorExpression.RECORD_KEY_FIELD),
-        col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD))
+        col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(KeyGeneratorExpression.RECORD_KEY_FIELD),
+        col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(KeyGeneratorExpression.PARTITION_PATH_FIELD))
     } else {
-      HoodieKeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
+      KeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
         !tableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient),
         avroRecordsWithoutThisPath(spec, writeConfig))
     }
@@ -868,8 +868,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       (Seq(
         lit(null).cast(StringType).as(HoodieRecord.COMMIT_TIME_METADATA_FIELD),
         lit(null).cast(StringType).as(HoodieRecord.COMMIT_SEQNO_METADATA_FIELD),
-        col(KEYS_COL).getField(HoodieKeyGeneratorExpression.RECORD_KEY_FIELD).as(HoodieRecord.RECORD_KEY_METADATA_FIELD),
-        col(KEYS_COL).getField(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD)
+        col(KEYS_COL).getField(KeyGeneratorExpression.RECORD_KEY_FIELD).as(HoodieRecord.RECORD_KEY_METADATA_FIELD),
+        col(KEYS_COL).getField(KeyGeneratorExpression.PARTITION_PATH_FIELD)
           .as(HoodieRecord.PARTITION_PATH_METADATA_FIELD),
         lit(null).cast(StringType).as(HoodieRecord.FILENAME_METADATA_FIELD))
         ++ dataColumns
@@ -921,7 +921,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
         .drop(DEDUP_RANK_COL, INPUT_ORDER_COL)
     }
     PreparedRows(rows, StructType(dataFields),
-      keyed.select(col(KEYS_COL).getField(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD)))
+      keyed.select(col(KEYS_COL).getField(KeyGeneratorExpression.PARTITION_PATH_FIELD)))
   }
 
   /**
@@ -1418,12 +1418,12 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val seen = new RoutedRowsSeen
     spark.sparkContext.register(seen)
     val schema = byFileGroup.schema
-    val shuffle = HoodieRoutingShuffle.dependency(
+    val shuffle = RoutingShuffle.dependency(
       observeRoutedRows(byFileGroup.queryExecution.toRdd, schema.fieldIndex(TAGGED_FILE_ID_COL), seen),
       schema, schema.fieldIndex(ROUTING_BUCKET_COL), partitioner)
     val stats = HoodieSqlExecution.withExecutionId(byFileGroup.queryExecution, s"hudi dataframe write: prepare, tag and route ($operation)") {
       withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage by file group ($operation)") {
-        HoodieRoutingShuffle.runMapStage(shuffle)
+        RoutingShuffle.runMapStage(shuffle)
       }
     }
     FileGroupRouting(shuffle, partitioner, schema, stats, seen.insertsByPartition, seen.locatedFileIds)
@@ -1768,7 +1768,7 @@ object HoodieDataFrameWriter {
                                       stats: Option[MapStageStats],
                                       insertsByPartition: Map[String, Long],
                                       locatedFileIds: Set[String]) {
-    private val mapTasks = HoodieRoutingShuffle.mapTasks(shuffle)
+    private val mapTasks = RoutingShuffle.mapTasks(shuffle)
 
     private def reducerOf(fileId: String): Int = partitioner.getPartition(UPDATE_BUCKET_PREFIX + fileId)
 
