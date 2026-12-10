@@ -190,6 +190,23 @@ class ITTestHoodieVectorSearchSQL {
             .orElseThrow(() -> new AssertionError("row 1 is missing from the decimal query"));
     assertTrue((double) decimalMatch.getField(1) > 0.9d);
 
+    // Reviewer regression: ARRAY[1.0, 2.0] is DECIMAL; its top match is id=1 with cos = 2/sqrt(5).
+    TableResult reviewerQueryResult =
+        tableEnv.executeSql(
+            "SELECT id, score\n"
+                + "FROM TABLE(\n"
+                + "  VECTOR_SEARCH(\n"
+                + "    TABLE docs,\n"
+                + "    DESCRIPTOR(embedding),\n"
+                + "    ARRAY[1.0, 2.0],\n"
+                + "    1\n"
+                + "  )\n"
+                + ")");
+    List<Row> reviewerRows = CollectionUtil.iteratorToList(reviewerQueryResult.collect());
+    assertEquals(1, reviewerRows.size());
+    assertEquals(1, reviewerRows.get(0).getField(0));
+    assertEquals(0.8944271909999159d, (double) reviewerRows.get(0).getField(1), 1e-12);
+
     // The view projects (id, embedding); the search column index must use that layout, not the
     // full table layout where index 1 is ts.
     tableEnv.executeSql("CREATE VIEW docs_view AS SELECT id, embedding FROM docs");

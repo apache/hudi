@@ -103,8 +103,10 @@ public class HoodieLookupTableReader implements Serializable, Closeable {
       }
       if (pendingSplits.isEmpty()) {
         if (splitOpen) {
-          inputFormat.close();
+          // Clear the flag before closing so a failed close cannot lead to a second close from
+          // the caller's cleanup path.
           splitOpen = false;
+          inputFormat.close();
         }
         return null;
       }

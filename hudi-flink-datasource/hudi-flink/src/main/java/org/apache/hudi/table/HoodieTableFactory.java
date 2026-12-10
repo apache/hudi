@@ -93,8 +93,8 @@ public class HoodieTableFactory implements DynamicTableSourceFactory, DynamicTab
     setupConfOptions(conf, context.getObjectIdentifier(), context.getCatalogTable(), schema);
     checkBaseFileFormatForRead(conf);
     boolean streamingExecution =
-        context.getConfiguration().getOptional(ExecutionOptions.RUNTIME_MODE)
-            .orElse(RuntimeExecutionMode.BATCH) == RuntimeExecutionMode.STREAMING;
+        context.getConfiguration().get(ExecutionOptions.RUNTIME_MODE)
+            == RuntimeExecutionMode.STREAMING;
     return new HoodieTableSource(
         SerializableSchema.create(schema),
         path,

@@ -24,8 +24,6 @@ import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestTableEnvs;
 
-import org.apache.flink.api.common.RuntimeExecutionMode;
-import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.EnvironmentSettings;
@@ -212,7 +210,6 @@ class ITTestHoodieVectorSearchValidation {
         StreamTableEnvironment.create(
             StreamExecutionEnvironment.getExecutionEnvironment(),
             EnvironmentSettings.newInstance().inStreamingMode().build());
-    tableEnv.getConfig().set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
     tableEnv.executeSql(
         "CREATE TABLE docs (\n"
             + "  uuid STRING,\n"

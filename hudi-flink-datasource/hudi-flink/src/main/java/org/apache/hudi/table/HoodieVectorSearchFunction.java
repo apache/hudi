@@ -137,9 +137,10 @@ public class HoodieVectorSearchFunction
       return Collections.emptyList();
     }
     double[] query = toQueryVector(queryArray);
-    if (query == null || query.length == 0) {
+    if (query == null) {
       return Collections.emptyList();
     }
+    validateQueryDimension(query);
     query = normalize(query);
     double queryNorm = norm(query);
 
@@ -190,19 +191,12 @@ public class HoodieVectorSearchFunction
   }
 
   private void loadSnapshot() throws IOException {
-    if (snapshotReader.get() == null) {
-      this.rows = new Object[0][];
-      this.vectors = new double[0][];
-      this.vectorNorms = new double[0];
-      return;
-    }
-
     List<Object[]> loadedRows = new ArrayList<>();
     List<double[]> loadedVectors = new ArrayList<>();
     List<Double> loadedNorms = new ArrayList<>();
     TypeSerializer<RowData> serializer = InternalSerializers.create(tableRowType);
-    HoodieLookupTableReader reader = new HoodieLookupTableReader(snapshotReader, conf, inputSplits);
-    try {
+    try (HoodieLookupTableReader reader =
+        new HoodieLookupTableReader(snapshotReader, conf, inputSplits)) {
       reader.open();
       RowData record;
       while ((record = reader.read(null)) != null) {
@@ -219,8 +213,6 @@ public class HoodieVectorSearchFunction
         loadedVectors.add(vector);
         loadedNorms.add(vector == null ? 0.0d : norm(vector));
       }
-    } finally {
-      reader.close();
     }
 
     this.rows = loadedRows.toArray(new Object[0][]);
@@ -230,6 +222,19 @@ public class HoodieVectorSearchFunction
       this.vectorNorms[i] = loadedNorms.get(i);
     }
     log.info("Loaded {} row(s) for exact vector search", this.rows.length);
+  }
+
+  private void validateQueryDimension(double[] query) {
+    if (query.length == 0) {
+      for (double[] vector : vectors) {
+        if (vector != null && vector.length != 0) {
+          throw new IllegalArgumentException(
+              String.format(
+                  "Vector dimension mismatch: the query has 0 dimensions but the reference table has %d",
+                  vector.length));
+        }
+      }
+    }
   }
 
   private RowData toResultRow(int rowIndex, double score) {
@@ -294,9 +299,11 @@ public class HoodieVectorSearchFunction
       }
       return vector;
     }
+    if (array instanceof BinaryArrayData) {
+      return toBinaryQueryVector((BinaryArrayData) array);
+    }
 
     double[] vector = new double[size];
-    boolean allZero = true;
     for (int i = 0; i < size; i++) {
       if (array.isNullAt(i)) {
         return null;
@@ -306,26 +313,41 @@ public class HoodieVectorSearchFunction
         throw new IllegalArgumentException("Query vector contains a non-finite value");
       }
       vector[i] = value;
-      allZero &= value == 0.0d;
     }
-    if (!allZero) {
-      return vector;
-    }
+    return vector;
+  }
 
-    // A SQL literal such as ARRAY[0.0, 1.0] is a DECIMAL array. Its binary layout is not a
-    // float/double array, and the primitive getters above return zero. The unscaled long values
-    // preserve the direction, and cosine similarity is scale-invariant.
-    if (array instanceof BinaryArrayData) {
-      double[] decimal = new double[size];
-      boolean anyNonZero = false;
-      for (int i = 0; i < size; i++) {
-        long unscaled = array.getLong(i);
-        decimal[i] = (double) unscaled;
-        anyNonZero |= unscaled != 0L;
+  /**
+   * Flink 2.2 does not pass the query column's logical type to {@code VectorSearchFunction}; the
+   * query reaches the function as an {@link ArrayData}. Decode a binary query from its element
+   * width, which is the only layout information carried by the value: 4 bytes is FLOAT, 8 bytes is
+   * DOUBLE for a DOUBLE search column or an unscaled DECIMAL for a FLOAT search column, and 16
+   * bytes is a wide DECIMAL.
+   */
+  private double[] toBinaryQueryVector(BinaryArrayData array) {
+    int size = array.size();
+    int header = BinaryArrayData.calculateHeaderInBytes(size);
+    int elementWidth = (array.getSizeInBytes() - header) / size;
+    double[] vector = new double[size];
+    for (int i = 0; i < size; i++) {
+      if (array.isNullAt(i)) {
+        return null;
       }
-      if (anyNonZero) {
-        return decimal;
+      double value;
+      if (elementWidth == Float.BYTES) {
+        value = array.getFloat(i);
+      } else if (elementWidth == Long.BYTES) {
+        value = floatVector ? (double) array.getLong(i) : array.getDouble(i);
+      } else if (elementWidth == 2 * Long.BYTES) {
+        value = array.getDecimal(i, 38, 0).toBigDecimal().doubleValue();
+      } else {
+        throw new IllegalArgumentException(
+            "Unsupported query vector element width: " + elementWidth);
       }
+      if (!Double.isFinite(value)) {
+        throw new IllegalArgumentException("Query vector contains a non-finite value");
+      }
+      vector[i] = value;
     }
     return vector;
   }

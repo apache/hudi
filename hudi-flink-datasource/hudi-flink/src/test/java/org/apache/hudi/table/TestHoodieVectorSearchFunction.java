@@ -19,6 +19,7 @@
 package org.apache.hudi.table;
 
 import org.apache.hudi.adapter.CollectionInputFormatAdapter;
+import org.apache.hudi.table.lookup.HoodieLookupTableReader;
 
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.configuration.Configuration;
@@ -28,6 +29,7 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.binary.BinaryArrayData;
 import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
@@ -39,8 +41,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -285,6 +289,77 @@ class TestHoodieVectorSearchFunction {
   }
 
   @Test
+  void testAllZeroBinaryFloatQueryStaysOnFloatPath() throws Exception {
+    HoodieVectorSearchFunction function = function(row(1, 1.0f, 0.0f), row(2, 0.0f, 1.0f));
+    function.open();
+
+    RowData query = GenericRowData.of(BinaryArrayData.fromPrimitiveArray(new float[] {0.0f, 0.0f}));
+    List<RowData> results = new ArrayList<>(function.vectorSearch(2, query));
+
+    assertEquals(2, results.size());
+    assertEquals(0.0d, results.get(0).getDouble(2), 1e-9);
+    assertEquals(0.0d, results.get(1).getDouble(2), 1e-9);
+  }
+
+  @Test
+  void testEmptyQueryVectorFailsDimensionCheck() throws Exception {
+    HoodieVectorSearchFunction function = function(row(1, 1.0f, 0.0f));
+    function.open();
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> function.vectorSearch(1, query(new float[0])));
+  }
+
+  @Test
+  void testReadFailureIsNotMaskedByCloseFailure() {
+    FailingReadInputFormat input = new FailingReadInputFormat();
+    HoodieVectorSearchFunction function =
+        new HoodieVectorSearchFunction(
+            () -> input, new Configuration(), TABLE_ROW_TYPE, SEARCH_COLUMN_INDEX);
+
+    IOException exception = assertThrows(IOException.class, function::open);
+
+    assertEquals("read failed", exception.getMessage());
+    assertEquals(1, input.closeCalls);
+    assertEquals(1, exception.getSuppressed().length);
+    assertEquals("close failed", exception.getSuppressed()[0].getMessage());
+  }
+
+  @Test
+  void testSnapshotFormatIsConstructedOnce() throws Exception {
+    AtomicInteger constructions = new AtomicInteger();
+    HoodieVectorSearchFunction function =
+        new HoodieVectorSearchFunction(
+            () -> {
+              constructions.incrementAndGet();
+              return new CollectionInputFormatAdapter<RowData>(
+                  Arrays.asList(row(1, 1.0f, 0.0f)), InternalSerializers.create(TABLE_ROW_TYPE));
+            },
+            new Configuration(),
+            TABLE_ROW_TYPE,
+            SEARCH_COLUMN_INDEX);
+    function.open();
+
+    assertEquals(1, constructions.get());
+  }
+
+  @Test
+  void testReaderCloseFailureOnLastSplitIsNotRetried() throws Exception {
+    FailingCloseInputFormat input = new FailingCloseInputFormat();
+    HoodieLookupTableReader reader =
+        new HoodieLookupTableReader(() -> input, new Configuration());
+    reader.open();
+
+    assertNotNull(reader.read(null));
+    assertThrows(IOException.class, () -> reader.read(null));
+    assertEquals(1, input.closeCalls);
+
+    reader.close();
+    assertEquals(1, input.closeCalls);
+  }
+
+  @Test
   void testPartialOpenClosesSplitAndPreservesOriginalException() throws Exception {
     FailingOpenInputFormat input = new FailingOpenInputFormat();
     HoodieVectorSearchFunction function =
@@ -297,6 +372,45 @@ class TestHoodieVectorSearchFunction {
     assertEquals(1, input.closeCalls);
     assertEquals(1, exception.getSuppressed().length);
     assertEquals("close failed", exception.getSuppressed()[0].getMessage());
+  }
+
+  private static final class FailingReadInputFormat
+      extends CollectionInputFormatAdapter<RowData> {
+    private int closeCalls;
+
+    private FailingReadInputFormat() {
+      super(
+          Collections.singletonList(row(1, 1.0f, 0.0f)),
+          InternalSerializers.create(TABLE_ROW_TYPE));
+    }
+
+    @Override
+    public RowData nextRecord(RowData reuse) throws IOException {
+      throw new IOException("read failed");
+    }
+
+    @Override
+    public void close() throws IOException {
+      closeCalls++;
+      throw new IOException("close failed");
+    }
+  }
+
+  private static final class FailingCloseInputFormat
+      extends CollectionInputFormatAdapter<RowData> {
+    private int closeCalls;
+
+    private FailingCloseInputFormat() {
+      super(
+          Collections.singletonList(row(1, 1.0f, 0.0f)),
+          InternalSerializers.create(TABLE_ROW_TYPE));
+    }
+
+    @Override
+    public void close() throws IOException {
+      closeCalls++;
+      throw new IOException("close failed");
+    }
   }
 
   private static final class CountingInputFormat
