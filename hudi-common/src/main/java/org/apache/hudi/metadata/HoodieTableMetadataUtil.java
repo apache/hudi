@@ -1667,7 +1667,7 @@ public class HoodieTableMetadataUtil {
    * @param instant  The Rollback operation to read
    * @param timeline instant of timeline from dataset.
    */
-  private static List<String> getRollbackedCommits(HoodieInstant instant, HoodieActiveTimeline timeline, InstantGenerator factory) {
+  public static List<String> getRollbackedCommits(HoodieInstant instant, HoodieTimeline timeline, InstantGenerator factory) {
     try {
       List<String> commitsToRollback;
       if (instant.getAction().equals(HoodieTimeline.ROLLBACK_ACTION)) {
@@ -2566,7 +2566,7 @@ public class HoodieTableMetadataUtil {
     metaClient.buildIndexDefinition(indexDefinition);
   }
 
-  private static TypedProperties getFileGroupReaderPropertiesFromStorageConf(StorageConfiguration<?> storageConf) {
+  public static TypedProperties getFileGroupReaderPropertiesFromStorageConf(StorageConfiguration<?> storageConf) {
     TypedProperties properties = new TypedProperties();
     properties.setProperty(MAX_MEMORY_FOR_MERGE.key(),
         Long.toString(storageConf.getLong(MAX_MEMORY_FOR_COMPACTION.key(), DEFAULT_MAX_MEMORY_FOR_SPILLABLE_MAP_IN_BYTES)));

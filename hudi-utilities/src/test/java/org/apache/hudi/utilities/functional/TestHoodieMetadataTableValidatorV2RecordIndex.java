@@ -1,0 +1,731 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.hudi.utilities.functional;
+
+import org.apache.hudi.client.SparkRDDWriteClient;
+import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.client.transaction.lock.InProcessLockProvider;
+import org.apache.hudi.common.config.HoodieCommonConfig;
+import org.apache.hudi.common.config.HoodieMemoryConfig;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
+import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
+import org.apache.hudi.common.model.HoodieKey;
+import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.WriteConcurrencyMode;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.marker.MarkerType;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.config.HoodieCleanConfig;
+import org.apache.hudi.config.HoodieLockConfig;
+import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieValidationException;
+import org.apache.hudi.metadata.HoodieTableMetadata;
+import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
+import org.apache.hudi.utilities.HoodieMetadataTableValidator;
+import org.apache.hudi.utilities.HoodieMetadataTableValidatorV2;
+import org.apache.hudi.utilities.util.MismatchReportWriter;
+import org.apache.hudi.utilities.util.RecordIndexDimension;
+import org.apache.hudi.utilities.util.RecordIndexDimension.Outcome;
+import org.apache.hudi.utilities.util.RecordIndexReportWriter;
+import org.apache.hudi.utilities.util.RecordIndexTally;
+import org.apache.hudi.utilities.util.RecordIndexVerdict;
+import org.apache.hudi.utilities.util.ValidationMode;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The record index dimension of the v2 validator over real tables: global and partitioned record
+ * index, COW and MOR, with table activity injected at the dimension's seams.
+ */
+class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordIndexTestBase {
+
+  static Stream<Arguments> morShapes() {
+    return Stream.of(Arguments.of(HoodieTableType.MERGE_ON_READ, false), Arguments.of(HoodieTableType.MERGE_ON_READ, true));
+  }
+
+  static Stream<Arguments> globalShapes() {
+    return shapes().filter(a -> !((Boolean) a.get()[1]));
+  }
+
+  // Every shape on the current version, plus global RLI on table version 6 (partitioned RLI is 1.x only).
+  static Stream<Arguments> versionedShapes() {
+    return Stream.concat(
+        shapes().map(a -> Arguments.of(a.get()[0], a.get()[1], CURRENT_TABLE_VERSION)),
+        Stream.of(Arguments.of(HoodieTableType.COPY_ON_WRITE, false, V6), Arguments.of(HoodieTableType.MERGE_ON_READ, false, V6)));
+  }
+
+  static Stream<Arguments> versionedMorShapes() {
+    return versionedShapes().filter(a -> a.get()[0] == HoodieTableType.MERGE_ON_READ);
+  }
+
+  // ------------------------------------------------------------------ healthy tables and findings
+
+  @ParameterizedTest
+  @MethodSource("versionedShapes")
+  void healthyTablePasses(HoodieTableType type, boolean partitioned, int version) throws Exception {
+    createTable(type, partitioned, version);
+    metaClient.reloadTableConfig();
+    assertEquals(version, metaClient.getTableConfig().getTableVersion().versionCode());
+    if (type == HoodieTableType.MERGE_ON_READ) {
+      assertTrue(anyLatestSliceHasLogFiles(), "the deletes must sit in log files");
+    }
+    RliRun run = run(validator(ValidationMode.EXHAUSTIVE, false));
+    run.assertOutcome(Outcome.PASS);
+    assertTrue(run.passed);
+    assertEquals(live.size(), run.result.getTally().count(RecordIndexVerdict.MATCH));
+    assertEquals(0, run.result.getTally().findingCount());
+    assertFalse(run.result.getReportDir().isPresent());
+  }
+
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void copiedBaseFileFails(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    List<HoodieBaseFile> sameGroup = twoLatestBaseFilesInOnePartition();
+    int copiedKeys = keysIn(sameGroup.get(0).getStoragePath()).size();
+    int overwrittenKeys = keysIn(sameGroup.get(1).getStoragePath()).size();
+    copyFile(sameGroup.get(0).getStoragePath(), sameGroup.get(1).getStoragePath());
+
+    HoodieMetadataTableValidatorV2 validator = validator(ValidationMode.EXHAUSTIVE, false);
+    RliRun run = run(validator);
+    run.assertOutcome(Outcome.FAIL);
+    assertFalse(run.passed);
+    RecordIndexTally tally = run.result.getTally();
+    assertTrue(tally.count(RecordIndexVerdict.DUPLICATE_KEY) > 0, tally.toString());
+    if (type == HoodieTableType.COPY_ON_WRITE) {
+      // No log files, so each file's keys are exactly what the file holds.
+      assertEquals(copiedKeys, tally.count(RecordIndexVerdict.DUPLICATE_KEY), tally.toString());
+      assertEquals(overwrittenKeys, tally.count(RecordIndexVerdict.STALE_ENTRY), tally.toString());
+    }
+    assertTrue(validator.hasValidationFailure());
+    assertTrue(validator.getThrowables().get(0) instanceof HoodieValidationException);
+    assertTrue(validator.getThrowables().get(0).getMessage().contains("DUPLICATE_KEY="),
+        validator.getThrowables().get(0).getMessage());
+
+    String reportDir = run.result.getReportDir().get();
+    Map<String, Long> written = verdictsWritten(reportDir);
+    for (RecordIndexVerdict verdict : RecordIndexVerdict.values()) {
+      if (verdict != RecordIndexVerdict.MATCH) {
+        assertEquals(tally.count(verdict), written.getOrDefault(verdict.name(), 0L).longValue(), verdict.name());
+      }
+    }
+    assertEquals(String.valueOf(tally.findingCount()), new String(readAll(
+        new StoragePath(reportDir, MismatchReportWriter.COMPLETE_MARKER)), StandardCharsets.UTF_8));
+    assertTrue(reportDir.endsWith("/" + RecordIndexReportWriter.LEAF_DIR), reportDir);
+  }
+
+  @Test
+  void copiedBaseFileFailsFastWithoutReport() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    List<HoodieBaseFile> sameGroup = twoLatestBaseFilesInOnePartition();
+    copyFile(sameGroup.get(0).getStoragePath(), sameGroup.get(1).getStoragePath());
+
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.FAIL_FAST, false);
+    config.ignoreFailed = false;
+    RliRun run = run(new HoodieMetadataTableValidatorV2(jsc, config, new Properties()));
+    run.assertOutcome(Outcome.FAIL);
+    assertTrue(run.thrown instanceof HoodieValidationException, String.valueOf(run.thrown));
+    assertFalse(run.result.getReportDir().isPresent());
+    assertFalse(storage.exists(new StoragePath(basePath, OUTPUT_DIR)));
+  }
+
+  // ------------------------------------------------------------------ activity after the pin
+
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void commitAfterPinPasses(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    int atPin = live.size();
+    RliRun run = runWith(afterPin(tPrev -> {
+      List<HoodieRecord> records = new ArrayList<>(dataGen.generateInserts("010", 20));
+      records.addAll(dataGen.generateUpdates("010", new ArrayList<>(live.values()).subList(0, 20)));
+      upsert(rliWriteConfig().build(), records);
+    }));
+    run.assertOutcome(Outcome.PASS);
+    assertEquals(atPin, run.result.getTally().count(RecordIndexVerdict.MATCH));
+    assertEquals(atPin + 20, live.size());
+  }
+
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void clusteringAfterPinPasses(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    int atPin = live.size();
+    boolean[] clustered = {false};
+    RliRun run = runWith(afterPin(tPrev -> {
+      try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+        Option<String> instant = client.scheduleClustering(Option.empty());
+        assertTrue(instant.isPresent(), "clustering must be scheduled");
+        client.cluster(instant.get(), true);
+        clustered[0] = true;
+      }
+    }));
+    assertTrue(clustered[0]);
+    run.assertOutcome(Outcome.PASS);
+    assertEquals(atPin, run.result.getTally().count(RecordIndexVerdict.MATCH));
+  }
+
+  @ParameterizedTest
+  @MethodSource("morShapes")
+  void compactionAfterPinPasses(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    int atPin = live.size();
+    boolean[] compacted = {false};
+    RliRun run = runWith(afterPin(tPrev -> {
+      try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+        Option<String> instant = client.scheduleCompaction(Option.empty());
+        assertTrue(instant.isPresent(), "compaction must be scheduled");
+        client.compact(instant.get(), true);
+        compacted[0] = true;
+      }
+    }));
+    assertTrue(compacted[0]);
+    run.assertOutcome(Outcome.PASS);
+    assertEquals(atPin, run.result.getTally().count(RecordIndexVerdict.MATCH));
+  }
+
+  /** A write inflight at the pin that completes before either side is read is seen by neither. */
+  @ParameterizedTest
+  @MethodSource("versionedShapes")
+  void inflightWriteAcrossPinPasses(HoodieTableType type, boolean partitioned, int version) throws Exception {
+    createTable(type, partitioned, version);
+    int atPin = live.size();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+      String instant = client.startCommit();
+      List<WriteStatus> statuses;
+      if (type == HoodieTableType.MERGE_ON_READ) {
+        // Log delete blocks: leaked to the data side they would read as STALE entries.
+        List<HoodieKey> keys = new ArrayList<>(live.values()).subList(0, 15).stream()
+            .map(HoodieRecord::getKey).collect(Collectors.toList());
+        statuses = client.delete(jsc.parallelize(keys, 2), instant).collect();
+      } else {
+        // New base files: leaked to the data side they would read as MISSING keys.
+        statuses = client.insert(jsc.parallelize(dataGen.generateInserts(instant, 20), 2), instant).collect();
+      }
+      assertNoWriteErrors(statuses);
+      RliRun run = runWith(afterPin(tPrev -> {
+        assertTrue(tPrev.filterInflightsAndRequested().containsInstant(instant));
+        client.commit(instant, jsc.parallelize(statuses));
+      }));
+      assertTrue(metaClient.reloadActiveTimeline().filterCompletedInstants().containsInstant(instant));
+      run.assertOutcome(Outcome.PASS);
+      assertEquals(atPin, run.result.getTally().count(RecordIndexVerdict.MATCH));
+    }
+  }
+
+  /**
+   * A write inflight at the pin and older than a completed one: the pinned timeline, not the latest
+   * completed instant, is what keeps its log blocks out of the data side.
+   */
+  @ParameterizedTest
+  @MethodSource("versionedMorShapes")
+  void olderInflightWriteAcrossPinPasses(HoodieTableType type, boolean partitioned, int version) throws Exception {
+    createTable(type, partitioned, version);
+    HoodieWriteConfig multiWriter = multiWriterConfig();
+    SparkRDDWriteClient older = getHoodieWriteClient(multiWriter, false);
+    try {
+      String olderInstant = older.startCommit();
+      List<HoodieKey> keys = new ArrayList<>(live.values()).subList(0, 15).stream()
+          .map(HoodieRecord::getKey).collect(Collectors.toList());
+      List<WriteStatus> statuses = older.delete(jsc.parallelize(keys, 2), olderInstant).collect();
+      assertNoWriteErrors(statuses);
+      String newerInstant;
+      try (SparkRDDWriteClient newer = getHoodieWriteClient(multiWriter, false)) {
+        newerInstant = newer.startCommit();
+        List<HoodieRecord> records = dataGen.generateInserts(newerInstant, 20);
+        List<WriteStatus> newerStatuses = newer.insert(jsc.parallelize(records, 2), newerInstant).collect();
+        assertNoWriteErrors(newerStatuses);
+        assertTrue(newer.commit(newerInstant, jsc.parallelize(newerStatuses)));
+        records.forEach(r -> live.put(r.getRecordKey(), r));
+      }
+      int atPin = live.size();
+      RliRun run = runWith(afterPin(tPrev -> {
+        assertTrue(tPrev.filterInflightsAndRequested().containsInstant(olderInstant));
+        assertTrue(tPrev.filterCompletedInstants().containsInstant(newerInstant));
+        assertTrue(compare(olderInstant, newerInstant) < 0);
+        assertTrue(older.commit(olderInstant, jsc.parallelize(statuses)));
+      }));
+      assertNull(run.thrown, String.valueOf(run.thrown));
+      assertTrue(metaClient.reloadActiveTimeline().filterCompletedInstants().containsInstant(olderInstant));
+      run.assertOutcome(Outcome.PASS);
+      assertEquals(atPin, run.result.getTally().count(RecordIndexVerdict.MATCH));
+    } finally {
+      older.close();
+    }
+  }
+
+  /** A data compaction pending at the pin: the merged slice spans the plan's base and the newer logs. */
+  @ParameterizedTest
+  @MethodSource("morShapes")
+  void pendingCompactionAtPinPasses(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    String compaction;
+    try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+      Option<String> scheduled = client.scheduleCompaction(Option.empty());
+      compaction = scheduled.get();
+    }
+    List<HoodieRecord> records = new ArrayList<>(dataGen.generateInserts("030", 20));
+    records.addAll(dataGen.generateUpdates("030", new ArrayList<>(live.values()).subList(0, 20)));
+    upsert(rliWriteConfig().build(), records);
+    delete(rliWriteConfig().build(), new ArrayList<>(live.values()).subList(20, 25));
+    assertTrue(metaClient.reloadActiveTimeline().filterPendingCompactionTimeline().containsInstant(compaction));
+
+    RliRun run = run(validator(ValidationMode.EXHAUSTIVE, false));
+    run.assertOutcome(Outcome.PASS);
+    assertEquals(live.size(), run.result.getTally().count(RecordIndexVerdict.MATCH));
+  }
+
+  /**
+   * A metadata table compaction pending at the pin. Induced by removing a completed compaction's
+   * commit file, which leaves it exactly as an in-progress one: plan and new base files on storage.
+   */
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void pendingMetadataCompactionAtPinPasses(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    String before = latestMetadataCompaction();
+    upsert(rliWriteConfig(HoodieMetadataConfig.newBuilder().withMaxNumDeltaCommitsBeforeCompaction(1)).build(),
+        dataGen.generateInserts("040", 10));
+    HoodieTableMetaClient mdt = metadataMetaClient();
+    HoodieInstant compaction = mdt.getActiveTimeline().getCommitTimeline().filterCompletedInstants().lastInstant().get();
+    assertTrue(compare(compaction.requestedTime(), before) > 0, "the metadata table must have compacted");
+    deleteFromStorage(new StoragePath(mdt.getTimelinePath(), mdt.getInstantFileNameGenerator().getFileName(compaction)));
+    assertTrue(metadataMetaClient().getActiveTimeline().filterPendingCompactionTimeline()
+        .containsInstant(compaction.requestedTime()), "the metadata compaction must read as pending");
+
+    RliRun run = run(validator(ValidationMode.EXHAUSTIVE, false));
+    run.assertOutcome(Outcome.PASS);
+    assertEquals(live.size(), run.result.getTally().count(RecordIndexVerdict.MATCH));
+  }
+
+  /** {@code _hoodie_is_deleted=true} upserts drop keys on both sides. */
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void softDeletesPass(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    List<HoodieRecord> deleted = new ArrayList<>(live.values()).subList(0, 12);
+    softDelete(rliWriteConfig().build(), deleted);
+    RliRun run = run(validator(ValidationMode.EXHAUSTIVE, false));
+    run.assertOutcome(Outcome.PASS);
+    assertEquals(live.size(), run.result.getTally().count(RecordIndexVerdict.MATCH));
+    assertEquals(0, run.result.getTally().findingCount());
+  }
+
+  /** A data commit plus a metadata compaction inside the bracket is refused by the pin. */
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void commitAndMetadataCompactionInsideBracketIsRefusedByPin(HoodieTableType type, boolean partitioned)
+      throws Exception {
+    createTable(type, partitioned);
+    String mdtCompactionBefore = latestMetadataCompaction();
+    int[] attempts = {0};
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc,
+        rliConfig(ValidationMode.FAIL_FAST, false), new Properties()) {
+      @Override
+      protected PinResult pinMetadataSnapshot(SnapshotAttempt attempt) throws IOException {
+        return super.pinMetadataSnapshot(new SnapshotAttempt() {
+          @Override
+          public HoodieTimeline buildSnapshot() throws IOException {
+            HoodieTimeline tPrev = attempt.buildSnapshot();
+            if (attempts[0]++ == 0) {
+              HoodieWriteConfig compacting = rliWriteConfig(HoodieMetadataConfig.newBuilder()
+                  .withMaxNumDeltaCommitsBeforeCompaction(1)).build();
+              upsert(compacting, dataGen.generateInserts("020", 10));
+              upsert(compacting, dataGen.generateInserts("021", 10));
+            }
+            return tPrev;
+          }
+
+          @Override
+          public HoodieTimeline reReadTimeline() {
+            return attempt.reReadTimeline();
+          }
+
+          @Override
+          public void discardSnapshot() throws IOException {
+            attempt.discardSnapshot();
+          }
+        });
+      }
+    };
+    RliRun run = run(validator);
+    assertTrue(compare(latestMetadataCompaction(), mdtCompactionBefore) > 0, "the metadata table must have compacted");
+    assertTrue(attempts[0] >= 2, "the first attempt must be refused");
+    assertTrue(run.result.getOutcome() == Outcome.PASS || run.result.getOutcome() == Outcome.PINNING_SKIPPED,
+        run.result.toString());
+    assertTrue(run.passed);
+    assertEquals(0, run.result.getTally().findingCount());
+  }
+
+  // ------------------------------------------------------------------ inconclusive runs
+
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void deletedPinnedFileIsInconclusive(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    Properties props = new Properties();
+    props.setProperty(HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key(), "7");
+    HoodieMetadataTableValidatorV2 validator =
+        new HoodieMetadataTableValidatorV2(jsc, rliConfig(ValidationMode.FAIL_FAST, false), props);
+    validator.setPhaseObserver(afterPin(tPrev -> {
+      StoragePath rliFile = anyRecordIndexFile(partitioned ? ".log." : ".hfile");
+      deleteFromStorage(rliFile);
+    }));
+    RliRun run = run(validator);
+    assertInconclusiveOnAMissingFile(run);
+    assertTrue(run.result.getReason().get().contains(HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key() + " (validator config: 7)"),
+        run.result.getReason().get());
+  }
+
+  @ParameterizedTest
+  @MethodSource("globalShapes")
+  void deletedPinnedDataFileIsInconclusive(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    RliRun run = runWith(afterPin(tPrev -> deleteFromStorage(twoLatestBaseFilesInOnePartition().get(0).getStoragePath())));
+    assertInconclusiveOnAMissingFile(run);
+    assertFalse(run.result.getReason().get().contains("(validator config"), run.result.getReason().get());
+  }
+
+  private static void assertInconclusiveOnAMissingFile(RliRun run) {
+    run.assertOutcome(Outcome.INCONCLUSIVE);
+    assertTrue(run.passed);
+    String reason = run.result.getReason().get();
+    assertTrue(reason.contains("could not read"), reason);
+    assertTrue(reason.contains("FileNotFoundException") || reason.contains("NoSuchFileException"), reason);
+    assertTrue(reason.contains("the scan outlasted cleaner retention or a pinned file was removed"), reason);
+    assertTrue(run.logged(RecordIndexDimension.INCONCLUSIVE_MARKER));
+  }
+
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void rollbackOfCompletedInstantIsInconclusive(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    String latest = metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant()
+        .get().requestedTime();
+    HoodieMetadataTableValidatorV2 validator = validator(ValidationMode.FAIL_FAST, false);
+    validator.setPhaseObserver(new HoodieMetadataTableValidatorV2.PhaseObserver() {
+      @Override
+      public void beforeRecordIndexPostScanTimelineRead() {
+        try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+          assertTrue(client.rollback(latest));
+        }
+      }
+    });
+    RliRun run = run(validator);
+    run.assertOutcome(Outcome.INCONCLUSIVE);
+    assertTrue(run.passed);
+    assertTrue(run.result.getReason().get().contains(latest), run.result.getReason().get());
+    assertTrue(run.logged(RecordIndexDimension.INCONCLUSIVE_MARKER));
+  }
+
+  // ------------------------------------------------------------------ applicability and isolation
+
+  @Test
+  void inflightRecordIndexIsNotApplicable() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    Properties inflight = new Properties();
+    inflight.setProperty(HoodieTableConfig.TABLE_METADATA_PARTITIONS_INFLIGHT.key(), RLI_DIR);
+    HoodieTableConfig.update(storage, metaClient.getMetaPath(), inflight);
+    RliRun run = run(validator(ValidationMode.EXHAUSTIVE, false));
+    run.assertOutcome(Outcome.NOT_APPLICABLE);
+    assertTrue(run.passed);
+  }
+
+  @Test
+  void virtualKeyTableIsNotApplicable() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    Properties virtualKeys = new Properties();
+    virtualKeys.setProperty(HoodieTableConfig.POPULATE_META_FIELDS.key(), "false");
+    // The mode supersedes the legacy flag once set, and a table created here has it set to ALL.
+    virtualKeys.setProperty(HoodieTableConfig.META_FIELDS_MODE.key(), "NONE");
+    HoodieTableConfig.update(storage, metaClient.getMetaPath(), virtualKeys);
+    RliRun run = run(validator(ValidationMode.EXHAUSTIVE, false));
+    run.assertOutcome(Outcome.NOT_APPLICABLE);
+    assertTrue(run.passed);
+    assertEquals("table does not populate meta fields", run.result.getReason().get());
+  }
+
+  @Test
+  void unpinnableRecordIndexIsPinningSkipped() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc,
+        rliConfig(ValidationMode.FAIL_FAST, false), new Properties()) {
+      @Override
+      protected PinResult pinMetadataSnapshot(SnapshotAttempt attempt) throws IOException {
+        return super.pinMetadataSnapshot(neverStable(attempt));
+      }
+    };
+    RliRun run = run(validator);
+    run.assertOutcome(Outcome.PINNING_SKIPPED);
+    assertTrue(run.passed);
+    assertTrue(run.result.getReason().get().contains("every one of the 3 attempts"), run.result.getReason().get());
+    assertTrue(run.logged(RecordIndexDimension.PINNING_SKIPPED_MARKER));
+  }
+
+  /** Exhaustive: a file-slice dimension that raises a real finding still lets the RLI dimension run. */
+  @Test
+  void exhaustiveFileDimensionFailureStillValidatesRli() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    List<HoodieBaseFile> sameGroup = twoLatestBaseFilesInOnePartition();
+    duplicateOf(sameGroup.get(0).getStoragePath());
+    copyFile(sameGroup.get(0).getStoragePath(), sameGroup.get(1).getStoragePath());
+
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.EXHAUSTIVE, true);
+    config.ignoreFailed = false;
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc, config, new Properties());
+    RliRun run = run(validator);
+    run.assertOutcome(Outcome.FAIL);
+    assertTrue(run.thrown instanceof HoodieValidationException, String.valueOf(run.thrown));
+    assertFalse(run.thrown.getMessage().startsWith("Record index validation (v2) failed"), run.thrown.getMessage());
+    assertTrue(validator.getThrowables().stream().anyMatch(t -> t.getMessage().contains("DUPLICATE_KEY=")),
+        String.valueOf(validator.getThrowables()));
+    assertTrue(run.result.getReportDir().isPresent());
+  }
+
+  /** Exhaustive: an unpinnable FS-MDT comparison raises, after the RLI dimension has run. */
+  @Test
+  void exhaustiveUnpinnedFileDimensionsStillValidateRli() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    int[] pins = {0};
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc,
+        rliConfig(ValidationMode.EXHAUSTIVE, true), new Properties()) {
+      @Override
+      protected PinResult pinMetadataSnapshot(SnapshotAttempt attempt) throws IOException {
+        // The first pin is the FS-MDT comparison's; the record index dimension pins after it.
+        return super.pinMetadataSnapshot(pins[0]++ == 0 ? neverStable(attempt) : attempt);
+      }
+    };
+    RliRun run = run(validator);
+    assertEquals(2, pins[0]);
+    run.assertOutcome(Outcome.PASS);
+    assertFalse(run.passed);
+    assertEquals(live.size(), run.result.getTally().count(RecordIndexVerdict.MATCH));
+    assertTrue(validator.getThrowables().stream().anyMatch(t -> t.getMessage().contains("Could not pin the metadata snapshot")),
+        String.valueOf(validator.getThrowables()));
+  }
+
+  @Test
+  void noRecordIndexIsNotApplicable() throws Exception {
+    initMetaClient(HoodieTableType.COPY_ON_WRITE, new Properties());
+    insert(writeConfig(HoodieMetadataConfig.newBuilder().enable(true)).build(), 50);
+    RliRun run = run(validator(ValidationMode.FAIL_FAST, false));
+    run.assertOutcome(Outcome.NOT_APPLICABLE);
+    assertTrue(run.passed);
+  }
+
+  /** A planted duplicate base file fails the duplicate dimension, and an RLI-only run never looks. */
+  @Test
+  void rliOnlyRunValidatesOnlyRli() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    duplicateOf(twoLatestBaseFilesInOnePartition().get(0).getStoragePath());
+
+    RliRun run = run(validator(ValidationMode.FAIL_FAST, false));
+    run.assertOutcome(Outcome.PASS);
+    assertTrue(run.passed);
+    assertFalse(runValidator(ValidationMode.FAIL_FAST, true, "", "", true, false),
+        "the planted duplicate must fail the duplicate dimension");
+  }
+
+  @ParameterizedTest
+  @MethodSource("morShapes")
+  void smallRowsPerTaskStillCompletes(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.FAIL_FAST, false);
+    config.recordIndexRowsPerTask = 10;
+    config.recordIndexReadParallelism = 2;
+    Properties props = new Properties();
+    props.setProperty(HoodieMetadataConfig.MAX_READER_MEMORY_PROP.key(), String.valueOf(1024 * 1024));
+    props.setProperty(HoodieCommonConfig.SPILLABLE_DISK_MAP_TYPE.key(), "BITCASK");
+    String compactionMemoryKey = HoodieMemoryConfig.MAX_MEMORY_FOR_COMPACTION.key();
+    jsc.hadoopConfiguration().set(compactionMemoryKey, String.valueOf(1024 * 1024));
+    RliRun run;
+    try {
+      run = run(new HoodieMetadataTableValidatorV2(jsc, config, props));
+    } finally {
+      jsc.hadoopConfiguration().unset(compactionMemoryKey);
+    }
+    run.assertOutcome(Outcome.PASS);
+    assertEquals(live.size(), run.result.getTally().count(RecordIndexVerdict.MATCH));
+    Pattern tasks = Pattern.compile("matching across (\\d+) task");
+    int matchTasks = run.log.stream().map(tasks::matcher).filter(Matcher::find)
+        .mapToInt(m -> Integer.parseInt(m.group(1))).findFirst().orElse(0);
+    assertTrue(matchTasks >= (live.size() * 2) / 10, "tasks=" + matchTasks);
+  }
+
+  @ParameterizedTest
+  @MethodSource("shapes")
+  void rliRowEstimateCoversEveryLiveKey(HoodieTableType type, boolean partitioned) throws Exception {
+    createTable(type, partitioned);
+    HoodieTableMetaClient mdt = metadataMetaClient();
+    String latest = mdt.getActiveTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
+    long estimate = RecordIndexDimension.estimateRliRows(mdt, latest);
+    // Over-estimates by design (updates and deletes count again), never under the live keys.
+    assertTrue(estimate >= live.size(), "estimate=" + estimate + " live=" + live.size());
+    assertEquals(0L, RecordIndexDimension.estimateRliRows(mdt, null));
+  }
+
+  // ------------------------------------------------------------------ the table
+
+  // Lazy failed-write cleaning, so a second writer leaves the first one's inflight write alone; direct
+  // markers, so closing one client's timeline server cannot break the other's write.
+  private HoodieWriteConfig multiWriterConfig() {
+    return rliWriteConfig()
+        .withMarkersType(MarkerType.DIRECT.name())
+        .withEmbeddedTimelineServerEnabled(false)
+        .withWriteConcurrencyMode(WriteConcurrencyMode.OPTIMISTIC_CONCURRENCY_CONTROL)
+        .withCleanConfig(HoodieCleanConfig.newBuilder()
+            .withFailedWritesCleaningPolicy(HoodieFailedWritesCleaningPolicy.LAZY).build())
+        .withLockConfig(HoodieLockConfig.newBuilder().withLockProvider(InProcessLockProvider.class).build())
+        .build();
+  }
+
+  private void softDelete(HoodieWriteConfig cfg, List<HoodieRecord> records) throws IOException {
+    try (SparkRDDWriteClient client = getHoodieWriteClient(cfg)) {
+      String instant = client.startCommit();
+      long later = System.currentTimeMillis() + 1_000_000L;
+      List<HoodieRecord> deletes = new ArrayList<>();
+      for (HoodieRecord record : records) {
+        deletes.add(new HoodieAvroIndexedRecord(record.getKey(), dataGen.generateRandomValueAsPerSchema(
+            HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA, record.getKey(), instant, false, true, later)));
+      }
+      List<WriteStatus> statuses = client.upsert(jsc.parallelize(deletes, 2), instant).collect();
+      assertNoWriteErrors(statuses);
+      client.commit(instant, jsc.parallelize(statuses));
+      records.forEach(r -> live.remove(r.getRecordKey()));
+    }
+  }
+
+  // The real snapshot build, against a re-read that never matches it: a continuously written table.
+  private static HoodieMetadataTableValidatorV2.SnapshotAttempt neverStable(HoodieMetadataTableValidatorV2.SnapshotAttempt attempt) {
+    return new HoodieMetadataTableValidatorV2.SnapshotAttempt() {
+      @Override
+      public HoodieTimeline buildSnapshot() throws IOException {
+        return attempt.buildSnapshot();
+      }
+
+      @Override
+      public HoodieTimeline reReadTimeline() {
+        return attempt.reReadTimeline().filter(instant -> false);
+      }
+
+      @Override
+      public void discardSnapshot() throws IOException {
+        attempt.discardSnapshot();
+      }
+    };
+  }
+
+  private boolean anyLatestSliceHasLogFiles() {
+    return Stream.of(dataGen.getPartitionPaths()).anyMatch(p -> latestSlices(p).stream().anyMatch(FileSlice::hasLogFiles));
+  }
+
+  private List<HoodieBaseFile> twoLatestBaseFilesInOnePartition() {
+    for (String partition : dataGen.getPartitionPaths()) {
+      List<HoodieBaseFile> baseFiles = latestSlices(partition).stream().filter(s -> s.getBaseFile().isPresent())
+          .map(s -> s.getBaseFile().get()).collect(Collectors.toList());
+      if (baseFiles.size() >= 2) {
+        return baseFiles;
+      }
+    }
+    throw new AssertionError("no partition holds two latest base files");
+  }
+
+  private StoragePath anyRecordIndexFile(String marker) {
+    try {
+      StoragePath rli = new StoragePath(HoodieTableMetadata.getMetadataTableBasePath(metaClient.getBasePath()), RLI_DIR);
+      for (StoragePathInfo info : storage.listDirectEntries(rli)) {
+        if (info.isFile() && info.getPath().getName().contains(marker)) {
+          return info.getPath();
+        }
+      }
+    } catch (IOException e) {
+      throw new RuntimeException(e);
+    }
+    throw new AssertionError("no record index file named *" + marker + "*");
+  }
+
+  private String latestMetadataCompaction() {
+    HoodieTableMetaClient mdt = HoodieTableMetaClient.builder().setConf(storageConf)
+        .setBasePath(HoodieTableMetadata.getMetadataTableBasePath(metaClient.getBasePath())).build();
+    return mdt.getActiveTimeline().getCommitTimeline().filterCompletedInstants().lastInstant()
+        .map(HoodieInstant::requestedTime).orElse("");
+  }
+
+  private static int compare(String a, String b) {
+    return a.compareTo(b);
+  }
+
+  // ------------------------------------------------------------------ running the validator
+
+  private RliRun runWith(HoodieMetadataTableValidatorV2.PhaseObserver observer) {
+    HoodieMetadataTableValidatorV2 validator = validator(ValidationMode.FAIL_FAST, false);
+    validator.setPhaseObserver(observer);
+    return run(validator);
+  }
+
+  @FunctionalInterface
+  private interface PinAction {
+    void run(HoodieTimeline tPrev) throws Exception;
+  }
+
+  private static HoodieMetadataTableValidatorV2.PhaseObserver afterPin(PinAction action) {
+    boolean[] called = {false};
+    return new HoodieMetadataTableValidatorV2.PhaseObserver() {
+      @Override
+      public void afterRecordIndexSnapshotPinned(HoodieTimeline tPrev) {
+        assertFalse(called[0], "the record index pin seam runs once");
+        called[0] = true;
+        try {
+          action.run(tPrev);
+        } catch (Exception e) {
+          throw new RuntimeException(e);
+        }
+      }
+    };
+  }
+}

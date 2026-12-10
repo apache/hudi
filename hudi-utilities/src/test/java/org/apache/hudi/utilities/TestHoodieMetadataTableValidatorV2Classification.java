@@ -50,6 +50,7 @@ import org.apache.hudi.utilities.util.ServiceActivityDelta;
 import org.apache.hudi.utilities.util.ValidationMode;
 import org.apache.hudi.utilities.util.Verdict;
 
+import com.beust.jcommander.JCommander;
 import org.apache.spark.SparkException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -71,6 +72,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -207,7 +209,7 @@ public class TestHoodieMetadataTableValidatorV2Classification {
   }
 
   /**
-   * A run that asks for neither dimension is refused before anything is read.
+   * A run that asks for no dimension is refused before anything is read.
    *
    * <p>It would list nothing, compare nothing and return {@code true}, which no caller can tell
    * from a run that examined the table and found it healthy — the worst answer this validator can
@@ -215,16 +217,16 @@ public class TestHoodieMetadataTableValidatorV2Classification {
    * surfaces as a configuration error rather than as an empty report directory an operator finds
    * later.
    *
-   * <p>The message must name <b>both</b> flags: an operator who deliberately turned one dimension
-   * off has to be told which other one they also have off, and naming only the combination leaves
-   * them to guess which two flags it means.
+   * <p>The message must name <b>all three</b> flags: an operator who deliberately turned one
+   * dimension off has to be told which others they also have off.
    */
   @Test
-  void bothDimensionsSwitchedOffIsRejected() {
+  void allThreeOffIsRejected() {
     HoodieMetadataTableValidator.Config config = new HoodieMetadataTableValidator.Config();
     config.basePath = "file:/tmp/validates-nothing";
     config.validateFsMdtDiff = false;
     config.validateDuplicateBaseFiles = false;
+    config.validateRecordIndexV2 = false;
     HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(
         null, config, new Properties(), Option.of(mock(HoodieTableMetaClient.class)));
 
@@ -234,6 +236,72 @@ public class TestHoodieMetadataTableValidatorV2Classification {
     assertTrue(thrown.getMessage().contains("--validate-fs-mdt-diff"), thrown.getMessage());
     assertTrue(thrown.getMessage().contains("--validate-duplicate-base-files"),
         thrown.getMessage());
+    assertTrue(thrown.getMessage().contains("--validate-record-index-v2"), thrown.getMessage());
+  }
+
+  /** Record index validation alone is a complete run, whatever the two file-slice switches say. */
+  @Test
+  void rliOnlyRunIsAccepted() {
+    boolean[][] fileSliceSwitches = {{false, false}, {true, false}, {false, true}};
+    for (boolean[] switches : fileSliceSwitches) {
+      HoodieMetadataTableValidator.Config config = new HoodieMetadataTableValidator.Config();
+      config.basePath = "file:/tmp/rli-only";
+      config.validateFsMdtDiff = switches[0];
+      config.validateDuplicateBaseFiles = switches[1];
+      config.validateRecordIndexV2 = true;
+      new HoodieMetadataTableValidatorV2(
+          null, config, new Properties(), Option.of(mock(HoodieTableMetaClient.class)))
+          .validateConfig();
+    }
+  }
+
+  /** Sizing knobs that would divide by zero or schedule no task are refused before anything is read. */
+  @Test
+  void nonPositiveRecordIndexSizingIsRejected() {
+    for (int knob = 0; knob < 2; knob++) {
+      HoodieMetadataTableValidator.Config config = new HoodieMetadataTableValidator.Config();
+      config.basePath = "file:/tmp/rli-sizing";
+      config.validateRecordIndexV2 = true;
+      if (knob == 0) {
+        config.recordIndexRowsPerTask = 0;
+      } else {
+        config.recordIndexReadParallelism = -1;
+      }
+      HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(
+          null, config, new Properties(), Option.of(mock(HoodieTableMetaClient.class)));
+      IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, validator::validateConfig);
+      assertTrue(thrown.getMessage().contains(knob == 0 ? "--record-index-rows-per-task"
+          : "--record-index-read-parallelism"), thrown.getMessage());
+    }
+    HoodieMetadataTableValidator.Config off = new HoodieMetadataTableValidator.Config();
+    off.basePath = "file:/tmp/rli-sizing";
+    off.recordIndexRowsPerTask = 0;
+    new HoodieMetadataTableValidatorV2(null, off, new Properties(), Option.of(mock(HoodieTableMetaClient.class)))
+        .validateConfig();
+  }
+
+  @Test
+  void recordIndexV2DefaultsAndParsing() {
+    HoodieMetadataTableValidator.Config defaults = new HoodieMetadataTableValidator.Config();
+    assertFalse(defaults.validateRecordIndexV2);
+    assertEquals(2_000_000L, defaults.recordIndexRowsPerTask);
+    assertEquals(200, defaults.recordIndexReadParallelism);
+
+    HoodieMetadataTableValidator.Config parsed = new HoodieMetadataTableValidator.Config();
+    JCommander.newBuilder().addObject(parsed).build().parse("--base-path", "file:/tmp/t",
+        "--validate-record-index-v2", "true", "--record-index-rows-per-task", "10",
+        "--record-index-read-parallelism", "7");
+    assertTrue(parsed.validateRecordIndexV2);
+    assertEquals(10L, parsed.recordIndexRowsPerTask);
+    assertEquals(7, parsed.recordIndexReadParallelism);
+    assertTrue(parsed.toString().contains("--validate-record-index-v2 true"), parsed.toString());
+    HoodieMetadataTableValidator.Config sameButOff = new HoodieMetadataTableValidator.Config();
+    JCommander.newBuilder().addObject(sameButOff).build().parse("--base-path", "file:/tmp/t",
+        "--record-index-rows-per-task", "10", "--record-index-read-parallelism", "7");
+    assertNotEquals(sameButOff, parsed);
+    sameButOff.validateRecordIndexV2 = true;
+    assertEquals(sameButOff, parsed);
+    assertEquals(sameButOff.hashCode(), parsed.hashCode());
   }
 
   /** A hidden sibling of the timeline is fine; only living <em>under</em> it is not. */

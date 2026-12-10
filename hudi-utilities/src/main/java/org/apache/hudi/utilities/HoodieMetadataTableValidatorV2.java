@@ -55,6 +55,8 @@ import org.apache.hudi.utilities.util.InstantBuckets;
 import org.apache.hudi.utilities.util.InstantStateIndex;
 import org.apache.hudi.utilities.util.MismatchRecord;
 import org.apache.hudi.utilities.util.MismatchReportWriter;
+import org.apache.hudi.utilities.util.RecordIndexDimension;
+import org.apache.hudi.utilities.util.RecordIndexReportWriter;
 import org.apache.hudi.utilities.util.ServiceActivityDelta;
 import org.apache.hudi.utilities.util.ValidationFailures;
 import org.apache.hudi.utilities.util.ValidationMode;
@@ -129,6 +131,9 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
 
   /** What the last exhaustive run wrote; empty in fail-fast mode or if no writing phase ran. */
   private Option<ValidationRunReports> runReports = Option.empty();
+
+  /** The record index dimension's conclusion; empty unless {@code --validate-record-index-v2} ran. */
+  private transient Option<RecordIndexDimension.Result> recordIndexResult = Option.empty();
 
   private transient HoodieTableMetaClient metaClient;
 
@@ -208,6 +213,19 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
      */
     default void afterDuplicatePostPhaseOneTimelineRead(HoodieTimeline tAftD) {
     }
+
+    /**
+     * Called once the record index snapshot is pinned, before either side is read; work here lands
+     * after the pin and must be invisible to both sides.
+     *
+     * @param tPrev the data timeline the record index snapshot was pinned to
+     */
+    default void afterRecordIndexSnapshotPinned(HoodieTimeline tPrev) {
+    }
+
+    /** Called once the record index scan has completed, immediately before its {@code T_aft} is read. */
+    default void beforeRecordIndexPostScanTimelineRead() {
+    }
   }
 
   /** Where the run stops to let a caller act on the table. Never null. */
@@ -233,6 +251,11 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     return runReports;
   }
 
+  /** Empty when {@code --validate-record-index-v2} is off or the run stopped before the dimension. */
+  public Option<RecordIndexDimension.Result> getRecordIndexResult() {
+    return recordIndexResult;
+  }
+
   public boolean hasValidationFailure() {
     for (Throwable throwable : throwables) {
       if (throwable instanceof HoodieValidationException) {
@@ -243,6 +266,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   }
 
   public boolean run() {
+    recordIndexResult = Option.empty();
     // Config errors surface before anything is read and do not depend on the table existing.
     validateConfig();
     if (metaClient == null) {
@@ -279,12 +303,64 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   }
 
   /**
-   * Runs the two independent dimensions. The duplicate-base-file dimension runs first so fail-fast
-   * can abort on it before the expensive FS-MDT DAG. Both switches off is rejected by
-   * {@link #validateConfig}. The FS-MDT switch is v2's own {@code --validate-fs-mdt-diff} (default
-   * on), not v1's {@code --validate-latest-file-slices}, which defaults to off.
+   * Runs the file-slice dimensions, then the record index dimension, which takes its own pin. Its
+   * INCONCLUSIVE, PINNING_SKIPPED and NOT_APPLICABLE outcomes pass; only FAIL changes the verdict.
+   * In exhaustive mode a file-slice dimension that concludes by raising still lets the record index
+   * dimension run; its exception is rethrown afterwards.
    */
   private boolean validate() throws Exception {
+    boolean fileDimensions;
+    HoodieValidationException fileDimensionsRaised = null;
+    try {
+      fileDimensions = !(cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles) || validateFileDimensions();
+    } catch (HoodieValidationException e) {
+      if (!cfg.validateRecordIndexV2 || parseValidationMode(cfg.validationMode) != ValidationMode.EXHAUSTIVE) {
+        throw e;
+      }
+      fileDimensionsRaised = e;
+      fileDimensions = false;
+    }
+    if (!cfg.validateRecordIndexV2) {
+      return fileDimensions;
+    }
+    RecordIndexDimension.Result rli;
+    try {
+      rli = doRecordIndexValidation(new HoodieSparkEngineContext(jsc));
+    } catch (Exception e) {
+      if (fileDimensionsRaised == null) {
+        throw e;
+      }
+      fileDimensionsRaised.addSuppressed(e);
+      throw fileDimensionsRaised;
+    }
+    recordIndexResult = Option.of(rli);
+    if (rli.getOutcome() != RecordIndexDimension.Outcome.FAIL) {
+      LOG.info("Record index validation (v2) of table {} concluded {}", cfg.basePath, rli.getOutcome());
+      if (fileDimensionsRaised != null) {
+        throw fileDimensionsRaised;
+      }
+      return fileDimensions;
+    }
+    HoodieValidationException failure = new HoodieValidationException(
+        RecordIndexDimension.failureMessage(cfg.basePath, rli.getTally()));
+    LOG.warn("Metadata table validation (v2) of the record index failed for table {} (report: {})", cfg.basePath,
+        rli.getReportDir().orElse("none"));
+    throwables.add(failure);
+    if (fileDimensionsRaised != null) {
+      throw fileDimensionsRaised;
+    }
+    if (!cfg.ignoreFailed) {
+      throw failure;
+    }
+    return false;
+  }
+
+  /**
+   * Runs the two independent file-slice dimensions. The duplicate-base-file dimension runs first so
+   * fail-fast can abort on it before the expensive FS-MDT DAG. The FS-MDT switch is v2's own
+   * {@code --validate-fs-mdt-diff} (default on), not v1's {@code --validate-latest-file-slices}.
+   */
+  private boolean validateFileDimensions() throws Exception {
     HoodieSparkEngineContext engineContext = new HoodieSparkEngineContext(jsc);
     List<String> allPartitions = enumeratePartitions(engineContext);
     if (allPartitions.isEmpty()) {
@@ -453,28 +529,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     // metaClient.getBasePath()); FileSystemViewManager caches by raw string, so cfg.basePath would
     // build a second, cold view.
     String basePath = metaClient.getBasePath().toString();
-
-    // Only RocksDB and the spillable map bound the driver view; see parseServerViewStorageType.
-    FileSystemViewStorageType serverViewStorageType = parseServerViewStorageType(cfg.fsViewStorageType);
-    FileSystemViewStorageConfig serverViewConfig = FileSystemViewStorageConfig.newBuilder()
-        .fromProperties(props)
-        .withStorageType(serverViewStorageType)
-        .withRocksDBPath(cfg.fsViewBaseStorePath)
-        .withBaseStoreDir(cfg.fsViewBaseStorePath)
-        .withMaxMemoryForView(driverViewMemoryBudget())
-        .build();
-    // Properties first so the settings this validator owns win over --hoodie-conf.
-    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
-        .withProperties(props)
-        .withPath(basePath)
-        .withMetadataConfig(metadataConfig)
-        .withFileSystemViewConfig(serverViewConfig)
-        .withEmbeddedTimelineServerEnabled(true)
-        // Forced off so --hoodie-conf cannot enable it. A reused service keeps the first creator's
-        // view storage config (possibly unbounded MEMORY), and a co-tenant on the same table shares
-        // its lifecycle, so whichever calls stopForBasePath first closes the server for both.
-        .withEmbeddedTimelineServerReuseEnabled(false)
-        .build();
+    HoodieWriteConfig writeConfig = servedViewWriteConfig(basePath, metadataConfig);
 
     // Hosts the metadata-backed view with reuse=true readers, so all partition requests share one
     // merged log scan, and points the write config's view storage at this driver.
@@ -616,6 +671,84 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
         }
       }
     }
+  }
+
+  /**
+   * Steps 1-4 of the record index dimension, with a timeline service of its own: its pin must
+   * bracket its own listing, which runs after the FS-MDT scan.
+   */
+  private RecordIndexDimension.Result doRecordIndexValidation(HoodieSparkEngineContext engineContext)
+      throws Exception {
+    metaClient.reloadTableConfig();
+    if (!RecordIndexDimension.isApplicable(metaClient.getTableConfig())) {
+      return RecordIndexDimension.Result.notApplicable(cfg.basePath, metaClient.getTableConfig());
+    }
+    String basePath = metaClient.getBasePath().toString();
+    HoodieWriteConfig writeConfig = servedViewWriteConfig(basePath,
+        HoodieMetadataConfig.newBuilder().enable(true).build());
+    EmbeddedTimelineService timelineService =
+        EmbeddedTimelineServerHelper.createEmbeddedTimelineService(engineContext, writeConfig);
+    RecordIndexSnapshot snapshot = new RecordIndexSnapshot(engineContext, writeConfig, basePath, timelineService);
+    try {
+      PinResult pin = pinMetadataSnapshot(snapshot);
+      if (!pin.isPinned()) {
+        return RecordIndexDimension.Result.pinningSkipped(cfg.basePath, pin.getAttempts());
+      }
+      if (!snapshot.pin.isApplicable()) {
+        return RecordIndexDimension.Result.notApplicable(cfg.basePath, metaClient.getTableConfig());
+      }
+      phaseObserver.afterRecordIndexSnapshotPinned(pin.getTimeline());
+
+      ValidationMode validationMode = parseValidationMode(cfg.validationMode);
+      // Shares the file-slice dimensions' run directory when they wrote one.
+      String runId = runReports.map(ValidationRunReports::getRunId).orElseGet(this::resolveRunId);
+      String outputRoot = StringUtils.isNullOrEmpty(cfg.validationOutputRoot) ? basePath : cfg.validationOutputRoot;
+      Option<String> reportDir = validationMode == ValidationMode.EXHAUSTIVE
+          ? Option.of(RecordIndexReportWriter.reportDir(outputRoot, cfg.validationOutputDir, runId))
+          : Option.empty();
+      // The view storage config is read only now: the service a pinning retry created is the live one.
+      RecordIndexDimension.Context ctx = new RecordIndexDimension.Context(validationMode, cfg.basePath, metaClient,
+          writeConfig.getViewStorageConfig(), props, cfg.recordIndexReadParallelism, cfg.recordIndexRowsPerTask,
+          Math.max(0, cfg.numRecordIndexErrorSamples), reportDir, runId);
+      return RecordIndexDimension.run(jsc, engineContext, ctx, snapshot.pin, () -> {
+        phaseObserver.beforeRecordIndexPostScanTimelineRead();
+        return readTimelineThroughASeparateMetaClient();
+      });
+    } finally {
+      try {
+        snapshot.currentService().stopForBasePath(basePath);
+      } catch (Exception e) {
+        LOG.warn("Could not stop the record index timeline service for table {}; the validation verdict is "
+            + "unaffected", cfg.basePath, e);
+      }
+    }
+  }
+
+  /**
+   * The write config a driver-hosted, metadata-backed view is served under. Properties first so the
+   * settings this validator owns win over {@code --hoodie-conf}.
+   */
+  private HoodieWriteConfig servedViewWriteConfig(String basePath, HoodieMetadataConfig metadataConfig) {
+    // Only RocksDB and the spillable map bound the driver view; see parseServerViewStorageType.
+    FileSystemViewStorageType serverViewStorageType = parseServerViewStorageType(cfg.fsViewStorageType);
+    FileSystemViewStorageConfig serverViewConfig = FileSystemViewStorageConfig.newBuilder()
+        .fromProperties(props)
+        .withStorageType(serverViewStorageType)
+        .withRocksDBPath(cfg.fsViewBaseStorePath)
+        .withBaseStoreDir(cfg.fsViewBaseStorePath)
+        .withMaxMemoryForView(driverViewMemoryBudget())
+        .build();
+    return HoodieWriteConfig.newBuilder()
+        .withProperties(props)
+        .withPath(basePath)
+        .withMetadataConfig(metadataConfig)
+        .withFileSystemViewConfig(serverViewConfig)
+        .withEmbeddedTimelineServerEnabled(true)
+        // Forced off so --hoodie-conf cannot enable it. A reused service keeps the first creator's
+        // view storage config (possibly unbounded MEMORY), and a co-tenant on the same table shares
+        // its lifecycle, so whichever calls stopForBasePath first closes the server for both.
+        .withEmbeddedTimelineServerReuseEnabled(false)
+        .build();
   }
 
   /**
@@ -903,7 +1036,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
    * The metadata snapshot one pinning attempt builds: the driver-hosted, metadata-table-backed file
    * system view, served through Hudi's embedded timeline server.
    */
-  private final class MetadataSnapshot implements SnapshotAttempt {
+  private class MetadataSnapshot implements SnapshotAttempt {
 
     private final HoodieSparkEngineContext engineContext;
     private final HoodieWriteConfig writeConfig;
@@ -969,6 +1102,41 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
 
     EmbeddedTimelineService currentService() {
       return timelineService;
+    }
+  }
+
+  /**
+   * The record index dimension's pinning attempt: the served data view, warmed for every partition
+   * the metadata table lists, plus the RLI side, all captured inside the stability bracket.
+   */
+  private final class RecordIndexSnapshot extends MetadataSnapshot {
+
+    private final HoodieSparkEngineContext listingContext;
+    private RecordIndexDimension.Pin pin;
+
+    RecordIndexSnapshot(HoodieSparkEngineContext engineContext, HoodieWriteConfig writeConfig, String basePath,
+                        EmbeddedTimelineService timelineService) {
+      super(engineContext, writeConfig, basePath, Collections.emptyList(), timelineService);
+      this.listingContext = engineContext;
+    }
+
+    @Override
+    public HoodieTimeline buildSnapshot() {
+      HoodieTimeline tPrev = super.buildSnapshot();
+      // Read after T_prev, so a record index build finishing in the bracket also moves T_mid.
+      metaClient.reloadTableConfig();
+      List<String> partitions = Collections.emptyList();
+      long slices = 0;
+      if (RecordIndexDimension.isApplicable(metaClient.getTableConfig())) {
+        // Listed and loaded inside the bracket: a partition added before T_prev must not be missed.
+        partitions = FSUtils.getAllPartitionPaths(listingContext, metaClient, true);
+        SyncableFileSystemView view = currentService().getViewManager().getFileSystemView(metaClient);
+        for (String partition : partitions) {
+          slices += view.getLatestFileSlices(partition).count();
+        }
+      }
+      pin = RecordIndexDimension.Pin.capture(tPrev, metaClient, partitions, slices);
+      return tPrev;
     }
   }
 
@@ -1294,17 +1462,20 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   /**
    * Rejects a configuration this validator cannot honour, rather than silently checking less than
    * asked. Validations v2 does not implement are refused when requested; record index flags default
-   * to {@code true}, so they cannot signal an explicit request and only warn. A run with both
-   * dimensions off is refused because it would report success without looking.
+   * to {@code true}, so they cannot signal an explicit request and only warn. A run with every
+   * dimension off is refused because it would report success without looking.
    */
-  private void validateConfig() {
+  @VisibleForTesting
+  void validateConfig() {
     if (cfg.continuous) {
       throw new UnsupportedOperationException(
           "The v2 validator supports single-shot runs only; drop --continuous or use the v1 validator");
     }
-    ValidationUtils.checkArgument(cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles,
-        "--validate-fs-mdt-diff and --validate-duplicate-base-files are both off, so this run "
-            + "would validate nothing and report success; turn at least one of them on");
+    ValidationUtils.checkArgument(
+        cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles || cfg.validateRecordIndexV2,
+        "--validate-fs-mdt-diff, --validate-duplicate-base-files and --validate-record-index-v2 are "
+            + "all off, so this run would validate nothing and report success; turn at least one "
+            + "of them on");
     parseServerViewStorageType(cfg.fsViewStorageType);
     ValidationMode validationMode = parseValidationMode(cfg.validationMode);
     validateOutputRoot(cfg.validationOutputRoot);
@@ -1354,10 +1525,16 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
               + String.join(", ", requested) + "; drop those options or use the v1 validator "
               + "(omit --use-validator-v2) so they are actually performed");
     }
+    if (cfg.validateRecordIndexV2) {
+      ValidationUtils.checkArgument(cfg.recordIndexRowsPerTask > 0,
+          "--record-index-rows-per-task must be positive; got " + cfg.recordIndexRowsPerTask);
+      ValidationUtils.checkArgument(cfg.recordIndexReadParallelism > 0,
+          "--record-index-read-parallelism must be positive; got " + cfg.recordIndexReadParallelism);
+    }
     if (cfg.validateRecordIndexCount || cfg.validateRecordIndexContent) {
-      LOG.warn("Record index validation is enabled (it defaults to on) but the v2 validator does "
-          + "not implement it; this run validates latest file slices only. Use the v1 validator "
-          + "for record index validation.");
+      LOG.warn("--validate-record-index-count and --validate-record-index-content are v1 options and "
+          + "the v2 validator ignores them; use --validate-record-index-v2 to validate the record "
+          + "index with v2.");
     }
   }
 }

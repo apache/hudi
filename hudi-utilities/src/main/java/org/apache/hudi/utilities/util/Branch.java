@@ -283,5 +283,25 @@ public enum Branch {
   /** V1 batch resolve: every byte that could have held the instant was read cleanly and it was not there. → {@code notFound}. */
   V1ABR_NOT_FOUND,
   /** V1 batch resolve: damage covered the instant, or it was missing from the searcher's map. → {@code indeterminate}. */
-  V1ABR_INDETERMINATE;
+  V1ABR_INDETERMINATE,
+
+  // -------------------------------------------------------------- RecordIndexKeyMatcher
+
+  /** Record index: two or more data rows share one comparison key. → {@code DUPLICATE_KEY}. */
+  RLI_DUPLICATE_KEY,
+  /** Record index: two or more index entries share one comparison key. → {@code DUPLICATE_RLI_ENTRY}. */
+  RLI_DUPLICATE_ENTRY,
+  /**
+   * Record index: an entry read from a file group other than its key's slot (the reader's flag), or,
+   * defensively, stored under another partition than its comparison key's. → {@code MISPLACED_ENTRY}.
+   */
+  RLI_MISPLACED_ENTRY,
+  /** Record index: one or more data rows and no entry. → {@code MISSING_IN_RLI}. */
+  RLI_MISSING,
+  /** Record index: one or more entries and no data row. → {@code STALE_ENTRY}. */
+  RLI_STALE,
+  /** Record index: one of each, naming different {@code (partition, fileId)}. → {@code WRONG_LOCATION}. */
+  RLI_WRONG_LOCATION,
+  /** Record index: one of each, same location, entry in its slot. → {@code MATCH}. */
+  RLI_MATCH;
 }

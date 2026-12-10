@@ -52,6 +52,7 @@ import org.apache.hudi.utilities.util.DanglingReportWriter;
 import org.apache.hudi.utilities.util.DuplicateBaseFileDimension;
 import org.apache.hudi.utilities.util.FileDiffReportWriter;
 import org.apache.hudi.utilities.util.MismatchReportWriter;
+import org.apache.hudi.utilities.util.RecordIndexDimension;
 import org.apache.hudi.utilities.util.ValidationMode;
 import org.apache.hudi.utilities.util.archive.ArchiveFile;
 
@@ -266,6 +267,7 @@ abstract class ValidatorV2FunctionalTestBase extends HoodieSparkClientTestBase {
     List<Logger> loggers = Arrays.asList(
         (Logger) LogManager.getLogger(HoodieMetadataTableValidatorV2.class),
         (Logger) LogManager.getLogger(DuplicateBaseFileDimension.class),
+        (Logger) LogManager.getLogger(RecordIndexDimension.class),
         (Logger) LogManager.getLogger(BranchBeacon.class));
     loggers.forEach(logger -> logger.addAppender(appender));
     // Every captured logger has its level forced, not just the beacon, and none of it is inherited

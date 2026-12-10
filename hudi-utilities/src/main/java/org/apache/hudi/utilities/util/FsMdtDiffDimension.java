@@ -1144,7 +1144,7 @@ public final class FsMdtDiffDimension {
    * {@code REMOTE_ONLY} so a failure is loud instead of silently opening the metadata table on the
    * executor.
    */
-  private static SyncableFileSystemView remoteView(
+  static SyncableFileSystemView remoteView(
       HoodieTableMetaClient metaClient, FileSystemViewStorageConfig remoteViewConfig, Properties props) {
     FileSystemViewStorageConfig remoteOnlyConfig = FileSystemViewStorageConfig.newBuilder()
         .fromProperties(remoteViewConfig.getProps())
