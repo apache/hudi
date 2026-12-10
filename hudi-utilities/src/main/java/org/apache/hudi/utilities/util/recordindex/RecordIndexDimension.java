@@ -919,6 +919,23 @@ public final class RecordIndexDimension {
             + ", which was complete at the pinned timeline (" + revert.getState() + " at the post-scan timeline)");
       }
     }
+    // Backstop for a revert archived before T_aft was read: commits are archived oldest first, so a
+    // write newer than T_aft's first commit that is no longer complete was reverted.
+    Option<HoodieInstant> firstWriteAft = tAft.getCommitsTimeline().firstInstant();
+    if (firstWriteAft.isPresent()) {
+      Set<String> completedWritesAft = tAft.getCommitsTimeline().filterCompletedInstants().getInstantsAsStream()
+          .map(HoodieInstant::requestedTime).collect(Collectors.toSet());
+      Option<String> gone = Option.fromJavaOptional(tPrev.getCommitsTimeline().filterCompletedInstants()
+          .getInstantsAsStream().map(HoodieInstant::requestedTime)
+          .filter(t -> !completedWritesAft.contains(t)
+              && compareTimestamps(t, GREATER_THAN, firstWriteAft.get().requestedTime()))
+          .findFirst());
+      if (gone.isPresent()) {
+        return Option.of(gone.get() + " was complete at the pinned timeline and is not at the post-scan timeline, "
+            + "though newer than its first write " + firstWriteAft.get().requestedTime()
+            + ": a rollback or restore reverted it and was archived");
+      }
+    }
     return Option.empty();
   }
 
