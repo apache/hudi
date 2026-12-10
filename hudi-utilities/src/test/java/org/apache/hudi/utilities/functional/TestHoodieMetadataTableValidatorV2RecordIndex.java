@@ -74,6 +74,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -577,6 +579,66 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     assertTrue(reason.contains("files of instant(s) [" + failed + "]"), reason);
     assertTrue(reason.contains("reverts [" + failed + "]"), reason);
     assertFalse(run.logged(InconclusiveCause.RLI_LISTED_FILE_MISSING.marker()), "a revert is not lost storage");
+  }
+
+  /**
+   * A rollback inside the pin bracket removes the commit the capture resolves the schema from. The
+   * capture fails while the timeline moved, so the attempt is retried rather than failing the run.
+   */
+  @Test
+  void captureFailingWhileTheTimelineMovesIsRetried() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    insert(rliWriteConfig().build(), 20);
+    String latest = latestCompletedCommit();
+    int[] captures = {0};
+    HoodieMetadataTableValidatorV2 validator = validator(ValidationMode.EXHAUSTIVE, false);
+    validator.setPhaseObserver(new HoodieMetadataTableValidatorV2.PhaseObserver() {
+      @Override
+      public void beforeRecordIndexPinCapture(HoodieTimeline tPrev) {
+        if (captures[0]++ == 0) {
+          assertTrue(tPrev.filterCompletedInstants().containsInstant(latest));
+          try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+            assertTrue(client.rollback(latest));
+          }
+        }
+      }
+    });
+    RliRun run = run(validator);
+    assertEquals(2, captures[0]);
+    assertNull(run.thrown, String.valueOf(run.thrown));
+    run.assertOutcome(Outcome.PASS);
+    assertTrue(run.passed);
+    assertTrue(run.log.stream().anyMatch(l -> l.contains("failed while the active timeline moved; the attempt is retried")),
+        String.valueOf(run.log));
+  }
+
+  /** A capture that fails on a stable timeline is a real error, not an unstable attempt. */
+  @Test
+  void captureFailingOnAStableTimelineIsAnError() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    HoodieInstant latest = metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants()
+        .lastInstant().get();
+    int[] captures = {0};
+    HoodieMetadataTableValidatorV2 validator = validator(ValidationMode.EXHAUSTIVE, false);
+    validator.setPhaseObserver(new HoodieMetadataTableValidatorV2.PhaseObserver() {
+      @Override
+      public void beforeRecordIndexPinCapture(HoodieTimeline tPrev) {
+        captures[0]++;
+        // Corrupts the commit the schema is read from without changing the timeline.
+        try (OutputStream out = metaClient.getStorage().create(new StoragePath(metaClient.getTimelinePath(),
+            metaClient.getInstantFileNameGenerator().getFileName(latest)), true)) {
+          out.write("not commit metadata".getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+          throw new UncheckedIOException(e);
+        }
+      }
+    });
+    RliRun run = run(validator);
+    assertEquals(1, captures[0]);
+    assertNull(run.result);
+    assertTrue(run.thrown instanceof HoodieException && !(run.thrown instanceof HoodieValidationException),
+        String.valueOf(run.thrown));
+    assertFalse(run.log.stream().anyMatch(l -> l.contains("the attempt is retried")), String.valueOf(run.log));
   }
 
   /** A rollback of a pinned completed instant that is still requested or inflight at T_aft. */

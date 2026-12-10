@@ -215,6 +215,15 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     }
 
     /**
+     * Called inside the record index pin bracket, once {@code T_prev} is read and before the pin is
+     * captured; work here moves the timeline under the capture.
+     *
+     * @param tPrev the data timeline this attempt read
+     */
+    default void beforeRecordIndexPinCapture(HoodieTimeline tPrev) {
+    }
+
+    /**
      * Called once the record index snapshot is pinned, before either side is read; work here lands
      * after the pin and must be invisible to both sides.
      *
@@ -804,8 +813,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     EmbeddedTimelineService timelineService =
         EmbeddedTimelineServerHelper.createEmbeddedTimelineService(engineContext, writeConfig);
     RecordIndexSnapshotAttempt attempt = new RecordIndexSnapshotAttempt(
-        new MetadataSnapshot(engineContext, writeConfig, basePath, Collections.emptyList(), timelineService),
-        engineContext, writeConfig);
+        new MetadataSnapshot(engineContext, writeConfig, basePath, timelineService));
     try {
       PinResult pinned = pinMetadataSnapshot(attempt);
       if (!pinned.isPinned()) {
@@ -1160,6 +1168,12 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     private long warmupElapsedMs;
     private long warmedSliceCount;
 
+    /** A snapshot that warms no partition, for a caller that lists the partitions itself. */
+    MetadataSnapshot(HoodieSparkEngineContext engineContext, HoodieWriteConfig writeConfig, String basePath,
+                     EmbeddedTimelineService timelineService) {
+      this(engineContext, writeConfig, basePath, Collections.emptyList(), timelineService);
+    }
+
     MetadataSnapshot(HoodieSparkEngineContext engineContext, HoodieWriteConfig writeConfig,
                      String basePath, List<String> allPartitions,
                      EmbeddedTimelineService timelineService) {
@@ -1224,27 +1238,34 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   private final class RecordIndexSnapshotAttempt implements SnapshotAttempt {
 
     private final MetadataSnapshot snapshot;
-    private final HoodieSparkEngineContext engineContext;
-    private final HoodieWriteConfig writeConfig;
     // The latest attempt's capture; the pinning loop accepts at most the last attempt it made.
     private RecordIndexDimension.PinCapture lastCapture;
 
-    RecordIndexSnapshotAttempt(MetadataSnapshot snapshot, HoodieSparkEngineContext engineContext,
-                               HoodieWriteConfig writeConfig) {
+    RecordIndexSnapshotAttempt(MetadataSnapshot snapshot) {
       this.snapshot = snapshot;
-      this.engineContext = engineContext;
-      this.writeConfig = writeConfig;
     }
 
     @Override
     public HoodieTimeline buildSnapshot() throws IOException {
+      lastCapture = null;
       HoodieTimeline tPrev = snapshot.buildSnapshot();
-      // Read after T_prev, so a record index build finishing in the bracket also moves T_mid.
-      metaClient.reloadTableConfig();
-      // The view storage config names the service this attempt's view is served by.
-      lastCapture = RecordIndexDimension.Pin.capture(tPrev, metaClient,
-          snapshot.currentService().getViewManager().getFileSystemView(metaClient),
-          writeConfig.getViewStorageConfig(), engineContext);
+      phaseObserver.beforeRecordIndexPinCapture(tPrev);
+      try {
+        // Read after T_prev, so a record index build finishing in the bracket also moves T_mid.
+        metaClient.reloadTableConfig();
+        // The view storage config names the service this attempt's view is served by.
+        lastCapture = RecordIndexDimension.Pin.capture(tPrev, metaClient,
+            snapshot.currentService().getViewManager().getFileSystemView(metaClient),
+            snapshot.writeConfig.getViewStorageConfig(), snapshot.engineContext);
+      } catch (Exception e) {
+        // A capture that failed while the timeline moved read files a concurrent action removed: the
+        // pinning loop sees the same move and retries. On a stable timeline the failure is real.
+        if (timelineState(tPrev).equals(timelineState(reReadTimeline()))) {
+          throw e;
+        }
+        LOG.warn("Capturing the record index pin of table {} failed while the active timeline moved; the "
+            + "attempt is retried", cfg.basePath, e);
+      }
       return tPrev;
     }
 
