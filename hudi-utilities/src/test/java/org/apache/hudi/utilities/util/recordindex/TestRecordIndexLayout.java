@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.WriteStatus;
@@ -52,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -90,18 +91,17 @@ class TestRecordIndexLayout extends HoodieSparkClientTestBase {
   }
 
   @Test
-  void globalLayoutCountsFileGroups() {
+  void globalLayoutSpreadsKeysOverEveryFileGroup() {
     List<FileSlice> slices = globalSlices(7);
     Collections.shuffle(slices, new Random(1));
     RecordIndexLayout layout = RecordIndexLayout.of(slices);
     assertFalse(layout.isPartitioned());
-    assertEquals(7, layout.fileGroupCount(""));
-    assertEquals(7, layout.fileGroupCount("any/partition"));
-    assertEquals("", layout.dataPartitionOf(slices.get(0).getFileId()));
+    assertEquals(fileIds(slices), slotsOf(layout, ""));
+    assertEquals(fileIds(slices), slotsOf(layout, "any/partition"));
   }
 
   @Test
-  void partitionedLayoutCountsPerPartition() {
+  void partitionedLayoutSpreadsKeysOverItsPartitionsFileGroups() {
     Map<String, Integer> counts = new HashMap<>();
     counts.put("2016/03/15", 3);
     counts.put("2015/03/16", 1);
@@ -110,8 +110,9 @@ class TestRecordIndexLayout extends HoodieSparkClientTestBase {
     Collections.shuffle(slices, new Random(2));
     RecordIndexLayout layout = RecordIndexLayout.of(slices);
     assertTrue(layout.isPartitioned());
-    counts.forEach((partition, n) -> assertEquals(n, layout.fileGroupCount(partition)));
-    assertEquals(0, layout.fileGroupCount("2099/01/01"));
+    counts.keySet().forEach(partition -> assertEquals(fileIds(slices.stream().filter(s ->
+        HoodieTableMetadataUtil.getDataTablePartitionNameFromFileGroupName(s.getFileId()).equals(partition))
+        .collect(Collectors.toList())), slotsOf(layout, partition), partition));
     assertNull(layout.expectedFileId("2099/01/01", "key"));
   }
 
@@ -151,10 +152,7 @@ class TestRecordIndexLayout extends HoodieSparkClientTestBase {
     List<FileSlice> slices = partitionedSlices(Collections.singletonMap(partition, 3));
     RecordIndexLayout layout = roundTripSerialize(RecordIndexLayout.of(slices));
     assertTrue(layout.isPartitioned());
-    assertEquals(3, layout.fileGroupCount(partition));
-    slices.forEach(s -> assertEquals(partition, layout.dataPartitionOf(s.getFileId())));
-    String expected = layout.expectedFileId(partition, "key-1");
-    assertTrue(slices.stream().anyMatch(s -> s.getFileId().equals(expected)));
+    assertEquals(fileIds(slices), slotsOf(layout, partition));
   }
 
   /** A partitioned index on a non-partitioned table: the empty partition escapes to nothing. */
@@ -164,8 +162,7 @@ class TestRecordIndexLayout extends HoodieSparkClientTestBase {
     assertEquals("record-index--0000-0", slices.get(0).getFileId());
     RecordIndexLayout layout = RecordIndexLayout.of(slices);
     assertTrue(layout.isPartitioned());
-    assertEquals(3, layout.fileGroupCount(""));
-    slices.forEach(s -> assertEquals("", layout.dataPartitionOf(s.getFileId())));
+    assertEquals(fileIds(slices), slotsOf(layout, ""));
     List<FileSlice> sorted = new ArrayList<>(slices);
     sorted.sort((a, b) -> a.getFileId().compareTo(b.getFileId()));
     for (int i = 0; i < 100; i++) {
@@ -225,7 +222,6 @@ class TestRecordIndexLayout extends HoodieSparkClientTestBase {
     keyToFileId.forEach((key, fileId) -> {
       String partition = keyToPartition.get(key);
       assertEquals(fileId, layout.expectedFileId(partition, key));
-      assertEquals(partitionedRli ? partition : "", layout.dataPartitionOf(fileId));
     });
   }
 
@@ -238,6 +234,16 @@ class TestRecordIndexLayout extends HoodieSparkClientTestBase {
       assertNoWriteErrors(statuses);
       client.commit(instant, jsc.parallelize(statuses));
     }
+  }
+
+  private static Set<String> fileIds(List<FileSlice> slices) {
+    return slices.stream().map(FileSlice::getFileId).collect(Collectors.toSet());
+  }
+
+  // The file groups keys of dataPartition are assigned to: every one of them, given enough keys.
+  private static Set<String> slotsOf(RecordIndexLayout layout, String dataPartition) {
+    return IntStream.range(0, 2000).mapToObj(i -> layout.expectedFileId(dataPartition, "key-" + i))
+        .collect(Collectors.toSet());
   }
 
   private static RecordIndexLayout roundTripSerialize(RecordIndexLayout layout) throws Exception {

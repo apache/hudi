@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.util.Option;
@@ -81,12 +81,12 @@ class TestRecordIndexRliSideReader {
 
     RecordIndexRow row = RecordIndexRliSideReader.toRow(entry(key, "P"), slotInQ, layout);
     assertTrue(row.isMisplaced());
-    assertEquals("P", row.getCmpPartition());
+    assertEquals("P", row.getKeyScopePartition());
     assertEquals("P", row.getPartition());
 
     RecordIndexRow inItsSlot = RecordIndexRliSideReader.toRow(entry(key, "P"), layout.expectedFileId("P", key), layout);
     assertFalse(inItsSlot.isMisplaced());
-    assertEquals("P", inItsSlot.getCmpPartition());
+    assertEquals("P", inItsSlot.getKeyScopePartition());
   }
 
   @Test
@@ -95,7 +95,7 @@ class TestRecordIndexRliSideReader {
     RecordIndexLayout layout = RecordIndexLayout.of(slices);
     RecordIndexRow row = RecordIndexRliSideReader.toRow(entry("key-1", "P"), slices.get(0).getFileId(), layout);
     assertTrue(row.isMisplaced());
-    assertEquals("P", row.getCmpPartition());
+    assertEquals("P", row.getKeyScopePartition());
   }
 
   @Test

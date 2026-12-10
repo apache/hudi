@@ -55,12 +55,12 @@ import org.apache.hudi.utilities.util.InstantBuckets;
 import org.apache.hudi.utilities.util.InstantStateIndex;
 import org.apache.hudi.utilities.util.MismatchRecord;
 import org.apache.hudi.utilities.util.MismatchReportWriter;
-import org.apache.hudi.utilities.util.RecordIndexDimension;
-import org.apache.hudi.utilities.util.RecordIndexReportWriter;
 import org.apache.hudi.utilities.util.ServiceActivityDelta;
 import org.apache.hudi.utilities.util.ValidationFailures;
 import org.apache.hudi.utilities.util.ValidationMode;
 import org.apache.hudi.utilities.util.ValidationRunReports;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexReportWriter;
 
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.util.LongAccumulator;

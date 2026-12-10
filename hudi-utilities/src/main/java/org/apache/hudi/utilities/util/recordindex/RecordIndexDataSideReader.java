@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.TypedProperties;
@@ -36,6 +36,7 @@ import org.apache.hudi.common.util.collection.EmptyIterator;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.utilities.util.ExecutorReads;
 
 import java.io.IOException;
 import java.util.Properties;
@@ -66,11 +67,11 @@ public final class RecordIndexDataSideReader {
     if (!slice.getBaseFile().isPresent() && !slice.hasLogFiles()) {
       return new EmptyIterator<>();
     }
-    String cmpPartition = layout.isPartitioned() ? partition : "";
+    String keyScopePartition = layout.isPartitioned() ? partition : "";
     String fileId = slice.getFileId();
     ClosableIterator<String> keys = readKeys(slice, dataMetaClient, ctx, tableSchema, latestCompletedAtPin,
         fileGroupReaderProps(dataMetaClient.getStorageConf(), validatorProps));
-    return new CloseableMappingIterator<>(keys, key -> RecordIndexRow.data(cmpPartition, key, partition, fileId));
+    return new CloseableMappingIterator<>(keys, key -> RecordIndexRow.data(keyScopePartition, key, partition, fileId));
   }
 
   private static <T> ClosableIterator<String> readKeys(FileSlice slice, HoodieTableMetaClient dataMetaClient,
@@ -106,20 +107,12 @@ public final class RecordIndexDataSideReader {
     try {
       return reader.getClosableKeyIterator();
     } catch (IOException e) {
-      closeAfterFailure(reader, e);
+      ExecutorReads.closeAfterFailure(reader, e);
       throw new HoodieIOException("Failed to read record keys of file slice " + slice.getFileId()
           + " in partition " + slice.getPartitionPath(), e);
     } catch (RuntimeException e) {
-      closeAfterFailure(reader, e);
+      ExecutorReads.closeAfterFailure(reader, e);
       throw e;
-    }
-  }
-
-  static void closeAfterFailure(AutoCloseable reader, Exception failure) {
-    try {
-      reader.close();
-    } catch (Exception e) {
-      failure.addSuppressed(e);
     }
   }
 

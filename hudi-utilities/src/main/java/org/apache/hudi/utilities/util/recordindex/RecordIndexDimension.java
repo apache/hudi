@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
 import org.apache.hudi.common.config.TypedProperties;
@@ -34,36 +34,32 @@ import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.util.Option;
-import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.MappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieCleanConfig;
-import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.utilities.util.ExecutorReads;
+import org.apache.hudi.utilities.util.ExecutorReads.GuardedReads;
+import org.apache.hudi.utilities.util.ExecutorReads.ReadFailures;
+import org.apache.hudi.utilities.util.JavaSerializedPayload;
+import org.apache.hudi.utilities.util.ValidationMode;
 
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
-import org.apache.spark.util.AccumulatorV2;
 import org.apache.spark.util.LongAccumulator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.FileNotFoundException;
-import java.io.Serializable;
-import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Properties;
 import java.util.Set;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -292,7 +288,7 @@ public final class RecordIndexDimension {
       return Result.inconclusive(ctx.basePath, pin.unusableReason, new RecordIndexTally(0));
     }
     long startMs = System.currentTimeMillis();
-    ReadFailures readFailures = new ReadFailures(jsc);
+    ReadFailures readFailures = new ReadFailures(jsc, "mdtValidatorV2RecordIndexReadFailures");
     JavaRDD<RecordIndexRow> rows = dataRows(jsc, engineContext, ctx, pin, readFailures)
         .union(rliRows(jsc, ctx, pin, readFailures));
     int tasks = matchTasks(pin.estimatedRliRows, pin.rliSlices.size(), ctx.rowsPerTask);
@@ -300,7 +296,7 @@ public final class RecordIndexDimension {
             + "about {} record index row(s)) matching across {} task(s)", ctx.basePath, pin.dataSliceCount,
         pin.rliSlices.size(), pin.estimatedRliRows, tasks);
     LongAccumulator writeFailures = jsc.sc().longAccumulator("mdtValidatorV2RecordIndexReportWriteFailures");
-    RecordIndexTally tally = match(rows, tasks, ctx, pin.layout.isPartitioned(), writeFailures);
+    RecordIndexTally tally = match(rows, tasks, ctx, writeFailures);
     // Reads run inside the match's shuffle, so this is the only point at which a missed read is known.
     if (readFailures.any()) {
       return readFailed(ctx, readFailures, System.currentTimeMillis() - startMs);
@@ -385,8 +381,8 @@ public final class RecordIndexDimension {
 
   private static Result readFailed(Context ctx, ReadFailures failures, long scanMs) {
     String retained = ctx.props.getProperty(HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key());
-    return Result.inconclusive(ctx.basePath, failures.count.value() + " read task(s) could not read a pinned file "
-        + "slice after a " + scanMs + " ms scan (first: " + String.join("; ", failures.samples.value()) + "); the "
+    return Result.inconclusive(ctx.basePath, failures.count() + " read task(s) could not read a pinned file "
+        + "slice after a " + scanMs + " ms scan (first: " + String.join("; ", failures.samples()) + "); the "
         + "scan outlasted cleaner retention or a pinned file was removed; retry in a quieter window, with more "
         + "executors, or with higher " + HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key()
         + (retained == null ? "" : " (validator config: " + retained + ")"), new RecordIndexTally(0));
@@ -411,7 +407,7 @@ public final class RecordIndexDimension {
     int readTasks = (int) Math.max(1, Math.min(pin.dataSliceCount, ctx.readParallelism));
     return jsc.parallelize(pin.partitions, listTasks)
         .mapPartitions(partitions -> {
-          SyncableFileSystemView view = FsMdtDiffDimension.remoteView(dataMetaClient, remoteViewConfig, props);
+          SyncableFileSystemView view = ExecutorReads.remoteView(dataMetaClient, remoteViewConfig, props);
           List<JavaSerializedPayload<Pair<String, FileSlice>>> slices = new ArrayList<>();
           while (partitions.hasNext()) {
             String partition = partitions.next();
@@ -440,9 +436,9 @@ public final class RecordIndexDimension {
             validInstants, latestMetadataInstant, readerProps, layout), readFailures, "record index file slice"));
   }
 
-  private static RecordIndexTally match(JavaRDD<RecordIndexRow> rows, int tasks, Context ctx, boolean partitioned,
+  private static RecordIndexTally match(JavaRDD<RecordIndexRow> rows, int tasks, Context ctx,
                                         LongAccumulator writeFailures) {
-    RecordIndexKeyMatcher matcher = new RecordIndexKeyMatcher(partitioned, ctx.sampleLimit);
+    RecordIndexKeyMatcher matcher = new RecordIndexKeyMatcher(ctx.sampleLimit);
     String reportDir = ctx.reportDir.orElse(null);
     StorageConfiguration<?> storageConf = ctx.dataMetaClient.getStorageConf();
     // Tallies and slices travel as Java-serialized bytes: bare Kryo cannot rebuild an EnumMap or FileSlice.
@@ -510,184 +506,6 @@ public final class RecordIndexDimension {
       LOG.error("Could not complete the record index report under {}; the validation verdict is unaffected",
           ctx.reportDir.get(), e);
       return Option.empty();
-    }
-  }
-
-  /** Read tasks that hit a missing pinned file, and the first few such failures, described. */
-  static final class ReadFailures implements Serializable {
-    private static final long serialVersionUID = 1L;
-    static final int MAX_SAMPLES = 5;
-    static final int MAX_SAMPLE_LENGTH = 300;
-
-    final LongAccumulator count;
-    final BoundedSamples samples;
-
-    ReadFailures(JavaSparkContext jsc) {
-      this(jsc.sc().longAccumulator("mdtValidatorV2RecordIndexReadFailures"), new BoundedSamples(MAX_SAMPLES));
-      jsc.sc().register(samples, "mdtValidatorV2RecordIndexReadFailureSamples");
-    }
-
-    ReadFailures(LongAccumulator count, BoundedSamples samples) {
-      this.count = count;
-      this.samples = samples;
-    }
-
-    boolean any() {
-      return count.value() > 0;
-    }
-
-    void record(String what, Throwable notFound) {
-      count.add(1);
-      String sample = what + ": " + notFound.getClass().getName() + ": " + notFound.getMessage();
-      samples.add(sample.length() <= MAX_SAMPLE_LENGTH ? sample : sample.substring(0, MAX_SAMPLE_LENGTH) + "...");
-    }
-  }
-
-  /** Keeps the first {@code limit} values added, so a run with many failed tasks ships few strings. */
-  static final class BoundedSamples extends AccumulatorV2<String, List<String>> {
-    private static final long serialVersionUID = 1L;
-    private final int limit;
-    private final List<String> values = new ArrayList<>();
-
-    BoundedSamples(int limit) {
-      this.limit = limit;
-    }
-
-    @Override
-    public boolean isZero() {
-      return values.isEmpty();
-    }
-
-    @Override
-    public AccumulatorV2<String, List<String>> copy() {
-      BoundedSamples copy = new BoundedSamples(limit);
-      copy.values.addAll(values);
-      return copy;
-    }
-
-    @Override
-    public void reset() {
-      values.clear();
-    }
-
-    @Override
-    public void add(String value) {
-      if (values.size() < limit) {
-        values.add(value);
-      }
-    }
-
-    @Override
-    public void merge(AccumulatorV2<String, List<String>> other) {
-      other.value().forEach(this::add);
-    }
-
-    @Override
-    public List<String> value() {
-      return Collections.unmodifiableList(new ArrayList<>(values));
-    }
-  }
-
-  /**
-   * The {@link FileNotFoundException} (or NIO equivalent) in {@code e}'s cause chain, if any: the one
-   * read failure a scan outliving a clean explains. Anything else is rethrown for Spark to retry.
-   */
-  static Option<Throwable> missingFileCause(Throwable e) {
-    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (Throwable t = e; t != null && seen.add(t); t = t.getCause()) {
-      if (t instanceof FileNotFoundException || t instanceof NoSuchFileException) {
-        return Option.of(t);
-      }
-    }
-    return Option.empty();
-  }
-
-  /**
-   * Chains the readers of one task's inputs. A missing pinned file is logged, recorded in
-   * {@code failures} and ends the task's output (the run is inconclusive anyway); any other
-   * exception propagates, so Spark retries the task and a persistent error fails the run.
-   */
-  static final class GuardedReads<I> implements Iterator<RecordIndexRow> {
-
-    private final Iterator<I> inputs;
-    private final Function<I, ClosableIterator<RecordIndexRow>> reader;
-    private final ReadFailures failures;
-    private final String what;
-    private ClosableIterator<RecordIndexRow> current;
-    private I currentInput;
-    private RecordIndexRow pending;
-    private boolean done;
-
-    GuardedReads(Iterator<I> inputs, Function<I, ClosableIterator<RecordIndexRow>> reader, ReadFailures failures,
-                 String what) {
-      this.inputs = inputs;
-      this.reader = reader;
-      this.failures = failures;
-      this.what = what;
-    }
-
-    @Override
-    public boolean hasNext() {
-      if (pending != null) {
-        return true;
-      }
-      if (done) {
-        return false;
-      }
-      try {
-        while (true) {
-          if (current != null && current.hasNext()) {
-            // Pulled here, so a failure inside next() is guarded as well.
-            pending = current.next();
-            return true;
-          }
-          closeCurrent();
-          if (!inputs.hasNext()) {
-            done = true;
-            return false;
-          }
-          currentInput = inputs.next();
-          current = reader.apply(currentInput);
-        }
-      } catch (Exception e) {
-        // Exception, not RuntimeException: readers can sneak a checked IOException past the Iterator contract.
-        done = true;
-        closeQuietly();
-        Option<Throwable> notFound = missingFileCause(e);
-        if (!notFound.isPresent()) {
-          throw e instanceof RuntimeException ? (RuntimeException) e : new HoodieException(e);
-        }
-        LOG.warn("Could not read {} {}: a pinned file is gone; this task stops reading and the record index "
-            + "validation is inconclusive", what, currentInput, e);
-        failures.record(what, notFound.get());
-        return false;
-      }
-    }
-
-    @Override
-    public RecordIndexRow next() {
-      if (!hasNext()) {
-        throw new NoSuchElementException();
-      }
-      RecordIndexRow row = pending;
-      pending = null;
-      return row;
-    }
-
-    private void closeCurrent() {
-      if (current != null) {
-        ClosableIterator<RecordIndexRow> closing = current;
-        current = null;
-        closing.close();
-      }
-    }
-
-    private void closeQuietly() {
-      try {
-        closeCurrent();
-      } catch (Exception e) {
-        LOG.debug("Ignoring a failure closing a reader that already failed", e);
-      }
     }
   }
 }

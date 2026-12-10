@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.spark.Partitioner;
 import org.junit.jupiter.api.Test;
@@ -35,13 +35,13 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
 
-import static org.apache.hudi.utilities.util.RecordIndexVerdict.DUPLICATE_KEY;
-import static org.apache.hudi.utilities.util.RecordIndexVerdict.DUPLICATE_RLI_ENTRY;
-import static org.apache.hudi.utilities.util.RecordIndexVerdict.MATCH;
-import static org.apache.hudi.utilities.util.RecordIndexVerdict.MISPLACED_ENTRY;
-import static org.apache.hudi.utilities.util.RecordIndexVerdict.MISSING_IN_RLI;
-import static org.apache.hudi.utilities.util.RecordIndexVerdict.STALE_ENTRY;
-import static org.apache.hudi.utilities.util.RecordIndexVerdict.WRONG_LOCATION;
+import static org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict.DUPLICATE_KEY;
+import static org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict.DUPLICATE_RLI_ENTRY;
+import static org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict.MATCH;
+import static org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict.MISPLACED_ENTRY;
+import static org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict.MISSING_IN_RLI;
+import static org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict.STALE_ENTRY;
+import static org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict.WRONG_LOCATION;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -55,14 +55,14 @@ class TestRecordIndexKeyMatcher {
   /** One sink call, as the matcher delivered it. */
   private static final class Finding {
     final RecordIndexVerdict verdict;
-    final String cmpPartition;
+    final String keyScopePartition;
     final String recordKey;
     final String dataLocations;
     final String rliLocations;
 
-    Finding(RecordIndexVerdict verdict, String cmpPartition, String recordKey, String dataLocations, String rliLocations) {
+    Finding(RecordIndexVerdict verdict, String keyScopePartition, String recordKey, String dataLocations, String rliLocations) {
       this.verdict = verdict;
-      this.cmpPartition = cmpPartition;
+      this.keyScopePartition = keyScopePartition;
       this.recordKey = recordKey;
       this.dataLocations = dataLocations;
       this.rliLocations = rliLocations;
@@ -72,29 +72,27 @@ class TestRecordIndexKeyMatcher {
   private static final class Run {
     final List<Finding> findings = new ArrayList<>();
     RecordIndexTally tally;
-    Set<Branch> branches;
   }
 
-  private static Run run(boolean partitioned, RecordIndexRow... rows) {
+  private static Run run(RecordIndexRow... rows) {
     List<RecordIndexRow> sorted = new ArrayList<>(Arrays.asList(rows));
     sorted.sort(RecordIndexRow.ORDER);
-    return run(partitioned, sorted.iterator());
+    return run(sorted.iterator());
   }
 
-  private static Run run(boolean partitioned, Iterator<RecordIndexRow> sorted) {
+  private static Run run(Iterator<RecordIndexRow> sorted) {
     Run run = new Run();
-    RecordIndexKeyMatcher matcher = new RecordIndexKeyMatcher(partitioned, 10);
-    run.branches = BranchBeacons.takenBy(() -> run.tally = matcher.match(sorted,
-        (v, cmp, key, d, r) -> run.findings.add(new Finding(v, cmp, key, d, r))));
+    run.tally = new RecordIndexKeyMatcher(10).match(sorted,
+        (v, scope, key, d, r) -> run.findings.add(new Finding(v, scope, key, d, r)));
     return run;
   }
 
-  private static RecordIndexRow data(String cmp, String key, String partition, String fileId) {
-    return RecordIndexRow.data(cmp, key, partition, fileId);
+  private static RecordIndexRow data(String scope, String key, String partition, String fileId) {
+    return RecordIndexRow.data(scope, key, partition, fileId);
   }
 
-  private static RecordIndexRow rli(String cmp, String key, String partition, String fileId) {
-    return RecordIndexRow.rli(cmp, key, partition, fileId, false);
+  private static RecordIndexRow rli(String scope, String key, String partition, String fileId) {
+    return RecordIndexRow.rli(scope, key, partition, fileId, false);
   }
 
   private static Set<RecordIndexVerdict> verdictsOf(Run run) {
@@ -105,22 +103,22 @@ class TestRecordIndexKeyMatcher {
     return verdicts;
   }
 
-  private static void assertOnly(Run run, RecordIndexVerdict verdict, Branch branch) {
+  /** The tally counts exactly one of each of {@code verdicts} and nothing else. */
+  private static void assertCounts(Run run, RecordIndexVerdict... verdicts) {
+    Set<RecordIndexVerdict> expected = EnumSet.noneOf(RecordIndexVerdict.class);
+    expected.addAll(Arrays.asList(verdicts));
     for (RecordIndexVerdict v : RecordIndexVerdict.values()) {
-      assertEquals(v == verdict ? 1L : 0L, run.tally.count(v), "count of " + v);
+      assertEquals(expected.contains(v) ? 1L : 0L, run.tally.count(v), "count of " + v);
     }
-    assertTrue(run.branches.contains(branch), "expected " + branch + ", took " + run.branches);
   }
 
   // ------------------------------------------------------------------ one test per table row
 
   @Test
   void duplicateKey() {
-    Run run = run(false, data("", "k", P1, "f1"), data("", "k", P1, "f2"));
-    assertEquals(1L, run.tally.count(DUPLICATE_KEY));
-    assertEquals(0L, run.tally.count(MATCH));
-    assertTrue(run.branches.contains(Branch.RLI_DUPLICATE_KEY));
-    assertEquals(EnumSet.of(DUPLICATE_KEY), verdictsOf(run(false,
+    Run run = run(data("", "k", P1, "f1"), data("", "k", P1, "f2"));
+    assertCounts(run, DUPLICATE_KEY, MISSING_IN_RLI);
+    assertEquals(EnumSet.of(DUPLICATE_KEY), verdictsOf(run(
         data("", "k", P1, "f1"), data("", "k", P1, "f2"), rli("", "k", P1, "f1"))));
     Finding finding = run.findings.get(0);
     assertEquals(DUPLICATE_KEY, finding.verdict);
@@ -130,66 +128,53 @@ class TestRecordIndexKeyMatcher {
 
   @Test
   void duplicateRliEntry() {
-    Run run = run(false, data("", "k", P1, "f1"), rli("", "k", P1, "f1"), rli("", "k", P1, "f2"));
-    assertEquals(1L, run.tally.count(DUPLICATE_RLI_ENTRY));
-    assertEquals(0L, run.tally.count(MATCH));
-    assertEquals(0L, run.tally.count(WRONG_LOCATION));
-    assertTrue(run.branches.contains(Branch.RLI_DUPLICATE_ENTRY));
+    Run run = run(data("", "k", P1, "f1"), rli("", "k", P1, "f1"), rli("", "k", P1, "f2"));
+    assertCounts(run, DUPLICATE_RLI_ENTRY);
     assertEquals(EnumSet.of(DUPLICATE_RLI_ENTRY), verdictsOf(run));
   }
 
   @Test
   void misplacedEntryFlaggedByReader() {
-    Run run = run(false, data("", "k", P1, "f1"), RecordIndexRow.rli("", "k", P1, "f1", true));
-    assertOnly(run, MISPLACED_ENTRY, Branch.RLI_MISPLACED_ENTRY);
-  }
-
-  @Test
-  void misplacedEntryStoredPartitionDiffersUnderPartitionedLayout() {
-    Run run = run(true, data(P1, "k", P1, "f1"), rli(P1, "k", P2, "f1"));
-    assertEquals(1L, run.tally.count(MISPLACED_ENTRY));
-    assertEquals(1L, run.tally.count(WRONG_LOCATION));
-    assertEquals(0L, run.tally.count(MATCH));
-    assertEquals(EnumSet.of(MISPLACED_ENTRY, WRONG_LOCATION), verdictsOf(run));
-    assertTrue(run.branches.containsAll(EnumSet.of(Branch.RLI_MISPLACED_ENTRY, Branch.RLI_WRONG_LOCATION)));
+    Run run = run(data("", "k", P1, "f1"), RecordIndexRow.rli("", "k", P1, "f1", true));
+    assertCounts(run, MISPLACED_ENTRY);
   }
 
   @Test
   void storedPartitionIsNotASlotUnderGlobalLayout() {
-    Run run = run(false, data("", "k", P1, "f1"), rli("", "k", P1, "f1"));
-    assertOnly(run, MATCH, Branch.RLI_MATCH);
+    Run run = run(data("", "k", P1, "f1"), rli("", "k", P1, "f1"));
+    assertCounts(run, MATCH);
   }
 
   @Test
   void missingInRli() {
-    Run run = run(false, data("", "k", P1, "f1"));
-    assertOnly(run, MISSING_IN_RLI, Branch.RLI_MISSING);
+    Run run = run(data("", "k", P1, "f1"));
+    assertCounts(run, MISSING_IN_RLI);
     assertEquals("", run.findings.get(0).rliLocations);
   }
 
   @Test
   void staleEntry() {
-    Run run = run(false, rli("", "k", P1, "f1"));
-    assertOnly(run, STALE_ENTRY, Branch.RLI_STALE);
+    Run run = run(rli("", "k", P1, "f1"));
+    assertCounts(run, STALE_ENTRY);
     assertEquals("", run.findings.get(0).dataLocations);
   }
 
   @Test
   void wrongLocationByFileId() {
-    Run run = run(false, data("", "k", P1, "f1"), rli("", "k", P1, "f2"));
-    assertOnly(run, WRONG_LOCATION, Branch.RLI_WRONG_LOCATION);
+    Run run = run(data("", "k", P1, "f1"), rli("", "k", P1, "f2"));
+    assertCounts(run, WRONG_LOCATION);
   }
 
   @Test
   void wrongLocationByPartition() {
-    Run run = run(false, data("", "k", P1, "f1"), rli("", "k", P2, "f1"));
-    assertOnly(run, WRONG_LOCATION, Branch.RLI_WRONG_LOCATION);
+    Run run = run(data("", "k", P1, "f1"), rli("", "k", P2, "f1"));
+    assertCounts(run, WRONG_LOCATION);
   }
 
   @Test
   void match() {
-    Run run = run(false, data("", "k", P1, "f1"), rli("", "k", P1, "f1"));
-    assertOnly(run, MATCH, Branch.RLI_MATCH);
+    Run run = run(data("", "k", P1, "f1"), rli("", "k", P1, "f1"));
+    assertCounts(run, MATCH);
     assertTrue(run.findings.isEmpty(), "a match is counted, not reported");
     assertTrue(run.tally.samples(MATCH).isEmpty());
   }
@@ -198,16 +183,16 @@ class TestRecordIndexKeyMatcher {
 
   @Test
   void duplicatedLiveKeyWithNoEntryIsAlsoMissing() {
-    Run run = run(false, data("", "k", P1, "f1"), data("", "k", P1, "f2"));
+    Run run = run(data("", "k", P1, "f1"), data("", "k", P1, "f2"));
     assertEquals(EnumSet.of(DUPLICATE_KEY, MISSING_IN_RLI), verdictsOf(run));
-    assertTrue(run.branches.containsAll(EnumSet.of(Branch.RLI_DUPLICATE_KEY, Branch.RLI_MISSING)));
+    assertCounts(run, DUPLICATE_KEY, MISSING_IN_RLI);
   }
 
   @Test
   void duplicatedEntryForNoLiveKeyIsAlsoStale() {
-    Run run = run(false, rli("", "k", P1, "f1"), rli("", "k", P1, "f2"));
+    Run run = run(rli("", "k", P1, "f1"), rli("", "k", P1, "f2"));
     assertEquals(EnumSet.of(DUPLICATE_RLI_ENTRY, STALE_ENTRY), verdictsOf(run));
-    assertTrue(run.branches.containsAll(EnumSet.of(Branch.RLI_DUPLICATE_ENTRY, Branch.RLI_STALE)));
+    assertCounts(run, DUPLICATE_RLI_ENTRY, STALE_ENTRY);
   }
 
   @Test
@@ -217,8 +202,8 @@ class TestRecordIndexKeyMatcher {
       rows.add(rli("", "k" + (100 + i), P1, "f"));
     }
     List<Finding> findings = new ArrayList<>();
-    RecordIndexTally tally = new RecordIndexKeyMatcher(false, 0).match(rows.iterator(),
-        (v, cmp, key, d, r) -> findings.add(new Finding(v, cmp, key, d, r)));
+    RecordIndexTally tally = new RecordIndexKeyMatcher(0).match(rows.iterator(),
+        (v, scope, key, d, r) -> findings.add(new Finding(v, scope, key, d, r)));
     assertEquals(25L, tally.count(STALE_ENTRY));
     assertTrue(tally.samples(STALE_ENTRY).isEmpty());
     assertEquals(25, findings.size());
@@ -227,18 +212,13 @@ class TestRecordIndexKeyMatcher {
 
   @Test
   void keyEarnsSeveralVerdicts() {
-    Run run = run(false,
+    Run run = run(
         data("", "k", P1, "f1"), data("", "k", P1, "f2"),
         RecordIndexRow.rli("", "k", P1, "f3", true), rli("", "k", P1, "f4"));
     assertEquals(EnumSet.of(DUPLICATE_KEY, DUPLICATE_RLI_ENTRY, MISPLACED_ENTRY), verdictsOf(run));
-    assertEquals(1L, run.tally.count(DUPLICATE_KEY));
-    assertEquals(1L, run.tally.count(DUPLICATE_RLI_ENTRY));
-    assertEquals(1L, run.tally.count(MISPLACED_ENTRY));
-    assertEquals(0L, run.tally.count(MATCH));
-    assertTrue(run.branches.containsAll(EnumSet.of(
-        Branch.RLI_DUPLICATE_KEY, Branch.RLI_DUPLICATE_ENTRY, Branch.RLI_MISPLACED_ENTRY)));
+    assertCounts(run, DUPLICATE_KEY, DUPLICATE_RLI_ENTRY, MISPLACED_ENTRY);
 
-    Run wrongAndMisplaced = run(false, data("", "k", P1, "f1"), RecordIndexRow.rli("", "k", P1, "f2", true));
+    Run wrongAndMisplaced = run(data("", "k", P1, "f1"), RecordIndexRow.rli("", "k", P1, "f2", true));
     assertEquals(EnumSet.of(MISPLACED_ENTRY, WRONG_LOCATION), verdictsOf(wrongAndMisplaced));
   }
 
@@ -262,7 +242,7 @@ class TestRecordIndexKeyMatcher {
         return data("", "k", P1, "f" + next++);
       }
     };
-    Run run = run(false, rows);
+    Run run = run(rows);
     assertEquals(1L, run.tally.count(DUPLICATE_KEY));
     assertEquals(1L, run.tally.count(MISSING_IN_RLI));
     Finding finding = run.findings.get(0);
@@ -272,7 +252,7 @@ class TestRecordIndexKeyMatcher {
 
   @Test
   void sameKeyTwoPartitionsPartitionedIsTwoMatches() {
-    Run run = run(true,
+    Run run = run(
         data(P1, "k", P1, "f1"), rli(P1, "k", P1, "f1"),
         data(P2, "k", P2, "f2"), rli(P2, "k", P2, "f2"));
     assertEquals(2L, run.tally.count(MATCH));
@@ -281,7 +261,7 @@ class TestRecordIndexKeyMatcher {
 
   @Test
   void sameKeyTwoPartitionsGlobalIsDuplicateKey() {
-    Run run = run(false,
+    Run run = run(
         data("", "k", P1, "f1"), data("", "k", P2, "f2"), rli("", "k", P1, "f1"));
     assertEquals(1L, run.tally.count(DUPLICATE_KEY));
     assertEquals(0L, run.tally.count(MATCH));
@@ -289,7 +269,7 @@ class TestRecordIndexKeyMatcher {
 
   @Test
   void separatorAndUnicodeKeysCompareExactly() {
-    Run run = run(false,
+    Run run = run(
         data("", "a\u0000b", P1, "f1"), rli("", "a\u0000b", P1, "f1"),
         data("", "a", P1, "f2"), rli("", "a", P1, "f2"),
         data("", "日本", P1, "f3"), rli("", "日本", P1, "f3"),
@@ -332,7 +312,7 @@ class TestRecordIndexKeyMatcher {
     for (int i = 0; i < 25; i++) {
       rows.add(data("", "k" + (100 + i), P1, "f"));
     }
-    Run run = run(false, rows.toArray(new RecordIndexRow[0]));
+    Run run = run(rows.toArray(new RecordIndexRow[0]));
     assertEquals(25L, run.tally.count(MISSING_IN_RLI));
     assertEquals(10, run.tally.samples(MISSING_IN_RLI).size());
     assertEquals(25, run.findings.size());
@@ -341,7 +321,7 @@ class TestRecordIndexKeyMatcher {
   @Test
   void unsortedInputIsRefused() {
     List<RecordIndexRow> rows = Arrays.asList(data("", "b", P1, "f1"), data("", "a", P1, "f1"));
-    assertThrows(IllegalStateException.class, () -> run(false, rows.iterator()));
+    assertThrows(IllegalStateException.class, () -> run(rows.iterator()));
   }
 
   @Test

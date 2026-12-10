@@ -18,18 +18,12 @@
 
 package org.apache.hudi.utilities.util;
 
-import org.apache.hudi.common.config.HoodieCommonConfig;
-import org.apache.hudi.common.config.HoodieMetadataConfig;
-import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
-import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
-import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
-import org.apache.hudi.common.table.view.RemoteHoodieTableFileSystemView;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
@@ -475,7 +469,7 @@ public final class FsMdtDiffDimension {
     try (CloseableExecutor partitionPool =
              CloseableExecutor.fixedPool(Math.min(ctx.partitionThreads, batch.size()))) {
       List<Pair<String, List<FileSlice>>> expectedByPartition =
-          fetchExpectedSlices(batch, remoteView(ctx.metaClient, ctx.remoteViewConfig, ctx.props));
+          fetchExpectedSlices(batch, ExecutorReads.remoteView(ctx.metaClient, ctx.remoteViewConfig, ctx.props));
       int nextPartition = 0;
       while (nextPartition < expectedByPartition.size()) {
         List<Pair<String, List<FileSlice>>> round = nextRound(expectedByPartition, nextPartition, ctx);
@@ -1132,30 +1126,6 @@ public final class FsMdtDiffDimension {
     return fileSlices.stream()
         .mapToLong(slice -> (slice.getBaseFile().isPresent() ? 1 : 0) + slice.getLogFiles().count())
         .sum();
-  }
-
-  /**
-   * The task's read-only handle on the driver-hosted metadata view, from a
-   * {@link FileSystemViewManager}.
-   *
-   * <p>Deliberately never closed: {@link RemoteHoodieTableFileSystemView#close()} clears the view on
-   * the timeline server for every client, so the first task to finish would destroy the view the
-   * others are reading. The driver releases it via {@code stopForBasePath}. Forced to
-   * {@code REMOTE_ONLY} so a failure is loud instead of silently opening the metadata table on the
-   * executor.
-   */
-  static SyncableFileSystemView remoteView(
-      HoodieTableMetaClient metaClient, FileSystemViewStorageConfig remoteViewConfig, Properties props) {
-    FileSystemViewStorageConfig remoteOnlyConfig = FileSystemViewStorageConfig.newBuilder()
-        .fromProperties(remoteViewConfig.getProps())
-        .withStorageType(FileSystemViewStorageType.REMOTE_ONLY)
-        .build();
-    return FileSystemViewManager.createViewManager(
-        new HoodieLocalEngineContext(metaClient.getStorageConf()),
-        HoodieMetadataConfig.newBuilder().enable(true).build(),
-        remoteOnlyConfig,
-        // Seeded from --props/--hoodie-conf so the operator's disk-map settings apply here too.
-        HoodieCommonConfig.newBuilder().fromProperties(props).build()).getFileSystemView(metaClient);
   }
 
   /** The newest instant the aft index holds (its instants are ascending), or null when empty. */

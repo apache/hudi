@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
@@ -43,6 +43,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.metadata.MetadataPartitionType;
+import org.apache.hudi.utilities.util.ExecutorReads;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
@@ -130,10 +131,10 @@ public final class RecordIndexRliSideReader {
     try {
       return new EntryIterator(reader.getClosableIterator(), rliSlice.getFileId(), layout);
     } catch (IOException e) {
-      RecordIndexDataSideReader.closeAfterFailure(reader, e);
+      ExecutorReads.closeAfterFailure(reader, e);
       throw new HoodieIOException("Failed to read record index file slice " + rliSlice.getFileId(), e);
     } catch (RuntimeException e) {
-      RecordIndexDataSideReader.closeAfterFailure(reader, e);
+      ExecutorReads.closeAfterFailure(reader, e);
       throw e;
     }
   }
@@ -166,8 +167,8 @@ public final class RecordIndexRliSideReader {
     // Partitioned: the stored partition, not the slot's, so a wrong-partition slot shows only as misplaced.
     String expected = layout.expectedFileId(storedPartition, key);
     boolean misplaced = expected == null || !expected.equals(sliceFileId);
-    String cmpPartition = layout.isPartitioned() ? storedPartition : "";
-    return RecordIndexRow.rli(cmpPartition, key, storedPartition, location.getFileId(), misplaced);
+    String keyScopePartition = layout.isPartitioned() ? storedPartition : "";
+    return RecordIndexRow.rli(keyScopePartition, key, storedPartition, location.getFileId(), misplaced);
   }
 
   private static Object required(GenericRecord entry, String field, String key) {

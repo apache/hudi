@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
@@ -76,14 +76,6 @@ public final class RecordIndexLayout implements Serializable {
   }
 
   /**
-   * Number of record index file groups for {@code dataPartition}; a global index ignores the partition.
-   */
-  public int fileGroupCount(String dataPartition) {
-    List<String> fileIds = fileIdsByDataPartition.get(partitioned ? dataPartition : GLOBAL);
-    return fileIds == null ? 0 : fileIds.size();
-  }
-
-  /**
    * The record index file id the writer assigns {@code recordKey} to, or null when
    * {@code dataPartition} has no file group (a partitioned index) or the index has none.
    */
@@ -93,12 +85,5 @@ public final class RecordIndexLayout implements Serializable {
       return null;
     }
     return fileIds.get(HoodieTableMetadataUtil.mapRecordKeyToFileGroupIndex(recordKey, fileIds.size()));
-  }
-
-  /**
-   * The data partition a record index file group indexes; empty for a global index.
-   */
-  public String dataPartitionOf(String rliFileId) {
-    return partitioned ? HoodieTableMetadataUtil.getDataTablePartitionNameFromFileGroupName(rliFileId) : GLOBAL;
   }
 }

@@ -32,12 +32,12 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
-import org.apache.hudi.utilities.util.RecordIndexDataSideReader;
-import org.apache.hudi.utilities.util.RecordIndexDimension.Outcome;
-import org.apache.hudi.utilities.util.RecordIndexLayout;
-import org.apache.hudi.utilities.util.RecordIndexRow;
-import org.apache.hudi.utilities.util.RecordIndexVerdict;
 import org.apache.hudi.utilities.util.ValidationMode;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDataSideReader;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension.Outcome;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexLayout;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexRow;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict;
 
 import org.junit.jupiter.api.Test;
 
@@ -94,7 +94,7 @@ class TestHoodieMetadataTableValidatorV2RecordIndexLsm extends ValidatorV2Record
     Map<String, String> read = new HashMap<>();
     for (RecordIndexRow row : readDataSide(slices)) {
       assertTrue(row.isData());
-      assertEquals("", row.getCmpPartition());
+      assertEquals("", row.getKeyScopePartition());
       assertNull(read.put(row.getRecordKey(), row.getPartition()), "key read twice: " + row);
     }
     assertEquals(expected, read);

@@ -52,9 +52,9 @@ import org.apache.hudi.utilities.util.DanglingReportWriter;
 import org.apache.hudi.utilities.util.DuplicateBaseFileDimension;
 import org.apache.hudi.utilities.util.FileDiffReportWriter;
 import org.apache.hudi.utilities.util.MismatchReportWriter;
-import org.apache.hudi.utilities.util.RecordIndexDimension;
 import org.apache.hudi.utilities.util.ValidationMode;
 import org.apache.hudi.utilities.util.archive.ArchiveFile;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.logging.log4j.Level;

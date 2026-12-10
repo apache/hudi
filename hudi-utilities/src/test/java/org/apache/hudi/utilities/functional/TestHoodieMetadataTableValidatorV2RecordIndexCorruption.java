@@ -50,10 +50,10 @@ import org.apache.hudi.metadata.RawKey;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.utilities.HoodieMetadataTableValidatorV2;
-import org.apache.hudi.utilities.util.RecordIndexDimension.Outcome;
-import org.apache.hudi.utilities.util.RecordIndexTally;
-import org.apache.hudi.utilities.util.RecordIndexVerdict;
 import org.apache.hudi.utilities.util.ValidationMode;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension.Outcome;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexTally;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict;
 
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;

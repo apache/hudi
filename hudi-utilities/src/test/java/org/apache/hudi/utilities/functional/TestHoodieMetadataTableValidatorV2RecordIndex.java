@@ -49,12 +49,12 @@ import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.utilities.HoodieMetadataTableValidator;
 import org.apache.hudi.utilities.HoodieMetadataTableValidatorV2;
 import org.apache.hudi.utilities.util.MismatchReportWriter;
-import org.apache.hudi.utilities.util.RecordIndexDimension;
-import org.apache.hudi.utilities.util.RecordIndexDimension.Outcome;
-import org.apache.hudi.utilities.util.RecordIndexReportWriter;
-import org.apache.hudi.utilities.util.RecordIndexTally;
-import org.apache.hudi.utilities.util.RecordIndexVerdict;
 import org.apache.hudi.utilities.util.ValidationMode;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension.Outcome;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexReportWriter;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexTally;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexVerdict;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;

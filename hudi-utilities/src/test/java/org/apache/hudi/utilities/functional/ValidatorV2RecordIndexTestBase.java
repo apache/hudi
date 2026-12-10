@@ -39,9 +39,9 @@ import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.utilities.HoodieMetadataTableValidator;
 import org.apache.hudi.utilities.HoodieMetadataTableValidatorV2;
 import org.apache.hudi.utilities.util.DuplicateBaseFileDimension;
-import org.apache.hudi.utilities.util.RecordIndexDimension;
-import org.apache.hudi.utilities.util.RecordIndexDimension.Outcome;
 import org.apache.hudi.utilities.util.ValidationMode;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDimension.Outcome;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.logging.log4j.Level;

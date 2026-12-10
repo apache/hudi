@@ -40,11 +40,11 @@ import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.testutils.HoodieSparkClientTestBase;
-import org.apache.hudi.utilities.util.RecordIndexDataSideReader;
-import org.apache.hudi.utilities.util.RecordIndexLayout;
-import org.apache.hudi.utilities.util.RecordIndexRliSideReader;
-import org.apache.hudi.utilities.util.RecordIndexRow;
-import org.apache.hudi.utilities.util.RecordIndexValidInstants;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexDataSideReader;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexLayout;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexRliSideReader;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexRow;
+import org.apache.hudi.utilities.util.recordindex.RecordIndexValidInstants;
 
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
@@ -84,7 +84,7 @@ class TestRecordIndexSideReaders extends HoodieSparkClientTestBase {
 
     List<RecordIndexRow> rows = readDataSide(GLOBAL);
     assertEachKeyOnce(rows, keyToPartition);
-    rows.forEach(r -> assertEquals("", r.getCmpPartition()));
+    rows.forEach(r -> assertEquals("", r.getKeyScopePartition()));
     assertEquals(snapshotLocations(), locations(rows));
   }
 
@@ -98,7 +98,7 @@ class TestRecordIndexSideReaders extends HoodieSparkClientTestBase {
 
     List<RecordIndexRow> rows = readDataSide(partitioned);
     assertEachKeyOnce(rows, keyToPartition);
-    rows.forEach(r -> assertEquals(r.getPartition(), r.getCmpPartition()));
+    rows.forEach(r -> assertEquals(r.getPartition(), r.getKeyScopePartition()));
   }
 
   @Test
@@ -172,7 +172,7 @@ class TestRecordIndexSideReaders extends HoodieSparkClientTestBase {
 
     List<RecordIndexRow> rows = readRliSide(mdtClient, slices, layout, validInstants(mdtClient));
     rows.forEach(r -> {
-      assertEquals("", r.getCmpPartition());
+      assertEquals("", r.getKeyScopePartition());
       assertFalse(r.isMisplaced(), r.toString());
     });
     assertEquals(rows.size(), rows.stream().map(RecordIndexRow::getRecordKey).distinct().count());
@@ -196,7 +196,7 @@ class TestRecordIndexSideReaders extends HoodieSparkClientTestBase {
     List<RecordIndexRow> rows = readRliSide(mdtClient, slices, layout, validInstants(mdtClient));
     assertEquals(250, rows.size());
     rows.forEach(r -> {
-      assertEquals(r.getPartition(), r.getCmpPartition());
+      assertEquals(r.getPartition(), r.getKeyScopePartition());
       assertFalse(r.isMisplaced(), r.toString());
     });
     assertEquals(snapshotLocations(), locations(rows));

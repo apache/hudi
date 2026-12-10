@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import java.io.Serializable;
 import java.util.Iterator;
@@ -33,9 +33,7 @@ import java.util.Iterator;
  * <ul>
  *   <li>data count {@code >= 2} → {@link RecordIndexVerdict#DUPLICATE_KEY};</li>
  *   <li>RLI count {@code >= 2} → {@link RecordIndexVerdict#DUPLICATE_RLI_ENTRY};</li>
- *   <li>an RLI row flagged misplaced by the reader → {@link RecordIndexVerdict#MISPLACED_ENTRY}. The
- *       partitioned-layout check of a stored partition other than its {@code cmpPartition} is defensive:
- *       the reader keys an entry by its stored partition, so the flag is the primary rule;</li>
+ *   <li>an RLI row flagged misplaced by the reader → {@link RecordIndexVerdict#MISPLACED_ENTRY};</li>
  *   <li>data {@code >= 1}, RLI 0 → {@link RecordIndexVerdict#MISSING_IN_RLI};</li>
  *   <li>data 0, RLI {@code >= 1} → {@link RecordIndexVerdict#STALE_ENTRY};</li>
  *   <li>data 1, RLI 1, locations differ → {@link RecordIndexVerdict#WRONG_LOCATION};</li>
@@ -49,19 +47,14 @@ public final class RecordIndexKeyMatcher implements Serializable {
 
   /** Receives each finding as it is decided. Executor-local; never serialized. */
   public interface FindingSink {
-    void accept(RecordIndexVerdict verdict, String cmpPartition, String recordKey, String dataLocations,
+    void accept(RecordIndexVerdict verdict, String keyScopePartition, String recordKey, String dataLocations,
                 String rliLocations);
   }
 
-  private final boolean partitionedLayout;
   private final int sampleLimit;
 
-  /**
-   * @param partitionedLayout the record index is partitioned, so an entry must store its slot's partition
-   * @param sampleLimit       samples kept per verdict in the returned tally
-   */
-  public RecordIndexKeyMatcher(boolean partitionedLayout, int sampleLimit) {
-    this.partitionedLayout = partitionedLayout;
+  /** @param sampleLimit samples kept per verdict in the returned tally */
+  public RecordIndexKeyMatcher(int sampleLimit) {
     this.sampleLimit = sampleLimit;
   }
 
@@ -79,7 +72,7 @@ public final class RecordIndexKeyMatcher implements Serializable {
         decide(group, tally, sink);
         group.clear();
       }
-      group.add(row, partitionedLayout);
+      group.add(row);
       previous = row;
     }
     if (previous != null) {
@@ -90,29 +83,22 @@ public final class RecordIndexKeyMatcher implements Serializable {
 
   private static void decide(Group g, RecordIndexTally tally, FindingSink sink) {
     if (g.dataCount >= 2) {
-      BranchBeacon.hit(Branch.RLI_DUPLICATE_KEY);
       report(RecordIndexVerdict.DUPLICATE_KEY, g, tally, sink);
     }
     if (g.rliCount >= 2) {
-      BranchBeacon.hit(Branch.RLI_DUPLICATE_ENTRY);
       report(RecordIndexVerdict.DUPLICATE_RLI_ENTRY, g, tally, sink);
     }
     if (g.anyMisplaced) {
-      BranchBeacon.hit(Branch.RLI_MISPLACED_ENTRY);
       report(RecordIndexVerdict.MISPLACED_ENTRY, g, tally, sink);
     }
     if (g.dataCount >= 1 && g.rliCount == 0) {
-      BranchBeacon.hit(Branch.RLI_MISSING);
       report(RecordIndexVerdict.MISSING_IN_RLI, g, tally, sink);
     } else if (g.dataCount == 0 && g.rliCount >= 1) {
-      BranchBeacon.hit(Branch.RLI_STALE);
       report(RecordIndexVerdict.STALE_ENTRY, g, tally, sink);
     } else if (g.dataCount == 1 && g.rliCount == 1) {
       if (!g.data1.sameLocationAs(g.rli1)) {
-        BranchBeacon.hit(Branch.RLI_WRONG_LOCATION);
         report(RecordIndexVerdict.WRONG_LOCATION, g, tally, sink);
       } else if (!g.anyMisplaced) {
-        BranchBeacon.hit(Branch.RLI_MATCH);
         tally.record(RecordIndexVerdict.MATCH, null);
       }
     }
@@ -128,10 +114,10 @@ public final class RecordIndexKeyMatcher implements Serializable {
     String dataLocations = locations(g.data1, g.data2, g.dataCount);
     String rliLocations = locations(g.rli1, g.rli2, g.rliCount);
     if (sink != null) {
-      sink.accept(verdict, any.getCmpPartition(), any.getRecordKey(), dataLocations, rliLocations);
+      sink.accept(verdict, any.getKeyScopePartition(), any.getRecordKey(), dataLocations, rliLocations);
     }
     // Built only while the verdict still has sample room: findings can number in the millions.
-    tally.record(verdict, !sample ? null : verdict + " cmpPartition='" + any.getCmpPartition() + "' key='"
+    tally.record(verdict, !sample ? null : verdict + " keyScopePartition='" + any.getKeyScopePartition() + "' key='"
         + any.getRecordKey() + "' data=[" + dataLocations + "] rli=[" + rliLocations + "]");
   }
 
@@ -160,7 +146,7 @@ public final class RecordIndexKeyMatcher implements Serializable {
     RecordIndexRow rli2;
     boolean anyMisplaced;
 
-    void add(RecordIndexRow row, boolean partitionedLayout) {
+    void add(RecordIndexRow row) {
       if (row.isData()) {
         dataCount++;
         if (data1 == null) {
@@ -176,7 +162,7 @@ public final class RecordIndexKeyMatcher implements Serializable {
       } else if (rli2 == null) {
         rli2 = row;
       }
-      if (row.isMisplaced() || (partitionedLayout && !row.getPartition().equals(row.getCmpPartition()))) {
+      if (row.isMisplaced()) {
         anyMisplaced = true;
       }
     }

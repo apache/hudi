@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.util.ValidationUtils;
 
@@ -30,34 +30,36 @@ import java.util.Objects;
  * One side's claim about where a record key lives: a data row read from a data file, or an RLI row
  * read from the record index. Both sides are shuffled together and meet in one task per key.
  *
- * <p>{@code cmpPartition} is {@code ""} for a global index; together with {@code recordKey} it is the
- * comparison key. For a partitioned index it is the data file's partition on a data row, and the
- * entry's stored payload partition on an RLI row; an entry sitting in another partition's slot is
- * flagged by the reader through {@code misplaced}. {@code partition} is where the data file lives
- * (data rows) or the partition the index entry stores (RLI rows).
+ * <p>{@code keyScopePartition} is the scope a record key must be unique in: {@code ""} for a global
+ * index, and for a partitioned index the data file's partition on a data row and the entry's stored
+ * partition on an RLI row. Together with {@code recordKey} it is the comparison key. An entry sitting
+ * in another partition's slot is flagged by the reader through {@code misplaced}. {@code partition}
+ * is where the data file lives (data rows) or the partition the index entry stores (RLI rows).
  */
 public final class RecordIndexRow implements Serializable {
 
   private static final long serialVersionUID = 1L;
 
-  public static final byte DATA = 0;
-  public static final byte RLI = 1;
+  /** Which side a row was read from; declaration order is the sort order. */
+  public enum Side {
+    DATA, RLI
+  }
 
-  /** By {@code cmpPartition}, then {@code recordKey}, then side, so a key's data rows precede its RLI rows. */
+  /** By {@code keyScopePartition}, then {@code recordKey}, then side, so a key's data rows precede its RLI rows. */
   public static final Comparator<RecordIndexRow> ORDER = new RowOrder();
 
-  private final String cmpPartition;
+  private final String keyScopePartition;
   private final String recordKey;
-  private final byte side;
+  private final Side side;
   private final String partition;
   private final String fileId;
   private final boolean misplaced;
 
-  private RecordIndexRow(String cmpPartition, String recordKey, byte side, String partition, String fileId,
+  private RecordIndexRow(String keyScopePartition, String recordKey, Side side, String partition, String fileId,
                          boolean misplaced) {
-    ValidationUtils.checkArgument(cmpPartition != null && recordKey != null && partition != null && fileId != null,
-        "RecordIndexRow requires a cmpPartition, recordKey, partition and fileId");
-    this.cmpPartition = cmpPartition;
+    ValidationUtils.checkArgument(keyScopePartition != null && recordKey != null && partition != null && fileId != null,
+        "RecordIndexRow requires a keyScopePartition, recordKey, partition and fileId");
+    this.keyScopePartition = keyScopePartition;
     this.recordKey = recordKey;
     this.side = side;
     this.partition = partition;
@@ -65,35 +67,31 @@ public final class RecordIndexRow implements Serializable {
     this.misplaced = misplaced;
   }
 
-  public static RecordIndexRow data(String cmpPartition, String recordKey, String partition, String fileId) {
-    return new RecordIndexRow(cmpPartition, recordKey, DATA, partition, fileId, false);
+  public static RecordIndexRow data(String keyScopePartition, String recordKey, String partition, String fileId) {
+    return new RecordIndexRow(keyScopePartition, recordKey, Side.DATA, partition, fileId, false);
   }
 
   /** @param misplaced the entry was read from a file group other than the one its key maps to */
-  public static RecordIndexRow rli(String cmpPartition, String recordKey, String partition, String fileId,
+  public static RecordIndexRow rli(String keyScopePartition, String recordKey, String partition, String fileId,
                                    boolean misplaced) {
-    return new RecordIndexRow(cmpPartition, recordKey, RLI, partition, fileId, misplaced);
+    return new RecordIndexRow(keyScopePartition, recordKey, Side.RLI, partition, fileId, misplaced);
   }
 
-  /** Routes on {@code (cmpPartition, recordKey)} only, so both sides of a key reach the same task. */
+  /** Routes on {@code (keyScopePartition, recordKey)} only, so both sides of a key reach the same task. */
   public static Partitioner partitioner(int numPartitions) {
     return new KeyHashPartitioner(numPartitions);
   }
 
-  public String getCmpPartition() {
-    return cmpPartition;
+  public String getKeyScopePartition() {
+    return keyScopePartition;
   }
 
   public String getRecordKey() {
     return recordKey;
   }
 
-  public byte getSide() {
-    return side;
-  }
-
   public boolean isData() {
-    return side == DATA;
+    return side == Side.DATA;
   }
 
   public String getPartition() {
@@ -114,7 +112,7 @@ public final class RecordIndexRow implements Serializable {
   }
 
   boolean sameKeyAs(RecordIndexRow other) {
-    return cmpPartition.equals(other.cmpPartition) && recordKey.equals(other.recordKey);
+    return keyScopePartition.equals(other.keyScopePartition) && recordKey.equals(other.recordKey);
   }
 
   boolean sameLocationAs(RecordIndexRow other) {
@@ -130,18 +128,18 @@ public final class RecordIndexRow implements Serializable {
       return false;
     }
     RecordIndexRow that = (RecordIndexRow) o;
-    return side == that.side && misplaced == that.misplaced && cmpPartition.equals(that.cmpPartition)
+    return side == that.side && misplaced == that.misplaced && keyScopePartition.equals(that.keyScopePartition)
         && recordKey.equals(that.recordKey) && partition.equals(that.partition) && fileId.equals(that.fileId);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(cmpPartition, recordKey, side, partition, fileId, misplaced);
+    return Objects.hash(keyScopePartition, recordKey, side, partition, fileId, misplaced);
   }
 
   @Override
   public String toString() {
-    return (isData() ? "DATA" : "RLI") + "{cmpPartition='" + cmpPartition + "', recordKey='" + recordKey
+    return side + "{keyScopePartition='" + keyScopePartition + "', recordKey='" + recordKey
         + "', location='" + location() + "'" + (misplaced ? ", misplaced" : "") + "}";
   }
 
@@ -150,12 +148,12 @@ public final class RecordIndexRow implements Serializable {
 
     @Override
     public int compare(RecordIndexRow a, RecordIndexRow b) {
-      int c = a.cmpPartition.compareTo(b.cmpPartition);
+      int c = a.keyScopePartition.compareTo(b.keyScopePartition);
       if (c != 0) {
         return c;
       }
       c = a.recordKey.compareTo(b.recordKey);
-      return c != 0 ? c : Byte.compare(a.side, b.side);
+      return c != 0 ? c : a.side.compareTo(b.side);
     }
   }
 
@@ -177,7 +175,7 @@ public final class RecordIndexRow implements Serializable {
     @Override
     public int getPartition(Object key) {
       RecordIndexRow row = (RecordIndexRow) key;
-      int hash = 31 * row.cmpPartition.hashCode() + row.recordKey.hashCode();
+      int hash = 31 * row.keyScopePartition.hashCode() + row.recordKey.hashCode();
       int mod = hash % numPartitions;
       return mod < 0 ? mod + numPartitions : mod;
     }

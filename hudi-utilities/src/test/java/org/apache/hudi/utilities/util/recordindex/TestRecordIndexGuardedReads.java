@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.config.HoodieMemoryConfig;
 import org.apache.hudi.common.config.TypedProperties;
@@ -24,6 +24,7 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
+import org.apache.hudi.utilities.util.ExecutorReads;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.util.LongAccumulator;
@@ -53,8 +54,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class TestRecordIndexGuardedReads {
 
-  private final RecordIndexDimension.ReadFailures failures = new RecordIndexDimension.ReadFailures(
-      new LongAccumulator(), new RecordIndexDimension.BoundedSamples(RecordIndexDimension.ReadFailures.MAX_SAMPLES));
+  private final ExecutorReads.BoundedSamples samples = new ExecutorReads.BoundedSamples(ExecutorReads.ReadFailures.MAX_SAMPLES);
+  private final ExecutorReads.ReadFailures failures = new ExecutorReads.ReadFailures(new LongAccumulator(), samples);
 
   @Test
   void missingFileWrappedInHoodieIOExceptionIsAbsorbed() {
@@ -66,10 +67,10 @@ class TestRecordIndexGuardedReads {
       return rows(input, 2);
     }));
     assertEquals(2, rows.size());
-    assertEquals(1, failures.count.value().longValue());
-    assertEquals(1, failures.samples.value().size());
-    assertTrue(failures.samples.value().get(0).contains("java.io.FileNotFoundException: gone.parquet"),
-        failures.samples.value().get(0));
+    assertEquals(1L, failures.count());
+    assertEquals(1, failures.samples().size());
+    assertTrue(failures.samples().get(0).contains("java.io.FileNotFoundException: gone.parquet"),
+        failures.samples().get(0));
   }
 
   @Test
@@ -78,7 +79,7 @@ class TestRecordIndexGuardedReads {
         new HoodieException("scan failed", new HoodieIOException("read", new NoSuchFileException("gone.log")))));
     assertFalse(it.hasNext());
     assertThrows(NoSuchElementException.class, it::next);
-    assertEquals(1, failures.count.value().longValue());
+    assertEquals(1L, failures.count());
   }
 
   @Test
@@ -90,7 +91,7 @@ class TestRecordIndexGuardedReads {
     assertThrows(HoodieIOException.class, onOpen::hasNext);
     Iterator<RecordIndexRow> onNext = guarded(Collections.singletonList("a"), input -> failingOnNext(bug));
     assertSame(bug, assertThrows(IllegalStateException.class, onNext::hasNext));
-    assertEquals(0, failures.count.value().longValue());
+    assertEquals(0L, failures.count());
   }
 
   @Test
@@ -98,9 +99,9 @@ class TestRecordIndexGuardedReads {
     Iterator<RecordIndexRow> it = guarded(Collections.singletonList("a"),
         input -> failingAfter(rows(input, 2), new FileNotFoundException("gone.parquet")));
     assertEquals(2, drain(it).size());
-    assertEquals(1, failures.count.value().longValue());
-    assertTrue(failures.samples.value().get(0).contains("java.io.FileNotFoundException: gone.parquet"),
-        failures.samples.value().get(0));
+    assertEquals(1L, failures.count());
+    assertTrue(failures.samples().get(0).contains("java.io.FileNotFoundException: gone.parquet"),
+        failures.samples().get(0));
   }
 
   @Test
@@ -111,14 +112,14 @@ class TestRecordIndexGuardedReads {
     it.next();
     HoodieException thrown = assertThrows(HoodieException.class, it::hasNext);
     assertSame(reset, thrown.getCause());
-    assertEquals(0, failures.count.value().longValue());
+    assertEquals(0L, failures.count());
   }
 
   @Test
   void missingFileCauseWalksTheChainOnce() {
     FileNotFoundException notFound = new FileNotFoundException("x");
-    assertSame(notFound, RecordIndexDimension.missingFileCause(new HoodieException(new RuntimeException(notFound))).get());
-    assertFalse(RecordIndexDimension.missingFileCause(new HoodieException("no cause")).isPresent());
+    assertSame(notFound, ExecutorReads.missingFileCause(new HoodieException(new RuntimeException(notFound))).get());
+    assertFalse(ExecutorReads.missingFileCause(new HoodieException("no cause")).isPresent());
   }
 
   @Test
@@ -130,13 +131,13 @@ class TestRecordIndexGuardedReads {
     for (int i = 0; i < 20; i++) {
       failures.record("data file slice", new FileNotFoundException(longMessage.toString()));
     }
-    RecordIndexDimension.BoundedSamples other = new RecordIndexDimension.BoundedSamples(RecordIndexDimension.ReadFailures.MAX_SAMPLES);
+    ExecutorReads.BoundedSamples other = new ExecutorReads.BoundedSamples(ExecutorReads.ReadFailures.MAX_SAMPLES);
     other.add("from another task");
-    failures.samples.merge(other);
-    assertEquals(20, failures.count.value().longValue());
-    assertEquals(RecordIndexDimension.ReadFailures.MAX_SAMPLES, failures.samples.value().size());
-    failures.samples.value().forEach(sample ->
-        assertTrue(sample.length() <= RecordIndexDimension.ReadFailures.MAX_SAMPLE_LENGTH + 3, sample));
+    samples.merge(other);
+    assertEquals(20L, failures.count());
+    assertEquals(ExecutorReads.ReadFailures.MAX_SAMPLES, failures.samples().size());
+    failures.samples().forEach(sample ->
+        assertTrue(sample.length() <= ExecutorReads.ReadFailures.MAX_SAMPLE_LENGTH + 3, sample));
   }
 
   @Test
@@ -159,7 +160,7 @@ class TestRecordIndexGuardedReads {
   }
 
   private Iterator<RecordIndexRow> guarded(List<String> inputs, Function<String, ClosableIterator<RecordIndexRow>> reader) {
-    return new RecordIndexDimension.GuardedReads<>(inputs.iterator(), reader, failures, "data file slice");
+    return new ExecutorReads.GuardedReads<>(inputs.iterator(), reader, failures, "data file slice");
   }
 
   private static ClosableIterator<RecordIndexRow> rows(String prefix, int n) {

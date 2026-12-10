@@ -16,12 +16,13 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.utilities.util.JavaSerializedPayload;
 
 import org.apache.spark.SparkConf;
 import org.apache.spark.serializer.KryoSerializer;
@@ -44,9 +45,15 @@ class TestRecordIndexShippedSerialization {
   private static final SerializerInstance BARE_KRYO = new KryoSerializer(new SparkConf(false)).newInstance();
 
   @Test
-  void rowSurvivesBareKryo() {
-    RecordIndexRow row = RecordIndexRow.rli("p1", "key-1", "p1", "file-1", true);
-    assertEquals(row, roundTrip(row));
+  void rowsOfBothSidesSurviveBareKryo() {
+    RecordIndexRow rli = RecordIndexRow.rli("p1", "key-1", "p1", "file-1", true);
+    RecordIndexRow data = RecordIndexRow.data("p1", "key-1", "p1", "file-1");
+    RecordIndexRow readRli = (RecordIndexRow) roundTrip(rli);
+    RecordIndexRow readData = (RecordIndexRow) roundTrip(data);
+    assertEquals(rli, readRli);
+    assertEquals(data, readData);
+    assertTrue(readData.isData());
+    assertTrue(RecordIndexRow.ORDER.compare(readData, readRli) < 0);
   }
 
   @Test

@@ -16,13 +16,14 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.util;
+package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.JsonUtils;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.utilities.util.MismatchReportWriter;
 
 import org.apache.spark.util.LongAccumulator;
 import org.slf4j.Logger;
@@ -116,14 +117,14 @@ public final class RecordIndexReportWriter {
     }
 
     @Override
-    public void accept(RecordIndexVerdict verdict, String cmpPartition, String recordKey, String dataLocations,
+    public void accept(RecordIndexVerdict verdict, String keyScopePartition, String recordKey, String dataLocations,
                        String rliLocations) {
       if (failed) {
         return;
       }
       Map<String, String> line = new LinkedHashMap<>();
       line.put("verdict", verdict.name());
-      line.put("cmpPartition", cmpPartition);
+      line.put("keyScopePartition", keyScopePartition);
       line.put("key", recordKey);
       line.put("dataLocations", dataLocations);
       line.put("rliLocations", rliLocations);
