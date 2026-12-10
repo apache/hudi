@@ -68,6 +68,14 @@ public enum InconclusiveCause {
       Branch.MTV_RLI_PINNING_EXHAUSTIVE_FAILED,
       Branch.MTV_RLI_PINNING_FAIL_FAST_SKIPPED),
 
+  /** The record_index metadata partition is being built or rebuilt: the table is busy, not unindexed. */
+  RLI_BEING_BUILT(
+      "MDT_VALIDATOR_RLI_BUILDING_SKIPPED",
+      "The record index is being built for ",
+      RecordIndexTail.TAIL,
+      Branch.MTV_RLI_BUILDING_EXHAUSTIVE_FAILED,
+      Branch.MTV_RLI_BUILDING_FAIL_FAST_SKIPPED),
+
   /**
    * The record index snapshot pinned but cannot be read at it: no file group, file groups of both
    * layouts, or no metadata table instant valid at the pinned data timeline.
@@ -80,8 +88,8 @@ public enum InconclusiveCause {
       Branch.MTV_RLI_PIN_UNUSABLE_FAIL_FAST_SKIPPED),
 
   /**
-   * A file the pin listed was gone when the record index scan read it: the scan outlasted cleaner
-   * retention, or storage lost a file the metadata table still lists.
+   * A file the pin listed was gone when the record index scan read it, and a fresh timeline no longer
+   * lists its file slice as latest: the scan outlasted cleaner retention.
    */
   RLI_PINNED_FILE_MISSING(
       "MDT_VALIDATOR_RLI_FILE_MISSING_SKIPPED",
@@ -90,7 +98,18 @@ public enum InconclusiveCause {
       Branch.MTV_RLI_FILE_MISSING_EXHAUSTIVE_FAILED,
       Branch.MTV_RLI_FILE_MISSING_FAIL_FAST_SKIPPED),
 
-  /** A rollback or restore started during the record index scan and may have reverted what it read. */
+  /**
+   * A file the pin listed was gone when the record index scan read it, and the metadata table still
+   * lists its file slice as latest: storage lost a file the table depends on.
+   */
+  RLI_LISTED_FILE_MISSING(
+      "MDT_VALIDATOR_RLI_LISTED_FILE_MISSING_SKIPPED",
+      "Storage lost a file the metadata table still lists while validating the record index of ",
+      RecordIndexTail.TAIL,
+      Branch.MTV_RLI_LISTED_FILE_MISSING_EXHAUSTIVE_FAILED,
+      Branch.MTV_RLI_LISTED_FILE_MISSING_FAIL_FAST_SKIPPED),
+
+  /** A rollback or restore, pending at the pin or started after it, may have reverted what the scan read. */
   RLI_REVERTED_DURING_SCAN(
       "MDT_VALIDATOR_RLI_REVERT_SKIPPED",
       "A rollback or restore ran while validating the record index of ",

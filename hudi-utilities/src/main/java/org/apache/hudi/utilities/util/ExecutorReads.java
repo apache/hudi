@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -203,6 +204,7 @@ public final class ExecutorReads {
     private final Function<I, ClosableIterator<O>> reader;
     private final ReadFailures failures;
     private final String what;
+    private final Consumer<I> onMissing;
     private ClosableIterator<O> current;
     private I currentInput;
     private O pending;
@@ -211,10 +213,17 @@ public final class ExecutorReads {
     /** @param what names an input in the failure samples, e.g. "data file slice" */
     public GuardedReads(Iterator<I> inputs, Function<I, ClosableIterator<O>> reader, ReadFailures failures,
                         String what) {
+      this(inputs, reader, failures, what, input -> { });
+    }
+
+    /** @param onMissing told which input lost a file, before the task stops reading */
+    public GuardedReads(Iterator<I> inputs, Function<I, ClosableIterator<O>> reader, ReadFailures failures,
+                        String what, Consumer<I> onMissing) {
       this.inputs = inputs;
       this.reader = reader;
       this.failures = failures;
       this.what = what;
+      this.onMissing = onMissing;
     }
 
     @Override
@@ -251,6 +260,7 @@ public final class ExecutorReads {
         LOG.warn("Could not read {} {}: a pinned file is gone; this task stops reading and the run reaches "
             + "no verdict", what, currentInput, e);
         failures.record(what, notFound.get());
+        onMissing.accept(currentInput);
         return false;
       }
     }

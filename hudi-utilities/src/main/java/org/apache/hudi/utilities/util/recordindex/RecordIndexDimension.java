@@ -19,6 +19,7 @@
 package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
@@ -32,11 +33,12 @@ import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantGenerator;
+import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.util.Option;
-import org.apache.hudi.common.util.ValidationUtils;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.MappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieCleanConfig;
@@ -56,6 +58,7 @@ import org.apache.hudi.utilities.util.ValidationMode;
 
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
+import org.apache.spark.util.CollectionAccumulator;
 import org.apache.spark.util.LongAccumulator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,6 +74,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import scala.Tuple2;
 
@@ -102,7 +106,7 @@ public final class RecordIndexDimension {
     FAIL,
     /** No verdict; {@link Result#getInconclusive()} names the cause. */
     INCONCLUSIVE,
-    /** The table has no completed record index, or does not populate meta fields. */
+    /** The table has no record index, or does not populate meta fields. */
     NOT_APPLICABLE
   }
 
@@ -132,10 +136,7 @@ public final class RecordIndexDimension {
       this.failure = failure;
     }
 
-    public static Result notApplicable(String basePath, HoodieTableConfig tableConfig) {
-      String reason = !tableConfig.populateMetaFields() ? "table does not populate meta fields"
-          : "the record_index metadata partition is not completed or is being rebuilt (completed: "
-          + tableConfig.getMetadataPartitions() + ", inflight: " + tableConfig.getMetadataPartitionsInflight() + ")";
+    public static Result notApplicable(String basePath, String reason) {
       LOG.info("Record index validation (v2) is not applicable to table {}: {}", basePath, reason);
       return new Result(Outcome.NOT_APPLICABLE, new RecordIndexTally(0), Option.empty(), Option.empty(),
           Option.of(reason), Option.empty());
@@ -210,13 +211,34 @@ public final class RecordIndexDimension {
   }
 
   /**
-   * Whether the table config lists {@code record_index} as completed and not being (re)built, on a
-   * table that populates meta fields: the data side reads keys from {@code _hoodie_record_key}.
+   * Whether the table has a record index the dimension applies to: it populates meta fields (the data
+   * side reads {@code _hoodie_record_key}) and lists {@code record_index} as completed or being built.
+   * One being built still applies; a run then concludes INCONCLUSIVE with {@link InconclusiveCause#RLI_BEING_BUILT}.
    */
   public static boolean isApplicable(HoodieTableConfig tableConfig) {
-    return tableConfig.populateMetaFields()
-        && tableConfig.getMetadataPartitions().contains(RECORD_INDEX_PARTITION)
-        && !tableConfig.getMetadataPartitionsInflight().contains(RECORD_INDEX_PARTITION);
+    return !notApplicableReason(tableConfig).isPresent();
+  }
+
+  /** Why the dimension does not apply to the table, if it does not. */
+  public static Option<String> notApplicableReason(HoodieTableConfig tableConfig) {
+    if (!tableConfig.populateMetaFields()) {
+      return Option.of("table does not populate meta fields");
+    }
+    if (!tableConfig.getMetadataPartitions().contains(RECORD_INDEX_PARTITION)
+        && !tableConfig.getMetadataPartitionsInflight().contains(RECORD_INDEX_PARTITION)) {
+      return Option.of("the table has no record_index metadata partition (completed: "
+          + tableConfig.getMetadataPartitions() + ")");
+    }
+    return Option.empty();
+  }
+
+  /** Why the record index cannot be read as a whole now: it is being built or rebuilt, if so. */
+  public static Option<String> beingBuiltReason(HoodieTableConfig tableConfig) {
+    if (!tableConfig.getMetadataPartitionsInflight().contains(RECORD_INDEX_PARTITION)) {
+      return Option.empty();
+    }
+    return Option.of("the record_index metadata partition is being built or rebuilt (completed: "
+        + tableConfig.getMetadataPartitions() + ", inflight: " + tableConfig.getMetadataPartitionsInflight() + ")");
   }
 
   /**
@@ -253,16 +275,14 @@ public final class RecordIndexDimension {
     private final Set<String> validInstants;
     private final String latestMetadataInstant;
     private final RecordIndexLayout layout;
-    private final long estimatedRows;
 
     private RecordIndexSide(HoodieTableMetaClient metadataMetaClient, List<FileSlice> slices, Set<String> validInstants,
-                            String latestMetadataInstant, RecordIndexLayout layout, long estimatedRows) {
+                            String latestMetadataInstant, RecordIndexLayout layout) {
       this.metadataMetaClient = metadataMetaClient;
       this.slices = slices;
       this.validInstants = validInstants;
       this.latestMetadataInstant = latestMetadataInstant;
       this.layout = layout;
-      this.estimatedRows = estimatedRows;
     }
   }
 
@@ -292,8 +312,14 @@ public final class RecordIndexDimension {
     public static PinCapture capture(HoodieTimeline tPrev, HoodieTableMetaClient dataMetaClient,
                                      SyncableFileSystemView servedView, FileSystemViewStorageConfig remoteViewConfig,
                                      HoodieEngineContext listingContext) throws IOException {
-      if (!isApplicable(dataMetaClient.getTableConfig())) {
-        return PinCapture.notApplicable();
+      HoodieTableConfig tableConfig = dataMetaClient.getTableConfig();
+      Option<String> notApplicable = notApplicableReason(tableConfig);
+      if (notApplicable.isPresent()) {
+        return new PinCapture.NotApplicable(notApplicable.get());
+      }
+      Option<String> beingBuilt = beingBuiltReason(tableConfig);
+      if (beingBuilt.isPresent()) {
+        return new PinCapture.Unusable(new Inconclusive(InconclusiveCause.RLI_BEING_BUILT, beingBuilt.get()));
       }
       HoodieTableMetaClient frozen = new JavaSerializedPayload<>(dataMetaClient).get();
       // Listed inside the bracket: a partition added before T_prev must not be missed.
@@ -320,61 +346,68 @@ public final class RecordIndexDimension {
       try {
         layout = RecordIndexLayout.of(slices);
       } catch (IllegalArgumentException e) {
-        return PinCapture.unusable("the record index file groups mix the global and partitioned layouts: " + e.getMessage());
+        return PinCapture.Unusable.of("the record index file groups mix the global and partitioned layouts: "
+            + e.getMessage());
       }
       if (slices.isEmpty()) {
-        return PinCapture.unusable("the metadata table lists no record index file group");
+        return PinCapture.Unusable.of("the metadata table lists no record index file group");
       }
       if (validInstants.isEmpty() || latestMetadataInstant == null) {
-        return PinCapture.unusable("no metadata table instant is valid for reading the record index at the pinned "
-            + "data timeline");
+        return PinCapture.Unusable.of("no metadata table instant is valid for reading the record index at the "
+            + "pinned data timeline");
       }
-      return PinCapture.usable(new Pin(data, new RecordIndexSide(mdtClient, slices, validInstants, latestMetadataInstant,
-          layout, estimateRliRows(mdtClient, latestMetadataInstant))));
+      return new PinCapture.Usable(new Pin(data, new RecordIndexSide(mdtClient, slices, validInstants,
+          latestMetadataInstant, layout)));
     }
   }
 
-  /** What one pinning attempt captured: not applicable, unusable with a reason, or a usable {@link Pin}. */
-  public static final class PinCapture {
+  /** What one pinning attempt captured: {@link NotApplicable}, {@link Unusable} or {@link Usable}. */
+  public abstract static class PinCapture {
 
-    public enum Kind {
-      NOT_APPLICABLE, UNUSABLE, USABLE
+    private PinCapture() {
     }
 
-    private final Kind kind;
-    private final String unusableReason;
-    private final Pin pin;
+    /** The table has no record index the dimension applies to. */
+    public static final class NotApplicable extends PinCapture {
+      private final String reason;
 
-    private PinCapture(Kind kind, String unusableReason, Pin pin) {
-      this.kind = kind;
-      this.unusableReason = unusableReason;
-      this.pin = pin;
+      NotApplicable(String reason) {
+        this.reason = reason;
+      }
+
+      public String getReason() {
+        return reason;
+      }
     }
 
-    static PinCapture notApplicable() {
-      return new PinCapture(Kind.NOT_APPLICABLE, null, null);
+    /** The pin holds but the record index cannot be read at it; the run reaches no verdict. */
+    public static final class Unusable extends PinCapture {
+      private final Inconclusive inconclusive;
+
+      Unusable(Inconclusive inconclusive) {
+        this.inconclusive = inconclusive;
+      }
+
+      static Unusable of(String reason) {
+        return new Unusable(new Inconclusive(InconclusiveCause.RLI_PIN_UNUSABLE, reason));
+      }
+
+      public Inconclusive getInconclusive() {
+        return inconclusive;
+      }
     }
 
-    static PinCapture unusable(String reason) {
-      return new PinCapture(Kind.UNUSABLE, reason, null);
-    }
+    /** Both sides captured; the dimension can run. */
+    public static final class Usable extends PinCapture {
+      private final Pin pin;
 
-    static PinCapture usable(Pin pin) {
-      return new PinCapture(Kind.USABLE, null, pin);
-    }
+      Usable(Pin pin) {
+        this.pin = pin;
+      }
 
-    public Kind getKind() {
-      return kind;
-    }
-
-    public String getUnusableReason() {
-      ValidationUtils.checkState(kind == Kind.UNUSABLE, "only an unusable capture has a reason; this one is " + kind);
-      return unusableReason;
-    }
-
-    public Pin getPin() {
-      ValidationUtils.checkState(kind == Kind.USABLE, "only a usable capture has a pin; this one is " + kind);
-      return pin;
+      public Pin getPin() {
+        return pin;
+      }
     }
   }
 
@@ -388,18 +421,21 @@ public final class RecordIndexDimension {
     JavaSparkContext jsc = engineContext.getJavaSparkContext();
     long startMs = System.currentTimeMillis();
     ReadFailures readFailures = new ReadFailures(jsc, "mdtValidatorV2RecordIndexReadFailures");
-    JavaRDD<RecordIndexRow> rows = dataRows(engineContext, settings, pin, readFailures)
-        .union(rliRows(jsc, settings, pin.index, readFailures));
-    int tasks = matchTasks(pin.index.estimatedRows, pin.index.slices.size(), settings.getRowsPerTask());
+    CollectionAccumulator<MissingSlice> missing = jsc.sc().collectionAccumulator("mdtValidatorV2RecordIndexMissingSlices");
+    JavaRDD<RecordIndexRow> rows = dataRows(engineContext, settings, pin, readFailures, missing)
+        .union(rliRows(jsc, settings, pin.index, readFailures, missing));
+    // Read after the pin: it only sizes the shuffle, so it need not be inside the stability bracket.
+    long estimatedRows = estimateRliRows(pin.index.metadataMetaClient, pin.index.latestMetadataInstant);
+    int tasks = matchTasks(estimatedRows, pin.index.slices.size(), settings.getRowsPerTask());
     LOG.info("Record index validation (v2) of table {} ({} data file slice(s), {} record index file slice(s), "
             + "about {} record index row(s)) matching across {} task(s)", settings.getBasePath(), pin.data.sliceCount,
-        pin.index.slices.size(), pin.index.estimatedRows, tasks);
+        pin.index.slices.size(), estimatedRows, tasks);
     LongAccumulator writeFailures = jsc.sc().longAccumulator("mdtValidatorV2RecordIndexReportWriteFailures");
     RecordIndexTally tally = match(rows, tasks, settings, pin.data.metaClient.getStorageConf(), writeFailures);
     // Reads run inside the match's shuffle, so this is the only point at which a missed read is known.
     if (readFailures.any()) {
-      return Result.inconclusive(settings, new Inconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING,
-          readFailedReason(settings, readFailures, System.currentTimeMillis() - startMs)), new RecordIndexTally(0));
+      return Result.inconclusive(settings, missingFileInconclusive(engineContext, settings, pin, readFailures,
+          missing.value(), System.currentTimeMillis() - startMs), new RecordIndexTally(0));
     }
     HoodieTimeline tAft = readTAft.get();
     Option<String> unstable = revertedCompletedInstant(pin.data.tPrev, tAft, pin.data.metaClient.getInstantGenerator());
@@ -481,17 +517,109 @@ public final class RecordIndexDimension {
     return sb.toString();
   }
 
+  /** A file slice a read task lost a file of. Each failed task records one: it stops at its first. */
+  static final class MissingSlice implements Serializable {
+    private static final long serialVersionUID = 1L;
+
+    private final boolean recordIndexSide;
+    private final String partition;
+    private final String fileId;
+    private final String baseInstant;
+
+    MissingSlice(boolean recordIndexSide, FileSlice slice) {
+      this.recordIndexSide = recordIndexSide;
+      this.partition = slice.getPartitionPath();
+      this.fileId = slice.getFileId();
+      this.baseInstant = slice.getBaseInstantTime();
+    }
+
+    boolean isIn(Stream<FileSlice> latest) {
+      return latest.anyMatch(s -> s.getFileId().equals(fileId) && s.getBaseInstantTime().equals(baseInstant));
+    }
+
+    @Override
+    public String toString() {
+      return (recordIndexSide ? "record index" : "data") + " file slice " + partition + "/" + fileId + "@" + baseInstant;
+    }
+  }
+
+  /**
+   * Tells the two reasons a pinned file can be missing apart. A slice a fresh timeline no longer lists
+   * as latest was removed by a service the scan outlasted; one it still lists means storage lost a
+   * file the table depends on, which no retry fixes.
+   */
+  private static Inconclusive missingFileInconclusive(HoodieEngineContext engineContext, RecordIndexRunSettings settings,
+                                                      Pin pin, ReadFailures failures, List<MissingSlice> missing,
+                                                      long scanMs) {
+    List<MissingSlice> listed;
+    try {
+      listed = stillListed(engineContext, pin, missing);
+    } catch (Exception e) {
+      LOG.warn("Could not tell whether the missing file slices {} of table {} are still listed; reporting them as "
+          + "outlasted retention", missing, settings.getBasePath(), e);
+      listed = Collections.emptyList();
+    }
+    if (listed.isEmpty()) {
+      return new Inconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING, readFailedReason(settings, failures, scanMs));
+    }
+    return new Inconclusive(InconclusiveCause.RLI_LISTED_FILE_MISSING, failures.count()
+        + " read task(s) could not read a file of a slice the metadata table still lists as latest (still listed: "
+        + listed + "; first: " + String.join("; ", failures.samples()) + "); storage lost a file the table depends "
+        + "on, which a retry does not fix; run with --validate-fs-mdt-diff to compare the metadata table's listing "
+        + "with storage");
+  }
+
+  /** The missing slices a freshly loaded timeline still lists as latest, on either side. */
+  @VisibleForTesting
+  static List<MissingSlice> stillListed(HoodieEngineContext engineContext, Pin pin, List<MissingSlice> missing)
+      throws IOException {
+    List<MissingSlice> listed = new ArrayList<>();
+    HoodieTableMetaClient frozen = pin.data.metaClient;
+    if (missing.stream().anyMatch(m -> !m.recordIndexSide)) {
+      HoodieTableMetaClient fresh = HoodieTableMetaClient.builder().setConf(frozen.getStorageConf().newInstance())
+          .setBasePath(frozen.getBasePath()).setLoadActiveTimelineOnLoad(true).build();
+      HoodieTimeline visible = fresh.getActiveTimeline().filterCompletedAndCompactionInstants();
+      Option<HoodieInstant> latest = visible.lastInstant();
+      // The same visible timeline and merged slices the data side read through.
+      try (HoodieTableFileSystemView view = FileSystemViewManager.createInMemoryFileSystemViewWithTimeline(
+          engineContext, fresh, HoodieMetadataConfig.newBuilder().enable(true).build(), visible)) {
+        for (MissingSlice m : missing) {
+          if (!m.recordIndexSide && latest.isPresent()
+              && m.isIn(view.getLatestMergedFileSlicesBeforeOrOn(m.partition, latest.get().requestedTime()))) {
+            listed.add(m);
+          }
+        }
+      }
+    }
+    if (missing.stream().anyMatch(m -> m.recordIndexSide)) {
+      HoodieTableMetaClient mdtClient = HoodieTableMetaClient.builder().setConf(frozen.getStorageConf().newInstance())
+          .setBasePath(HoodieTableMetadata.getMetadataTableBasePath(frozen.getBasePath()))
+          .setLoadActiveTimelineOnLoad(true).build();
+      List<FileSlice> latest;
+      try (HoodieTableFileSystemView fsView = HoodieTableMetadataUtil.getFileSystemViewForMetadataTable(mdtClient)) {
+        latest = HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(mdtClient, fsView, RECORD_INDEX_PARTITION);
+      }
+      for (MissingSlice m : missing) {
+        if (m.recordIndexSide && m.isIn(latest.stream())) {
+          listed.add(m);
+        }
+      }
+    }
+    return listed;
+  }
+
   private static String readFailedReason(RecordIndexRunSettings settings, ReadFailures failures, long scanMs) {
     String retained = settings.getProps().getProperty(HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key());
     return failures.count() + " read task(s) could not read a pinned file slice after a " + scanMs + " ms scan (first: "
-        + String.join("; ", failures.samples()) + "); the scan outlasted cleaner retention or a pinned file was "
-        + "removed; retry in a quieter window, with more executors, or with higher "
+        + String.join("; ", failures.samples()) + "); a fresh timeline no longer lists the slice as latest, so the "
+        + "scan outlasted cleaner retention; retry in a quieter window, with more executors, or with higher "
         + HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key()
         + (retained == null ? "" : " (validator config: " + retained + ")");
   }
 
   private static JavaRDD<RecordIndexRow> dataRows(HoodieSparkEngineContext engineContext, RecordIndexRunSettings settings,
-                                                  Pin pin, ReadFailures readFailures) throws Exception {
+                                                  Pin pin, ReadFailures readFailures,
+                                                  CollectionAccumulator<MissingSlice> missing) throws Exception {
     JavaSparkContext jsc = engineContext.getJavaSparkContext();
     DataSide data = pin.data;
     Option<HoodieInstant> maxInstant = data.tPrev.filterCompletedAndCompactionInstants().lastInstant();
@@ -523,11 +651,12 @@ public final class RecordIndexDimension {
         .repartition(readTasks)
         .mapPartitions(slices -> new GuardedReads<>(slices, p -> RecordIndexDataSideReader.read(p.get().getRight(),
             p.get().getLeft(), dataMetaClient, readerContexts, tableSchema, latestCompletedTime, layout, props),
-            readFailures, "data file slice"));
+            readFailures, "data file slice", p -> missing.add(new MissingSlice(false, p.get().getRight()))));
   }
 
   private static JavaRDD<RecordIndexRow> rliRows(JavaSparkContext jsc, RecordIndexRunSettings settings,
-                                                 RecordIndexSide index, ReadFailures readFailures) {
+                                                 RecordIndexSide index, ReadFailures readFailures,
+                                                 CollectionAccumulator<MissingSlice> missing) {
     HoodieTableMetaClient mdtClient = index.metadataMetaClient;
     Set<String> validInstants = index.validInstants;
     String latestMetadataInstant = index.latestMetadataInstant;
@@ -537,7 +666,8 @@ public final class RecordIndexDimension {
         .collect(Collectors.toList());
     return jsc.parallelize(slices, slices.size())
         .mapPartitions(it -> new GuardedReads<>(it, s -> RecordIndexRliSideReader.read(s.get(), mdtClient,
-            validInstants, latestMetadataInstant, readerProps, layout), readFailures, "record index file slice"));
+            validInstants, latestMetadataInstant, readerProps, layout), readFailures, "record index file slice",
+            s -> missing.add(new MissingSlice(true, s.get()))));
   }
 
   private static RecordIndexTally match(JavaRDD<RecordIndexRow> rows, int tasks, RecordIndexRunSettings settings,
@@ -569,29 +699,34 @@ public final class RecordIndexDimension {
   static Option<String> revertedCompletedInstant(HoodieTimeline tPrev, HoodieTimeline tAft, InstantGenerator instants) {
     Set<String> completedAtPrev = tPrev.filterCompletedInstants().getInstantsAsStream()
         .map(HoodieInstant::requestedTime).collect(Collectors.toSet());
+    Set<String> pendingAtPrev = tPrev.getRollbackAndRestoreTimeline().filterInflightsAndRequested().getInstantsAsStream()
+        .map(HoodieInstant::requestedTime).collect(Collectors.toSet());
     for (HoodieInstant revert : tAft.getRollbackAndRestoreTimeline().getInstants()) {
       if (completedAtPrev.contains(revert.requestedTime())) {
         continue;
       }
+      String revertTime = revert.requestedTime();
+      String when = pendingAtPrev.contains(revertTime) ? " was already pending at the pinned timeline"
+          : " started during the scan";
       if (HoodieTimeline.RESTORE_ACTION.equals(revert.getAction())) {
-        return Option.of("restore " + revert.requestedTime() + " started during the scan");
+        return Option.of("restore " + revertTime + when + " (" + revert.getState() + " at the post-scan timeline)");
       }
       String reverted;
       try {
         // The plan names the rollback's one target whatever its state, and stays until archival.
         reverted = tAft.readRollbackPlan(instants.createNewInstant(HoodieInstant.State.REQUESTED,
-            HoodieTimeline.ROLLBACK_ACTION, revert.requestedTime())).getInstantToRollback().getCommitTime();
+            HoodieTimeline.ROLLBACK_ACTION, revertTime)).getInstantToRollback().getCommitTime();
       } catch (Exception e) {
-        return Option.of("rollback " + revert.requestedTime() + " started during the scan and its target could not "
-            + "be read: " + e.getMessage());
+        return Option.of("rollback " + revertTime + when + " and its target could not be read: " + e.getMessage());
       }
       if (completedAtPrev.contains(reverted)) {
-        return Option.of("rollback " + revert.requestedTime() + " reverted " + reverted
-            + ", which was complete at the pinned timeline");
+        return Option.of("rollback " + revertTime + when + " and reverts " + reverted
+            + ", which was complete at the pinned timeline (" + revert.getState() + " at the post-scan timeline)");
       }
     }
     return Option.empty();
   }
+
 
   private static Option<String> completeReport(RecordIndexRunSettings settings, HoodieTableMetaClient dataMetaClient,
                                                RecordIndexTally tally, long writeFailures) {

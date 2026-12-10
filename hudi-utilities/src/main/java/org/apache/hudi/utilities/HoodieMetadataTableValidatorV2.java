@@ -740,8 +740,9 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   private RecordIndexDimension.Result doRecordIndexValidation(HoodieSparkEngineContext engineContext)
       throws Exception {
     metaClient.reloadTableConfig();
-    if (!RecordIndexDimension.isApplicable(metaClient.getTableConfig())) {
-      return RecordIndexDimension.Result.notApplicable(cfg.basePath, metaClient.getTableConfig());
+    Option<String> notApplicable = RecordIndexDimension.notApplicableReason(metaClient.getTableConfig());
+    if (notApplicable.isPresent()) {
+      return RecordIndexDimension.Result.notApplicable(cfg.basePath, notApplicable.get());
     }
     String basePath = metaClient.getBasePath().toString();
     ValidationMode validationMode = parseValidationMode(cfg.validationMode);
@@ -752,6 +753,11 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
         ? Option.of(RecordIndexReportWriter.reportDir(outputRoot, cfg.validationOutputDir, runId))
         : Option.empty();
     RecordIndexRunSettings settings = RecordIndexRunSettings.from(cfg, validationMode, props, reportDir, runId);
+    Option<String> beingBuilt = RecordIndexDimension.beingBuiltReason(metaClient.getTableConfig());
+    if (beingBuilt.isPresent()) {
+      return RecordIndexDimension.Result.inconclusive(settings,
+          new Inconclusive(InconclusiveCause.RLI_BEING_BUILT, beingBuilt.get()), new RecordIndexTally(0));
+    }
 
     HoodieWriteConfig writeConfig = servedViewWriteConfig(basePath,
         HoodieMetadataConfig.newBuilder().enable(true).build());
@@ -768,16 +774,15 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
                 + " attempts to pin the record index snapshot"), new RecordIndexTally(0));
       }
       RecordIndexDimension.PinCapture capture = attempt.capturedPin();
-      switch (capture.getKind()) {
-        case NOT_APPLICABLE:
-          return RecordIndexDimension.Result.notApplicable(cfg.basePath, metaClient.getTableConfig());
-        case UNUSABLE:
-          return RecordIndexDimension.Result.inconclusive(settings,
-              new Inconclusive(InconclusiveCause.RLI_PIN_UNUSABLE, capture.getUnusableReason()), new RecordIndexTally(0));
-        default:
-          break;
+      if (capture instanceof RecordIndexDimension.PinCapture.NotApplicable) {
+        return RecordIndexDimension.Result.notApplicable(cfg.basePath,
+            ((RecordIndexDimension.PinCapture.NotApplicable) capture).getReason());
       }
-      RecordIndexDimension.Pin pin = capture.getPin();
+      if (capture instanceof RecordIndexDimension.PinCapture.Unusable) {
+        return RecordIndexDimension.Result.inconclusive(settings,
+            ((RecordIndexDimension.PinCapture.Unusable) capture).getInconclusive(), new RecordIndexTally(0));
+      }
+      RecordIndexDimension.Pin pin = ((RecordIndexDimension.PinCapture.Usable) capture).getPin();
       phaseObserver.afterRecordIndexSnapshotPinned(pin.getData().getTPrev());
       return RecordIndexDimension.run(engineContext, settings, pin, () -> {
         phaseObserver.beforeRecordIndexPostScanTimelineRead();

@@ -213,6 +213,14 @@ public enum Branch {
   MTV_RLI_PINNING_FAIL_FAST_SKIPPED,
   /** The same, in exhaustive mode, which raises. */
   MTV_RLI_PINNING_EXHAUSTIVE_FAILED,
+  /** The record_index partition is being built or rebuilt, fail-fast: passes unvalidated. */
+  MTV_RLI_BUILDING_FAIL_FAST_SKIPPED,
+  /** The same, in exhaustive mode, which raises. */
+  MTV_RLI_BUILDING_EXHAUSTIVE_FAILED,
+  /** A file the metadata table still lists was missing from storage, fail-fast: passes unvalidated. */
+  MTV_RLI_LISTED_FILE_MISSING_FAIL_FAST_SKIPPED,
+  /** The same, in exhaustive mode, which raises. */
+  MTV_RLI_LISTED_FILE_MISSING_EXHAUSTIVE_FAILED,
   /** The pinned record index snapshot cannot be read, fail-fast: passes unvalidated. */
   MTV_RLI_PIN_UNUSABLE_FAIL_FAST_SKIPPED,
   /** The same, in exhaustive mode, which raises. */
