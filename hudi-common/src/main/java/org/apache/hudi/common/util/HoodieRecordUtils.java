@@ -152,6 +152,7 @@ public class HoodieRecordUtils {
         }
       }).newInstance(record, orderingValue);
     } catch (InstantiationException | IllegalAccessException | InvocationTargetException e) {
+      ReflectionUtils.rethrowIfError(e);
       throw new HoodieException("Unable to instantiate payload class ", e);
     }
   }
@@ -169,6 +170,7 @@ public class HoodieRecordUtils {
         }
       }).newInstance(Option.ofNullable(record));
     } catch (InstantiationException | IllegalAccessException | InvocationTargetException e) {
+      ReflectionUtils.rethrowIfError(e);
       throw new HoodieException("Unable to instantiate payload class ", e);
     }
   }
