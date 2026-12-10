@@ -44,6 +44,7 @@ import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
 import org.apache.hudi.keygen.constant.KeyGeneratorType
 import org.apache.hudi.metadata.{BucketizedMetadataTableFileGroupIndexParser, HoodieIndexVersion, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metrics.RecordIndexLookupMetrics
+import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.table.HoodieTable
 import org.apache.hudi.table.action.HoodieWriteMetadata
 import org.apache.hudi.util.{CommonClientUtils, SparkKeyGenUtils}
@@ -69,6 +70,7 @@ import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, Strin
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.AccumulatorV2
 
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.JavaConverters._
@@ -248,7 +250,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       avroRecordsWithoutThisPath(spec, writeConfig))
     val partitions = input.select(keys.getField(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD))
       .distinct().collect().map(_.getString(0)).toSeq
-    writeCount.incrementAndGet()
+    countWrite(writeConfig.getBasePath)
     DataFrameWriteResult(client.deletePartitions(partitions.asJava, instantTime))
   }
 
@@ -286,7 +288,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       case _ => table.validateInsertSchema()
     }
     client.preWrite(instantTime, clientOperation, table.getMetaClient)
-    writeCount.incrementAndGet()
+    countWrite(writeConfig.getBasePath)
     val tableConfig = table.getMetaClient.getTableConfig
     val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
     val overwrite = operation == WriteOperationType.INSERT_OVERWRITE || operation == WriteOperationType.INSERT_OVERWRITE_TABLE
@@ -1795,8 +1797,14 @@ object HoodieDataFrameWriter {
     def locatedFileIds: Set[String] = located.toSet
   }
 
-  /** Number of writes this JVM ran on the DataFrame write path. */
-  val writeCount = new AtomicLong()
+  private val writeCounts = new ConcurrentHashMap[String, AtomicLong]()
+
+  private def countWrite(basePath: String): Unit =
+    writeCounts.computeIfAbsent(new StoragePath(basePath).toUri.getPath, (_: String) => new AtomicLong()).incrementAndGet()
+
+  /** Number of writes this JVM ran on the DataFrame write path to the table at `basePath`. */
+  def writeCount(basePath: String): Long =
+    Option(writeCounts.get(new StoragePath(basePath).toUri.getPath)).map(_.get()).getOrElse(0L)
 
   private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
 }

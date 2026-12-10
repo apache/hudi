@@ -53,6 +53,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
       withSQLConf(globalRecordLevelIndex :+
         (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString): _*) {
         val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
         spark.sql(
           s"""
              |create table $tableName (
@@ -67,15 +68,15 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
              |  primaryKey = 'id'
              |  ${if (orderingField) ", preCombineField = 'ts'" else ""}
              | )
-             | location '${tmp.getCanonicalPath}/$tableName'
+             | location '$tablePath'
        """.stripMargin)
         spark.sql(s"insert into $tableName values " +
           (1 to 4).map(i => s"($i, 'a$i', 'b$i', 'c$i', 10)").mkString(", "))
         merges.foreach { merge =>
-          val pathWrites = HoodieDataFrameWriter.writeCount.get()
+          val pathWrites = HoodieDataFrameWriter.writeCount(tablePath)
           spark.sql(merge(tableName))
           assertResult(pathWrites + (if (dataFrameWritePath) 1 else 0),
-            s"the statement did not take the expected write path: ${merge(tableName)}")(HoodieDataFrameWriter.writeCount.get())
+            s"the statement did not take the expected write path: ${merge(tableName)}")(HoodieDataFrameWriter.writeCount(tablePath))
         }
         rows = spark.sql(s"select $columns from $tableName order by id").collect().map(_.toSeq).toSeq
       }
@@ -177,11 +178,12 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
           DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
           "hoodie.write.status.storage.level" -> "NONE"): _*) {
           val tableName = generateTableName
+          val tablePath = s"${tmp.getCanonicalPath}/$tableName"
           spark.sql(
             s"""
                |create table $tableName (id bigint, c1 string, c2 string, c3 string, ts bigint) using hudi
                | tblproperties (type = '$tableType', primaryKey = 'id', preCombineField = 'ts')
-               | location '${tmp.getCanonicalPath}/$tableName'
+               | location '$tablePath'
        """.stripMargin)
           spark.sql(s"insert into $tableName values " +
             (1 to 4).map(i => s"($i, 'a$i', 'b$i', 'c$i', 10)").mkString(", "))
@@ -189,9 +191,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
           val merges = partialUpdates :+ partialUpdateAndInsert(source(
             (1, "y1", "-", "-", 40), (5, "y5", "-", "-", 40), (6, "y6", "-", "-", 40), (7, "x7", "y7", "z7", 40))) _
           merges.foreach { merge =>
-            val pathWrites = HoodieDataFrameWriter.writeCount.get()
+            val pathWrites = HoodieDataFrameWriter.writeCount(tablePath)
             spark.sql(merge(tableName))
-            assertResult(pathWrites + 1)(HoodieDataFrameWriter.writeCount.get())
+            assertResult(pathWrites + 1)(HoodieDataFrameWriter.writeCount(tablePath))
           }
           val expected = Seq(
             Seq(1L, "y1", "b1", "c1", 40L),
@@ -215,15 +217,16 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> "GLOBAL_SIMPLE", "hoodie.simple.index.update.partition.path" -> "true") {
         val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
         spark.sql(
           s"""
              |create table $tableName (id bigint, c1 string, ts bigint, dt string) using hudi
              | partitioned by (dt)
              | tblproperties (type = 'cow', primaryKey = 'id', preCombineField = 'ts')
-             | location '${tmp.getCanonicalPath}/$tableName'
+             | location '$tablePath'
        """.stripMargin)
         spark.sql(s"insert into $tableName values (1, 'a1', 10, 'p1'), (2, 'a2', 10, 'p1')")
-        val pathWrites = HoodieDataFrameWriter.writeCount.get()
+        val pathWrites = HoodieDataFrameWriter.writeCount(tablePath)
         spark.sql(
           s"""
              |merge into $tableName t
@@ -231,7 +234,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
              |on t.id = s.id
              |when matched then update set *
        """.stripMargin)
-        assertResult(pathWrites)(HoodieDataFrameWriter.writeCount.get())
+        assertResult(pathWrites)(HoodieDataFrameWriter.writeCount(tablePath))
         checkAnswer(s"select id, c1, ts, dt from $tableName order by id")(
           Seq(1L, "x1", 20L, "p2"),
           Seq(2L, "a2", 10L, "p1"))

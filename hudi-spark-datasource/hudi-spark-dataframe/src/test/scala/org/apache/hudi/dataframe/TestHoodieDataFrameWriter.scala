@@ -112,13 +112,13 @@ class TestHoodieDataFrameWriter {
                         path: String,
                         extraOpts: Map[String, String] = Map.empty): Unit = {
     val options = writeOptions(operation, extraOpts)
-    val expectedWrites = HoodieDataFrameWriter.writeCount.get() +
+    val expectedWrites = HoodieDataFrameWriter.writeCount(path) +
       (if (options(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key).toBoolean) 1 else 0)
     makeDf(rows).write.format("hudi")
       .options(options)
       .mode(SaveMode.Append)
       .save(path)
-    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(),
+    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path),
       "the write did not take the expected write path")
   }
 
@@ -682,12 +682,12 @@ class TestHoodieDataFrameWriter {
           "hoodie.datasource.write.table.type" -> tableType,
           "hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.AWSDmsAvroPayload",
           DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
-        val expectedWrites = HoodieDataFrameWriter.writeCount.get() + (if (enabled.toBoolean) 1 else 0)
+        val expectedWrites = HoodieDataFrameWriter.writeCount(path) + (if (enabled.toBoolean) 1 else 0)
         // The latest row of w2 deletes it, and the table has no record of w2 to delete.
         spark.createDataFrame(Seq(
           Row("w1", "p1", 1L, "a1", "I"), Row("w2", "p1", 1L, "a2", "I"), Row("w2", "p1", 2L, "a2", "D")).asJava, dmsSchema)
           .write.format("hudi").options(options).mode(SaveMode.Append).save(path)
-        Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(), "the write did not take the expected write path")
+        Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path), "the write did not take the expected write path")
         spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSeq
       }
       Assertions.assertEquals(keys(1), keys.head, tableType)
@@ -1306,10 +1306,10 @@ class TestHoodieDataFrameWriter {
       val path = tempDir.resolve(s"${name}_$enabled").toString
       val pathOpts = opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
       writeHudi(setup, "insert", path, pathOpts)
-      val expectedWrites = HoodieDataFrameWriter.writeCount.get() + (if (enabled.toBoolean) 1 else 0)
+      val expectedWrites = HoodieDataFrameWriter.writeCount(path) + (if (enabled.toBoolean) 1 else 0)
       val failure = Assertions.assertThrows(classOf[Exception], () =>
         makeDf(rows).write.format("hudi").options(writeOptions("insert", pathOpts)).mode(SaveMode.Append).save(path))
-      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(), "the write did not take the expected write path")
+      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path), "the write did not take the expected write path")
       val root = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toSeq.last
       Assertions.assertTrue(root.isInstanceOf[HoodieDuplicateKeyException], s"path enabled = $enabled, unexpected failure: $failure")
       Assertions.assertTrue(root.getMessage.startsWith(s"Duplicate key found for insert statement, key is: $duplicateKey. $detail"),
@@ -1730,10 +1730,10 @@ class TestHoodieDataFrameWriter {
   }
 
   private def writeFrame(df: DataFrame, path: String, options: Map[String, String]): Unit = {
-    val expectedWrites = HoodieDataFrameWriter.writeCount.get() +
+    val expectedWrites = HoodieDataFrameWriter.writeCount(path) +
       (if (options(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key).toBoolean) 1 else 0)
     df.write.format("hudi").options(options).mode(SaveMode.Append).save(path)
-    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(),
+    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path),
       "the write did not take the expected write path")
   }
 
