@@ -904,6 +904,39 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testRowsStayInThePlanOfTheWriteFromTheirTaggingToTheWriteTasks(): Unit = {
+    // A plan that is executed and wrapped into a frame again shows as an RDD of a SQL execution
+    // in the stages that run it. The insert routes the rows of its source once, by the plan; the
+    // upsert routes its tagged rows by file group first and its inserts once more.
+    val path = tempDir.resolve("test_table_rows_stay_in_plan").toString
+    val initial = (0 until 40).map(i => (f"k$i%02d", s"p${i % 4}", 1L, "a"))
+    val upserts = (0 until 40 by 4).map(i => (f"k$i%02d", s"p${i % 4}", 2L, "b")) ++
+      (40 until 50).map(i => (f"k$i%02d", s"p${i % 5}", 2L, "c"))
+    val rddsOfStages = new java.util.concurrent.ConcurrentLinkedQueue[Seq[(String, Option[String])]]()
+    val listener = new SparkListener {
+      override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit =
+        rddsOfStages.add(stageCompleted.stageInfo.rddInfos.map(rdd => (rdd.name, rdd.scope.map(_.name))).toSeq)
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      writeHudi(initial, "insert", path)
+      writeHudi(upserts, "upsert", path)
+      ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    val stages = rddsOfStages.asScala.toSeq
+    Assertions.assertEquals(Seq.empty, stages.filter(_.exists(_._1 == "SQLExecutionRDD")),
+      "stages that run a plan executed apart from the plan of the write")
+    // The write tasks read the routed rows, each with its bucket, sorted, off the nodes of the plan.
+    val writeStages = stages.filter(stage => Seq("RoutedRows", "RoutingBucket", "Sort").forall(node => stage.exists(_._2.contains(node))))
+    Assertions.assertEquals(2, writeStages.size, s"stages of the writes: $stages")
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
+  }
+
+  @Test
   def testRoutingPlansOnlyThePartitionsTheWriteTouches(): Unit = {
     val partitionedIndex = Map(
       "hoodie.index.type" -> "RECORD_LEVEL_INDEX",

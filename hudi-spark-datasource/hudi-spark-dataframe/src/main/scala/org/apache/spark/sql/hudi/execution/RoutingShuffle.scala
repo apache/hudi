@@ -20,11 +20,8 @@ package org.apache.spark.sql.hudi.execution
 import org.apache.spark.{MapOutputStatistics, MapOutputTrackerMaster, Partition, Partitioner, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
-import org.apache.spark.shuffle.sort.SortShuffleManager
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.execution.UnsafeRowSerializer
-import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.ThreadUtils
 
 import scala.collection.mutable.ArrayBuffer
@@ -52,9 +49,11 @@ class BucketRangePartitioner(pinnedBuckets: Array[String],
 
   override val numPartitions: Int = pinnedReducers + insertReducers
 
+  def isInsertBucket(bucket: String): Boolean = bucket.startsWith(insertBucketPrefix)
+
   override def getPartition(key: Any): Int = {
     val bucket = key.asInstanceOf[String]
-    if (bucket.startsWith(insertBucketPrefix)) {
+    if (isInsertBucket(bucket)) {
       // An insert bucket ends in ":" and its slot within the partition.
       val slotStart = bucket.lastIndexOf(':') + 1
       val slot = bucket.substring(slotStart).toInt
@@ -126,6 +125,17 @@ object HoodieSqlExecution {
                          name: String)(body: => T): T = {
     org.apache.spark.sql.execution.SQLExecution.withNewExecutionId(queryExecution, Some(name))(body)
   }
+
+  /** Runs a body with `spark` as the active session, the one the plan nodes it creates belong to. */
+  def withActiveSession[T](spark: SparkSession)(body: => T): T = {
+    val previous = SparkSession.getActiveSession
+    SparkSession.setActiveSession(spark)
+    try {
+      body
+    } finally {
+      SparkSession.setActiveSession(previous.orNull)
+    }
+  }
 }
 
 /**
@@ -135,33 +145,6 @@ object HoodieSqlExecution {
  */
 object RoutingShuffle extends Logging {
 
-  /**
-   * The shuffle of rows to the reducers the partitioner maps their routing buckets to, the way a
-   * SQL exchange shuffles rows (reducer ids computed on the map side, unsafe-row serialization).
-   * Being an RDD shuffle rather than a SQL exchange, adaptive query execution cannot coalesce or
-   * split its partitions.
-   */
-  def dependency(rows: RDD[InternalRow],
-                 schema: StructType,
-                 bucketOrdinal: Int,
-                 partitioner: Partitioner): ShuffleDependency[Int, InternalRow, InternalRow] = {
-    // As in a SQL exchange: a sort-based shuffle serializes each row as it takes it, while other
-    // shuffle managers may hold on to the reused row objects.
-    val copyRows = !SparkEnv.get.shuffleManager.isInstanceOf[SortShuffleManager]
-    val pairs = rows.mapPartitions { iter =>
-      val toUnsafe = UnsafeProjection.create(schema)
-      iter.map { row =>
-        val unsafe = row match {
-          case unsafeRow: UnsafeRow => unsafeRow
-          case other => toUnsafe(other)
-        }
-        (partitioner.getPartition(unsafe.getString(bucketOrdinal)), if (copyRows) unsafe.copy() else unsafe)
-      }
-    }
-    new ShuffleDependency[Int, InternalRow, InternalRow](
-      pairs, new ReducerIdPassthrough(partitioner.numPartitions), new UnsafeRowSerializer(schema.length))
-  }
-
   /** Runs the map stage of a shuffle on its own, unless it has no map tasks. */
   def runMapStage(dependency: ShuffleDependency[_, _, _]): Option[MapStageStats] = {
     if (dependency.rdd.partitions.isEmpty) {
@@ -170,9 +153,6 @@ object RoutingShuffle extends Logging {
       Some(new MapStageStats(ThreadUtils.awaitResult(dependency.rdd.sparkContext.submitMapStage(dependency), Duration.Inf)))
     }
   }
-
-  /** The number of map tasks of a shuffle. */
-  def mapTasks(dependency: ShuffleDependency[_, _, _]): Int = dependency.rdd.partitions.length
 
   /**
    * Write task slices from measured block sizes: pinned reducers pass through whole, and insert
