@@ -39,9 +39,8 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.EmptyIterator;
-import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
-import org.apache.hudi.metadata.HoodieTableMetadataUtil;
+import org.apache.hudi.metadata.HoodieMetadataPayload;
 import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.utilities.util.ExecutorReads;
 
@@ -53,13 +52,6 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 
 import static org.apache.hudi.metadata.HoodieMetadataPayload.KEY_FIELD_NAME;
-import static org.apache.hudi.metadata.HoodieMetadataPayload.RECORD_INDEX_FIELD_FILEID;
-import static org.apache.hudi.metadata.HoodieMetadataPayload.RECORD_INDEX_FIELD_FILEID_ENCODING;
-import static org.apache.hudi.metadata.HoodieMetadataPayload.RECORD_INDEX_FIELD_FILEID_HIGH_BITS;
-import static org.apache.hudi.metadata.HoodieMetadataPayload.RECORD_INDEX_FIELD_FILEID_LOW_BITS;
-import static org.apache.hudi.metadata.HoodieMetadataPayload.RECORD_INDEX_FIELD_FILE_INDEX;
-import static org.apache.hudi.metadata.HoodieMetadataPayload.RECORD_INDEX_FIELD_INSTANT_TIME;
-import static org.apache.hudi.metadata.HoodieMetadataPayload.RECORD_INDEX_FIELD_PARTITION;
 import static org.apache.hudi.metadata.HoodieMetadataPayload.SCHEMA_FIELD_ID_RECORD_INDEX;
 import static org.apache.hudi.metadata.HoodieMetadataPayload.SCHEMA_FIELD_NAME_TYPE;
 
@@ -67,16 +59,19 @@ import static org.apache.hudi.metadata.HoodieMetadataPayload.SCHEMA_FIELD_NAME_T
  * Reads one {@code record_index} file slice, merged, and emits one RLI {@link RecordIndexRow} per
  * live entry. Runs on an executor over a slice the driver pinned, with the pinned valid-instant set.
  *
- * <p>Reads the slice the way the non-reuse branch of {@code HoodieBackedTableMetadata#readSliceWithFilter}
- * does, but with no key predicate.
+ * <p>{@link #openSlice} is the read {@code HoodieBackedTableMetadata#readSliceWithFilter} does when
+ * it does not reuse readers (its only branch for a whole-slice read): the same schema, file group
+ * reader properties, exact-match instant range and reader choice, with no key predicate and the
+ * builder's inflight default. Entries decode through {@link HoodieMetadataPayload}, as the
+ * reader's lookups do. It stays here rather than in the metadata reader because the instant range
+ * is the pinned one, not the reader's own.
  */
 public final class RecordIndexRliSideReader {
 
+  // Defined as HoodieBackedTableMetadata defines its private SCHEMA.
   private static final HoodieSchema SCHEMA =
       HoodieSchemaUtils.addMetadataFields(HoodieSchema.fromAvroSchema(HoodieMetadataRecord.getClassSchema()));
   private static final int RECORD_INDEX_TYPE = MetadataPartitionType.RECORD_INDEX.getRecordType();
-  // The file group reader builder's default, which metadata reads keep: only completed instants count.
-  private static final boolean ALLOW_INFLIGHT_INSTANTS = false;
 
   private RecordIndexRliSideReader() {
   }
@@ -92,42 +87,8 @@ public final class RecordIndexRliSideReader {
     if (!rliSlice.getBaseFile().isPresent() && !rliSlice.hasLogFiles()) {
       return new EmptyIterator<>();
     }
-    HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().fromProperties(readerProps).build();
-    TypedProperties fileGroupReaderProps = ConfigUtils.buildFileGroupReaderProperties(metadataConfig, false);
-    Option<InstantRange> instantRange = Option.of(InstantRange.builder()
-        .rangeType(InstantRange.RangeType.EXACT_MATCH)
-        .explicitInstants(validInstants).build());
-    HoodieReaderContext<IndexedRecord> readerContext = new HoodieAvroReaderContext(
-        metadataMetaClient.getStorageConf(), metadataMetaClient.getTableConfig(), instantRange, Option.empty(), fileGroupReaderProps);
-    // The reader choice mirrors HoodieBackedTableMetadata#readSliceWithFilter's Java branch.
-    HoodieRecordReader<IndexedRecord> reader;
-    if (LsmReaderUtils.shouldUseLsmReader(metadataMetaClient.getTableConfig(), HoodieReaderConfig.REALTIME_PAYLOAD_COMBINE)) {
-      reader = HoodieLsmFileGroupReader.<IndexedRecord>builder()
-          .withReaderContext(readerContext)
-          .withHoodieTableMetaClient(metadataMetaClient)
-          .withLatestCommitTime(latestMetadataInstantAtPin)
-          .withBaseFileOption(rliSlice.getBaseFile())
-          .withLogFiles(rliSlice.getLogFiles())
-          .withPartitionPath(rliSlice.getPartitionPath())
-          .withDataSchema(SCHEMA)
-          .withRequestedSchema(SCHEMA)
-          .withProps(fileGroupReaderProps)
-          .withAllowInflightInstants(ALLOW_INFLIGHT_INSTANTS)
-          .build();
-    } else {
-      reader = HoodieFileGroupReader.<IndexedRecord>builder()
-          .withReaderContext(readerContext)
-          .withHoodieTableMetaClient(metadataMetaClient)
-          .withLatestCommitTime(latestMetadataInstantAtPin)
-          .withBaseFileOption(rliSlice.getBaseFile())
-          .withLogFiles(rliSlice.getLogFiles())
-          .withPartitionPath(rliSlice.getPartitionPath())
-          .withDataSchema(SCHEMA)
-          .withRequestedSchema(SCHEMA)
-          .withProps(fileGroupReaderProps)
-          .withAllowInflightInstants(ALLOW_INFLIGHT_INSTANTS)
-          .build();
-    }
+    HoodieRecordReader<IndexedRecord> reader = openSlice(rliSlice, metadataMetaClient, validInstants,
+        latestMetadataInstantAtPin, HoodieMetadataConfig.newBuilder().fromProperties(readerProps).build());
     try {
       return new EntryIterator(reader.getClosableIterator(), rliSlice.getFileId(), layout);
     } catch (IOException e) {
@@ -139,6 +100,42 @@ public final class RecordIndexRliSideReader {
     }
   }
 
+  private static HoodieRecordReader<IndexedRecord> openSlice(FileSlice slice, HoodieTableMetaClient metadataMetaClient,
+                                                             Set<String> validInstants, String latestMetadataInstant,
+                                                             HoodieMetadataConfig metadataConfig) {
+    TypedProperties fileGroupReaderProps = ConfigUtils.buildFileGroupReaderProperties(metadataConfig, false);
+    Option<InstantRange> instantRange = Option.of(InstantRange.builder()
+        .rangeType(InstantRange.RangeType.EXACT_MATCH)
+        .explicitInstants(validInstants).build());
+    HoodieReaderContext<IndexedRecord> readerContext = new HoodieAvroReaderContext(
+        metadataMetaClient.getStorageConf(), metadataMetaClient.getTableConfig(), instantRange, Option.empty(),
+        fileGroupReaderProps);
+    if (LsmReaderUtils.shouldUseLsmReader(metadataMetaClient.getTableConfig(), HoodieReaderConfig.REALTIME_PAYLOAD_COMBINE)) {
+      return HoodieLsmFileGroupReader.<IndexedRecord>builder()
+          .withReaderContext(readerContext)
+          .withHoodieTableMetaClient(metadataMetaClient)
+          .withLatestCommitTime(latestMetadataInstant)
+          .withBaseFileOption(slice.getBaseFile())
+          .withLogFiles(slice.getLogFiles())
+          .withPartitionPath(slice.getPartitionPath())
+          .withDataSchema(SCHEMA)
+          .withRequestedSchema(SCHEMA)
+          .withProps(fileGroupReaderProps)
+          .build();
+    }
+    return HoodieFileGroupReader.<IndexedRecord>builder()
+        .withReaderContext(readerContext)
+        .withHoodieTableMetaClient(metadataMetaClient)
+        .withLatestCommitTime(latestMetadataInstant)
+        .withBaseFileOption(slice.getBaseFile())
+        .withLogFiles(slice.getLogFiles())
+        .withPartitionPath(slice.getPartitionPath())
+        .withDataSchema(SCHEMA)
+        .withRequestedSchema(SCHEMA)
+        .withProps(fileGroupReaderProps)
+        .build();
+  }
+
   /**
    * Decodes one merged metadata record read from file group {@code sliceFileId}; null for a record
    * that is not a live record index entry.
@@ -146,37 +143,21 @@ public final class RecordIndexRliSideReader {
   @VisibleForTesting
   static RecordIndexRow toRow(GenericRecord record, String sliceFileId, RecordIndexLayout layout) {
     Object type = record.get(SCHEMA_FIELD_NAME_TYPE);
-    if (type == null || ((Number) type).intValue() != RECORD_INDEX_TYPE) {
+    if (type == null || ((Number) type).intValue() != RECORD_INDEX_TYPE || record.get(SCHEMA_FIELD_ID_RECORD_INDEX) == null) {
       return null;
     }
-    GenericRecord entry = (GenericRecord) record.get(SCHEMA_FIELD_ID_RECORD_INDEX);
-    if (entry == null) {
+    HoodieMetadataPayload payload = new HoodieMetadataPayload(Option.of(record));
+    if (payload.isDeleted()) {
       return null;
     }
     String key = record.get(KEY_FIELD_NAME).toString();
-    Object fileId = entry.get(RECORD_INDEX_FIELD_FILEID);
-    HoodieRecordGlobalLocation location = HoodieTableMetadataUtil.getLocationFromRecordIndexInfo(
-        required(entry, RECORD_INDEX_FIELD_PARTITION, key).toString(),
-        ((Number) required(entry, RECORD_INDEX_FIELD_FILEID_ENCODING, key)).intValue(),
-        ((Number) required(entry, RECORD_INDEX_FIELD_FILEID_HIGH_BITS, key)).longValue(),
-        ((Number) required(entry, RECORD_INDEX_FIELD_FILEID_LOW_BITS, key)).longValue(),
-        ((Number) required(entry, RECORD_INDEX_FIELD_FILE_INDEX, key)).intValue(),
-        fileId == null ? null : fileId.toString(),
-        ((Number) required(entry, RECORD_INDEX_FIELD_INSTANT_TIME, key)).longValue());
+    HoodieRecordGlobalLocation location = payload.getRecordGlobalLocation();
     String storedPartition = location.getPartitionPath();
     // Partitioned: the stored partition, not the slot's, so a wrong-partition slot shows only as misplaced.
     String expected = layout.expectedFileId(storedPartition, key);
     boolean misplaced = expected == null || !expected.equals(sliceFileId);
     String keyScopePartition = layout.isPartitioned() ? storedPartition : "";
     return RecordIndexRow.rli(keyScopePartition, key, storedPartition, location.getFileId(), misplaced);
-  }
-
-  private static Object required(GenericRecord entry, String field, String key) {
-    Object value = entry.get(field);
-    if (value == null) {
-      throw new HoodieException("Record index entry for key " + key + " has no " + field);
-    }
-    return value;
   }
 
   private static final class EntryIterator implements ClosableIterator<RecordIndexRow> {
