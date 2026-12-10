@@ -937,6 +937,27 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testUpsertFromAThreadWithoutAnActiveSession(): Unit = {
+    // The nodes the write puts over the plan of its rows take the session of the rows, which a
+    // caller of the writer need not have made the active one of its thread.
+    val path = tempDir.resolve("test_table_no_active_session").toString
+    val initial = Seq(("k1", "p1", 1L, "a"), ("k2", "p1", 1L, "a"))
+    val upserts = Seq(("k2", "p1", 2L, "b"), ("k3", "p2", 2L, "b"))
+    writeHudi(initial, "insert", path)
+    val frame = makeDf(upserts)
+    val active = SparkSession.getActiveSession
+    SparkSession.clearActiveSession()
+    try {
+      HoodieSparkSqlWriter.write(spark.sqlContext, SaveMode.Append, writeOptions("upsert") + ("path" -> path), frame)
+    } finally {
+      SparkSession.setActiveSession(active.orNull)
+    }
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
+  }
+
+  @Test
   def testRoutingPlansOnlyThePartitionsTheWriteTouches(): Unit = {
     val partitionedIndex = Map(
       "hoodie.index.type" -> "RECORD_LEVEL_INDEX",
