@@ -19,28 +19,24 @@
 package org.apache.hudi.utilities.util;
 
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 
-import java.util.Collections;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-import static org.apache.hudi.common.table.timeline.InstantComparison.GREATER_THAN;
-import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 import static org.apache.hudi.metadata.HoodieTableMetadata.SOLO_COMMIT_TIMESTAMP;
 
 /**
  * The metadata-table instants whose log blocks the record-index dimension may read for a data
  * timeline pinned at {@code T_prev}.
  *
- * <p>Mirrors {@link HoodieTableMetadataUtil#getValidInstantTimestamps} except for one rule: that
- * utility admits a completed metadata deltacommit unless its data instant is pending, which lets in
- * writes requested after the pin. Here a deltacommit is admitted only if its data instant is
- * complete in the pinned timeline, or it is metadata-only (solo-family or an index-initialisation
- * deltacommit), or it predates the pinned timeline.
+ * <p>{@link HoodieTableMetadataUtil#getValidInstantTimestamps} with one rule of its own: the utility
+ * admits a completed metadata deltacommit unless its data instant is pending, which lets in writes
+ * requested after the pin. Here a deltacommit is admitted only if its data instant is complete in the
+ * pinned timeline, or it is metadata-only (solo-family or an index-initialisation deltacommit), or it
+ * predates the pinned timeline.
  *
  * <p>A second, deliberate consequence on table version 8+: MDT log-compaction deltacommits, which the
  * utility admits, are excluded. A compacted block can fold in post-pin blocks, and the blocks it
@@ -56,51 +52,18 @@ public final class RecordIndexValidInstants {
   }
 
   /**
-   * Builds the strict valid-instant set. Every data-timeline read goes through
-   * {@code dataTimelineAtPin}; {@code dataMetaClient} supplies only the instant generator.
+   * The valid-instant set for {@code dataTimelineAtPin}. Every data-timeline read goes through it;
+   * {@code dataMetaClient} supplies only the instant generator.
    */
-  public static Set<String> strict(HoodieTimeline dataTimelineAtPin,
-                                   HoodieTableMetaClient dataMetaClient,
-                                   HoodieTableMetaClient metadataMetaClient) {
+  public static Set<String> forPinnedDataTimeline(HoodieTimeline dataTimelineAtPin,
+                                                  HoodieTableMetaClient dataMetaClient,
+                                                  HoodieTableMetaClient metadataMetaClient) {
     HoodieTimeline completedAtPin = dataTimelineAtPin.filterCompletedInstants();
     Set<String> pendingAtPin = dataTimelineAtPin.filterInflightsAndRequested().getInstantsAsStream()
         .map(HoodieInstant::requestedTime).collect(Collectors.toSet());
-    Set<String> validInstantTimestamps = completedAtPin.getInstantsAsStream()
-        .map(HoodieInstant::requestedTime).collect(Collectors.toSet());
-
-    HoodieActiveTimeline metadataTimeline = metadataMetaClient.getActiveTimeline();
-    validInstantTimestamps.addAll(
-        metadataTimeline
-            .filter(instant -> instant.isCompleted()
-                && instant.getAction().equals(HoodieTimeline.DELTA_COMMIT_ACTION)
-                && isAdmitted(instant.requestedTime(), dataTimelineAtPin, completedAtPin, pendingAtPin))
-            .getInstantsAsStream()
-            .map(HoodieInstant::requestedTime)
-            .collect(Collectors.toList()));
-
-    // Rollback/restore handling, MDT rollback/restore and solo commits: identical to the utility.
-    final String earliestInstantTime = validInstantTimestamps.isEmpty() ? SOLO_COMMIT_TIMESTAMP : Collections.min(validInstantTimestamps);
-    final String latestMdtCompactionTime = metadataTimeline
-        .getCommitTimeline()
-        .filterCompletedInstants()
-        .lastInstant()
-        .map(HoodieInstant::requestedTime)
-        .orElse(earliestInstantTime);
-    final String rollbackFilterThreshold = compareTimestamps(latestMdtCompactionTime,
-        GREATER_THAN, earliestInstantTime) ? latestMdtCompactionTime : earliestInstantTime;
-    dataTimelineAtPin.getRollbackAndRestoreTimeline().filterCompletedInstants().getInstantsAsStream()
-        .filter(instant -> compareTimestamps(instant.requestedTime(), GREATER_THAN, rollbackFilterThreshold))
-        .forEach(instant -> validInstantTimestamps.addAll(
-            HoodieTableMetadataUtil.getRollbackedCommits(instant, dataTimelineAtPin, dataMetaClient.getInstantGenerator())));
-
-    metadataTimeline.getRollbackAndRestoreTimeline().filterCompletedInstants()
-        .filter(instant -> instant.getAction().equals(HoodieTimeline.RESTORE_ACTION) || instant.getAction().equals(HoodieTimeline.ROLLBACK_ACTION))
-        .getInstants().forEach(instant -> validInstantTimestamps.add(instant.requestedTime()));
-
-    metadataTimeline.getDeltaCommitTimeline().filterCompletedInstants()
-        .filter(instant -> instant.requestedTime().startsWith(SOLO_COMMIT_TIMESTAMP))
-        .getInstants().forEach(instant -> validInstantTimestamps.add(instant.requestedTime()));
-    return validInstantTimestamps;
+    return HoodieTableMetadataUtil.getValidInstantTimestamps(dataTimelineAtPin, dataMetaClient.getInstantGenerator(),
+        metadataMetaClient,
+        deltaCommit -> isAdmitted(deltaCommit.requestedTime(), dataTimelineAtPin, completedAtPin, pendingAtPin));
   }
 
   private static boolean isAdmitted(String mdtInstant, HoodieTimeline dataTimelineAtPin,

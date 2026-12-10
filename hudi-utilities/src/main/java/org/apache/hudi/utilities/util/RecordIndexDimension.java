@@ -225,7 +225,7 @@ public final class RecordIndexDimension {
       }
       String latestMetadataInstant = mdtClient.getActiveTimeline().filterCompletedInstants().lastInstant()
           .map(HoodieInstant::requestedTime).orElse(null);
-      Set<String> validInstants = new HashSet<>(RecordIndexValidInstants.strict(tPrev, dataMetaClient, mdtClient));
+      Set<String> validInstants = new HashSet<>(RecordIndexValidInstants.forPinnedDataTimeline(tPrev, dataMetaClient, mdtClient));
       String unusable = null;
       RecordIndexLayout layout = null;
       try {
@@ -477,21 +477,18 @@ public final class RecordIndexDimension {
       if (HoodieTimeline.RESTORE_ACTION.equals(revert.getAction())) {
         return Option.of("restore " + revert.requestedTime() + " started during the scan");
       }
-      List<String> reverted;
+      String reverted;
       try {
-        reverted = revert.isCompleted()
-            ? HoodieTableMetadataUtil.getRollbackedCommits(revert, tAft, instants)
-            : Collections.singletonList(tAft.readRollbackPlan(instants.createNewInstant(HoodieInstant.State.REQUESTED,
-                HoodieTimeline.ROLLBACK_ACTION, revert.requestedTime())).getInstantToRollback().getCommitTime());
+        // The plan names the rollback's one target whatever its state, and stays until archival.
+        reverted = tAft.readRollbackPlan(instants.createNewInstant(HoodieInstant.State.REQUESTED,
+            HoodieTimeline.ROLLBACK_ACTION, revert.requestedTime())).getInstantToRollback().getCommitTime();
       } catch (Exception e) {
         return Option.of("rollback " + revert.requestedTime() + " started during the scan and its target could not "
             + "be read: " + e.getMessage());
       }
-      for (String instant : reverted) {
-        if (completedAtPrev.contains(instant)) {
-          return Option.of("rollback " + revert.requestedTime() + " reverted " + instant
-              + ", which was complete at the pinned timeline");
-        }
+      if (completedAtPrev.contains(reverted)) {
+        return Option.of("rollback " + revert.requestedTime() + " reverted " + reverted
+            + ", which was complete at the pinned timeline");
       }
     }
     return Option.empty();

@@ -95,9 +95,9 @@ class TestRecordIndexValidInstants extends HoodieSparkClientTestBase {
     assertTrue(completedMdtDeltaCommits().contains(afterPin));
     assertTrue(HoodieTableMetadataUtil.getValidInstantTimestamps(metaClient, mdt).contains(afterPin),
         "the stock utility admits the post-pin write; that is the gap this set closes");
-    Set<String> strict = RecordIndexValidInstants.strict(pin, metaClient, mdt);
-    assertTrue(strict.contains(beforePin));
-    assertFalse(strict.contains(afterPin));
+    Set<String> valid = RecordIndexValidInstants.forPinnedDataTimeline(pin, metaClient, mdt);
+    assertTrue(valid.contains(beforePin));
+    assertFalse(valid.contains(afterPin));
   }
 
   @Test
@@ -113,7 +113,7 @@ class TestRecordIndexValidInstants extends HoodieSparkClientTestBase {
     assertTrue(pin.filterInflightsAndRequested().containsInstant(failed));
     assertTrue(completedMdtDeltaCommits().contains(failed));
 
-    assertFalse(RecordIndexValidInstants.strict(pin, metaClient, metadataMetaClient()).contains(failed));
+    assertFalse(RecordIndexValidInstants.forPinnedDataTimeline(pin, metaClient, metadataMetaClient()).contains(failed));
   }
 
   @Test
@@ -129,9 +129,9 @@ class TestRecordIndexValidInstants extends HoodieSparkClientTestBase {
     assertTrue(completedMdtDeltaCommits().contains(rliInit), "MDT deltacommits: " + completedMdtDeltaCommits());
     assertFalse(pin.containsInstant(rliInit));
 
-    Set<String> strict = RecordIndexValidInstants.strict(pin, metaClient, metadataMetaClient());
-    assertTrue(strict.contains(rliInit));
-    assertTrue(strict.containsAll(completedMdtDeltaCommits()));
+    Set<String> valid = RecordIndexValidInstants.forPinnedDataTimeline(pin, metaClient, metadataMetaClient());
+    assertTrue(valid.contains(rliInit));
+    assertTrue(valid.containsAll(completedMdtDeltaCommits()));
   }
 
   @Test
@@ -143,9 +143,9 @@ class TestRecordIndexValidInstants extends HoodieSparkClientTestBase {
     assertFalse(pin.containsInstant(archived));
     assertTrue(pin.isBeforeTimelineStarts(archived));
 
-    Set<String> strict = RecordIndexValidInstants.strict(pin, metaClient, metadataMetaClient());
-    assertTrue(strict.contains(archived));
-    assertTrue(strict.contains(active));
+    Set<String> valid = RecordIndexValidInstants.forPinnedDataTimeline(pin, metaClient, metadataMetaClient());
+    assertTrue(valid.contains(archived));
+    assertTrue(valid.contains(active));
   }
 
   @Test
@@ -162,7 +162,7 @@ class TestRecordIndexValidInstants extends HoodieSparkClientTestBase {
     assertFalse(pin.isBeforeTimelineStarts(pending));
     assertTrue(completedMdtDeltaCommits().contains(pending));
 
-    assertFalse(RecordIndexValidInstants.strict(pin, metaClient, metadataMetaClient()).contains(pending));
+    assertFalse(RecordIndexValidInstants.forPinnedDataTimeline(pin, metaClient, metadataMetaClient()).contains(pending));
   }
 
   @Test
@@ -182,6 +182,6 @@ class TestRecordIndexValidInstants extends HoodieSparkClientTestBase {
     HoodieTableMetaClient mdt = metadataMetaClient();
 
     assertEquals(HoodieTableMetadataUtil.getValidInstantTimestamps(metaClient, mdt),
-        RecordIndexValidInstants.strict(pin, metaClient, mdt));
+        RecordIndexValidInstants.forPinnedDataTimeline(pin, metaClient, mdt));
   }
 }

@@ -153,6 +153,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -1580,13 +1581,30 @@ public class HoodieTableMetadataUtil {
     // This is because the metadata table is updated before the dataset instants are committed.
     HoodieActiveTimeline datasetTimeline = dataMetaClient.getActiveTimeline();
     Set<String> datasetPendingInstants = datasetTimeline.filterInflightsAndRequested().getInstantsAsStream().map(HoodieInstant::requestedTime).collect(Collectors.toSet());
+    // filter out any MDT instant that has pending corespondent dataset instant,
+    // this comes from a case that one instant fails to commit after MDT had been committed.
+    return getValidInstantTimestamps(datasetTimeline, dataMetaClient.getInstantGenerator(), metadataMetaClient,
+        instant -> !datasetPendingInstants.contains(instant.requestedTime()));
+  }
+
+  /**
+   * The metadata table instants whose log blocks a reader of {@code datasetTimeline} may read.
+   *
+   * @param datasetTimeline   the data table timeline every data-side read goes through
+   * @param admitsDeltaCommit which completed metadata table deltacommits are valid
+   */
+  public static Set<String> getValidInstantTimestamps(HoodieTimeline datasetTimeline,
+                                                      InstantGenerator instantGenerator,
+                                                      HoodieTableMetaClient metadataMetaClient,
+                                                      Predicate<HoodieInstant> admitsDeltaCommit) {
     Set<String> validInstantTimestamps = datasetTimeline.filterCompletedInstants().getInstantsAsStream().map(HoodieInstant::requestedTime).collect(Collectors.toSet());
 
     // We should also add completed indexing delta commits in the metadata table, as they do not
     // have corresponding completed instant in the data table
     validInstantTimestamps.addAll(
         metadataMetaClient.getActiveTimeline()
-            .filter(instant -> instant.isCompleted() && isValidInstant(datasetPendingInstants, instant))
+            .filter(instant -> instant.isCompleted() && instant.getAction().equals(HoodieTimeline.DELTA_COMMIT_ACTION)
+                && admitsDeltaCommit.test(instant))
             .getInstantsAsStream()
             .map(HoodieInstant::requestedTime)
             .collect(Collectors.toList()));
@@ -1613,7 +1631,7 @@ public class HoodieTableMetadataUtil {
         GREATER_THAN, earliestInstantTime) ? latestMdtCompactionTime : earliestInstantTime;
     datasetTimeline.getRollbackAndRestoreTimeline().filterCompletedInstants().getInstantsAsStream()
             .filter(instant -> compareTimestamps(instant.requestedTime(), GREATER_THAN, rollbackFilterThreshold))
-            .forEach(instant -> validInstantTimestamps.addAll(getRollbackedCommits(instant, datasetTimeline, dataMetaClient.getInstantGenerator())));
+            .forEach(instant -> validInstantTimestamps.addAll(getRollbackedCommits(instant, datasetTimeline, instantGenerator)));
 
     // add restore and rollback instants from MDT.
     metadataMetaClient.getActiveTimeline().getRollbackAndRestoreTimeline().filterCompletedInstants()
@@ -1624,20 +1642,6 @@ public class HoodieTableMetadataUtil {
         .filter(instant ->  instant.requestedTime().startsWith(SOLO_COMMIT_TIMESTAMP))
         .getInstants().forEach(instant -> validInstantTimestamps.add(instant.requestedTime()));
     return validInstantTimestamps;
-  }
-
-  /**
-   * Checks if the Instant is a delta commit and has a valid suffix for operations on MDT.
-   *
-   * @param datasetPendingInstants The dataset pending instants
-   * @param instant {@code HoodieInstant} to check.
-   * @return {@code true} if the instant is valid.
-   */
-  private static boolean isValidInstant(Set<String> datasetPendingInstants, HoodieInstant instant) {
-    // only includes a deltacommit,
-    // filter out any MDT instant that has pending corespondent dataset instant,
-    // this comes from a case that one instant fails to commit after MDT had been committed.
-    return instant.getAction().equals(HoodieTimeline.DELTA_COMMIT_ACTION) && !datasetPendingInstants.contains(instant.requestedTime());
   }
 
   /**
@@ -1667,7 +1671,7 @@ public class HoodieTableMetadataUtil {
    * @param instant  The Rollback operation to read
    * @param timeline instant of timeline from dataset.
    */
-  public static List<String> getRollbackedCommits(HoodieInstant instant, HoodieTimeline timeline, InstantGenerator factory) {
+  private static List<String> getRollbackedCommits(HoodieInstant instant, HoodieTimeline timeline, InstantGenerator factory) {
     try {
       List<String> commitsToRollback;
       if (instant.getAction().equals(HoodieTimeline.ROLLBACK_ACTION)) {

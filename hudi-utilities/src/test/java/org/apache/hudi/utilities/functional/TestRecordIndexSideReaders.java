@@ -306,7 +306,7 @@ class TestRecordIndexSideReaders extends HoodieSparkClientTestBase {
   }
 
   private Set<String> validInstants(HoodieTableMetaClient mdtClient) {
-    return RecordIndexValidInstants.strict(metaClient.reloadActiveTimeline(), metaClient, mdtClient);
+    return RecordIndexValidInstants.forPinnedDataTimeline(metaClient.reloadActiveTimeline(), metaClient, mdtClient);
   }
 
   private static List<RecordIndexRow> readRliSide(HoodieTableMetaClient mdtClient, List<FileSlice> slices, RecordIndexLayout layout,
