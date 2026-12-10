@@ -215,6 +215,7 @@ public final class RecordIndexDimension {
    * Whether the table has a record index the dimension applies to: it populates meta fields (the data
    * side reads {@code _hoodie_record_key}) and lists {@code record_index} as completed or being built.
    * One being built still applies; a run then concludes INCONCLUSIVE with {@link InconclusiveCause#RLI_BEING_BUILT}.
+   * Public for callers outside this module that decide whether to request the dimension.
    */
   public static boolean isApplicable(HoodieTableConfig tableConfig) {
     return !notApplicableReason(tableConfig).isPresent();
@@ -239,7 +240,8 @@ public final class RecordIndexDimension {
       return Option.empty();
     }
     return Option.of("the record_index metadata partition is being built or rebuilt (completed: "
-        + tableConfig.getMetadataPartitions() + ", inflight: " + tableConfig.getMetadataPartitionsInflight() + ")");
+        + tableConfig.getMetadataPartitions() + ", inflight: " + tableConfig.getMetadataPartitionsInflight() + "); "
+        + "if it stays inflight across runs, a failed initialisation was never retried: rebuild or drop the index");
   }
 
   /**

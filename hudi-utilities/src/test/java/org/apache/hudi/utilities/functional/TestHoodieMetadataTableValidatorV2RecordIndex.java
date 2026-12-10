@@ -730,6 +730,7 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     RliRun run = run(new HoodieMetadataTableValidatorV2(jsc, config, new Properties()));
     String reason = run.assertInconclusive(InconclusiveCause.RLI_BEING_BUILT);
     assertTrue(reason.contains("being built or rebuilt"), reason);
+    assertTrue(reason.contains("rebuild or drop the index"), reason);
     assertEquals(0, run.result.getTally().count(RecordIndexVerdict.MATCH));
     if (exhaustive) {
       assertFalse(run.passed);

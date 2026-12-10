@@ -68,7 +68,10 @@ public enum InconclusiveCause {
       Branch.MTV_RLI_PINNING_EXHAUSTIVE_FAILED,
       Branch.MTV_RLI_PINNING_FAIL_FAST_SKIPPED),
 
-  /** The record_index metadata partition is being built or rebuilt: the table is busy, not unindexed. */
+  /**
+   * The record_index metadata partition is being built or rebuilt: the table is busy, not unindexed.
+   * One left inflight by a failed initialisation that is never retried fails every exhaustive run.
+   */
   RLI_BEING_BUILT(
       "MDT_VALIDATOR_RLI_BUILDING_SKIPPED",
       "The record index is being built for ",
