@@ -181,6 +181,8 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
+      # The maven- prefix is exempt from the scheduled purge in
+      # scheduled_workflow.yml; keep it in sync if this key ever changes.
       - name: Restore Maven repository
         id: maven-cache
         uses: actions/cache/restore@v4
