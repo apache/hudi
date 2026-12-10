@@ -143,15 +143,26 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
 
     test(s"Test MergeInto conditional updates, deletes and inserts under a global record-level index ($tableType, $ordering ordering)") {
       val merges = partialUpdates :+ conditionalMerge
-      // On a merge-on-read table the RDD write path fails the delete clause: it builds the
-      // records with their delete flag set from the source row, so the append handle never asks
-      // the payload whether a matched record deletes.
-      if (tableType == "cow") {
-        assertResult(afterConditionalMerge, "the RDD write path")(
-          writeTable(tableType, orderingField, dataFrameWritePath = false, merges))
+      if (tableType == "mor" && orderingField) {
+        // The statement is refused before it writes, on either write path: a merge-on-read table
+        // under a record level index takes a delete clause only with commit time ordering.
+        Seq(false, true).foreach { dataFrameWritePath =>
+          val failure = intercept[Exception](writeTable(tableType, orderingField, dataFrameWritePath, merges))
+          val messages = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(_.getMessage).toSeq
+          assert(messages.exists(m => m != null && m.contains("A WHEN MATCHED DELETE clause is only supported with commit time ordering")),
+            s"dataFrameWritePath=$dataFrameWritePath: $messages")
+        }
+      } else {
+        // On a merge-on-read table the RDD write path fails the delete clause: it builds the
+        // records with their delete flag set from the source row, so the append handle never asks
+        // the payload whether a matched record deletes.
+        if (tableType == "cow") {
+          assertResult(afterConditionalMerge, "the RDD write path")(
+            writeTable(tableType, orderingField, dataFrameWritePath = false, merges))
+        }
+        assertResult(afterConditionalMerge, "the DataFrame write path")(
+          writeTable(tableType, orderingField, dataFrameWritePath = true, merges))
       }
-      assertResult(afterConditionalMerge, "the DataFrame write path")(
-        writeTable(tableType, orderingField, dataFrameWritePath = true, merges))
     }
   }
 
