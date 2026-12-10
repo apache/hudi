@@ -17,7 +17,7 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSchemaConversionUtils, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, SparkAdapterSupport}
+import org.apache.hudi.{DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, SparkAdapterSupport}
 import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient, WriteStatus}
 import org.apache.hudi.client.clustering.update.strategy.{SparkAllowUpdateStrategy, SparkRejectUpdateStrategy}
 import org.apache.hudi.client.utils.SparkValidatorUtils
@@ -62,6 +62,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{coalesce, col, hash, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
+import org.apache.spark.sql.hudi.command.MergeIntoKeyGenerator
 import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieRoutingShuffle, HoodieSqlExecution, MapStageStats, ShuffleRead, ShuffleReadsRdd}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
@@ -87,6 +88,11 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val params = spec.parameters
     val tableConfig = spec.metaClient.getTableConfig
     val writeConfig = resolveWriteConfig(spec)
+    val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
+    lazy val index = SparkHoodieIndexFactory.createIndex(writeConfig)
+    // An upsert whose records the write client tags, which it does not for a prepped one.
+    lazy val taggedUpsert = spec.operation == WriteOperationType.UPSERT && !spec.keysFromMetaColumns &&
+      index.requiresTagging(WriteOperationType.UPSERT)
     val checks: Seq[(() => Boolean, String)] = Seq(
       (() => !SUPPORTED_OPERATIONS.contains(spec.operation), s"operation ${spec.operation.value}"),
       (() => StringUtils.nonEmpty(writeConfig.getIndexClass), "custom index classes"),
@@ -110,7 +116,22 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       // The rows of a MERGE INTO that no insert clause accepts are only known to its payload in the write handles.
       (() => writeConfig.isSparkSqlMergeIntoFailingOnDuplicateInserts ||
         (spec.locationFromMetaColumns && insertDuplicateHandling(spec, writeConfig, tableConfig) != NoDuplicateHandling),
-        "duplicate key checks of the rows a MERGE INTO inserts"))
+        "duplicate key checks of the rows a MERGE INTO inserts"),
+      (() => writeConfig.shouldFailUpsertOnMultipleMatches && taggedUpsert && index.locatesOnlyMatchingRecords,
+        "upserts that fail when more than one row matches a stored record"),
+      (() => mergeOnRead && writeConfig.isSparkSqlMergeIntoReadingTarget && taggedUpsert,
+        "MERGE INTO statements that read the target records of a merge-on-read table"),
+      (() => mergeOnRead && writeConfig.shouldWriteUpdatesAsDeletesAndInserts
+        && UPDATES_AS_DELETES_AND_INSERTS_OPERATIONS.contains(spec.operation),
+        "updates written as deletes and inserts"),
+      (() => spec.keysFromMetaColumns && params.getOrElse(DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_KEY, "false").toBoolean
+        && params.getOrElse(DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY, "false").toBoolean,
+        "Spark SQL updates that move records across partitions"),
+      (() => spec.inputSchema.fieldNames.contains(MergeIntoKeyGenerator.MOVED_RECORD_FIELD),
+        "MERGE INTO statements that move records of a table without a record key across partitions"),
+      // The start of the commit can drop the record level index, so whether the index is built is known only then.
+      (() => mergeOnRead && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType) && mergeIntoInsertsCheckedAgainstTable(spec),
+        "MERGE INTO inserts checked against the record level index of a merge-on-read table"))
     if (spec.operation == WriteOperationType.DELETE_PARTITION) {
       // Only the partition paths of the rows are derived, whatever the table is.
       None
@@ -610,6 +631,17 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     } else {
       NoDuplicateHandling
     }
+  }
+
+  /**
+   * Whether the write inserts the rows of a MERGE INTO with an always-false merge condition and checks their keys
+   * against the table, for which HoodieSparkSqlWriter requires an index that finds every key of the table.
+   */
+  private def mergeIntoInsertsCheckedAgainstTable(spec: DataFrameWriteSpec): Boolean = {
+    val hoodieConfig = HoodieWriterUtils.convertMapToHoodieConfig(spec.parameters)
+    HoodieSparkSqlWriterInternal.isDeduplicationNeeded(spec.operation) &&
+      HoodieSparkSqlWriterInternal.isDeduplicationRequired(hoodieConfig) &&
+      hoodieConfig.getBooleanOrDefault(HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS)
   }
 
   /**
@@ -1597,6 +1629,12 @@ object HoodieDataFrameWriter {
     WriteOperationType.DELETE_PARTITION,
     WriteOperationType.INSERT_OVERWRITE,
     WriteOperationType.INSERT_OVERWRITE_TABLE)
+
+  /** The operations the write client writes differently in the update-as-delete-insert mode of a merge-on-read table. */
+  private val UPDATES_AS_DELETES_AND_INSERTS_OPERATIONS: Set[WriteOperationType] = Set(
+    WriteOperationType.INSERT,
+    WriteOperationType.UPSERT,
+    WriteOperationType.DELETE)
 
   private val RECORD_INDEX_TYPES: Set[HoodieIndex.IndexType] = Set(
     HoodieIndex.IndexType.RECORD_INDEX,

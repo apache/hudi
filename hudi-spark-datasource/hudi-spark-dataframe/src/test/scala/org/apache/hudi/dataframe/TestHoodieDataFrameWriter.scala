@@ -17,12 +17,14 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataSourceWriteOptions, HoodieDataFrameWritePath}
+import org.apache.hudi.{DataFrameWriteSpec, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSparkSqlWriter, HoodieWriterUtils}
 import org.apache.hudi.common.config.TypedProperties
 import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieInsertException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.keygen.SimpleKeyGenerator
@@ -39,6 +41,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.hudi.command.MergeIntoKeyGenerator
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Disabled, Test, TestInstance}
@@ -1859,6 +1862,68 @@ class TestHoodieDataFrameWriter {
     Assertions.assertEquals(Seq(("east", "k1", "v1"), ("east", "k3", "v3"), ("west", "k2", "v2"), ("west", "k2", "v2-again")),
       tables.head)
     Assertions.assertEquals(tables(1), tables.head)
+  }
+
+  @Test
+  def testWritesOfFeaturesOfTheRecordWriteAreDeclined(): Unit = {
+    val cowPath = tempDir.resolve("test_table_declined_cow").toString
+    val morPath = tempDir.resolve("test_table_declined_mor").toString
+    writeHudi(Seq(("d1", "p1", 1L, "a1")), "insert", cowPath)
+    writeHudi(Seq(("d1", "p1", 1L, "a1")), "insert", morPath, Map(DataSourceWriteOptions.TABLE_TYPE.key -> "MERGE_ON_READ"))
+    def reason(path: String,
+               operation: WriteOperationType,
+               opts: Map[String, String],
+               prepped: Boolean = false,
+               inputSchema: StructType = schema): Option[String] = {
+      val metaClient = HoodieTableMetaClient.builder()
+        .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).setBasePath(path).build()
+      val params = HoodieWriterUtils.parametersWithWriteDefaults(writeOptions(operation.value, opts))
+      new HoodieDataFrameWriter().unsupportedReason(
+        DataFrameWriteSpec(operation, params, metaClient, inputSchema, None, prepped, prepped, streaming = false))
+    }
+    def declined(what: String): Option[String] = Some(s"$what are not supported by it yet")
+    val upsert = WriteOperationType.UPSERT
+    val failOnMultipleMatches = Map(HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key -> "true")
+    val readsTarget = Map(HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY -> "true")
+    val updatesAsDeletesAndInserts = Map(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key -> "true")
+    val preppedUpdate = Map(DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_KEY -> "true")
+    val movedRecordSchema = schema.add(MergeIntoKeyGenerator.MOVED_RECORD_FIELD, schema)
+    val mergeIntoInserts = Map(HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS.key -> "true",
+      DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.DROP_INSERT_DUP_POLICY,
+      "hoodie.index.type" -> "RECORD_INDEX")
+    // (case, expected reason, reason)
+    val cases: Seq[(String, Option[String], Option[String])] = Seq(
+      ("plain upsert", None, reason(cowPath, upsert, Map.empty)),
+      ("cardinality check", declined("upserts that fail when more than one row matches a stored record"),
+        reason(cowPath, upsert, failOnMultipleMatches)),
+      // The partitioned record level index locates a row in every partition that has its key.
+      ("cardinality check, partitioned record level index", None,
+        reason(cowPath, upsert, failOnMultipleMatches + ("hoodie.index.type" -> "RECORD_LEVEL_INDEX"))),
+      ("cardinality check, prepped upsert", None, reason(cowPath, upsert, failOnMultipleMatches, prepped = true)),
+      ("target read, mor", declined("MERGE INTO statements that read the target records of a merge-on-read table"),
+        reason(morPath, upsert, readsTarget)),
+      ("target read, cow", None, reason(cowPath, upsert, readsTarget)),
+      ("updates as deletes and inserts, mor upsert", declined("updates written as deletes and inserts"),
+        reason(morPath, upsert, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, mor insert", declined("updates written as deletes and inserts"),
+        reason(morPath, WriteOperationType.INSERT, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, mor delete", declined("updates written as deletes and inserts"),
+        reason(morPath, WriteOperationType.DELETE, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, mor insert overwrite", None,
+        reason(morPath, WriteOperationType.INSERT_OVERWRITE, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, cow", None, reason(cowPath, upsert, updatesAsDeletesAndInserts)),
+      ("prepped update moving records", declined("Spark SQL updates that move records across partitions"),
+        reason(cowPath, upsert, preppedUpdate + (DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY -> "true"),
+          prepped = true)),
+      ("prepped update", None, reason(cowPath, upsert, preppedUpdate, prepped = true)),
+      ("moved record of a table without a record key",
+        declined("MERGE INTO statements that move records of a table without a record key across partitions"),
+        reason(cowPath, upsert, Map.empty, inputSchema = movedRecordSchema)),
+      ("merge into inserts, mor", declined("MERGE INTO inserts checked against the record level index of a merge-on-read table"),
+        reason(morPath, WriteOperationType.INSERT, mergeIntoInserts)),
+      ("merge into inserts, cow", None, reason(cowPath, WriteOperationType.INSERT, mergeIntoInserts)),
+      ("insert, mor", None, reason(morPath, WriteOperationType.INSERT, mergeIntoInserts - HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS.key)))
+    cases.foreach { case (name, expected, actual) => Assertions.assertEquals(expected, actual, name) }
   }
 }
 
