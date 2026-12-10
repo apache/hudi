@@ -1055,8 +1055,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     }
     Set<String> updatedPartitions = new HashSet<>(streamedSecondaryIndexPartitions.get());
     nonStreamingUpdates.forEach(update -> updatedPartitions.add(update.indexPartitionName()));
-    Set<String> partitionsNotUpdated = HoodieTableConfig.loadFromHoodieProps(dataMetaClient.getStorage(), dataMetaClient.getBasePath().toString())
-        .getMetadataPartitions().stream()
+    // the table config and the index definitions were reloaded under the lock by the caller
+    Set<String> partitionsNotUpdated = dataMetaClient.getTableConfig().getMetadataPartitions().stream()
         .filter(partition -> (partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX) || partition.startsWith(PARTITION_NAME_EXPRESSION_INDEX_PREFIX))
             && !updatedPartitions.contains(partition))
         .collect(Collectors.toSet());
@@ -1064,9 +1064,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       return Collections.emptyList();
     }
     log.info("Index partitions {} were created during the write of {}, building their updates from its write stats", partitionsNotUpdated, instantTime);
-    // the definitions of the new indexes, and the metadata table commits that created their partitions, which the
-    // expression index reads the stats of the files the commit did not write from
-    dataMetaClient.reloadIndexMetadata();
+    // the metadata table commits that created the partitions, which the expression index reads the stats of the files
+    // the commit did not write from
     metadataMetaClient.reloadActiveTimeline();
     if (metadata != null) {
       metadata.reset();
