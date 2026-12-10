@@ -49,7 +49,7 @@ import org.apache.hudi.table.action.HoodieWriteMetadata
 import org.apache.hudi.util.{CommonClientUtils, SparkKeyGenUtils}
 
 import org.apache.hadoop.fs.{FileStatus, Path}
-import org.apache.spark.Partitioner
+import org.apache.spark.{Partitioner, ShuffleDependency}
 import org.apache.spark.api.java.JavaRDD
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
@@ -62,9 +62,11 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{coalesce, col, hash, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
+import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieRoutingShuffle, HoodieSqlExecution, MapStageStats, ShuffleRead, ShuffleReadsRdd}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.util.AccumulatorV2
 
 import java.util.concurrent.atomic.AtomicLong
 
@@ -258,23 +260,13 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       spec.locationFromMetaColumns
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val (tagged, touched) = withTouchedFileGroups(spark,
-      tagRecords(spark, prepared.rows, spec, writeConfig, table, engineContext))
+    val tagged = tagRecords(spark, prepared.rows, spec, writeConfig, table, engineContext)
 
     // Stage 4: routing on a bucket column; updates pin to their file group, inserts hash
     // across small-file padding slots and new-file buckets planned from table metadata and the
     // number of inserts of each partition. An overwrite replaces the file groups it would pad,
     // so it only opens new ones.
     val profilerMode = params.getOrElse(PROFILER, PROFILER_METADATA)
-    // Where the touched file groups are not known, the inserts are counted by a pass of their
-    // own. The shuffle-stats profiler sizes the write tasks from the shuffle instead, and a
-    // delete keeps only the rows the index locates.
-    val insertsByPartition = touched.map(_.insertsByPartition).orElse(
-      if (profilerMode == PROFILER_METADATA && operation != WriteOperationType.DELETE) {
-        Some(countInserts(tagged, tableConfig.isTablePartitioned))
-      } else {
-        None
-      })
     // The shuffle-stats profiler splits the inserts of a bucket into write tasks by their
     // measured bytes, so it does not size new-file buckets up front.
     val newFileBucketsOverride = params.get(INSERT_BUCKETS_PER_PARTITION).map(_.toInt)
@@ -283,39 +275,122 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     // the file groups a pending clustering is rewriting.
     val pendingClusteringFileGroups: Set[HoodieFileGroupId] =
       table.getFileSystemView.getFileGroupsInPendingClustering.iterator().asScala.map(_.getKey).toSet
+    // The file groups a write may not update or replace; none where that is left to conflict resolution.
+    val protectedFileGroups = if (allowsUpdatesOfPendingClustering(writeConfig)) Set.empty[HoodieFileGroupId] else pendingClusteringFileGroups
+
+    // Where the last stage of the tagging reads only exchanged rows, its rows are routed by their
+    // file group in a map stage of their own, which also counts the inserts of each partition and
+    // finds the file groups located rows go to. The inserts are routed once more by the plan made
+    // from those counts. Where that stage reads a source, the inserts are counted by a pass of
+    // their own over the partition paths (the shuffle-stats profiler sizes the write tasks from the
+    // shuffle instead, and a delete keeps only the rows the index locates), and every row is
+    // routed once by the plan.
+    val located = if (readsSourceInLastStage(tagged.queryExecution.executedPlan)) {
+      None
+    } else {
+      Some(routeByFileGroup(spark, tagged, operation,
+        params.get(FILE_GROUP_REDUCERS).map(reducers => math.max(1, reducers.toInt)).getOrElse(DEFAULT_FILE_GROUP_REDUCERS)))
+    }
+    val insertsByPartition = located match {
+      case Some(byFileGroup) =>
+        protectedFileGroups.find(fileGroup => byFileGroup.locatedFileIds.contains(fileGroup.getFileId))
+          .foreach(fileGroup => throw DataFrameWriteTask.pendingClusteringUpdateError(fileGroup))
+        Some(byFileGroup.insertsByPartition)
+      case None =>
+        val counted = if (profilerMode == PROFILER_METADATA && operation != WriteOperationType.DELETE) {
+          Some(countInserts(tagged, tableConfig.isTablePartitioned))
+        } else {
+          None
+        }
+        rejectUpdatesOfPendingClustering(tagged, protectedFileGroups)
+        counted
+    }
     val insertPlan = MetadataSizingProfiler.plan(table, writeConfig, insertsByPartition,
       table.getTableMetadata.getAllPartitionPaths.asScala, newFileBucketsOverride, pads = !overwrite, mergeOnRead,
       if (mergeOnRead) MERGE_BUCKET_PREFIX else UPDATE_BUCKET_PREFIX, pendingClusteringFileGroups)
     // The tagged updates of a small file group that takes inserts join them in one bucket, so
     // one handle writes the file group, when the write task can rely on the order of rows
     // within a bucket.
-    val colocateUpdatesWithPadding = profilerMode != PROFILER_SHUFFLE_STATS
-    // The file groups a write may not update or replace; none where that is left to conflict resolution.
-    val protectedFileGroups = if (allowsUpdatesOfPendingClustering(writeConfig)) Set.empty[HoodieFileGroupId] else pendingClusteringFileGroups
-    rejectUpdatesOfPendingClustering(tagged, protectedFileGroups)
-    val routedToBuckets = withRoutingBucket(tagged, insertPlan, colocateUpdatesWithPadding)
-    // A delete-marker row that opens a new file has no record to remove.
-    val withBucket = deleteMarkerOf(tagged, writeConfig, tableConfig)
-      .map(marker => routedToBuckets.filter(!(col(ROUTING_BUCKET_COL).startsWith(INSERT_BUCKET_PREFIX) && marker)))
-      .getOrElse(routedToBuckets)
-    val bucketOrdinal = withBucket.schema.fieldIndex(ROUTING_BUCKET_COL)
-    val pinned = pinnedBuckets(table, insertPlan, routesLocatedRows, colocateUpdatesWithPadding, touched)
+    val routing = new BucketRouting(insertPlan, colocateUpdatesWithPadding = profilerMode != PROFILER_SHUFFLE_STATS)
 
     val actionType = CommitUtils.getCommitActionType(operation, tableConfig.getTableType)
     table.getActiveTimeline.transitionRequestedToInflight(
       table.getMetaClient.createNewInstant(HoodieInstant.State.REQUESTED, actionType, instantTime),
       HOption.empty())
 
-    // Stage 5: per-bucket write tasks driving the write handles. The reader context factory is
-    // created on the driver (the table's engine context is not usable on executors) and shipped
-    // with the task.
+    // The rows the plan routes: every tagged row, or the inserts the routing by file group kept
+    // apart. A delete-marker row that opens a new file has no record to remove.
+    val deleteMarker = deleteMarkerOf(tagged, writeConfig, tableConfig)
+    val plannedRows: Option[DataFrame] = located match {
+      case Some(byFileGroup) =>
+        byFileGroup.inserts(spark.sparkContext).map(rows => sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark, rows, byFileGroup.schema))
+      case None => Some(tagged)
+    }
+    val withBucket = plannedRows.map { rows =>
+      val routed = withRoutingBucket(rows, routing)
+      deleteMarker.map(marker => routed.filter(!(col(ROUTING_BUCKET_COL).startsWith(INSERT_BUCKET_PREFIX) && marker)))
+        .getOrElse(routed)
+    }
+    val routedSchema = located.map(_.schema).getOrElse(withBucket.get.schema)
+    val bucketOrdinal = routedSchema.fieldIndex(ROUTING_BUCKET_COL)
+    val fileIdOrdinal = routedSchema.fieldIndex(TAGGED_FILE_ID_COL)
+    val pinned = located match {
+      case Some(_) => routing.paddingSlots
+      case None => pinnedBuckets(table, routing, routesLocatedRows)
+    }
+    // Each pinned bucket and each new-file bucket gets a reducer of its own where the inserts of
+    // each partition are known. Otherwise the inserts of a table without partitions get one per
+    // new-file bucket, and those of a partitioned table spread over the default parallelism.
+    // The shuffle-stats profiler splits the reducers of the inserts by their measured bytes.
+    val (insertReducers, insertOffsets) = if (profilerMode == PROFILER_SHUFFLE_STATS) {
+      (params.getOrElse(SHUFFLE_INSERT_REDUCERS, "50").toInt, Map.empty[String, Int])
+    } else if (insertsByPartition.isDefined) {
+      val sized = insertPlan.sizedPartitions.toSeq.sortBy(_._1)
+      val starts = sized.map(_._2.newFileBuckets).scanLeft(0)(_ + _)
+      (math.max(1, starts.last), sized.map(partition => insertBucketPrefix(partition._1)).zip(starts).toMap)
+    } else {
+      (if (tableConfig.isTablePartitioned) spark.sparkContext.defaultParallelism else insertPlan.newFileBuckets, Map.empty[String, Int])
+    }
+    val partitioner = new BucketRangePartitioner(pinned, insertReducers, INSERT_BUCKET_PREFIX, insertOffsets)
+    val plannedShuffle = withBucket.map(rows =>
+      HoodieRoutingShuffle.dependency(rows.queryExecution.toRdd, rows.schema, bucketOrdinal, partitioner))
+    val shuffles = located.map(_.shuffle).toSeq ++ plannedShuffle
+    val plannedIndex = shuffles.length - 1
+
+    // Stage 5: write tasks, each reading its slices of the routing shuffles, driving the write
+    // handles. The reader context factory is created on the driver (the table's engine context
+    // is not usable on executors) and shipped with the task.
+    val (plannedTasks, shuffleBytes) = plannedShuffle match {
+      case None => (Seq.empty[Seq[ShuffleRead]], None)
+      case Some(shuffle) if profilerMode == PROFILER_SHUFFLE_STATS =>
+        // Only the map stage runs first, and measured block sizes plan the write tasks. The
+        // execution id makes the plan visible in the SQL tab and propagates the SQL conf to its tasks.
+        val stats = HoodieSqlExecution.withExecutionId(withBucket.get.queryExecution,
+          s"hudi dataframe write: prepare, tag and profile ($operation)") {
+          withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage with sizing profile ($operation)") {
+            HoodieRoutingShuffle.runMapStage(shuffle)
+          }
+        }
+        val sizeRatio = readShuffleSizeRatio(table.getMetaClient)
+        val binSize = math.max(1L, (writeConfig.getParquetMaxFileSize * sizeRatio).toLong)
+        (stats.toSeq.flatMap(s => HoodieRoutingShuffle.sizedBins(plannedIndex, shuffle, s, partitioner.pinnedReducers,
+          insertReducers, binSize)).map(Seq(_)), stats.map(_.totalBytes))
+      case Some(shuffle) =>
+        val maps = HoodieRoutingShuffle.mapTasks(shuffle)
+        ((0 until partitioner.numPartitions).map(reducer => Seq(ShuffleRead(plannedIndex, reducer, 0, maps))), None)
+    }
+    val writeTasks = assignWriteTasks(plannedTasks, pinned, partitioner.pinnedReducers, located, routing,
+      if (profilerMode == PROFILER_SHUFFLE_STATS) Int.MaxValue else params.get(WRITE_TASKS).map(tasks => math.max(1, tasks.toInt)).getOrElse(Int.MaxValue))
+    log.info(s"Routing ${pinned.length} pinned buckets, ${located.map(_.locatedFileIds.size).getOrElse(0)} file groups "
+      + s"routed by file group, and $insertReducers insert reducers to ${writeTasks.length} write tasks")
+
     val sparkTable = table.asInstanceOf[HoodieTable[InternalRow, _, _, _]]
     val readerContextFactory = sparkTable.getReaderContextFactoryForWrite
     val task = new DataFrameWriteTask(
-      writeConfig, sparkTable, readerContextFactory, instantTime, operation, withBucket.schema,
+      writeConfig, sparkTable, readerContextFactory, instantTime, operation, routedSchema,
       prepared.dataSchema.length, HoodieInternalRowUtils.getCachedSchema(writerSchema), bucketOrdinal,
-      withBucket.schema.fieldIndex(ROW_OP_COL), withBucket.schema.fieldIndex(TAGGED_FILE_ID_COL),
-      withBucket.schema.fieldIndex(TAGGED_INSTANT_COL), withBucket.schema.fieldIndex(TAGGED_POSITION_COL), mergeOnRead,
+      routedSchema.fieldIndex(ROW_OP_COL), fileIdOrdinal,
+      routedSchema.fieldIndex(TAGGED_INSTANT_COL), routedSchema.fieldIndex(TAGGED_POSITION_COL), mergeOnRead,
       protectedFileGroups,
       avroRecordSpec(spec, prepared.dataSchema, writerSchema, writeConfig, tableConfig),
       // The row-based create handle takes rows in the writer schema and neither consults a
@@ -325,66 +400,34 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       combineRecords = combinesInTask(spec, writeConfig, tableConfig),
       sqlConfOverrides = writeTaskConfOverrides(spec, writeConfig))
 
-    val (statusRdd, extraMetadata) = if (profilerMode == PROFILER_SHUFFLE_STATS) {
-      // The routing shuffle doubles as the profiling pass and lives inside a physical-plan
-      // node over the catalyst plan (the Delta optimized-writer shape): only its map stage
-      // runs first, measured block sizes plan the write tasks, and the reduce side reads the
-      // shuffle files. The execution id makes the plan visible in the SQL tab and propagates
-      // the SQL conf to its tasks.
-      val sizeRatio = readShuffleSizeRatio(table.getMetaClient)
-      val binSize = math.max(1L, (writeConfig.getParquetMaxFileSize * sizeRatio).toLong)
-      val shuffleExec = org.apache.spark.sql.hudi.execution.HoodieRoutingShuffleExec(
-        withBucket.queryExecution.executedPlan, bucketOrdinal, pinned,
-        params.getOrElse(SHUFFLE_INSERT_REDUCERS, "50").toInt,
-        INSERT_BUCKET_PREFIX, binSize)
-      val routedRows = org.apache.spark.sql.hudi.execution.HoodieSqlExecution.withExecutionId(
-        withBucket.queryExecution, s"hudi dataframe write: prepare, tag and profile ($operation)") {
-        spark.sparkContext.setJobDescription(
-          s"hudi dataframe write: routing shuffle map stage with sizing profile ($operation)")
-        try {
-          shuffleExec.execute()
-        } finally {
-          spark.sparkContext.setJobDescription(null)
-        }
-      }
-      val shuffle = shuffleExec.shuffleStats
-      spark.sparkContext.setJobDescription(
-        s"hudi dataframe write: ${shuffle.binCount} write tasks and commit ($operation)")
-      (HoodieSparkUtils.injectSQLConf(
-        routedRows.mapPartitionsWithIndex((index, iter) => task.execute(index, iter)), SQLConf.get),
-        Map(SHUFFLE_BYTES_METADATA_KEY -> shuffle.totalShuffleBytes.toString))
+    val routedRows = sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark,
+      new ShuffleReadsRdd(spark.sparkContext, shuffles, writeTasks.toArray, fileIdOrdinal), routedSchema)
+    // Rows routed by their file group carry the bucket of a located row without a plan.
+    val bucketed = if (located.isDefined) {
+      val locatedBucket = udf((fileId: String) => routing.locatedBucket(fileId))
+      routedRows.withColumn(ROUTING_BUCKET_COL,
+        when(col(TAGGED_FILE_ID_COL).isNotNull, locatedBucket(col(TAGGED_FILE_ID_COL))).otherwise(col(ROUTING_BUCKET_COL)))
     } else {
-      // Each pinned bucket gets a write task of its own, up to the cap of write tasks, and so does
-      // each new-file bucket where the inserts of each partition are known. Otherwise the inserts
-      // of a table without partitions get one per new-file bucket, and those of a partitioned
-      // table spread over the default parallelism.
-      val (insertTasks, insertOffsets) = if (insertsByPartition.isDefined) {
-        val sized = insertPlan.sizedPartitions.toSeq.sortBy(_._1)
-        val starts = sized.map(_._2.newFileBuckets).scanLeft(0)(_ + _)
-        (math.max(1, starts.last), sized.map(partition => insertBucketPrefix(partition._1)).zip(starts).toMap)
-      } else {
-        (if (tableConfig.isTablePartitioned) spark.sparkContext.defaultParallelism else insertPlan.newFileBuckets, Map.empty[String, Int])
-      }
-      val partitioner = new org.apache.spark.sql.hudi.execution.BucketRangePartitioner(pinned, insertTasks,
-        INSERT_BUCKET_PREFIX, params.get(WRITE_TASKS).map(tasks => math.max(1, tasks.toInt)).getOrElse(Int.MaxValue), insertOffsets)
-      log.info(s"Routing ${pinned.length} pinned buckets and $insertTasks insert reducers "
-        + s"to ${partitioner.numPartitions} write tasks")
-      // Within a bucket, the inserts that pad the file group come before its tagged updates, so
-      // the write task sees from the first row whether the run pads. Combining in the write task
-      // also needs the records of a key next to each other. Inserts come in key order, so that a
-      // write task Spark runs again rolls over to the next file group after the same keys.
-      val recordKey = col(HoodieRecord.RECORD_KEY_METADATA_FIELD)
-      val sortColumns = Seq(col(ROUTING_BUCKET_COL), col(TAGGED_FILE_ID_COL).isNotNull,
-        if (combinesInTask(spec, writeConfig, tableConfig)) recordKey else when(col(TAGGED_FILE_ID_COL).isNull, recordKey))
-      val routedRows = org.apache.spark.sql.hudi.execution.HoodieRoutingShuffle.exchange(
-        withBucket.queryExecution.toRdd, withBucket.schema, bucketOrdinal, partitioner)
-      val routed = sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark, routedRows, withBucket.schema)
-        .sortWithinPartitions(sortColumns: _*)
-      (HoodieSparkUtils.injectSQLConf(
-        routed.queryExecution.toRdd.mapPartitionsWithIndex((index, iter) => task.execute(index, iter)), SQLConf.get),
-        Map.empty[String, String])
+      routedRows
     }
-
+    // Within a bucket, the inserts that pad the file group come before its tagged updates, so
+    // the write task sees from the first row whether the run pads. Combining in the write task
+    // also needs the records of a key next to each other. Inserts come in key order, so that a
+    // write task Spark runs again rolls over to the next file group after the same keys.
+    val recordKey = col(HoodieRecord.RECORD_KEY_METADATA_FIELD)
+    val sortColumns = Seq(col(ROUTING_BUCKET_COL), col(TAGGED_FILE_ID_COL).isNotNull,
+      if (combinesInTask(spec, writeConfig, tableConfig)) recordKey else when(col(TAGGED_FILE_ID_COL).isNull, recordKey))
+    if (profilerMode == PROFILER_SHUFFLE_STATS) {
+      spark.sparkContext.setJobDescription(s"hudi dataframe write: ${writeTasks.length} write tasks and commit ($operation)")
+    }
+    val statusRdd = HoodieSparkUtils.injectSQLConf(bucketed.sortWithinPartitions(sortColumns: _*)
+      .queryExecution.toRdd.mapPartitionsWithIndex((index, iter) => task.execute(index, iter)), SQLConf.get)
+    val extraMetadata = if (profilerMode == PROFILER_SHUFFLE_STATS) {
+      located.flatMap(_.stats).map(_.totalBytes).orElse(shuffleBytes)
+        .map(bytes => Map(SHUFFLE_BYTES_METADATA_KEY -> bytes.toString)).getOrElse(Map.empty[String, String])
+    } else {
+      Map.empty[String, String]
+    }
     val javaRdd = new JavaRDD[WriteStatus](statusRdd)
     HoodieJavaRDD.of(javaRdd).persist(
       writeConfig.getString(HoodieWriteConfig.WRITE_STATUS_STORAGE_LEVEL_VALUE),
@@ -1218,48 +1261,10 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       StructField(TAGGED_POSITION_COL, LongType))))
   }
 
-  /**
-   * Adds the routing-bucket column. Tagged updates pin to their file group. Inserts hash across
-   * their partition's slots: the small file groups that take inserts, whose buckets merge, and
-   * the new-file buckets. Where the plan sizes the inserts of a partition, a slot takes the
-   * inserts whose key hash falls in its share of them, as the record path picks an insert bucket.
-   * The tagged updates of a small file group that takes inserts go to its padding bucket too. The
-   * profiler mode decides how buckets then map to write tasks.
-   */
-  private def withRoutingBucket(tagged: Dataset[Row],
-                                insertPlan: InsertRoutingPlan,
-                                colocateUpdatesWithPadding: Boolean): Dataset[Row] = {
-    val smallFileSlots = insertPlan.smallFileSlotsByPartition
-    val paddingBuckets: Set[String] = if (colocateUpdatesWithPadding) smallFileSlots.values.flatten.toSet else Set.empty
-    val paddingPrefix = smallFileSlots.values.flatten.headOption.map(_.substring(0, 2)).getOrElse(UPDATE_BUCKET_PREFIX)
-    val newFileBuckets = insertPlan.newFileBuckets
-    // Per sized partition, its slots and the cumulative number of inserts they take.
-    val sizedSlots: Map[String, (Array[String], Array[Long])] = insertPlan.sizedPartitions.map { case (partition, sized) =>
-      val padded = sized.paddingRecords.sum
-      val newFileSlots = (0 until sized.newFileBuckets).map(newFileBucket(partition, _))
-      val newFileShares = (1 to sized.newFileBuckets).map(bucket => padded + (sized.inserts - padded) * bucket / sized.newFileBuckets)
-      (partition, (smallFileSlots.getOrElse(partition, Array.empty[String]) ++ newFileSlots,
-        sized.paddingRecords.scanLeft(0L)(_ + _).tail ++ newFileShares))
-    }
-    val routingBucket = udf { (partitionPath: String, taggedFileId: String, keyHash: Int) =>
-      if (taggedFileId != null) {
-        val paddingBucket = paddingPrefix + taggedFileId
-        if (paddingBuckets.contains(paddingBucket)) paddingBucket else UPDATE_BUCKET_PREFIX + taggedFileId
-      } else {
-        sizedSlots.get(partitionPath) match {
-          case Some((slots, cumulativeInserts)) =>
-            val position = java.lang.Math.floorMod(keyHash.toLong, cumulativeInserts.last)
-            slots(firstAbove(cumulativeInserts, position))
-          case None =>
-            // Padding-first: without the number of inserts there is no record budget per small
-            // file group, so a partition's inserts fill its small file groups before any new one opens.
-            val padding = smallFileSlots.getOrElse(partitionPath, Array.empty[String])
-            val totalSlots = if (padding.nonEmpty) padding.length else newFileBuckets
-            val slot = ((keyHash % totalSlots) + totalSlots) % totalSlots
-            if (padding.nonEmpty) padding(slot) else newFileBucket(partitionPath, slot)
-        }
-      }
-    }
+  /** Adds the routing-bucket column, as `routing` buckets each row. */
+  private def withRoutingBucket(tagged: Dataset[Row], routing: BucketRouting): Dataset[Row] = {
+    val routingBucket = udf((partitionPath: String, taggedFileId: String, keyHash: Int) =>
+      routing.bucket(partitionPath, taggedFileId, keyHash))
     tagged.withColumn(ROUTING_BUCKET_COL, routingBucket(
       col(HoodieRecord.PARTITION_PATH_METADATA_FIELD),
       col(TAGGED_FILE_ID_COL),
@@ -1267,20 +1272,118 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
   }
 
   /**
-   * The tagged rows and the file groups and inserts they touch, which the routing then plans and
-   * pins in place of those of the whole table. The touched file groups and the number of inserts
-   * of each partition come from one aggregation over the RDD of the tagged rows' physical plan,
-   * and the write runs on that RDD too, so both reuse the shuffle output of the tagging and only
-   * its last stage runs twice. Where that stage reads a source, running it twice would read all
-   * columns of the input twice, and the routing pins the file groups of the whole table instead.
+   * Routes the tagged rows by what they carry alone, in a map stage of its own: a located row by
+   * its file group, hashed over `fileGroupReducers`, and an insert by its key across as many
+   * reducers as the tagging has partitions. The map tasks count the inserts of each partition and
+   * find the file groups located rows go to, which the routing plan is then made from. The
+   * tagging runs once, in this map stage.
    */
-  private def withTouchedFileGroups(spark: org.apache.spark.sql.SparkSession,
-                                    tagged: Dataset[Row]): (Dataset[Row], Option[TouchedFileGroups]) = {
-    if (!readsSourceInLastStage(tagged.queryExecution.executedPlan)) {
-      val rows = sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark, tagged.queryExecution.toRdd, tagged.schema)
-      (rows, Some(new TouchedFileGroups(rows)))
+  private def routeByFileGroup(spark: org.apache.spark.sql.SparkSession,
+                               tagged: Dataset[Row],
+                               operation: WriteOperationType,
+                               fileGroupReducers: Int): FileGroupRouting = {
+    val taggedRows = tagged.queryExecution.toRdd
+    val insertReducers = math.max(1, taggedRows.getNumPartitions)
+    val byFileGroup = withRoutingBucket(sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark, taggedRows, tagged.schema),
+      new BucketRouting(InsertRoutingPlan(Map.empty, insertReducers), colocateUpdatesWithPadding = false))
+    val partitioner = new BucketRangePartitioner(Array.empty, insertReducers, INSERT_BUCKET_PREFIX,
+      updateReducers = fileGroupReducers)
+    val seen = new RoutedRowsSeen
+    spark.sparkContext.register(seen)
+    val schema = byFileGroup.schema
+    val shuffle = HoodieRoutingShuffle.dependency(
+      observeRoutedRows(byFileGroup.queryExecution.toRdd, schema.fieldIndex(TAGGED_FILE_ID_COL), seen),
+      schema, schema.fieldIndex(ROUTING_BUCKET_COL), partitioner)
+    val stats = HoodieSqlExecution.withExecutionId(byFileGroup.queryExecution, s"hudi dataframe write: prepare, tag and route ($operation)") {
+      withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage by file group ($operation)") {
+        HoodieRoutingShuffle.runMapStage(shuffle)
+      }
+    }
+    FileGroupRouting(shuffle, partitioner, schema, stats, seen.insertsByPartition, seen.locatedFileIds)
+  }
+
+  /** Records, per map task, the inserts of each partition and the file groups located rows go to. */
+  private def observeRoutedRows(rows: RDD[InternalRow], fileIdOrdinal: Int, seen: RoutedRowsSeen): RDD[InternalRow] = {
+    val partitionOrdinal = HoodieRecord.PARTITION_PATH_META_FIELD_ORD
+    rows.mapPartitionsWithIndex { (mapIndex, iter) =>
+      val inserts = new java.util.HashMap[UTF8String, Array[Long]]()
+      val located = new java.util.HashSet[UTF8String]()
+      new Iterator[InternalRow] {
+        private var published = false
+
+        override def hasNext: Boolean = {
+          val more = iter.hasNext
+          if (!more && !published) {
+            published = true
+            seen.add((mapIndex,
+              inserts.asScala.map { case (partition, count) => (Option(partition).map(_.toString).orNull, count(0)) }.toMap,
+              located.asScala.map(_.toString).toSet))
+          }
+          more
+        }
+
+        override def next(): InternalRow = {
+          val row = iter.next()
+          if (row.isNullAt(fileIdOrdinal)) {
+            val partition = if (row.isNullAt(partitionOrdinal)) null else row.getUTF8String(partitionOrdinal)
+            val count = inserts.get(partition)
+            if (count == null) inserts.put(if (partition == null) null else partition.clone(), Array(1L)) else count(0) += 1
+          } else {
+            val fileId = row.getUTF8String(fileIdOrdinal)
+            if (!located.contains(fileId)) {
+              located.add(fileId.clone())
+            }
+          }
+          row
+        }
+      }
+    }
+  }
+
+  /**
+   * The write tasks: the slices of the planned shuffle, where the updates of a file group routed
+   * by file group join the pinned slice of the bucket they go to, and each other file group they
+   * go to gets a task of its own, between the pinned and the insert slices. Above `maxTasks`,
+   * tasks are dealt over that many, the pinned ones evenly.
+   */
+  private def assignWriteTasks(plannedTasks: Seq[Seq[ShuffleRead]],
+                               pinned: Array[String],
+                               pinnedReducers: Int,
+                               located: Option[FileGroupRouting],
+                               routing: BucketRouting,
+                               maxTasks: Int): Seq[Seq[ShuffleRead]] = {
+    val (pinnedTasks, insertTasks) = plannedTasks.partition(_.head.reducerId < pinnedReducers)
+    val taskOfPinnedBucket: Map[String, Int] = pinnedTasks.zipWithIndex.collect {
+      case (reads, task) if reads.head.reducerId < pinned.length => (pinned(reads.head.reducerId), task)
+    }.toMap
+    val joining = scala.collection.mutable.Map[Int, Seq[ShuffleRead]]()
+    val ownTasks = located.toSeq.flatMap { byFileGroup =>
+      byFileGroup.locatedFileIds.toSeq.sorted.flatMap { fileId =>
+        val read = byFileGroup.updateRead(fileId)
+        taskOfPinnedBucket.get(routing.locatedBucket(fileId)) match {
+          case Some(task) =>
+            joining(task) = joining.getOrElse(task, Seq.empty) :+ read
+            None
+          case None => Some(Seq(read))
+        }
+      }
+    }
+    val tasks = pinnedTasks.zipWithIndex.map { case (reads, task) => reads ++ joining.getOrElse(task, Seq.empty) } ++
+      ownTasks ++ insertTasks
+    val dealt = if (tasks.length <= maxTasks) {
+      tasks
     } else {
-      (tagged, None)
+      (0 until maxTasks).map(group => tasks.indices.filter(_ % maxTasks == group).flatMap(tasks))
+    }
+    if (dealt.isEmpty) Seq(Seq.empty) else dealt
+  }
+
+  private def withJobDescription[T](spark: org.apache.spark.sql.SparkSession, description: String)(body: => T): T = {
+    spark.sparkContext.setJobDescription(description)
+    try {
+      body
+    } finally {
+      spark.sparkContext.setJobDescription(null)
     }
   }
 
@@ -1309,31 +1412,21 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
   /**
    * The routing buckets that each get a reducer of their own, in a stable order: the small file
    * groups the inserts pad and, for a write that routes rows to the file groups they are located
-   * in, the update bucket of every file group the rows touch (or, without them, of the table),
-   * unless its updates go to its padding bucket.
+   * in, the bucket every file group of the table takes its updates in.
    */
   private def pinnedBuckets(table: HoodieTable[_, _, _, _],
-                            insertPlan: InsertRoutingPlan,
-                            routesLocatedRows: Boolean,
-                            colocateUpdatesWithPadding: Boolean,
-                            touched: Option[TouchedFileGroups]): Array[String] = {
-    val padding = insertPlan.smallFileSlotsByPartition.values.flatten.toSeq
+                            routing: BucketRouting,
+                            routesLocatedRows: Boolean): Array[String] = {
     val updates = if (routesLocatedRows) {
-      val paddedFileIds: Set[String] =
-        if (colocateUpdatesWithPadding) padding.map(_.substring(UPDATE_BUCKET_PREFIX.length)).toSet else Set.empty
-      val fileIds = touched.map(_.locatedFileIds.iterator).getOrElse {
-        val fsView = table.getHoodieView
-        table.getTableMetadata.getAllPartitionPaths.asScala.iterator
-          .flatMap(partition => fsView.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId))
-      }
-      fileIds
-        .filterNot(paddedFileIds.contains)
-        .map(UPDATE_BUCKET_PREFIX + _)
+      val fsView = table.getHoodieView
+      table.getTableMetadata.getAllPartitionPaths.asScala.iterator
+        .flatMap(partition => fsView.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId))
+        .map(routing.locatedBucket)
         .toSeq
     } else {
       Seq.empty
     }
-    (padding ++ updates).distinct.toArray
+    (routing.paddingSlots.toSeq ++ updates).distinct.toArray
   }
 
   /**
@@ -1373,6 +1466,7 @@ object HoodieDataFrameWriter {
   val PROFILER_SHUFFLE_STATS = "shuffle_stats"
   val SHUFFLE_INSERT_REDUCERS = "hoodie.datasource.write.dataframe.shuffle.insert.reducers"
   val SHUFFLE_BYTES_METADATA_KEY = "hoodie.dataframe.shuffle.bytes"
+  val FILE_GROUP_REDUCERS = "hoodie.datasource.write.dataframe.file.group.reducers"
   private val DEFAULT_SHUFFLE_SIZE_RATIO = 3.0d
 
   private val KEYS_COL = "_hoodie_keys"
@@ -1436,18 +1530,137 @@ object HoodieDataFrameWriter {
   private case class PreparedRows(rows: DataFrame, dataSchema: StructType)
 
   /**
-   * The number of inserts of each partition and the file groups that located rows go to, read off
-   * the tagged rows by one aggregation the first time either is asked for.
+   * The default number of reducers that rows routed by their file group hash over: enough that
+   * two of the file groups a write updates rarely share one, which the task of each then reads in full.
    */
-  private class TouchedFileGroups(tagged: DataFrame) {
-    private lazy val rowsByPartitionAndFileId: Seq[(String, String, Long)] = tagged
-      .groupBy(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD), col(TAGGED_FILE_ID_COL)).count()
-      .collect().map(row => (row.getString(0), row.getString(1), row.getLong(2))).toSeq
+  private val DEFAULT_FILE_GROUP_REDUCERS = 1 << 15
 
-    def insertsByPartition: Map[String, Long] =
-      rowsByPartitionAndFileId.collect { case (partition, null, inserts) => (partition, inserts) }.toMap
+  /**
+   * The routing bucket of a row. Tagged updates pin to their file group. Inserts hash across
+   * their partition's slots: the small file groups that take inserts, whose buckets merge, and
+   * the new-file buckets. Where the plan sizes the inserts of a partition, a slot takes the
+   * inserts whose key hash falls in its share of them, as the record path picks an insert bucket.
+   * With `colocateUpdatesWithPadding`, the tagged updates of a small file group that takes
+   * inserts go to its padding bucket too.
+   */
+  private class BucketRouting(insertPlan: InsertRoutingPlan, colocateUpdatesWithPadding: Boolean) extends Serializable {
+    private val smallFileSlots = insertPlan.smallFileSlotsByPartition
 
-    def locatedFileIds: Seq[String] = rowsByPartitionAndFileId.collect { case (_, fileId, _) if fileId != null => fileId }.distinct.sorted
+    /** The buckets of the small file groups that take inserts, in a stable order. */
+    val paddingSlots: Array[String] = smallFileSlots.values.flatten.toSeq.distinct.toArray
+
+    private val paddingBuckets: Set[String] = if (colocateUpdatesWithPadding) paddingSlots.toSet else Set.empty
+    private val paddingPrefix = paddingSlots.headOption.map(_.substring(0, 2)).getOrElse(UPDATE_BUCKET_PREFIX)
+    private val newFileBuckets = insertPlan.newFileBuckets
+    // Per sized partition, its slots and the cumulative number of inserts they take.
+    private val sizedSlots: Map[String, (Array[String], Array[Long])] = insertPlan.sizedPartitions.map { case (partition, sized) =>
+      val padded = sized.paddingRecords.sum
+      val newFileSlots = (0 until sized.newFileBuckets).map(newFileBucket(partition, _))
+      val newFileShares = (1 to sized.newFileBuckets).map(bucket => padded + (sized.inserts - padded) * bucket / sized.newFileBuckets)
+      (partition, (smallFileSlots.getOrElse(partition, Array.empty[String]) ++ newFileSlots,
+        sized.paddingRecords.scanLeft(0L)(_ + _).tail ++ newFileShares))
+    }
+
+    /** The bucket of the rows located in a file group. */
+    def locatedBucket(fileId: String): String = {
+      val paddingBucket = paddingPrefix + fileId
+      if (paddingBuckets.contains(paddingBucket)) paddingBucket else UPDATE_BUCKET_PREFIX + fileId
+    }
+
+    def bucket(partitionPath: String, taggedFileId: String, keyHash: Int): String = {
+      if (taggedFileId != null) {
+        locatedBucket(taggedFileId)
+      } else {
+        sizedSlots.get(partitionPath) match {
+          case Some((slots, cumulativeInserts)) =>
+            val position = java.lang.Math.floorMod(keyHash.toLong, cumulativeInserts.last)
+            slots(firstAbove(cumulativeInserts, position))
+          case None =>
+            // Padding-first: without the number of inserts there is no record budget per small
+            // file group, so a partition's inserts fill its small file groups before any new one opens.
+            val padding = smallFileSlots.getOrElse(partitionPath, Array.empty[String])
+            val totalSlots = if (padding.nonEmpty) padding.length else newFileBuckets
+            val slot = ((keyHash % totalSlots) + totalSlots) % totalSlots
+            if (padding.nonEmpty) padding(slot) else newFileBucket(partitionPath, slot)
+        }
+      }
+    }
+  }
+
+  /**
+   * The tagged rows routed by what they carry alone: the shuffle, what its map tasks counted (the
+   * inserts of each partition, and the file groups located rows go to), and its map output statistics.
+   */
+  private case class FileGroupRouting(shuffle: ShuffleDependency[Int, InternalRow, InternalRow],
+                                      partitioner: BucketRangePartitioner,
+                                      schema: StructType,
+                                      stats: Option[MapStageStats],
+                                      insertsByPartition: Map[String, Long],
+                                      locatedFileIds: Set[String]) {
+    private val mapTasks = HoodieRoutingShuffle.mapTasks(shuffle)
+
+    private def reducerOf(fileId: String): Int = partitioner.getPartition(UPDATE_BUCKET_PREFIX + fileId)
+
+    private val sharedReducers: Set[Int] =
+      locatedFileIds.groupBy(reducerOf).collect { case (reducer, fileIds) if fileIds.size > 1 => reducer }.toSet
+
+    /** The slice of the shuffle that holds the rows located in a file group. */
+    def updateRead(fileId: String): ShuffleRead = {
+      val reducer = reducerOf(fileId)
+      ShuffleRead(0, reducer, 0, mapTasks, if (sharedReducers.contains(reducer)) Some(Set(fileId)) else None)
+    }
+
+    /** The inserts, one partition per insert reducer, unless there are none. */
+    def inserts(sc: org.apache.spark.SparkContext): Option[RDD[InternalRow]] = {
+      if (insertsByPartition.values.sum == 0) {
+        None
+      } else {
+        val reads = (partitioner.pinnedReducers until partitioner.numPartitions)
+          .map(reducer => Seq(ShuffleRead(0, reducer, 0, mapTasks))).toArray
+        Some(new ShuffleReadsRdd(sc, Seq(shuffle), reads, schema.fieldIndex(TAGGED_FILE_ID_COL)))
+      }
+    }
+  }
+
+  /**
+   * What the map tasks of the routing by file group saw: the inserts of each partition, kept by
+   * map task so that a map task Spark runs again, or speculatively, replaces its counts instead
+   * of adding to them, and the file groups located rows go to.
+   */
+  private class RoutedRowsSeen extends AccumulatorV2[(Int, Map[String, Long], Set[String]), RoutedRowsSeen] {
+    private val insertsByMapTask = scala.collection.mutable.HashMap[Int, Map[String, Long]]()
+    private val located = scala.collection.mutable.HashSet[String]()
+
+    override def isZero: Boolean = insertsByMapTask.isEmpty && located.isEmpty
+
+    override def copy(): RoutedRowsSeen = {
+      val copied = new RoutedRowsSeen
+      copied.merge(this)
+      copied
+    }
+
+    override def reset(): Unit = {
+      insertsByMapTask.clear()
+      located.clear()
+    }
+
+    override def add(seen: (Int, Map[String, Long], Set[String])): Unit = {
+      insertsByMapTask(seen._1) = seen._2
+      located ++= seen._3
+    }
+
+    override def merge(other: AccumulatorV2[(Int, Map[String, Long], Set[String]), RoutedRowsSeen]): Unit = {
+      val seen = other.value
+      insertsByMapTask ++= seen.insertsByMapTask
+      located ++= seen.located
+    }
+
+    override def value: RoutedRowsSeen = this
+
+    def insertsByPartition: Map[String, Long] = insertsByMapTask.values.flatten.toSeq
+      .groupBy(_._1).map { case (partition, counts) => (partition, counts.map(_._2).sum) }
+
+    def locatedFileIds: Set[String] = located.toSet
   }
 
   /** Number of writes this JVM ran on the DataFrame write path. */

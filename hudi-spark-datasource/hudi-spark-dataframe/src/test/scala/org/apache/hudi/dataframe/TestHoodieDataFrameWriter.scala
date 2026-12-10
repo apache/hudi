@@ -28,7 +28,9 @@ import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.avro.generic.GenericRecord
+import org.apache.spark.HoodieListenerBusUtils
 import org.apache.spark.metrics.source.HiveCatalogMetrics
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -769,14 +771,55 @@ class TestHoodieDataFrameWriter {
         s"$profiler: file groups per write task: ${taskByFileGroup.groupBy(_._2).values.map(_.size).toSeq.sorted}")
 
       if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
+        // File groups whose updates share a reducer of the routing by file group still get a
+        // write task each.
+        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "shared")), "upsert", path,
+          opts + ("hoodie.datasource.write.dataframe.file.group.reducers" -> "1"))
+        val sharedTaskByFileGroup = writeTaskByFileGroup(path)
+        Assertions.assertEquals(keyByFileGroup.keySet, sharedTaskByFileGroup.keySet)
+        Assertions.assertEquals(sharedTaskByFileGroup.size, sharedTaskByFileGroup.values.toSet.size,
+          s"file groups per write task: ${sharedTaskByFileGroup.groupBy(_._2).values.map(_.size).toSeq.sorted}")
+        Assertions.assertEquals(Set("shared"), spark.read.format("hudi").load(path)
+          .filter(functions.col("key").isin(keyByFileGroup.values.toSeq: _*)).select("value").collect().map(_.getString(0)).toSet)
+
         // Capped, the file groups are dealt evenly across the write tasks.
-        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "capped")), "upsert", path,
+        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 4L, "capped")), "upsert", path,
           opts + (HoodieDataFrameWriter.WRITE_TASKS -> "4"))
         val fileGroupsPerTask = writeTaskByFileGroup(path).groupBy(_._2).values.map(_.size)
         Assertions.assertEquals(Seq(15, 15, 15, 15), fileGroupsPerTask.toSeq, s"file groups per write task: $fileGroupsPerTask")
       }
       Assertions.assertEquals(1000L, spark.read.format("hudi").load(path).count(), profiler)
     }
+  }
+
+  @Test
+  def testTaggedRowsAreReadOnceForTheirRouting(): Unit = {
+    // The upfront combine ends the tagging in an exchange, whose reading stage runs once: in the
+    // map stage that routes the tagged rows, and not again to count the inserts the plan sizes.
+    val path = tempDir.resolve("test_table_tagged_rows_read_once").toString
+    val initial = (0 until 40).map(i => (f"k$i%02d", s"p${i % 4}", 1L, "a"))
+    writeHudi(initial, "insert", path)
+    val upserts = (0 until 40 by 4).map(i => (f"k$i%02d", s"p${i % 4}", 2L, "b")) ++
+      (40 until 50).map(i => (f"k$i%02d", s"p${i % 5}", 2L, "c"))
+    val stagesReadingShuffle = new java.util.concurrent.ConcurrentHashMap[Int, Integer]()
+    val listener = new SparkListener {
+      override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit =
+        stageCompleted.stageInfo.rddInfos.filter(_.name == "ShuffledRowRDD")
+          .foreach(rdd => stagesReadingShuffle.merge(rdd.id, 1, (a: Integer, b: Integer) => Integer.valueOf(a + b)))
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      writeHudi(upserts, "upsert", path)
+      HoodieListenerBusUtils.waitUntilEmpty(spark.sparkContext)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    Assertions.assertFalse(stagesReadingShuffle.isEmpty, "no stage of the upsert read an exchange")
+    Assertions.assertTrue(stagesReadingShuffle.values.asScala.forall(_ == 1),
+      s"stages that read each exchange: $stagesReadingShuffle")
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
   }
 
   @Test
@@ -1194,6 +1237,34 @@ class TestHoodieDataFrameWriter {
           "upsert" -> Seq(("g1", "p1", 2L, "b1"), ("g3", "p1", 2L, "b3")),
           "upsert" -> Seq(("g2", "p2", 3L, "c2"), ("g3", "p1", 3L, "c3"))))
       Assertions.assertEquals(Seq(("g1", "p1", 2L, "b1"), ("g2", "p2", 3L, "c2"), ("g3", "p1", 3L, "c3")), rows)
+    }
+  }
+
+  @Test
+  def testWriteTasksThatRunAgainOpenTheSameNewFileGroups(): Unit = {
+    // Without cached write statuses the write tasks run again for each stage of the commit that
+    // reads them. The record index has to name the file groups the commit keeps for the inserts
+    // beyond one base file, which the last upsert updates.
+    val inserts = (0 until 250).map(i => (f"r$i%03d", "p0", 2L, "b"))
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val name = s"test_table_write_tasks_reopen_new_files_$tableType"
+      val rows = writeOnBothPaths(name,
+        Map("hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.index.type" -> "GLOBAL_RECORD_LEVEL_INDEX",
+          "hoodie.metadata.global.record.level.index.enable" -> "true",
+          "hoodie.write.status.storage.level" -> "NONE",
+          "hoodie.parquet.max.file.size" -> "10000",
+          "hoodie.copyonwrite.record.size.estimate" -> "100",
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> (0 until 20).map(i => (f"q$i%03d", "p0", 1L, "a")),
+          "upsert" -> ((0 until 10).map(i => (f"q$i%03d", "p0", 2L, "b")) ++ inserts),
+          "upsert" -> inserts.map { case (key, partition, _, _) => (key, partition, 3L, "c") }))
+      val expected = (0 until 10).map(i => (f"q$i%03d", "p0", 2L, "b")) ++ (10 until 20).map(i => (f"q$i%03d", "p0", 1L, "a")) ++
+        inserts.map { case (key, partition, _, _) => (key, partition, 3L, "c") }
+      Assertions.assertEquals(expected.sorted, rows, tableType)
+      // The file group of the first insert and the three the 250 inserts opened.
+      Assertions.assertEquals(4, latestFileByFileGroup(tempDir.resolve(s"${name}_true").toString).size, tableType)
     }
   }
 
