@@ -490,10 +490,11 @@ class TestColumnStatsIndexWithSQL extends ColumnStatIndexTestBase {
     // unpartitioned table - get all file slices
     val fileSlices = fileIndex.prunePartitionsAndGetFileSlices(Seq.empty, Seq())
     var files = cis.getPrunedPartitionsAndFileNames(fileIndex, fileSlices._2)._2
-    // Two inserts of four files each and one file for the new keys of the upsert, whose updates
-    // add a log file to seven of the earlier file groups
+    // Two writes of four files each, then two upserts of the same rows: the first adds a file for
+    // their new keys and a log file to each of the four file groups of the first write, and the
+    // second adds a log file to those five file groups
     val numberOfParquetFiles = 9
-    val numberOfLogFiles = 7
+    val numberOfLogFiles = 9
     assertEquals(numberOfParquetFiles + numberOfLogFiles, files.size)
     assertEquals(numberOfParquetFiles, files.count(f => FSUtils.isBaseFile(f)))
 
