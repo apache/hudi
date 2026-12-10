@@ -30,6 +30,7 @@ import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -51,6 +52,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
+import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.utilities.HoodieMetadataTableValidator;
@@ -639,8 +641,8 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     upsert(logCompacting, dataGen.generateUpdates("040", new ArrayList<>(live.values()).subList(0, 20)));
     upsert(logCompacting, dataGen.generateUpdates("041", new ArrayList<>(live.values()).subList(20, 40)));
     upsert(logCompacting, dataGen.generateInserts("042", 10));
-    Set<String> beforePin = completedMetadataLogCompactions();
-    assertFalse(beforePin.isEmpty(), "the metadata table must have log-compacted before the pin");
+    Set<String> beforePin = completedRecordIndexLogCompactions();
+    assertFalse(beforePin.isEmpty(), "the record index must have been log-compacted before the pin");
     int keysAtPin = live.size();
     HoodieMetadataTableValidatorV2 validator = validator(ValidationMode.EXHAUSTIVE, false);
     validator.setPhaseObserver(afterPin(tPrev -> {
@@ -649,7 +651,8 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
       assertTrue(Collections.disjoint(valid, beforePin), "log compactions are outside the valid set: " + valid);
       upsert(logCompacting, dataGen.generateInserts("043", 10));
       upsert(logCompacting, dataGen.generateInserts("044", 10));
-      assertTrue(completedMetadataLogCompactions().size() > beforePin.size(), "a post-pin log compaction must run");
+      assertTrue(completedRecordIndexLogCompactions().size() > beforePin.size(),
+          "a post-pin log compaction of the record index must run");
     }));
     RliRun run = run(validator);
     run.assertOutcome(Outcome.PASS);
@@ -692,12 +695,16 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     }
   }
 
-  private Set<String> completedMetadataLogCompactions() throws IOException {
+  /** Completed metadata log compactions whose write stats include the record_index partition. */
+  private Set<String> completedRecordIndexLogCompactions() throws IOException {
     HoodieTableMetaClient mdt = metadataMetaClient();
     HoodieTimeline deltaCommits = mdt.getActiveTimeline().getDeltaCommitTimeline().filterCompletedInstants();
     Set<String> logCompactions = new HashSet<>();
     for (HoodieInstant instant : deltaCommits.getInstants()) {
-      if (deltaCommits.readCommitMetadata(instant).getOperationType() == WriteOperationType.LOG_COMPACT) {
+      HoodieCommitMetadata metadata = deltaCommits.readCommitMetadata(instant);
+      if (metadata.getOperationType() == WriteOperationType.LOG_COMPACT
+          && !metadata.getPartitionToWriteStats().getOrDefault(MetadataPartitionType.RECORD_INDEX.getPartitionPath(),
+              Collections.emptyList()).isEmpty()) {
         logCompactions.add(instant.requestedTime());
       }
     }
