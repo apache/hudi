@@ -307,7 +307,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       spec.locationFromMetaColumns
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val tagged = tagRecords(spark, prepared.rows, spec, writeConfig, table, engineContext, instantTime)
+    val tagged = tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table, engineContext, instantTime)
 
     // Stage 4: routing on a bucket column; updates pin to their file group, inserts hash
     // across small-file padding slots and new-file buckets planned from table metadata and the
@@ -920,7 +920,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
         .filter(col(DEDUP_RANK_COL) === 1)
         .drop(DEDUP_RANK_COL, INPUT_ORDER_COL)
     }
-    PreparedRows(rows, StructType(dataFields))
+    PreparedRows(rows, StructType(dataFields),
+      keyed.select(col(KEYS_COL).getField(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD)))
   }
 
   /**
@@ -931,6 +932,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
    */
   private def tagRecords(spark: org.apache.spark.sql.SparkSession,
                          prepared: Dataset[Row],
+                         incomingPartitionPaths: DataFrame,
                          spec: DataFrameWriteSpec,
                          writeConfig: HoodieWriteConfig,
                          table: HoodieTable[_, _, _, _],
@@ -961,7 +963,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     } else {
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
-      tagViaSimpleJoin(spark, prepared, table, writeConfig, globalIndex, withPositions)
+      tagViaSimpleJoin(spark, prepared, incomingPartitionPaths, table, writeConfig, globalIndex, withPositions)
     }
     val duplicates = insertDuplicateHandling(spec, writeConfig, table.getMetaClient.getTableConfig)
     // The rows are checked before the table, and both before anything is written.
@@ -1246,17 +1248,26 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
    */
   private def tagViaSimpleJoin(spark: org.apache.spark.sql.SparkSession,
                                prepared: Dataset[Row],
+                               incomingPartitionPaths: DataFrame,
                                table: HoodieTable[_, _, _, _],
                                writeConfig: HoodieWriteConfig,
                                globalIndex: Boolean,
                                withPositions: Boolean): Dataset[Row] = {
+    // A key is only matched within its partition unless the index is global, so only the
+    // partitions of the incoming rows are scanned then, as the record path's index does. A table
+    // without partitions has nothing to narrow down, and its input is not read for it.
+    val partitions: Seq[String] = if (globalIndex || !table.getMetaClient.getTableConfig.isTablePartitioned) {
+      table.getTableMetadata.getAllPartitionPaths.asScala.toSeq
+    } else {
+      incomingPartitionPaths.distinct().collect().map(_.getString(0)).toSeq
+    }
     // Asked partition by partition, so the view loads what it serves: a view behind the timeline
     // server drops the partitions it had loaded when another writer's commit makes it refresh.
     val fsView = table.getHoodieView
-    val latestBaseFiles: Seq[(String, HoodieBaseFile)] = table.getTableMetadata.getAllPartitionPaths.asScala.toSeq
+    val latestBaseFiles: Seq[(String, HoodieBaseFile)] = partitions
       .flatMap(partition => fsView.getLatestBaseFiles(partition).iterator().asScala.map(baseFile => (partition, baseFile)))
     if (latestBaseFiles.isEmpty) {
-      log.info("Tagging skipped: no latest base files in the table")
+      log.info("Tagging skipped: no latest base files in the partitions to tag against")
       val untagged = prepared.withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
       if (globalIndex) {
         untagged.withColumn(LOCATED_PARTITION_COL, lit(null).cast(StringType))
@@ -1646,8 +1657,11 @@ object HoodieDataFrameWriter {
     HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX,
     HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
 
-  /** The prepared rows, and the schema of the data columns they carry after the meta columns. */
-  private case class PreparedRows(rows: DataFrame, dataSchema: StructType)
+  /**
+   * The prepared rows, the schema of the data columns they carry after the meta columns, and the
+   * partition path of each input row, which reads only the columns the keys come from.
+   */
+  private case class PreparedRows(rows: DataFrame, dataSchema: StructType, partitionPaths: DataFrame)
 
   /**
    * How an insert handles duplicate record keys.

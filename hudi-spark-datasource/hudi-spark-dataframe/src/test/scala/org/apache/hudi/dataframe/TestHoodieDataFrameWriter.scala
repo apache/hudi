@@ -460,10 +460,15 @@ class TestHoodieDataFrameWriter {
         "hoodie.compact.inline.max.delta.commits" -> "1"))
     cases.foreach { case (name, opts) =>
       val path = tempDir.resolve(s"test_table_tagging_scan_$name").toString
-      writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p1", 1L, "b1"), ("t3", "p2", 1L, "c1")), "insert", path, opts)
+      writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p1", 1L, "b1"), ("t3", "p2", 1L, "c1"), ("t5", "p3", 1L, "e1")),
+        "insert", path, opts)
       writeHudi(Seq(("t1", "p1", 2L, "a2"), ("t3", "p2", 2L, "c2")), "upsert", path, opts)
       val (latest, all) = baseFileNames(path)
       Assertions.assertTrue(latest.nonEmpty && all.size > latest.size, s"$name: latest base files $latest of $all")
+      // The upsert below has no row in p3: a partition-local index has no key to look up there.
+      val untouched = Files.list(Paths.get(path, "p3")).iterator().asScala.map(_.getFileName.toString).toSet
+      val scanned = if (opts("hoodie.index.type") == "SIMPLE") latest -- untouched else latest
+      Assertions.assertTrue(latest.exists(untouched.contains), s"$name: latest base files $latest, files of p3 $untouched")
 
       val recorder = new TableFileScanRecorder(path)
       HiveCatalogMetrics.reset()
@@ -473,11 +478,11 @@ class TestHoodieDataFrameWriter {
       } finally {
         spark.experimental.extraStrategies = Nil
       }
-      Assertions.assertEquals((0L, Set((Set("_hoodie_record_key"), latest))),
+      Assertions.assertEquals((0L, Set((Set("_hoodie_record_key"), scanned))),
         (HiveCatalogMetrics.METRIC_FILES_DISCOVERED.getCount, recorder.scans.asScala.toSet),
         s"$name: files listed by Spark, and the data columns and files of the scans of the table's base files")
       Assertions.assertEquals(Map("t1" -> (2L, "a2", "t1"), "t2" -> (3L, "b3", "t2"), "t3" -> (2L, "c2", "t3"),
-        "t4" -> (3L, "d3", "t4")), readAsMap(path), name)
+        "t4" -> (3L, "d3", "t4"), "t5" -> (1L, "e1", "t5")), readAsMap(path), name)
     }
   }
 
