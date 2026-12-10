@@ -75,6 +75,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
@@ -274,12 +275,9 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     try {
       return validate();
     } catch (HoodieValidationException ve) {
+      // Only what decideVerdict chose to raise reaches here.
       LOG.error("Metadata table validation (v2) failed for table: {}", cfg.basePath, ve);
-      if (!cfg.ignoreFailed) {
-        throw ve;
-      }
-      throwables.add(ve);
-      return false;
+      throw ve;
     } catch (Exception e) {
       // Not collected into throwables: hasValidationFailure() must stay false so the job reports an
       // infrastructure error, not a correctness incident.
@@ -298,23 +296,41 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   /**
    * Concludes each switched-on dimension, then decides the run's verdict in {@link #decideVerdict}.
    * The record index dimension runs after the file-slice dimensions and takes its own pin; a
-   * file-slice failure pre-empts it in fail-fast mode only.
+   * file-slice failure that stops the run pre-empts it in fail-fast mode only.
    */
   private boolean validate() throws Exception {
-    FileDimensionsConclusion files = concludeFileDimensions();
+    FileDimensionsConclusion files = cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles
+        ? validateFileDimensions() : FileDimensionsConclusion.passed(true);
     boolean recordIndexRuns = cfg.validateRecordIndexLocations
-        && (!files.raised.isPresent() || parseValidationMode(cfg.validationMode) == ValidationMode.EXHAUSTIVE);
+        && (!stopsTheRun(files) || parseValidationMode(cfg.validationMode) == ValidationMode.EXHAUSTIVE);
     return decideVerdict(files, recordIndexRuns ? Option.of(concludeRecordIndexDimension()) : Option.empty());
   }
 
-  /** How the file-slice dimensions concluded: the verdict they returned, or the failure they raised. */
-  private static final class FileDimensionsConclusion {
+  /**
+   * How the file-slice dimensions concluded. Their failures are in raise order: the first is what a
+   * run without {@code --ignore-failed} raises, and with it every one is collected.
+   */
+  static final class FileDimensionsConclusion {
     private final boolean verdict;
-    private final Option<HoodieValidationException> raised;
+    private final List<HoodieValidationException> failures;
 
-    private FileDimensionsConclusion(boolean verdict, Option<HoodieValidationException> raised) {
+    private FileDimensionsConclusion(boolean verdict, List<HoodieValidationException> failures) {
       this.verdict = verdict;
-      this.raised = raised;
+      this.failures = failures;
+    }
+
+    static FileDimensionsConclusion passed(boolean verdict) {
+      return new FileDimensionsConclusion(verdict, Collections.emptyList());
+    }
+
+    static FileDimensionsConclusion failed(HoodieValidationException... failures) {
+      return new FileDimensionsConclusion(false, Arrays.asList(failures));
+    }
+
+    /** Dimension A's failure, if any, ahead of the no-verdict failure dimension B concluded with. */
+    static FileDimensionsConclusion failed(DuplicateBaseFileDimension.Result duplicates,
+                                           HoodieValidationException noVerdict) {
+      return duplicates.getFailure().isPresent() ? failed(duplicates.getFailure().get(), noVerdict) : failed(noVerdict);
     }
   }
 
@@ -329,21 +345,6 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     }
   }
 
-  /**
-   * Runs the file-slice dimensions unchanged and captures how they concluded; they raise only what
-   * {@link #validateFileDimensions} has always raised, after their reports are written.
-   */
-  private FileDimensionsConclusion concludeFileDimensions() throws Exception {
-    if (!(cfg.validateFsMdtDiff || cfg.validateDuplicateBaseFiles)) {
-      return new FileDimensionsConclusion(true, Option.empty());
-    }
-    try {
-      return new FileDimensionsConclusion(validateFileDimensions(), Option.empty());
-    } catch (HoodieValidationException e) {
-      return new FileDimensionsConclusion(false, Option.of(e));
-    }
-  }
-
   private RecordIndexConclusion concludeRecordIndexDimension() {
     try {
       return new RecordIndexConclusion(Option.of(doRecordIndexValidation(new HoodieSparkEngineContext(jsc))),
@@ -353,10 +354,15 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     }
   }
 
+  /** Whether the file-slice dimensions' conclusion ends the run with a raise. */
+  private boolean stopsTheRun(FileDimensionsConclusion files) {
+    return !files.failures.isEmpty() && !cfg.ignoreFailed;
+  }
+
   /**
-   * The one place the run's verdict is decided. A file-slice failure is raised first, so an operator
-   * reads it before the record index's; the record index's failure (findings, or an exhaustive run
-   * that reached no verdict) is collected, then raised unless {@code --ignore-failed}.
+   * The one place the run's verdict is decided and {@code --ignore-failed} applied. A file-slice
+   * failure is raised first, carrying the record index's failure or error as suppressed, so an
+   * operator reads it first; then a record index error, then its failure.
    */
   private boolean decideVerdict(FileDimensionsConclusion files, Option<RecordIndexConclusion> recordIndex)
       throws Exception {
@@ -365,10 +371,10 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     rli.ifPresent(this::publishRecordIndexResult);
     Option<HoodieValidationException> rliFailure = rli.isPresent() ? rli.get().getFailure() : Option.empty();
     rliFailure.ifPresent(throwables::add);
-    if (files.raised.isPresent()) {
-      rliError.ifPresent(files.raised.get()::addSuppressed);
-      throw files.raised.get();
-    }
+    List<Throwable> suppressed = new ArrayList<>();
+    rliFailure.ifPresent(suppressed::add);
+    rliError.ifPresent(suppressed::add);
+    boolean filesPassed = decideFileDimensions(files, suppressed);
     if (rliError.isPresent()) {
       throw rliError.get();
     }
@@ -378,7 +384,29 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
       }
       return false;
     }
-    return files.verdict;
+    return filesPassed;
+  }
+
+  /**
+   * The file-slice half of {@link #decideVerdict}: raises the first failure unless
+   * {@code --ignore-failed}, which instead collects every failure not yet collected.
+   */
+  private boolean decideFileDimensions(FileDimensionsConclusion files, List<Throwable> suppressed) {
+    if (files.failures.isEmpty()) {
+      return files.verdict;
+    }
+    if (!cfg.ignoreFailed) {
+      HoodieValidationException first = files.failures.get(0);
+      suppressed.forEach(first::addSuppressed);
+      throw first;
+    }
+    for (HoodieValidationException failure : files.failures) {
+      if (!throwables.contains(failure)) {
+        LOG.error("Metadata table validation (v2) failed for table: {}", cfg.basePath, failure);
+        throwables.add(failure);
+      }
+    }
+    return false;
   }
 
   /** Logs the record index outcome and attaches it to the run's handle, creating one if none was written. */
@@ -399,13 +427,13 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
    * fail-fast can abort on it before the expensive FS-MDT DAG. The FS-MDT switch is v2's own
    * {@code --validate-fs-mdt-diff} (default on), not v1's {@code --validate-latest-file-slices}.
    */
-  private boolean validateFileDimensions() throws Exception {
+  private FileDimensionsConclusion validateFileDimensions() throws Exception {
     HoodieSparkEngineContext engineContext = new HoodieSparkEngineContext(jsc);
     List<String> allPartitions = enumeratePartitions(engineContext);
     if (allPartitions.isEmpty()) {
       LOG.warn("Neither the metadata table nor storage lists any partition, skip current "
           + "validation for: {}", cfg.basePath);
-      return true;
+      return FileDimensionsConclusion.passed(true);
     }
 
     DuplicateBaseFileDimension.Result duplicates =
@@ -415,7 +443,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
       ValidationMode validationMode = parseValidationMode(cfg.validationMode);
       Inconclusive inconclusive = duplicates.getInconclusive().get();
       if (validationMode == ValidationMode.EXHAUSTIVE || !cfg.validateFsMdtDiff) {
-        return concludeInconclusiveRun(validationMode, inconclusive,
+        return inconclusiveRunConclusion(validationMode, inconclusive,
             DuplicateBaseFileDimension.Result.none(), allPartitions.size());
       }
       // Fail-fast still runs dimension B: its window is its own and guarded by the same probes, so
@@ -523,10 +551,10 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   /**
    * A run with {@code --validate-fs-mdt-diff=false}: dimension A alone. {@code fs_mdt_diff/} is
    * not written because nothing looked. As in {@link #doLatestFileSliceValidation},
-   * {@code --ignore-failed=false} throws only after every report is on storage.
+   * the failure is concluded only after every report is on storage.
    */
-  private boolean concludeDuplicateOnlyRun(DuplicateBaseFileDimension.Result duplicates,
-                                           int partitionsValidated) {
+  private FileDimensionsConclusion concludeDuplicateOnlyRun(DuplicateBaseFileDimension.Result duplicates,
+                                                            int partitionsValidated) {
     boolean finalResult = duplicates.getFailure().isEmpty();
     duplicates.getFailure().ifPresent(throwables::add);
     if (parseValidationMode(cfg.validationMode) == ValidationMode.EXHAUSTIVE) {
@@ -539,10 +567,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
       LOG.warn("Metadata table validation (v2) of duplicate base files failed for table {}",
           cfg.basePath);
     }
-    if (!finalResult && !cfg.ignoreFailed) {
-      throw firstValidationFailure();
-    }
-    return finalResult;
+    return finalResult ? FileDimensionsConclusion.passed(true) : FileDimensionsConclusion.failed(firstValidationFailure());
   }
 
   /**
@@ -554,7 +579,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
    * @param allPartitions every partition either side of the table reports
    * @param duplicates    what dimension A found, for the report and the run's combined verdict
    */
-  private boolean doLatestFileSliceValidation(HoodieSparkEngineContext engineContext,
+  private FileDimensionsConclusion doLatestFileSliceValidation(HoodieSparkEngineContext engineContext,
                                               List<String> allPartitions,
                                               DuplicateBaseFileDimension.Result duplicates)
       throws Exception {
@@ -589,7 +614,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
           timelineService);
       PinResult pin = pinMetadataSnapshot(snapshot);
       if (!pin.isPinned()) {
-        return concludeUnpinnedRun(validationMode, duplicates, allPartitions.size());
+        return unpinnedRunConclusion(validationMode, duplicates, allPartitions.size());
       }
       HoodieTimeline tPrev = pin.getTimeline();
       // Taken immediately: the window that must be free of archival is exactly [T_prev, T_aft].
@@ -604,7 +629,6 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
       // retry leaves an earlier read naming a server that no longer exists.
       FileSystemViewStorageConfig remoteViewConfig = writeConfig.getViewStorageConfig();
       HoodieTableMetaClient serializableMetaClient = metaClient;
-      boolean ignoreFailed = cfg.ignoreFailed;
 
       // Built once on the driver and serialized into the task closure, so tasks inherit the costly
       // init() timeline scans instead of repeating them per partition. It must use the same visible
@@ -639,7 +663,7 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
           diffContext, tPrev, prevIndex, this::readTimelineAtTheBarrier,
           archivalAtPrev);
       if (diff.isInconclusive()) {
-        return concludeInconclusiveRun(validationMode, diff.getInconclusive().get(),
+        return inconclusiveRunConclusion(validationMode, diff.getInconclusive().get(),
             duplicates, allPartitions.size());
       }
       ServiceActivityDelta dlt = diff.getServiceActivity();
@@ -681,12 +705,9 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
       } else {
         LOG.warn("Metadata table validation (v2) of latest file slices failed for table {}", cfg.basePath);
       }
-      // Exhaustive collects unconditionally, so --ignore-failed=false is honoured here, after every
-      // report is on storage. Fail-fast also raises here: the FS-MDT verdict is decided on the driver.
-      if (!finalResult && !cfg.ignoreFailed) {
-        throw firstValidationFailure();
-      }
-      return finalResult;
+      // Concluded after every report is on storage; decideVerdict raises it unless --ignore-failed.
+      return finalResult ? FileDimensionsConclusion.passed(true)
+          : FileDimensionsConclusion.failed(firstValidationFailure());
     } finally {
       // Neither release may throw: this finally is on a validation failure's exit path, and a
       // teardown exception would replace that verdict with an infrastructure error.
@@ -800,8 +821,8 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   }
 
   /**
-   * Concludes a run that could not pin its metadata snapshot. Only dimension B is skipped; dimension
-   * A's findings stand (see {@link #publishSkippedRunFindings}).
+   * Concludes a run that could not pin its metadata snapshot, as {@link #decideVerdict} would. Only
+   * dimension B is skipped; dimension A's findings stand (see {@link #publishSkippedRunFindings}).
    *
    * <p>Fail-fast logs {@link #PINNING_SKIPPED_MARKER} and returns success, since a continuously
    * written table would otherwise fail every run for being busy; alerting counts markers and
@@ -814,44 +835,37 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   boolean concludeUnpinnedRun(ValidationMode validationMode,
                               DuplicateBaseFileDimension.Result duplicates,
                               int partitionsValidated) {
+    return decideFileDimensions(unpinnedRunConclusion(validationMode, duplicates, partitionsValidated),
+        Collections.emptyList());
+  }
+
+  private FileDimensionsConclusion unpinnedRunConclusion(ValidationMode validationMode,
+                                                         DuplicateBaseFileDimension.Result duplicates,
+                                                         int partitionsValidated) {
     // Dimension A pins nothing, so its findings survive a failed pin; only B is reported skipped.
     publishSkippedRunFindings(validationMode, duplicates, partitionsValidated);
     duplicates.getFailure().ifPresent(throwables::add);
     if (validationMode == ValidationMode.EXHAUSTIVE) {
       BranchBeacon.hit(Branch.MTV_UNPINNED_EXHAUSTIVE_FAILED);
-      raiseDuplicateFailureUnlessIgnored(duplicates);
-      throw new HoodieValidationException(
+      // Dimension A's failure goes first, so an operator reads the finding rather than the skip.
+      return FileDimensionsConclusion.failed(duplicates, new HoodieValidationException(
           "Could not pin the metadata snapshot to a stable timeline for " + cfg.basePath + " in "
               + MAX_PIN_ATTEMPTS + " attempts; the FS-MDT comparison was not run and no findings "
-              + "were written for it");
+              + "were written for it"));
     }
     // The marker is the alerting contract; the beacon puts this outcome in the enumerated surface.
     BranchBeacon.hit(Branch.MTV_UNPINNED_FAIL_FAST_SKIPPED);
     LOG.warn(pinningSkippedMessage(cfg.basePath));
-    return duplicateVerdictOfSkippedRun(duplicates);
+    return duplicateConclusionOfSkippedRun(duplicates);
   }
 
   /**
-   * Dimension A's verdict on a fail-fast run that skipped dimension B. The skip itself passes, so
-   * the run fails only when dimension A did, and then exactly as a completed run would: raised
-   * unless {@code --ignore-failed}, returned as {@code false} otherwise.
+   * Dimension A's conclusion on a fail-fast run that skipped dimension B. The skip itself passes, so
+   * the run fails only when dimension A did, and then exactly as a completed run would.
    */
-  private boolean duplicateVerdictOfSkippedRun(DuplicateBaseFileDimension.Result duplicates) {
-    if (!duplicates.getFailure().isPresent()) {
-      return true;
-    }
-    raiseDuplicateFailureUnlessIgnored(duplicates);
-    return false;
-  }
-
-  /**
-   * Raises dimension A's failure ahead of a skip's own, so an operator reads the finding rather than
-   * the reason dimension B did not run.
-   */
-  private void raiseDuplicateFailureUnlessIgnored(DuplicateBaseFileDimension.Result duplicates) {
-    if (duplicates.getFailure().isPresent() && !cfg.ignoreFailed) {
-      throw duplicates.getFailure().get();
-    }
+  private static FileDimensionsConclusion duplicateConclusionOfSkippedRun(DuplicateBaseFileDimension.Result duplicates) {
+    return duplicates.getFailure().isPresent()
+        ? FileDimensionsConclusion.failed(duplicates.getFailure().get()) : FileDimensionsConclusion.passed(true);
   }
 
   /**
@@ -893,19 +907,24 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
   boolean concludeInconclusiveRun(ValidationMode validationMode, Inconclusive inconclusive,
                                   DuplicateBaseFileDimension.Result duplicates,
                                   int partitionsValidated) {
+    return decideFileDimensions(inconclusiveRunConclusion(validationMode, inconclusive, duplicates,
+        partitionsValidated), Collections.emptyList());
+  }
+
+  private FileDimensionsConclusion inconclusiveRunConclusion(ValidationMode validationMode, Inconclusive inconclusive,
+                                                             DuplicateBaseFileDimension.Result duplicates,
+                                                             int partitionsValidated) {
     // Dimension A's failure is already in throwables: the caller collects it before dimension B.
     publishSkippedRunFindings(validationMode, duplicates, partitionsValidated);
     InconclusiveCause cause = inconclusive.getCause();
     if (validationMode == ValidationMode.EXHAUSTIVE) {
       BranchBeacon.hit(cause.exhaustiveBeacon());
-      raiseDuplicateFailureUnlessIgnored(duplicates);
-      throw new HoodieValidationException(
-          cause.messagePrefix() + cfg.basePath + ": " + inconclusive.getReason()
-              + cause.messageTail());
+      return FileDimensionsConclusion.failed(duplicates, new HoodieValidationException(
+          cause.messagePrefix() + cfg.basePath + ": " + inconclusive.getReason() + cause.messageTail()));
     }
     BranchBeacon.hit(cause.failFastBeacon());
     LOG.warn(skippedMessage(cause, cfg.basePath, inconclusive.getReason()));
-    return duplicateVerdictOfSkippedRun(duplicates);
+    return duplicateConclusionOfSkippedRun(duplicates);
   }
 
   /**
