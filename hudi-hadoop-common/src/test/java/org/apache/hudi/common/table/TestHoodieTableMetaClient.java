@@ -339,6 +339,8 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     configs.put("hoodie.table.version", String.valueOf(version.versionCode()));
     configs.put("hoodie.table.recordkey.fields", "key");
     configs.put("hoodie.table.partition.fields", "partition");
+    configs.put("hoodie.datasource.write.partitionpath.timestamp.fractional.seconds",
+        String.valueOf(version.greaterThanOrEquals(HoodieTableVersion.TEN)));
     configs.put("hoodie.table.ordering.fields", "ts");
     configs.put("hoodie.table.keygenerator.type", "SIMPLE");
     configs.put("hoodie.meta.fields.mode", "ALL");
@@ -432,6 +434,8 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     props.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "timestamp");
     props.setProperty(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
         HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
+    String formatConfigKey = HoodieTableConfig.TABLE_FORMAT.key() + ".example.catalog";
+    props.setProperty(formatConfigKey, "value1");
 
     HoodieTableMetaClient metaClient1 = HoodieTableMetaClient.newTableBuilder()
         .fromProperties(props)
@@ -447,6 +451,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     assertEquals(metaClient1.getTableConfig().getTableType(), metaClient2.getTableConfig().getTableType());
     assertEquals(metaClient1.getTableConfig().getOrderingFields(), metaClient2.getTableConfig().getOrderingFields());
     assertEquals(HoodieTableConfig.TableStorageLayout.LSM_TREE, metaClient2.getTableConfig().getTableStorageLayout());
+    assertEquals("value1", metaClient2.getTableConfig().getProps().getProperty(formatConfigKey));
     // default table version should be current version
     assertEquals(HoodieTableVersion.current(), metaClient2.getTableConfig().getTableVersion());
   }

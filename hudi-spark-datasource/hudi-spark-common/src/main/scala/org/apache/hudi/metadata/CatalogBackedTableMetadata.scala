@@ -42,7 +42,10 @@ class CatalogBackedTableMetadata(engineContext: HoodieEngineContext,
                                  datasetBasePath: String) extends
   FileSystemBackedTableMetadata(engineContext, tableConfig, storage, datasetBasePath) with Logging {
 
-  private val sparkSession = engineContext.asInstanceOf[HoodieSparkEngineContext].getSqlContext.sparkSession
+  // The metadata is shipped to the executors by the file-system backed partition listing, so the
+  // Spark-only state has to stay out of the serialized form. `AbstractHoodieTableMetadata` does
+  // the same with its storage and engine context.
+  @transient private val sparkSession = engineContext.asInstanceOf[HoodieSparkEngineContext].getSqlContext.sparkSession
   private val catalogTableName = tableConfig.getTableName
   private lazy val catalogDatabaseName =
     if (StringUtils.isNullOrEmpty(tableConfig.getDatabaseName)) {
@@ -51,7 +54,7 @@ class CatalogBackedTableMetadata(engineContext: HoodieEngineContext,
       tableConfig.getDatabaseName
     }
   private lazy val tableIdentifier = TableIdentifier(catalogTableName, Some(catalogDatabaseName))
-  private lazy val catalogTable = sparkSession.sessionState.catalog.getTableMetadata(tableIdentifier)
+  @transient private lazy val catalogTable = sparkSession.sessionState.catalog.getTableMetadata(tableIdentifier)
 
   private def isPartitionedTable: Boolean = {
     catalogTable.partitionColumnNames.nonEmpty

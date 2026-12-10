@@ -21,7 +21,7 @@ package org.apache.hudi
 
 import org.apache.hudi.ColumnStatsIndexSupport.{composeColumnStatStructType, extractWrapperValueV1}
 import org.apache.hudi.ExpressionIndexSupport._
-import org.apache.hudi.HoodieCatalystUtils.{withPersistedData, withPersistedDataset}
+import org.apache.hudi.HoodieCatalystUtils.withPersistedData
 import org.apache.hudi.HoodieConversionUtils.{toJavaOption, toScalaOption}
 import org.apache.hudi.avro.model.{HoodieMetadataColumnStats, HoodieMetadataRecord}
 import org.apache.hudi.common.config.HoodieMetadataConfig
@@ -117,28 +117,13 @@ class ExpressionIndexSupport(spark: SparkSession,
           loadTransposed(Seq(use.definition.getIndexName, "partitions"), use.indexed.sourceColumn, use.statsType, readInMemory,
             expressionIndexRecords) {
             transposedPartitionStatsDF => {
-              try {
-                transposedPartitionStatsDF.persist(StorageLevel.MEMORY_AND_DISK_SER)
-                val allPartitions = transposedPartitionStatsDF.select(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME)
-                  .collect()
-                  .map(_.getString(0))
-                  .toSet
-                if (allPartitions.nonEmpty) {
-                  // NOTE: a leaf whose term the index holds no stats for compiles to TRUE, so it prunes no partition
-                  val source = ExpressionIndexSource(use.indexed)
-                  val indexFilter = use.conjuncts.map(translateIntoExpressionIndexFilterExpr(_, source)).reduce(And)
-                  Some(transposedPartitionStatsDF.where(sparkAdapter.createColumnFromExpression(indexFilter))
-                    .select(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME)
-                    .collect()
-                    .map(_.getString(0))
-                    .toSet)
-                } else {
-                  // Partition stats do not exist, skip the pruning
-                  Option.empty
-                }
-              } finally {
-                transposedPartitionStatsDF.unpersist()
-              }
+              // NOTE: a leaf whose term the index holds no stats for compiles to TRUE, so it prunes no partition
+              val source = ExpressionIndexSource(use.indexed)
+              val indexFilter = use.conjuncts.map(translateIntoExpressionIndexFilterExpr(_, source)).reduce(And)
+              val (allPartitions, matchingPartitions) = collectIndexedAndMatchingNames(transposedPartitionStatsDF,
+                sparkAdapter.createColumnFromExpression(indexFilter))
+              // Partition stats do not exist when no partition is indexed, skip the pruning
+              if (allPartitions.nonEmpty) Some(matchingPartitions) else Option.empty
             }
           }
         }.reduceOption(_ intersect _)
@@ -174,19 +159,16 @@ class ExpressionIndexSupport(spark: SparkSession,
             spark.createDataFrame(rdd, indexSchema)
           }
 
+          // NOTE: Each lookup runs a single action over the view, so only a cached view is persisted. A view read
+          //       in memory is a [[LocalRelation]] that Spark filters and projects on the driver; persisting it
+          //       would turn every action over it into a Spark job.
           if (allowCaching) {
             cachedExpressionIndexViews.put(cacheKey, df)
-            // NOTE: Instead of collecting the rows from the index and hold them in memory, we instead rely
-            //       on Spark as (potentially distributed) cache managing data lifecycle, while we simply keep
-            //       the referenced to persisted [[DataFrame]] instance
-            df.persist(StorageLevel.MEMORY_ONLY)
-
-            block(df)
-          } else {
-            withPersistedDataset(df) {
-              block(df)
+            if (!shouldReadInMemory) {
+              df.persist(StorageLevel.MEMORY_ONLY)
             }
           }
+          block(df)
         }
     }
   }
@@ -226,10 +208,10 @@ class ExpressionIndexSupport(spark: SparkSession,
    *
    * @param colStatsRecords [[HoodieData[HoodieMetadataColumnStats]]] bearing raw Column Stats Index records
    * @param queryColumns target columns to be included into the final table
+   * @param statsType type of the stored min / max values: the indexed expression's type, for ex INT for `hour(ts)`
    * @return reshaped table according to the format outlined above
    */
   private def transpose(colStatsRecords: HoodieData[HoodieMetadataColumnStats], queryColumns: Seq[String], statsType: DataType): (HoodieData[Row], StructType) = {
-    val tableSchemaFieldMap = tableSchema.fields.map(f => (f.name, f)).toMap
     // NOTE: We're sorting the columns to make sure final index schema matches layout
     //       of the transposed table
     val sortedTargetColumnsSet = TreeSet(queryColumns:_*)
@@ -263,12 +245,11 @@ class ExpressionIndexSupport(spark: SparkSession,
 
           checkState(minValueWrapper != null && maxValueWrapper != null, "Invalid Column Stats record: either both min/max have to be null, or both have to be non-null")
 
-          val colName = r.getColumnName
-          val colType = tableSchemaFieldMap(colName).dataType
-
+          // NOTE: A V1 value records only its physical type, for ex an INT for a DATE, so it is decoded with the type of
+          //       the expression the writer applied, not the source column's: INT for `hour(ts)` on a TIMESTAMP column
           val valueMetadata = getValueMetadata(r.getValueType)
-          val minValue = extractExpressionIndexValue(minValueWrapper, colType, valueMetadata, useJava8api)
-          val maxValue = extractExpressionIndexValue(maxValueWrapper, colType, valueMetadata, useJava8api)
+          val minValue = extractExpressionIndexValue(minValueWrapper, statsType, valueMetadata, useJava8api)
+          val maxValue = extractExpressionIndexValue(maxValueWrapper, statsType, valueMetadata, useJava8api)
 
           // Update min-/max-value structs w/ unwrapped values in-place
           r.setMinValue(minValue)

@@ -60,10 +60,11 @@ concurrency:
 env:
   # The retry/timeout knobs below are maven-resolver (aether.*) properties. Maven 3.9 resolves
   # artifacts through the native resolver HTTP transport, which ignores the older maven.wagon.* names.
+  # Each knob is passed twice: aether.connector.http.* (Maven 3.9), aether.transport.http.* (3.10+).
   # serviceUnavailable lists the HTTP codes retried instead of failing the build. 403 is deliberately
   # absent: Maven Central answers 403 when its CDN has blocked the runner's egress IP, and retrying
   # that is what escalates the block.
-  MVN_ARGS: -e -ntp -B -V -Dgpg.skip -Djacoco.skip -Pwarn-log -Dorg.slf4j.simpleLogger.log.org.apache.maven.plugins.shade=warn -Dorg.slf4j.simpleLogger.log.org.apache.maven.plugins.dependency=warn -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=3000 -Daether.connector.http.retryHandler.intervalMax=30000 -Daether.connector.http.retryHandler.serviceUnavailable=429,500,502,503,504 -Daether.connector.http.connectionMaxTtl=25 -Dorg.eclipse.jetty.LEVEL=WARN
+  MVN_ARGS: -e -ntp -B -V -Dgpg.skip -Djacoco.skip -Pwarn-log -Dorg.slf4j.simpleLogger.log.org.apache.maven.plugins.shade=warn -Dorg.slf4j.simpleLogger.log.org.apache.maven.plugins.dependency=warn -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=3000 -Daether.connector.http.retryHandler.intervalMax=30000 -Daether.connector.http.retryHandler.serviceUnavailable=429,500,502,503,504 -Daether.connector.http.connectionMaxTtl=25 -Daether.transport.http.retryHandler.count=5 -Daether.transport.http.retryHandler.interval=3000 -Daether.transport.http.retryHandler.intervalMax=30000 -Daether.transport.http.retryHandler.serviceUnavailable=429,500,502,503,504 -Daether.transport.http.connectionMaxTtl=25 -Dorg.eclipse.jetty.LEVEL=WARN
   SPARK_COMMON_MODULES: hudi-spark-datasource/hudi-spark,hudi-spark-datasource/hudi-spark-common
   JAVA_UT_FILTER1: -Dtest=!TestCOWDataSource,!TestMORDataSource,!TestHoodieFileSystemViews
   JAVA_UT_FILTER2: -Dtest=TestCOWDataSource,TestMORDataSource,TestHoodieFileSystemViews
@@ -72,9 +73,9 @@ env:
   SCALA_TEST_DML_FILTER: -DwildcardSuites=org.apache.spark.sql.hudi.dml
   SCALA_TEST_DML1_FILTER: -DwildcardSuites=org.apache.spark.sql.hudi.dml.others
   SCALA_TEST_DML2_FILTER: -DwildcardSuites=org.apache.spark.sql.hudi.dml.insert,org.apache.spark.sql.hudi.dml.schema
-  SCALA_TEST_OTHERS_FILTER: -DwildcardSuites=org.apache.hudi,org.apache.spark.hudi,org.apache.spark.sql.avro,org.apache.spark.sql.execution,org.apache.spark.sql.hive,org.apache.spark.sql.hudi.analysis,org.apache.spark.sql.hudi.blob,org.apache.spark.sql.hudi.catalog,org.apache.spark.sql.hudi.command,org.apache.spark.sql.hudi.common,org.apache.spark.sql.hudi.ddl,org.apache.spark.sql.hudi.procedure,org.apache.spark.sql.hudi.feature
+  SCALA_TEST_OTHERS_FILTER: -DwildcardSuites=org.apache.hudi,org.apache.spark.hudi,org.apache.spark.sql.avro,org.apache.spark.sql.execution,org.apache.spark.sql.hive,org.apache.spark.sql.hudi.analysis,org.apache.spark.sql.hudi.blob,org.apache.spark.sql.hudi.catalog,org.apache.spark.sql.hudi.command,org.apache.spark.sql.hudi.common,org.apache.spark.sql.hudi.ddl,org.apache.spark.sql.hudi.procedure,org.apache.spark.sql.hudi.feature,org.apache.spark.sql.hudi.streaming
   SCALA_TEST_OTHERS1_FILTER: -DwildcardSuites=org.apache.spark.sql.hudi.procedure,org.apache.spark.sql.hudi.ddl
-  SCALA_TEST_OTHERS2_FILTER: -DwildcardSuites=org.apache.hudi,org.apache.spark.hudi,org.apache.spark.sql.avro,org.apache.spark.sql.execution,org.apache.spark.sql.hive,org.apache.spark.sql.hudi.analysis,org.apache.spark.sql.hudi.blob,org.apache.spark.sql.hudi.catalog,org.apache.spark.sql.hudi.command,org.apache.spark.sql.hudi.common,org.apache.spark.sql.hudi.feature
+  SCALA_TEST_OTHERS2_FILTER: -DwildcardSuites=org.apache.hudi,org.apache.spark.hudi,org.apache.spark.sql.avro,org.apache.spark.sql.execution,org.apache.spark.sql.hive,org.apache.spark.sql.hudi.analysis,org.apache.spark.sql.hudi.blob,org.apache.spark.sql.hudi.catalog,org.apache.spark.sql.hudi.command,org.apache.spark.sql.hudi.common,org.apache.spark.sql.hudi.feature,org.apache.spark.sql.hudi.streaming
   FLINK_IT_FILTER1: -Dit.test=ITTestHoodieDataSource
   # An include is required next to the exclusion: a bare exclusion replaces failsafe's IT*
   # include pattern with every test class, which ran hudi-flink's unit tests a second time here.
@@ -104,6 +105,10 @@ env:
 # is skipped, and a job whose need was skipped is skipped too unless its condition calls a status
 # function, so the route starts with `!cancelled()`. A failed `changes` job leaves the output
 # empty, so the test jobs run.
+#
+# Maven cache: setup-java's `cache: maven` key is shared by every job, so the first to finish
+# writes it for all (#21105). Here each key names its one writer, a job whose build covers every
+# job restoring that key. The writer saves only after a green run. Hudi snapshots are not cached.
 jobs:
   # Decides on a merge-queue run whether the entry changes only docs and images, so that the test
   # jobs can skip; see DOCS_ONLY above. The excluded patterns are the negated patterns of the push
@@ -176,7 +181,15 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: &maven-cache-path |
+            ~/.m2/repository
+            !~/.m2/repository/org/apache/hudi/*/*-SNAPSHOT
+          key: maven-${{ runner.os }}-test-spark-client-and-hadoop-common-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-client-and-hadoop-common-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -234,6 +247,12 @@ jobs:
         with:
           flags: spark-client-hadoop-common
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Save Maven repository
+        if: steps.maven-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *maven-cache-path
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   test-utilities-streamer:
     if: *route
@@ -255,7 +274,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-common-and-other-modules-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-common-and-other-modules-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -303,7 +328,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-common-and-other-modules-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-common-and-other-modules-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Project
         id: build
         env:
@@ -410,7 +441,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-common-and-other-modules-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-common-and-other-modules-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ matrix.flinkProfile }}-
       - name: Build Docker image
         run: docker build -t hudi-ci .
       - name: Build Project
@@ -464,6 +501,12 @@ jobs:
         with:
           flags: common-and-other-modules
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Save Maven repository
+        if: steps.maven-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *maven-cache-path
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   # [CI-TRIM] to revisit for CI improvement
 #  test-spark-java-tests-part1:
@@ -828,7 +871,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -890,7 +939,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-ut-other-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-ut-other-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -923,6 +978,12 @@ jobs:
         with:
           flags: spark-java-tests
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Save Maven repository
+        if: steps.maven-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *maven-cache-path
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   test-spark-java17-ut-fat-and-ftc:
     if: *route
@@ -954,7 +1015,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1019,7 +1086,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1077,7 +1150,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1139,7 +1218,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1205,7 +1290,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1274,6 +1365,12 @@ jobs:
           name: spark-connect-layer3-logs
           path: ${{ runner.temp }}/sdp-logs
           if-no-files-found: ignore
+      - name: Save Maven repository
+        if: steps.maven-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *maven-cache-path
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
 
   # sharedSession + parallel: this shard holds only HoodieSparkSqlTestBase suites, which share one SparkContext and run two at a time
@@ -1307,7 +1404,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1373,7 +1476,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-spark-java17-scala-dml-2-${{ matrix.scalaProfile }}-${{ matrix.sparkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: ${{ matrix.scalaProfile }}
@@ -1515,7 +1624,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-flink-1-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-flink-1-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: 'scala-2.12'
@@ -1557,6 +1672,12 @@ jobs:
         with:
           flags: flink-integration-tests
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Save Maven repository
+        if: steps.maven-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *maven-cache-path
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   test-flink-2:
     if: *route
@@ -1577,7 +1698,13 @@ jobs:
           java-version: '11'
           distribution: 'temurin'
           architecture: x64
-          cache: maven
+      - name: Restore Maven repository
+        id: maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: *maven-cache-path
+          key: maven-${{ runner.os }}-test-flink-1-${{ matrix.flinkProfile }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-test-flink-1-${{ matrix.flinkProfile }}-
       - name: Build Project
         env:
           SCALA_PROFILE: 'scala-2.12'

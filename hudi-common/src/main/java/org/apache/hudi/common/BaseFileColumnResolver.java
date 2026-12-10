@@ -7,7 +7,7 @@
  * "License"); you may not use this file except in compliance
  * with the License.  You may obtain a copy of the License at
  *
- * http://www.apache.org/licenses/LICENSE-2.0
+ *      http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,18 +16,22 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.sink.utils;
+package org.apache.hudi.common;
 
-import org.apache.flink.table.data.RowData;
-import org.apache.flink.table.runtime.generated.RecordComparator;
+import java.io.Serializable;
 
 /**
- * An implementation of @{code RecordComparator} for {@code StableSortBuffer} in case sort is not needed,
- * and the returned iterator follows natural order as inserted.
+ * Resolves the values of a {@link FormatMetaColumn} for the records of one base file that a rewrite carries over, or
+ * that an update in the update-as-delete-insert write mode replaces.
  */
-public class NaturalOrderRecordComparator implements RecordComparator {
-  @Override
-  public int compare(RowData rowData, RowData rowData1) {
-    return 0;
-  }
+public interface BaseFileColumnResolver extends Serializable {
+
+  /**
+   * Returns the value of the column for the record at the given position of the base file.
+   *
+   * @param rowPosition position of the record in the base file, starting at 0.
+   * @param storedValue the value the base file stores for the record, null if the file has no such column or
+   *                    stores null.
+   */
+  Object valueAt(long rowPosition, Object storedValue);
 }

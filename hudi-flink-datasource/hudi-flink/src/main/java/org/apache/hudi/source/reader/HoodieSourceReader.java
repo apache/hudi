@@ -28,14 +28,20 @@ import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
+import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
+import org.apache.flink.core.io.InputStatus;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * The reader implementation of Hoodie Source.
@@ -44,6 +50,9 @@ import java.util.Map;
 public class HoodieSourceReader<T> extends
         SingleThreadMultiplexSourceReaderBase<HoodieRecordWithPosition<T>, T, HoodieSourceSplit, HoodieSourceSplit> {
   private final FlinkStreamReadMetrics readerMetrics;
+  // Set when the source emits commit boundary watermarks.
+  @Nullable
+  private final CommitBoundaryWatermarkEmitter<?> watermarkEmitter;
 
   public HoodieSourceReader(
           String tableName,
@@ -67,6 +76,8 @@ public class HoodieSourceReader<T> extends
             scanContext.getLimit() == RecordLimiter.NO_LIMIT ? Option.empty() : Option.of(new RecordLimiter(scanContext.getLimit()))),
         recordEmitter, scanContext.getConf(), context);
     this.readerMetrics = readerMetrics;
+    this.watermarkEmitter = recordEmitter instanceof CommitBoundaryWatermarkEmitter<?>
+        ? (CommitBoundaryWatermarkEmitter<?>) recordEmitter : null;
   }
 
   private static FlinkStreamReadMetrics createReaderMetrics(SourceReaderContext context, String tableName, HoodieScanContext scanContext) {
@@ -80,8 +91,26 @@ public class HoodieSourceReader<T> extends
     // We request a split only if we did not get splits during the checkpoint restore.
     // Otherwise, reader restarts will keep requesting more and more splits.
     if (getNumberOfCurrentlyAssignedSplits() == 0) {
-      requestSplit(Collections.emptyList());
+      requestSplit(Collections.emptyList(), Collections.emptyList());
     }
+  }
+
+  @Override
+  public void addSplits(List<HoodieSourceSplit> splits) {
+    if (watermarkEmitter != null) {
+      watermarkEmitter.observeInitialSplits(splits);
+    }
+    super.addSplits(splits);
+  }
+
+  @Override
+  public InputStatus pollNext(ReaderOutput<T> output) throws Exception {
+    if (watermarkEmitter != null) {
+      // Watermarks go to the reader-wide output: split outputs are combined with the minimum over
+      // every split assigned to this reader, read or not.
+      watermarkEmitter.setReaderOutput(output);
+    }
+    return super.pollNext(output);
   }
 
   @Override
@@ -89,7 +118,10 @@ public class HoodieSourceReader<T> extends
     // Called on the task thread after all records of the splits are emitted, unlike the split
     // reader, which finishes a split on the fetcher thread while its last batches are still queued.
     finishedSplitIds.keySet().forEach(readerMetrics::finishSplit);
-    requestSplit(new ArrayList<>(finishedSplitIds.keySet()));
+    Collection<String> finishedSplitKeys = finishedSplitIds.values().stream()
+        .map(HoodieSourceSplit::trackingKey)
+        .collect(Collectors.toList());
+    requestSplit(new ArrayList<>(finishedSplitIds.keySet()), finishedSplitKeys);
   }
 
   @Override
@@ -102,7 +134,7 @@ public class HoodieSourceReader<T> extends
     return hoodieSourceSplit;
   }
 
-  private void requestSplit(Collection<String> finishedSplitIds) {
-    context.sendSourceEventToCoordinator(new SplitRequestEvent(finishedSplitIds));
+  private void requestSplit(Collection<String> finishedSplitIds, Collection<String> finishedSplitKeys) {
+    context.sendSourceEventToCoordinator(new SplitRequestEvent(finishedSplitIds, finishedSplitKeys, null));
   }
 }

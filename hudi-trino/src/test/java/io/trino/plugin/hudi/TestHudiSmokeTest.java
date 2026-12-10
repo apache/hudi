@@ -15,6 +15,7 @@ package io.trino.plugin.hudi;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.io.Closer;
 import com.google.common.io.Resources;
 import io.trino.Session;
 import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
@@ -23,13 +24,17 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.local.LocalInputFile;
+import io.trino.metastore.Column;
+import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.HiveTimestampPrecision;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hudi.file.HudiBaseFile;
+import io.trino.plugin.hudi.storage.TrinoStorageConfiguration;
 import io.trino.plugin.hudi.testing.CompositeHudiTablesInitializer;
+import io.trino.plugin.hudi.testing.KeyBasedTestRecordMerger;
 import io.trino.plugin.hudi.testing.ResourceHudiTablesInitializer;
 import io.trino.plugin.hudi.testing.SchemaEvolutionHudiTablesInitializer;
 import io.trino.spi.SplitWeight;
@@ -45,6 +50,8 @@ import io.trino.testing.MaterializedResult;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorSession;
+import org.apache.hudi.common.config.RecordMergeMode;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.Option;
@@ -76,6 +83,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.metastore.HiveType.HIVE_LONG;
 import static io.trino.metastore.HiveType.HIVE_TIMESTAMP;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
 import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
@@ -107,6 +115,7 @@ import static io.trino.plugin.hudi.testing.ResourceHudiTablesInitializer.Testing
 import static io.trino.plugin.hudi.testing.ResourceHudiTablesInitializer.TestingTable.STOCK_TICKS_MOR;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.testing.MaterializedResult.materializeSourceDataStream;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestHudiSmokeTest
@@ -151,6 +160,68 @@ public class TestHudiSmokeTest
     }
 
     @Test
+    public void testInitializedTableWithoutCommits()
+            throws IOException
+    {
+        assertInitializedTableWithoutCommitsIsEmpty(HoodieTableType.COPY_ON_WRITE, false);
+        // Under a CUSTOM merge mode with a session merger, the merge-required columns are resolved from the
+        // table schema, which a table without commits does not have yet
+        assertInitializedTableWithoutCommitsIsEmpty(HoodieTableType.MERGE_ON_READ, true);
+    }
+
+    private void assertInitializedTableWithoutCommitsIsEmpty(HoodieTableType tableType, boolean customMerger)
+            throws IOException
+    {
+        String schemaName = getSession().getSchema().orElseThrow();
+        String tableName = "empty_without_commits_" + randomNameSuffix();
+        HiveMetastore metastore = metastore();
+        Location location = Location.of(metastore.getTable(schemaName, HUDI_NON_PART_COW.getTableName()).orElseThrow().getStorage().getLocation())
+                .parentDirectory()
+                .appendPath(tableName);
+        TrinoFileSystem fileSystem = fileSystem();
+
+        try (Closer closer = Closer.create()) {
+            closer.register(() -> fileSystem.deleteDirectory(location));
+            HoodieTableMetaClient.TableBuilder tableBuilder = HoodieTableMetaClient.newTableBuilder()
+                    .setTableName(tableName)
+                    .setTableType(tableType)
+                    .setRecordKeyFields("id");
+            if (customMerger) {
+                tableBuilder.setRecordMergeMode(RecordMergeMode.CUSTOM)
+                        .setRecordMergeStrategyId(KeyBasedTestRecordMerger.MERGE_STRATEGY_ID);
+            }
+            tableBuilder.initTable(new TrinoStorageConfiguration(fileSystem), location.toString());
+            ResourceHudiTablesInitializer.createTable(
+                    getQueryRunner(),
+                    schemaName,
+                    location,
+                    tableName,
+                    List.of(new Column("id", HIVE_LONG, Optional.empty(), Map.of())),
+                    List.of(),
+                    Map.of(),
+                    tableType == HoodieTableType.MERGE_ON_READ);
+            closer.register(() -> metastore.dropTable(schemaName, tableName, false));
+
+            for (boolean metadata : List.of(false, true)) {
+                for (boolean casing : List.of(false, true)) {
+                    SessionBuilder sessionBuilder = SessionBuilder.from(getSession())
+                            .withMdtEnabled(metadata)
+                            .withResolveColumnNameCasingEnabled(casing);
+                    if (customMerger) {
+                        sessionBuilder.withRecordMergerImpls(KeyBasedTestRecordMerger.class.getName());
+                    }
+                    Session session = sessionBuilder.build();
+                    assertThat(computeScalar(session, "SELECT count(*) FROM " + tableName)).isEqualTo(0L);
+                    assertThat(computeActual(session, "SELECT id FROM " + tableName).getRowCount()).isZero();
+                    // A predicate makes split generation build the index supports, which resolve the table schema
+                    // when the metadata table and column-name casing are both enabled
+                    assertThat(computeActual(session, "SELECT id FROM " + tableName + " WHERE id = 1").getRowCount()).isZero();
+                }
+            }
+        }
+    }
+
+    @Test
     public void testReadPartitionedTables()
     {
         assertQuery("SELECT symbol, max(ts) FROM " + STOCK_TICKS_COW + " GROUP BY symbol HAVING symbol = 'GOOG'",
@@ -180,9 +251,7 @@ public class TestHudiSmokeTest
         String schemaName = session.getSchema().orElseThrow();
         String tableName = STOCK_TICKS_MOR.getTableName();
         String query = "SELECT count(*) FROM " + tableName;
-        String basePath = hudiConnector().getInjector()
-                .getInstance(HiveMetastoreFactory.class)
-                .createMetastore(Optional.empty())
+        String basePath = metastore()
                 .getTable(schemaName, tableName).orElseThrow()
                 .getStorage().getLocation();
 
@@ -374,6 +443,25 @@ public class TestHudiSmokeTest
         ZonedDateTime fileModifiedTime = (ZonedDateTime) computeScalar("SELECT \"$file_modified_time\" FROM " + HUDI_COW_PT_TBL + " WHERE id = 1");
         assertThat(fileModifiedTime.toInstant().toEpochMilli())
                 .isEqualTo(toInputFile(path).lastModified().toEpochMilli());
+    }
+
+    @Test
+    public void testHiddenColumnPredicatesWithCaseResolution()
+    {
+        Session session = SessionBuilder.from(getSession())
+                .withMdtEnabled(true)
+                .withResolveColumnNameCasingEnabled(true)
+                .withTableStatisticsEnabled(false)
+                .build();
+        String query = "SELECT count(*) FROM " + HUDI_NON_PART_COW;
+
+        assertThat(computeScalar(session, query)).isEqualTo(2L);
+        assertThat(computeScalar(session, query + " WHERE \"$path\" = 'not-a-file'")).isEqualTo(0L);
+        assertThat(computeScalar(session, query + " WHERE id = 1 AND \"$path\" = 'not-a-file'")).isEqualTo(0L);
+        assertThat(computeScalar(session, query + " WHERE \"$file_size\" > 0")).isEqualTo(2L);
+        assertThat(computeScalar(session, query + " WHERE \"$file_modified_time\" IS NOT NULL")).isEqualTo(2L);
+        // $partition only exists on partitioned tables
+        assertThat(computeScalar(session, "SELECT count(*) FROM " + HUDI_COW_PT_TBL + " WHERE \"$partition\" = 'dt=2021-12-09/hh=10'")).isEqualTo(1L);
     }
 
     @Test
@@ -752,12 +840,17 @@ public class TestHudiSmokeTest
                 .withPartitionStatsIndexEnabled(false)
                 .build();
         MaterializedResult totalRes = getQueryRunner().execute(session, "SELECT * FROM " + table);
-        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE country='SG' AND name='a1'");
+        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE country='SG' AND id = 1");
         int totalSplits = totalRes.getStatementStats().get().getTotalSplits();
         int prunedSplits = prunedRes.getStatementStats().get().getTotalSplits();
         assertThat(prunedSplits).isLessThan(totalSplits);
         // With colstats file skipping, only 1 split should be returned
         assertThat(prunedSplits).isEqualTo(1);
+
+        // The stats of string columns are not trusted below table version 10, so both file groups of the partition are read
+        MaterializedResult stringRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE country='SG' AND name='a1'");
+        assertThat(stringRes.getStatementStats().get().getTotalSplits()).isEqualTo(2);
+        assertThat(stringRes.getRowCount()).isEqualTo(1);
     }
 
     @Test
@@ -771,8 +864,8 @@ public class TestHudiSmokeTest
                 .withSecondaryIndexEnabled(false)
                 .withPartitionStatsIndexEnabled(false)
                 .build();
-        MaterializedResult roTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + " where name = 'Alice'");
-        MaterializedResult rtTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + "_rt where name = 'Cathy'");
+        MaterializedResult roTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + " where age = 30");
+        MaterializedResult rtTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + "_rt where age = 34");
 
         // verify ro table returns results from base file
         int roTableSplits = roTableRes.getStatementStats().get().getTotalSplits();
@@ -804,7 +897,7 @@ public class TestHudiSmokeTest
                 .withPartitionStatsIndexEnabled(false)
                 .withResolveColumnNameCasingEnabled(true)
                 .build();
-        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM  " + table + " WHERE name='Alice'");
+        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM  " + table + " WHERE age=30");
         MaterializedResult totalRes = getQueryRunner().execute(session, "SELECT * FROM " + table);
         int totalSplits = totalRes.getStatementStats().get().getTotalSplits();
         int totalRows = totalRes.getRowCount();
@@ -815,6 +908,11 @@ public class TestHudiSmokeTest
         assertThat(prunedSplits).isEqualTo(1);
         assertThat(totalRows).isEqualTo(2);
         assertThat(prunedRows).isEqualTo(1);
+
+        // A hidden-column conjunct must not cost the physical predicate its index pruning
+        MaterializedResult hiddenRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE age=30 AND \"$file_size\" > 0");
+        assertThat(hiddenRes.getStatementStats().get().getTotalSplits()).isEqualTo(1);
+        assertThat(hiddenRes.getRowCount()).isEqualTo(1);
     }
 
     @Test
@@ -934,12 +1032,14 @@ public class TestHudiSmokeTest
         MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM " + table
                 // Add a constraint that is in colstats
                 + " WHERE ts < 1001 " +
-                // Add a constraint that is in colstats
+                // Add a constraint that is in colstats and only holds in the SG partition
+                "AND id < 2 " +
+                // Add a constraint on a column whose stats are not trusted below table version 10
                 "AND price < 200.00 " +
                 // Add a constraint on a column that is not in colstats
                 "AND _hoodie_file_name = 'abc' " +
                 // Add a simple null check constraint
-                "AND id is not null");
+                "AND name is not null");
         int prunedSplits = prunedRes.getStatementStats().get().getTotalSplits();
 
         // Partition stats index is only available for table versions >= 8
@@ -1498,6 +1598,13 @@ public class TestHudiSmokeTest
         return hudiConnector().getInjector()
                 .getInstance(TrinoFileSystemFactory.class)
                 .create(ConnectorIdentity.ofUser("test"));
+    }
+
+    private HiveMetastore metastore()
+    {
+        return hudiConnector().getInjector()
+                .getInstance(HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
     }
 
     private HudiConnector hudiConnector()
