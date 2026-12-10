@@ -75,6 +75,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -914,6 +915,83 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     assertTrue(validator.getThrowables().isEmpty(), String.valueOf(validator.getThrowables()));
     assertFalse(validator.hasValidationFailure());
     assertFalse(run.logged("Metadata table validation (v2) failed"));
+  }
+
+  /** --ignore-failed collects an exhaustive no-verdict, and the record index error still fails the run. */
+  @Test
+  void ignoredNoVerdictDoesNotHideARecordIndexError() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    int[] pins = {0};
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc,
+        rliConfig(ValidationMode.EXHAUSTIVE, true), new Properties()) {
+      @Override
+      protected PinResult pinMetadataSnapshot(SnapshotAttempt attempt) throws IOException {
+        if (pins[0]++ == 0) {
+          return super.pinMetadataSnapshot(neverStable(attempt));
+        }
+        throw new IOException("simulated record index pin failure");
+      }
+    };
+    RliRun run = run(validator);
+    assertEquals(2, pins[0]);
+    assertTrue(run.thrown instanceof HoodieException && !(run.thrown instanceof HoodieValidationException),
+        String.valueOf(run.thrown));
+    assertEquals("simulated record index pin failure", run.thrown.getCause().getMessage());
+    assertNull(run.result);
+    assertEquals(1, validator.getThrowables().size(), String.valueOf(validator.getThrowables()));
+    assertTrue(validator.getThrowables().get(0).getMessage().contains("Could not pin the metadata snapshot"),
+        String.valueOf(validator.getThrowables()));
+  }
+
+  /** A raised file-slice failure carries the record index failure, so the operator reads both. */
+  @Test
+  void raisedFileSliceFailureCarriesTheRecordIndexFailure() throws Exception {
+    plantDuplicateKeyAndDuplicateBaseFile();
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.EXHAUSTIVE, true);
+    config.ignoreFailed = false;
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc, config, new Properties());
+    RliRun run = run(validator);
+    run.assertOutcome(Outcome.FAIL);
+    assertTrue(run.thrown instanceof HoodieValidationException, String.valueOf(run.thrown));
+    assertTrue(run.thrown.getMessage().contains("duplicate base files (v2)"), run.thrown.getMessage());
+    assertEquals(1, run.thrown.getSuppressed().length, Arrays.toString(run.thrown.getSuppressed()));
+    assertSame(run.result.getFailure().get(), run.thrown.getSuppressed()[0]);
+    assertTrue(run.thrown.getSuppressed()[0].getMessage().contains("DUPLICATE_KEY="),
+        run.thrown.getSuppressed()[0].getMessage());
+  }
+
+  /** --ignore-failed returns false, collects every failure and still publishes the record index result. */
+  @ParameterizedTest
+  @MethodSource("modes")
+  void ignoredFileSliceAndRecordIndexFailuresAreBothCollected(ValidationMode mode) throws Exception {
+    plantDuplicateKeyAndDuplicateBaseFile();
+    HoodieMetadataTableValidator.Config config = rliConfig(mode, true);
+    config.ignoreFailed = true;
+    HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc, config, new Properties());
+    RliRun run = run(validator);
+    assertNull(run.thrown);
+    assertFalse(run.passed);
+    run.assertOutcome(Outcome.FAIL);
+    List<Throwable> collected = validator.getThrowables();
+    // One per dimension: the planted copy fails the duplicate check, the FS-MDT comparison and the record index.
+    assertEquals(3, collected.size(), String.valueOf(collected));
+    assertTrue(collected.get(0).getMessage().startsWith("Validation of duplicate base files (v2) failed"),
+        String.valueOf(collected));
+    assertTrue(collected.get(1).getMessage().startsWith("Validation of latest file slices (v2) failed"),
+        String.valueOf(collected));
+    assertSame(run.result.getFailure().get(), collected.get(2));
+  }
+
+  static Stream<ValidationMode> modes() {
+    return Stream.of(ValidationMode.FAIL_FAST, ValidationMode.EXHAUSTIVE);
+  }
+
+  /** A COW table with a duplicate base file in one slice whose copy also duplicates its record keys. */
+  private void plantDuplicateKeyAndDuplicateBaseFile() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    List<HoodieBaseFile> sameGroup = twoLatestBaseFilesInOnePartition();
+    duplicateOf(sameGroup.get(0).getStoragePath());
+    copyFile(sameGroup.get(0).getStoragePath(), sameGroup.get(1).getStoragePath());
   }
 
   @Test
