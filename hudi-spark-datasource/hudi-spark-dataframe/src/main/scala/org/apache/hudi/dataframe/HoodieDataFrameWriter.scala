@@ -244,7 +244,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val metaClient = spec.metaClient
     val input = executable(df)
     val keys = HoodieKeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
-      !metaClient.getTableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient))
+      !metaClient.getTableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient),
+      avroRecordsWithoutThisPath(spec, writeConfig))
     val partitions = input.select(keys.getField(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD))
       .distinct().collect().map(_.getString(0)).toSeq
     writeCount.incrementAndGet()
@@ -745,7 +746,9 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
 
   /**
    * Whether the key generator is given rows as Avro records. The built-in key generators answer
-   * the same for rows and for Avro records, so they read rows. A key generator of the user's can
+   * the same for rows and for Avro records, so they read rows, apart from the keys and errors of
+   * null and empty key fields, for which a write of Avro records gives a refused row to them as an
+   * Avro record. A key generator of the user's can
    * differ between the two, so it reads what the write's records are without this path, Avro by
    * default. A key field the input does not have also goes through the Avro side, which raises
    * the errors a write of Avro records raises for it.
@@ -846,7 +849,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
         col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(HoodieKeyGeneratorExpression.PARTITION_PATH_FIELD))
     } else {
       HoodieKeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
-        !tableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient))
+        !tableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient),
+        avroRecordsWithoutThisPath(spec, writeConfig))
     }
     val location = if (spec.locationFromMetaColumns) {
       val fileIdFromName = udf((fileName: String) => FSUtils.getFileId(fileName))

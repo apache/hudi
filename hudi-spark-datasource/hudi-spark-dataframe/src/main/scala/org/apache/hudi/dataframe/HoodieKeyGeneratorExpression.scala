@@ -19,7 +19,8 @@ package org.apache.hudi.dataframe
 
 import org.apache.hudi.{AvroConversionUtils, HoodieSchemaConversionUtils, SparkAdapterSupport}
 import org.apache.hudi.common.config.TypedProperties
-import org.apache.hudi.keygen.{KeyGenUtils, SparkKeyGeneratorInterface}
+import org.apache.hudi.exception.HoodieKeyException
+import org.apache.hudi.keygen.{KeyGenerator, KeyGenUtils, SparkKeyGeneratorInterface}
 import org.apache.hudi.keygen.constant.{KeyGeneratorOptions, KeyGeneratorType}
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
 
@@ -45,13 +46,17 @@ import org.apache.spark.unsafe.types.UTF8String
  * @param autoGenerateRecordKeys whether the table has no record key fields.
  * @param avroKeys whether the key generator is given the row as an Avro record, as it is on a
  *                 write of Avro records: a key generator may answer differently for the two.
+ * @param avroKeysOfRefusedRows whether a row the key generator refuses a key for, as it does for
+ *                              some null and empty key fields, is given to it as an Avro record,
+ *                              which on a write of Avro records makes the key or raises the error.
  */
 case class HoodieKeyGeneratorExpression(children: Seq[Expression],
                                         inputSchema: StructType,
                                         keyGenProps: TypedProperties,
                                         instantTime: String,
                                         autoGenerateRecordKeys: Boolean,
-                                        avroKeys: Boolean)
+                                        avroKeys: Boolean,
+                                        avroKeysOfRefusedRows: Boolean)
   extends Expression with Nondeterministic with CodegenFallback {
 
   @transient private var generateKeys: InternalRow => InternalRow = _
@@ -66,20 +71,34 @@ case class HoodieKeyGeneratorExpression(children: Seq[Expression],
       props.setProperty(KeyGenUtils.RECORD_KEY_GEN_PARTITION_ID_CONFIG, String.valueOf(partitionIndex))
       props.setProperty(KeyGenUtils.RECORD_KEY_GEN_INSTANT_TIME_CONFIG, instantTime)
     }
-    generateKeys = HoodieSparkKeyGeneratorFactory.createKeyGenerator(props) match {
+    val keyGenerator = HoodieSparkKeyGeneratorFactory.createKeyGenerator(props)
+    generateKeys = keyGenerator match {
       case rowKeyGenerator: SparkKeyGeneratorInterface if !avroKeys =>
-        row => InternalRow(
+        val rowKeys: InternalRow => InternalRow = row => InternalRow(
           rowKeyGenerator.getRecordKey(row, inputSchema),
           rowKeyGenerator.getPartitionPath(row, inputSchema))
-      case avroKeyGenerator =>
-        // The row is converted for a key generator that reads Avro records.
-        val avroSchema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(
-          inputSchema, HoodieKeyGeneratorExpression.AVRO_RECORD_NAME, HoodieKeyGeneratorExpression.AVRO_RECORD_NAMESPACE)
-        val toAvro = AvroConversionUtils.createInternalRowToAvroConverter(inputSchema, avroSchema, nullable = false)
-        row => {
-          val key = avroKeyGenerator.getKey(toAvro(row))
-          InternalRow(UTF8String.fromString(key.getRecordKey), UTF8String.fromString(key.getPartitionPath))
+        if (avroKeysOfRefusedRows) {
+          val keysOfAvroRecord = avroKeysOf(keyGenerator)
+          row => try {
+            rowKeys(row)
+          } catch {
+            case _: HoodieKeyException => keysOfAvroRecord(row)
+          }
+        } else {
+          rowKeys
         }
+      case _ => avroKeysOf(keyGenerator)
+    }
+  }
+
+  /** The keys of a row converted to an Avro record, for a key generator that reads Avro records. */
+  private def avroKeysOf(keyGenerator: KeyGenerator): InternalRow => InternalRow = {
+    val avroSchema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(
+      inputSchema, HoodieKeyGeneratorExpression.AVRO_RECORD_NAME, HoodieKeyGeneratorExpression.AVRO_RECORD_NAMESPACE)
+    val toAvro = AvroConversionUtils.createInternalRowToAvroConverter(inputSchema, avroSchema, nullable = false)
+    row => {
+      val key = keyGenerator.getKey(toAvro(row))
+      InternalRow(UTF8String.fromString(key.getRecordKey), UTF8String.fromString(key.getPartitionPath))
     }
   }
 
@@ -129,13 +148,15 @@ object HoodieKeyGeneratorExpression extends SparkAdapterSupport {
              keyGenProps: TypedProperties,
              instantTime: String,
              autoGenerateRecordKeys: Boolean,
-             avroKeys: Boolean): Column = {
+             avroKeys: Boolean,
+             avroKeysOfRefusedRows: Boolean): Column = {
     val fields = (if (avroKeys) None else configuredInputs(input.schema, keyGenProps))
       .getOrElse(input.schema.fields.toSeq)
     val children = fields.map(field =>
       sparkAdapter.getExpressionFromColumn(input.col("`" + field.name.replace("`", "``") + "`")))
     sparkAdapter.createColumnFromExpression(
-      HoodieKeyGeneratorExpression(children, StructType(fields), keyGenProps, instantTime, autoGenerateRecordKeys, avroKeys))
+      HoodieKeyGeneratorExpression(children, StructType(fields), keyGenProps, instantTime, autoGenerateRecordKeys, avroKeys,
+        avroKeysOfRefusedRows))
   }
 
   /** The type of the key generator `props` configure, or of the one a SqlKeyGenerator wraps. */

@@ -1925,6 +1925,39 @@ class TestHoodieDataFrameWriter {
       ("insert, mor", None, reason(morPath, WriteOperationType.INSERT, mergeIntoInserts - HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS.key)))
     cases.foreach { case (name, expected, actual) => Assertions.assertEquals(expected, actual, name) }
   }
+
+  @Test
+  def testNullAndEmptyKeyFieldsGetTheKeysAndErrorsOfTheOtherWritePath(): Unit = {
+    val nullableSchema = StructType(schema.map(_.copy(nullable = true)))
+    val nonPartitioned = Map(
+      DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "")
+    def write(name: String, enabled: String, opts: Map[String, String], rows: Seq[Row]): String = {
+      val path = tempDir.resolve(s"test_table_null_keys_${name}_$enabled").toString
+      writeFrame(spark.createDataFrame(rows.asJava, nullableSchema), path,
+        writeOptions("insert", opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+      path
+    }
+    // A key field of a composite key that is null or empty takes a placeholder.
+    val keys = Seq("true", "false").map { enabled =>
+      val path = write("composite", enabled, nonPartitioned + (DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key,partition"),
+        Seq(Row("a", null, 1L, "v1"), Row("b", "", 1L, "v2")))
+      spark.read.format("hudi").load(path).select("_hoodie_record_key").collect().map(_.getString(0)).sorted.toSeq
+    }
+    Assertions.assertEquals(Seq("key:a,partition:__null__", "key:b,partition:__empty__"), keys.head)
+    Assertions.assertEquals(keys(1), keys.head)
+
+    // A single key field that is null fails the write with the error of the Avro key generator.
+    Seq("nonpartitioned" -> nonPartitioned, "simple" -> Map.empty[String, String]).foreach { case (name, opts) =>
+      val messages = Seq("true", "false").map { enabled =>
+        val failure = Assertions.assertThrows(classOf[Exception], () =>
+          write(s"single_$name", enabled, opts, Seq(Row(null, "p1", 1L, "v1"))))
+        Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toSeq.last.getMessage
+      }
+      Assertions.assertEquals("recordKey value: \"null\" for field: \"key\" cannot be null or empty.", messages.head, name)
+      Assertions.assertEquals(messages(1), messages.head, name)
+    }
+  }
 }
 
 /** A key generator of the user's that appends column `e1`, which no key generator option names, to the record key. */
