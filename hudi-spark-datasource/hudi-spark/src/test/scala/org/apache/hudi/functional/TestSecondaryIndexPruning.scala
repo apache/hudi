@@ -2057,10 +2057,10 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
   @ParameterizedTest
   @CsvSource(Array("COPY_ON_WRITE,false", "MERGE_ON_READ,false", "COPY_ON_WRITE,true", "MERGE_ON_READ,true"))
   def testExpressionIndexCreatedDuringConcurrentWrite(tableType: HoodieTableType, duringDataWrite: Boolean): Unit = {
-    val hudiOpts = commonOpts ++ concurrentStreamingWriteOpts ++ Map(
-      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name,
-      HoodieMetadataConfig.EXPRESSION_INDEX_ENABLE_PROP.key -> "true")
+    val hudiOpts = commonOpts ++ concurrentStreamingWriteOpts + (DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name)
+    // only writer A enables the expression index, so B adds the stats of its files through the check under the commit lock
     writeConcurrentlyWithIndexCreation(hudiOpts, duringDataWrite, Map(
+      HoodieMetadataConfig.EXPRESSION_INDEX_ENABLE_PROP.key -> "true",
       HoodieMetadataConfig.EXPRESSION_INDEX_NAME.key -> "idx_upper_not_record_key_col",
       HoodieMetadataConfig.EXPRESSION_INDEX_COLUMN.key -> "not_record_key_col",
       HoodieMetadataConfig.EXPRESSION_INDEX_TYPE.key -> HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS,

@@ -326,7 +326,6 @@ public class TestMetadataUtilRLIandSIRecordGeneration extends HoodieClientTestBa
     cleanupClients();
     Properties props = new Properties();
     props.put(HoodieTableConfig.ORDERING_FIELDS.key(), "timestamp");
-    props.put(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
     initMetaClient(HoodieTableType.MERGE_ON_READ, props);
     cleanupTimelineService();
     initTimelineService();
