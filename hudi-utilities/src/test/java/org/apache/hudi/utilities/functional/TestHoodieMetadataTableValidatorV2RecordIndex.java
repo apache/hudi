@@ -963,7 +963,10 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     assertFalse(run.logged("Metadata table validation (v2) failed"));
   }
 
-  /** --ignore-failed collects an exhaustive no-verdict, and the record index error still fails the run. */
+  /**
+   * --ignore-failed collects an exhaustive no-verdict, and the record index error still fails the run:
+   * the collected failure is raised, carrying the error.
+   */
   @Test
   void ignoredNoVerdictDoesNotHideARecordIndexError() throws Exception {
     createTable(HoodieTableType.COPY_ON_WRITE, false);
@@ -980,13 +983,45 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     };
     RliRun run = run(validator);
     assertEquals(2, pins[0]);
-    assertTrue(run.thrown instanceof HoodieException && !(run.thrown instanceof HoodieValidationException),
-        String.valueOf(run.thrown));
-    assertEquals("simulated record index pin failure", run.thrown.getCause().getMessage());
     assertNull(run.result);
     assertEquals(1, validator.getThrowables().size(), String.valueOf(validator.getThrowables()));
-    assertTrue(validator.getThrowables().get(0).getMessage().contains("Could not pin the metadata snapshot"),
-        String.valueOf(validator.getThrowables()));
+    assertSame(validator.getThrowables().get(0), run.thrown);
+    assertTrue(run.thrown.getMessage().contains("Could not pin the metadata snapshot"), run.thrown.getMessage());
+    assertEquals(1, run.thrown.getSuppressed().length, Arrays.toString(run.thrown.getSuppressed()));
+    assertEquals("simulated record index pin failure", run.thrown.getSuppressed()[0].getMessage());
+  }
+
+  /**
+   * --ignore-failed with real findings and a record index error that looks like infrastructure: the
+   * findings are raised and kept, and the run never claims the table was found consistent. Run through
+   * the v1 entry point, which must keep v2's collected findings when v2 throws.
+   */
+  @Test
+  void ignoredFindingsAreRaisedAheadOfARecordIndexError() throws Exception {
+    plantDuplicateKeyAndDuplicateBaseFile();
+    HoodieMetadataTableValidator.Config config = rliConfig(ValidationMode.FAIL_FAST, true);
+    config.ignoreFailed = true;
+    HoodieMetadataTableValidator validator = new HoodieMetadataTableValidator(jsc, config);
+    validator.setV2PhaseObserver(afterPin(tPrev -> {
+      throw new HoodieException("Job aborted due to stage failure: ExecutorLostFailure (executor 2 exited)");
+    }));
+    List<String> logged = new ArrayList<>();
+    Throwable[] raised = {null};
+    runCapturingValidatorLogs(() -> {
+      try {
+        validator.run();
+      } catch (Throwable t) {
+        raised[0] = t;
+      }
+    }, logged);
+    assertTrue(raised[0] instanceof HoodieValidationException, String.valueOf(raised[0]));
+    assertTrue(raised[0].getMessage().startsWith("Validation of duplicate base files (v2) failed"),
+        raised[0].getMessage());
+    assertEquals(1, raised[0].getSuppressed().length, Arrays.toString(raised[0].getSuppressed()));
+    assertTrue(raised[0].getSuppressed()[0].getCause().getMessage().contains("ExecutorLostFailure"),
+        String.valueOf(raised[0].getSuppressed()[0]));
+    assertTrue(validator.hasValidationFailure(), "the v1 entry point must keep the findings v2 collected");
+    assertFalse(logged.stream().anyMatch(l -> l.contains("MDT_VALIDATOR_INFRA_FAILURE")), String.valueOf(logged));
   }
 
   /** A raised file-slice failure carries the record index failure, so the operator reads both. */

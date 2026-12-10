@@ -723,9 +723,12 @@ public class HoodieMetadataTableValidator implements Serializable {
       if (v2PhaseObserver.isPresent()) {
         v2.setPhaseObserver(v2PhaseObserver.get());
       }
-      boolean result = v2.run();
-      throwables.addAll(v2.getThrowables());
-      return result;
+      try {
+        return v2.run();
+      } finally {
+        // Also when v2 throws: what it collected before raising is part of this run's outcome.
+        throwables.addAll(v2.getThrowables());
+      }
     }
     if (!metaClientOpt.isPresent()) {
       log.warn("Data table is not available to read for now, skip current validation for: {}", cfg.basePath);

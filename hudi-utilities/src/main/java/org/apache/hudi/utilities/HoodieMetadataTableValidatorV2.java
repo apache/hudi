@@ -279,6 +279,13 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
       LOG.error("Metadata table validation (v2) failed for table: {}", cfg.basePath, ve);
       throw ve;
     } catch (Exception e) {
+      Option<HoodieValidationException> collected = firstCollectedFinding();
+      if (collected.isPresent()) {
+        // A finding already stands, so the run fails as a validation failure that carries the error.
+        collected.get().addSuppressed(e);
+        LOG.error("Metadata table validation (v2) failed for table: {}", cfg.basePath, collected.get());
+        throw collected.get();
+      }
       // Not collected into throwables: hasValidationFailure() must stay false so the job reports an
       // infrastructure error, not a correctness incident.
       Option<String> infraReason = matchInfraFailure(e);
@@ -370,6 +377,12 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     }
   }
 
+  /** The first validation finding this run collected, if any. */
+  private Option<HoodieValidationException> firstCollectedFinding() {
+    return Option.fromJavaOptional(throwables.stream().filter(t -> t instanceof HoodieValidationException)
+        .map(t -> (HoodieValidationException) t).findFirst());
+  }
+
   /** Whether the file-slice dimensions' conclusion ends the run with a raise. */
   private boolean stopsTheRun(FileDimensionsConclusion files) {
     return !files.failures.isEmpty() && !cfg.ignoreFailed;
@@ -393,10 +406,17 @@ public class HoodieMetadataTableValidatorV2 implements Serializable {
     boolean filesPassed = decideFileDimensions(files, suppressed);
     if (rliError.isPresent()) {
       // The dimension reports findings in its result, so whatever it threw is an error, even a validation exception.
-      throw rliError.get() instanceof HoodieValidationException
+      Exception error = rliError.get() instanceof HoodieValidationException
           ? new HoodieException("Record index validation (v2) of " + cfg.basePath + " threw instead of concluding",
               rliError.get())
           : rliError.get();
+      // A finding --ignore-failed collected is raised ahead of the error, so neither is lost.
+      Option<HoodieValidationException> collected = firstCollectedFinding();
+      if (collected.isPresent()) {
+        collected.get().addSuppressed(error);
+        throw collected.get();
+      }
+      throw error;
     }
     if (rliFailure.isPresent()) {
       if (!cfg.ignoreFailed) {
