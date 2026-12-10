@@ -1974,7 +1974,7 @@ class TestHoodieDataFrameWriter {
       val path = tempDir.resolve(s"test_table_streamed_meta_$enabled").toString
       val input = SparkAdapterSupport.sparkAdapter.createMemoryStream[(String, String, String, String, Long, String)](i, spark)
       input.addData(rows)
-      val expectedWrites = HoodieDataFrameWriter.writeCount.get() + (if (enabled.toBoolean) 1 else 0)
+      val expectedWrites = HoodieDataFrameWriter.writeCount(path) + (if (enabled.toBoolean) 1 else 0)
       val query = input.toDS().toDF("_hoodie_record_key", "_hoodie_partition_path", "key", "partition", "ts", "value")
         .writeStream.format("hudi")
         .options(writeOptions("upsert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
@@ -1985,7 +1985,7 @@ class TestHoodieDataFrameWriter {
       } finally {
         query.stop()
       }
-      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(), "the write did not take the expected write path")
+      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path), "the write did not take the expected write path")
       val written = spark.read.format("hudi").load(path)
       Assertions.assertEquals(written.schema.fieldNames.distinct.toSeq, written.schema.fieldNames.toSeq)
       written.select("_hoodie_record_key", "_hoodie_partition_path", "key", "ts", "value").collect()
