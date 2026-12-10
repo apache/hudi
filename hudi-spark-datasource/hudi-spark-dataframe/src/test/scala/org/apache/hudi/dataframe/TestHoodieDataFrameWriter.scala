@@ -23,6 +23,7 @@ import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieInsertException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.storage.StoragePath
@@ -1033,7 +1034,7 @@ class TestHoodieDataFrameWriter {
 
   @Test
   def testUpdateOfAFileGroupUnderPendingClusteringFailsTheWrite(): Unit = {
-    Seq("true", "false").foreach { enabled =>
+    val failures = Seq("true", "false").map { enabled =>
       val path = tempDir.resolve(s"test_table_pending_clustering_$enabled").toString
       val options = Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
       writeHudi(Seq(("h1", "p1", 1L, "a1"), ("h2", "p1", 1L, "a2")), "upsert", path, options)
@@ -1061,13 +1062,19 @@ class TestHoodieDataFrameWriter {
       Assertions.assertTrue(chain.exists(t => t.isInstanceOf[org.apache.hudi.exception.HoodieUpsertException]
         && t.getCause.isInstanceOf[org.apache.hudi.exception.HoodieClusteringUpdateException]),
         s"path enabled = $enabled, unexpected failure: ${chain.map(_.getClass.getSimpleName)}")
+      val deleteFailure = Assertions.assertThrows(classOf[Exception], () =>
+        makeDf(Seq(("h2", "p1", 2L, "a2"))).write.format("hudi")
+          .options(writeOptions("delete", options)).mode(SaveMode.Append).save(path))
 
       // A strategy that leaves the overlap to conflict resolution lets the update through, and the plan stays pending.
       writeHudi(Seq(("h1", "p1", 2L, "a2")), "upsert", path, options + (
         "hoodie.clustering.updates.strategy" -> "org.apache.hudi.client.clustering.update.strategy.SparkAllowUpdateStrategy"))
       Assertions.assertEquals(1, HoodieTableMetaClient.reload(metaClient).getActiveTimeline.filterPendingClusteringTimeline().countInstants(),
         s"path enabled = $enabled")
+      Seq(failure, deleteFailure).map(f => (f.getClass, f.getMessage.replaceAll("\\d{17}", "<instant>")))
     }
+    // The upsert and the delete fail as the write client's own upsert and delete do.
+    Assertions.assertEquals(failures(1), failures.head)
   }
 
   @Test
@@ -1207,29 +1214,106 @@ class TestHoodieDataFrameWriter {
       Map(DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.DROP_INSERT_DUP_POLICY),
       Seq(
         "insert" -> Seq(("n1", "p1", 1L, "a1"), ("n2", "p1", 1L, "a2")),
-        "insert" -> Seq(("n1", "p1", 2L, "dropped"), ("n3", "p1", 2L, "b3"))))
-    Assertions.assertEquals(Seq(("n1", "p1", 1L, "a1"), ("n2", "p1", 1L, "a2"), ("n3", "p1", 2L, "b3")), rows)
+        // The rows of a key that repeats in the batch are all inserted.
+        "insert" -> Seq(("n1", "p1", 2L, "dropped"), ("n3", "p1", 2L, "b3"), ("n4", "p1", 2L, "c4"), ("n4", "p1", 3L, "d4"))))
+    Assertions.assertEquals(Seq(("n1", "p1", 1L, "a1"), ("n2", "p1", 1L, "a2"), ("n3", "p1", 2L, "b3"),
+      ("n4", "p1", 2L, "c4"), ("n4", "p1", 3L, "d4")), rows)
   }
 
   @Test
   def testInsertFailsOnKeysTheTableAlreadyHas(): Unit = {
-    Seq("true", "false").foreach { enabled =>
-      val path = tempDir.resolve(s"test_table_insert_fail_dups_$enabled").toString
-      val opts = Map(
-        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
-        DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.FAIL_INSERT_DUP_POLICY)
-      writeHudi(Seq(("f1", "p1", 1L, "a1")), "insert", path, opts)
-      val failure = Assertions.assertThrows(classOf[Exception], () =>
-        makeDf(Seq(("f1", "p1", 2L, "dup"), ("f2", "p1", 2L, "b2"))).write.format("hudi")
-          .options(writeOptions("insert", opts)).mode(SaveMode.Append).save(path))
-      var cause: Throwable = failure
-      while (cause != null && !cause.isInstanceOf[org.apache.hudi.exception.HoodieDuplicateKeyException]) {
-        cause = cause.getCause
+    assertInsertFailsOnBothPaths("test_table_insert_fail_dups", failPolicy,
+      Seq(("f1", "p1", 1L, "a1")), Seq(("f1", "p1", 2L, "dup"), ("f2", "p1", 2L, "b2")), "f1", DuplicateExistingKey)
+  }
+
+  @Test
+  def testInsertWithTheFailPolicyFailsOnKeysRepeatedInTheBatch(): Unit = {
+    val setup = Seq(("b0", "p1", 1L, "s0"))
+    // A non-global index keys a record by its record key and partition path.
+    val simple = failPolicy + ("hoodie.index.type" -> "SIMPLE")
+    assertInsertFailsOnBothPaths("test_table_fail_batch_dups_simple", simple, setup,
+      Seq(("b1", "p1", 1L, "a1"), ("b2", "p2", 1L, "a2"), ("b1", "p1", 2L, "a3")), "b1", DuplicateIncomingKey)
+    val acrossPartitions = writeOnBothPaths("test_table_fail_batch_dups_simple_across", simple,
+      Seq("insert" -> Seq(("b1", "p1", 1L, "a1"), ("b1", "p2", 1L, "a2"))))
+    Assertions.assertEquals(Seq(("b1", "p1", 1L, "a1"), ("b1", "p2", 1L, "a2")), acrossPartitions)
+    // A global index keys it by its record key alone.
+    assertInsertFailsOnBothPaths("test_table_fail_batch_dups_global", failPolicy + ("hoodie.index.type" -> "GLOBAL_SIMPLE"), setup,
+      Seq(("b1", "p1", 1L, "a1"), ("b1", "p2", 1L, "a2")), "b1", DuplicateIncomingKey)
+  }
+
+  @Test
+  def testInsertIntoATableOfANonNativeFormatFailsOnDuplicateKeysByDefault(): Unit = {
+    val nonNative = Map("hoodie.table.format" -> NativeBackedTestTableFormat.NAME)
+    assertInsertFailsOnBothPaths("test_table_non_native_batch_dups", nonNative, Seq(("d1", "p1", 1L, "a1")),
+      Seq(("d2", "p1", 2L, "b1"), ("d3", "p1", 2L, "c1"), ("d2", "p1", 3L, "b2")), "d2", DuplicateIncomingKey)
+    // Without a built record level index the table is not looked up.
+    val existing = writeOnBothPaths("test_table_non_native_existing_key", nonNative,
+      Seq("insert" -> Seq(("d1", "p1", 1L, "a1")), "insert" -> Seq(("d1", "p1", 2L, "a2"))))
+    Assertions.assertEquals(Seq(("d1", "p1", 1L, "a1"), ("d1", "p1", 2L, "a2")), existing)
+    // With a built one it is.
+    assertInsertFailsOnBothPaths("test_table_non_native_record_index", nonNative ++ Map(
+      "hoodie.metadata.record.index.enable" -> "true", "hoodie.index.type" -> "RECORD_INDEX"),
+      Seq(("d1", "p1", 1L, "a1")), Seq(("d4", "p1", 2L, "e1"), ("d1", "p1", 2L, "a2")), "d1", DuplicateExistingKey)
+    // A native table and an explicit policy keep the rows of a key that repeats in the batch.
+    Seq("native" -> Map.empty[String, String],
+      "none_policy" -> (nonNative + (DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.NONE_INSERT_DUP_POLICY)),
+      "drop_policy" -> (nonNative + (DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.DROP_INSERT_DUP_POLICY)))
+      .foreach { case (name, opts) =>
+        val kept = writeOnBothPaths(s"test_table_batch_dups_kept_$name", opts,
+          Seq("insert" -> Seq(("d1", "p1", 1L, "a1"), ("d1", "p1", 2L, "a2"))))
+        Assertions.assertEquals(Seq(("d1", "p1", 1L, "a1"), ("d1", "p1", 2L, "a2")), kept, name)
       }
-      Assertions.assertNotNull(cause, s"expected a duplicate key failure, got $failure")
-      Assertions.assertTrue(failure.isInstanceOf[org.apache.hudi.exception.HoodieUpsertException], failure.toString)
-      Assertions.assertEquals(1L, spark.read.format("hudi").load(path).count())
+  }
+
+  @Test
+  def testCombiningBeforeTheInsertLiftsTheCheckOfTheBatch(): Unit = {
+    val combine = Map("hoodie.combine.before.insert" -> "true")
+    Seq("fail_policy" -> failPolicy, "non_native" -> Map("hoodie.table.format" -> NativeBackedTestTableFormat.NAME))
+      .foreach { case (name, opts) =>
+        val rows = writeOnBothPaths(s"test_table_combined_batch_dups_$name", opts ++ combine,
+          Seq("insert" -> Seq(("c1", "p1", 1L, "a1"), ("c1", "p1", 2L, "a2"), ("c2", "p1", 1L, "b1"))))
+        Assertions.assertEquals(Seq(("c1", "p1", 2L, "a2"), ("c2", "p1", 1L, "b1")), rows, name)
+      }
+    // The table is still looked up.
+    assertInsertFailsOnBothPaths("test_table_combined_existing_key", failPolicy ++ combine, Seq(("c2", "p1", 1L, "b1")),
+      Seq(("c3", "p1", 1L, "c1"), ("c3", "p1", 2L, "c2"), ("c2", "p1", 2L, "b2")), "c2", DuplicateExistingKey)
+  }
+
+  private val failPolicy = Map(DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.FAIL_INSERT_DUP_POLICY)
+
+  private val DuplicateExistingKey = "The table already has a record with this key."
+
+  private val DuplicateIncomingKey = "More than one inserted record has this key."
+
+  /**
+   * Inserts `setup` and then `rows` on both write paths, and asserts that the second insert fails the same way on
+   * both, with an insert failure caused by a duplicate key failure on `duplicateKey`, and that the table keeps `setup`.
+   */
+  private def assertInsertFailsOnBothPaths(name: String,
+                                           opts: Map[String, String],
+                                           setup: Seq[(String, String, Long, String)],
+                                           rows: Seq[(String, String, Long, String)],
+                                           duplicateKey: String,
+                                           detail: String): Unit = {
+    val failures = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"${name}_$enabled").toString
+      val pathOpts = opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(setup, "insert", path, pathOpts)
+      val expectedWrites = HoodieDataFrameWriter.writeCount.get() + (if (enabled.toBoolean) 1 else 0)
+      val failure = Assertions.assertThrows(classOf[Exception], () =>
+        makeDf(rows).write.format("hudi").options(writeOptions("insert", pathOpts)).mode(SaveMode.Append).save(path))
+      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount.get(), "the write did not take the expected write path")
+      val root = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toSeq.last
+      Assertions.assertTrue(root.isInstanceOf[HoodieDuplicateKeyException], s"path enabled = $enabled, unexpected failure: $failure")
+      Assertions.assertTrue(root.getMessage.startsWith(s"Duplicate key found for insert statement, key is: $duplicateKey. $detail"),
+        root.getMessage)
+      Assertions.assertEquals(setup.sorted, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq)
+      failure
     }
+    def shape(failure: Throwable): (Class[_], String) = (failure.getClass, failure.getMessage.replaceAll("\\d{17}", "<instant>"))
+    Assertions.assertTrue(failures.head.isInstanceOf[HoodieInsertException], failures.head.toString)
+    Assertions.assertEquals(shape(failures(1)), shape(failures.head))
   }
 
   @Test

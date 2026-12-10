@@ -85,10 +85,10 @@ public class DataSourceUtils {
 
   private static final String UPSERT_HINT = "or write with the upsert operation (hoodie.spark.sql.insert.into.operation=upsert "
       + "for a Spark SQL INSERT INTO)";
-  private static final String DUPLICATE_EXISTING_KEY_DETAIL = "The table already has a record with this key. "
+  public static final String DUPLICATE_EXISTING_KEY_DETAIL = "The table already has a record with this key. "
       + "Set hoodie.datasource.insert.dup.policy to drop to skip such records or to none to keep the duplicates, " + UPSERT_HINT
       + " to update them.";
-  private static final String DUPLICATE_INCOMING_KEY_DETAIL = "More than one inserted record has this key. "
+  public static final String DUPLICATE_INCOMING_KEY_DETAIL = "More than one inserted record has this key. "
       + "Set hoodie.combine.before.insert to true to combine them or hoodie.datasource.insert.dup.policy to none to keep "
       + "the duplicates, " + UPSERT_HINT + ".";
 

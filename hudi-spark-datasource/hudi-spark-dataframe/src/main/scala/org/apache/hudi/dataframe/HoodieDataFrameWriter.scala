@@ -17,7 +17,7 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSchemaConversionUtils, HoodieSparkUtils, SparkAdapterSupport}
+import org.apache.hudi.{DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieDataFrameWritePath, HoodieSchemaConversionUtils, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, SparkAdapterSupport}
 import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient, WriteStatus}
 import org.apache.hudi.client.clustering.update.strategy.{SparkAllowUpdateStrategy, SparkRejectUpdateStrategy}
 import org.apache.hudi.client.utils.SparkValidatorUtils
@@ -37,7 +37,7 @@ import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieDataUtils, H
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.config.{HoodieInternalConfig, HoodieWriteConfig}
 import org.apache.hudi.data.HoodieJavaRDD
-import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplicateKeyException, HoodieUpsertException}
+import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplicateKeyException, HoodieInsertException, HoodieUpsertException}
 import org.apache.hudi.index.{HoodieIndex, PartitionedRecordIndexFileGroupLookupFunction, SparkHoodieIndexFactory}
 import org.apache.hudi.io.HoodieKeyLocationFetchHandle
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
@@ -106,7 +106,11 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       // Rejecting comes before any rollback of the clustering, so only allowing combines with one.
       (() => writeConfig.getClusteringUpdatesStrategyClass != classOf[SparkRejectUpdateStrategy[_]].getName
         && (writeConfig.isRollbackPendingClustering || !allowsUpdatesOfPendingClustering(writeConfig)),
-        "clustering update strategies other than rejecting the update or leaving it to conflict resolution"))
+        "clustering update strategies other than rejecting the update or leaving it to conflict resolution"),
+      // The rows of a MERGE INTO that no insert clause accepts are only known to its payload in the write handles.
+      (() => writeConfig.isSparkSqlMergeIntoFailingOnDuplicateInserts ||
+        (spec.locationFromMetaColumns && insertDuplicateHandling(spec, writeConfig, tableConfig) != NoDuplicateHandling),
+        "duplicate key checks of the rows a MERGE INTO inserts"))
     if (spec.operation == WriteOperationType.DELETE_PARTITION) {
       // Only the partition paths of the rows are derived, whatever the table is.
       None
@@ -183,11 +187,30 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       try {
         writeRows(spec, client, instantTime, df)
       } catch {
-        case e: HoodieUpsertException => throw e
         // What fails before the write statuses are handed over fails the way the write client's
         // own write does.
-        case e: Throwable => throw new HoodieUpsertException(s"Failed to upsert for commit time $instantTime", e)
+        case e: Throwable => throw writeFailure(spec, instantTime, e)
       }
+    }
+  }
+
+  /**
+   * The exception the write client's own write of the operation raises for `e`: a prepped upsert
+   * or delete raises `e` as it is, a delete raises a delete failure, and the other writes an upsert
+   * failure. The schema check and the duplicate key check of an insert run before that write, and
+   * their insert failures are raised as they are.
+   */
+  private def writeFailure(spec: DataFrameWriteSpec, instantTime: String, e: Throwable): Throwable = {
+    val operation = spec.operation
+    val inserts = operation == WriteOperationType.INSERT || operation == WriteOperationType.INSERT_OVERWRITE ||
+      operation == WriteOperationType.INSERT_OVERWRITE_TABLE
+    val deletes = operation == WriteOperationType.DELETE
+    e match {
+      case _ if spec.keysFromMetaColumns && (operation == WriteOperationType.UPSERT || deletes) => e
+      case _: HoodieUpsertException => e
+      case _: HoodieInsertException if inserts => e
+      case _ if deletes => new HoodieUpsertException(s"Failed to delete for commit time $instantTime", e)
+      case _ => new HoodieUpsertException(s"Failed to upsert for commit time $instantTime", e)
     }
   }
 
@@ -260,7 +283,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       spec.locationFromMetaColumns
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val tagged = tagRecords(spark, prepared.rows, spec, writeConfig, table, engineContext)
+    val tagged = tagRecords(spark, prepared.rows, spec, writeConfig, table, engineContext, instantTime)
 
     // Stage 4: routing on a bucket column; updates pin to their file group, inserts hash
     // across small-file padding slots and new-file buckets planned from table metadata and the
@@ -561,14 +584,57 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     }
   }
 
-  /** What an insert does with keys the table already has: nothing, drop them, or fail. */
-  private def insertDuplicatePolicy(spec: DataFrameWriteSpec): String = {
-    val params = spec.parameters
-    if (params.getOrElse(DataSourceWriteOptions.INSERT_DROP_DUPS.key, "false").toBoolean) {
-      DataSourceWriteOptions.DROP_INSERT_DUP_POLICY
+  /**
+   * What an insert does with record keys that repeat among its rows or that the table already has, decided as
+   * HoodieSparkSqlWriter decides it for the record write: the fail policy checks the rows and the table, the drop
+   * policy drops the rows of keys the table has, and an insert into a table of a non-native format with a record
+   * key and no policy checks the rows, and the table only through a built record level index. Combining the
+   * rows before the insert lifts the check of the rows.
+   */
+  private def insertDuplicateHandling(spec: DataFrameWriteSpec,
+                                      writeConfig: HoodieWriteConfig,
+                                      tableConfig: HoodieTableConfig): InsertDuplicateHandling = {
+    val hoodieConfig = HoodieWriterUtils.convertMapToHoodieConfig(spec.parameters)
+    val failsOnIncoming = !writeConfig.shouldCombineBeforeInsert()
+    if (spec.operation != WriteOperationType.INSERT) {
+      NoDuplicateHandling
+    } else if (HoodieSparkSqlWriterInternal.shouldFailWhenDuplicatesFound(hoodieConfig)) {
+      InsertDuplicateHandling(failsOnIncoming, looksUpTable = true, failsOnExisting = true)
+    } else if (HoodieSparkSqlWriterInternal.isDeduplicationRequired(hoodieConfig)) {
+      InsertDuplicateHandling(failsOnIncoming = false, looksUpTable = true, failsOnExisting = false)
+    } else if (HoodieSparkSqlWriterInternal.failsOnDuplicatesByDefault(hoodieConfig, spec.metaClient)) {
+      val recordIndexBuilt = StringUtils.isNullOrEmpty(writeConfig.getIndexClass) &&
+        RECORD_INDEX_TYPES.contains(writeConfig.getIndexType) &&
+        tableConfig.isMetadataPartitionAvailable(MetadataPartitionType.RECORD_INDEX)
+      InsertDuplicateHandling(failsOnIncoming, looksUpTable = recordIndexBuilt, failsOnExisting = true)
     } else {
-      params.getOrElse(DataSourceWriteOptions.INSERT_DUP_POLICY.key, DataSourceWriteOptions.NONE_INSERT_DUP_POLICY)
-        .toLowerCase(java.util.Locale.ROOT)
+      NoDuplicateHandling
+    }
+  }
+
+  /**
+   * Fails on a record key that more than one row has, keyed as the index of the write keys a record: by record key
+   * for a global index, and by record key and partition path otherwise.
+   */
+  private def failOnIncomingDuplicates(rows: Dataset[Row], writeConfig: HoodieWriteConfig): Unit = {
+    val keys = col(HoodieRecord.RECORD_KEY_METADATA_FIELD) +: (if (SparkHoodieIndexFactory.isGlobalIndex(writeConfig)) {
+      Seq.empty
+    } else {
+      Seq(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
+    })
+    rows.groupBy(keys: _*).count()
+      .filter(col("count") > 1)
+      .select(HoodieRecord.RECORD_KEY_METADATA_FIELD)
+      .head(1)
+      .foreach(row => throw new HoodieDuplicateKeyException(row.getString(0), DataSourceUtils.DUPLICATE_INCOMING_KEY_DETAIL))
+  }
+
+  /** Raises a failure of the duplicate key check of an insert as HoodieSparkSqlWriter raises it. */
+  private def checkingDuplicates(instantTime: String)(check: => Unit): Unit = {
+    try {
+      check
+    } catch {
+      case e: Exception => throw new HoodieInsertException(s"Failed to insert for commit time $instantTime", e)
     }
   }
 
@@ -831,7 +897,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
                          spec: DataFrameWriteSpec,
                          writeConfig: HoodieWriteConfig,
                          table: HoodieTable[_, _, _, _],
-                         engineContext: HoodieEngineContext): Dataset[Row] = {
+                         engineContext: HoodieEngineContext,
+                         instantTime: String): Dataset[Row] = {
     val operation = spec.operation
     val indexType = writeConfig.getIndexType
     val recordIndexConfigured = indexType == HoodieIndex.IndexType.RECORD_INDEX ||
@@ -859,24 +926,30 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       // with the semantics of the index: across the table for a global one.
       tagViaSimpleJoin(spark, prepared, table, writeConfig, globalIndex, withPositions)
     }
-    val duplicatePolicy = insertDuplicatePolicy(spec)
+    val duplicates = insertDuplicateHandling(spec, writeConfig, table.getMetaClient.getTableConfig)
+    // The rows are checked before the table, and both before anything is written.
+    if (duplicates.failsOnIncoming) {
+      checkingDuplicates(instantTime)(failOnIncomingDuplicates(prepared, writeConfig))
+    }
 
     withLocationDetail(if (spec.locationFromMetaColumns) {
       resolveTagged(prepared, globalIndex = false, updatePartitionPath = false, deleteMarker,
         deletesByOperation = operation == WriteOperationType.DELETE)
-    } else if (operation == WriteOperationType.INSERT && duplicatePolicy != DataSourceWriteOptions.NONE_INSERT_DUP_POLICY) {
+    } else if (duplicates.looksUpTable) {
       val candidates = located.filter(!deleteMarker)
-      if (duplicatePolicy == DataSourceWriteOptions.FAIL_INSERT_DUP_POLICY) {
-        // A key the table already has fails the insert, before anything is written. The check is
-        // not deterministic to the optimizer, which would otherwise move it across the join.
+      if (duplicates.failsOnExisting) {
+        // A key the table already has fails the insert. The check is not deterministic to the
+        // optimizer, which would otherwise move it across the join.
         val failOnDuplicate = udf((recordKey: String) => {
           if (recordKey != null) {
-            throw new HoodieDuplicateKeyException(recordKey)
+            throw new HoodieDuplicateKeyException(recordKey, DataSourceUtils.DUPLICATE_EXISTING_KEY_DETAIL)
           }
           true
         }).asNondeterministic()
-        candidates.filter(failOnDuplicate(when(col(TAGGED_FILE_ID_COL).isNotNull, col(HoodieRecord.RECORD_KEY_METADATA_FIELD))))
-          .foreach(_ => ())
+        checkingDuplicates(instantTime) {
+          candidates.filter(failOnDuplicate(when(col(TAGGED_FILE_ID_COL).isNotNull, col(HoodieRecord.RECORD_KEY_METADATA_FIELD))))
+            .foreach(_ => ())
+        }
       }
       // Keys the table already has are dropped from the insert.
       val kept = candidates.filter(col(TAGGED_FILE_ID_COL).isNull)
@@ -1526,8 +1599,24 @@ object HoodieDataFrameWriter {
     WriteOperationType.INSERT_OVERWRITE,
     WriteOperationType.INSERT_OVERWRITE_TABLE)
 
+  private val RECORD_INDEX_TYPES: Set[HoodieIndex.IndexType] = Set(
+    HoodieIndex.IndexType.RECORD_INDEX,
+    HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX,
+    HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
+
   /** The prepared rows, and the schema of the data columns they carry after the meta columns. */
   private case class PreparedRows(rows: DataFrame, dataSchema: StructType)
+
+  /**
+   * How an insert handles duplicate record keys.
+   *
+   * @param failsOnIncoming whether a record key that more than one row has fails the insert.
+   * @param looksUpTable whether the record keys are looked up in the table.
+   * @param failsOnExisting whether a key the lookup finds fails the insert; otherwise its row is dropped.
+   */
+  private case class InsertDuplicateHandling(failsOnIncoming: Boolean, looksUpTable: Boolean, failsOnExisting: Boolean)
+
+  private val NoDuplicateHandling = InsertDuplicateHandling(failsOnIncoming = false, looksUpTable = false, failsOnExisting = false)
 
   /**
    * The default number of reducers that rows routed by their file group hash over: enough that
