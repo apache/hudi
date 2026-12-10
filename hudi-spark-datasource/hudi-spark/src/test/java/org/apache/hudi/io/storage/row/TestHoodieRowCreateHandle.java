@@ -19,14 +19,20 @@
 package org.apache.hudi.io.storage.row;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.bloom.BloomFilter;
+import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
+import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.common.util.StringUtils;
+import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.HoodieSparkClientTestHarness;
@@ -39,6 +45,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -130,6 +137,34 @@ public class TestHoodieRowCreateHandle extends HoodieSparkClientTestHarness {
       fileNames.add(handle.getFileName());
       // verify output
       assertOutput(writeStatus, size, fileId, partitionPath, instantTime, totalInputRows, fileNames, fileAbsPaths, populateMetaFields);
+    }
+  }
+
+  /**
+   * The row create handle writes a bloom filter into the base file footer exactly when the record
+   * writers do: when the bloom filter is enabled for parquet, or the index type is a bloom index.
+   */
+  @ParameterizedTest
+  @CsvSource({"true,SIMPLE,true", "false,SIMPLE,false", "false,BLOOM,true", "false,GLOBAL_BLOOM,true"})
+  void testBloomFilterFollowsWriteConfig(boolean bloomFilterEnabled, HoodieIndex.IndexType indexType,
+                                         boolean expectBloomFilter) throws Exception {
+    HoodieWriteConfig config = SparkDatasetTestUtils.getConfigBuilder(basePath, timelineServicePort)
+        .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(indexType).build())
+        .withStorageConfig(HoodieStorageConfig.newBuilder().parquetBloomFilterEnable(bloomFilterEnabled).build())
+        .build();
+    HoodieTable table = HoodieSparkTable.create(config, context, metaClient);
+    String partitionPath = HoodieTestDataGenerator.DEFAULT_PARTITION_PATHS[0];
+    HoodieRowCreateHandle handle = new HoodieRowCreateHandle(table, config, partitionPath, UUID.randomUUID().toString(),
+        "000", RANDOM.nextInt(100000), RANDOM.nextLong(), RANDOM.nextLong(), SparkDatasetTestUtils.STRUCT_TYPE);
+    Dataset<Row> inputRows = SparkDatasetTestUtils.getRandomRows(sqlContext, 10, partitionPath, false);
+    WriteStatus writeStatus = writeAndGetWriteStatus(inputRows, handle);
+
+    BloomFilter bloomFilter = new ParquetUtils().readBloomFilterFromMetadata(storage,
+        new StoragePath(basePath, writeStatus.getStat().getPath()));
+    assertEquals(expectBloomFilter, bloomFilter != null);
+    if (expectBloomFilter) {
+      inputRows.collectAsList().forEach(row ->
+          assertTrue(bloomFilter.mightContain(row.getString(HoodieRecord.RECORD_KEY_META_FIELD_ORD))));
     }
   }
 
