@@ -774,8 +774,12 @@ class TestHoodieDataFrameWriter {
       if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
         // File groups whose updates share a reducer of the routing by file group still get a
         // write task each.
-        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "shared")), "upsert", path,
-          opts + ("hoodie.datasource.write.dataframe.file.group.reducers" -> "1"))
+        HoodieDataFrameWriter.fileGroupReducersForTests = Some(1)
+        try {
+          writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "shared")), "upsert", path, opts)
+        } finally {
+          HoodieDataFrameWriter.fileGroupReducersForTests = None
+        }
         val sharedTaskByFileGroup = writeTaskByFileGroup(path)
         Assertions.assertEquals(keyByFileGroup.keySet, sharedTaskByFileGroup.keySet)
         Assertions.assertEquals(sharedTaskByFileGroup.size, sharedTaskByFileGroup.values.toSet.size,

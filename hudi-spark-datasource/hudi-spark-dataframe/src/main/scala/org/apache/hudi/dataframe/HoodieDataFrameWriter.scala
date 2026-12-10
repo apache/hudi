@@ -312,7 +312,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       None
     } else {
       Some(routeByFileGroup(spark, tagged, operation,
-        params.get(FILE_GROUP_REDUCERS).map(reducers => math.max(1, reducers.toInt)).getOrElse(DEFAULT_FILE_GROUP_REDUCERS)))
+        fileGroupReducersForTests.getOrElse(DEFAULT_FILE_GROUP_REDUCERS)))
     }
     val insertsByPartition = located match {
       case Some(byFileGroup) =>
@@ -1539,7 +1539,6 @@ object HoodieDataFrameWriter {
   val PROFILER_SHUFFLE_STATS = "shuffle_stats"
   val SHUFFLE_INSERT_REDUCERS = "hoodie.datasource.write.dataframe.shuffle.insert.reducers"
   val SHUFFLE_BYTES_METADATA_KEY = "hoodie.dataframe.shuffle.bytes"
-  val FILE_GROUP_REDUCERS = "hoodie.datasource.write.dataframe.file.group.reducers"
   private val DEFAULT_SHUFFLE_SIZE_RATIO = 3.0d
 
   private val KEYS_COL = "_hoodie_keys"
@@ -1623,6 +1622,9 @@ object HoodieDataFrameWriter {
    * two of the file groups a write updates rarely share one, which the task of each then reads in full.
    */
   private val DEFAULT_FILE_GROUP_REDUCERS = 1 << 15
+
+  /** Lets a test route the file groups of a write over fewer reducers, so that they share them. */
+  @volatile private[dataframe] var fileGroupReducersForTests: Option[Int] = None
 
   /**
    * The routing bucket of a row. Tagged updates pin to their file group. Inserts hash across
