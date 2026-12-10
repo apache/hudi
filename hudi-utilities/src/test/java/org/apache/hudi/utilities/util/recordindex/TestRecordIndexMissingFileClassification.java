@@ -34,7 +34,10 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.Callable;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -60,11 +63,11 @@ class TestRecordIndexMissingFileClassification {
   }
 
   @Test
-  void failedListingCheckIsNotReportedAsRetention() {
-    Inconclusive inconclusive = RecordIndexDimension.classifyMissingFiles(settings, failures, missing, 5L, () -> {
+  void failedListingCheckIsUnclassified() {
+    Inconclusive inconclusive = classify(Collections.emptyMap(), Option.empty(), () -> {
       throw new IOException("timeline unreadable");
     });
-    assertEquals(InconclusiveCause.RLI_PINNED_FILE_MISSING, inconclusive.getCause());
+    assertEquals(InconclusiveCause.RLI_MISSING_FILE_UNCLASSIFIED, inconclusive.getCause());
     String reason = inconclusive.getReason();
     assertTrue(reason.contains("could not classify why"), reason);
     assertTrue(reason.contains("timeline unreadable"), reason);
@@ -75,16 +78,56 @@ class TestRecordIndexMissingFileClassification {
 
   @Test
   void noLongerListedIsRetention() {
-    Inconclusive inconclusive = RecordIndexDimension.classifyMissingFiles(settings, failures, missing, 5L,
-        Collections::emptyList);
+    Inconclusive inconclusive = classify(Collections.emptyMap(), Option.empty(), Collections::emptyList);
     assertEquals(InconclusiveCause.RLI_PINNED_FILE_MISSING, inconclusive.getCause());
     assertTrue(inconclusive.getReason().contains("outlasted cleaner retention; retry"), inconclusive.getReason());
   }
 
   @Test
   void stillListedIsLostStorage() {
-    Inconclusive inconclusive = RecordIndexDimension.classifyMissingFiles(settings, failures, missing, 5L, () -> missing);
+    Inconclusive inconclusive = classify(Collections.emptyMap(), Option.empty(), () -> missing);
     assertEquals(InconclusiveCause.RLI_LISTED_FILE_MISSING, inconclusive.getCause());
     assertTrue(inconclusive.getReason().contains("still listed: [data file slice p1/fg-1@001]"), inconclusive.getReason());
+  }
+
+  @Test
+  void aFileOutsideTheValidSetThatARevertTargetsIsARevert() {
+    Inconclusive inconclusive = classify(Collections.singletonMap(missing.get(0), Collections.singleton("002")),
+        Option.of("rollback 003 reverts [002]"), () -> {
+          throw new AssertionError("a slice a revert explains is not checked against the listing");
+        });
+    assertEquals(InconclusiveCause.RLI_REVERTED_DURING_SCAN, inconclusive.getCause());
+    assertTrue(inconclusive.getReason().contains("files of instant(s) [002]"), inconclusive.getReason());
+    assertTrue(inconclusive.getReason().contains("rollback 003 reverts [002]"), inconclusive.getReason());
+  }
+
+  @Test
+  void aFileOutsideTheValidSetWithNoRevertIsUnclassifiedNotLost() {
+    Inconclusive inconclusive = classify(Collections.singletonMap(missing.get(0), Collections.singleton("002")),
+        Option.empty(), () -> missing);
+    assertEquals(InconclusiveCause.RLI_MISSING_FILE_UNCLASSIFIED, inconclusive.getCause());
+    assertTrue(inconclusive.getReason().contains("not a lost file it depends on"), inconclusive.getReason());
+  }
+
+  private Inconclusive classify(Map<RecordIndexDimension.MissingSlice, Set<String>> outside, Option<String> revert,
+                                Callable<List<RecordIndexDimension.MissingSlice>> stillListed) {
+    return RecordIndexDimension.classifyMissingFiles(settings, failures, missing, 5L,
+        new RecordIndexDimension.MissingFileChecks() {
+          @Override
+          public Map<RecordIndexDimension.MissingSlice, Set<String>> goneOutsideTheValidSet() {
+            return outside;
+          }
+
+          @Override
+          public Option<String> revertOf(Set<String> instants) {
+            return revert;
+          }
+
+          @Override
+          public List<RecordIndexDimension.MissingSlice> stillListed(List<RecordIndexDimension.MissingSlice> unexplained)
+              throws Exception {
+            return stillListed.call();
+          }
+        });
   }
 }

@@ -18,6 +18,7 @@
 
 package org.apache.hudi.utilities.util.recordindex;
 
+import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
@@ -46,7 +47,9 @@ import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.metadata.MetadataPartitionType;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.utilities.util.BranchBeacon;
 import org.apache.hudi.utilities.util.ExecutorReads;
 import org.apache.hudi.utilities.util.ExecutorReads.GuardedReads;
@@ -69,15 +72,22 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.Callable;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import scala.Tuple2;
+
+import static org.apache.hudi.common.table.timeline.InstantComparison.GREATER_THAN;
+import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 
 /**
  * The record index dimension of the v2 validator: compares every record key of the data table's
@@ -459,7 +469,7 @@ public final class RecordIndexDimension {
     }
     // Reads run inside the match's shuffle, so this is the only point at which a missed read is known.
     if (readFailures.any()) {
-      return Result.inconclusive(settings, missingFileInconclusive(engineContext, settings, pin, readFailures,
+      return Result.inconclusive(settings, missingFileInconclusive(engineContext, settings, pin, tAft, readFailures,
           missing.value(), System.currentTimeMillis() - startMs), new RecordIndexTally(0));
     }
     LOG.info("Record index validation (v2) of table {} completed in {} ms: {}", settings.getBasePath(),
@@ -544,16 +554,51 @@ public final class RecordIndexDimension {
     private final String partition;
     private final String fileId;
     private final String baseInstant;
+    // Every file of the slice as the pin listed it, path to the instant that wrote it.
+    private final LinkedHashMap<String, String> files = new LinkedHashMap<>();
+    private final Set<String> logFiles = new HashSet<>();
 
     MissingSlice(boolean recordIndexSide, FileSlice slice) {
       this.recordIndexSide = recordIndexSide;
       this.partition = slice.getPartitionPath();
       this.fileId = slice.getFileId();
       this.baseInstant = slice.getBaseInstantTime();
+      slice.getBaseFile().ifPresent(f -> files.put(f.getPath(), f.getCommitTime()));
+      slice.getLogFiles().forEach(f -> {
+        files.put(f.getPath().toString(), f.getDeltaCommitTime());
+        logFiles.add(f.getPath().toString());
+      });
     }
 
     boolean isIn(Stream<FileSlice> latest) {
       return latest.anyMatch(s -> s.getFileId().equals(fileId) && s.getBaseInstantTime().equals(baseInstant));
+    }
+
+    /**
+     * Whether the comparison reads the rows of the file at {@code path}: on the record index side a
+     * base file, or a log file of a pinned valid instant; on the data side, a file of a completed instant.
+     */
+    private boolean comparisonReads(String path, Pin pin) {
+      String instant = files.get(path);
+      if (recordIndexSide) {
+        return !logFiles.contains(path) || pin.index.validInstants.contains(instant);
+      }
+      return pin.data.tPrev.filterCompletedInstants().containsInstant(instant);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (!(o instanceof MissingSlice)) {
+        return false;
+      }
+      MissingSlice that = (MissingSlice) o;
+      return recordIndexSide == that.recordIndexSide && partition.equals(that.partition) && fileId.equals(that.fileId)
+          && baseInstant.equals(that.baseInstant);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(recordIndexSide, partition, fileId, baseInstant);
     }
 
     @Override
@@ -562,45 +607,161 @@ public final class RecordIndexDimension {
     }
   }
 
-  /**
-   * Tells the two reasons a pinned file can be missing apart. A slice a fresh timeline no longer lists
-   * as latest was removed by a service the scan outlasted; one it still lists means storage lost a
-   * file the table depends on, which no retry fixes.
-   */
+  /** The checks that tell why pinned files went missing, behind a seam so the classification can be unit tested. */
+  @VisibleForTesting
+  interface MissingFileChecks {
+
+    /**
+     * The missing slices whose every gone file is one the comparison does not read, mapped to the
+     * instants that wrote those files.
+     */
+    Map<MissingSlice, Set<String>> goneOutsideTheValidSet() throws Exception;
+
+    /** A rollback or restore not complete at {@code T_prev} that targets every instant given, described. */
+    Option<String> revertOf(Set<String> instants) throws Exception;
+
+    /** Of {@code missing}, the slices a freshly loaded timeline still lists as latest. */
+    List<MissingSlice> stillListed(List<MissingSlice> missing) throws Exception;
+  }
+
   private static Inconclusive missingFileInconclusive(HoodieEngineContext engineContext, RecordIndexRunSettings settings,
-                                                      Pin pin, ReadFailures failures, List<MissingSlice> missing,
-                                                      long scanMs) {
-    return classifyMissingFiles(settings, failures, missing, scanMs, () -> stillListed(engineContext, pin, missing));
+                                                      Pin pin, HoodieTimeline tAft, ReadFailures failures,
+                                                      List<MissingSlice> missing, long scanMs) {
+    return classifyMissingFiles(settings, failures, missing, scanMs, new MissingFileChecks() {
+      @Override
+      public Map<MissingSlice, Set<String>> goneOutsideTheValidSet() throws IOException {
+        return RecordIndexDimension.goneOutsideTheValidSet(pin, missing);
+      }
+
+      @Override
+      public Option<String> revertOf(Set<String> instants) throws IOException {
+        return RecordIndexDimension.revertOf(pin.data.tPrev, tAft, pin.data.metaClient.getInstantGenerator(), instants);
+      }
+
+      @Override
+      public List<MissingSlice> stillListed(List<MissingSlice> unexplained) throws IOException {
+        return RecordIndexDimension.stillListed(engineContext, pin, unexplained);
+      }
+    });
   }
 
   /**
-   * The conclusion for missing pinned files, given the check of which ones are still listed. When that
-   * check fails the cause is unknown, so the reason names neither retention nor a retry.
+   * Why pinned files went missing. A file the comparison does not read (of an instant outside the
+   * pinned valid set) is never lost storage that matters: a revert if one targets it, else unclassified.
+   * Otherwise a slice a fresh timeline no longer lists as latest was removed by a service the scan
+   * outlasted, and one it still lists means storage lost a file the table depends on. A failing check
+   * leaves the cause unclassified, so the reason names neither retention nor a retry.
    */
   @VisibleForTesting
   static Inconclusive classifyMissingFiles(RecordIndexRunSettings settings, ReadFailures failures,
-                                           List<MissingSlice> missing, long scanMs,
-                                           Callable<List<MissingSlice>> stillListedCheck) {
+                                           List<MissingSlice> missing, long scanMs, MissingFileChecks checks) {
+    String first = String.join("; ", failures.samples());
+    List<MissingSlice> unexplained;
+    try {
+      Map<MissingSlice, Set<String>> outside = checks.goneOutsideTheValidSet();
+      unexplained = missing.stream().filter(m -> !outside.containsKey(m)).distinct().collect(Collectors.toList());
+      if (!outside.isEmpty() && unexplained.isEmpty()) {
+        Set<String> instants = new TreeSet<>();
+        outside.values().forEach(instants::addAll);
+        String gone = failures.count() + " read task(s) could not read files of instant(s) " + instants
+            + ", which the pinned timeline does not count as valid (missing: " + outside.keySet() + "; first: " + first
+            + ")";
+        Option<String> revert = checks.revertOf(instants);
+        if (revert.isPresent()) {
+          return new Inconclusive(InconclusiveCause.RLI_REVERTED_DURING_SCAN, gone + "; " + revert.get());
+        }
+        return new Inconclusive(InconclusiveCause.RLI_MISSING_FILE_UNCLASSIFIED, gone + "; no rollback or restore "
+            + "that was not complete at the pinned timeline targets them. The comparison does not read these files, "
+            + "so this is not a lost file it depends on");
+      }
+    } catch (Exception e) {
+      return unclassified(settings, failures, missing, scanMs, first, e);
+    }
     List<MissingSlice> listed;
     try {
-      listed = stillListedCheck.call();
+      listed = checks.stillListed(unexplained);
     } catch (Exception e) {
-      LOG.warn("Could not tell whether the missing file slices {} of table {} are still listed", missing,
-          settings.getBasePath(), e);
-      return new Inconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING, failures.count()
-          + " read task(s) could not read a pinned file slice after a " + scanMs + " ms scan (missing: " + missing
-          + "; first: " + String.join("; ", failures.samples()) + "); the validator could not classify why, because "
-          + "checking whether the metadata table still lists these slices failed (" + e + "); run with "
-          + "--validate-fs-mdt-diff to compare the metadata table's listing with storage");
+      return unclassified(settings, failures, missing, scanMs, first, e);
     }
     if (listed.isEmpty()) {
       return new Inconclusive(InconclusiveCause.RLI_PINNED_FILE_MISSING, readFailedReason(settings, failures, scanMs));
     }
     return new Inconclusive(InconclusiveCause.RLI_LISTED_FILE_MISSING, failures.count()
         + " read task(s) could not read a file of a slice the metadata table still lists as latest (still listed: "
-        + listed + "; first: " + String.join("; ", failures.samples()) + "); storage lost a file the table depends "
+        + listed + "; first: " + first + "); storage lost a file the table depends "
         + "on, which a retry does not fix; run with --validate-fs-mdt-diff to compare the metadata table's listing "
         + "with storage");
+  }
+
+  private static Inconclusive unclassified(RecordIndexRunSettings settings, ReadFailures failures,
+                                           List<MissingSlice> missing, long scanMs, String first, Exception e) {
+    LOG.warn("Could not classify the missing file slices {} of table {}", missing, settings.getBasePath(), e);
+    return new Inconclusive(InconclusiveCause.RLI_MISSING_FILE_UNCLASSIFIED, failures.count()
+        + " read task(s) could not read a pinned file slice after a " + scanMs + " ms scan (missing: " + missing
+        + "; first: " + first + "); the validator could not classify why, because checking the missing slices "
+        + "failed (" + e + "); run with --validate-fs-mdt-diff to compare the metadata table's listing with storage");
+  }
+
+  /**
+   * The missing slices whose every file gone from storage is one the comparison does not read, mapped
+   * to the instants that wrote those files. A slice with no gone file, or a gone file the comparison
+   * reads, is left out.
+   */
+  @VisibleForTesting
+  static Map<MissingSlice, Set<String>> goneOutsideTheValidSet(Pin pin, List<MissingSlice> missing) throws IOException {
+    HoodieStorage storage = pin.data.metaClient.getStorage();
+    Map<MissingSlice, Set<String>> outside = new LinkedHashMap<>();
+    for (MissingSlice m : new LinkedHashSet<>(missing)) {
+      Set<String> instants = new TreeSet<>();
+      boolean explained = true;
+      for (Map.Entry<String, String> file : m.files.entrySet()) {
+        if (!storage.exists(new StoragePath(file.getKey()))) {
+          explained &= !m.comparisonReads(file.getKey(), pin);
+          instants.add(file.getValue());
+        }
+      }
+      if (explained && !instants.isEmpty()) {
+        outside.put(m, instants);
+      }
+    }
+    return outside;
+  }
+
+  /**
+   * A rollback or restore of {@code tAft} that was not complete at {@code tPrev} and targets every
+   * instant in {@code targets}, described; empty when none does.
+   */
+  @VisibleForTesting
+  static Option<String> revertOf(HoodieTimeline tPrev, HoodieTimeline tAft, InstantGenerator instants,
+                                 Set<String> targets) throws IOException {
+    Set<String> completedAtPrev = tPrev.filterCompletedInstants().getInstantsAsStream()
+        .map(HoodieInstant::requestedTime).collect(Collectors.toSet());
+    Set<String> uncovered = new TreeSet<>(targets);
+    List<String> reverts = new ArrayList<>();
+    for (HoodieInstant revert : tAft.getRollbackAndRestoreTimeline().getInstants()) {
+      if (completedAtPrev.contains(revert.requestedTime())) {
+        continue;
+      }
+      HoodieInstant requested = instants.createNewInstant(HoodieInstant.State.REQUESTED, revert.getAction(),
+          revert.requestedTime());
+      Set<String> covered;
+      if (HoodieTimeline.RESTORE_ACTION.equals(revert.getAction())) {
+        HoodieRestorePlan plan = tAft.readRestorePlan(requested);
+        String savepoint = plan.getSavepointToRestoreTimestamp();
+        covered = uncovered.stream().filter(t -> (savepoint != null && compareTimestamps(t, GREATER_THAN, savepoint))
+            || plan.getInstantsToRollback().stream().anyMatch(i -> i.getCommitTime().equals(t)))
+            .collect(Collectors.toSet());
+      } else {
+        String target = tAft.readRollbackPlan(requested).getInstantToRollback().getCommitTime();
+        covered = uncovered.contains(target) ? Collections.singleton(target) : Collections.emptySet();
+      }
+      if (!covered.isEmpty()) {
+        uncovered.removeAll(covered);
+        reverts.add(revert.getAction() + " " + revert.requestedTime() + " (" + revert.getState()
+            + " at the post-scan timeline) reverts " + new TreeSet<>(covered));
+      }
+    }
+    return uncovered.isEmpty() && !reverts.isEmpty() ? Option.of(String.join("; ", reverts)) : Option.empty();
   }
 
   /** The missing slices a freshly loaded timeline still lists as latest, on either side. */

@@ -549,6 +549,36 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     assertFalse(run.logged(InconclusiveCause.RLI_LISTED_FILE_MISSING.marker()), "a revert is not lost storage");
   }
 
+  /**
+   * A write whose metadata deltacommit completed but whose data commit did not, rolled back during the
+   * scan: the rollback removes record index log files of an instant outside the pinned valid set, which
+   * is a revert, not lost storage.
+   */
+  @Test
+  void rollbackOfAFailedWriteWithACompletedMetadataDeltacommitIsARevert() throws Exception {
+    createTable(HoodieTableType.COPY_ON_WRITE, false);
+    // New keys, so the failed write's metadata deltacommit writes record index log files.
+    insert(rliWriteConfig().build(), 20);
+    String failed = latestCompletedCommit();
+    HoodieInstant completed = metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants()
+        .lastInstant().get();
+    deleteFromStorage(new StoragePath(metaClient.getTimelinePath(),
+        metaClient.getInstantFileNameGenerator().getFileName(completed)));
+    assertTrue(metaClient.reloadActiveTimeline().filterInflights().containsInstant(failed));
+    assertTrue(metadataMetaClient().getActiveTimeline().filterCompletedInstants().containsInstant(failed),
+        "the metadata deltacommit of the failed write must be complete");
+    RliRun run = runWith(afterPin(tPrev -> {
+      try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+        assertTrue(client.rollback(failed));
+      }
+    }));
+    String reason = run.assertInconclusive(InconclusiveCause.RLI_REVERTED_DURING_SCAN);
+    assertTrue(run.passed);
+    assertTrue(reason.contains("files of instant(s) [" + failed + "]"), reason);
+    assertTrue(reason.contains("reverts [" + failed + "]"), reason);
+    assertFalse(run.logged(InconclusiveCause.RLI_LISTED_FILE_MISSING.marker()), "a revert is not lost storage");
+  }
+
   /** A rollback of a pinned completed instant that is still requested or inflight at T_aft. */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})

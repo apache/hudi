@@ -229,6 +229,10 @@ public enum Branch {
   MTV_RLI_FILE_MISSING_FAIL_FAST_SKIPPED,
   /** The same, in exhaustive mode, which raises. */
   MTV_RLI_FILE_MISSING_EXHAUSTIVE_FAILED,
+  /** A pinned file vanished and why could not be established, fail-fast: passes unvalidated. */
+  MTV_RLI_MISSING_FILE_UNCLASSIFIED_FAIL_FAST_SKIPPED,
+  /** The same, in exhaustive mode, which raises. */
+  MTV_RLI_MISSING_FILE_UNCLASSIFIED_EXHAUSTIVE_FAILED,
   /** A rollback or restore reverted a pinned instant during the record index scan, fail-fast: passes unvalidated. */
   MTV_RLI_REVERT_FAIL_FAST_SKIPPED,
   /** The same, in exhaustive mode, which raises. */

@@ -92,9 +92,9 @@ public enum InconclusiveCause {
 
   /**
    * A file the pin listed was gone when the record index scan read it, and a fresh timeline no longer
-   * lists its file slice as latest: the scan outlasted cleaner retention. Also raised, with its own
-   * reason, when checking the fresh timeline fails. A lost file whose slice is superseded before that
-   * check reads as retention: the check sees only the current listing, not why the file went.
+   * lists its file slice as latest: the scan outlasted cleaner retention. A lost file whose slice is
+   * superseded before that check reads as retention: the check sees only the current listing, not why
+   * the file went.
    */
   RLI_PINNED_FILE_MISSING(
       "MDT_VALIDATOR_RLI_FILE_MISSING_SKIPPED",
@@ -113,6 +113,19 @@ public enum InconclusiveCause {
       RecordIndexTail.TAIL,
       Branch.MTV_RLI_LISTED_FILE_MISSING_EXHAUSTIVE_FAILED,
       Branch.MTV_RLI_LISTED_FILE_MISSING_FAIL_FAST_SKIPPED),
+
+  /**
+   * A file the pin listed was gone when the record index scan read it, and why could not be
+   * established: the classifying check failed, or the file belongs to an instant outside the pinned
+   * valid set and no rollback or restore explains its removal. Not a retention signal.
+   */
+  RLI_MISSING_FILE_UNCLASSIFIED(
+      "MDT_VALIDATOR_RLI_MISSING_FILE_UNCLASSIFIED_SKIPPED",
+      "A pinned file was missing, for a reason the validator could not classify, while validating the record "
+          + "index of ",
+      RecordIndexTail.TAIL,
+      Branch.MTV_RLI_MISSING_FILE_UNCLASSIFIED_EXHAUSTIVE_FAILED,
+      Branch.MTV_RLI_MISSING_FILE_UNCLASSIFIED_FAIL_FAST_SKIPPED),
 
   /** A rollback or restore, pending at the pin or started after it, may have reverted what the scan read. */
   RLI_REVERTED_DURING_SCAN(
