@@ -78,7 +78,7 @@ case class HoodieKeyGeneratorExpression(children: Seq[Expression],
           rowKeyGenerator.getRecordKey(row, inputSchema),
           rowKeyGenerator.getPartitionPath(row, inputSchema))
         if (avroKeysOfRefusedRows) {
-          val keysOfAvroRecord = avroKeysOf(keyGenerator)
+          lazy val keysOfAvroRecord = avroKeysOf(keyGenerator)
           row => try {
             rowKeys(row)
           } catch {
