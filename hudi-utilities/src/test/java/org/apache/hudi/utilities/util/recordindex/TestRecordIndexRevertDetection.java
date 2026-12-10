@@ -16,7 +16,6 @@
  * limitations under the License.
  */
 
-
 package org.apache.hudi.utilities.util.recordindex;
 
 import org.apache.hudi.common.table.timeline.HoodieInstant;
@@ -40,7 +39,7 @@ class TestRecordIndexRevertDetection {
   private static final InstantGeneratorV2 INSTANTS = new InstantGeneratorV2();
 
   @Test
-  void aWriteNewerThanTheFirstThatIsNoLongerCompleteWasReverted() {
+  void writeNewerThanTheFirstThatIsNoLongerCompleteWasReverted() {
     HoodieTimeline tPrev = timeline(commit("001"), commit("002"), commit("003"));
     HoodieTimeline tAft = timeline(commit("001"), commit("003"));
     Option<String> reverted = RecordIndexDimension.revertedCompletedInstant(tPrev, tAft, INSTANTS);
@@ -49,7 +48,7 @@ class TestRecordIndexRevertDetection {
   }
 
   @Test
-  void aWriteOlderThanTheFirstWasArchivedNotReverted() {
+  void writeOlderThanTheFirstWasArchivedNotReverted() {
     HoodieTimeline tPrev = timeline(commit("001"), commit("002"), commit("003"));
     HoodieTimeline tAft = timeline(commit("002"), commit("003"), commit("004"));
     assertFalse(RecordIndexDimension.revertedCompletedInstant(tPrev, tAft, INSTANTS).isPresent());

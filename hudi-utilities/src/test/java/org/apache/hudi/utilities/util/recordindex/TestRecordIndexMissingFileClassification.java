@@ -91,7 +91,7 @@ class TestRecordIndexMissingFileClassification {
   }
 
   @Test
-  void aFileOutsideTheValidSetThatARevertTargetsIsARevert() {
+  void fileOutsideTheValidSetThatARevertTargetsIsARevert() {
     Inconclusive inconclusive = classify(Collections.singletonMap(missing.get(0), Collections.singleton("002")),
         Option.of("rollback 003 reverts [002]"), () -> {
           throw new AssertionError("a slice a revert explains is not checked against the listing");
@@ -102,7 +102,7 @@ class TestRecordIndexMissingFileClassification {
   }
 
   @Test
-  void aFileOutsideTheValidSetWithNoRevertIsUnclassifiedNotLost() {
+  void fileOutsideTheValidSetWithNoRevertIsUnclassifiedNotLost() {
     Inconclusive inconclusive = classify(Collections.singletonMap(missing.get(0), Collections.singleton("002")),
         Option.empty(), () -> missing);
     assertEquals(InconclusiveCause.RLI_MISSING_FILE_UNCLASSIFIED, inconclusive.getCause());
