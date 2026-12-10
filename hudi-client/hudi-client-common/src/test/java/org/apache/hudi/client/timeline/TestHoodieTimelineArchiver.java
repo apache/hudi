@@ -59,10 +59,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -164,7 +166,6 @@ class TestHoodieTimelineArchiver extends HoodieCommonTestHarness {
     initPath(preTableVersion8 ? "table_v6" : "table_current");
     initMetaClient(preTableVersion8);
     TypedProperties props = new TypedProperties();
-    props.put(TimelineArchiverV1.ARCHIVE_LIMIT_INSTANTS, 1L);
     props.put(HoodieWriteConfig.FAIL_ON_TIMELINE_ARCHIVING_ENABLE.key(), String.valueOf(failOnArchiving));
     HoodieWriteConfig writeConfig = HoodieWriteConfig
         .newBuilder()
@@ -186,21 +187,26 @@ class TestHoodieTimelineArchiver extends HoodieCommonTestHarness {
     WriteMarkers failingMarkers = mock(WriteMarkers.class);
     when(failingMarkers.deleteMarkerDir(any(), anyInt()))
         .thenThrow(new HoodieRemoteException(new IOException("Injected marker delete failure")));
+    Set<String> removedFromActive;
     try (MockedStatic<WriteMarkersFactory> factory = mockStatic(WriteMarkersFactory.class)) {
       factory.when(() -> WriteMarkersFactory.get(any(), any(), anyString())).thenReturn(failingMarkers);
       HoodieTimelineArchiver archiver = TimelineArchivers.getInstance(
           metaClient.getTimelineLayoutVersion(), writeConfig, setupMockHoodieTable(context, writeConfig));
       assertEquals(preTableVersion8 ? TimelineArchiverV1.class : TimelineArchiverV2.class, archiver.getClass());
       archiver.archiveIfRequired(context);
+
+      Set<String> activeAfter = requestedTimes(metaClient.reloadActiveTimeline().getInstants());
+      removedFromActive = activeBefore.stream()
+          .filter(t -> !activeAfter.contains(t))
+          .collect(Collectors.toSet());
+      assertTrue(removedFromActive.size() >= 2, "archival must remove several instants from the active timeline");
+      // Every archived instant attempts its own marker delete, even after an earlier one failed.
+      for (String requestedTime : removedFromActive) {
+        factory.verify(() -> WriteMarkersFactory.get(any(), any(), eq(requestedTime)), atLeastOnce());
+      }
+      verify(failingMarkers, atLeast(removedFromActive.size())).deleteMarkerDir(any(), anyInt());
     }
 
-    // One attempt only: the rest of the round skips the deletes after the first failure.
-    verify(failingMarkers, times(1)).deleteMarkerDir(any(), anyInt());
-    Set<String> activeAfter = requestedTimes(metaClient.reloadActiveTimeline().getInstants());
-    Set<String> removedFromActive = activeBefore.stream()
-        .filter(t -> !activeAfter.contains(t))
-        .collect(Collectors.toSet());
-    assertFalse(removedFromActive.isEmpty(), "archival must remove instants from the active timeline");
     Set<String> archived = requestedTimes(metaClient.getArchivedTimeline().reload().getInstants());
     assertTrue(archived.containsAll(removedFromActive),
         "every instant removed from the active timeline must be in the archived timeline: archived=" + archived
