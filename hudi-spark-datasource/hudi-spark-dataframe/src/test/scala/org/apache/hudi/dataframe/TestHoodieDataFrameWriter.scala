@@ -31,7 +31,7 @@ import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.avro.generic.GenericRecord
-import org.apache.spark.HoodieListenerBusUtils
+import org.apache.spark.{HoodieListenerBusUtils, HoodieShuffleFilesUtils}
 import org.apache.spark.metrics.source.HiveCatalogMetrics
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
@@ -782,12 +782,8 @@ class TestHoodieDataFrameWriter {
       if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
         // File groups whose updates share a reducer of the routing by file group still get a
         // write task each.
-        HoodieDataFrameWriter.fileGroupReducersForTests = Some(1)
-        try {
-          writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "shared")), "upsert", path, opts)
-        } finally {
-          HoodieDataFrameWriter.fileGroupReducersForTests = None
-        }
+        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "shared")), "upsert", path,
+          opts + (HoodieDataFrameWriter.FILE_GROUP_REDUCERS -> "1"))
         val sharedTaskByFileGroup = writeTaskByFileGroup(path)
         Assertions.assertEquals(keyByFileGroup.keySet, sharedTaskByFileGroup.keySet)
         Assertions.assertEquals(sharedTaskByFileGroup.size, sharedTaskByFileGroup.values.toSet.size,
@@ -803,6 +799,38 @@ class TestHoodieDataFrameWriter {
       }
       Assertions.assertEquals(1000L, spark.read.format("hudi").load(path).count(), profiler)
     }
+  }
+
+  @Test
+  def testFileGroupReducersFollowTheLocatableFileGroups(): Unit = {
+    val path = tempDir.resolve("test_table_file_group_reducers").toString
+    val opts = Map("hoodie.index.type" -> "SIMPLE")
+    val rows = (1 to 40).map(i => (s"k$i", "p1", 1L, s"v$i"))
+    writeHudi(rows, "insert", path, opts + (HoodieDataFrameWriter.INSERT_BUCKETS_PER_PARTITION -> "4"))
+    Assertions.assertEquals(4L, spark.read.format("hudi").load(path).select("_hoodie_file_name").distinct().count())
+
+    val before = HoodieShuffleFilesUtils.reducersByShuffle().keySet
+    writeHudi(rows.map(row => (row._1, row._2, 2L, "updated")), "upsert", path, opts)
+    val reducers = HoodieShuffleFilesUtils.reducersByShuffle().filter(shuffle => !before.contains(shuffle._1)).values.toSet
+    // The routing by file group has the most: eight for each of the four latest base files the
+    // tagging joins against, and one for the inserts of each of its (at most two) map tasks.
+    Assertions.assertTrue(reducers.nonEmpty && reducers.max > 32 && reducers.max <= 34,
+      s"reducers of the shuffles of the upsert: $reducers")
+    Assertions.assertEquals(Set("updated"), spark.read.format("hudi").load(path).select("value").collect().map(_.getString(0)).toSet)
+  }
+
+  @Test
+  def testFileGroupReducers(): Unit = {
+    // Eight per locatable file group, within the cost bound.
+    Assertions.assertEquals(1, HoodieDataFrameWriter.fileGroupReducers(Some(0), 4))
+    Assertions.assertEquals(480, HoodieDataFrameWriter.fileGroupReducers(Some(60), 4))
+    Assertions.assertEquals(1 << 15, HoodieDataFrameWriter.fileGroupReducers(Some(1 << 20), 4))
+    Assertions.assertEquals(1 << 13, HoodieDataFrameWriter.fileGroupReducers(Some(1 << 20), 1 << 12))
+    // Unbounded file groups: 2^25 map task x reducer cells, between 2^12 and 2^15 reducers.
+    Assertions.assertEquals(1 << 15, HoodieDataFrameWriter.fileGroupReducers(None, 1))
+    Assertions.assertEquals(1 << 15, HoodieDataFrameWriter.fileGroupReducers(None, 1 << 10))
+    Assertions.assertEquals(1 << 13, HoodieDataFrameWriter.fileGroupReducers(None, 1 << 12))
+    Assertions.assertEquals(1 << 12, HoodieDataFrameWriter.fileGroupReducers(None, 1 << 20))
   }
 
   private val partitionedRecordIndex = Map(

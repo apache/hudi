@@ -307,7 +307,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       spec.locationFromMetaColumns
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val tagged = tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table, engineContext, instantTime)
+    val (tagged, locatableFileGroups) =
+      tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table, engineContext, instantTime)
 
     // Stage 4: routing on a bucket column; updates pin to their file group, inserts hash
     // across small-file padding slots and new-file buckets planned from table metadata and the
@@ -335,8 +336,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val located = if (readsSourceInLastStage(tagged.queryExecution.executedPlan)) {
       None
     } else {
-      Some(routeByFileGroup(spark, tagged, operation,
-        fileGroupReducersForTests.getOrElse(DEFAULT_FILE_GROUP_REDUCERS)))
+      Some(routeByFileGroup(spark, tagged, operation, locatableFileGroups, params.get(FILE_GROUP_REDUCERS).map(_.toInt)))
     }
     val insertsByPartition = located match {
       case Some(byFileGroup) =>
@@ -929,6 +929,8 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
    * index is configured and its metadata partition exists, else the simple-index-style join
    * against the latest base files' meta columns. Inserts come back with a null file id. Rows
    * that carry their location are tagged already, and inserts and overwrites never tag.
+   *
+   * @return the tagged rows and, where the tagging bounds it, the number of file groups they can be located in.
    */
   private def tagRecords(spark: org.apache.spark.sql.SparkSession,
                          prepared: Dataset[Row],
@@ -937,7 +939,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
                          writeConfig: HoodieWriteConfig,
                          table: HoodieTable[_, _, _, _],
                          engineContext: HoodieEngineContext,
-                         instantTime: String): Dataset[Row] = {
+                         instantTime: String): (Dataset[Row], Option[Int]) = {
     val operation = spec.operation
     val indexType = writeConfig.getIndexType
     val recordIndexConfigured = indexType == HoodieIndex.IndexType.RECORD_INDEX ||
@@ -957,9 +959,9 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     // Log blocks record the positions of the rows they update in the base file.
     val withPositions = table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
       writeConfig.shouldWriteRecordPositions
-    def located: Dataset[Row] = if (recordIndexReady) {
+    def located: (Dataset[Row], Option[Int]) = if (recordIndexReady) {
       log.info("Tagging incoming records via the record-level index")
-      tagViaRecordIndex(spark, prepared, table, engineContext, writeConfig, partitionedRecordIndex)
+      (tagViaRecordIndex(spark, prepared, table, engineContext, writeConfig, partitionedRecordIndex), None)
     } else {
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
@@ -971,11 +973,11 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       checkingDuplicates(instantTime)(failOnIncomingDuplicates(prepared, writeConfig))
     }
 
-    withLocationDetail(if (spec.locationFromMetaColumns) {
-      resolveTagged(prepared, globalIndex = false, updatePartitionPath = false, deleteMarker,
-        deletesByOperation = operation == WriteOperationType.DELETE)
+    val (tagged, locatableFileGroups) = if (spec.locationFromMetaColumns) {
+      (resolveTagged(prepared, globalIndex = false, updatePartitionPath = false, deleteMarker,
+        deletesByOperation = operation == WriteOperationType.DELETE), None)
     } else if (duplicates.looksUpTable) {
-      val candidates = located.filter(!deleteMarker)
+      val candidates = located._1.filter(!deleteMarker)
       if (duplicates.failsOnExisting) {
         // A key the table already has fails the insert. The check is not deterministic to the
         // optimizer, which would otherwise move it across the join.
@@ -992,18 +994,18 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       }
       // Keys the table already has are dropped from the insert.
       val kept = candidates.filter(col(TAGGED_FILE_ID_COL).isNull)
-      (if (globalIndex) kept.drop(LOCATED_PARTITION_COL) else kept)
+      ((if (globalIndex) kept.drop(LOCATED_PARTITION_COL) else kept)
         .withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
-        .withColumn(ROW_OP_COL, lit(ROW_OP_UPSERT))
+        .withColumn(ROW_OP_COL, lit(ROW_OP_UPSERT)), Some(0))
     } else if (operation != WriteOperationType.UPSERT && operation != WriteOperationType.DELETE) {
       // Inserts never tag. Where the handles merge the inserts of a small file group by key, a
       // delete-marker row removes the record of its key there; anywhere else it has nothing to
       // delete.
-      (if (writeConfig.allowDuplicateInserts) prepared.filter(!deleteMarker) else prepared)
+      ((if (writeConfig.allowDuplicateInserts) prepared.filter(!deleteMarker) else prepared)
         .withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
-        .withColumn(ROW_OP_COL, lit(ROW_OP_UPSERT))
+        .withColumn(ROW_OP_COL, lit(ROW_OP_UPSERT)), Some(0))
     } else {
-      val joined = located
+      val (joined, locatable) = located
       // A delete goes to wherever the key is; only an upsert can move a key to a new partition.
       val updatePartitionPath = globalIndex && operation == WriteOperationType.UPSERT && updatesPartitionPath(writeConfig)
       val storedOrderingFields = if (writeConfig.getRecordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING) {
@@ -1015,9 +1017,11 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       val settleDeletes = operation == WriteOperationType.UPSERT &&
         table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
         (globalIndex || indexType == HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
-      resolveTagged(joined, globalIndex, updatePartitionPath, deleteMarker,
-        deletesByOperation = operation == WriteOperationType.DELETE, settleDeletes, writeConfig.getBasePath, storedOrderingFields)
-    })
+      (resolveTagged(joined, globalIndex, updatePartitionPath, deleteMarker,
+        deletesByOperation = operation == WriteOperationType.DELETE, settleDeletes, writeConfig.getBasePath, storedOrderingFields),
+        locatable)
+    }
+    (withLocationDetail(tagged), locatableFileGroups)
   }
 
   /**
@@ -1244,7 +1248,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
   /**
    * Simple-index-style tagging: read only the record keys of the latest base files and left
    * join the input on (record key, partition path), producing the target file id column (null
-   * for inserts).
+   * for inserts). Returns the tagged rows and the number of latest base files they are matched against.
    */
   private def tagViaSimpleJoin(spark: org.apache.spark.sql.SparkSession,
                                prepared: Dataset[Row],
@@ -1252,7 +1256,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
                                table: HoodieTable[_, _, _, _],
                                writeConfig: HoodieWriteConfig,
                                globalIndex: Boolean,
-                               withPositions: Boolean): Dataset[Row] = {
+                               withPositions: Boolean): (Dataset[Row], Option[Int]) = {
     // A key is only matched within its partition unless the index is global, so only the
     // partitions of the incoming rows are scanned then, as the record path's index does. A table
     // without partitions has nothing to narrow down, and its input is not read for it.
@@ -1266,7 +1270,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
     val fsView = table.getHoodieView
     val latestBaseFiles: Seq[(String, HoodieBaseFile)] = partitions
       .flatMap(partition => fsView.getLatestBaseFiles(partition).iterator().asScala.map(baseFile => (partition, baseFile)))
-    if (latestBaseFiles.isEmpty) {
+    val tagged = if (latestBaseFiles.isEmpty) {
       log.info("Tagging skipped: no latest base files in the partitions to tag against")
       val untagged = prepared.withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
       if (globalIndex) {
@@ -1291,6 +1295,7 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
       val joined = prepared.join(existing, condition, "left_outer").drop(EXISTING_KEY_COL)
       if (globalIndex) joined else joined.drop(LOCATED_PARTITION_COL)
     }
+    (tagged, Some(latestBaseFiles.size))
   }
 
   /**
@@ -1394,21 +1399,22 @@ class HoodieDataFrameWriter extends HoodieDataFrameWritePath with SparkAdapterSu
 
   /**
    * Routes the tagged rows by what they carry alone, in a map stage of its own: a located row by
-   * its file group, hashed over `fileGroupReducers`, and an insert by its key across as many
-   * reducers as the tagging has partitions. The map tasks count the inserts of each partition and
-   * find the file groups located rows go to, which the routing plan is then made from. The
-   * tagging runs once, in this map stage.
+   * its file group, hashed over [[fileGroupReducers]] (or `reducersOverride`), and an insert by its
+   * key across as many reducers as the tagging has partitions. The map tasks count the inserts of
+   * each partition and find the file groups located rows go to, which the routing plan is then
+   * made from. The tagging runs once, in this map stage.
    */
   private def routeByFileGroup(spark: org.apache.spark.sql.SparkSession,
                                tagged: Dataset[Row],
                                operation: WriteOperationType,
-                               fileGroupReducers: Int): FileGroupRouting = {
+                               locatableFileGroups: Option[Int],
+                               reducersOverride: Option[Int]): FileGroupRouting = {
     val taggedRows = tagged.queryExecution.toRdd
     val insertReducers = math.max(1, taggedRows.getNumPartitions)
     val byFileGroup = withRoutingBucket(sparkAdapter.getUnsafeUtils.createDataFrameFromRDD(spark, taggedRows, tagged.schema),
       new BucketRouting(InsertRoutingPlan(Map.empty, insertReducers), colocateUpdatesWithPadding = false))
     val partitioner = new BucketRangePartitioner(Array.empty, insertReducers, INSERT_BUCKET_PREFIX,
-      updateReducers = fileGroupReducers)
+      updateReducers = reducersOverride.getOrElse(fileGroupReducers(locatableFileGroups, taggedRows.getNumPartitions)))
     val seen = new RoutedRowsSeen
     spark.sparkContext.register(seen)
     val schema = byFileGroup.schema
@@ -1674,14 +1680,31 @@ object HoodieDataFrameWriter {
 
   private val NoDuplicateHandling = InsertDuplicateHandling(failsOnIncoming = false, looksUpTable = false, failsOnExisting = false)
 
-  /**
-   * The default number of reducers that rows routed by their file group hash over: enough that
-   * two of the file groups a write updates rarely share one, which the task of each then reads in full.
-   */
-  private val DEFAULT_FILE_GROUP_REDUCERS = 1 << 15
+  /** The number of reducers rows routed by their file group hash over, in place of [[fileGroupReducers]]. */
+  private[dataframe] val FILE_GROUP_REDUCERS = "hoodie.datasource.write.dataframe.file.group.reducers"
 
-  /** Lets a test route the file groups of a write over fewer reducers, so that they share them. */
-  @volatile private[dataframe] var fileGroupReducersForTests: Option[Int] = None
+  private val MAX_FILE_GROUP_REDUCERS = 1 << 15
+  private val MIN_FILE_GROUP_REDUCERS = 1 << 12
+  private val FILE_GROUP_REDUCER_CELLS = 1 << 25
+  private val REDUCERS_PER_LOCATABLE_FILE_GROUP = 8
+
+  /**
+   * The number of reducers rows located in a file group hash over, from the number of file groups
+   * they can be located in where the tagging bounds it, and the number of map tasks.
+   *
+   * The write task of a file group reads its whole reducer, so a file group pays for the rows of
+   * the file groups it shares a reducer with: about (touched - 1) / reducers of them. Each reducer
+   * costs every map task an 8-byte index entry and a bit of its map status, and the driver sums map
+   * output sizes over map tasks x reducers. Eight reducers per locatable file group keep the
+   * expected share under 1/8. Map tasks x reducers stays within 2^25: 2^15 reducers (a 256KB index
+   * per map task) up to 1,024 map tasks, fewer above that, but at least 2^12.
+   */
+  private[dataframe] def fileGroupReducers(locatableFileGroups: Option[Int], mapTasks: Int): Int = {
+    val withinCost = math.min(MAX_FILE_GROUP_REDUCERS,
+      math.max(MIN_FILE_GROUP_REDUCERS, FILE_GROUP_REDUCER_CELLS / math.max(1, mapTasks)))
+    locatableFileGroups.map(fileGroups => math.max(1L, REDUCERS_PER_LOCATABLE_FILE_GROUP.toLong * fileGroups))
+      .map(bound => math.min(withinCost.toLong, bound).toInt).getOrElse(withinCost)
+  }
 
   /**
    * The routing bucket of a row. Tagged updates pin to their file group. Inserts hash across
