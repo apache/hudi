@@ -101,16 +101,60 @@ optional `call` (a Spark SQL statement). Exit code 3 means the command needs Spa
    HUDI_SKILLS_TEST_TABLE=/path/to/table pytest hudi-ai-operator/tests/skills/hudi-timeline
    ```
 
-3. **Compare with `hudi-cli`.** Run the same command in `hudi-cli` on the same table and
-   compare row by row. The values must be equal; only column names differ.
+3. **Compare with `hudi-cli`.** Start `hudi-cli`
+   (`packaging/hudi-cli-bundle/hudi-cli-with-bundle.sh`), run `connect --path <table>`, run
+   the same command, and compare row by row. The values must be equal; only column names
+   differ. `hudi-cli` prints a text table and shows byte counts in a readable form
+   (`880.1 KB`), so compare the other columns exactly and the byte column by magnitude.
 4. **Install.** From an empty folder:
 
    ```
    npx skills add <path to this repository> --skill hudi-timeline -a claude-code -y
    ```
 
-   Check that `.claude/skills/hudi-timeline` holds `SKILL.md` and `scripts/`.
+   Check that `.claude/skills/hudi-timeline` holds `SKILL.md` and `scripts/`. Then install
+   every skill (`--skill '*'`) for the next step, because the other skills' descriptions
+   compete for the same question.
 5. **Ask an agent.** In that folder, ask in plain words, for example "which partitions did the
    recent commits touch on the table at /path/to/table". Check that the agent loads
    `hudi-timeline`, runs the expected script once with the expected arguments, and reports the
-   script's numbers unchanged.
+   script's numbers unchanged. To see the tool calls and not only the answer:
+
+   ```
+   claude -p "<question>" --allowedTools Skill "Bash(uv run:*)" Read \
+     --output-format stream-json --verbose
+   ```
+
+   Repeat this after every change to `SKILL.md`. A wording change can change which script
+   the agent picks.
+
+## Checklist before you open a PR
+
+Each item is something that went wrong, or nearly did, while these two commands were ported.
+
+- [ ] **The procedure was read in the code, not matched by name.** Check its parameters and
+      output columns. `show_commits` and `show_commit_partitions`, for example, take a catalog
+      table name and do not accept a path.
+- [ ] **The arithmetic mirrors the Java command, including null handling.** `commits show`
+      and `commit showpartitions` treat a missing `prevCommit` differently.
+- [ ] **Columns use the procedure's names.** Any column the engine cannot supply is listed in
+      the PR. hudi-rs has no completion time, so `commits_show.py` has no
+      `state_transition_time`.
+- [ ] **The command was run on a wide table** (hundreds of partitions or files), not only a
+      small one. If the result is long, the script caps it and offers a rollup. Otherwise the
+      agent aggregates the rows itself, and the numbers are no longer the script's.
+- [ ] **A failure returns the fixed error form.** The script never falls back to reading
+      table files. If hudi-rs cannot serve the command, it returns the `CALL` statement.
+- [ ] **The `CALL` statement was run once on Spark** to confirm it is valid. Its table name
+      comes from `hoodie.table.name`, which can differ from the catalog name; `SKILL.md` tells
+      the agent to say so.
+- [ ] **`SKILL.md` maps each kind of request to one script and one set of arguments**, and
+      keeps the rule to run the script as one plain command.
+- [ ] **The agent check passed with every skill installed**: one script call, the expected
+      arguments, the script's numbers unchanged.
+- [ ] **`hudi_skill_common.py` is identical in every skill that has it.** The installer copies
+      one skill folder at a time, so each skill carries a copy. Change all copies together.
+- [ ] **Every script pins the same `hudi` version** in its `# /// script` block.
+- [ ] **Tests are outside the skill folder** and no `__pycache__` folder is committed.
+- [ ] **The PR says which table versions and table types were run on real data**, and which
+      were covered by fake-timeline tests only.
