@@ -28,6 +28,7 @@ import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaField, HoodieSch
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType
 import org.apache.hudi.config.{HoodieBootstrapConfig, HoodieWriteConfig}
 import org.apache.hudi.core.io.storage.VariantShreddingInferenceFileWriter
+import org.apache.hudi.dataframe.HoodieDataFrameWriter
 import org.apache.hudi.keygen.NonpartitionedKeyGenerator
 import org.apache.hudi.testutils.DataSourceTestUtils
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
@@ -2773,40 +2774,40 @@ class TestVariantShreddingMixedLayouts extends HoodieSparkSqlTestBase with Varia
   test("Inference samples the head of a file; keys that only appear past the sample stay residual and read back") {
     assume(HoodieSparkUtils.gteqSpark4_1, SPARK_4_1_GATE)
 
+    // The inferrer only ever sees the buffered head of a file: MAX_BUFFERED_RECORDS records, or
+    // MAX_BUFFERED_BYTES (capped by the max file size) worth of them, whichever comes first.
+    val cap = VariantShreddingInferenceFileWriter.MAX_BUFFERED_RECORDS
+    val total = cap + 500
+    val tailJson = """concat('{"a":', id, ',"b":"b', id, '","late":', id, '}')"""
+    // Ids below the cap are plain ObjA - everything the sample can see; the tail adds a "late"
+    // key the inferred typed_value therefore cannot carry.
+    val rowJson = s"case when id < $cap then ${ObjA.jsonExpr} else $tailJson end"
+    val sourceSql = s"select cast(id as int) as id, parse_json($rowJson) as v, 1000L as ts " +
+      s"from range(0, $total, 1, 1)"
+
+    def assertHeadAndTailReads(tableName: String, leg: String): Unit = {
+      checkAnswer(s"select count(*) from $tableName")(Seq(total))
+      // Whole-table round trip: every row renders what was written, typed keys and residual
+      // "late" alike (a spot check would miss a systematically dropped residual). `is distinct
+      // from` rather than `<>`: a row whose variant reconstructed as NULL would make `<>` NULL
+      // too and slip past the count.
+      checkAnswer(
+        s"select count(*) from $tableName where cast(v as string) is distinct from $rowJson")(Seq(0))
+      // $.late resolves out of the residual for every tail row...
+      checkAnswer(s"select count(*) from $tableName " +
+        s"where id >= $cap and coalesce(variant_get(v, '$$.late', 'int'), -1) <> id")(Seq(0))
+      // ...and stays null over the sampled head, which never carried the key.
+      checkAnswer(s"select count(*) from $tableName " +
+        s"where id < $cap and variant_get(v, '$$.late', 'int') is not null")(Seq(0))
+      checkAnswer(s"select id, cast(v as string) from $tableName where id in (0, ${total - 1}) order by id")(
+        Seq(0, ObjA.expected(0)),
+        Seq(total - 1, s"""{"a":${total - 1},"b":"b${total - 1}","late":${total - 1}}""")
+      )
+    }
+
     // The head sample is the first rows of the insert in input order, which is the order the record
     // based write keeps; the DataFrame write path writes the inserts of a file group in record key order.
     withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "false") {
-      // The inferrer only ever sees the buffered head of a file: MAX_BUFFERED_RECORDS records, or
-      // MAX_BUFFERED_BYTES (capped by the max file size) worth of them, whichever comes first.
-      val cap = VariantShreddingInferenceFileWriter.MAX_BUFFERED_RECORDS
-      val total = cap + 500
-      val tailJson = """concat('{"a":', id, ',"b":"b', id, '","late":', id, '}')"""
-      // Ids below the cap are plain ObjA - everything the sample can see; the tail adds a "late"
-      // key the inferred typed_value therefore cannot carry.
-      val rowJson = s"case when id < $cap then ${ObjA.jsonExpr} else $tailJson end"
-      val sourceSql = s"select cast(id as int) as id, parse_json($rowJson) as v, 1000L as ts " +
-        s"from range(0, $total, 1, 1)"
-
-      def assertHeadAndTailReads(tableName: String, leg: String): Unit = {
-        checkAnswer(s"select count(*) from $tableName")(Seq(total))
-        // Whole-table round trip: every row renders what was written, typed keys and residual
-        // "late" alike (a spot check would miss a systematically dropped residual). `is distinct
-        // from` rather than `<>`: a row whose variant reconstructed as NULL would make `<>` NULL
-        // too and slip past the count.
-        checkAnswer(
-          s"select count(*) from $tableName where cast(v as string) is distinct from $rowJson")(Seq(0))
-        // $.late resolves out of the residual for every tail row...
-        checkAnswer(s"select count(*) from $tableName " +
-          s"where id >= $cap and coalesce(variant_get(v, '$$.late', 'int'), -1) <> id")(Seq(0))
-        // ...and stays null over the sampled head, which never carried the key.
-        checkAnswer(s"select count(*) from $tableName " +
-          s"where id < $cap and variant_get(v, '$$.late', 'int') is not null")(Seq(0))
-        checkAnswer(s"select id, cast(v as string) from $tableName where id in (0, ${total - 1}) order by id")(
-          Seq(0, ObjA.expected(0)),
-          Seq(total - 1, s"""{"a":${total - 1},"b":"b${total - 1}","late":${total - 1}}""")
-        )
-      }
-
       // The AVRO read reconstructs the residual rows through HoodieVariantReconstruction, SPARK
       // natively, so both record types have to serve the split.
       withVariantTable("head sample cow", "cow", props = Seq(NEW_FILE_GROUP_PER_COMMIT)) {
@@ -2860,6 +2861,21 @@ class TestVariantShreddingMixedLayouts extends HoodieSparkSqlTestBase with Varia
         assertBulkInsertOperation(tablePath, leg)
         val instant = latestCompletedInstant(tablePath)
         assertLayoutsByInstant(baseLayouts(tablePath), leg)(instant -> Some(Seq("a", "b")))
+        assertHeadAndTailReads(tableName, leg)
+      }
+    }
+
+    // On the DataFrame write path the head sample is the first keys in record key order, so the
+    // inferred layout is not pinned; every row still reads back as written.
+    withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true") {
+      withVariantTable("head sample dataframe write", "cow", props = Seq(NEW_FILE_GROUP_PER_COMMIT),
+        recordTypes = Seq(HoodieRecordType.SPARK)) { (tableName, tablePath, leg) =>
+        val dataFrameWrites = HoodieDataFrameWriter.writeCount(tablePath)
+        withWriteLayout(Inferred) {
+          spark.sql(s"insert into $tableName $sourceSql")
+        }
+        assertResult(dataFrameWrites + 1, s"[$leg] the insert did not take the DataFrame write path")(
+          HoodieDataFrameWriter.writeCount(tablePath))
         assertHeadAndTailReads(tableName, leg)
       }
     }
