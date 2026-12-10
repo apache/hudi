@@ -71,6 +71,7 @@ import static org.apache.hudi.common.table.timeline.InstantComparison.compareTim
 public class TimelineArchiverV2<T extends HoodieAvroPayload, I, K, O> implements HoodieTimelineArchiver<T, I, K, O> {
 
   private final HoodieWriteConfig config;
+  private boolean skipLeftOverMarkerDeletes = false;
   private final int maxInstantsToKeep;
   private final int minInstantsToKeep;
   private final HoodieTable<T, I, K, O> table;
@@ -391,9 +392,19 @@ public class TimelineArchiverV2<T extends HoodieAvroPayload, I, K, O> implements
   }
 
   private void deleteAnyLeftOverMarkers(HoodieEngineContext context, ActiveAction activeAction) {
-    WriteMarkers writeMarkers = WriteMarkersFactory.get(config.getMarkersType(), table, activeAction.getInstantTime());
-    if (writeMarkers.deleteMarkerDir(context, config.getMarkersDeleteParallelism())) {
-      log.info("Cleaned up left over marker directory for instant: {}", activeAction);
+    if (skipLeftOverMarkerDeletes) {
+      return;
+    }
+    try {
+      WriteMarkers writeMarkers = WriteMarkersFactory.get(config.getMarkersType(), table, activeAction.getInstantTime());
+      if (writeMarkers.deleteMarkerDir(context, config.getMarkersDeleteParallelism())) {
+        log.info("Cleaned up left over marker directory for instant: {}", activeAction);
+      }
+    } catch (Exception e) {
+      // The instant is complete, so its markers are garbage: a failed delete must not block archiving it.
+      // Skip the rest of this round's deletes so an unresponsive marker service cannot hold the archival lock.
+      skipLeftOverMarkerDeletes = true;
+      log.error("Failed to delete left over marker directory for instant: {}; skipping the remaining left over marker deletes of this round", activeAction, e);
     }
   }
 }
