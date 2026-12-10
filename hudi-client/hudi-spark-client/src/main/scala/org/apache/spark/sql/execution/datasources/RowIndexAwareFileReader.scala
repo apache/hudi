@@ -20,20 +20,22 @@
 package org.apache.spark.sql.execution.datasources
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hudi.{HoodieSparkUtils, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME
 import org.apache.hudi.common.util
 import org.apache.hudi.storage.StorageConfiguration
-import org.apache.parquet.schema.MessageType
+import org.apache.parquet.schema.{LogicalTypeAnnotation, MessageType, Type}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{AtomicType, StructType}
 
+import scala.collection.JavaConverters._
+
 /**
- * Reads base files with the vectorized reader where it reads them as the row reader does: the
- * read asks for no row index (position-based merging needs it, and the vectorized reader does not
- * fill it) and every requested column is atomic (the vectorized reader refuses a nested column
- * whose type changed, which a write cannot rule out up front). Other reads take the row reader.
+ * Reads base files with the vectorized reader where it reads them as the row reader does, and
+ * other reads with the row reader. The gate is evaluated per read from the read's own schemas,
+ * so it holds on executors without the session conf.
  */
 class RowIndexAwareFileReader(vectorizedReader: SparkColumnarFileReader,
                               rowReader: SparkColumnarFileReader) extends SparkColumnarFileReader {
@@ -44,9 +46,36 @@ class RowIndexAwareFileReader(vectorizedReader: SparkColumnarFileReader,
                     filters: Seq[Filter],
                     storageConf: StorageConfiguration[Configuration],
                     tableSchemaOpt: util.Option[MessageType]): Iterator[InternalRow] = {
-    val vectorized = !requiredSchema.fieldNames.contains(ROW_INDEX_TEMPORARY_COLUMN_NAME) &&
-      requiredSchema.fields.forall(_.dataType.isInstanceOf[AtomicType])
-    val reader = if (vectorized) vectorizedReader else rowReader
+    val reader = if (RowIndexAwareFileReader.canReadVectorized(requiredSchema, tableSchemaOpt)) vectorizedReader else rowReader
     reader.read(file, requiredSchema, partitionSchema, internalSchemaOpt, filters, storageConf, tableSchemaOpt)
+  }
+}
+
+object RowIndexAwareFileReader {
+
+  /**
+   * Whether a write-side base file read may take the vectorized reader. It excludes what the query
+   * path (HoodieFileGroupReaderBasedFileFormat) excludes: VECTOR columns, which reach the reader as
+   * binary, a variant on Spark 4.1+, and below Spark 3.5 a table with a timestamp-millis column. A
+   * variant is matched by its type name, as this module compiles against Spark versions without one.
+   * It also excludes a read that asks for the row index (position-based merging needs it, and the
+   * vectorized reader does not fill it) and a non-atomic column (the vectorized reader refuses a
+   * nested column whose type changed, which a write cannot rule out up front), which covers the
+   * nested variants and variant projections the query path excludes.
+   */
+  private def canReadVectorized(requiredSchema: StructType, tableSchemaOpt: util.Option[MessageType]): Boolean =
+    !requiredSchema.fieldNames.contains(ROW_INDEX_TEMPORARY_COLUMN_NAME) &&
+      requiredSchema.fields.forall(_.dataType.isInstanceOf[AtomicType]) &&
+      SparkFileFormatInternalRowReaderContext.detectVectorColumnsFromMetadata(requiredSchema).isEmpty &&
+      !(HoodieSparkUtils.gteqSpark4_1 && requiredSchema.fields.exists(_.dataType.typeName == "variant")) &&
+      (HoodieSparkUtils.gteqSpark3_5 || !(tableSchemaOpt.isPresent && hasTimestampMillis(tableSchemaOpt.get)))
+
+  private def hasTimestampMillis(fieldType: Type): Boolean = if (fieldType.isPrimitive) {
+    fieldType.getLogicalTypeAnnotation match {
+      case ts: LogicalTypeAnnotation.TimestampLogicalTypeAnnotation => ts.getUnit == LogicalTypeAnnotation.TimeUnit.MILLIS
+      case _ => false
+    }
+  } else {
+    fieldType.asGroupType.getFields.asScala.exists(hasTimestampMillis)
   }
 }
