@@ -524,6 +524,28 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
     assertTrue(run.logged(InconclusiveCause.RLI_REVERTED_DURING_SCAN.marker()));
   }
 
+  /**
+   * A rollback after the pin and before the reads removes the rolled-back deltacommit's log files
+   * while their slice stays latest. The missing file is the revert's doing, not lost storage.
+   */
+  @ParameterizedTest
+  @MethodSource("morShapes")
+  void rollbackThatRemovesAPinnedLogFileIsARevertNotLostStorage(HoodieTableType type, boolean partitioned)
+      throws Exception {
+    createTable(type, partitioned);
+    String latest = latestCompletedCommit();
+    RliRun run = runWith(afterPin(tPrev -> {
+      try (SparkRDDWriteClient client = getHoodieWriteClient(rliWriteConfig().build())) {
+        assertTrue(client.rollback(latest));
+      }
+    }));
+    String reason = run.assertInconclusive(InconclusiveCause.RLI_REVERTED_DURING_SCAN);
+    assertTrue(run.passed);
+    assertTrue(reason.contains("reverts " + latest), reason);
+    assertTrue(run.logged(InconclusiveCause.RLI_REVERTED_DURING_SCAN.marker()));
+    assertFalse(run.logged(InconclusiveCause.RLI_LISTED_FILE_MISSING.marker()), "a revert is not lost storage");
+  }
+
   /** A rollback of a pinned completed instant that is still requested or inflight at T_aft. */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})

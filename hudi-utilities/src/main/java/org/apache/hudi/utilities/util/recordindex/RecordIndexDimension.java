@@ -252,14 +252,19 @@ public final class RecordIndexDimension {
     private final FileSystemViewStorageConfig remoteViewConfig;
     private final List<String> partitions;
     private final long sliceCount;
+    private final HoodieSchema tableSchema;
+    private final ReaderContextFactory<?> readerContexts;
 
     private DataSide(HoodieTimeline tPrev, HoodieTableMetaClient metaClient, FileSystemViewStorageConfig remoteViewConfig,
-                     List<String> partitions, long sliceCount) {
+                     List<String> partitions, long sliceCount, HoodieSchema tableSchema,
+                     ReaderContextFactory<?> readerContexts) {
       this.tPrev = tPrev;
       this.metaClient = metaClient;
       this.remoteViewConfig = remoteViewConfig;
       this.partitions = partitions;
       this.sliceCount = sliceCount;
+      this.tableSchema = tableSchema;
+      this.readerContexts = readerContexts;
     }
 
     public HoodieTimeline getTPrev() {
@@ -328,7 +333,17 @@ public final class RecordIndexDimension {
       for (String partition : partitions) {
         sliceCount += servedView.getLatestFileSlices(partition).count();
       }
-      DataSide data = new DataSide(tPrev, frozen, remoteViewConfig, partitions, sliceCount);
+      // Both read commit metadata, so both resolve inside the bracket: a revert after it deletes those files.
+      HoodieSchema tableSchema;
+      try {
+        tableSchema = new TableSchemaResolver(frozen).getTableSchema();
+      } catch (IOException e) {
+        throw e;
+      } catch (Exception e) {
+        throw new IOException("Could not resolve the table schema at the pinned timeline of " + frozen.getBasePath(), e);
+      }
+      ReaderContextFactory<?> readerContexts = listingContext.getReaderContextFactory(frozen);
+      DataSide data = new DataSide(tPrev, frozen, remoteViewConfig, partitions, sliceCount, tableSchema, readerContexts);
 
       HoodieTableMetaClient mdtClient = HoodieTableMetaClient.builder()
           .setConf(dataMetaClient.getStorageConf().newInstance())
@@ -432,16 +447,17 @@ public final class RecordIndexDimension {
         pin.index.slices.size(), estimatedRows, tasks);
     LongAccumulator writeFailures = jsc.sc().longAccumulator("mdtValidatorV2RecordIndexReportWriteFailures");
     RecordIndexTally tally = match(rows, tasks, settings, pin.data.metaClient.getStorageConf(), writeFailures);
-    // Reads run inside the match's shuffle, so this is the only point at which a missed read is known.
-    if (readFailures.any()) {
-      return Result.inconclusive(settings, missingFileInconclusive(engineContext, settings, pin, readFailures,
-          missing.value(), System.currentTimeMillis() - startMs), new RecordIndexTally(0));
-    }
+    // A revert removes files whose slice stays latest, so it is checked before a missed read is read as lost storage.
     HoodieTimeline tAft = readTAft.get();
     Option<String> unstable = revertedCompletedInstant(pin.data.tPrev, tAft, pin.data.metaClient.getInstantGenerator());
     if (unstable.isPresent()) {
       return Result.inconclusive(settings, new Inconclusive(InconclusiveCause.RLI_REVERTED_DURING_SCAN, unstable.get()),
-          tally);
+          readFailures.any() ? new RecordIndexTally(0) : tally);
+    }
+    // Reads run inside the match's shuffle, so this is the only point at which a missed read is known.
+    if (readFailures.any()) {
+      return Result.inconclusive(settings, missingFileInconclusive(engineContext, settings, pin, readFailures,
+          missing.value(), System.currentTimeMillis() - startMs), new RecordIndexTally(0));
     }
     LOG.info("Record index validation (v2) of table {} completed in {} ms: {}", settings.getBasePath(),
         System.currentTimeMillis() - startMs, tally);
@@ -633,8 +649,8 @@ public final class RecordIndexDimension {
     FileSystemViewStorageConfig remoteViewConfig = data.remoteViewConfig;
     Properties props = settings.getProps();
     RecordIndexLayout layout = pin.index.layout;
-    HoodieSchema tableSchema = new TableSchemaResolver(dataMetaClient).getTableSchema();
-    ReaderContextFactory<?> readerContexts = engineContext.getReaderContextFactory(dataMetaClient);
+    HoodieSchema tableSchema = data.tableSchema;
+    ReaderContextFactory<?> readerContexts = data.readerContexts;
     int listTasks = Math.max(1, Math.min(data.partitions.size(), settings.getReadParallelism()));
     int readTasks = (int) Math.max(1, Math.min(data.sliceCount, settings.getReadParallelism()));
     return jsc.parallelize(data.partitions, listTasks)
