@@ -727,7 +727,6 @@ public final class RecordIndexDimension {
     return Option.empty();
   }
 
-
   private static Option<String> completeReport(RecordIndexRunSettings settings, HoodieTableMetaClient dataMetaClient,
                                                RecordIndexTally tally, long writeFailures) {
     if (!settings.getReportDir().isPresent()) {
