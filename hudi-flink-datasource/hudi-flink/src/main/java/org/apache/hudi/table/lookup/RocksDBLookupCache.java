@@ -22,6 +22,7 @@ import org.apache.hudi.common.serialization.CustomSerializer;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.common.util.collection.RocksDBDAO;
 
+import com.fasterxml.jackson.core.io.NumberOutput;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.core.memory.DataInputDeserializer;
@@ -60,6 +61,8 @@ public class RocksDBLookupCache implements LookupCache {
 
   /** Reusable serialization buffer — single-threaded use only. */
   private final DataOutputSerializer keyOutputBuffer = new DataOutputSerializer(64);
+  // A signed long needs at most 19 decimal digits and a minus sign.
+  private final byte[] counterBuffer = new byte[20];
   private final DataOutputSerializer rowOutputBuffer = new DataOutputSerializer(256);
   private final DataInputDeserializer rowInputBuffer = new DataInputDeserializer();
 
@@ -80,11 +83,8 @@ public class RocksDBLookupCache implements LookupCache {
   @Override
   public void addRow(RowData key, RowData row) throws IOException {
     serializeKeyPrefix(key);
-    String counter = Long.toString(rowCounter++);
-    // Flink's writeBytes(String) can advance past the digits and expose stale buffer contents.
-    for (int i = 0; i < counter.length(); i++) {
-      keyOutputBuffer.writeByte(counter.charAt(i));
-    }
+    int counterLength = NumberOutput.outputLong(rowCounter++, counterBuffer, 0);
+    keyOutputBuffer.write(counterBuffer, 0, counterLength);
     writeBuffer.add(rocksDBDAO, keyOutputBuffer.getCopyOfBuffer(), serializeRow(row));
   }
 
