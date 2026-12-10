@@ -72,7 +72,6 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -659,29 +658,38 @@ class TestHoodieMetadataTableValidatorV2RecordIndex extends ValidatorV2RecordInd
   }
 
   /**
-   * The executors read through the meta client frozen at the pin, not the validator's shared one: a
-   * commit after the pin, picked up by reloading the shared client, does not reach the data side.
+   * The executors read through the meta client frozen at the pin, not the validator's shared one. An
+   * older write completing after the pin lands inside the pinned bound, so a shared client reloaded
+   * after the pin would leak its delete blocks to the data side as STALE entries.
    */
   @Test
   void reloadingTheSharedMetaClientAfterThePinDoesNotMoveTheDataSide() throws Exception {
-    createTable(HoodieTableType.COPY_ON_WRITE, false);
-    int keysAtPin = live.size();
-    HoodieMetadataTableValidatorV2 validator = validator(ValidationMode.EXHAUSTIVE, false);
-    validator.setPhaseObserver(afterPin(tPrev -> {
-      insert(rliWriteConfig().build(), 25);
-      // No accessor exposes the validator's own meta client; reloading it is the regression being guarded.
-      Field shared = HoodieMetadataTableValidatorV2.class.getDeclaredField("metaClient");
-      shared.setAccessible(true);
-      HoodieTableMetaClient sharedClient = (HoodieTableMetaClient) shared.get(validator);
-      sharedClient.reloadActiveTimeline();
-      assertTrue(sharedClient.getActiveTimeline().filterCompletedInstants().lastInstant().get()
-          .compareTo(tPrev.filterCompletedInstants().lastInstant().get()) > 0, "the shared client must have moved");
-    }));
-    RliRun run = run(validator);
-    run.assertOutcome(Outcome.PASS);
-    assertEquals(keysAtPin, run.result.getTally().count(RecordIndexVerdict.MATCH));
-    assertEquals(0, run.result.getTally().findingCount());
-    assertFalse(validator.getRunReports().get().isUsable(), "an RLI-only run publishes no file-slice findings");
+    createTable(HoodieTableType.MERGE_ON_READ, false);
+    HoodieWriteConfig multiWriter = multiWriterConfig();
+    try (SparkRDDWriteClient older = getHoodieWriteClient(multiWriter, false)) {
+      String olderInstant = older.startCommit();
+      List<HoodieKey> keys = new ArrayList<>(live.values()).subList(0, 15).stream()
+          .map(HoodieRecord::getKey).collect(Collectors.toList());
+      List<WriteStatus> statuses = older.delete(jsc.parallelize(keys, 2), olderInstant).collect();
+      assertNoWriteErrors(statuses);
+      insert(multiWriter, 20);
+      int keysAtPin = live.size();
+      HoodieTableMetaClient sharedClient = HoodieTableMetaClient.reload(metaClient);
+      HoodieMetadataTableValidatorV2 validator = new HoodieMetadataTableValidatorV2(jsc,
+          rliConfig(ValidationMode.EXHAUSTIVE, false), new Properties(), Option.of(sharedClient));
+      validator.setPhaseObserver(afterPin(tPrev -> {
+        assertTrue(tPrev.filterInflightsAndRequested().containsInstant(olderInstant));
+        assertTrue(compare(olderInstant, tPrev.filterCompletedInstants().lastInstant().get().requestedTime()) < 0);
+        assertTrue(older.commit(olderInstant, jsc.parallelize(statuses)));
+        assertTrue(sharedClient.reloadActiveTimeline().filterCompletedInstants().containsInstant(olderInstant),
+            "the shared client must have moved");
+      }));
+      RliRun run = run(validator);
+      run.assertOutcome(Outcome.PASS);
+      assertEquals(keysAtPin, run.result.getTally().count(RecordIndexVerdict.MATCH));
+      assertEquals(0, run.result.getTally().findingCount());
+      assertFalse(validator.getRunReports().get().isUsable(), "an RLI-only run publishes no file-slice findings");
+    }
   }
 
   private Set<String> completedMetadataLogCompactions() throws IOException {
