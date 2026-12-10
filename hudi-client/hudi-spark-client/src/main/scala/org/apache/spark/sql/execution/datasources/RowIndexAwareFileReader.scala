@@ -27,12 +27,13 @@ import org.apache.hudi.storage.StorageConfiguration
 import org.apache.parquet.schema.MessageType
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.sources.Filter
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{AtomicType, StructType}
 
 /**
- * Reads base files with the vectorized reader, except where the read asks for the row index
- * that position-based merging uses: the vectorized reader does not fill it, so those reads take
- * the row reader.
+ * Reads base files with the vectorized reader where it reads them as the row reader does: the
+ * read asks for no row index (position-based merging needs it, and the vectorized reader does not
+ * fill it) and every requested column is atomic (the vectorized reader refuses a nested column
+ * whose type changed, which a write cannot rule out up front). Other reads take the row reader.
  */
 class RowIndexAwareFileReader(vectorizedReader: SparkColumnarFileReader,
                               rowReader: SparkColumnarFileReader) extends SparkColumnarFileReader {
@@ -43,7 +44,9 @@ class RowIndexAwareFileReader(vectorizedReader: SparkColumnarFileReader,
                     filters: Seq[Filter],
                     storageConf: StorageConfiguration[Configuration],
                     tableSchemaOpt: util.Option[MessageType]): Iterator[InternalRow] = {
-    val reader = if (requiredSchema.fieldNames.contains(ROW_INDEX_TEMPORARY_COLUMN_NAME)) rowReader else vectorizedReader
+    val vectorized = !requiredSchema.fieldNames.contains(ROW_INDEX_TEMPORARY_COLUMN_NAME) &&
+      requiredSchema.fields.forall(_.dataType.isInstanceOf[AtomicType])
+    val reader = if (vectorized) vectorizedReader else rowReader
     reader.read(file, requiredSchema, partitionSchema, internalSchemaOpt, filters, storageConf, tableSchemaOpt)
   }
 }
