@@ -44,6 +44,7 @@ import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.api.java.tuple.Tuple3;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.base.source.hybrid.HybridSource;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
@@ -54,6 +55,8 @@ import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.Collector;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -124,6 +127,23 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
       }
       assertEquals(expectedFiredBeforeEnd, firedBeforeEnd);
     }
+  }
+
+  @Test
+  @Timeout(120)
+  void testBoundedHudiStagesInHybridSource() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_COPY_ON_WRITE);
+    TestData.writeData(TestData.DATA_SET_INSERT.subList(0, 1), conf);
+    RowType rowType = TestConfigurations.ROW_TYPE;
+    HoodieSource<RowData> source = createSource(conf, rowType, null);
+    HybridSource<RowData> hybrid = HybridSource.builder(source).addSource(source).build();
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setRuntimeMode(RuntimeExecutionMode.STREAMING);
+    env.setParallelism(1);
+    List<String> ids = env.fromSource(hybrid, WatermarkStrategy.noWatermarks(), "hybrid", InternalTypeInfo.of(rowType))
+        .map(row -> row.getString(0).toString()).returns(Types.STRING).executeAndCollect(3);
+    assertEquals(List.of("id1", "id1"), ids);
   }
 
   private Configuration writeTable() throws Exception {

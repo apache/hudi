@@ -57,7 +57,8 @@ public class HoodieSourceReader<T> extends
   @Nullable
   private final CommitBoundaryWatermarkEmitter<?> watermarkEmitter;
 
-  // Flink can restore splits before the coordinator registers the reader and pushes its current state.
+  // Flink can restore splits with their checkpointed positions before registering this reader.
+  // Hold them here until the enumerator sends the current TableState, then hand them to the fetcher.
   private final List<HoodieSourceSplit> splitsAwaitingTableState = new ArrayList<>();
   @Nullable
   private TableState tableState;
@@ -97,8 +98,7 @@ public class HoodieSourceReader<T> extends
 
   @Override
   public void start() {
-    // We request a split only if we did not get splits during the checkpoint restore.
-    // Otherwise, reader restarts will keep requesting more and more splits.
+    // A restored split waiting for TableState already belongs to this reader, even if the base reader counts zero.
     if (getNumberOfCurrentlyAssignedSplits() == 0 && splitsAwaitingTableState.isEmpty()) {
       requestSplit(Collections.emptyList(), Collections.emptyList());
     }
@@ -127,6 +127,7 @@ public class HoodieSourceReader<T> extends
     if (event instanceof TableStateEvent) {
       tableState = ((TableStateEvent) event).getTableState();
       if (!splitsAwaitingTableState.isEmpty()) {
+        // The fetcher uses this list asynchronously, so give it a copy before clearing the waiting list.
         assignWithCurrentState(new ArrayList<>(splitsAwaitingTableState));
         splitsAwaitingTableState.clear();
         if (noMoreSplits) {
@@ -141,12 +142,14 @@ public class HoodieSourceReader<T> extends
   @Override
   public List<HoodieSourceSplit> snapshotState(long checkpointId) {
     List<HoodieSourceSplit> splits = super.snapshotState(checkpointId);
+    // The base reader only snapshots splits passed to super.addSplits. A checkpoint can arrive while others still wait.
     splits.addAll(splitsAwaitingTableState);
     return splits;
   }
 
   @Override
   public void notifyNoMoreSplits() {
+    // Defer this signal while splits are waiting so the base reader cannot report END_OF_INPUT before it sees them.
     noMoreSplits = true;
     if (splitsAwaitingTableState.isEmpty()) {
       super.notifyNoMoreSplits();

@@ -21,6 +21,7 @@ package org.apache.hudi.source.split;
 import org.apache.hudi.client.HoodieFlinkWriteClient;
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
 import org.apache.hudi.client.timeline.TimelineArchiverV2;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieTimelineTimeZone;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -52,6 +53,7 @@ import org.apache.flink.configuration.Configuration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 
@@ -272,14 +274,28 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     assertNull(noNewData.getReaderTableState());
   }
 
+  @ParameterizedTest
+  @CsvSource({", true", "false, true", "true, false"})
+  void testSkipsUnusedSchemaHistory(String schemaOnRead, boolean resolvesSchemaVersions) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    if (schemaOnRead != null) {
+      conf.setString(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key(), schemaOnRead);
+    }
+    HoodieTableMetaClient planningClient = Mockito.spy(HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE));
+    HoodieScanContext.builder().conf(conf).resolvesSchemaVersions(resolvesSchemaVersions).build().captureReaderTableState(planningClient);
+    verify(planningClient, never()).getStorage();
+  }
+
   @Test
   void testBaseFileSchemaHistoryIsFrozenAtDiscovery() throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.setString(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key(), "true");
     conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
     conf.set(FlinkOptions.READ_AS_STREAMING, true);
     metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
+    // DataStream callers can supply a schema-aware reader without explicitly requesting history.
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(HoodieScanContext.builder()
-        .conf(conf).path(new StoragePath(basePath)).rowType(TestConfigurations.ROW_TYPE).resolvesSchemaVersions(true).build());
+        .conf(conf).path(new StoragePath(basePath)).rowType(TestConfigurations.ROW_TYPE).build());
     FileBasedInternalSchemaStorageManager history = new FileBasedInternalSchemaStorageManager(metaClient);
 
     HoodieTestTable table = HoodieTestTable.of(metaClient);

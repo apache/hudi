@@ -57,6 +57,9 @@ import java.util.concurrent.atomic.AtomicReference;
 abstract class AbstractHoodieSplitEnumerator
     implements SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState>,
     SupportsHandleExecutionAttemptSourceEvent {
+  // Delivery to the sole reader of a context that does not expose attempt numbers (e.g. HybridSource).
+  private static final int SUBTASK_ONLY = -1;
+
   // Table name
   protected final String tableName;
   // Split provider that provide Hoodie split for split request
@@ -72,7 +75,8 @@ abstract class AbstractHoodieSplitEnumerator
 
   protected final HoodieScanContext scanContext;
   private final boolean restored;
-  // A key means this subtask was sent state; its set tracks which attempts have the current version.
+  // Speculative attempts for the same subtask have separate readers, each of which needs the current table state once.
+  // On a state change, clear the attempt sets but keep the subtask IDs so addReader can recognize a replacement.
   private final Map<Integer, Set<Integer>> attemptsWithTableState = new HashMap<>();
   private TableStateEvent currentTableState;
 
@@ -175,7 +179,8 @@ abstract class AbstractHoodieSplitEnumerator
     boolean replacement = attemptsWithTableState.remove(subtaskId) != null;
     if (restored || replacement) {
       // Flink may have restored splits directly to this reader. There may be no new assignment to trigger a push.
-      if ((replacement || currentTableState == null) && scanContext != null) {
+      // Only a restored coordinator can lack state here. A replacement reuses the last discovery's state.
+      if (currentTableState == null && scanContext != null) {
         updateTableState(scanContext.loadCurrentReaderTableState());
       }
       sendTableStateToReaders(subtaskId);
@@ -259,10 +264,20 @@ abstract class AbstractHoodieSplitEnumerator
   }
 
   private void sendTableStateToReaders(int subtaskId) {
-    if (currentTableState != null) {
-      // Flink delivers each assignment to all registered attempts of this subtask.
-      enumeratorContext.registeredReadersOfAttempts().get(subtaskId).keySet().forEach(attempt -> sendTableState(subtaskId, attempt));
+    if (currentTableState == null || attemptsWithTableState.getOrDefault(subtaskId, Collections.emptySet()).contains(SUBTASK_ONLY)) {
+      return;
     }
+    Map<Integer, Map<Integer, ReaderInfo>> readers;
+    try {
+      readers = enumeratorContext.registeredReadersOfAttempts();
+    } catch (UnsupportedOperationException e) {
+      // HybridSource's context exposes only subtask-level registration and event delivery.
+      enumeratorContext.sendEventToSourceReader(subtaskId, currentTableState);
+      attemptsWithTableState.computeIfAbsent(subtaskId, key -> new HashSet<>()).add(SUBTASK_ONLY);
+      return;
+    }
+    // Flink delivers each assignment to all registered attempts of this subtask.
+    readers.get(subtaskId).keySet().forEach(attempt -> sendTableState(subtaskId, attempt));
   }
 
   private void sendTableState(int subtaskId, int attemptNumber) {

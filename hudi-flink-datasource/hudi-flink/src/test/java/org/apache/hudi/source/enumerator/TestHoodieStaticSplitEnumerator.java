@@ -22,6 +22,7 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.split.DefaultHoodieSplitProvider;
 import org.apache.hudi.source.split.GlobalHoodieSplitProvider;
 import org.apache.hudi.source.split.HoodieSourceSplit;
@@ -54,6 +55,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 /**
  * Test cases for {@link HoodieStaticSplitEnumerator}.
@@ -131,6 +135,8 @@ public class TestHoodieStaticSplitEnumerator {
 
   @Test
   public void testAddSplitsBack() {
+    HoodieScanContext scanContext = mock(HoodieScanContext.class);
+    enumerator = new HoodieStaticSplitEnumerator("test-table", context, splitProvider, scanContext, false);
     discover("first", split2);
     enumerator.start();
     ReaderInfo reader = new ReaderInfo(0, "localhost");
@@ -144,6 +150,7 @@ public class TestHoodieStaticSplitEnumerator {
     context.registerReader(reader, 1);
     enumerator.addReader(0);
     assertEquals(List.of("first"), context.tableStateVersions.get(Pair.of(0, 1)));
+    verify(scanContext, never()).loadCurrentReaderTableState();
     enumerator.handleSplitRequest(0, "localhost");
     assertEquals(List.of(split2, split2), context.getAssignedSplits().get(0));
   }

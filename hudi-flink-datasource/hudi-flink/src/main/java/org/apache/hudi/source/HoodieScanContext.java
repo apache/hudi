@@ -27,6 +27,7 @@ import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
 import org.apache.hudi.storage.StoragePath;
@@ -67,8 +68,9 @@ public class HoodieScanContext implements Serializable {
   private final boolean skipInsertOverwrite;
   // cdc enabled
   private final boolean cdcEnabled;
-  // Whether the reader has a nonempty internal query schema and will resolve file/log schema versions.
-  private final boolean resolvesSchemaVersions;
+  // With schema-on-read enabled, DataStream readers may need history. SQL can rule it out from the query schema.
+  @Builder.Default
+  private final boolean resolvesSchemaVersions = true;
   // is streaming mode
   private final boolean isStreaming;
   // Partition pruner
@@ -95,7 +97,7 @@ public class HoodieScanContext implements Serializable {
     // Commit visibility is independent of the incremental range and skip filters on the splits.
     Option<CommittedInstants> committed = needsCommittedInstants
         ? Option.of(CommittedInstants.fromCommitsTimeline(metaClient.getCommitsTimeline())) : Option.empty();
-    Option<String> schemaHistory = resolvesSchemaVersions
+    Option<String> schemaHistory = resolvesSchemaVersions && OptionsResolver.isSchemaEvolutionEnabled(conf)
         ? Option.of(new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr()) : Option.empty();
     return TableState.of(metaClient.getBasePath(), metaClient.getTableConfig(), committed, schemaHistory);
   }
