@@ -208,6 +208,71 @@ class TestMetadataKeyedLookup {
   }
 
   @Test
+  def testLocatesManyKeysInABaseFileOfSeveralBlocksUnderSeveralLogFiles(): Unit = {
+    val path = tempDir.resolve("lookup_many_keys").toString
+    var ts = 0L
+    def write(operation: String, keys: Seq[String], compactAfterDeltaCommits: Int): Unit = {
+      ts += 1
+      spark.createDataFrame(keys.map(key => Row(key, "p1", ts)).asJava, schema).write.format("hudi")
+        .option("hoodie.table.name", "test_keyed_lookup_table")
+        .option(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key, "false")
+        .option(DataSourceWriteOptions.RECORDKEY_FIELD.key, "key")
+        .option(DataSourceWriteOptions.PARTITIONPATH_FIELD.key, "partition")
+        .option("hoodie.datasource.write.precombine.field", "ts")
+        .option(DataSourceWriteOptions.OPERATION.key, operation)
+        .option("hoodie.index.type", "RECORD_INDEX")
+        .option("hoodie.metadata.record.index.enable", "true")
+        .option("hoodie.metadata.record.index.min.filegroup.count", "1")
+        .option("hoodie.metadata.record.index.max.filegroup.count", "1")
+        .option("hoodie.metadata.compact.max.delta.commits", compactAfterDeltaCommits.toString)
+        .option("hoodie.embed.timeline.server", "false")
+        .mode(SaveMode.Append)
+        .save(path)
+    }
+
+    // The keys of the first write take more than 3 MB, and a block of an HFile holds 1 MB of
+    // keys and values at most: the base file they are compacted into has four blocks or more.
+    val random = new java.util.Random(5)
+    val keys = (0 until 40000).map(i => f"key-$i%06d-${new java.util.UUID(random.nextLong(), random.nextLong())}-${new java.util.UUID(random.nextLong(), random.nextLong())}")
+    Assertions.assertTrue(keys.map(_.length.toLong).sum > 3L * 1024 * 1024)
+    write("bulk_insert", keys, compactAfterDeltaCommits = 1)
+    write("upsert", Seq("late-0"), compactAfterDeltaCommits = 1)
+    write("upsert", Seq("late-1"), compactAfterDeltaCommits = 1)
+    // The entries of the writes from here on stay in log files, over the base file
+    val inserted = (0 until 300).map(i => f"key-${i * 133}%06d-inserted")
+    write("upsert", inserted, compactAfterDeltaCommits = 100)
+    val deleted = keys.zipWithIndex.filter(_._2 % 97 == 0).map(_._1) ++ inserted.take(100)
+    write("delete", deleted, compactAfterDeltaCommits = 100)
+    val writtenAgain = deleted.zipWithIndex.filter(_._2 % 2 == 0).map(_._1)
+    write("upsert", writtenAgain, compactAfterDeltaCommits = 100)
+    val deletedLater = keys.zipWithIndex.filter(_._2 % 211 == 5).map(_._1)
+    write("delete", deletedLater, compactAfterDeltaCommits = 100)
+    val live = keys.toSet ++ Set("late-0", "late-1") ++ inserted -- deleted ++ writtenAgain -- deletedLater
+
+    // Keys of every block of the base file, the keys of the log files, and keys of neither between them
+    val absent = (0 until 500).map(i => f"key-${i * 79}%06d-absent") ++ absentKeys
+    val lookedUp = (keys.zipWithIndex.filter(_._2 % 7 == 0).map(_._1) ++ inserted ++ deleted ++ deletedLater ++ absent ++ Seq("late-0", "late-1")).distinct
+    val metaClient = createMetaClient(path)
+    val metadata = new HoodieBackedTableMetadata(new HoodieLocalEngineContext(metaClient.getStorageConf), metaClient.getStorage,
+      HoodieMetadataConfig.newBuilder().enable(true).build(), path)
+    try {
+      val slices = metadata.getFilegroupsForPartition(MetadataPartitionType.RECORD_INDEX)
+      Assertions.assertEquals(1, slices.size)
+      val slice = slices.get(0)
+      Assertions.assertTrue(slice.getBaseFile.isPresent, s"base file of $slice")
+      Assertions.assertTrue(slice.getLogFiles.count() >= 4, s"log files of $slice")
+      val expected = metadata.readRecordIndexLocationsWithKeys(HoodieListData.eager(lookedUp.asJava))
+        .collectAsList().asScala.map(pair => pair.getKey -> pair.getValue).toMap
+      val actual = lookUp(metadata, slice, lookedUp)
+      Assertions.assertEquals(expected, actual)
+      Assertions.assertEquals(lookedUp.filter(live).toSet, actual.keySet)
+      Assertions.assertTrue(actual.size > 5000 && actual.size < lookedUp.size - 500, s"${actual.size} of ${lookedUp.size} keys located")
+    } finally {
+      metadata.close()
+    }
+  }
+
+  @Test
   def testLookupIsNotOpenedWithoutARecordIndex(): Unit = {
     val path = tempDir.resolve("lookup_without_record_index").toString
     spark.createDataFrame(Seq(Row("a01", "p1", 1L)).asJava, schema).write.format("hudi")
