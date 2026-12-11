@@ -2641,6 +2641,37 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  @Disabled("The row create handle of the DataFrame write path ignores hoodie.writestatus.class: inserts into new file groups get a plain WriteStatus")
+  @Test
+  def testWriteStatusClassOfEachWriteOnBothPaths(): Unit = {
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_write_status_class_$enabled").toString
+      val opts = inspectWrites ++ Map(
+        "hoodie.writestatus.class" -> classOf[TaggedWriteStatus].getName,
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p2", 1L, "a2")), "insert", path, opts)
+      Assertions.assertEquals(Set(classOf[TaggedWriteStatus].getName), lastInspection(path).statusClasses,
+        s"write statuses of an insert, dataframe path $enabled")
+      writeHudi(Seq(("t1", "p1", 2L, "b1"), ("t3", "p3", 2L, "b3")), "upsert", path, opts)
+      Assertions.assertEquals(Set(classOf[TaggedWriteStatus].getName), lastInspection(path).statusClasses,
+        s"write statuses of an upsert, dataframe path $enabled")
+    }
+  }
+
+  @Disabled("The DataFrame write path runs the pre-write validators without the records of the write")
+  @Test
+  def testPreWriteValidatorsSeeTheRecordsOnBothPaths(): Unit = {
+    Seq("insert", "upsert").foreach { operation =>
+      Seq("true", "false").foreach { enabled =>
+        val path = tempDir.resolve(s"test_table_pre_write_validator_${operation}_$enabled").toString
+        writeHudi(Seq(("v1", "p1", 1L, "a1"), ("v2", "p1", 1L, "a2"), ("v3", "p2", 1L, "a3")), operation, path,
+          Map("hoodie.prewrite.validators" -> classOf[RecordCountingPreWriteValidator].getName,
+            DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+        Assertions.assertEquals(Some(3L), RecordCountingPreWriteValidator.seen.get(new StoragePath(path).getName).flatten,
+          s"records the pre-write validator saw, $operation, dataframe path $enabled")
+      }
+    }
+  }
 }
 
 /** What a write left between its write tasks and its commit, as [[WriteInspectingValidator]] saw it. */
@@ -2733,6 +2764,28 @@ object FailingRowWriteSupport {
   val EVERY_ATTEMPT = "hoodie.test.failing.write.support.every.attempt"
 
   val failures = new AtomicInteger()
+}
+
+/** A write status class of the user's. */
+class TaggedWriteStatus(trackSuccessRecords: java.lang.Boolean, failureFraction: java.lang.Double, isMetadataTable: java.lang.Boolean)
+  extends WriteStatus(trackSuccessRecords, failureFraction, isMetadataTable)
+
+/** A pre-write validator that records how many records it was given, by the name of the base path. */
+class RecordCountingPreWriteValidator extends PreWriteValidator {
+
+  override def validate[T](instantTime: String,
+                           writeOperationType: WriteOperationType,
+                           metaClient: HoodieTableMetaClient,
+                           writeConfig: HoodieWriteConfig,
+                           engineContext: HoodieEngineContext,
+                           recordsOpt: HOption[HoodieData[HoodieRecord[T]]]): Unit = {
+    RecordCountingPreWriteValidator.seen.put(metaClient.getBasePath.getName,
+      if (recordsOpt.isPresent) Some(recordsOpt.get.count()) else None)
+  }
+}
+
+object RecordCountingPreWriteValidator {
+  val seen: scala.collection.concurrent.Map[String, Option[Long]] = new ConcurrentHashMap[String, Option[Long]]().asScala
 }
 
 /** A key generator of the user's that appends column `e1`, which no key generator option names, to the record key. */
