@@ -2742,20 +2742,27 @@ class TestHoodieDataFrameWriter {
     }
   }
 
-  @Disabled("The row create handle of the DataFrame write path ignores hoodie.writestatus.class: inserts into new file groups get a plain WriteStatus")
   @Test
   def testWriteStatusClassOfEachWriteOnBothPaths(): Unit = {
-    Seq("true", "false").foreach { enabled =>
-      val path = tempDir.resolve(s"test_table_write_status_class_$enabled").toString
-      val opts = inspectWrites ++ Map(
-        "hoodie.writestatus.class" -> classOf[TaggedWriteStatus].getName,
-        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
-      writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p2", 1L, "a2")), "insert", path, opts)
-      Assertions.assertEquals(Set(classOf[TaggedWriteStatus].getName), lastInspection(path).statusClasses,
-        s"write statuses of an insert, dataframe path $enabled")
-      writeHudi(Seq(("t1", "p1", 2L, "b1"), ("t3", "p3", 2L, "b3")), "upsert", path, opts)
-      Assertions.assertEquals(Set(classOf[TaggedWriteStatus].getName), lastInspection(path).statusClasses,
-        s"write statuses of an upsert, dataframe path $enabled")
+    // An insert into new file groups, then an update of a file group (a merge, or an append on
+    // merge-on-read) with an insert into a new partition.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      Seq("true", "false").foreach { enabled =>
+        val path = tempDir.resolve(s"test_table_write_status_class_${tableType}_$enabled").toString
+        val opts = inspectWrites ++ Map(
+          "hoodie.writestatus.class" -> classOf[TaggedWriteStatus].getName,
+          DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+          "hoodie.compact.inline" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p2", 1L, "a2")), "insert", path, opts)
+        Assertions.assertEquals(Set(classOf[TaggedWriteStatus].getName), lastInspection(path).statusClasses,
+          s"write statuses of an insert, $tableType, dataframe path $enabled")
+        writeHudi(Seq(("t1", "p1", 2L, "b1"), ("t3", "p3", 2L, "b3")), "upsert", path, opts)
+        val upsert = lastInspection(path)
+        Assertions.assertEquals(Set(classOf[TaggedWriteStatus].getName), upsert.statusClasses,
+          s"write statuses of an upsert, $tableType, dataframe path $enabled")
+        Assertions.assertEquals(2, upsert.stats.size, s"write statuses of an upsert, $tableType, dataframe path $enabled")
+      }
     }
   }
 

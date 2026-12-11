@@ -31,6 +31,7 @@ import org.apache.hudi.common.model.IOType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
@@ -125,8 +126,8 @@ public class HoodieRowCreateHandle implements Serializable {
     this.commitTime = UTF8String.fromString(instantTime);
     this.seqIdGenerator = (id) -> HoodieRecord.generateSequenceId(instantTime, taskPartitionId, id);
 
-    this.writeStatus = new WriteStatus(table.shouldTrackSuccessRecords(),
-        writeConfig.getWriteStatusFailureFraction());
+    this.writeStatus = (WriteStatus) ReflectionUtils.loadClass(writeConfig.getWriteStatusClassName(),
+        table.shouldTrackSuccessRecords(), writeConfig.getWriteStatusFailureFraction(), table.isMetadataTable());
     this.shouldPreserveHoodieMetadata = shouldPreserveHoodieMetadata;
 
     writeStatus.setPartitionPath(partitionPath);
