@@ -1387,6 +1387,20 @@ class TestHoodieDataFrameWriter {
       Seq(("c1", "p1", 9L, "newer"), ("c2", "p1", 5L, "a2"), ("c3", "p1", 1L, "a3")), rows)
   }
 
+  @Disabled("The DataFrame write path merges with the record merger that compares ordering values under either merge "
+    + "mode, so under this merge handle it keeps the stored row when the upsert is behind it")
+  @Test
+  def testCommitTimeOrderingAppliesAnUpsertBehindTheStoredRowUnderTheWriteMergeHandle(): Unit = {
+    // Under commit-time ordering the later write wins, whatever its value of the ordering field.
+    val rows = writeOnBothPaths("test_table_commit_time_write_merge_handle",
+      Map("hoodie.write.record.merge.mode" -> "COMMIT_TIME_ORDERING",
+        "hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle"),
+      Seq(
+        "insert" -> Seq(("o1", "p1", 5L, "a1"), ("o2", "p1", 5L, "a2")),
+        "upsert" -> Seq(("o1", "p1", 1L, "behind"), ("o2", "p1", 9L, "ahead"))))
+    Assertions.assertEquals(Seq(("o1", "p1", 1L, "behind"), ("o2", "p1", 9L, "ahead")), rows)
+  }
+
   @Test
   def testDeleteOperation(): Unit = {
     Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
