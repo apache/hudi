@@ -20,6 +20,7 @@ package org.apache.hudi.sink.partitioner;
 
 import org.apache.hudi.client.model.HoodieFlinkInternalRow;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.index.HoodieIndex;
@@ -278,6 +279,10 @@ public class TestMinibatchBucketAssignFunction {
     assertEquals("U", insertForSecondUpdate.getInstantTime());
     assertTrue(insertForSecondUpdate.getFileId() != null && !insertForSecondUpdate.getFileId().isEmpty(),
         "Second update should be assigned to a data bucket");
+
+    HoodieRecordGlobalLocation finalLocation = function.getDelegateFunction().getIndexBackend().get("id1");
+    assertEquals("par3", finalLocation.getPartitionPath());
+    assertEquals(insertForSecondUpdate.getFileId(), finalLocation.getFileId());
   }
 
   @Test
