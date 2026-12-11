@@ -936,7 +936,10 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       val writeParams = parameters +
         (OPERATION.key -> getOperationType(parameters)) +
         (HoodieWriteConfig.WRITE_SCHEMA_OVERRIDE.key -> getTableSchema.toString) +
-        (DataSourceWriteOptions.TABLE_TYPE.key -> targetTableType) ++
+        (DataSourceWriteOptions.TABLE_TYPE.key -> targetTableType) +
+        // The source rows of a key are combined before the clauses are evaluated: the one with the greatest ordering
+        // value stays under event time ordering, and the last one of the source otherwise.
+        (HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key -> "true") ++
         matchedRecordOptions(parameters)
       val (structName, namespace) = HoodieSchemaConversionUtils.getRecordNameAndNamespace(hoodieCatalogTable.tableName)
       val schema = convertStructTypeToHoodieSchema(hoodieCatalogTable.tableSchema, structName, namespace)

@@ -216,8 +216,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   }
 
   /**
-   * Creates a copy-on-write table ordered by commit time with keys 1 to 6, the first three in partition p1 and the
-   * others in p2 when it is partitioned, and a source table holding `sourceRows`. Runs the statements on the write
+   * Creates a copy-on-write table with keys 1 to 6, the first three in partition p1 and the others in p2 when it is
+   * partitioned, ordered by `ts` with `orderingField` and by commit time without, and a source table holding
+   * `sourceRows`. Runs the statements on the write
    * path the flag selects and returns the rows of the table. On the DataFrame write path each statement has to be
    * written with its clauses evaluated in the plan: by a write that does not merge through a payload class and
    * whose tasks build no Avro record.
@@ -226,7 +227,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      partitioned: Boolean,
                                      dataFrameWritePath: Boolean,
                                      sourceRows: Seq[String],
-                                     merges: Seq[(String, String) => String]): Seq[Seq[Any]] = {
+                                     merges: Seq[(String, String) => String],
+                                     orderingField: Boolean = false): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> indexType,
@@ -238,7 +240,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           s"""
              |create table $tableName (id bigint, c1 string, c2 string, c3 string, ts bigint, dt string) using hudi
              | ${if (partitioned) "partitioned by (dt)" else ""}
-             | tblproperties (type = 'cow', primaryKey = 'id')
+             | tblproperties (type = 'cow', primaryKey = 'id'${if (orderingField) ", preCombineField = 'ts'" else ""})
              | location '$tablePath'
        """.stripMargin)
         spark.sql(s"insert into $tableName values " +
@@ -344,12 +346,153 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  /**
+   * Clauses that read the stored row in a condition and in a value, and assign some of the columns: key 2 is the one
+   * whose stored `c2` is `b2`, key 4 adds the stored `ts` to that of the source, and no stored `ts` is above 100.
+   */
+  private def clausesReadingStoredRow(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched and t.c2 = 'b2' then update set c1 = concat(t.c1, '/', s.c1)
+       |when matched and s.op = 'expr' then update set c3 = s.c3, ts = t.ts + s.ts
+       |when matched and t.ts > 100 then delete
+       |when not matched and s.op = 'insert' then insert *
+     """.stripMargin
+
+  for (indexType <- Seq("SIMPLE", "BLOOM"); partitioned <- Seq(true, false)) {
+    test(s"Test MergeInto evaluates clauses that read the stored row in the plan of the write ($indexType index, partitioned: $partitioned)") {
+      val expected = Seq(
+        Seq(1L, "a1", "b1", "c1", 10L, "p1"),
+        Seq(2L, "a2/x2", "b2", "c2", 10L, "p1"),
+        Seq(3L, "a3", "b3", "c3", 10L, "p1"),
+        Seq(4L, "a4", "b4", "z4", 30L, "p2"),
+        Seq(5L, "a5", "b5", "c5", 10L, "p2"),
+        Seq(6L, "a6", "b6", "c6", 10L, "p2"),
+        Seq(7L, "x7", "y7", "z7", 20L, "p2"))
+      assertResult(expected, "the RDD write path")(
+        mergeWithClausesInPlan(indexType, partitioned, dataFrameWritePath = false, clauseSourceRows, Seq(clausesReadingStoredRow)))
+      assertResult(expected, "the DataFrame write path")(
+        mergeWithClausesInPlan(indexType, partitioned, dataFrameWritePath = true, clauseSourceRows, Seq(clausesReadingStoredRow)))
+    }
+  }
+
+  /**
+   * Source rows by their `ts` against the stored 10: key 1 is behind and keeps its stored row, key 2 is equal and
+   * key 3 ahead, and both are updated; the delete of key 4 is behind and applies all the same. Keys 5 and 7 come
+   * twice, and the row with the greater `ts` is the one that updates and that is inserted.
+   */
+  private val orderedSourceRows: Seq[String] = Seq(
+    "(1, 'x1', 'y1', 'z1', 5, 'p1', 'set')",
+    "(2, 'x2', 'y2', 'z2', 10, 'p1', 'set')",
+    "(3, 'x3', 'y3', 'z3', 20, 'p1', 'set')",
+    "(4, 'x4', 'y4', 'z4', 5, 'p2', 'delete')",
+    "(5, 'x5', 'y5', 'z5', 30, 'p2', 'set')",
+    "(5, 'w5', 'w5', 'w5', 25, 'p2', 'set')",
+    "(7, 'x7', 'y7', 'z7', 20, 'p2', 'set')",
+    "(7, 'w7', 'w7', 'w7', 21, 'p2', 'set')")
+
+  private def updateDeleteAndInsert(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched and s.op = 'delete' then delete
+       |when matched then update set *
+       |when not matched then insert *
+     """.stripMargin
+
+  /** Sets `c1` alone: the update of key 1 is behind the stored row by the `ts` it assigns, and that of key 3 ahead. */
+  private def partialUpdateByOrdering(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id, concat(c1, '+') as c1, ts + 1 as ts, dt from $sourceName where id in (1, 3)) s
+       |on t.id = s.id
+       |when matched then update set c1 = s.c1, ts = s.ts
+     """.stripMargin
+
+  private val orderedMerges = Seq[(String, String) => String](updateDeleteAndInsert, partialUpdateByOrdering)
+
+  private val afterOrderedMerges: Seq[Seq[Any]] = Seq(
+    Seq(1L, "a1", "b1", "c1", 10L, "p1"),
+    Seq(2L, "x2", "y2", "z2", 10L, "p1"),
+    Seq(3L, "x3+", "y3", "z3", 21L, "p1"),
+    Seq(5L, "x5", "y5", "z5", 30L, "p2"),
+    Seq(6L, "a6", "b6", "c6", 10L, "p2"),
+    Seq(7L, "w7", "w7", "w7", 21L, "p2"))
+
+  for (partitioned <- Seq(true, false)) {
+    test(s"Test MergeInto keeps the stored row an update is behind in the plan of the write (partitioned: $partitioned)") {
+      assertResult(afterOrderedMerges, "the RDD write path")(mergeWithClausesInPlan(
+        "SIMPLE", partitioned, dataFrameWritePath = false, orderedSourceRows, orderedMerges, orderingField = true))
+      assertResult(afterOrderedMerges, "the DataFrame write path")(mergeWithClausesInPlan(
+        "SIMPLE", partitioned, dataFrameWritePath = true, orderedSourceRows, orderedMerges, orderingField = true))
+    }
+  }
+
   test("Test MergeInto deletes by its clauses in the plan of the write under the merge handle that merges through the record merger") {
     withSQLConf("hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle") {
       for (dataFrameWritePath <- Seq(false, true)) {
         val merges = Seq[(String, String) => String](conditionalClauses, updateOfWrittenKeys, insertOnly, deleteOnly)
         assertResult(afterClauses, s"commit time ordering, DataFrame write path: $dataFrameWritePath")(
           mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, merges))
+        // The delete of key 4 applies with a ts behind that of the stored row.
+        assertResult(afterOrderedMerges, s"event time ordering, DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
+          "SIMPLE", partitioned = true, dataFrameWritePath, orderedSourceRows, orderedMerges, orderingField = true))
+      }
+    }
+  }
+
+  test("Test MergeInto keeps the last source row of a key of a table without an ordering field in the plan of the write") {
+    // Each key comes twice, and the second branch of the union is the later one of the source.
+    val lastRowOfEachKey: (String, String) => String = (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select id, c1, c2, c3, ts, dt from $sourceName where c1 like 'x%'
+         |  union all select id, c1, c2, c3, ts, dt from $sourceName where c1 like 'w%') s
+         |on t.id = s.id
+         |when matched then update set *
+         |when not matched then insert *
+       """.stripMargin
+    assertResult(Seq(
+      Seq(1L, "a1", "b1", "c1", 10L, "p1"),
+      Seq(2L, "a2", "b2", "c2", 10L, "p1"),
+      Seq(3L, "a3", "b3", "c3", 10L, "p1"),
+      Seq(4L, "a4", "b4", "c4", 10L, "p2"),
+      Seq(5L, "w5", "w5", "w5", 25L, "p2"),
+      Seq(6L, "a6", "b6", "c6", 10L, "p2"),
+      Seq(7L, "w7", "w7", "w7", 21L, "p2")))(
+      mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath = true,
+        orderedSourceRows.filter(row => row.startsWith("(5,") || row.startsWith("(7,")), Seq(lastRowOfEachKey)))
+  }
+
+  test("Test MergeInto that reads the stored row of a table with schema on read leaves its clauses to the payload class") {
+    withTempDir { tmp =>
+      withSQLConf("hoodie.schema.on.read.enable" -> "true", DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true") {
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, price double, ts long) using hudi
+             | tblproperties (type = 'cow', primaryKey = 'id')
+             | location '$tablePath'
+       """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 10), (2, 'a2', 20.0, 10)")
+        // The base file holds the column under the name it was written with.
+        spark.sql(s"alter table $tableName rename column name to label")
+        val writes = HoodieDataFrameWriter.writeCount(tablePath)
+        val clauseWrites = HoodieDataFrameWriter.mergeClauseWriteCount(tablePath)
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 11.0D as price) s
+             |on t.id = s.id
+             |when matched then update set price = s.price
+       """.stripMargin)
+        assertResult(writes + 1)(HoodieDataFrameWriter.writeCount(tablePath))
+        assertResult(clauseWrites)(HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
+        checkAnswer(s"select id, label, price from $tableName order by id")(Seq(1, "a1", 11.0), Seq(2, "a2", 20.0))
       }
     }
   }

@@ -154,6 +154,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
     val storedRow = AttributeSet(clauses.targetOutput)
     val readsSource = clauses.references.toSeq.filterNot(storedRow.contains)
+    lazy val stored = storedColumns(clauses, writeConfig, tableConfig)
     Seq(
       (() => spec.operation != WriteOperationType.UPSERT || spec.keysFromMetaColumns || spec.locationFromMetaColumns,
         "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
@@ -161,11 +162,21 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         "MERGE INTO clauses evaluated in the plan of a write to a merge-on-read table"),
       (() => SparkHoodieIndexFactory.isGlobalIndex(writeConfig),
         "MERGE INTO clauses evaluated in the plan of a write under a global index"),
-      (() => writeConfig.getRecordMergeMode != RecordMergeMode.COMMIT_TIME_ORDERING
+      (() => !PLAN_ORDERED_MERGE_MODES.contains(writeConfig.getRecordMergeMode)
         || isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig),
-        "MERGE INTO clauses evaluated in the plan of a write that does not order records by commit time"),
-      (() => clauses.references.exists(storedRow.contains),
-        "MERGE INTO clauses that read the stored row"),
+        "MERGE INTO clauses evaluated in the plan of a write that orders records by neither commit time nor event time"),
+      // The base files the rows are tagged against hold the stored rows, and a record level index holds none.
+      (() => stored.nonEmpty && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType),
+        "MERGE INTO clauses that read the stored row under a record level index"),
+      (() => orderingFieldsOf(writeConfig, tableConfig).exists(field => !clauses.targetOutput.exists(_.name == field))
+        || stored.exists(attr => droppedPartitionColumns(spec).contains(attr.name)),
+        "MERGE INTO clauses that read a stored field the base files do not hold as a column"),
+      (() => stored.exists(attr => attr.metadata.contains(HoodieSchema.TYPE_METADATA_FIELD) || containsVariant(attr.dataType)),
+        "MERGE INTO clauses that read a stored column of a type the base files encode in a form of their own"),
+      // A base file of a bootstrapped table can hold the meta columns alone, and under schema on read a file can
+      // hold a column under another name.
+      (() => stored.nonEmpty && (tableConfig.getBootstrapBasePath.isPresent || writeConfig.getSchemaEvolutionEnable),
+        "MERGE INTO clauses that read the stored row of a bootstrapped table or of a table with schema on read"),
       // A clause reads a column of the input rows by its name.
       (() => readsSource.exists(attr => !sourceColumns.get(attr.exprId).exists(name => spec.inputSchema.fieldNames.count(_ == name) == 1)),
         "MERGE INTO clauses that read a column the rows of the write do not carry under a name of its own"),
@@ -175,6 +186,21 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /** The schema of the rows the write hands to the file writers: the one the clauses of a MERGE INTO give them, or that of the input. */
   private def writtenSchema(spec: DataFrameWriteSpec): StructType = spec.mergeClauses.map(_.outputSchema).getOrElse(spec.inputSchema)
+
+  /** The fields the write orders the records of a key by, none under commit-time ordering. */
+  private def orderingFieldsOf(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Seq[String] =
+    if (writeConfig.getRecordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING) tableConfig.getOrderingFields.asScala.toSeq else Seq.empty
+
+  /**
+   * The data columns of the table whose stored values the write of a MERGE INTO reads for the rows
+   * it locates: the ones its clauses read and, for a statement that updates, the ordering fields,
+   * which decide whether an update applies.
+   */
+  private def storedColumns(clauses: MergeIntoClauses, writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Seq[Attribute] = {
+    val read = clauses.references
+    val ordering = if (clauses.matched.exists(_.values.isDefined)) orderingFieldsOf(writeConfig, tableConfig).toSet else Set.empty[String]
+    clauses.targetOutput.filter(attr => read.contains(attr) || ordering.contains(attr.name))
+  }
 
   override def clientOptions(spec: DataFrameWriteSpec): Map[String, String] = {
     val params = spec.parameters
@@ -346,15 +372,17 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val (located, locatableFileGroups) =
-      tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table, engineContext, instantTime)
+    val stored = spec.mergeClauses.toSeq.flatMap(storedColumns(_, writeConfig, tableConfig))
+    val (located, locatableFileGroups) = tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table,
+      engineContext, instantTime, stored.map(attr => StructField(attr.name, attr.dataType)))
 
     // The clauses of a MERGE INTO turn the tagged rows of its source into the rows to write.
     val (tagged, written) = spec.mergeClauses match {
       case Some(clauses) =>
         increment(mergeClauseWriteCounts, writeConfig.getBasePath)
         val dataColumns = clauses.targetOutput.filterNot(attr => droppedColumns.contains(attr.name))
-        (requireVectorDimensions(applyMergeClauses(located, clauses, dataColumns), spec),
+        (requireVectorDimensions(
+          applyMergeClauses(located, clauses, dataColumns, stored, orderingFieldsOf(writeConfig, tableConfig)), spec),
           prepared.copy(dataSchema = StructType(dataColumns.map(attr => StructField(attr.name, attr.dataType)))))
       case None => (located, prepared)
     }
@@ -573,10 +601,18 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * table takes the first matched clause whose condition holds, any other row the first
    * not-matched one, and the row is dropped when it takes none. The clause a row takes is
    * decided once, in a projection of its own, and gives the row its operation and, in place of
-   * the columns of the source, the `dataColumns` of the table it writes.
+   * the columns of the source, the `dataColumns` of the table it writes. A matched clause reads
+   * the stored row from the `stored` columns the tagging brought along. Under event-time ordering
+   * an update whose `orderingFields` are behind those of the stored row is dropped, and the stored
+   * row stays.
    */
-  private def applyMergeClauses(tagged: Dataset[Row], clauses: MergeIntoClauses, dataColumns: Seq[Attribute]): Dataset[Row] = {
+  private def applyMergeClauses(tagged: Dataset[Row],
+                                clauses: MergeIntoClauses,
+                                dataColumns: Seq[Attribute],
+                                stored: Seq[Attribute],
+                                orderingFields: Seq[String]): Dataset[Row] = {
     val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
+    val storedNames = stored.zipWithIndex.map { case (attr, index) => attr.exprId -> (STORED_VALUE_COL_PREFIX + index) }.toMap
     def column(expression: Expression): Column = sparkAdapter.createColumnFromExpression(expression)
     def attribute(rows: Dataset[Row], name: String): Attribute = rows.queryExecution.analyzed.output.filter(_.name == name) match {
       case Seq(attr) => attr
@@ -585,6 +621,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // The clauses read the columns of the source, which the rows carry under the names they came with.
     def onRows(rows: Dataset[Row])(expression: Expression): Expression = expression.transform {
       case attr: AttributeReference if sourceColumns.contains(attr.exprId) => attribute(rows, sourceColumns(attr.exprId))
+      case attr: AttributeReference if storedNames.contains(attr.exprId) => attribute(rows, storedNames(attr.exprId))
     }
     def firstOf(conditions: Seq[Option[Expression]], offset: Int): Expression = if (conditions.isEmpty) {
       Literal(null, IntegerType)
@@ -611,9 +648,24 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     val deletes = indexed.collect { case (MergeIntoClause(_, None), index) => (takes(index), Literal(ROW_OP_DELETE): Expression) }
     val rowOp = if (deletes.isEmpty) Literal(ROW_OP_UPSERT) else CaseWhen(deletes, Literal(ROW_OP_UPSERT))
-    decided.select(
+    // The ordering values of the stored row stay until the updates are held against them.
+    val compared = orderingFields.filter(field => stored.exists(_.name == field))
+    val storedOrdering = compared.zipWithIndex.map { case (field, index) =>
+      col(storedNames(stored.find(_.name == field).get.exprId)).as(STORED_ORDERING_COL_PREFIX + index)
+    }
+    val written = decided.select(
       (HoodieRecord.HOODIE_META_COLUMNS.asScala.toSeq.map(col) ++ values
-        ++ Seq(col(TAGGED_FILE_ID_COL), column(rowOp).as(ROW_OP_COL), col(TAGGED_INSTANT_COL), col(TAGGED_POSITION_COL))): _*)
+        ++ Seq(col(TAGGED_FILE_ID_COL), column(rowOp).as(ROW_OP_COL), col(TAGGED_INSTANT_COL), col(TAGGED_POSITION_COL))
+        ++ storedOrdering): _*)
+    if (compared.isEmpty) {
+      written
+    } else {
+      val updates = col(TAGGED_FILE_ID_COL).isNotNull && col(ROW_OP_COL) === ROW_OP_UPSERT
+      // An equal ordering value lets the update apply.
+      val notBehind = struct(compared.zipWithIndex.map { case (field, index) => col(quoted(field)).as(index.toString) }: _*) >=
+        struct(compared.indices.map(index => col(STORED_ORDERING_COL_PREFIX + index).as(index.toString)): _*)
+      written.filter(!updates || notBehind).drop(compared.indices.map(STORED_ORDERING_COL_PREFIX + _): _*)
+    }
   }
 
   /**
@@ -1058,7 +1110,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * Tags incoming rows with their target file group: the record-level-index strategy when the
    * index is configured and its metadata partition exists, else the simple-index-style join
    * against the latest base files' meta columns. Inserts come back with a null file id. Rows
-   * that carry their location are tagged already, and inserts and overwrites never tag.
+   * that carry their location are tagged already, and inserts and overwrites never tag. The
+   * join brings the `storedColumns` of the located rows along, null for a row it does not locate.
    *
    * @return the tagged rows and, where the tagging bounds it, the number of file groups they can be located in.
    */
@@ -1069,7 +1122,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                          writeConfig: HoodieWriteConfig,
                          table: HoodieTable[_, _, _, _],
                          engineContext: HoodieEngineContext,
-                         instantTime: String): (Dataset[Row], Option[Int]) = {
+                         instantTime: String,
+                         storedColumns: Seq[StructField] = Seq.empty): (Dataset[Row], Option[Int]) = {
     val operation = spec.operation
     val indexType = writeConfig.getIndexType
     val recordIndexConfigured = indexType == HoodieIndex.IndexType.RECORD_INDEX ||
@@ -1100,7 +1154,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
-      tagViaSimpleJoin(spark, prepared, incomingPartitionPaths, table, writeConfig, globalIndex, withPositions)
+      tagViaSimpleJoin(spark, prepared, incomingPartitionPaths, table, writeConfig, globalIndex, withPositions, storedColumns)
     }
     val duplicates = insertDuplicateHandling(spec, writeConfig, table.getMetaClient.getTableConfig)
     // The rows are checked before the table, and both before anything is written.
@@ -1323,7 +1377,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                                table: HoodieTable[_, _, _, _],
                                writeConfig: HoodieWriteConfig,
                                globalIndex: Boolean,
-                               withPositions: Boolean): (Dataset[Row], Option[Int]) = {
+                               withPositions: Boolean,
+                               storedColumns: Seq[StructField]): (Dataset[Row], Option[Int]) = {
     // A key is only matched within its partition unless the index is global, so only the
     // partitions of the incoming rows are scanned then, as the record path's index does. A table
     // without partitions has nothing to narrow down, and its input is not read for it.
@@ -1339,7 +1394,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       .flatMap(partition => fsView.getLatestBaseFiles(partition).iterator().asScala.map(baseFile => (partition, baseFile)))
     val tagged = if (latestBaseFiles.isEmpty) {
       log.info("Tagging skipped: no latest base files in the partitions to tag against")
-      val untagged = prepared.withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
+      val untagged = storedColumns.zipWithIndex.foldLeft(prepared.withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))) {
+        case (rows, (field, index)) => rows.withColumn(STORED_VALUE_COL_PREFIX + index, lit(null).cast(field.dataType))
+      }
       if (globalIndex) {
         untagged.withColumn(LOCATED_PARTITION_COL, lit(null).cast(StringType))
       } else {
@@ -1351,7 +1408,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val existing = if (withPositions && !HoodieSparkUtils.gteqSpark3_5) {
         keyLocationsOfBaseFiles(spark, table, writeConfig, latestBaseFiles)
       } else {
-        keyLocationsFromFileSource(spark, table, latestBaseFiles, withPositions)
+        keyLocationsFromFileSource(spark, table, latestBaseFiles, withPositions, storedColumns)
       }
       val keyMatches = prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD) === existing(EXISTING_KEY_COL)
       val condition = if (globalIndex) {
@@ -1368,11 +1425,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /**
    * The keys of base files and where they are: the record keys are read from the files, and the
    * partition path, file id and instant of each file come with it from the file-system view.
+   * The `storedColumns` of each row are read along with its key.
    */
   private def keyLocationsFromFileSource(spark: org.apache.spark.sql.SparkSession,
                                          table: HoodieTable[_, _, _, _],
                                          baseFiles: Seq[(String, HoodieBaseFile)],
-                                         withPositions: Boolean): Dataset[Row] = {
+                                         withPositions: Boolean,
+                                         storedColumns: Seq[StructField]): Dataset[Row] = {
     val files = baseFiles.map { case (partition, baseFile) =>
       val location: InternalRow = InternalRow(UTF8String.fromString(partition),
         UTF8String.fromString(baseFile.getFileId), UTF8String.fromString(baseFile.getCommitTime))
@@ -1381,8 +1440,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val fileIndex = new KnownFilesIndex(new Path(table.getMetaClient.getBasePath.toUri), BASE_FILE_LOCATION_SCHEMA, files)
     // Only the record key is read, with its schema given: the other columns of a file need not be
     // ones the file source of every Spark version can infer.
+    // Stored columns are read the way a query reads them from a base file, which follows the types
+    // the files were written with.
+    val (dataSchema, fileFormat) = if (storedColumns.isEmpty) {
+      (BASE_FILE_KEY_SCHEMA, new ParquetFileFormat)
+    } else {
+      (StructType(BASE_FILE_KEY_SCHEMA.fields ++ storedColumns.map(_.copy(nullable = true))),
+        sparkAdapter.createLegacyHoodieParquetFileFormat(true).get)
+    }
     val baseFileRows = spark.baseRelationToDataFrame(HadoopFsRelation(fileIndex, BASE_FILE_LOCATION_SCHEMA,
-      BASE_FILE_KEY_SCHEMA, None, new ParquetFileFormat, Map.empty)(spark))
+      dataSchema, None, fileFormat, Map.empty)(spark))
     // The row index is a hidden column of the file source, which not every read exposes.
     val position = if (withPositions && resolves(baseFileRows, "_metadata.row_index")) {
       col("_metadata.row_index")
@@ -1390,11 +1457,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       lit(null).cast(LongType)
     }
     baseFileRows.select(
-      col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(EXISTING_KEY_COL),
-      col(LOCATED_PARTITION_COL),
-      col(TAGGED_FILE_ID_COL),
-      col(TAGGED_INSTANT_COL),
-      position.as(TAGGED_POSITION_COL))
+      (Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(EXISTING_KEY_COL),
+        col(LOCATED_PARTITION_COL),
+        col(TAGGED_FILE_ID_COL),
+        col(TAGGED_INSTANT_COL),
+        position.as(TAGGED_POSITION_COL))
+        ++ storedColumns.zipWithIndex.map { case (field, index) => col(quoted(field.name)).as(STORED_VALUE_COL_PREFIX + index) }): _*)
   }
 
   private def fileStatusOf(table: HoodieTable[_, _, _, _], baseFile: HoodieBaseFile): FileStatus = {
@@ -1633,6 +1701,7 @@ object HoodieDataFrameWriter {
   private val STORED_KEY_COL = "_hoodie_stored_key"
   private val STORED_PARTITION_COL = "_hoodie_stored_partition"
   private val STORED_ORDERING_COL_PREFIX = "_hoodie_stored_ordering_"
+  private val STORED_VALUE_COL_PREFIX = "_hoodie_stored_value_"
   private val TAGGED_FILE_ID_COL = "_hoodie_tagged_file_id"
   private val TAGGED_INSTANT_COL = "_hoodie_tagged_instant"
   private val TAGGED_POSITION_COL = "_hoodie_tagged_position"
@@ -1689,6 +1758,10 @@ object HoodieDataFrameWriter {
     WriteOperationType.INSERT,
     WriteOperationType.UPSERT,
     WriteOperationType.DELETE)
+
+  /** The merge modes under which the plan of a MERGE INTO decides whether the row a clause gives is written. */
+  private val PLAN_ORDERED_MERGE_MODES: Set[RecordMergeMode] =
+    Set(RecordMergeMode.COMMIT_TIME_ORDERING, RecordMergeMode.EVENT_TIME_ORDERING)
 
   private val RECORD_INDEX_TYPES: Set[HoodieIndex.IndexType] = Set(
     HoodieIndex.IndexType.RECORD_INDEX,
