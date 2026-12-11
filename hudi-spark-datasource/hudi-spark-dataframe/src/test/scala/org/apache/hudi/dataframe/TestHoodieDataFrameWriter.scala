@@ -32,7 +32,8 @@ import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.util.{MarkerUtils, Option => HOption}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.core.io.storage.HoodieIOFactory
-import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieException, HoodieInsertException, HoodieValidationException}
+import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieException, HoodieInsertException, HoodieNotSupportedException,
+  HoodieValidationException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.io.storage.row.HoodieRowParquetWriteSupport
 import org.apache.hudi.keygen.SimpleKeyGenerator
@@ -2107,6 +2108,34 @@ class TestHoodieDataFrameWriter {
       tables.head)
     Assertions.assertEquals(tables(1), tables.head)
   }
+
+  @Test
+  def testWriteTheDataFrameWritePathDeclinesFailsWhenFallingBackIsDisabled(): Unit = {
+    val path = tempDir.resolve("test_table_fallback_disabled").toString
+    writeHudi(Seq(("f1", "p1", 1L, "a1")), "insert", path)
+    val declinedUpsert = Map(HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key -> "true")
+    val noFallback = declinedUpsert + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key -> "false")
+    val instantsBefore = completedAndPendingInstants(path)
+    val failure = Assertions.assertThrows(classOf[HoodieNotSupportedException], () =>
+      makeDf(Seq(("f1", "p1", 2L, "b1"))).write.format("hudi").options(writeOptions("upsert", noFallback))
+        .mode(SaveMode.Append).save(path))
+    Assertions.assertTrue(failure.getMessage.startsWith(DataFrameWritePath.FALLBACK_LOG_PREFIX), failure.getMessage)
+    Assertions.assertTrue(failure.getMessage.contains(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key),
+      failure.getMessage)
+    Assertions.assertEquals(instantsBefore, completedAndPendingInstants(path), "the declined write started an instant")
+    Assertions.assertEquals(Map("f1" -> (1L, "a1", "f1")), readAsMap(path))
+
+    // By default the same write falls back to the RDD write path and succeeds.
+    val writes = HoodieDataFrameWriter.writeCount(path)
+    makeDf(Seq(("f1", "p1", 2L, "b1"))).write.format("hudi").options(writeOptions("upsert", declinedUpsert))
+      .mode(SaveMode.Append).save(path)
+    Assertions.assertEquals(writes, HoodieDataFrameWriter.writeCount(path), "the declined write took the DataFrame write path")
+    Assertions.assertEquals(Map("f1" -> (2L, "b1", "f1")), readAsMap(path))
+  }
+
+  private def completedAndPendingInstants(path: String): Seq[String] =
+    HoodieTableMetaClient.builder().setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path).build().getActiveTimeline.getInstants.asScala.map(_.toString).toSeq
 
   @Test
   def testWritesOfFeaturesOfTheRecordWriteAreDeclined(): Unit = {

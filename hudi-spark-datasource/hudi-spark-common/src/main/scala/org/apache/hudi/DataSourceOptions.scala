@@ -607,6 +607,15 @@ object DataSourceWriteOptions {
       + "query plan instead of going through RDDs of Hudi records. Writes the path does not support "
       + "yet fall back to the RDD write path.")
 
+  val DATAFRAME_WRITE_PATH_FALLBACK_ENABLE: ConfigProperty[Boolean] = ConfigProperty
+    .key("hoodie.datasource.write.dataframe.path.fallback.enable")
+    .defaultValue(true)
+    .markAdvanced()
+    .withDocumentation("When the DataFrame write path is enabled and does not support a write, the write runs on "
+      + "the RDD write path, and a MERGE INTO whose clauses it cannot evaluate runs them in a record payload. Set "
+      + "this to false to fail such a write instead, before it starts, with the reason the DataFrame write path "
+      + "does not support it.")
+
   val ENABLE_ROW_WRITER: ConfigProperty[String] = ConfigProperty
     .key("hoodie.datasource.write.row.writer.enable")
     .defaultValue("true")

@@ -21,6 +21,7 @@ import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient}
 import org.apache.hudi.common.model.{HoodieCommitMetadata, WriteOperationType}
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.exception.HoodieNotSupportedException
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression}
@@ -141,6 +142,10 @@ object DataFrameWritePath {
 
   def isAvailable: Boolean = implementation.isDefined
 
+  private def fallbackEnabled(spec: DataFrameWriteSpec): Boolean =
+    spec.parameters.getOrElse(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key,
+      DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.defaultValue.toString).toBoolean
+
   private val selectionListeners = new CopyOnWriteArrayList[(DataFrameWriteSpec, Option[String]) => Unit]()
 
   /**
@@ -159,7 +164,7 @@ object DataFrameWritePath {
 
   /**
    * The DataFrame write path for the write, when it is enabled and supports the write;
-   * otherwise the write stays on the RDD write path.
+   * otherwise the write stays on the RDD write path, or fails when falling back is disabled.
    */
   def select(spec: DataFrameWriteSpec): Option[DataFrameWritePath] = {
     val enabled = spec.parameters.getOrElse(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key,
@@ -173,6 +178,9 @@ object DataFrameWritePath {
       }
       selectionListeners.forEach(listener => listener(spec, reason))
       reason match {
+        case Some(r) if !fallbackEnabled(spec) =>
+          throw new HoodieNotSupportedException(s"$FALLBACK_LOG_PREFIX$r, and "
+            + s"${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key} is false")
         case Some(r) =>
           log.warn(s"$FALLBACK_LOG_PREFIX$r")
           None
