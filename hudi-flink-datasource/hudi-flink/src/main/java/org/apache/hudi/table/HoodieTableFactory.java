@@ -41,10 +41,8 @@ import org.apache.hudi.util.SerializableSchema;
 import org.apache.hudi.util.StreamerUtil;
 
 import lombok.extern.slf4j.Slf4j;
-import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.Configuration;
-import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.CatalogTable;
@@ -92,16 +90,12 @@ public class HoodieTableFactory implements DynamicTableSourceFactory, DynamicTab
     ResolvedSchema schema = context.getCatalogTable().getResolvedSchema();
     setupConfOptions(conf, context.getObjectIdentifier(), context.getCatalogTable(), schema);
     checkBaseFileFormatForRead(conf);
-    boolean streamingExecution =
-        context.getConfiguration().get(ExecutionOptions.RUNTIME_MODE)
-            == RuntimeExecutionMode.STREAMING;
     return new HoodieTableSource(
         SerializableSchema.create(schema),
         path,
         context.getCatalogTable().getPartitionKeys(),
         conf.get(FlinkOptions.PARTITION_DEFAULT_NAME),
-        conf,
-        streamingExecution);
+        conf);
   }
 
   @Override

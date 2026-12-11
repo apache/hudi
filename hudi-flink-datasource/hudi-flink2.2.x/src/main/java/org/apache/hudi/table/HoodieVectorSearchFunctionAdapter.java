@@ -18,52 +18,13 @@
 
 package org.apache.hudi.table;
 
-import org.apache.hudi.common.vector.HoodieVectorSearchAlgorithm;
-
-import org.apache.flink.table.data.RowData;
-import org.apache.flink.table.functions.FunctionContext;
+import org.apache.flink.table.connector.source.VectorSearchTableSource.VectorSearchRuntimeProvider;
+import org.apache.flink.table.connector.source.search.VectorSearchFunctionProvider;
 import org.apache.flink.table.functions.VectorSearchFunction;
 
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Collection;
-
-/** Adapts the shared Hudi vector search algorithm to Flink's synchronous function API. */
-public class HoodieVectorSearchFunctionAdapter extends VectorSearchFunction {
-
-  private static final long serialVersionUID = 1L;
-
-  private final HoodieVectorSearchAlgorithm delegate;
-
-  public HoodieVectorSearchFunctionAdapter(HoodieVectorSearchAlgorithm delegate) {
-    this.delegate = delegate;
-  }
-
-  @Override
-  public void open(FunctionContext context) throws Exception {
-    delegate.open();
-  }
-
-  @Override
-  public Collection<RowData> vectorSearch(int topK, RowData queryData) throws IOException {
-    Collection<?> results;
-    try {
-      results = delegate.vectorSearch(topK, queryData);
-    } catch (IOException e) {
-      throw e;
-    } catch (Exception e) {
-      throw new IOException("Hudi vector search failed", e);
-    }
-    Collection<RowData> rows = new ArrayList<>(results.size());
-    for (Object result : results) {
-      rows.add((RowData) result);
-    }
-    return rows;
-  }
-
-  @Override
-  public void close() throws Exception {
-    delegate.close();
-    super.close();
+/** Binds the shared function to Flink's synchronous vector search provider. */
+public abstract class HoodieVectorSearchFunctionAdapter extends VectorSearchFunction {
+  public VectorSearchRuntimeProvider asRuntimeProvider() {
+    return VectorSearchFunctionProvider.of(this);
   }
 }

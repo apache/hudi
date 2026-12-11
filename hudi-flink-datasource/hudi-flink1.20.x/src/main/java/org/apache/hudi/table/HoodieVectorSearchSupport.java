@@ -18,12 +18,16 @@
 
 package org.apache.hudi.table;
 
-/**
- * Marker for version-specific vector search support.
- *
- * <p>Flink's {@code VectorSearchTableSource} only exists in 2.2. The real interface lives in
- * {@code hudi-flink2.2.x}; older Flink modules keep this empty marker so that the shared
- * {@code hudi-flink} module compiles against every version.
- */
-public interface HoodieVectorSearchSupport {
+import org.apache.flink.table.connector.source.DynamicTableSource;
+
+/** Compile-time counterpart of the vector search source API introduced in Flink 2.2. */
+public interface HoodieVectorSearchSupport extends DynamicTableSource {
+  VectorSearchRuntimeProvider getSearchRuntimeProvider(VectorSearchContext context);
+
+  interface VectorSearchContext extends DynamicTableSource.Context {
+    int[][] getSearchColumns();
+  }
+
+  interface VectorSearchRuntimeProvider {
+  }
 }

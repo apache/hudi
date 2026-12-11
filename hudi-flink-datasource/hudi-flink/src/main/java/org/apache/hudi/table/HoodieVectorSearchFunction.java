@@ -18,21 +18,19 @@
 
 package org.apache.hudi.table;
 
-import org.apache.hudi.common.function.SerializableSupplier;
-import org.apache.hudi.common.vector.HoodieVectorSearchAlgorithm;
+import org.apache.hudi.common.util.ValidationUtils;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.table.lookup.HoodieLookupTableReader;
 
 import lombok.extern.slf4j.Slf4j;
-import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
-import org.apache.flink.configuration.Configuration;
-import org.apache.flink.core.io.InputSplit;
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.DecimalData;
-import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
-import org.apache.flink.table.data.binary.BinaryArrayData;
+import org.apache.flink.table.data.utils.JoinedRowData;
+import org.apache.flink.table.functions.FunctionContext;
+import org.apache.flink.table.functions.SpecializedFunction;
 import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.LogicalType;
@@ -42,8 +40,6 @@ import org.apache.flink.table.types.logical.RowType;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.io.Serializable;
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -56,7 +52,8 @@ import java.util.PriorityQueue;
  *
  * <p>The function reads the table once when it is opened and keeps the reference rows in memory.
  * Every {@link #vectorSearch(int, RowData)} call scores those rows by cosine similarity and returns
- * the top-K matches. This is intended for small reference tables; it does not use an index.
+ * the top-K matches. Each task keeps its snapshot until it restarts and opens the reader again.
+ * This exhaustive search is intended for small reference tables.
  *
  * <p>The returned rows have the projected table columns in table order followed by a {@code score}
  * column of type {@code DOUBLE}, which is the row type Flink derives for {@code VECTOR_SEARCH}.
@@ -64,110 +61,114 @@ import java.util.PriorityQueue;
  * <p>Rows whose search column is null, contains a null element, or contains a non-finite value are
  * skipped. A zero-norm vector scores {@code 0.0}. A vector whose dimension differs from the query
  * dimension fails the search.
- *
- * <p>This class has no Flink 2.2 vector search API dependency; the version-specific module wraps it
- * in a {@code VectorSearchFunction}.
  */
 @Slf4j
-public class HoodieVectorSearchFunction
-    implements HoodieVectorSearchAlgorithm, Serializable {
+public class HoodieVectorSearchFunction extends HoodieVectorSearchFunctionAdapter implements SpecializedFunction {
 
   private static final long serialVersionUID = 1L;
 
-  private final SerializableSupplier<InputFormat<RowData, ?>> snapshotReader;
-  private final Configuration conf;
+  private final HoodieLookupTableReader tableReader;
   private final RowType tableRowType;
   private final int searchColumnIndex;
   private final boolean floatVector;
-  private final List<InputSplit> inputSplits;
+  private final ArrayData.ElementGetter queryElementGetter;
 
-  private transient Object[][] rows;
+  private transient long snapshotRowCount;
+  private transient RowData[] rows;
   private transient double[][] vectors;
   private transient double[] vectorNorms;
-  private transient RowData.FieldGetter[] fieldGetters;
 
-  public HoodieVectorSearchFunction(
-      SerializableSupplier<InputFormat<RowData, ?>> snapshotReader,
-      Configuration conf,
-      RowType tableRowType,
-      int searchColumnIndex) {
-    this(snapshotReader, conf, tableRowType, searchColumnIndex, null);
+  static HoodieVectorSearchFunction create(
+      HoodieLookupTableReader tableReader, RowType tableRowType, int searchColumnIndex) {
+    return new HoodieVectorSearchFunction(tableReader, tableRowType, searchColumnIndex, null);
   }
 
-  public HoodieVectorSearchFunction(
-      SerializableSupplier<InputFormat<RowData, ?>> snapshotReader,
-      Configuration conf,
+  private HoodieVectorSearchFunction(
+      HoodieLookupTableReader tableReader,
       RowType tableRowType,
       int searchColumnIndex,
-      @Nullable List<InputSplit> inputSplits) {
-    this.snapshotReader = snapshotReader;
-    this.conf = conf;
+      @Nullable ArrayData.ElementGetter queryElementGetter) {
+    this.queryElementGetter = queryElementGetter;
+    this.tableReader = tableReader;
     this.tableRowType = tableRowType;
     this.searchColumnIndex = searchColumnIndex;
-    this.floatVector = resolveFloatVector(tableRowType, searchColumnIndex);
-    this.inputSplits = inputSplits;
+    ArrayType searchType = (ArrayType) tableRowType.getTypeAt(searchColumnIndex);
+    this.floatVector = searchType.getElementType().is(LogicalTypeRoot.FLOAT);
   }
 
-  public void open() throws Exception {
-    this.fieldGetters = new RowData.FieldGetter[tableRowType.getFieldCount()];
-    for (int i = 0; i < fieldGetters.length; i++) {
-      fieldGetters[i] = RowData.createFieldGetter(tableRowType.getTypeAt(i), i);
-    }
+  @Override
+  public HoodieVectorSearchFunction specialize(SpecializedContext context) {
+    // Flink specializes eval(topK, query) before wrapping the query in a one-field RowData.
+    LogicalType queryType = context.getCallContext().getArgumentDataTypes().get(1).getLogicalType();
+    LogicalType elementType = queryType instanceof ArrayType ? ((ArrayType) queryType).getElementType() : queryType;
+    ArrayData.ElementGetter getter = elementType.is(LogicalTypeRoot.NULL)
+        ? (array, pos) -> null : ArrayData.createElementGetter(elementType);
+    return new HoodieVectorSearchFunction(tableReader, tableRowType, searchColumnIndex, getter);
+  }
+
+  @Override
+  public void open(FunctionContext context) throws IOException {
+    ValidationUtils.checkState(queryElementGetter != null,
+        "Flink must specialize the vector search function with its query type before opening it");
     loadSnapshot();
   }
 
   @Override
-  public Collection<?> vectorSearch(int topK, Object queryData) throws Exception {
-    if (!(queryData instanceof RowData)) {
-      throw new IllegalArgumentException("Query data must be a Flink RowData");
+  public Collection<RowData> vectorSearch(int topK, RowData queryData) throws IOException {
+    try {
+      ValidationUtils.checkState(rows != null, "open() must be called before vectorSearch()");
+      if (snapshotRowCount == 0) {
+        return Collections.emptyList();
+      }
+      return search(topK, decodeQuery(queryData));
+    } catch (RuntimeException e) {
+      throw new HoodieException("Hudi vector search failed", e);
     }
-    return vectorSearch(topK, (RowData) queryData);
   }
 
-  public Collection<RowData> vectorSearch(int topK, RowData queryData) throws IOException {
-    if (rows == null) {
-      throw new IllegalStateException("open() must be called before vectorSearch()");
+  @Nullable
+  private double[] decodeQuery(RowData queryData) {
+    if (queryData == null || queryData.isNullAt(0)) {
+      return null;
     }
-    if (topK <= 0 || rows.length == 0 || queryData == null || queryData.isNullAt(0)) {
-      return Collections.emptyList();
+    ArrayData array = queryData.getArray(0);
+    double[] values = new double[array.size()];
+    for (int i = 0; i < values.length; i++) {
+      Object element = queryElementGetter.getElementOrNull(array, i);
+      if (element == null) {
+        return null;
+      }
+      values[i] = element instanceof DecimalData
+          ? ((DecimalData) element).toBigDecimal().doubleValue() : ((Number) element).doubleValue();
     }
+    return values;
+  }
 
-    ArrayData queryArray = queryData.getArray(0);
-    if (queryArray == null) {
+  /** Takes ownership of the decoded query array and scales it in place. */
+  Collection<RowData> search(int topK, double[] query) {
+    if (topK <= 0 || snapshotRowCount == 0 || query == null) {
       return Collections.emptyList();
     }
-    double[] query = toQueryVector(queryArray);
-    if (query == null) {
+    double queryNorm = scaleInPlaceAndGetNorm(query);
+    // A nonempty snapshot still validates the query even if all its reference vectors were skipped.
+    if (rows.length == 0) {
       return Collections.emptyList();
     }
-    validateQueryDimension(query);
-    query = normalize(query);
-    double queryNorm = norm(query);
 
     int heapSize = Math.min(topK, rows.length);
+    if (heapSize == 1) {
+      return searchTop1(query, queryNorm);
+    }
     PriorityQueue<Hit> top =
         new PriorityQueue<>(
             heapSize,
             Comparator.comparingDouble((Hit h) -> h.score)
                 .thenComparingInt(h -> -h.index));
     for (int i = 0; i < vectors.length; i++) {
-      double[] vector = vectors[i];
-      if (vector == null) {
-        continue;
-      }
-      if (vector.length != query.length) {
-        throw new IllegalArgumentException(
-            String.format(
-                "Vector dimension mismatch: the query has %d dimensions but row %d has %d",
-                query.length, i, vector.length));
-      }
-      double score = cosine(query, queryNorm, vector, vectorNorms[i]);
-      if (!Double.isFinite(score)) {
-        continue;
-      }
+      double score = cosine(query, queryNorm, vectors[i], vectorNorms[i]);
       if (top.size() < heapSize) {
         top.add(new Hit(i, score));
-      } else if (top.peek() != null && top.peek().score < score) {
+      } else if (Double.compare(score, top.element().score) > 0) {
         top.poll();
         top.add(new Hit(i, score));
       }
@@ -178,73 +179,64 @@ public class HoodieVectorSearchFunction
         Comparator.comparingDouble((Hit h) -> h.score).reversed().thenComparingInt(h -> h.index));
     List<RowData> results = new ArrayList<>(hits.size());
     for (Hit hit : hits) {
-      results.add(toResultRow(hit.index, hit.score));
+      results.add(resultRow(hit.index, hit.score));
     }
     return results;
   }
 
+  private Collection<RowData> searchTop1(double[] query, double queryNorm) {
+    int bestIndex = 0;
+    double bestScore = cosine(query, queryNorm, vectors[0], vectorNorms[0]);
+    for (int i = 1; i < vectors.length; i++) {
+      double score = cosine(query, queryNorm, vectors[i], vectorNorms[i]);
+      if (Double.compare(score, bestScore) > 0) {
+        bestIndex = i;
+        bestScore = score;
+      }
+    }
+    return Collections.singletonList(resultRow(bestIndex, bestScore));
+  }
+
+  private RowData resultRow(int index, double score) {
+    return new JoinedRowData(rows[index], GenericRowData.of(score));
+  }
+
+  @Override
   public void close() {
     this.rows = null;
     this.vectors = null;
     this.vectorNorms = null;
-    this.fieldGetters = null;
   }
 
-  private void loadSnapshot() throws IOException {
-    List<Object[]> loadedRows = new ArrayList<>();
+  void loadSnapshot() throws IOException {
+    List<RowData> loadedRows = new ArrayList<>();
     List<double[]> loadedVectors = new ArrayList<>();
     List<Double> loadedNorms = new ArrayList<>();
     TypeSerializer<RowData> serializer = InternalSerializers.create(tableRowType);
-    try (HoodieLookupTableReader reader =
-        new HoodieLookupTableReader(snapshotReader, conf, inputSplits)) {
+    long rowCount = 0;
+    try (HoodieLookupTableReader reader = tableReader) {
       reader.open();
       RowData record;
       while ((record = reader.read(null)) != null) {
-        RowData copied = serializer.copy(record);
-        Object[] values = new Object[fieldGetters.length];
-        for (int i = 0; i < fieldGetters.length; i++) {
-          values[i] = fieldGetters[i].getFieldOrNull(copied);
+        rowCount++;
+        double[] vector = toVector(record);
+        if (vector == null) {
+          continue;
         }
-        loadedRows.add(values);
-        double[] vector = toVector(copied);
-        if (vector != null) {
-          vector = normalize(vector);
-        }
+        loadedRows.add(serializer.copy(record));
+        loadedNorms.add(scaleInPlaceAndGetNorm(vector));
         loadedVectors.add(vector);
-        loadedNorms.add(vector == null ? 0.0d : norm(vector));
       }
     }
 
-    this.rows = loadedRows.toArray(new Object[0][]);
+    this.snapshotRowCount = rowCount;
+    this.rows = loadedRows.toArray(new RowData[0]);
     this.vectors = loadedVectors.toArray(new double[0][]);
     this.vectorNorms = new double[loadedNorms.size()];
     for (int i = 0; i < loadedNorms.size(); i++) {
       this.vectorNorms[i] = loadedNorms.get(i);
     }
-    log.info("Loaded {} row(s) for exact vector search", this.rows.length);
-  }
-
-  private void validateQueryDimension(double[] query) {
-    if (query.length == 0) {
-      for (double[] vector : vectors) {
-        if (vector != null && vector.length != 0) {
-          throw new IllegalArgumentException(
-              String.format(
-                  "Vector dimension mismatch: the query has 0 dimensions but the reference table has %d",
-                  vector.length));
-        }
-      }
-    }
-  }
-
-  private RowData toResultRow(int rowIndex, double score) {
-    Object[] values = rows[rowIndex];
-    GenericRowData row = new GenericRowData(values.length + 1);
-    for (int i = 0; i < values.length; i++) {
-      row.setField(i, values[i]);
-    }
-    row.setField(values.length, score);
-    return row;
+    log.info("Cached {} of {} snapshot rows for exact vector search", rows.length, snapshotRowCount);
   }
 
   private double[] toVector(RowData row) {
@@ -252,16 +244,8 @@ public class HoodieVectorSearchFunction
       return null;
     }
     ArrayData array = row.getArray(searchColumnIndex);
-    return array == null ? null : toVector(array);
-  }
-
-  private double[] toVector(ArrayData array) {
-    int size = array.size();
-    if (size == 0) {
-      return new double[0];
-    }
-    double[] vector = new double[size];
-    for (int i = 0; i < size; i++) {
+    double[] vector = new double[array.size()];
+    for (int i = 0; i < vector.length; i++) {
       if (array.isNullAt(i)) {
         return null;
       }
@@ -274,122 +258,29 @@ public class HoodieVectorSearchFunction
     return vector;
   }
 
-  /**
-   * Converts the query array using its actual element representation. A SQL literal such as
-   * {@code ARRAY[0.0, 1.0]} is DECIMAL even when the search column is ARRAY&lt;FLOAT&gt;.
-   */
-  @Nullable
-  private double[] toQueryVector(ArrayData array) {
-    int size = array.size();
-    if (size == 0) {
-      return new double[0];
-    }
-    if (array instanceof GenericArrayData) {
-      Object[] boxed = ((GenericArrayData) array).toObjectArray();
-      double[] vector = new double[size];
-      for (int i = 0; i < size; i++) {
-        if (array.isNullAt(i)) {
-          return null;
-        }
-        Double converted = toDouble(boxed[i]);
-        if (converted == null || !Double.isFinite(converted)) {
-          throw new IllegalArgumentException("Query vector contains an unsupported or non-finite value");
-        }
-        vector[i] = converted;
-      }
-      return vector;
-    }
-    if (array instanceof BinaryArrayData) {
-      return toBinaryQueryVector((BinaryArrayData) array);
-    }
-
-    double[] vector = new double[size];
-    for (int i = 0; i < size; i++) {
-      if (array.isNullAt(i)) {
-        return null;
-      }
-      double value = floatVector ? array.getFloat(i) : array.getDouble(i);
-      if (!Double.isFinite(value)) {
-        throw new IllegalArgumentException("Query vector contains a non-finite value");
-      }
-      vector[i] = value;
-    }
-    return vector;
-  }
-
-  /**
-   * Flink 2.2 does not pass the query column's logical type to {@code VectorSearchFunction}; the
-   * query reaches the function as an {@link ArrayData}. Decode a binary query from its element
-   * width, which is the only layout information carried by the value: 4 bytes is FLOAT, 8 bytes is
-   * DOUBLE for a DOUBLE search column or an unscaled DECIMAL for a FLOAT search column, and 16
-   * bytes is a wide DECIMAL.
-   */
-  private double[] toBinaryQueryVector(BinaryArrayData array) {
-    int size = array.size();
-    int header = BinaryArrayData.calculateHeaderInBytes(size);
-    int elementWidth = (array.getSizeInBytes() - header) / size;
-    double[] vector = new double[size];
-    for (int i = 0; i < size; i++) {
-      if (array.isNullAt(i)) {
-        return null;
-      }
-      double value;
-      if (elementWidth == Float.BYTES) {
-        value = array.getFloat(i);
-      } else if (elementWidth == Long.BYTES) {
-        value = floatVector ? (double) array.getLong(i) : array.getDouble(i);
-      } else if (elementWidth == 2 * Long.BYTES) {
-        value = array.getDecimal(i, 38, 0).toBigDecimal().doubleValue();
-      } else {
-        throw new IllegalArgumentException(
-            "Unsupported query vector element width: " + elementWidth);
-      }
-      if (!Double.isFinite(value)) {
-        throw new IllegalArgumentException("Query vector contains a non-finite value");
-      }
-      vector[i] = value;
-    }
-    return vector;
-  }
-
-  @Nullable
-  private static Double toDouble(Object value) {
-    if (value instanceof Number) {
-      return ((Number) value).doubleValue();
-    }
-    if (value instanceof DecimalData) {
-      return ((DecimalData) value).toBigDecimal().doubleValue();
-    }
-    if (value instanceof BigDecimal) {
-      return ((BigDecimal) value).doubleValue();
-    }
-    return null;
-  }
-
-  private static double norm(double[] vector) {
-    double sum = 0.0d;
-    for (double value : vector) {
-      sum += value * value;
-    }
-    return Math.sqrt(sum);
-  }
-
-  private static double[] normalize(double[] vector) {
+  /** Scales by the largest magnitude to avoid overflow and returns the L2 norm of the scaled vector. */
+  private static double scaleInPlaceAndGetNorm(double[] vector) {
     double scale = 0.0d;
     for (double value : vector) {
       scale = Math.max(scale, Math.abs(value));
     }
+    ValidationUtils.checkArgument(Double.isFinite(scale), "Query vector contains a non-finite value");
     if (scale == 0.0d) {
-      return vector;
+      return 0.0d;
     }
-    double[] normalized = new double[vector.length];
+    double sum = 0.0d;
     for (int i = 0; i < vector.length; i++) {
-      normalized[i] = vector[i] / scale;
+      double scaled = vector[i] / scale;
+      vector[i] = scaled;
+      sum += scaled * scaled;
     }
-    return normalized;
+    return Math.sqrt(sum);
   }
 
   private static double cosine(double[] left, double leftNorm, double[] right, double rightNorm) {
+    ValidationUtils.checkArgument(left.length == right.length, () -> String.format(
+        "Vector dimension mismatch: the query has %d dimensions but the reference vector has %d",
+        left.length, right.length));
     if (leftNorm == 0.0d || rightNorm == 0.0d) {
       return 0.0d;
     }
@@ -399,26 +290,6 @@ public class HoodieVectorSearchFunction
     }
     double similarity = dot / (leftNorm * rightNorm);
     return Math.max(-1.0d, Math.min(1.0d, similarity));
-  }
-
-  private static boolean resolveFloatVector(RowType rowType, int searchColumnIndex) {
-    if (searchColumnIndex < 0 || searchColumnIndex >= rowType.getFieldCount()) {
-      throw new IllegalArgumentException(
-          "Search column index " + searchColumnIndex + " is out of range for " + rowType);
-    }
-    LogicalType searchType = rowType.getTypeAt(searchColumnIndex);
-    if (!(searchType instanceof ArrayType)) {
-      throw new IllegalArgumentException("Search column must be an ARRAY but was " + searchType);
-    }
-    LogicalType elementType = ((ArrayType) searchType).getElementType();
-    if (elementType.is(LogicalTypeRoot.FLOAT)) {
-      return true;
-    }
-    if (elementType.is(LogicalTypeRoot.DOUBLE)) {
-      return false;
-    }
-    throw new IllegalArgumentException(
-        "Search column element type must be FLOAT or DOUBLE but was " + elementType);
   }
 
   private static final class Hit {

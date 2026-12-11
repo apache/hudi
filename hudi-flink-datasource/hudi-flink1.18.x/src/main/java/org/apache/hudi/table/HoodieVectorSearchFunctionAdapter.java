@@ -16,22 +16,19 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.common.vector;
+package org.apache.hudi.table;
 
+import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.functions.TableFunction;
+
+import java.io.IOException;
 import java.util.Collection;
 
-/**
- * Version-neutral exact vector search algorithm.
- *
- * <p>The shared Flink module implements this with Flink's {@code RowData}; the Flink 2.2 module
- * adapts it to {@code VectorSearchFunction}. Keeping the contract in {@code hudi-common} avoids a
- * circular dependency between {@code hudi-flink} and the version-specific Flink module.
- */
-public interface HoodieVectorSearchAlgorithm {
+/** Compile-time counterpart of the synchronous vector search function introduced in Flink 2.2. */
+public abstract class HoodieVectorSearchFunctionAdapter extends TableFunction<RowData> {
+  public abstract Collection<RowData> vectorSearch(int topK, RowData queryData) throws IOException;
 
-  void open() throws Exception;
-
-  Collection<?> vectorSearch(int topK, Object queryData) throws Exception;
-
-  void close() throws Exception;
+  public HoodieVectorSearchSupport.VectorSearchRuntimeProvider asRuntimeProvider() {
+    throw new UnsupportedOperationException("VECTOR_SEARCH requires Flink 2.2 or later");
+  }
 }

@@ -33,7 +33,6 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.common.vector.HoodieVectorSearchAlgorithm;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsInference;
@@ -95,13 +94,13 @@ import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.fs.Path;
-import org.apache.flink.core.io.InputSplit;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
@@ -118,7 +117,6 @@ import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
 
-import java.io.IOException;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -165,7 +163,6 @@ public class HoodieTableSource extends FileIndexReader implements
   private final String defaultPartName;
   private final Configuration conf;
   private final InternalSchemaManager internalSchemaManager;
-  private final boolean streamingExecution;
 
   private int[] requiredPos;
   private long limit;
@@ -180,18 +177,8 @@ public class HoodieTableSource extends FileIndexReader implements
       List<String> partitionKeys,
       String defaultPartName,
       Configuration conf) {
-    this(schema, path, partitionKeys, defaultPartName, conf, false);
-  }
-
-  public HoodieTableSource(
-      SerializableSchema schema,
-      StoragePath path,
-      List<String> partitionKeys,
-      String defaultPartName,
-      Configuration conf,
-      boolean streamingExecution) {
     this(schema, path, partitionKeys, defaultPartName, conf, null, null, null,
-        Option.empty(), null, null, null, null, streamingExecution);
+        Option.empty(), null, null, null, null);
   }
 
   public HoodieTableSource(
@@ -208,26 +195,6 @@ public class HoodieTableSource extends FileIndexReader implements
       @Nullable Long limit,
       @Nullable HoodieTableMetaClient metaClient,
       @Nullable InternalSchemaManager internalSchemaManager) {
-    this(schema, path, partitionKeys, defaultPartName, conf, predicates, columnStatsProbe,
-        partitionPruner, dataBucketFunc, requiredPos, limit, metaClient, internalSchemaManager,
-        false);
-  }
-
-  public HoodieTableSource(
-      SerializableSchema schema,
-      StoragePath path,
-      List<String> partitionKeys,
-      String defaultPartName,
-      Configuration conf,
-      @Nullable List<Predicate> predicates,
-      @Nullable ColumnStatsProbe columnStatsProbe,
-      @Nullable PartitionPruners.PartitionPruner partitionPruner,
-      Option<Function<Integer, Integer>> dataBucketFunc,
-      @Nullable int[] requiredPos,
-      @Nullable Long limit,
-      @Nullable HoodieTableMetaClient metaClient,
-      @Nullable InternalSchemaManager internalSchemaManager,
-      boolean streamingExecution) {
     this.schema = schema;
     this.tableRowType = (RowType) this.schema.toSourceRowDataType().notNull().getLogicalType();
     this.path = path;
@@ -244,7 +211,6 @@ public class HoodieTableSource extends FileIndexReader implements
     this.metaClient = Option.ofNullable(metaClient).orElseGet(() -> StreamerUtil.metaClientForReader(conf, this.hadoopConf.unwrap()));
     this.maxCompactionMemoryInBytes = StreamerUtil.getMaxCompactionMemoryInBytes(conf);
     this.internalSchemaManager = Option.ofNullable(internalSchemaManager).orElseGet(() -> InternalSchemaManager.get(this.hadoopConf, this.metaClient));
-    this.streamingExecution = streamingExecution;
   }
 
   @Override
@@ -427,7 +393,7 @@ public class HoodieTableSource extends FileIndexReader implements
   @Override
   public DynamicTableSource copy() {
     return new HoodieTableSource(schema, path, partitionKeys, defaultPartName,
-        conf, predicates, columnStatsProbe, partitionPruner, dataBucketFunc, requiredPos, limit, metaClient, internalSchemaManager, streamingExecution);
+        conf, predicates, columnStatsProbe, partitionPruner, dataBucketFunc, requiredPos, limit, metaClient, internalSchemaManager);
   }
 
   @Override
@@ -478,6 +444,23 @@ public class HoodieTableSource extends FileIndexReader implements
             duration,
             conf
         ), asyncEnabled);
+  }
+
+  @Override
+  public VectorSearchRuntimeProvider getSearchRuntimeProvider(VectorSearchContext context) {
+    if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table requires query.type=snapshot");
+    }
+    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table does not support read.streaming.enabled=true");
+    }
+    if (OptionsResolver.isMorTable(conf) && FlinkOptions.REALTIME_SKIP_MERGE.equals(conf.get(FlinkOptions.MERGE_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a MERGE_ON_READ table does not support "
+          + FlinkOptions.MERGE_TYPE.key() + "=" + FlinkOptions.REALTIME_SKIP_MERGE);
+    }
+
+    return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(this::getBatchInputFormat, conf),
+        (RowType) getProducedDataType().notNull().getLogicalType(), context.getSearchColumns()[0][0]).asRuntimeProvider();
   }
 
   private DataType getProducedDataType() {
@@ -784,113 +767,6 @@ public class HoodieTableSource extends FileIndexReader implements
   @VisibleForTesting
   public Configuration getConf() {
     return this.conf;
-  }
-
-  /**
-   * Returns the table options. Used by the vector search function to configure the snapshot reader.
-   */
-  public Configuration getTableConf() {
-    return this.conf;
-  }
-
-  /**
-   * Returns the options for the dedicated vector search reader. Record merging is forced for MoR
-   * tables so {@code skip_merge} cannot return deleted rows or duplicate updates.
-   */
-  public Configuration getVectorSearchConf() {
-    Configuration vectorConf = new Configuration(this.conf);
-    vectorConf.set(FlinkOptions.MERGE_TYPE, FlinkOptions.REALTIME_PAYLOAD_COMBINE);
-    return vectorConf;
-  }
-
-  /**
-   * Returns the full table row type, including columns that may have been projected away.
-   */
-  public RowType getTableRowType() {
-    return this.tableRowType;
-  }
-
-  /**
-   * Returns the row type of the current projection. Vector search indexes and returns rows in this
-   * layout so the search column index matches the reader.
-   */
-  public RowType getProducedRowType() {
-    return (RowType) getProducedDataType().notNull().getLogicalType();
-  }
-
-  /**
-   * Builds the shared vector search algorithm. The input splits are resolved once here, on the
-   * client, and pinned into the serialized function so all subtasks and retries read the same
-   * completed snapshot.
-   */
-  public HoodieVectorSearchAlgorithm getVectorSearchAlgorithm(int searchColumnIndex)
-      throws IOException {
-    Configuration vectorConf = getVectorSearchConf();
-    InputFormat<RowData, ?> inputFormat = getVectorSearchInputFormat();
-    List<InputSplit> splits = Collections.emptyList();
-    if (inputFormat != null) {
-      inputFormat.configure(vectorConf);
-      InputSplit[] splitArray = inputFormat.createInputSplits(1);
-      if (splitArray != null) {
-        splits = Arrays.asList(splitArray);
-      }
-    }
-    return new HoodieVectorSearchFunction(
-        this::getVectorSearchInputFormat,
-        vectorConf,
-        getProducedRowType(),
-        searchColumnIndex,
-        splits);
-  }
-
-  /**
-   * Returns whether this source currently reads the table snapshot.
-   */
-  public boolean isSnapshotRead() {
-    return FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE));
-  }
-
-  /**
-   * Returns whether the table source was created for a streaming job.
-   */
-  public boolean isStreamingExecution() {
-    return streamingExecution;
-  }
-
-  /**
-   * Returns whether this source reads as a streaming source.
-   */
-  public boolean isStreamingRead() {
-    return conf.get(FlinkOptions.READ_AS_STREAMING);
-  }
-
-  /**
-   * Returns a snapshot input format for the current projection, with no pushed-down filters and no
-   * limit. Vector search needs a stable layout because its function reads the search column by
-   * projected position and returns the same projected columns.
-   *
-   * <p>This always uses the legacy {@code InputFormat} snapshot reader; {@code read.source-v2.enabled}
-   * does not change the vector search path.
-   */
-  public InputFormat<RowData, ?> getVectorSearchInputFormat() {
-    Configuration vectorConf = getVectorSearchConf();
-    HoodieTableSource projected =
-        new HoodieTableSource(
-            this.schema,
-            this.path,
-            this.partitionKeys,
-            this.defaultPartName,
-            vectorConf,
-            Collections.emptyList(),
-            null,
-            null,
-            Option.empty(),
-            this.requiredPos,
-            null,
-            this.metaClient,
-            this.internalSchemaManager,
-            this.streamingExecution);
-    return projected.getInputFormat();
   }
 
   /**

@@ -50,6 +50,8 @@ import org.apache.hudi.util.FlinkWriteClients;
 import org.apache.hudi.util.HoodieSchemaConverter;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.FlinkMiniCluster;
+import org.apache.hudi.utils.TestConfigurations;
+import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestTableEnvs;
 import org.apache.hudi.utils.TestUtils;
 
@@ -57,16 +59,27 @@ import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.api.TableResult;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.data.GenericArrayData;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
+import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.CollectionUtil;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.PrimitiveType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -78,6 +91,7 @@ import java.io.IOException;
 import java.lang.reflect.Array;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -92,12 +106,16 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * End-to-end tests for Flink vector column read/write support.
+ * End-to-end tests for Flink vector column reads, writes, and searches.
  */
 @ExtendWith(FlinkMiniCluster.class)
 public class ITTestVectorDataSource {
+
+  private static final DataType SEARCH_DOC_TYPE = searchRowType("id");
+  private static final DataType SEARCH_QUERY_TYPE = searchRowType("query_id");
 
   @TempDir
   Path tempDir;
@@ -496,6 +514,180 @@ public class ITTestVectorDataSource {
         "Expected exception chain to contain '" + expectedMessage + "', got: " + exception.getMessage());
   }
 
+  @Test
+  void testVectorSearchSQL() throws Exception {
+    assumeTrue(vectorSearchApiAvailable(), "Flink 2.2 vector search API is not available");
+    Configuration docs = searchWriteConfig(tempDir, SEARCH_DOC_TYPE, HoodieTableType.MERGE_ON_READ);
+    TestData.writeData(Arrays.asList(
+        searchRow(RowKind.INSERT, "id1", 1L, 1, 0.0f, 1.0f),
+        searchRow(RowKind.INSERT, "id2", 1L, 2, 0.0f, 1.0f),
+        searchRow(RowKind.INSERT, "id3", 1L, 3, 0.9f, 0.1f)), docs);
+    TestData.writeData(Arrays.asList(
+        searchRow(RowKind.UPDATE_BEFORE, "id2", 2L, 2, 0.0f, 1.0f),
+        searchRow(RowKind.UPDATE_AFTER, "id2", 3L, 2, 1.0f, 0.0f),
+        searchRow(RowKind.DELETE, "id3", 4L, 3, 0.9f, 0.1f)), docs);
+    try (Stream<Path> files = Files.walk(tempDir.resolve("par1"))) {
+      assertTrue(files.anyMatch(file -> file.getFileName().toString().contains(".log.")), "expected MoR log files");
+    }
+
+    TableEnvironment tableEnv = TestTableEnvs.getBatchTableEnv();
+    tableEnv.executeSql(searchTable("docs", "id", docs).end());
+    // In the view embedding has index 1, which is ts in the underlying table.
+    tableEnv.executeSql("CREATE VIEW docs_view AS SELECT id, embedding FROM docs");
+    List<Row> rows = collect(tableEnv, "SELECT id, score FROM TABLE(VECTOR_SEARCH("
+        + "TABLE docs_view, DESCRIPTOR(embedding), ARRAY[1.0, 2.0], 10)) ORDER BY id");
+    assertEquals(2, rows.size());
+    assertEquals(1, rows.get(0).getField(0));
+    assertEquals(2.0d / Math.sqrt(5.0d), (double) rows.get(0).getField(1), 1e-12);
+    assertEquals(2, rows.get(1).getField(0));
+    assertEquals(1.0d / Math.sqrt(5.0d), (double) rows.get(1).getField(1), 1e-12);
+  }
+
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testSkipMergeIsRejectedOnlyForMergeOnRead(HoodieTableType tableType) throws Exception {
+    assumeTrue(vectorSearchApiAvailable(), "Flink 2.2 vector search API is not available");
+    Configuration docs = writeSnapshotDocument(tableType);
+    TableEnvironment tableEnv = TestTableEnvs.getBatchTableEnv();
+    tableEnv.executeSql(searchTable("docs", "id", docs).option(FlinkOptions.MERGE_TYPE, "skip_merge").end());
+
+    String search = "SELECT id FROM TABLE(VECTOR_SEARCH(TABLE docs, DESCRIPTOR(embedding), ARRAY[1, 0], 1))";
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      TableException error = assertThrows(TableException.class, () -> tableEnv.explainSql(search));
+      assertTrue(error.getMessage().contains("hoodie.datasource.merge.type=skip_merge"), error.getMessage());
+    } else {
+      assertEquals(Collections.singletonList(Row.of(1)), collect(tableEnv, search));
+    }
+  }
+
+  @Test
+  void testSearchUsesQueryElementType() throws Exception {
+    assumeTrue(vectorSearchApiAvailable(), "Flink 2.2 vector search API is not available");
+    TableEnvironment tableEnv = TestTableEnvs.getBatchTableEnv();
+    tableEnv.executeSql("CREATE TABLE docs (id INT PRIMARY KEY NOT ENFORCED, ts BIGINT, "
+        + "f1 ARRAY<FLOAT>, f3 ARRAY<FLOAT>, d2 ARRAY<DOUBLE>) WITH ("
+        + "'connector' = 'hudi', 'table.type' = 'COPY_ON_WRITE', 'path' = '" + tempDir.toUri() + "')");
+    execInsertSql(tableEnv, "INSERT INTO docs VALUES "
+        + "(1, 1, ARRAY[1], ARRAY[1, 0, 0], ARRAY[1, 0]), "
+        + "(2, 1, ARRAY[-1], ARRAY[0, 0, 1], ARRAY[0, 1])");
+
+    assertBestMatch(tableEnv, "f1", "ARRAY[-1]", 2, 1.0d);
+    assertBestMatch(tableEnv, "f1", "CAST(ARRAY[-1] AS ARRAY<FLOAT>)", 2, 1.0d);
+    assertBestMatch(tableEnv, "f3", "CAST(ARRAY[0, 0, 1] AS ARRAY<FLOAT>)", 2, 1.0d);
+    assertBestMatch(tableEnv, "d2", "CAST(ARRAY[-1.250, 2.500] AS ARRAY<DECIMAL(24, 3)>)", 2, 2.0d / Math.sqrt(5.0d));
+
+    // Keep the all-zero FLOAT query against a DOUBLE column: its binary array has 4-byte elements.
+    List<Row> zeroHits = collect(tableEnv, "SELECT q.qid, id, score FROM "
+        + "(VALUES (10, CAST(ARRAY[0, 0] AS ARRAY<FLOAT>)), (20, CAST(ARRAY[NULL, 1] AS ARRAY<FLOAT>))) AS q(qid, embedding), "
+        + "LATERAL TABLE(VECTOR_SEARCH(TABLE docs, DESCRIPTOR(d2), q.embedding, 2)) ORDER BY q.qid, id");
+    assertEquals(Arrays.asList(Row.of(10, 1, 0.0d), Row.of(10, 2, 0.0d)), zeroHits);
+
+    List<Row> correlatedHits = collect(tableEnv, "SELECT q.qid, id FROM "
+        + "(VALUES (10, ARRAY[-1, 2]), (20, ARRAY[2, -1])) AS q(qid, embedding), "
+        + "LATERAL TABLE(VECTOR_SEARCH(TABLE docs, DESCRIPTOR(d2), q.embedding, 1)) ORDER BY q.qid");
+    assertEquals(Arrays.asList(Row.of(10, 2), Row.of(20, 1)), correlatedHits);
+  }
+
+  @Test
+  void testUnsupportedReadModeIsRejected() throws Exception {
+    assumeTrue(vectorSearchApiAvailable(), "Flink 2.2 vector search API is not available");
+    Configuration docs = writeSnapshotDocument(HoodieTableType.COPY_ON_WRITE);
+    String search = "SELECT id, score FROM TABLE(VECTOR_SEARCH(TABLE docs, DESCRIPTOR(embedding), ARRAY[1, 0], 2))";
+    TableEnvironment batch = TestTableEnvs.getBatchTableEnv();
+    batch.executeSql(searchTable("docs", "id", docs).end());
+    for (String queryType : Arrays.asList("read_optimized", "incremental")) {
+      batch.executeSql("ALTER TABLE docs SET ('hoodie.datasource.query.type' = '" + queryType + "')");
+      assertSearchRejected(batch, search, "query.type=snapshot");
+    }
+
+    TableEnvironment streaming = StreamTableEnvironment.create(StreamExecutionEnvironment.getExecutionEnvironment(),
+        EnvironmentSettings.newInstance().inStreamingMode().build());
+    streaming.executeSql(searchTable("docs", "id", docs).option(FlinkOptions.READ_AS_STREAMING, true).end());
+    assertSearchRejected(streaming, search, "read.streaming.enabled=true");
+  }
+
+  @Test
+  @Timeout(90)
+  void testStreamingQueriesSearchBoundedSnapshot() throws Exception {
+    assumeTrue(vectorSearchApiAvailable(), "Flink 2.2 vector search API is not available");
+    Configuration docs = writeSnapshotDocument(HoodieTableType.COPY_ON_WRITE);
+    Configuration queries = searchWriteConfig(tempDir.resolve("queries"), SEARCH_QUERY_TYPE, HoodieTableType.COPY_ON_WRITE);
+    TestData.writeData(Collections.singletonList(searchRow(RowKind.INSERT, "q1", 1L, 10, 1.0f, 0.0f)), queries);
+
+    TableEnvironment tableEnv = TableEnvironment.create(EnvironmentSettings.newInstance().inStreamingMode().build());
+    tableEnv.executeSql(searchTable("docs", "id", docs).end());
+    tableEnv.executeSql(searchTable("queries", "query_id", queries)
+        .option(FlinkOptions.READ_AS_STREAMING, true)
+        .option(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST)
+        .end());
+
+    String search = "SELECT q.query_id, id, score FROM queries AS q, "
+        + "LATERAL TABLE(VECTOR_SEARCH(TABLE docs, DESCRIPTOR(embedding), q.embedding, 1))";
+    try (CloseableIterator<Row> hits = tableEnv.executeSql(search).collect()) {
+      assertEquals(Row.of(10, 1, 1.0d), hits.next());
+    }
+  }
+
+  private static DataType searchRowType(String idColumn) {
+    return DataTypes.ROW(
+        DataTypes.FIELD("uuid", DataTypes.STRING().notNull()),
+        DataTypes.FIELD("ts", DataTypes.BIGINT()),
+        DataTypes.FIELD("partition", DataTypes.STRING()),
+        DataTypes.FIELD(idColumn, DataTypes.INT()),
+        DataTypes.FIELD("embedding", DataTypes.ARRAY(DataTypes.FLOAT()))).notNull();
+  }
+
+  private static RowData searchRow(RowKind kind, String uuid, long ts, int id, float... embedding) {
+    return GenericRowData.ofKind(kind, StringData.fromString(uuid), ts, StringData.fromString("par1"),
+        id, new GenericArrayData(embedding));
+  }
+
+  private static Configuration searchWriteConfig(Path path, DataType rowType, HoodieTableType tableType) {
+    Configuration conf = TestConfigurations.getDefaultConf(path.toUri().toString(), rowType);
+    conf.set(FlinkOptions.TABLE_TYPE, tableType.name());
+    conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    return conf;
+  }
+
+  private Configuration writeSnapshotDocument(HoodieTableType tableType) throws Exception {
+    Configuration docs = searchWriteConfig(tempDir.resolve("docs"), SEARCH_DOC_TYPE, tableType);
+    TestData.writeData(Collections.singletonList(searchRow(RowKind.INSERT, "id1", 1L, 1, 1.0f, 0.0f)), docs);
+    return docs;
+  }
+
+  private static TestConfigurations.Sql searchTable(String name, String idColumn, Configuration conf) {
+    return TestConfigurations.sql(name).noPartition().pkField("uuid")
+        .field("uuid STRING").field("ts BIGINT").field("`partition` STRING")
+        .field(idColumn + " INT").field("embedding ARRAY<FLOAT>")
+        .option(FlinkOptions.PATH, conf.get(FlinkOptions.PATH))
+        .option(FlinkOptions.TABLE_TYPE, conf.get(FlinkOptions.TABLE_TYPE))
+        .option(FlinkOptions.READ_AS_STREAMING, false);
+  }
+
+  private static void assertBestMatch(TableEnvironment tableEnv, String column, String query, int id, double score) throws Exception {
+    List<Row> rows = collect(tableEnv, "SELECT id, score FROM TABLE(VECTOR_SEARCH(TABLE docs, DESCRIPTOR("
+        + column + "), " + query + ", 1))");
+    assertEquals(1, rows.size());
+    assertEquals(id, rows.get(0).getField(0));
+    assertEquals(score, (double) rows.get(0).getField(1), 1e-12);
+  }
+
+  private static void assertSearchRejected(TableEnvironment tableEnv, String search, String expectedMessage) {
+    RuntimeException error = assertThrows(RuntimeException.class, () -> tableEnv.explainSql(search));
+    String message = error.getMessage() == null ? error.toString() : error.getMessage();
+    assertTrue(message.contains(expectedMessage), message);
+  }
+
+  private static boolean vectorSearchApiAvailable() {
+    try {
+      Class.forName("org.apache.flink.table.connector.source.VectorSearchTableSource");
+      return true;
+    } catch (ClassNotFoundException e) {
+      return false;
+    }
+  }
+
   private static void createVectorTable(
       TableEnvironment tableEnv,
       String tableName,
@@ -700,7 +892,7 @@ public class ITTestVectorDataSource {
     return builder.toString();
   }
 
-  private static void assertCompactedVectorRows(TableEnvironment tableEnv) {
+  private static void assertCompactedVectorRows(TableEnvironment tableEnv) throws Exception {
     List<Row> rows = collect(tableEnv, "SELECT id, embedding, features, codes, label, ts FROM vector_table ORDER BY id");
     assertEquals(3, rows.size());
 
@@ -724,7 +916,7 @@ public class ITTestVectorDataSource {
     assertEquals("new3", rows.get(2).getField(4));
   }
 
-  private static void assertClusteredVectorRows(TableEnvironment tableEnv) {
+  private static void assertClusteredVectorRows(TableEnvironment tableEnv) throws Exception {
     List<Row> rows = collect(tableEnv, "SELECT id, embedding, features, codes, label, ts FROM vector_table ORDER BY id");
     assertEquals(3, rows.size());
 
@@ -752,8 +944,10 @@ public class ITTestVectorDataSource {
     tableResult.await();
   }
 
-  private static List<Row> collect(TableEnvironment tableEnv, String query) {
-    return CollectionUtil.iteratorToList(tableEnv.executeSql(query).collect());
+  private static List<Row> collect(TableEnvironment tableEnv, String query) throws Exception {
+    try (CloseableIterator<Row> rows = tableEnv.executeSql(query).collect()) {
+      return CollectionUtil.iteratorToList(rows);
+    }
   }
 
   private static Path findFirstParquetFile(Path tableDir) throws IOException {
