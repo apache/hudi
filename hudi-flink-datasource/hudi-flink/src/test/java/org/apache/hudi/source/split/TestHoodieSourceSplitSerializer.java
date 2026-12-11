@@ -18,10 +18,13 @@
 
 package org.apache.hudi.source.split;
 
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
 import org.apache.hudi.common.table.log.InstantRange;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.storage.StoragePath;
 
 import org.junit.jupiter.api.Test;
 
@@ -36,9 +39,11 @@ import java.util.List;
 import java.util.Set;
 
 import static org.apache.hudi.util.StreamerUtil.EMPTY_PARTITION_PATH;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -63,13 +68,14 @@ public class TestHoodieSourceSplitSerializer {
         Option.empty()
     );
 
+    byte[] withoutTableState = serializer.serialize(original);
+    original.setReaderTableState(TableState.of(new StoragePath(original.getTablePath()), new HoodieTableConfig(), Option.empty(), Option.empty()));
     byte[] serialized = serializer.serialize(original);
-    assertNotNull(serialized);
-    assertTrue(serialized.length > 0);
+    assertArrayEquals(withoutTableState, serialized);
 
     HoodieSourceSplit deserialized = serializer.deserialize(serializer.getVersion(), serialized);
 
-    assertNotNull(deserialized);
+    assertNull(deserialized.getReaderTableState());
     assertEquals(original.getSplitNum(), deserialized.getSplitNum());
     assertEquals(original.getBasePath(), deserialized.getBasePath());
     assertEquals(original.getLogPaths(), deserialized.getLogPaths());

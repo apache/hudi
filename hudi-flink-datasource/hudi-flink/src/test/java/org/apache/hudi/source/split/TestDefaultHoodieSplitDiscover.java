@@ -21,8 +21,14 @@ package org.apache.hudi.source.split;
 import org.apache.hudi.client.HoodieFlinkWriteClient;
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
 import org.apache.hudi.client.timeline.TimelineArchiverV2;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieTimelineTimeZone;
+import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.schema.internal.InternalSchema;
+import org.apache.hudi.common.schema.internal.Types;
+import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager;
+import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
@@ -32,6 +38,7 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
+import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
@@ -46,6 +53,7 @@ import org.apache.flink.configuration.Configuration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 
@@ -56,6 +64,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -68,6 +77,7 @@ import java.util.TimeZone;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -252,12 +262,63 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     HoodieContinuousSplitBatch beforeWrite = discover.discoverSplits(null);
     assertTrue(beforeWrite.getSplits().isEmpty());
     assertTrue(beforeWrite.getOffset().isEmpty());
+    assertNull(beforeWrite.getReaderTableState());
 
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
     HoodieContinuousSplitBatch afterWrite = discover.discoverSplits(null);
     assertFalse(afterWrite.getSplits().isEmpty());
     assertEquals(TestUtils.getLastCompleteInstant(basePath), afterWrite.getEndInstant());
-    assertTrue(discover.discoverSplits(afterWrite.getOffset()).getSplits().isEmpty());
+    assertEquals(conf.get(FlinkOptions.TABLE_NAME), afterWrite.getReaderTableState().getTableConfig().getTableName());
+    HoodieContinuousSplitBatch noNewData = discover.discoverSplits(afterWrite.getOffset());
+    assertTrue(noNewData.getSplits().isEmpty());
+    assertNull(noNewData.getReaderTableState());
+  }
+
+  @ParameterizedTest
+  @CsvSource({", true", "false, true", "true, false"})
+  void testSkipsUnusedSchemaHistory(String schemaOnRead, boolean resolvesSchemaVersions) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    if (schemaOnRead != null) {
+      conf.setString(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key(), schemaOnRead);
+    }
+    HoodieTableMetaClient planningClient = Mockito.spy(HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE));
+    HoodieScanContext.builder().conf(conf).resolvesSchemaVersions(resolvesSchemaVersions).build().captureReaderTableState(planningClient);
+    verify(planningClient, never()).getStorage();
+  }
+
+  @Test
+  void testBaseFileSchemaHistoryIsFrozenAtDiscovery() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.setString(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key(), "true");
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
+    // DataStream callers can supply a schema-aware reader without explicitly requesting history.
+    DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(HoodieScanContext.builder()
+        .conf(conf).path(new StoragePath(basePath)).rowType(TestConfigurations.ROW_TYPE).build());
+    FileBasedInternalSchemaStorageManager history = new FileBasedInternalSchemaStorageManager(metaClient);
+
+    HoodieTestTable table = HoodieTestTable.of(metaClient);
+    String firstCommit = "20240101000000000";
+    table.doWriteOperation(firstCommit, WriteOperationType.INSERT, List.of("par1"), 1);
+    InternalSchema initial = schemaAt(firstCommit, "old_name");
+    history.persistHistorySchemaStr(firstCommit, SerDeHelper.toJson(Collections.singletonList(initial)));
+    HoodieContinuousSplitBatch first = discover.discoverSplits(null);
+
+    String secondCommit = "20240101000001000";
+    table.doWriteOperation(secondCommit, WriteOperationType.INSERT, List.of("par2"), 1);
+    InternalSchema renamed = schemaAt(secondCommit, "new_name");
+    history.persistHistorySchemaStr(secondCommit, SerDeHelper.toJson(Arrays.asList(initial, renamed)));
+    HoodieContinuousSplitBatch second = discover.discoverSplits(first.getOffset());
+
+    long version = Long.parseLong(secondCommit);
+    assertEquals(initial, first.getReaderTableState().getInternalSchema(version));
+    assertEquals(renamed, second.getReaderTableState().getInternalSchema(version));
+  }
+
+  private static InternalSchema schemaAt(String commit, String fieldName) {
+    return new InternalSchema(Long.parseLong(commit), Types.RecordType.get(
+        Collections.singletonList(Types.Field.get(1, true, fieldName, Types.LongType.get()))));
   }
 
   @Test

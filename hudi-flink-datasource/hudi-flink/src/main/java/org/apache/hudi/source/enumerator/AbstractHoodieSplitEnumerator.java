@@ -18,11 +18,14 @@
 
 package org.apache.hudi.source.enumerator;
 
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
+import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSplitProvider;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.connector.source.ReaderInfo;
@@ -34,12 +37,16 @@ import org.apache.flink.api.connector.source.SupportsHandleExecutionAttemptSourc
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -50,6 +57,9 @@ import java.util.concurrent.atomic.AtomicReference;
 abstract class AbstractHoodieSplitEnumerator
     implements SplitEnumerator<HoodieSourceSplit, HoodieSplitEnumeratorState>,
     SupportsHandleExecutionAttemptSourceEvent {
+  // Delivery to the sole reader of a context that does not expose attempt numbers (e.g. HybridSource).
+  private static final int SUBTASK_ONLY = -1;
+
   // Table name
   protected final String tableName;
   // Split provider that provide Hoodie split for split request
@@ -63,10 +73,23 @@ abstract class AbstractHoodieSplitEnumerator
   // Completable future for signal of new split readiness
   private final AtomicReference<CompletableFuture<Void>> availableFuture;
 
+  protected final HoodieScanContext scanContext;
+  private final boolean restored;
+  // Speculative attempts for the same subtask have separate readers, each of which needs the current table state once.
+  // On a state change, clear the attempt sets but keep the subtask IDs so addReader can recognize a replacement.
+  private final Map<Integer, Set<Integer>> attemptsWithTableState = new HashMap<>();
+  // HybridSource may restore a reader to stage A after calling addSplitsBack on stage B's enumerator.
+  // It forwards A's split requests to B. Ignore them until addReader registers the subtask in B,
+  // so B cannot assign a split to a reader still replaying A.
+  private final Set<Integer> readersAwaitingRegistration = new HashSet<>();
+  private TableStateEvent currentTableState;
+
   AbstractHoodieSplitEnumerator(
       String tableName,
       SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext,
-      HoodieSplitProvider splitProvider) {
+      HoodieSplitProvider splitProvider, @Nullable HoodieScanContext scanContext, boolean restored) {
+    this.scanContext = scanContext;
+    this.restored = restored;
     this.tableName = tableName;
     this.enumeratorContext = enumeratorContext;
     // Use LinkedHashMap to make sure split request are handled in request order
@@ -82,6 +105,21 @@ abstract class AbstractHoodieSplitEnumerator
     } else {
       // Some test or runtime contexts can omit the metrics group.
       enumeratorMetrics = null;
+    }
+  }
+
+  public void addDiscoveredSplits(Collection<HoodieSourceSplit> splits, @Nullable TableState state) {
+    if (state != null) {
+      updateTableState(state);
+    }
+    splitProvider.onDiscoveredSplits(splits);
+  }
+
+  private void updateTableState(TableState state) {
+    TableStateEvent event = new TableStateEvent(state);
+    if (!event.equals(currentTableState)) {
+      currentTableState = event;
+      attemptsWithTableState.values().forEach(Set::clear);
     }
   }
 
@@ -117,10 +155,9 @@ abstract class AbstractHoodieSplitEnumerator
   @Override
   public void handleSourceEvent(int subtaskId, SourceEvent sourceEvent) {
     if (sourceEvent instanceof SplitRequestEvent) {
-      SplitRequestEvent splitRequestEvent = (SplitRequestEvent) sourceEvent;
-      log.info("Received request split event from subtask {}", subtaskId);
-      splitProvider.onCompletedSplits(splitRequestEvent.finishedSplitIds());
-      handleSplitRequest(subtaskId, splitRequestEvent.requesterHostname());
+      if (!readersAwaitingRegistration.contains(subtaskId)) {
+        handleSplitRequestEvent(subtaskId, (SplitRequestEvent) sourceEvent);
+      }
     } else {
       throw new IllegalArgumentException(
           String.format(
@@ -131,9 +168,17 @@ abstract class AbstractHoodieSplitEnumerator
     }
   }
 
+  protected void handleSplitRequestEvent(int subtaskId, SplitRequestEvent event) {
+    log.info("Received request split event from subtask {}", subtaskId);
+    splitProvider.onCompletedSplits(event.finishedSplitIds());
+    handleSplitRequest(subtaskId, event.requesterHostname());
+  }
+
   @Override
   public void addSplitsBack(List<HoodieSourceSplit> splits, int subtaskId) {
     log.info("Add {} splits back to the split provider for failed subtask {}", splits.size(), subtaskId);
+    readersAwaitingRegistration.add(subtaskId);
+    readersAwaitingSplit.remove(subtaskId);
     splitProvider.onUnassignedSplits(splits, subtaskId);
     assignSplits();
   }
@@ -141,7 +186,17 @@ abstract class AbstractHoodieSplitEnumerator
   @Override
   public void addReader(int subtaskId) {
     // A reader that replaces a failed attempt must request its own split.
+    readersAwaitingRegistration.remove(subtaskId);
     readersAwaitingSplit.remove(subtaskId);
+    boolean replacement = attemptsWithTableState.remove(subtaskId) != null;
+    if (restored || replacement) {
+      // Flink may have restored splits directly to this reader. There may be no new assignment to trigger a push.
+      // Only a restored coordinator can lack state here. A replacement reuses the last discovery's state.
+      if (currentTableState == null && scanContext != null) {
+        updateTableState(scanContext.loadCurrentReaderTableState());
+      }
+      sendTableStateToReaders(subtaskId);
+    }
     log.info("Add reader for subtask {}", subtaskId);
   }
 
@@ -157,6 +212,10 @@ abstract class AbstractHoodieSplitEnumerator
 
   @Override
   public void handleSourceEvent(int subTaskId, int attemptNumber, SourceEvent sourceEvent) {
+    // Flink can replay cached assignments to a speculative attempt without invoking addReader or assignSplit.
+    if (sourceEvent instanceof SplitRequestEvent && attemptsWithTableState.containsKey(subTaskId)) {
+      sendTableState(subTaskId, attemptNumber);
+    }
     handleSourceEvent(subTaskId, sourceEvent);
   }
 
@@ -212,7 +271,31 @@ abstract class AbstractHoodieSplitEnumerator
 
   private void assignSplit(int subtaskId, HoodieSourceSplit split) {
     log.info("Assign split to subtask {}: {}", subtaskId, split);
+    sendTableStateToReaders(subtaskId);
     enumeratorContext.assignSplit(split, subtaskId);
+  }
+
+  private void sendTableStateToReaders(int subtaskId) {
+    if (currentTableState == null || attemptsWithTableState.getOrDefault(subtaskId, Collections.emptySet()).contains(SUBTASK_ONLY)) {
+      return;
+    }
+    Map<Integer, Map<Integer, ReaderInfo>> readers;
+    try {
+      readers = enumeratorContext.registeredReadersOfAttempts();
+    } catch (UnsupportedOperationException e) {
+      // HybridSource's context exposes only subtask-level registration and event delivery.
+      enumeratorContext.sendEventToSourceReader(subtaskId, currentTableState);
+      attemptsWithTableState.computeIfAbsent(subtaskId, key -> new HashSet<>()).add(SUBTASK_ONLY);
+      return;
+    }
+    // Flink delivers each assignment to all registered attempts of this subtask.
+    readers.get(subtaskId).keySet().forEach(attempt -> sendTableState(subtaskId, attempt));
+  }
+
+  private void sendTableState(int subtaskId, int attemptNumber) {
+    if (currentTableState != null && attemptsWithTableState.computeIfAbsent(subtaskId, key -> new HashSet<>()).add(attemptNumber)) {
+      enumeratorContext.sendEventToSourceReader(subtaskId, attemptNumber, currentTableState);
+    }
   }
 
   /** Returns true if this call subscribed to the provider. */

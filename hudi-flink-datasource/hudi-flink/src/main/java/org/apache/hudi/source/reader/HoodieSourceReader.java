@@ -19,6 +19,7 @@
 package org.apache.hudi.source.reader;
 
 import org.apache.hudi.common.function.SerializableSupplier;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
@@ -27,8 +28,10 @@ import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
 
 import org.apache.flink.api.connector.source.ReaderOutput;
+import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
@@ -50,9 +53,18 @@ import java.util.stream.Collectors;
 public class HoodieSourceReader<T> extends
         SingleThreadMultiplexSourceReaderBase<HoodieRecordWithPosition<T>, T, HoodieSourceSplit, HoodieSourceSplit> {
   private final FlinkStreamReadMetrics readerMetrics;
+  private final HoodieScanContext scanContext;
   // Set when the source emits commit boundary watermarks.
   @Nullable
   private final CommitBoundaryWatermarkEmitter<?> watermarkEmitter;
+
+  // Flink can restore splits with their checkpointed positions before registering this reader.
+  // Hold them here until the enumerator sends the current TableState, then hand them to the fetcher.
+  private final List<HoodieSourceSplit> splitsAwaitingTableState = new ArrayList<>();
+  @Nullable
+  private TableState tableState;
+  private boolean requestedInitialSplit;
+  private boolean noMoreSplits;
 
   public HoodieSourceReader(
           String tableName,
@@ -76,6 +88,7 @@ public class HoodieSourceReader<T> extends
             scanContext.getLimit() == RecordLimiter.NO_LIMIT ? Option.empty() : Option.of(new RecordLimiter(scanContext.getLimit()))),
         recordEmitter, scanContext.getConf(), context);
     this.readerMetrics = readerMetrics;
+    this.scanContext = scanContext;
     this.watermarkEmitter = recordEmitter instanceof CommitBoundaryWatermarkEmitter<?>
         ? (CommitBoundaryWatermarkEmitter<?>) recordEmitter : null;
   }
@@ -88,9 +101,9 @@ public class HoodieSourceReader<T> extends
 
   @Override
   public void start() {
-    // We request a split only if we did not get splits during the checkpoint restore.
-    // Otherwise, reader restarts will keep requesting more and more splits.
-    if (getNumberOfCurrentlyAssignedSplits() == 0) {
+    // A restored split waiting for TableState already belongs to this reader, even if the base reader counts zero.
+    if (getNumberOfCurrentlyAssignedSplits() == 0 && splitsAwaitingTableState.isEmpty()) {
+      requestedInitialSplit = true;
       requestSplit(Collections.emptyList(), Collections.emptyList());
     }
   }
@@ -100,7 +113,58 @@ public class HoodieSourceReader<T> extends
     if (watermarkEmitter != null) {
       watermarkEmitter.observeInitialSplits(splits);
     }
+    // Normally the enumerator sends TableState before assigning splits. On reader failover, HybridSource
+    // can restart stage A's reader and replay its splits after the coordinator has switched to stage B.
+    // A's enumerator is already closed, and HybridSource routes reader requests to B's enumerator.
+    // Load A's TableState once from this reader's scan context and reuse it for the replayed splits.
+    if (tableState == null && requestedInitialSplit && !splits.isEmpty()) {
+      tableState = scanContext.loadCurrentReaderTableState();
+    }
+    if (tableState == null) {
+      splitsAwaitingTableState.addAll(splits);
+    } else {
+      assignWithCurrentState(splits);
+    }
+  }
+
+  private void assignWithCurrentState(List<HoodieSourceSplit> splits) {
+    // Later pushes affect future assignments. A split already handed to the fetcher keeps its state.
+    splits.forEach(split -> split.setReaderTableState(tableState));
     super.addSplits(splits);
+  }
+
+  @Override
+  public void handleSourceEvents(SourceEvent event) {
+    if (event instanceof TableStateEvent) {
+      tableState = ((TableStateEvent) event).getTableState();
+      if (!splitsAwaitingTableState.isEmpty()) {
+        // The fetcher uses this list asynchronously, so give it a copy before clearing the waiting list.
+        assignWithCurrentState(new ArrayList<>(splitsAwaitingTableState));
+        splitsAwaitingTableState.clear();
+        if (noMoreSplits) {
+          super.notifyNoMoreSplits();
+        }
+      }
+    } else {
+      super.handleSourceEvents(event);
+    }
+  }
+
+  @Override
+  public List<HoodieSourceSplit> snapshotState(long checkpointId) {
+    List<HoodieSourceSplit> splits = super.snapshotState(checkpointId);
+    // The base reader only snapshots splits passed to super.addSplits. A checkpoint can arrive while others still wait.
+    splits.addAll(splitsAwaitingTableState);
+    return splits;
+  }
+
+  @Override
+  public void notifyNoMoreSplits() {
+    // Defer this signal while splits are waiting so the base reader cannot report END_OF_INPUT before it sees them.
+    noMoreSplits = true;
+    if (splitsAwaitingTableState.isEmpty()) {
+      super.notifyNoMoreSplits();
+    }
   }
 
   @Override

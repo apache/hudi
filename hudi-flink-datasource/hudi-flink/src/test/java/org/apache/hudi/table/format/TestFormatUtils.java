@@ -19,10 +19,26 @@
 
 package org.apache.hudi.table.format;
 
+import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.util.FlinkWriteClients;
+import org.apache.hudi.util.HoodieSchemaConverter;
+import org.apache.hudi.util.StreamerUtil;
+import org.apache.hudi.utils.TestConfigurations;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.table.data.RowData;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.Collections;
 
 import static org.apache.hudi.common.util.TestConfigUtils.TEST_BOOLEAN_CONFIG_PROPERTY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -31,6 +47,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * Tests {@link FormatUtils}
  */
 public class TestFormatUtils {
+  @Test
+  @SuppressWarnings("deprecation")
+  void testLegacyFactoryReturnsGeneralReaderForLsmTable(@TempDir Path tablePath) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tablePath.toString());
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
+    conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
+    HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    HoodieSchema schema = HoodieSchemaConverter.convertToSchema(TestConfigurations.ROW_TYPE);
+    FileSlice slice = new FileSlice("", "001", "file1");
+    slice.setBaseFile(new HoodieBaseFile(tablePath.resolve("file1_1-0-1_001.parquet").toString()));
+    try (HoodieFileGroupReader<RowData> reader = FormatUtils.createFileGroupReader(metaClient, FlinkWriteClients.getHoodieClientConfig(conf),
+        InternalSchemaManager.DISABLED, slice, schema, schema, "001", FlinkOptions.REALTIME_PAYLOAD_COMBINE, false, Collections.emptyList(), Option.empty())) {
+      assertEquals(HoodieFileGroupReader.class, reader.getClass());
+    }
+  }
+
   @Test
   public void testGetRawValueWithAltKeys() {
     Configuration flinkConf = new Configuration();

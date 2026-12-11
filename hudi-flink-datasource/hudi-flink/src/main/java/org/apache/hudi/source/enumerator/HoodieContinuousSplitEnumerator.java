@@ -30,7 +30,6 @@ import org.apache.hudi.source.split.HoodieSplitProvider;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import lombok.extern.slf4j.Slf4j;
-import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 
 import javax.annotation.Nullable;
@@ -48,7 +47,6 @@ import java.util.stream.Collectors;
 public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerator {
   private final SplitEnumeratorContext<HoodieSourceSplit> enumeratorContext;
   private final HoodieContinuousSplitDiscover splitDiscover;
-  private final HoodieScanContext scanContext;
 
   /**
    * Instant for the last enumerated commit. Next incremental enumeration should be based off
@@ -75,10 +73,11 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       HoodieContinuousSplitDiscover splitDiscover,
       HoodieScanContext scanContext,
       Option<HoodieSplitEnumeratorState> enumStateOpt) {
-    super(tableName, enumeratorContext, splitProvider);
+    // A checkpoint taken before the table exists has no discovery position or splits to resume.
+    super(tableName, enumeratorContext, splitProvider, scanContext, enumStateOpt.map(state ->
+        state.getLastEnumeratedInstantOffset().isPresent() || !state.getPendingSplitStates().isEmpty()).orElse(false));
     this.enumeratorContext = enumeratorContext;
     this.splitDiscover = splitDiscover;
-    this.scanContext = scanContext;
     this.position = new AtomicReference<>();
 
     if (enumStateOpt.isPresent()) {
@@ -122,10 +121,10 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   }
 
   @Override
-  public void handleSourceEvent(int subtaskId, SourceEvent event) {
-    super.handleSourceEvent(subtaskId, event);
-    if (lagMetrics != null && event instanceof SplitRequestEvent) {
-      lagMetrics.finishSplits(((SplitRequestEvent) event).finishedSplitKeys());
+  protected void handleSplitRequestEvent(int subtaskId, SplitRequestEvent event) {
+    super.handleSplitRequestEvent(subtaskId, event);
+    if (lagMetrics != null) {
+      lagMetrics.finishSplits(event.finishedSplitKeys());
     }
   }
 
@@ -198,7 +197,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       }
       HoodieContinuousSplitBatch batch = result.batch;
       if (!batch.getSplits().isEmpty()) {
-        splitProvider.onDiscoveredSplits(batch.getSplits());
+        addDiscoveredSplits(batch.getSplits(), batch.getReaderTableState());
         if (enumeratorMetrics != null) {
           position.get().getIssuedInstant().ifPresent(enumeratorMetrics::setIssuedInstant);
         }

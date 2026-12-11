@@ -782,7 +782,8 @@ public class TestHoodieContinuousSplitEnumerator {
     enumerator.addSplitsBack(Collections.singletonList(split1), 0);
     assertEquals(asyncTasksAfterDiscovery, metricContext.getAsyncCallCount());
 
-    // Finish the split, then simulate reader rollback returning it for replay.
+    // The replacement registers before it reports the replayed split as finished.
+    enumerator.addReader(0);
     enumerator.handleSourceEvent(0, new SplitRequestEvent(
         Collections.singletonList(split1.splitId()),
         Collections.singletonList(split1.trackingKey()),
