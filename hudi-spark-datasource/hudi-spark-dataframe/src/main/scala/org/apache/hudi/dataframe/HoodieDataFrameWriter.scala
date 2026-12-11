@@ -17,7 +17,7 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataFrameWritePath, DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, MergeIntoClause, MergeIntoClauses, SparkAdapterSupport}
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, DefaultSparkRecordMerger, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, MergeIntoClause, MergeIntoClauses, OverwriteWithLatestSparkRecordMerger, SparkAdapterSupport}
 import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient, WriteStatus}
 import org.apache.hudi.client.clustering.update.strategy.{SparkAllowUpdateStrategy, SparkRejectUpdateStrategy}
 import org.apache.hudi.client.utils.SparkValidatorUtils
@@ -26,10 +26,10 @@ import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.data.HoodieData.HoodieDataCacheKey
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordLocation, HoodieTableType, OverwriteWithLatestAvroPayload, WriteOperationType}
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieTableType, OverwriteWithLatestAvroPayload, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.HoodieSchema
-import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType
 import org.apache.hudi.common.table.timeline.HoodieInstant
 import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieRecordUtils, Option => HOption, StringUtils}
@@ -221,29 +221,54 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   override def clientOptions(spec: DataFrameWriteSpec): Map[String, String] = {
     val params = spec.parameters
-    if (params.contains(HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY)
-      || spec.operation == WriteOperationType.DELETE_PARTITION) {
-      // A merger the user set decides the record type, and deleting partitions writes no record.
+    if (spec.operation == WriteOperationType.DELETE_PARTITION) {
+      // Deleting partitions writes no record.
       Map.empty
     } else {
       val writeConfig = DataSourceUtils.createHoodieConfig(spec.writerSchema.map(_.toString).orNull,
         spec.metaClient.getBasePath.toString, params(HoodieWriteConfig.TBL_NAME.key), params.asJava)
-      if (canWriteSparkRecords(spec, writeConfig)) {
-        // The engine-native record merger keeps the merge on InternalRow. Under commit-time ordering the row a
-        // clause of a MERGE INTO gives replaces the stored row whatever their ordering values are, also in a
-        // merge handle that leaves the merge to the record merger.
-        val merger = if (spec.mergeClauses.isDefined && writeConfig.getRecordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING) {
-          "org.apache.hudi.OverwriteWithLatestSparkRecordMerger"
-        } else {
-          "org.apache.hudi.DefaultSparkRecordMerger"
-        }
-        Map(HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY -> merger)
-      } else {
-        // The handles take Avro records, built in the write task.
-        Map.empty
+      // The engine-native merger of the table's ordering keeps the merge on InternalRow. A merger the user names
+      // decides only where the ordering is custom, and asks for engine-native records where this path would not
+      // pick them.
+      orderingRecordMerger(writeConfig, spec.metaClient.getTableConfig)
+        .filter(_ => canWriteSparkRecords(spec, writeConfig) || namesSparkRecordMerger(params))
+        .map(merger => Map(
+          HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY -> merger.getClass.getName,
+          HoodieWriteConfig.RECORD_MERGE_STRATEGY_ID.key -> merger.getMergingStrategy))
+        // Otherwise the handles take the records the merger of the options takes, Avro ones by default.
+        .getOrElse(Map.empty)
+    }
+  }
+
+  /**
+   * The engine-native record merger of the ordering the table merges records by: the merge mode on a table of
+   * version 8 or later, and the payload class on an older one. None where the merging is custom or a payload class
+   * has behavior of its own.
+   */
+  private def orderingRecordMerger(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Option[HoodieRecordMerger] = {
+    val mergeMode = if (tableConfig.getTableVersion.greaterThanOrEquals(HoodieTableVersion.EIGHT)) {
+      writeConfig.getRecordMergeMode
+    } else {
+      Option(HoodieTableConfig.inferRecordMergeModeFromPayloadClass(writeConfig.getPayloadClass))
+        .getOrElse(writeConfig.getRecordMergeMode)
+    }
+    if (isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig)) {
+      None
+    } else {
+      mergeMode match {
+        case RecordMergeMode.COMMIT_TIME_ORDERING => Some(new OverwriteWithLatestSparkRecordMerger)
+        case RecordMergeMode.EVENT_TIME_ORDERING => Some(new DefaultSparkRecordMerger)
+        case _ => None
       }
     }
   }
+
+  /** Whether the record mergers the write options name include one of engine-native records. */
+  private def namesSparkRecordMerger(params: Map[String, String]): Boolean =
+    params.get(HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY).exists { classes =>
+      ConfigUtils.split2List(classes).asScala.exists(merger =>
+        scala.util.Try(HoodieRecordUtils.loadRecordMerger(merger).getRecordType == HoodieRecordType.SPARK).getOrElse(false))
+    }
 
   /**
    * Whether engine-native records write the table the way Avro records do. They do not where the

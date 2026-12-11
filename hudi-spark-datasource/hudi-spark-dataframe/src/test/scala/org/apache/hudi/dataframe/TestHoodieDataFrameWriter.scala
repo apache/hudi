@@ -38,6 +38,7 @@ import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieEarlyConflictDetectionException, HoodieException, HoodieInsertException,
   HoodieNotSupportedException, HoodieValidationException, HoodieWriteConflictException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import org.apache.hudi.io.HoodieWriteMergeHandle
 import org.apache.hudi.io.storage.row.HoodieRowParquetWriteSupport
 import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.metadata.HoodieTableMetadataUtil
@@ -67,6 +68,8 @@ import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructFiel
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Disabled, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 
 import java.nio.file.{Files, Path, Paths}
 import java.util.Properties
@@ -1402,18 +1405,70 @@ class TestHoodieDataFrameWriter {
       Seq(("c1", "p1", 9L, "newer"), ("c2", "p1", 5L, "a2"), ("c3", "p1", 1L, "a3")), rows)
   }
 
-  @Disabled("The DataFrame write path merges with the record merger that compares ordering values under either merge "
-    + "mode, so under this merge handle it keeps the stored row when the upsert is behind it")
-  @Test
-  def testCommitTimeOrderingAppliesAnUpsertBehindTheStoredRowUnderTheWriteMergeHandle(): Unit = {
-    // Under commit-time ordering the later write wins, whatever its value of the ordering field.
-    val rows = writeOnBothPaths("test_table_commit_time_write_merge_handle",
-      Map("hoodie.write.record.merge.mode" -> "COMMIT_TIME_ORDERING",
-        "hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle"),
-      Seq(
-        "insert" -> Seq(("o1", "p1", 5L, "a1"), ("o2", "p1", 5L, "a2")),
-        "upsert" -> Seq(("o1", "p1", 1L, "behind"), ("o2", "p1", 9L, "ahead"))))
-    Assertions.assertEquals(Seq(("o1", "p1", 1L, "behind"), ("o2", "p1", 9L, "ahead")), rows)
+  @ParameterizedTest
+  @ValueSource(strings = Array("org.apache.hudi.io.HoodieWriteMergeHandle", "org.apache.hudi.io.FileGroupReaderBasedMergeHandle"))
+  def testCommitTimeOrderingAppliesAnUpsertBehindTheStoredRowUnderTheWriteMergeHandle(mergeHandle: String): Unit = {
+    // Under commit-time ordering the later write wins, whatever its value of the ordering field, also with an
+    // engine-native merger of event-time ordering named in the options: on a table of version 8 or later the
+    // merge mode picks the merger, and on one of version 6 the payload class.
+    val overwriteWithLatest = Map("hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.OverwriteWithLatestAvroPayload")
+    val eventTimeMerger = Map(HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key -> "org.apache.hudi.DefaultSparkRecordMerger")
+    Seq(
+      ("mode", Map("hoodie.write.record.merge.mode" -> "COMMIT_TIME_ORDERING"), true, true),
+      // The RDD write path merges with the named merger under this merge handle, and keeps the stored row.
+      ("mode_impl", Map("hoodie.write.record.merge.mode" -> "COMMIT_TIME_ORDERING") ++ eventTimeMerger, true,
+        mergeHandle != classOf[HoodieWriteMergeHandle[_, _, _, _]].getName),
+      // The column stats index of a table of version 6 keeps this path to Avro records unless a merger asks otherwise.
+      ("v6_payload", TABLE_VERSION_SIX ++ overwriteWithLatest, false, true),
+      ("v6_payload_impl", TABLE_VERSION_SIX ++ overwriteWithLatest ++ eventTimeMerger, true, true)
+    ).foreach { case (name, opts, sparkRecords, rddPathAgrees) =>
+      assertOrderingOnBothPaths(s"test_table_commit_time_${name}_${mergeHandle.split('.').last}",
+        opts + ("hoodie.write.merge.handle.class" -> mergeHandle), sparkRecords,
+        Seq(("o1", "p1", 1L, "behind"), ("o2", "p1", 9L, "ahead")), rddPathAgrees)
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = Array("org.apache.hudi.io.HoodieWriteMergeHandle", "org.apache.hudi.io.FileGroupReaderBasedMergeHandle"))
+  def testEventTimeOrderingOfATableOfVersionSixFollowsItsPayloadClass(mergeHandle: String): Unit = {
+    // The payload class of a table of version 6 orders by event time, so the upsert behind the stored row is not
+    // applied, whichever merger the options name.
+    val defaultPayload = TABLE_VERSION_SIX + ("hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.DefaultHoodieRecordPayload")
+    Seq(
+      ("v6_payload", defaultPayload, false),
+      ("v6_payload_impl", defaultPayload + (HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key -> "org.apache.hudi.OverwriteWithLatestSparkRecordMerger"), true)
+    ).foreach { case (name, opts, sparkRecords) =>
+      assertOrderingOnBothPaths(s"test_table_event_time_${name}_${mergeHandle.split('.').last}",
+        opts + ("hoodie.write.merge.handle.class" -> mergeHandle), sparkRecords,
+        Seq(("o1", "p1", 5L, "a1"), ("o2", "p1", 9L, "ahead")))
+    }
+  }
+
+  private val TABLE_VERSION_SIX = Map("hoodie.write.table.version" -> "6", "hoodie.write.auto.upgrade" -> "false")
+
+  /**
+   * Inserts two keys with ordering value 5, upserts one behind and one ahead of them, and asserts the rows each
+   * write path leaves (the RDD write path only with `rddPathAgrees`), and with `sparkRecords` that the write tasks of
+   * the DataFrame write path built no Avro record.
+   */
+  private def assertOrderingOnBothPaths(name: String,
+                                        extraOpts: Map[String, String],
+                                        sparkRecords: Boolean,
+                                        expected: Seq[(String, String, Long, String)],
+                                        rddPathAgrees: Boolean = true): Unit = {
+    (if (rddPathAgrees) Seq(true, false) else Seq(true)).foreach { dataFrameWritePath =>
+      val path = tempDir.resolve(s"${name}_$dataFrameWritePath").toString
+      val opts = extraOpts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString)
+      val avroRecordTasks = HoodieDataFrameWriter.avroRecordTaskCount(path)
+      writeHudi(Seq(("o1", "p1", 5L, "a1"), ("o2", "p1", 5L, "a2")), "insert", path, opts)
+      writeHudi(Seq(("o1", "p1", 1L, "behind"), ("o2", "p1", 9L, "ahead")), "upsert", path, opts)
+      val rows = spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq
+      Assertions.assertEquals(expected, rows, s"$name, DataFrame write path: $dataFrameWritePath")
+      if (dataFrameWritePath && sparkRecords) {
+        Assertions.assertEquals(avroRecordTasks, HoodieDataFrameWriter.avroRecordTaskCount(path), s"$name: a write task built Avro records")
+      }
+    }
   }
 
   @Test

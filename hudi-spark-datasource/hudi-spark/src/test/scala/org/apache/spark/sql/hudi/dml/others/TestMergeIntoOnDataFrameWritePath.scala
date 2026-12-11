@@ -20,6 +20,7 @@
 package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
 
 import org.apache.spark.sql.execution.CommandResultExec
@@ -228,7 +229,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      dataFrameWritePath: Boolean,
                                      sourceRows: Seq[String],
                                      merges: Seq[(String, String) => String],
-                                     orderingField: Boolean = false): Seq[Seq[Any]] = {
+                                     orderingField: Boolean = false,
+                                     tableProperties: Seq[(String, String)] = Seq.empty): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> indexType,
@@ -240,7 +242,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           s"""
              |create table $tableName (id bigint, c1 string, c2 string, c3 string, ts bigint, dt string) using hudi
              | ${if (partitioned) "partitioned by (dt)" else ""}
-             | tblproperties (type = 'cow', primaryKey = 'id'${if (orderingField) ", preCombineField = 'ts'" else ""})
+             | tblproperties (type = 'cow', primaryKey = 'id'${if (orderingField) ", preCombineField = 'ts'" else ""}
+             |   ${tableProperties.map { case (key, value) => s", $key = '$value'" }.mkString})
              | location '$tablePath'
        """.stripMargin)
         spark.sql(s"insert into $tableName values " +
@@ -440,6 +443,23 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         // The delete of key 4 applies with a ts behind that of the stored row.
         assertResult(afterOrderedMerges, s"event time ordering, DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
           "SIMPLE", partitioned = true, dataFrameWritePath, orderedSourceRows, orderedMerges, orderingField = true))
+      }
+    }
+  }
+
+  test("Test MergeInto under commit time ordering applies an update behind the stored row whatever merger the options name") {
+    // Key 1 is updated with a ts behind the stored one, which commit time ordering applies all the same.
+    withSQLConf("hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle",
+      HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key -> "org.apache.hudi.DefaultSparkRecordMerger") {
+      for (dataFrameWritePath <- Seq(false, true)) {
+        assertResult(Seq(
+          Seq(1L, "x1", "y1", "z1", 5L, "p1"),
+          Seq(2L, "x2", "y2", "z2", 10L, "p1"),
+          Seq(3L, "x3", "y3", "z3", 20L, "p1"),
+          Seq(5L, "a5", "b5", "c5", 10L, "p2"),
+          Seq(6L, "a6", "b6", "c6", 10L, "p2")), s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
+          "SIMPLE", partitioned = true, dataFrameWritePath, orderedSourceRows.take(4), Seq(updateDeleteAndInsert),
+          orderingField = true, tableProperties = Seq("hoodie.record.merge.mode" -> "COMMIT_TIME_ORDERING")))
       }
     }
   }
