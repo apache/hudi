@@ -35,19 +35,19 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Delete Cache
+        # Keep maven-* and trino-m2-* only on refs other runs can restore from (master,
+        # release branches), and only the newest maven-* entry per family there. Prefixes
+        # stay version-independent: the keys live in bot.yml, hudi_trino_ci.yml and
+        # hudi_trino_compat.yml. Delete by id, since a merge-queue copy shares master's key.
         run: |
-          gh extension install actions/gh-actions-cache
-
-          echo "Fetching list of cache key"
-          cacheKeysForPR=$(gh actions-cache list -R $REPO -L 100 | cut -f 1 )
-
-          ## Setting this to not fail the workflow while deleting cache keys.
-          set +e
-          echo "Deleting caches..."
-          for cacheKey in $cacheKeysForPR
-          do
-              gh actions-cache delete $cacheKey -R $REPO --confirm
-          done
+          echo "Fetching list of cache ids"
+          gh cache list -R "$REPO" -L 1000 --json id,key,ref,createdAt --jq '
+            def keep_ref: .ref | test("^refs/heads/(master|release-[^/]+|branch-0\\.x)$");
+            ( .[] | select((keep_ref and (.key | test("^(maven|trino-m2)-"))) | not) | .id ),
+            ( [ .[] | select(keep_ref and (.key | test("^maven-"))) ]
+              | group_by([.ref, (.key | sub("-[0-9a-f]{64}$"; ""))])
+              | .[] | sort_by(.createdAt) | .[:-1][] | .id )' |
+          while read -r id; do gh cache delete "$id" -R "$REPO" || true; done
           echo "Done"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
