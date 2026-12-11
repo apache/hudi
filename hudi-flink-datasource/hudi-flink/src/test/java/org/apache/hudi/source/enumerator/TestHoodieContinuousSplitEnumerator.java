@@ -61,6 +61,7 @@ import java.util.function.BiFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -918,6 +919,125 @@ public class TestHoodieContinuousSplitEnumerator {
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
   }
 
+  @Test
+  public void testSkipsOverlappingDiscoveryUntilCallbackAppliesResult() throws Exception {
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split1), "20231201120000000", "20231201120000000"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    // Tick 1 completes async discovery, but its coordinator callback has not run yet.
+    Runnable tick1Callback = metricContext.startAsyncTask(0);
+    assertEquals(Collections.singletonList((String) null), splitDiscover.getDiscoveredInstants());
+    assertEquals(0, splitProvider.pendingSplitCount());
+
+    // Tick 2 fires while tick 1's callback is still pending -> skipped without reading stale position.
+    Runnable tick2Callback = metricContext.startAsyncTask(0);
+    assertEquals(Collections.singletonList((String) null), splitDiscover.getDiscoveredInstants());
+
+    // Tick 1 callback applies splits and advances position.
+    tick1Callback.run();
+    assertEquals(1, splitProvider.pendingSplitCount());
+    HoodieSplitEnumeratorState stateAfterTick1 = enumerator.snapshotState(1L);
+    assertEquals(Option.of("20231201120000000"), stateAfterTick1.getLastEnumeratedInstantOffset());
+    int asyncTasksAfterTick1 = metricContext.getAsyncCallCount();
+
+    // Tick 2 callback is a no-op and does not add duplicate splits or schedule extra refreshes.
+    tick2Callback.run();
+    assertEquals(1, splitProvider.pendingSplitCount());
+    assertEquals(asyncTasksAfterTick1, metricContext.getAsyncCallCount());
+
+    // Tick 3 starts after tick 1 callback completed and discovers from the advanced position.
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split2), "20231201130000000", "20231201130000000"));
+    metricContext.executeAsyncTask(0);
+    assertEquals(Arrays.asList(null, "20231201120000000"), splitDiscover.getDiscoveredInstants());
+    assertEquals(2, splitProvider.pendingSplitCount());
+  }
+
+  @Test
+  public void testSkippedCallbackDoesNotReleaseNewerDiscoveryGuard() {
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split1), "20231201120000000", "20231201120000000"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    Runnable tick1Callback = context.startAsyncTask(0);
+    Runnable tick2SkippedCallback = context.startAsyncTask(0);
+
+    // Tick 1 finishes and releases the guard; tick 3 immediately acquires it before tick 2's callback drains.
+    tick1Callback.run();
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split2), "20231201130000000", "20231201130000000"));
+    Runnable tick3Callback = context.startAsyncTask(0);
+
+    // Draining tick 2's SKIPPED callback must not release tick 3's in-flight guard.
+    tick2SkippedCallback.run();
+    Runnable tick4SkippedCallback = context.startAsyncTask(0);
+    assertEquals(Arrays.asList(null, "20231201120000000"), splitDiscover.getDiscoveredInstants());
+
+    tick3Callback.run();
+    tick4SkippedCallback.run();
+    assertEquals(2, splitProvider.pendingSplitCount());
+  }
+
+  @Test
+  public void testSkipsOverlappingDiscoveryWhilePausedCallbackIsPending() {
+    HoodieScanContext limitedScanContext = HoodieScanContext.builder()
+        .conf(scanContext.getConf())
+        .path(new StoragePath("/tmp/test"))
+        .rowType(TestConfigurations.ROW_TYPE)
+        .startInstant("20231201000000000")
+        .maxPendingSplits(1)
+        .build();
+    splitProvider.onDiscoveredSplits(Arrays.asList(split1, split2));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, metricContext, splitProvider, splitDiscover, limitedScanContext, Option.empty());
+    enumerator.start();
+
+    // Task 0 is trackSplits for initial splits; task 1 is the periodic discovery task.
+    int asyncCountBeforePolls = metricContext.getAsyncCallCount();
+    Runnable pausedCallback = metricContext.startAsyncTask(1);
+    Runnable skippedCallback = metricContext.startAsyncTask(1);
+
+    pausedCallback.run();
+    // Only the paused tick schedules refreshUndiscovered(true).
+    assertEquals(asyncCountBeforePolls + 1, metricContext.getAsyncCallCount());
+
+    skippedCallback.run();
+    assertEquals(asyncCountBeforePolls + 1, metricContext.getAsyncCallCount());
+    assertTrue(splitDiscover.getDiscoveredInstants().isEmpty());
+
+    // Next tick runs normally once the paused callback has released the guard.
+    metricContext.executeAsyncTask(1);
+    assertEquals(asyncCountBeforePolls + 2, metricContext.getAsyncCallCount());
+  }
+
+  @Test
+  public void testDiscoveryExceptionReleasesGuardForSubsequentDiscovery() {
+    splitDiscover.setThrowException(true);
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    Runnable failedCallback = context.startAsyncTask(0);
+    Runnable skippedCallback = context.startAsyncTask(0);
+    assertEquals(Collections.singletonList((String) null), splitDiscover.getDiscoveredInstants());
+
+    assertThrows(RuntimeException.class, failedCallback::run);
+    skippedCallback.run();
+
+    // Subsequent discovery succeeds after the failed callback released the guard.
+    splitDiscover.setThrowException(false);
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split1), "20231201120000000", "20231201120000000"));
+    context.executeAsyncTask(0);
+    assertEquals(Arrays.asList(null, null), splitDiscover.getDiscoveredInstants());
+    assertEquals(1, splitProvider.pendingSplitCount());
+  }
+
   private static SplitEnumeratorMetricGroup mockMetricGroup(CapturingMetricGroup tableMetricGroup) {
     SplitEnumeratorMetricGroup metricGroup = Mockito.mock(SplitEnumeratorMetricGroup.class);
     Mockito.when(metricGroup.addGroup("table", TABLE_NAME)).thenReturn(tableMetricGroup);
@@ -971,6 +1091,7 @@ public class TestHoodieContinuousSplitEnumerator {
     private HoodieContinuousSplitBatch nextBatch = HoodieContinuousSplitBatch.EMPTY;
     private boolean throwException = false;
     private String lastDiscoveredInstant;
+    private final List<String> discoveredInstants = new ArrayList<>();
     private Instant undiscoveredTime;
     private BiFunction<String, Boolean, Instant> undiscoveredTimeProvider;
     private final List<Pair<String, Boolean>> undiscoveredCommitsQueries = new ArrayList<>();
@@ -1040,9 +1161,14 @@ public class TestHoodieContinuousSplitEnumerator {
       return lastDiscoveredInstant;
     }
 
+    public List<String> getDiscoveredInstants() {
+      return discoveredInstants;
+    }
+
     @Override
     public HoodieContinuousSplitBatch discoverSplits(String lastInstant) {
       this.lastDiscoveredInstant = lastInstant;
+      this.discoveredInstants.add(lastInstant);
       if (throwException) {
         throw new RuntimeException("Mock exception during split discovery");
       }
@@ -1114,14 +1240,18 @@ public class TestHoodieContinuousSplitEnumerator {
       }
     }
 
-    @SuppressWarnings("unchecked")
     public void executeAsyncTask(int index) {
+      startAsyncTask(index).run();
+    }
+
+    @SuppressWarnings("unchecked")
+    public Runnable startAsyncTask(int index) {
       AsyncTask<?> task = asyncTasks.get(index);
       try {
         Object result = task.callable.call();
-        ((BiConsumer<Object, Throwable>) task.handler).accept(result, null);
+        return () -> ((BiConsumer<Object, Throwable>) task.handler).accept(result, null);
       } catch (Exception e) {
-        ((BiConsumer<Object, Throwable>) task.handler).accept(null, e);
+        return () -> ((BiConsumer<Object, Throwable>) task.handler).accept(null, e);
       }
     }
 
