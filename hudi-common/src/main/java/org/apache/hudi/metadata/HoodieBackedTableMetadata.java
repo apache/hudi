@@ -368,6 +368,8 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
    * @param fileSlice a file slice of the record index, which holds the keys looked up.
    */
   public MetadataKeyedLookup openRecordIndexLookup(FileSlice fileSlice) {
+    ValidationUtils.checkState(dataMetaClient.getTableConfig().isMetadataPartitionAvailable(RECORD_INDEX),
+        "Record index is not initialized in MDT");
     ValidationUtils.checkArgument(RECORD_INDEX.getPartitionPath().equals(fileSlice.getPartitionPath()),
         () -> "Not a file slice of the record index: " + fileSlice.getFileGroupId());
     String latestMetadataInstantTime = metadataMetaClient.getActiveTimeline().filterCompletedInstants().lastInstant()

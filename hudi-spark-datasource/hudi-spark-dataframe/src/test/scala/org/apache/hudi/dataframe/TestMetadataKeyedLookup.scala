@@ -36,7 +36,7 @@ import org.apache.avro.util.Utf8
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
-import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, TestInstance}
+import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{Arguments, MethodSource}
@@ -201,6 +201,30 @@ class TestMetadataKeyedLookup {
     Assertions.assertEquals(HoodieTableVersion.fromVersionCode(tableVersion), createMetaClient(path).getTableConfig.getTableVersion)
     // The lookups ran over file slices of base files alone, of log files alone and of both.
     Assertions.assertEquals(Set("base", "logs", "base and logs"), sliceStates.toSet)
+  }
+
+  @Test
+  def testLookupIsNotOpenedWithoutARecordIndex(): Unit = {
+    val path = tempDir.resolve("lookup_without_record_index").toString
+    spark.createDataFrame(Seq(Row("a01", "p1", 1L)).asJava, schema).write.format("hudi")
+      .option("hoodie.table.name", "test_keyed_lookup_table")
+      .option(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key, "false")
+      .option(DataSourceWriteOptions.RECORDKEY_FIELD.key, "key")
+      .option(DataSourceWriteOptions.PARTITIONPATH_FIELD.key, "partition")
+      .option("hoodie.datasource.write.precombine.field", "ts")
+      .mode(SaveMode.Append)
+      .save(path)
+    val metaClient = createMetaClient(path)
+    val metadata = new HoodieBackedTableMetadata(new HoodieLocalEngineContext(metaClient.getStorageConf), metaClient.getStorage,
+      HoodieMetadataConfig.newBuilder().enable(true).build(), path)
+    try {
+      // The metadata table has file slices, of the index of the files of the table, and none of a record index
+      val fileSlice = metadata.getFilegroupsForPartition(MetadataPartitionType.FILES).get(0)
+      val failure = Assertions.assertThrows(classOf[IllegalStateException], () => metadata.openRecordIndexLookup(fileSlice).close())
+      Assertions.assertEquals("Record index is not initialized in MDT", failure.getMessage)
+    } finally {
+      metadata.close()
+    }
   }
 
   private def createMetaClient(path: String): HoodieTableMetaClient = HoodieTableMetaClient.builder()
