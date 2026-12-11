@@ -2691,6 +2691,54 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testInputRowsThatFailToEvaluateFailTheSameWayOnBothPaths(): Unit = {
+    val rows = Seq(("e1", "p1", 1L, "a1"), ("e2", "p1", 1L, "bad"))
+    val sourceDir = tempDir.resolve("test_table_failing_rows_source").toString
+    makeDf(rows).write.parquet(sourceDir)
+    val failOnBad = functions.udf((value: String) => {
+      if (value == "bad") {
+        throw new IllegalStateException("Failing the evaluation of a row")
+      }
+      value
+    })
+    // Rows read from files are evaluated once the write runs.
+    val mismatches = for (operation <- Seq("insert", "upsert", "delete")) yield {
+      val what = s"$operation of the rows"
+      val failures = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_failing_rows_${operation}_$enabled").toString
+        val opts = Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writeHudi(Seq(("e1", "p1", 0L, "a0")), "insert", path, opts)
+        val selected = new java.util.concurrent.CopyOnWriteArrayList[Option[String]]()
+        val error = try {
+          DataFrameWritePath.listeningToSelections((_, reason) => selected.add(reason)) {
+            spark.read.parquet(sourceDir).withColumn("value", failOnBad(functions.col("value"))).write.format("hudi")
+              .options(writeOptions(operation, opts)).mode(SaveMode.Append).save(path)
+          }
+          None
+        } catch {
+          case e: Exception => Some(e)
+        }
+        Assertions.assertEquals(if (enabled.toBoolean) Seq(None) else Seq.empty, selected.asScala.toSeq,
+          s"$what: the write did not take the expected write path, dataframe path $enabled")
+        val causes = error.toSeq.flatMap(e => Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq)
+        Assertions.assertTrue(error.isEmpty || causes.exists(_.getMessage == "Failing the evaluation of a row"), s"$what: causes $causes")
+        Assertions.assertEquals(if (error.isEmpty) 2 else 1, completedCommits(path), s"$what: completed commits, dataframe path $enabled")
+        // The outer failures up to the one of the row, without the instant, stage and task numbers that differ between the paths.
+        causes.takeWhile(!_.isInstanceOf[IllegalStateException])
+          .map(e => (e.getClass.getName, Option(e.getMessage)
+            .map(_.split("\n").head.replaceAll("Lambda\\$[^`]*", "Lambda").replaceAll("[0-9]+", "#")).orNull)).toList
+      }
+      (what, failures)
+    }
+    // A delete reads the key columns of its rows alone on the DataFrame write path, and fails on no other column.
+    val (deletes, others) = mismatches.partition(_._1 == "delete of the rows")
+    Assertions.assertEquals(Seq.empty, others.filter { case (_, failures) => failures.head != failures(1) },
+      "failures on the DataFrame path and the record path")
+    Assertions.assertEquals(Seq(true), deletes.map { case (_, failures) => failures.head.isEmpty && failures(1).nonEmpty },
+      s"failures of a delete of the rows: $deletes")
+  }
+
+  @Test
   def testFailedWriteIsRolledBackOnBothPaths(): Unit = {
     // (table type, failed writes clean policy)
     val arms = Seq(("COPY_ON_WRITE", "EAGER"), ("MERGE_ON_READ", "EAGER"), ("COPY_ON_WRITE", "LAZY"))

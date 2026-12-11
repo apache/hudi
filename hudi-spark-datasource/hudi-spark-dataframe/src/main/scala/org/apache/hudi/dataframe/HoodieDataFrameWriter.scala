@@ -529,6 +529,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         (stats.toSeq.flatMap(s => RoutingShuffle.sizedBins(plannedIndex, exchange.dependency, s, partitioner.pinnedReducers,
           insertReducers, binSize)).map(Seq(_)), stats.map(_.totalBytes))
       case Some(exchange) =>
+        // The rows are routed before the write tasks run, so a row that fails to evaluate fails the write as the
+        // RDD write path fails it in the stages before its write tasks.
+        withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage ($operation)") {
+          exchange.runMapStage()
+        }
         val maps = exchange.mapTasks
         ((0 until partitioner.numPartitions).map(reducer => Seq(ShuffleRead(plannedIndex, reducer, 0, maps))), None)
     }

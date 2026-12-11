@@ -23,9 +23,9 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.util.ThreadUtils
 
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.Await
 import scala.concurrent.duration.Duration
 
 /**
@@ -145,12 +145,15 @@ object RoutingShuffle extends Logging {
    */
   def holdsOnToRows: Boolean = !SparkEnv.get.shuffleManager.isInstanceOf[SortShuffleManager]
 
-  /** Runs the map stage of a shuffle on its own, unless it has no map tasks. */
+  /**
+   * Runs the map stage of a shuffle on its own, unless it has no map tasks. A failed map stage
+   * raises the failure of its job, as a job that runs the stage with its result stage does.
+   */
   def runMapStage(dependency: ShuffleDependency[_, _, _]): Option[MapStageStats] = {
     if (dependency.rdd.partitions.isEmpty) {
       None
     } else {
-      Some(new MapStageStats(ThreadUtils.awaitResult(dependency.rdd.sparkContext.submitMapStage(dependency), Duration.Inf)))
+      Some(new MapStageStats(Await.result(dependency.rdd.sparkContext.submitMapStage(dependency), Duration.Inf)))
     }
   }
 
