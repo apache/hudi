@@ -35,6 +35,7 @@ import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieTableMetadataU
 import org.apache.avro.util.Utf8
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
+import org.apache.spark.sql.hudi.execution.{RecordIndexLookup, RecordIndexShards}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
@@ -50,7 +51,8 @@ import scala.collection.mutable
 /**
  * Tests that the keyed lookup of the stored bytes of record index entries locates the keys that
  * the record reader of the metadata table locates, in the same file groups, over the states the
- * file slices of a record index go through.
+ * file slices of a record index go through, and that the lookup node of the write path returns
+ * them as its rows.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class TestMetadataKeyedLookup {
@@ -75,6 +77,8 @@ class TestMetadataKeyedLookup {
       .appName("hoodie-metadata-keyed-lookup-test")
       .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
       .config("spark.sql.shuffle.partitions", "2")
+      // The plan of the lookup node is planned adaptively here, as the plan of a write is unless that is turned off
+      .config("spark.sql.adaptive.enabled", "true")
       .config("spark.ui.enabled", "false")
       .getOrCreate()
   }
@@ -235,7 +239,8 @@ class TestMetadataKeyedLookup {
   /**
    * Looks every key ever written and the absent keys up in each file slice of the record index,
    * with the keyed lookup and with the record reader, and asserts that both locate the keys the
-   * table holds, in the same places. Returns the states of the file slices looked up in.
+   * table holds, in the same places, and that the lookup node returns those keys and places for
+   * all of the keys at once. Returns the states of the file slices looked up in.
    */
   private def assertLocatesWhatTheRecordReaderLocates(path: String,
                                                       partitioned: Boolean,
@@ -254,6 +259,7 @@ class TestMetadataKeyedLookup {
         Seq((None, metadata.getFilegroupsForPartition(MetadataPartitionType.RECORD_INDEX).asScala.toSeq))
       }
       val located = mutable.Set[(String, String)]()
+      val locatedByRecordReader = mutable.Set[(String, String, String, String, Boolean)]()
       val states = mutable.Set[String]()
       for ((dataPartition, slices) <- shards; (slice, index) <- slices.zipWithIndex) {
         val keys = (everWritten.filter(row => dataPartition.forall(_ == row._1)).map(_._2).toSeq ++ absentKeys).distinct
@@ -269,6 +275,9 @@ class TestMetadataKeyedLookup {
         val state = s"file slice ${slice.getFileId} with base file ${slice.getBaseFile.isPresent} and ${slice.getLogFiles.count()} log files after $step"
         Assertions.assertEquals(expected, actual, state)
         located ++= actual.toSeq.map { case (key, location) => (location.getPartitionPath, key) }
+        locatedByRecordReader ++= expected.toSeq.map { case (key, location) =>
+          (key, location.getPartitionPath, location.getFileId, location.getInstantTime, true)
+        }
         states += ((slice.getBaseFile.isPresent, slice.getLogFiles.count() > 0) match {
           case (true, true) => "base and logs"
           case (true, false) => "base"
@@ -276,6 +285,15 @@ class TestMetadataKeyedLookup {
         })
       }
       Assertions.assertEquals(live, located.toSet, s"located keys after $step")
+
+      // The lookup node routes the keys to the shards and writes the rows of the located keys itself
+      val lookedUp = everWritten.toSeq ++ (for (partition <- Seq("p1", "p2"); key <- absentKeys) yield (partition, key))
+      val keyRows = spark.createDataFrame(lookedUp.map(row => Row(row._2, row._1)).asJava,
+        StructType(Seq(StructField("key", StringType), StructField("partition", StringType))))
+      val nodeRows = RecordIndexLookup.locate(if (partitioned) keyRows else keyRows.select("key"),
+        RecordIndexShards.of(metadata, partitioned, HOption.empty()), Seq("key", "partition", "file_id", "instant", "position"))
+        .collect().map(row => (row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.isNullAt(4))).toSet
+      Assertions.assertEquals(locatedByRecordReader.toSet, nodeRows, s"rows of the lookup node after $step")
       states.toSet
     } finally {
       metadata.close()
