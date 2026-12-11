@@ -22,6 +22,7 @@ import org.apache.hudi.common.table.read.TableState;
 
 import lombok.Value;
 import org.apache.flink.api.connector.source.SourceEvent;
+import org.apache.flink.util.CompressedSerializedValue;
 import org.apache.flink.util.FlinkRuntimeException;
 import org.apache.flink.util.SerializedValue;
 
@@ -36,7 +37,7 @@ public class TableStateEvent implements SourceEvent {
 
   public TableStateEvent(TableState tableState) {
     try {
-      this.payload = new SerializedValue<>(tableState);
+      this.payload = CompressedSerializedValue.fromObject(tableState);
     } catch (IOException e) {
       throw new FlinkRuntimeException("Cannot serialize reader table state", e);
     }

@@ -78,6 +78,10 @@ abstract class AbstractHoodieSplitEnumerator
   // Speculative attempts for the same subtask have separate readers, each of which needs the current table state once.
   // On a state change, clear the attempt sets but keep the subtask IDs so addReader can recognize a replacement.
   private final Map<Integer, Set<Integer>> attemptsWithTableState = new HashMap<>();
+  // HybridSource may restore a reader to stage A after calling addSplitsBack on stage B's enumerator.
+  // It forwards A's split requests to B. Ignore them until addReader registers the subtask in B,
+  // so B cannot assign a split to a reader still replaying A.
+  private final Set<Integer> readersAwaitingRegistration = new HashSet<>();
   private TableStateEvent currentTableState;
 
   AbstractHoodieSplitEnumerator(
@@ -151,10 +155,9 @@ abstract class AbstractHoodieSplitEnumerator
   @Override
   public void handleSourceEvent(int subtaskId, SourceEvent sourceEvent) {
     if (sourceEvent instanceof SplitRequestEvent) {
-      SplitRequestEvent splitRequestEvent = (SplitRequestEvent) sourceEvent;
-      log.info("Received request split event from subtask {}", subtaskId);
-      splitProvider.onCompletedSplits(splitRequestEvent.finishedSplitIds());
-      handleSplitRequest(subtaskId, splitRequestEvent.requesterHostname());
+      if (!readersAwaitingRegistration.contains(subtaskId)) {
+        handleSplitRequestEvent(subtaskId, (SplitRequestEvent) sourceEvent);
+      }
     } else {
       throw new IllegalArgumentException(
           String.format(
@@ -165,9 +168,17 @@ abstract class AbstractHoodieSplitEnumerator
     }
   }
 
+  protected void handleSplitRequestEvent(int subtaskId, SplitRequestEvent event) {
+    log.info("Received request split event from subtask {}", subtaskId);
+    splitProvider.onCompletedSplits(event.finishedSplitIds());
+    handleSplitRequest(subtaskId, event.requesterHostname());
+  }
+
   @Override
   public void addSplitsBack(List<HoodieSourceSplit> splits, int subtaskId) {
     log.info("Add {} splits back to the split provider for failed subtask {}", splits.size(), subtaskId);
+    readersAwaitingRegistration.add(subtaskId);
+    readersAwaitingSplit.remove(subtaskId);
     splitProvider.onUnassignedSplits(splits, subtaskId);
     assignSplits();
   }
@@ -175,6 +186,7 @@ abstract class AbstractHoodieSplitEnumerator
   @Override
   public void addReader(int subtaskId) {
     // A reader that replaces a failed attempt must request its own split.
+    readersAwaitingRegistration.remove(subtaskId);
     readersAwaitingSplit.remove(subtaskId);
     boolean replacement = attemptsWithTableState.remove(subtaskId) != null;
     if (restored || replacement) {

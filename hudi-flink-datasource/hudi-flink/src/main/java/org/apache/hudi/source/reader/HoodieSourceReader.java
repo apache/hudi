@@ -53,6 +53,7 @@ import java.util.stream.Collectors;
 public class HoodieSourceReader<T> extends
         SingleThreadMultiplexSourceReaderBase<HoodieRecordWithPosition<T>, T, HoodieSourceSplit, HoodieSourceSplit> {
   private final FlinkStreamReadMetrics readerMetrics;
+  private final HoodieScanContext scanContext;
   // Set when the source emits commit boundary watermarks.
   @Nullable
   private final CommitBoundaryWatermarkEmitter<?> watermarkEmitter;
@@ -62,6 +63,7 @@ public class HoodieSourceReader<T> extends
   private final List<HoodieSourceSplit> splitsAwaitingTableState = new ArrayList<>();
   @Nullable
   private TableState tableState;
+  private boolean requestedInitialSplit;
   private boolean noMoreSplits;
 
   public HoodieSourceReader(
@@ -86,6 +88,7 @@ public class HoodieSourceReader<T> extends
             scanContext.getLimit() == RecordLimiter.NO_LIMIT ? Option.empty() : Option.of(new RecordLimiter(scanContext.getLimit()))),
         recordEmitter, scanContext.getConf(), context);
     this.readerMetrics = readerMetrics;
+    this.scanContext = scanContext;
     this.watermarkEmitter = recordEmitter instanceof CommitBoundaryWatermarkEmitter<?>
         ? (CommitBoundaryWatermarkEmitter<?>) recordEmitter : null;
   }
@@ -100,6 +103,7 @@ public class HoodieSourceReader<T> extends
   public void start() {
     // A restored split waiting for TableState already belongs to this reader, even if the base reader counts zero.
     if (getNumberOfCurrentlyAssignedSplits() == 0 && splitsAwaitingTableState.isEmpty()) {
+      requestedInitialSplit = true;
       requestSplit(Collections.emptyList(), Collections.emptyList());
     }
   }
@@ -108,6 +112,13 @@ public class HoodieSourceReader<T> extends
   public void addSplits(List<HoodieSourceSplit> splits) {
     if (watermarkEmitter != null) {
       watermarkEmitter.observeInitialSplits(splits);
+    }
+    // Normally the enumerator sends TableState before assigning splits. On reader failover, HybridSource
+    // can restart stage A's reader and replay its splits after the coordinator has switched to stage B.
+    // A's enumerator is already closed, and HybridSource routes reader requests to B's enumerator.
+    // Load A's TableState once from this reader's scan context and reuse it for the replayed splits.
+    if (tableState == null && requestedInitialSplit && !splits.isEmpty()) {
+      tableState = scanContext.loadCurrentReaderTableState();
     }
     if (tableState == null) {
       splitsAwaitingTableState.addAll(splits);

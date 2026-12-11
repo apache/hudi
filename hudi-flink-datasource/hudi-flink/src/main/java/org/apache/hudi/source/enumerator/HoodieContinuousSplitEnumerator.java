@@ -30,7 +30,6 @@ import org.apache.hudi.source.split.HoodieSplitProvider;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import lombok.extern.slf4j.Slf4j;
-import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 
 import javax.annotation.Nullable;
@@ -122,10 +121,10 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   }
 
   @Override
-  public void handleSourceEvent(int subtaskId, SourceEvent event) {
-    super.handleSourceEvent(subtaskId, event);
-    if (lagMetrics != null && event instanceof SplitRequestEvent) {
-      lagMetrics.finishSplits(((SplitRequestEvent) event).finishedSplitKeys());
+  protected void handleSplitRequestEvent(int subtaskId, SplitRequestEvent event) {
+    super.handleSplitRequestEvent(subtaskId, event);
+    if (lagMetrics != null) {
+      lagMetrics.finishSplits(event.finishedSplitKeys());
     }
   }
 

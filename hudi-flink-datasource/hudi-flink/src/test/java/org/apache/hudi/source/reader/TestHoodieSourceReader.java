@@ -207,10 +207,12 @@ public class TestHoodieSourceReader {
   }
 
   private static HoodieScanContext createScanContext() {
-    return HoodieScanContext.builder()
+    HoodieScanContext scanContext = Mockito.spy(HoodieScanContext.builder()
         .conf(new Configuration())
         .limit(RecordLimiter.NO_LIMIT)
-        .build();
+        .build());
+    Mockito.doReturn(tableStateEvent("/table").getTableState()).when(scanContext).loadCurrentReaderTableState();
+    return scanContext;
   }
 
   @Test
