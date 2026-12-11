@@ -28,6 +28,8 @@ import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieMetadataPayloa
 
 import org.apache.avro.util.Utf8
 import org.apache.hadoop.fs.FileSystem
+import org.apache.spark.{ShuffleDependency, SparkEnv}
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -211,6 +213,12 @@ class TestRecordIndexLookupExec {
         Assertions.assertEquals(expectedKeys, located.map(row => (row(0), row(1))), s"index per partition: $partitioned")
         Assertions.assertTrue(located.forall(row => row(4) == null))
         val node = lookupNode(overStoredBytes)
+        // The map tasks of the lookup are sent what routes the keys, and the reducers the reader of the metadata table too
+        val reduceSide = node.execute()
+        val mapSide = reduceSide.dependencies.head.rdd.dependencies.collectFirst { case shuffle: ShuffleDependency[_, _, _] => shuffle.rdd }.get
+        Assertions.assertFalse(serializedForATask(mapSide).contains("TableMetadata"))
+        Assertions.assertTrue(serializedForATask(mapSide).contains(classOf[RecordIndexRouter].getName))
+        Assertions.assertTrue(serializedForATask(reduceSide).contains(classOf[HoodieBackedTableMetadata].getName))
         Assertions.assertEquals(lookedUp.count(row => !partitioned || row._1 != "p9").toLong, node.metrics("numKeys").value)
         Assertions.assertEquals(expectedKeys.size.toLong, node.metrics("numDecodedEntries").value)
         Assertions.assertEquals(0L, lookupNode(overRecords).metrics("numDecodedEntries").value)
@@ -302,6 +310,12 @@ class TestRecordIndexLookupExec {
     metadataOptions.foreach { case (key, value) => properties.setProperty(key, value) }
     new HoodieBackedTableMetadata(new HoodieLocalEngineContext(metaClient.getStorageConf), metaClient.getStorage,
       HoodieMetadataConfig.newBuilder().fromProperties(properties).enable(true).build(), path)
+  }
+
+  /** The bytes a task is sent of an RDD, as text of one character per byte. */
+  private def serializedForATask(rdd: RDD[_]): String = {
+    val bytes = SparkEnv.get.closureSerializer.newInstance().serialize(rdd: AnyRef)
+    new String(bytes.array(), bytes.arrayOffset() + bytes.position(), bytes.remaining(), StandardCharsets.ISO_8859_1)
   }
 
   private def lookupNode(locations: DataFrame): RecordIndexLookupExec =

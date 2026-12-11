@@ -47,21 +47,17 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 /**
- * The record index of a table as a lookup of record keys reads it. A shard is one file group of
+ * Routes record keys to the shards of the record index of a table. A shard is one file group of
  * the index. A key of a global index hashes into all of them. A key of an index kept per data
  * partition hashes into the file groups of the partition of its row, which are numbered after
- * those of the partitions that sort before it.
+ * those of the partitions that sort before it. This is all of the index that a map task of a
+ * lookup is sent.
  *
  * @param partitionShards for an index kept per data partition, the first shard and the number of
  *                        shards of each data partition the index has file groups for.
- * @param shardPartitions for an index kept per data partition, the data partition of each shard.
- * @param lookupMetrics   where the lookup tasks count the keys they look up, if anywhere.
  */
-class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
-                                val numShards: Int,
-                                partitionShards: Option[java.util.Map[UTF8String, (Int, Int)]],
-                                shardPartitions: Option[Array[String]],
-                                lookupMetrics: HOption[Registry]) extends Serializable {
+class RecordIndexRouter(val numShards: Int,
+                        partitionShards: Option[java.util.Map[UTF8String, (Int, Int)]]) extends Serializable {
 
   /** Whether the index is kept per data partition. */
   def partitioned: Boolean = partitionShards.isDefined
@@ -77,6 +73,27 @@ class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
       }
     case None => RecordIndexShards.fileGroupIndex(recordKey, numShards)
   }
+
+  /** The first shard and the number of shards of a data partition, of an index kept per data partition. */
+  def shardsOf(partition: String): (Int, Int) = partitionShards.get.get(UTF8String.fromString(partition))
+}
+
+/**
+ * The record index of a table as the reducers of a lookup of record keys read it, one shard each.
+ *
+ * @param router          routes the keys to the shards.
+ * @param shardPartitions for an index kept per data partition, the data partition of each shard.
+ * @param lookupMetrics   where the lookup tasks count the keys they look up, if anywhere.
+ */
+class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
+                                val router: RecordIndexRouter,
+                                shardPartitions: Option[Array[String]],
+                                lookupMetrics: HOption[Registry]) extends Serializable {
+
+  def numShards: Int = router.numShards
+
+  /** Whether the index is kept per data partition. */
+  def partitioned: Boolean = router.partitioned
 
   /**
    * The keys of the rows of one shard that the index holds, each as a row of the key, the
@@ -103,7 +120,7 @@ class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
     case Some(partitions) =>
       val partition = partitions(shard)
       metadata.getBucketizedFileGroupsForPartitionedRLI(MetadataPartitionType.RECORD_INDEX).get(partition)
-        .get(shard - partitionShards.get.get(UTF8String.fromString(partition))._1)
+        .get(shard - router.shardsOf(partition)._1)
     case None => metadata.getFilegroupsForPartition(MetadataPartitionType.RECORD_INDEX).get(shard)
   }
 
@@ -172,9 +189,10 @@ object RecordIndexShards {
           partitionShards.put(UTF8String.fromString(partition), (first.intValue(), count))
           (0 until count).foreach(index => shardPartitions(first + index) = partition)
         }
-      new RecordIndexShards(tableMetadata, numShards, Some(partitionShards), Some(shardPartitions), lookupMetrics)
+      new RecordIndexShards(tableMetadata, new RecordIndexRouter(numShards, Some(partitionShards)), Some(shardPartitions), lookupMetrics)
     } else {
-      new RecordIndexShards(tableMetadata, tableMetadata.getNumFileGroupsForPartition(MetadataPartitionType.RECORD_INDEX), None, None, lookupMetrics)
+      val numShards = tableMetadata.getNumFileGroupsForPartition(MetadataPartitionType.RECORD_INDEX)
+      new RecordIndexShards(tableMetadata, new RecordIndexRouter(numShards, None), None, lookupMetrics)
     }
   }
 
@@ -324,15 +342,16 @@ case class RecordIndexLookupExec(recordKey: Attribute,
   override def producedAttributes: AttributeSet = AttributeSet(output)
 
   @transient private lazy val dependency: ShuffleDependency[Int, InternalRow, InternalRow] = {
-    val shards = this.shards
+    // The map tasks are sent the router of the keys, and not the reader of the metadata table
+    val router = shards.router
     val keyOrdinal = child.output.indexWhere(_.exprId == recordKey.exprId)
     val partitionOrdinal = partitionPath.map(partition => child.output.indexWhere(_.exprId == partition.exprId)).getOrElse(-1)
     val copyRows = RoutingShuffle.holdsOnToRows
     val sharded = child.execute().mapPartitions { rows =>
-      new ShardedKeyIterator(rows, shards, keyOrdinal, partitionOrdinal, copyRows)
+      new ShardedKeyIterator(rows, router, keyOrdinal, partitionOrdinal, copyRows)
     }
     new ShuffleDependency[Int, InternalRow, InternalRow](
-      sharded, new ReducerIdPassthrough(shards.numShards), new UnsafeRowSerializer(1))
+      sharded, new ReducerIdPassthrough(router.numShards), new UnsafeRowSerializer(1))
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
@@ -350,7 +369,7 @@ case class RecordIndexLookupExec(recordKey: Attribute,
 
 /** The record keys of a map task, each as a row of its own with the shard it is looked up in. */
 private class ShardedKeyIterator(rows: Iterator[InternalRow],
-                                 shards: RecordIndexShards,
+                                 router: RecordIndexRouter,
                                  keyOrdinal: Int,
                                  partitionOrdinal: Int,
                                  copyRows: Boolean) extends Iterator[(Int, InternalRow)] {
@@ -361,7 +380,7 @@ private class ShardedKeyIterator(rows: Iterator[InternalRow],
     while (sharded == null && rows.hasNext) {
       val row = rows.next()
       val partitionPath = if (partitionOrdinal < 0) null else row.getUTF8String(partitionOrdinal)
-      val shard = shards.shardOf(partitionPath, row.getUTF8String(keyOrdinal))
+      val shard = router.shardOf(partitionPath, row.getUTF8String(keyOrdinal))
       if (shard >= 0) {
         val keyRow = toKeyRow(row)
         sharded = (shard, if (copyRows) keyRow.copy() else keyRow)
