@@ -286,6 +286,8 @@
     <vortex.skip.tests>false</vortex.skip.tests>
     <!-- Spark-version specific sources of hudi-spark-common: Spark 3.4+ by default, overridden by the spark3.3 profile -->
     <hudi.spark.common.version.source>src/main/scala-spark3.4plus</hudi.spark.common.version.source>
+    <!-- Spark-version specific sources of hudi-spark-dataframe: Spark 3 by default, overridden by the spark4 profiles -->
+    <hudi.spark.dataframe.version.source>src/main/scala-spark3</hudi.spark.dataframe.version.source>
     <!-- The following properties are only used for Jacoco coverage report aggregation -->
     <copy.files>false</copy.files>
     <copy.files.target.dir>${maven.multiModuleProjectDirectory}</copy.files.target.dir>
@@ -2907,6 +2909,7 @@
         <hudi.spark.module>hudi-spark4.0.x</hudi.spark.module>
         <!-- This glob has to include hudi-spark4-common -->
         <hudi.spark.common.module>hudi-spark4-common</hudi.spark.common.module>
+        <hudi.spark.dataframe.version.source>src/main/scala-spark4</hudi.spark.dataframe.version.source>
         <scalatest.version>${scalatest.spark4.version}</scalatest.version>
         <hadoop.version>3.4.0</hadoop.version>
         <kafka.version>3.8.0</kafka.version>
@@ -2977,6 +2980,7 @@
         <hudi.spark.module>hudi-spark4.1.x</hudi.spark.module>
         <!-- This glob has to include hudi-spark4-common -->
         <hudi.spark.common.module>hudi-spark4-common</hudi.spark.common.module>
+        <hudi.spark.dataframe.version.source>src/main/scala-spark4</hudi.spark.dataframe.version.source>
         <scalatest.version>${scalatest.spark4.version}</scalatest.version>
         <hadoop.version>3.4.2</hadoop.version>
         <kafka.version>3.9.1</kafka.version>
@@ -3047,6 +3051,7 @@
         <hudi.spark.module>hudi-spark4.2.x</hudi.spark.module>
         <!-- This glob has to include hudi-spark4-common -->
         <hudi.spark.common.module>hudi-spark4-common</hudi.spark.common.module>
+        <hudi.spark.dataframe.version.source>src/main/scala-spark4</hudi.spark.dataframe.version.source>
         <scalatest.version>${scalatest.spark4.version}</scalatest.version>
         <hadoop.version>3.5.0</hadoop.version>
         <kafka.version>3.9.2</kafka.version>

@@ -33,7 +33,7 @@ import org.apache.hudi.storage.StoragePath
 import org.apache.avro.generic.GenericRecord
 import org.apache.spark.{ListenerBusTestUtils, ShuffleFilesTestUtils}
 import org.apache.spark.metrics.source.HiveCatalogMetrics
-import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart, SparkListenerStageCompleted}
 import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.ui.{SparkListenerDriverAccumUpdates, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.hudi.command.MergeIntoKeyGenerator
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -929,8 +930,61 @@ class TestHoodieDataFrameWriter {
     Assertions.assertEquals(Seq.empty, stages.filter(_.exists(_._1 == "SQLExecutionRDD")),
       "stages that run a plan executed apart from the plan of the write")
     // The write tasks read the routed rows, each with its bucket, sorted, off the nodes of the plan.
+    // Each write runs them in one stage, and its commit reads the write statuses they left in a
+    // second stage of the same lineage.
     val writeStages = stages.filter(stage => Seq("RoutedRows", "RoutingBucket", "Sort").forall(node => stage.exists(_._2.contains(node))))
-    Assertions.assertEquals(2, writeStages.size, s"stages of the writes: $stages")
+    Assertions.assertEquals(4, writeStages.size, s"stages of the writes: $stages")
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
+  }
+
+  @Test
+  def testWriteRunsAsACommandOfTheSqlPlan(): Unit = {
+    // Routing and the write tasks run as jobs of one write command over the tagged plan, and the
+    // command reports what the write tasks wrote as its metrics.
+    val path = tempDir.resolve("test_table_write_command").toString
+    val initial = (0 until 40).map(i => (f"k$i%02d", s"p${i % 4}", 1L, "a"))
+    val upserts = (0 until 40 by 4).map(i => (f"k$i%02d", s"p${i % 4}", 2L, "b")) ++
+      (40 until 50).map(i => (f"k$i%02d", s"p${i % 5}", 2L, "c"))
+    writeHudi(initial, "insert", path)
+    val commands = new java.util.concurrent.ConcurrentLinkedQueue[SparkListenerSQLExecutionStart]()
+    val driverMetrics = new java.util.concurrent.ConcurrentLinkedQueue[SparkListenerDriverAccumUpdates]()
+    // The SQL executions of the jobs that have a stage reading the routed rows, by job.
+    val executionsOfWriteJobs = new java.util.concurrent.ConcurrentHashMap[Int, String]()
+    val listener = new SparkListener {
+      override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+        if (jobStart.stageInfos.exists(_.rddInfos.exists(_.scope.exists(_.name == "RoutedRows")))) {
+          executionsOfWriteJobs.put(jobStart.jobId, String.valueOf(jobStart.properties.getProperty("spark.sql.execution.id")))
+        }
+      }
+
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case start: SparkListenerSQLExecutionStart if start.sparkPlanInfo.nodeName == "Execute HoodieDataFrameWriteCommand" =>
+          commands.add(start)
+        case updates: SparkListenerDriverAccumUpdates => driverMetrics.add(updates)
+        case _ =>
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      writeHudi(upserts, "upsert", path)
+      ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    Assertions.assertEquals(1, commands.size, "write commands of the upsert")
+    val command = commands.peek()
+    Assertions.assertEquals(1, command.sparkPlanInfo.children.size, "the tagged plan under the write command")
+    // The write tasks first run in the job the command starts for them.
+    Assertions.assertFalse(executionsOfWriteJobs.isEmpty, "no job read the routed rows")
+    Assertions.assertEquals(command.executionId.toString, executionsOfWriteJobs.asScala.minBy(_._1)._2,
+      s"SQL executions of the jobs reading the routed rows: $executionsOfWriteJobs")
+    val reported = driverMetrics.asScala.filter(_.executionId == command.executionId).flatMap(_.accumUpdates).toMap
+    def metric(name: String): Long = reported(command.sparkPlanInfo.metrics.find(_.name == name).get.accumulatorId)
+    Assertions.assertEquals(10L, metric("number of updated rows"))
+    Assertions.assertEquals(10L, metric("number of inserted rows"))
+    Assertions.assertTrue(metric("output size in bytes") > 0L)
     val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
     Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
       .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)

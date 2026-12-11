@@ -1094,7 +1094,8 @@ class HoodieSparkSqlWriterInternal {
     val result = try {
       writePath.write(spec, writeClient, instantTime, df)
     } catch {
-      case e: HoodieException =>
+      // The write tasks run in the write, and what fails in them is not always a HoodieException.
+      case e: Throwable =>
         // close the write client in all cases
         closeWriteClient(writeClient, instantTime, tableConfig, parameters, jsc.hadoopConfiguration())
         throw e

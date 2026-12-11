@@ -27,7 +27,7 @@ import org.apache.hudi.common.data.HoodieData.HoodieDataCacheKey
 import org.apache.hudi.common.data.HoodieListData
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordGlobalLocation, HoodieRecordLocation, HoodieTableType, MetaFieldsMode, OverwriteWithLatestAvroPayload, WriteOperationType}
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordGlobalLocation, HoodieRecordLocation, HoodieTableType, MetaFieldsMode, OverwriteWithLatestAvroPayload, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
@@ -63,10 +63,11 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{coalesce, col, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
-import org.apache.spark.sql.hudi.command.MergeIntoKeyGenerator
-import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieSqlExecution, MapStageStats, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
+import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
+import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -211,8 +212,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       try {
         writeRows(spec, client, instantTime, df)
       } catch {
-        // What fails before the write statuses are handed over fails the way the write client's
-        // own write does.
+        case e: WriteTasksFailure => throw e.getCause
+        // What fails before the write tasks run fails the way the write client's own write does.
         case e: Throwable => throw writeFailure(spec, instantTime, e)
       }
     }
@@ -273,7 +274,6 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                         df: DataFrame): DataFrameWriteResult = {
     val spark = df.sparkSession
     val operation = spec.operation
-    val params = spec.parameters
     val writeConfig = client.getConfig
     val engineContext = client.getEngineContext
     // Prepped upserts and deletes are booked under their own operation types, as the write client does.
@@ -291,8 +291,6 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     client.preWrite(instantTime, clientOperation, table.getMetaClient)
     countWrite(writeConfig.getBasePath)
     val tableConfig = table.getMetaClient.getTableConfig
-    val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
-    val overwrite = operation == WriteOperationType.INSERT_OVERWRITE || operation == WriteOperationType.INSERT_OVERWRITE_TABLE
     // A delete writes no rows, so its schema is the table's, which the client sets for deletes.
     val droppedColumns = droppedPartitionColumns(spec)
     val writerSchema = org.apache.hudi.common.schema.HoodieSchemaUtils.removeFields(
@@ -304,12 +302,37 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // Stage 1 + 2: key generation, meta columns, and upfront precombine as pure projections.
     val prepared = prepareInput(input, spec, writeConfig, table.getMetaClient, instantTime)
 
-    val routesLocatedRows = operation == WriteOperationType.UPSERT || operation == WriteOperationType.DELETE ||
-      spec.locationFromMetaColumns
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
     val (tagged, locatableFileGroups) =
       tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table, engineContext, instantTime)
+
+    // Routing, sizing and the write tasks run as one write command over the tagged plan, which
+    // their jobs and what they write are reported under.
+    val taggedWrite = TaggedWrite(spec, writeConfig, engineContext, table, instantTime, prepared, writerSchema, tagged,
+      locatableFileGroups)
+    HoodieDataFrameWriteCommand.run(tagged, tableConfig.getTableName, operation.value, instantTime) {
+      (taggedPlan, metrics) => routeAndWrite(taggedWrite, taggedPlan, metrics)
+    }
+  }
+
+  /**
+   * Stages 4 and 5 of the write, over the physical plan of the tagged rows: routes the rows to
+   * their file groups, sizes the new files, and runs the write tasks. The returned write statuses
+   * are written, and not committed.
+   */
+  private def routeAndWrite(taggedWrite: TaggedWrite,
+                            taggedPlan: SparkPlan,
+                            metrics: Map[String, SQLMetric]): DataFrameWriteResult = {
+    import taggedWrite._
+    val spark = tagged.sparkSession
+    val operation = spec.operation
+    val params = spec.parameters
+    val tableConfig = table.getMetaClient.getTableConfig
+    val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
+    val overwrite = operation == WriteOperationType.INSERT_OVERWRITE || operation == WriteOperationType.INSERT_OVERWRITE_TABLE
+    val routesLocatedRows = operation == WriteOperationType.UPSERT || operation == WriteOperationType.DELETE ||
+      spec.locationFromMetaColumns
 
     // Stage 4: routing on a bucket column; updates pin to their file group, inserts hash
     // across small-file padding slots and new-file buckets planned from table metadata and the
@@ -334,10 +357,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // their own over the partition paths (the shuffle-stats profiler sizes the write tasks from the
     // shuffle instead, and a delete keeps only the rows the index locates), and every row is
     // routed once by the plan.
-    val located = if (readsSourceInLastStage(tagged.queryExecution.executedPlan)) {
+    val located = if (readsSourceInLastStage(taggedPlan)) {
       None
     } else {
-      Some(routeByFileGroup(spark, tagged, operation, locatableFileGroups, params.get(FILE_GROUP_REDUCERS).map(_.toInt)))
+      Some(routeByFileGroup(spark, taggedPlan, tagged.schema, operation, locatableFileGroups,
+        params.get(FILE_GROUP_REDUCERS).map(_.toInt)))
     }
     val insertsByPartition = located match {
       case Some(byFileGroup) =>
@@ -394,7 +418,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val plannedExchange = HoodieSqlExecution.withActiveSession(spark) {
       val plannedRows: Option[SparkPlan] = located match {
         case Some(byFileGroup) => byFileGroup.inserts
-        case None => Some(tagged.queryExecution.executedPlan)
+        case None => Some(taggedPlan)
       }
       plannedRows.map(rows => RoutingExchangeExec(rows, _ => RowRouting(buckets, partitioner, deleteMarker), countsRows = false))
     }
@@ -407,13 +431,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val (plannedTasks, shuffleBytes) = plannedExchange match {
       case None => (Seq.empty[Seq[ShuffleRead]], None)
       case Some(exchange) if profilerMode == PROFILER_SHUFFLE_STATS =>
-        // Only the map stage runs first, and measured block sizes plan the write tasks. The
-        // execution id makes the plan visible in the SQL tab and propagates the SQL conf to its tasks.
-        val stats = HoodieSqlExecution.withExecutionId(tagged.queryExecution,
-          s"hudi dataframe write: prepare, tag and profile ($operation)") {
-          withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage with sizing profile ($operation)") {
-            exchange.runMapStage()
-          }
+        // Only the map stage runs first, and measured block sizes plan the write tasks.
+        val stats = withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage with sizing profile ($operation)") {
+          exchange.runMapStage()
         }
         val sizeRatio = readShuffleSizeRatio(table.getMetaClient)
         val binSize = math.max(1L, (writeConfig.getParquetMaxFileSize * sizeRatio).toLong)
@@ -481,6 +501,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       writeMetadata.setPartitionToReplaceFileIds(replacedFileIds)
       SparkValidatorUtils.runValidators(writeConfig, writeMetadata, engineContext, table, instantTime)
     }
+    // The write tasks have run once their write stats are here. What fails in them is raised as
+    // it is, the way the commit raises it where they first run there.
+    val writeStats = try {
+      javaRdd.rdd.map(_.getStat).collect()
+    } catch {
+      case e: Throwable => throw new WriteTasksFailure(e)
+    }
+    val written = new HoodieCommitMetadata()
+    writeStats.foreach(stat => written.addWriteStat(stat.getPartitionPath, stat))
+    HoodieCommandMetrics.updateCommitMetrics(metrics, written)
     DataFrameWriteResult(new HoodieWriteResult(javaRdd, replacedFileIds), extraMetadata)
   }
 
@@ -1408,24 +1438,22 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * made from. The tagging runs once, in this map stage.
    */
   private def routeByFileGroup(spark: org.apache.spark.sql.SparkSession,
-                               tagged: Dataset[Row],
+                               taggedPlan: SparkPlan,
+                               schema: StructType,
                                operation: WriteOperationType,
                                locatableFileGroups: Option[Int],
                                reducersOverride: Option[Int]): FileGroupRouting = {
-    val schema = tagged.schema
-    HoodieSqlExecution.withExecutionId(tagged.queryExecution, s"hudi dataframe write: prepare, tag and route ($operation)") {
-      val exchange = RoutingExchangeExec(tagged.queryExecution.executedPlan, mapTasks => {
-        val insertReducers = math.max(1, mapTasks)
-        RowRouting(
-          rowBuckets(schema, new BucketRouting(InsertRoutingPlan(Map.empty, insertReducers), colocateUpdatesWithPadding = false)),
-          new BucketRangePartitioner(Array.empty, insertReducers, INSERT_BUCKET_PREFIX,
-            updateReducers = reducersOverride.getOrElse(fileGroupReducers(locatableFileGroups, mapTasks))))
-      }, countsRows = true)
-      val stats = withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage by file group ($operation)") {
-        exchange.runMapStage()
-      }
-      FileGroupRouting(exchange, stats)
+    val exchange = RoutingExchangeExec(taggedPlan, mapTasks => {
+      val insertReducers = math.max(1, mapTasks)
+      RowRouting(
+        rowBuckets(schema, new BucketRouting(InsertRoutingPlan(Map.empty, insertReducers), colocateUpdatesWithPadding = false)),
+        new BucketRangePartitioner(Array.empty, insertReducers, INSERT_BUCKET_PREFIX,
+          updateReducers = reducersOverride.getOrElse(fileGroupReducers(locatableFileGroups, mapTasks))))
+    }, countsRows = true)
+    val stats = withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage by file group ($operation)") {
+      exchange.runMapStage()
     }
+    FileGroupRouting(exchange, stats)
   }
 
   /**
@@ -1629,6 +1657,20 @@ object HoodieDataFrameWriter {
    * partition path of each input row, which reads only the columns the keys come from.
    */
   private case class PreparedRows(rows: DataFrame, dataSchema: StructType, partitionPaths: DataFrame)
+
+  /** The tagged rows of a write, with what routing and writing them needs. */
+  private case class TaggedWrite(spec: DataFrameWriteSpec,
+                                 writeConfig: HoodieWriteConfig,
+                                 engineContext: HoodieEngineContext,
+                                 table: HoodieTable[_, _, _, _],
+                                 instantTime: String,
+                                 prepared: PreparedRows,
+                                 writerSchema: HoodieSchema,
+                                 tagged: Dataset[Row],
+                                 locatableFileGroups: Option[Int])
+
+  /** A failure of the write tasks, which is raised as its cause. */
+  private class WriteTasksFailure(cause: Throwable) extends RuntimeException(cause)
 
   /**
    * How an insert handles duplicate record keys.
