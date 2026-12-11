@@ -980,6 +980,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       deleteMarkerOf(prepared, writeConfig, table.getMetaClient.getTableConfig).getOrElse(lit(false))
     }
+    // What each row does at the file group it goes to: every row of a delete removes its key.
+    val rowOp: Column = lit(if (operation == WriteOperationType.DELETE) ROW_OP_DELETE else ROW_OP_UPSERT)
 
     // Log blocks record the positions of the rows they update in the base file.
     val withPositions = table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
@@ -999,8 +1001,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
 
     val (tagged, locatableFileGroups) = if (spec.locationFromMetaColumns) {
-      (resolveTagged(prepared, globalIndex = false, updatePartitionPath = false, deleteMarker,
-        deletesByOperation = operation == WriteOperationType.DELETE), None)
+      (resolveTagged(prepared, globalIndex = false, updatePartitionPath = false, deleteMarker, rowOp), None)
     } else if (duplicates.looksUpTable) {
       val candidates = located._1.filter(!deleteMarker)
       if (duplicates.failsOnExisting) {
@@ -1042,9 +1043,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val settleDeletes = operation == WriteOperationType.UPSERT &&
         table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
         (globalIndex || indexType == HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
-      (resolveTagged(joined, globalIndex, updatePartitionPath, deleteMarker,
-        deletesByOperation = operation == WriteOperationType.DELETE, settleDeletes, writeConfig.getBasePath, storedOrderingFields),
-        locatable)
+      (resolveTagged(joined, globalIndex, updatePartitionPath, deleteMarker, rowOp, settleDeletes,
+        writeConfig.getBasePath, storedOrderingFields), locatable)
     }
     (withLocationDetail(tagged), locatableFileGroups)
   }
@@ -1067,10 +1067,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   }
 
   /**
-   * Applies global-index semantics and the row-operation column on the tagged frame: deletes
-   * of keys that are not located are dropped; with update-partition-path off, located rows route
-   * to their original partition; with it on, a key that moved partitions fans out into a delete
-   * against the old file group plus an insert into the new partition.
+   * Applies global-index semantics and the row-operation column on the tagged frame: each row
+   * takes the operation `rowOp` gives it; deletes of keys that are not located are dropped; with
+   * update-partition-path off, located rows route to their original partition; with it on, a key
+   * that moved partitions fans out into a delete against the old file group plus an insert into
+   * the new partition.
    *
    * <p>Under event-time ordering two kinds of rows are settled here against the stored row of
    * their key, which is read from the table, and are dropped when their ordering value is behind
@@ -1082,7 +1083,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                             globalIndex: Boolean,
                             updatePartitionPath: Boolean,
                             deleteMarker: Column,
-                            deletesByOperation: Boolean,
+                            rowOp: Column,
                             settleDeletes: Boolean = false,
                             basePath: String = null,
                             orderingFields: Seq[String] = Seq.empty): Dataset[Row] = {
@@ -1090,8 +1091,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // A row that deletes by its content keeps the upsert operation: whether it deletes is for the
     // write handle to find out from the record.
     val base = joined
-      .withColumn(DELETES_COL, deleteMarker)
-      .withColumn(ROW_OP_COL, lit(if (deletesByOperation) ROW_OP_DELETE else ROW_OP_UPSERT))
+      .withColumn(ROW_OP_COL, rowOp)
+      .withColumn(DELETES_COL, deleteMarker || col(ROW_OP_COL) === ROW_OP_DELETE)
       .filter(!col(DELETES_COL) || located)
     val movesPartitions = globalIndex && updatePartitionPath
     val settled = if (orderingFields.isEmpty || !(movesPartitions || settleDeletes)) {
