@@ -18,23 +18,36 @@
 package org.apache.hudi.dataframe
 
 import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSparkSqlWriter, HoodieWriterUtils, SparkAdapterSupport}
-import org.apache.hudi.common.config.TypedProperties
-import org.apache.hudi.common.engine.HoodieLocalEngineContext
+import org.apache.hudi.client.WriteStatus
+import org.apache.hudi.client.validator.{PreWriteValidator, SparkPreCommitValidator}
+import org.apache.hudi.common.bloom.BloomFilter
+import org.apache.hudi.common.config.{HoodieConfig, TypedProperties}
+import org.apache.hudi.common.data.HoodieData
+import org.apache.hudi.common.engine.{HoodieEngineContext, HoodieLocalEngineContext}
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.WriteOperationType
+import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieDeltaWriteStat, HoodieFileFormat, HoodiePartitionMetadata, HoodieRecord, HoodieReplaceCommitMetadata, HoodieWriteStat, WriteOperationType}
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.common.util.{MarkerUtils, Option => HOption}
 import org.apache.hudi.config.HoodieWriteConfig
-import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieInsertException}
+import org.apache.hudi.core.io.storage.HoodieIOFactory
+import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieException, HoodieInsertException, HoodieValidationException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import org.apache.hudi.io.storage.row.HoodieRowParquetWriteSupport
 import org.apache.hudi.keygen.SimpleKeyGenerator
+import org.apache.hudi.metadata.HoodieTableMetadataUtil
 import org.apache.hudi.storage.StoragePath
+import org.apache.hudi.table.HoodieSparkTable
+import org.apache.hudi.table.action.HoodieWriteMetadata
+import org.apache.hudi.table.marker.{WriteMarkers, WriteMarkersFactory}
 
 import org.apache.avro.generic.GenericRecord
-import org.apache.spark.{ListenerBusTestUtils, ShuffleFilesTestUtils}
+import org.apache.hadoop.conf.Configuration
+import org.apache.spark.{ListenerBusTestUtils, ShuffleFilesTestUtils, SparkException, TaskContext}
 import org.apache.spark.metrics.source.HiveCatalogMetrics
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart, SparkListenerStageCompleted}
-import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
+import org.apache.spark.sql.{functions, DataFrame, Dataset, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -49,6 +62,8 @@ import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Disabled, Test, T
 import org.junit.jupiter.api.io.TempDir
 
 import java.nio.file.{Files, Path, Paths}
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
 
@@ -2145,6 +2160,153 @@ class TestHoodieDataFrameWriter {
     Assertions.assertEquals(Seq(("s1", "p1", "s1", 1L, "a1"), ("s2", "p2", "s2", 1L, "a2")), tables.head)
     Assertions.assertEquals(tables(1), tables.head)
   }
+
+  /** Options that have [[WriteInspectingValidator]] record each write between its write tasks and its commit. */
+  private val inspectWrites = Map("hoodie.precommit.validators" -> classOf[WriteInspectingValidator].getName)
+
+  private def metaClientOf(path: String): HoodieTableMetaClient = HoodieTableMetaClient.builder()
+    .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+    .setBasePath(path)
+    .build()
+
+  /** The completed commits of the table, oldest first, with their commit metadata. */
+  private def commitsOf(path: String): Seq[(HoodieInstant, HoodieCommitMetadata)] = {
+    val timeline = metaClientOf(path).getActiveTimeline
+    timeline.getCommitsTimeline.filterCompletedInstants().getInstants.asScala.toSeq.map { instant =>
+      instant -> (if (instant.getAction == HoodieTimeline.REPLACE_COMMIT_ACTION) {
+        timeline.readReplaceCommitMetadata(instant)
+      } else {
+        timeline.readCommitMetadata(instant)
+      })
+    }
+  }
+
+  /** The inspection of the last write to the table, which has to be the last commit of the table. */
+  private def lastInspection(path: String): WriteInspection = {
+    val inspection = WriteInspectingValidator.last(path)
+    Assertions.assertEquals(commitsOf(path).last._1.requestedTime, inspection.instantTime,
+      "the pre-commit validator did not see the last write")
+    inspection
+  }
+
+  private def isLogFile(filePath: String): Boolean = FSUtils.isLogFile(new StoragePath(filePath).getName)
+
+  private def fileName(filePath: String): String = new StoragePath(filePath).getName
+
+  @Test
+  def testMarkersOfEachWriteOnBothPaths(): Unit = {
+    // (table type, marker type, embedded timeline server, reuse of the server)
+    val arms = Seq(
+      ("COPY_ON_WRITE", "TIMELINE_SERVER_BASED", true, false),
+      ("COPY_ON_WRITE", "DIRECT", true, false),
+      ("COPY_ON_WRITE", "TIMELINE_SERVER_BASED", false, false),
+      ("MERGE_ON_READ", "TIMELINE_SERVER_BASED", true, true),
+      ("MERGE_ON_READ", "DIRECT", false, false))
+    // New files, a rewrite or log of a file group with inserts padding it and a new partition, an
+    // update alone, and a delete.
+    val writes = Seq(
+      "insert" -> Seq(("m1", "p1", 1L, "a1"), ("m2", "p1", 1L, "a2"), ("m3", "p2", 1L, "a3")),
+      "upsert" -> Seq(("m1", "p1", 2L, "b1"), ("m4", "p1", 2L, "b4"), ("m5", "p3", 2L, "b5")),
+      "upsert" -> Seq(("m3", "p2", 3L, "c3")),
+      "delete" -> Seq(("m2", "p1", 4L, "a2")))
+    arms.foreach { case (tableType, markerType, timelineServer, reuse) =>
+      val arm = s"$tableType $markerType server=$timelineServer reuse=$reuse"
+      // Timeline-server-based markers without a timeline server are direct markers.
+      val expectedTypeFile = if (markerType == "TIMELINE_SERVER_BASED" && timelineServer) Some(markerType) else None
+      val opts = inspectWrites ++ Map(
+        DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+        "hoodie.write.markers.type" -> markerType,
+        "hoodie.embed.timeline.server" -> timelineServer.toString,
+        "hoodie.embed.timeline.server.reuse.enabled" -> reuse.toString,
+        "hoodie.compact.inline" -> "false")
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_markers_${arm.replaceAll("[^A-Za-z0-9]", "_")}_$enabled").toString
+        writes.map { case (operation, rows) =>
+          val what = s"$arm, $operation, dataframe path $enabled"
+          writeHudi(rows, operation, path, opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+          val inspection = lastInspection(path)
+          Assertions.assertEquals(expectedTypeFile, inspection.markerTypeFile, s"$what: marker type")
+          Assertions.assertEquals(inspection.stats.map(stat => fileName(stat.getPath)).toSet, inspection.markers.keySet,
+            s"$what: the markers before the commit and the files of the write")
+          inspection.stats.filterNot(stat => isLogFile(stat.getPath)).foreach { stat =>
+            val expected = if (stat.getPrevCommit == HoodieWriteStat.NULL_COMMIT) "CREATE" else "MERGE"
+            Assertions.assertEquals(expected, inspection.markers(fileName(stat.getPath)), s"$what: marker of ${stat.getPath}")
+          }
+          val metaClient = metaClientOf(path)
+          Assertions.assertFalse(metaClient.getStorage.exists(new StoragePath(metaClient.getMarkerFolderPath(inspection.instantTime))),
+            s"$what: markers left after the commit")
+          // Inserts that pad a small file group may also open new file groups on the DataFrame path.
+          inspection.stats.map(stat => (stat.getPartitionPath, inspection.markers(fileName(stat.getPath)), isLogFile(stat.getPath)))
+            .distinct.sorted
+        }
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$arm: markers by partition, marker type and file kind")
+    }
+  }
+
+}
+
+/** What a write left between its write tasks and its commit, as [[WriteInspectingValidator]] saw it. */
+case class WriteInspection(instantTime: String,
+                           markers: Map[String, String],
+                           markerTypeFile: Option[String],
+                           dataFiles: Set[String],
+                           statusClasses: Set[String],
+                           stats: Seq[HoodieWriteStat])
+
+/**
+ * A pre-commit validator that records, for each write, the markers by data file name and IO type,
+ * the marker type file, the data files on storage, and the write statuses. With
+ * [[WriteInspectingValidator.FAIL]] set, it then fails the write, which leaves it inflight.
+ */
+class WriteInspectingValidator(table: HoodieSparkTable[_], context: HoodieEngineContext, config: HoodieWriteConfig)
+  extends SparkPreCommitValidator[AnyRef, AnyRef, AnyRef, HoodieData[WriteStatus]](
+    table.asInstanceOf[HoodieSparkTable[AnyRef]], context, config) {
+
+  override def validate(instantTime: String,
+                        writeResult: HoodieWriteMetadata[HoodieData[WriteStatus]],
+                        before: Dataset[Row],
+                        after: Dataset[Row]): Unit = {
+    val statuses = writeResult.getWriteStatuses.collectAsList().asScala.toSeq
+    val markers = WriteMarkersFactory.get(config.getMarkersType, table, instantTime).allMarkerFilePaths().asScala.map { marker =>
+      val name = marker.substring(marker.lastIndexOf('/') + 1)
+      WriteMarkers.stripMarkerSuffix(name) -> name.substring(name.lastIndexOf('.') + 1)
+    }.toMap
+    val storage = table.getMetaClient.getStorage
+    val markerDir = table.getMetaClient.getMarkerFolderPath(instantTime)
+    val markerTypeFile = if (storage.exists(new StoragePath(markerDir, MarkerUtils.MARKER_TYPE_FILENAME))) {
+      Some(MarkerUtils.readMarkerType(storage, markerDir).get.name)
+    } else {
+      None
+    }
+    val basePath = Paths.get(table.getMetaClient.getBasePath.toUri.getPath)
+    WriteInspectingValidator.inspections.put(table.getMetaClient.getBasePath.getName, WriteInspection(instantTime, markers,
+      markerTypeFile, WriteInspectingValidator.dataFiles(basePath), statuses.map(_.getClass.getName).toSet, statuses.map(_.getStat)))
+    if (config.getProps.getBoolean(WriteInspectingValidator.FAIL, false)) {
+      throw new HoodieValidationException(s"Failing the write of $instantTime")
+    }
+  }
+
+  override protected def validateRecordsBeforeAndAfter(before: Dataset[Row], after: Dataset[Row], partitionsAffected: java.util.Set[String]): Unit = {
+  }
+}
+
+object WriteInspectingValidator {
+
+  /** Whether the validator fails the write once it has recorded it. */
+  val FAIL = "hoodie.test.write.inspecting.validator.fail"
+
+  /** The inspection of the last write of each table, by the name of its base path. */
+  val inspections = new ConcurrentHashMap[String, WriteInspection]()
+
+  def last(basePath: String): WriteInspection = inspections.get(new StoragePath(basePath).getName)
+
+  /** The data files of the table, by path relative to it. */
+  def dataFiles(basePath: Path): Set[String] = Files.walk(basePath).iterator().asScala
+    .filter(file => Files.isRegularFile(file) && !basePath.relativize(file).toString.startsWith(".hoodie"))
+    .map(file => basePath.relativize(file).toString)
+    .filter(file => file.endsWith(".parquet") || FSUtils.isLogFile(new StoragePath(file).getName))
+    .toSet
 }
 
 /** A key generator of the user's that appends column `e1`, which no key generator option names, to the record key. */
