@@ -26,7 +26,7 @@ import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.data.HoodieData.HoodieDataCacheKey
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordLocation, HoodieTableType, MetaFieldsMode, OverwriteWithLatestAvroPayload, WriteOperationType}
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordLocation, HoodieTableType, OverwriteWithLatestAvroPayload, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
@@ -41,6 +41,7 @@ import org.apache.hudi.index.{HoodieIndex, SparkHoodieIndexFactory}
 import org.apache.hudi.io.HoodieKeyLocationFetchHandle
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
 import org.apache.hudi.keygen.constant.KeyGeneratorType
+import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
 import org.apache.hudi.metadata.{HoodieIndexVersion, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metrics.RecordIndexLookupMetrics
 import org.apache.hudi.storage.StoragePath
@@ -99,8 +100,6 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (() => !SUPPORTED_OPERATIONS.contains(spec.operation), s"operation ${spec.operation.value}"),
       (() => StringUtils.nonEmpty(writeConfig.getIndexClass), "custom index classes"),
       (() => !SUPPORTED_INDEX_TYPES.contains(writeConfig.getIndexType), s"index type ${writeConfig.getIndexType}"),
-      (() => tableConfig.getMetaFieldsMode != MetaFieldsMode.ALL || writeConfig.getMetaFieldsMode != MetaFieldsMode.ALL,
-        "tables that do not populate all meta fields"),
       (() => tableConfig.isLSMTreeStorageLayout, "the LSM tree storage layout"),
       (() => tableConfig.getBaseFileFormat != HoodieFileFormat.PARQUET || tableConfig.isMultipleBaseFileFormatsEnabled,
         s"base file format ${tableConfig.getBaseFileFormat}"),
@@ -182,6 +181,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         "MERGE INTO clauses that read a column the rows of the write do not carry under a name of its own"),
       (() => writeConfig.getRecordMerger.getRecordType != HoodieRecordType.SPARK,
         "MERGE INTO clauses evaluated in the plan of a write of Avro records"),
+      // The stored row comes with the record key the base files hold in their meta column.
+      (() => stored.nonEmpty && HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig).isPresent,
+        "MERGE INTO clauses that read the stored row of a table that does not populate the record key meta field"),
       // The pre-write validators are given the records of the statement, which its payload makes.
       (() => StringUtils.nonEmpty(writeConfig.getPreWriteValidators),
         "MERGE INTO clauses evaluated in the plan of a write with pre-write validators"))
@@ -238,7 +240,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * be rewritten to the writer schema as rows, where a merge would read a variant column of a
    * base file with schema-on-read, which the row-based reader does not serve, and where a merge
    * would read a bootstrapped base file, whose rows it cannot rewrite to the writer schema in
-   * every partitioning.
+   * every partitioning, and where a merge would read a base file without the record key meta
+   * field.
    */
   private def canWriteSparkRecords(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig): Boolean = {
     val tableConfig = spec.metaClient.getTableConfig
@@ -251,7 +254,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         containsVariant(spec.writerSchema.map(HoodieInternalRowUtils.getCachedSchema).getOrElse(writtenSchema(spec)))
     !isCustomMerge(writeConfig, tableConfig) && !payloadDecides(writeConfig) && !avroLogBlocks &&
       !columnStatsByRecordType && !variantUnderSchemaOnRead && !tableConfig.getBootstrapBasePath.isPresent &&
-      rowsConformToWriterSchema(spec)
+      tableConfig.getMetaFieldsMode.isRecordKeyPopulated && rowsConformToWriterSchema(spec)
   }
 
   private def containsVariant(dataType: DataType): Boolean = dataType match {
@@ -552,8 +555,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       protectedFileGroups,
       avroRecordSpec(spec, prepared.dataSchema, writerSchema, writeConfig, tableConfig),
       // The row-based create handle takes rows in the writer schema and neither consults a
-      // payload class nor tracks the event-time watermark.
+      // payload class, nor tracks the event-time watermark, nor the records of a table without
+      // their record key meta field.
       recordBasedInserts = payloadDecides(writeConfig) || !rowsConformToWriterSchema(spec) ||
+        !tableConfig.getMetaFieldsMode.isRecordKeyPopulated ||
         (ConfigUtils.isTrackingEventTimeWatermark(writeConfig.getProps) && ConfigUtils.getEventTimeFieldName(writeConfig.getProps) != null),
       combineRecords = combinesInTask(spec, writeConfig, tableConfig),
       sqlConfOverrides = writeTaskConfOverrides(spec, writeConfig))
@@ -1219,8 +1224,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val settleDeletes = operation == WriteOperationType.UPSERT &&
         table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
         (globalIndex || indexType == HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
+      // A table that does not populate the record key meta field has the key generator derive the keys of its stored rows.
+      val storedKeys = if (HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig).isPresent) {
+        val props = keyGeneratorProps(writeConfig, table.getMetaClient)
+        Some((stored: DataFrame) => KeyGeneratorExpression.column(stored, props, instantTime, autoGenerateRecordKeys = false,
+          avroKeys = false, avroKeysOfRefusedRows = false))
+      } else {
+        None
+      }
       (resolveTagged(joined, globalIndex, updatePartitionPath, deleteMarker, rowOp, settleDeletes,
-        writeConfig.getBasePath, storedOrderingFields), locatable)
+        writeConfig.getBasePath, storedOrderingFields, storedKeys), locatable)
     }
     (withLocationDetail(tagged), locatableFileGroups)
   }
@@ -1262,7 +1275,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                             rowOp: Column,
                             settleDeletes: Boolean = false,
                             basePath: String = null,
-                            orderingFields: Seq[String] = Seq.empty): Dataset[Row] = {
+                            orderingFields: Seq[String] = Seq.empty,
+                            storedKeys: Option[DataFrame => Column] = None): Dataset[Row] = {
     val located = col(TAGGED_FILE_ID_COL).isNotNull
     // A row that deletes by its content keeps the upsert operation: whether it deletes is for the
     // write handle to find out from the record.
@@ -1282,7 +1296,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)
       }
       base.filter(!(moving || deleting))
-        .unionByName(notBehindStored(base.filter(moving || deleting), storedPartition, basePath, orderingFields))
+        .unionByName(notBehindStored(base.filter(moving || deleting), storedPartition, basePath, orderingFields, storedKeys))
     }
     resolveLocated(settled, globalIndex, updatePartitionPath).drop(DELETES_COL)
   }
@@ -1294,22 +1308,29 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /**
    * The rows whose ordering value is not behind that of the stored row of their key in
    * `storedPartition`. A row without a stored row stays, an equal ordering value lets the
-   * incoming row win, and so does a delete that carries no ordering value.
+   * incoming row win, and so does a delete that carries no ordering value. The stored rows give
+   * their key and partition path in their meta columns, or to `storedKeys`.
    */
   private def notBehindStored(rows: Dataset[Row],
                               storedPartition: Column,
                               basePath: String,
-                              orderingFields: Seq[String]): Dataset[Row] = {
+                              orderingFields: Seq[String],
+                              storedKeys: Option[DataFrame => Column]): Dataset[Row] = {
     // A table without a completed commit reads back without columns and has no stored rows.
     lazy val storedTable = rows.sparkSession.read.format("hudi").load(basePath)
     val comparedFields = orderingFields.filter(resolves(rows, _))
-      .filter(field => resolves(storedTable, HoodieRecord.RECORD_KEY_METADATA_FIELD) && resolves(storedTable, field))
+      .filter(field => (storedKeys.isDefined || resolves(storedTable, HoodieRecord.RECORD_KEY_METADATA_FIELD)) && resolves(storedTable, field))
     if (comparedFields.isEmpty) {
       rows
     } else {
+      val (storedKey, storedKeyPartition) = storedKeys match {
+        case Some(keysOf) =>
+          val keys = keysOf(storedTable)
+          (keys.getField(KeyGeneratorExpression.RECORD_KEY_FIELD), keys.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
+        case None => (col(HoodieRecord.RECORD_KEY_METADATA_FIELD), col(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
+      }
       val stored = storedTable.select(
-        (Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(STORED_KEY_COL),
-          col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(STORED_PARTITION_COL))
+        (Seq(storedKey.as(STORED_KEY_COL), storedKeyPartition.as(STORED_PARTITION_COL))
           ++ comparedFields.zipWithIndex.map { case (field, i) => col(field).as(STORED_ORDERING_COL_PREFIX + i) }): _*)
       // Lexicographic over the ordering fields.
       val notBehind = comparedFields.zipWithIndex.foldRight(lit(true)) { case ((field, i), rest) =>
@@ -1419,8 +1440,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       log.info(s"Tagging incoming records against ${latestBaseFiles.size} latest base files"
         + s" (${if (globalIndex) "global" else "partition-local"} key matching)")
-      val existing = if (withPositions && !HoodieSparkUtils.gteqSpark3_5) {
-        keyLocationsOfBaseFiles(spark, table, writeConfig, latestBaseFiles)
+      // A table that does not populate the record key meta field has the key generator derive the keys of its base
+      // files, which the simple index reads the way it reads them.
+      val keyGenerator = HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig)
+      val existing = if ((withPositions && !HoodieSparkUtils.gteqSpark3_5) || keyGenerator.isPresent) {
+        keyLocationsOfBaseFiles(spark, table, writeConfig, latestBaseFiles, keyGenerator)
       } else {
         keyLocationsFromFileSource(spark, table, latestBaseFiles, withPositions, storedColumns)
       }
@@ -1493,13 +1517,15 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /**
    * The keys of base files and where they are, with the position of each row in its file, read
-   * the way the simple index reads them. Before Spark 3.5 the file source has no row index to
-   * take the positions from.
+   * the way the simple index reads them: by the meta column, or by `keyGenerator` where the
+   * files do not hold it. Before Spark 3.5 the file source has no row index to take the
+   * positions from.
    */
   private def keyLocationsOfBaseFiles(spark: org.apache.spark.sql.SparkSession,
                                       table: HoodieTable[_, _, _, _],
                                       writeConfig: HoodieWriteConfig,
-                                      baseFiles: Seq[(String, HoodieBaseFile)]): Dataset[Row] = {
+                                      baseFiles: Seq[(String, HoodieBaseFile)],
+                                      keyGenerator: HOption[BaseKeyGenerator]): Dataset[Row] = {
     val serTable = table.asInstanceOf[HoodieTable[AnyRef, AnyRef, AnyRef, AnyRef]]
     val parallelism = if (writeConfig.getSimpleIndexParallelism > 0) {
       math.min(baseFiles.size, writeConfig.getSimpleIndexParallelism)
@@ -1508,7 +1534,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     val locationRows = spark.sparkContext.parallelize(baseFiles, parallelism).flatMap { case (partition, baseFile) =>
       val locations = new HoodieKeyLocationFetchHandle[AnyRef, AnyRef, AnyRef, AnyRef](
-        writeConfig, serTable, HoodiePair.of(partition, baseFile), HOption.empty[BaseKeyGenerator]()).locations()
+        writeConfig, serTable, HoodiePair.of(partition, baseFile), keyGenerator).locations()
       new Iterator[Row] {
         override def hasNext: Boolean = {
           val more = locations.hasNext

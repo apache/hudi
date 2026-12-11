@@ -2739,6 +2739,48 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testTablesThatDoNotPopulateEveryMetaFieldOnBothPaths(): Unit = {
+    val noMetaFields = Map("hoodie.populate.meta.fields" -> "false")
+    val commitTimeOrdering = Map("hoodie.write.record.merge.mode" -> "COMMIT_TIME_ORDERING")
+    // (arm, table type, options)
+    val arms: Seq[(String, String, Map[String, String])] = Seq(
+      ("none_simple", "COPY_ON_WRITE", noMetaFields),
+      ("none_global_simple", "COPY_ON_WRITE", noMetaFields ++ commitTimeOrdering + ("hoodie.index.type" -> "GLOBAL_SIMPLE")),
+      ("none_global_simple_event_time", "COPY_ON_WRITE", noMetaFields + ("hoodie.index.type" -> "GLOBAL_SIMPLE")),
+      ("none_mor_simple", "MERGE_ON_READ", noMetaFields),
+      ("none_mor_global_simple", "MERGE_ON_READ", noMetaFields ++ commitTimeOrdering + ("hoodie.index.type" -> "GLOBAL_SIMPLE")),
+      ("commit_time_only", "COPY_ON_WRITE", Map("hoodie.meta.fields.mode" -> "COMMIT_TIME_ONLY")),
+      ("file_name_only_global_simple", "COPY_ON_WRITE",
+        Map("hoodie.meta.fields.mode" -> "FILE_NAME_ONLY", "hoodie.index.type" -> "GLOBAL_SIMPLE") ++ commitTimeOrdering))
+    // New files; an update with an insert padding its file group and an insert into a new
+    // partition; a key that comes with another partition, and one that comes with another
+    // partition and an older ordering value; a delete; an insert.
+    val writes = Seq(
+      "insert" -> Seq(("m1", "p1", 1L, "a1"), ("m2", "p1", 1L, "a2"), ("m3", "p2", 1L, "a3")),
+      "upsert" -> Seq(("m1", "p1", 2L, "b1"), ("m4", "p1", 2L, "b4"), ("m5", "p3", 2L, "b5")),
+      "upsert" -> Seq(("m2", "p2", 3L, "c2")),
+      "upsert" -> Seq(("m4", "p3", 0L, "c4")),
+      "delete" -> Seq(("m3", "p2", 4L, "a3")),
+      "insert" -> Seq(("m6", "p1", 5L, "d6")))
+    arms.foreach { case (arm, tableType, armOpts) =>
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_meta_fields_${arm}_$enabled").toString
+        val opts = armOpts ++ Map(DataSourceWriteOptions.TABLE_TYPE.key -> tableType, "hoodie.compact.inline" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writes.foreach { case (operation, rows) => writeHudi(rows, operation, path, opts) }
+        // The rows, and which of the meta columns a read gives are populated.
+        val table = spark.read.format("hudi").load(path)
+        val metaColumns = table.columns.filter(_.startsWith("_hoodie")).toSeq
+        (metaColumns, table.select(("key" +: "partition" +: "ts" +: "value" +: metaColumns).map(functions.col): _*).collect()
+          .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3), (4 until r.length).map(r.isNullAt)))
+          .sortBy(_._1).toSeq)
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$arm: rows and their meta columns")
+      Assertions.assertTrue(byPath.head._1.size < 5 || byPath.head._2.exists(_._5.contains(true)), s"$arm: every meta column is populated")
+    }
+  }
+
+  @Test
   def testFailedWriteIsRolledBackOnBothPaths(): Unit = {
     // (table type, failed writes clean policy)
     val arms = Seq(("COPY_ON_WRITE", "EAGER"), ("MERGE_ON_READ", "EAGER"), ("COPY_ON_WRITE", "LAZY"))
