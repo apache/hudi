@@ -2245,6 +2245,171 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  /**
+   * The write stats of one partition of a commit, as both paths have to write them: the totals of
+   * the record counts and event times, and the set of the kinds of files written, with the files
+   * and commits they name replaced by what identifies them across two tables. How inserts split
+   * between a small file group they pad and new file groups is not compared: the DataFrame path
+   * assigns them by a hash of the record key. Base file names, file ids, instant times, byte sizes
+   * and run times differ between the tables; each path's own sizes are checked against storage.
+   */
+  private def comparableStats(stats: Seq[HoodieWriteStat], instants: Seq[String], columnRanges: String => Option[String]): String = {
+    val totals = Seq(stats.map(_.getNumWrites).sum, stats.map(_.getNumInserts).sum, stats.map(_.getNumUpdateWrites).sum,
+      stats.map(_.getNumDeletes).sum, stats.map(_.getTotalWriteErrors).sum, stats.map(_.getTotalLogRecords).sum,
+      stats.flatMap(stat => Option(stat.getMinEventTime)).map(_.longValue).reduceOption(_ min _),
+      stats.flatMap(stat => Option(stat.getMaxEventTime)).map(_.longValue).reduceOption(_ max _))
+    val kinds = stats.map { stat =>
+      val delta = stat match {
+        case d: HoodieDeltaWriteStat => Some(d)
+        case _ => None
+      }
+      // A log file only takes the updates of its file group, so its column ranges are comparable.
+      Seq(isLogFile(stat.getPath), stat.getPrevCommit == HoodieWriteStat.NULL_COMMIT, instants.indexOf(stat.getPrevCommit),
+        Option(stat.getPrevBaseFile).isDefined, delta.map(_.getLogVersion), delta.map(_.getLogOffset > 0),
+        delta.map(d => Option(d.getBaseFile).exists(_.nonEmpty)), delta.map(_.getLogFiles.size), stat.getTotalLogBlocks,
+        Option(stat.getCdcStats).exists(!_.isEmpty), if (delta.isDefined) columnRanges(fileName(stat.getPath)) else None)
+        .mkString("|")
+    }.distinct.sorted
+    (totals ++ kinds).mkString(" ")
+  }
+
+  /** The column ranges a write status carries for the column stats index, by column. */
+  private def columnRangesOf(stat: HoodieWriteStat): Option[String] = {
+    val ranges = stat.getColumnStats
+    if (ranges.isPresent) {
+      Some(ranges.get.asScala.toSeq.sortBy(_._1).map { case (column, range) =>
+        s"$column:${range.getMinValue}:${range.getMaxValue}:${range.getNullCount}:${range.getValueCount}"
+      }.mkString(","))
+    } else {
+      None
+    }
+  }
+
+  /** Checks a write stat against the file it names on storage. */
+  private def assertStatMatchesStorage(path: String, stat: HoodieWriteStat, what: String): Unit = {
+    val file = new java.io.File(path, stat.getPath)
+    Assertions.assertTrue(file.exists(), s"$what: ${stat.getPath} is not on storage")
+    Assertions.assertTrue(stat.getPath.startsWith(stat.getPartitionPath + "/"), s"$what: ${stat.getPath}")
+    Assertions.assertEquals(FSUtils.getFileIdFromFileName(file.getName), stat.getFileId, s"$what: file id of ${stat.getPath}")
+    Assertions.assertNotNull(stat.getRuntimeStats, s"$what: runtime stats of ${stat.getPath}")
+    if (isLogFile(stat.getPath)) {
+      Assertions.assertTrue(stat.getFileSizeInBytes > 0 && stat.getFileSizeInBytes <= file.length(),
+        s"$what: size ${stat.getFileSizeInBytes} of ${stat.getPath}, ${file.length()} bytes on storage")
+    } else {
+      Assertions.assertEquals(file.length(), stat.getFileSizeInBytes, s"$what: size of ${stat.getPath}")
+      Assertions.assertEquals(stat.getFileSizeInBytes, stat.getTotalWriteBytes, s"$what: written bytes of ${stat.getPath}")
+    }
+  }
+
+  /**
+   * Checks what readers and indexes rely on in a base file a commit wrote: the meta columns, the
+   * min and max record keys and bloom filter of the footer, the partition metadata file, and the
+   * compression codec.
+   */
+  private def assertBaseFileContents(path: String, stat: HoodieWriteStat, instant: String, codec: Option[String], what: String): Unit = {
+    val fullPath = new StoragePath(path, stat.getPath)
+    val rows = spark.read.parquet(fullPath.toString)
+      .select("_hoodie_commit_time", "_hoodie_commit_seqno", "_hoodie_record_key", "_hoodie_partition_path", "_hoodie_file_name")
+      .collect()
+    rows.foreach { row =>
+      if (stat.getPrevCommit == HoodieWriteStat.NULL_COMMIT) {
+        Assertions.assertEquals(instant, row.getString(0), s"$what: commit time in ${stat.getPath}")
+      }
+      Assertions.assertTrue(row.getString(1).startsWith(row.getString(0) + "_"), s"$what: sequence number ${row.getString(1)}")
+      Assertions.assertEquals(stat.getPartitionPath, row.getString(3), s"$what: partition path in ${stat.getPath}")
+      Assertions.assertEquals(fullPath.getName, row.getString(4), s"$what: file name in ${stat.getPath}")
+    }
+    val keys = rows.map(_.getString(2))
+    val storage = metaClientOf(path).getStorage
+    val formatUtils = HoodieIOFactory.getIOFactory(storage).getFileFormatUtils(HoodieFileFormat.PARQUET)
+    if (keys.nonEmpty) {
+      Assertions.assertEquals(Seq(keys.min, keys.max), formatUtils.readMinMaxRecordKeys(storage, fullPath).toSeq,
+        s"$what: min and max record keys of ${stat.getPath}")
+    }
+    val bloomFilter = formatUtils.readBloomFilterFromMetadata(storage, fullPath)
+    keys.foreach(key => Assertions.assertTrue(bloomFilter.mightContain(key), s"$what: bloom filter of ${stat.getPath} misses $key"))
+    Assertions.assertTrue(HoodiePartitionMetadata.hasPartitionMetadata(storage, new StoragePath(path, stat.getPartitionPath)),
+      s"$what: partition metadata of ${stat.getPartitionPath}")
+    codec.foreach { expected =>
+      val reader = org.apache.parquet.hadoop.ParquetFileReader.open(org.apache.parquet.hadoop.util.HadoopInputFile.fromPath(
+        new org.apache.hadoop.fs.Path(fullPath.toUri), spark.sparkContext.hadoopConfiguration))
+      try {
+        reader.getFooter.getBlocks.asScala.flatMap(_.getColumns.asScala).foreach { column =>
+          Assertions.assertEquals(expected, column.getCodec.name, s"$what: codec of ${column.getPath} in ${stat.getPath}")
+        }
+      } finally {
+        reader.close()
+      }
+    }
+  }
+
+  @Test
+  def testWriteStatsOfEachWriteOnBothPaths(): Unit = {
+    // (arm, table type, options)
+    val arms: Seq[(String, String, Map[String, String])] = Seq(
+      ("cow", "COPY_ON_WRITE", Map("hoodie.embed.timeline.server" -> "true", "hoodie.table.cdc.enabled" -> "true",
+        "hoodie.parquet.compression.codec" -> "gzip")),
+      ("cow_v6", "COPY_ON_WRITE", Map("hoodie.write.table.version" -> "6")),
+      ("cow_event_time", "COPY_ON_WRITE", Map("hoodie.write.track.event.time.watermark" -> "true",
+        "hoodie.payload.event.time.field" -> "ts")),
+      ("mor", "MERGE_ON_READ", Map("hoodie.embed.timeline.server" -> "true")),
+      ("mor_v6", "MERGE_ON_READ", Map("hoodie.write.table.version" -> "6")))
+    // New files in two partitions; an update with an insert padding its file group and an insert
+    // into a new partition; an update alone; a delete; an overwrite of one partition.
+    val writes = Seq(
+      "insert" -> Seq(("w1", "p1", 1L, "a1"), ("w2", "p1", 1L, "a2"), ("w3", "p2", 1L, "a3"), ("w4", "p2", 1L, "a4")),
+      "upsert" -> Seq(("w1", "p1", 2L, "b1"), ("w5", "p1", 2L, "b5"), ("w6", "p3", 2L, "b6")),
+      "upsert" -> Seq(("w3", "p2", 3L, "c3")),
+      "delete" -> Seq(("w2", "p1", 4L, "a2")),
+      "insert_overwrite" -> Seq(("w7", "p2", 5L, "d7")))
+    arms.foreach { case (arm, tableType, armOpts) =>
+      val opts = inspectWrites ++ armOpts ++ Map(
+        DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+        "hoodie.compact.inline" -> "false",
+        "_commit_note" -> arm)
+      val codec = armOpts.get("hoodie.parquet.compression.codec").map(_.toUpperCase)
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_write_stats_${arm}_$enabled").toString
+        val columnRanges = scala.collection.mutable.Map[String, Option[String]]()
+        val fileGroupsBefore = writes.map { case (operation, rows) =>
+          val before = if (new java.io.File(path).exists()) latestFileByFileGroup(path) else Map.empty[String, (String, String)]
+          writeHudi(rows, operation, path, opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+          lastInspection(path).stats.foreach(stat => columnRanges(fileName(stat.getPath)) = columnRangesOf(stat))
+          before
+        }
+        val commits = commitsOf(path)
+        Assertions.assertEquals(writes.size, commits.size, s"$arm: commits")
+        val instants = commits.map(_._1.requestedTime)
+        commits.zip(fileGroupsBefore).map { case ((instant, metadata), before) =>
+          val what = s"$arm ${metadata.getOperationType}, dataframe path $enabled"
+          val stats = metadata.getWriteStats.asScala.toSeq
+          stats.foreach { stat =>
+            assertStatMatchesStorage(path, stat, what)
+            if (!isLogFile(stat.getPath)) {
+              assertBaseFileContents(path, stat, instant.requestedTime, codec, what)
+            }
+          }
+          // An overwrite replaces the file groups of the partitions it writes to.
+          val replaced = metadata match {
+            case replace: HoodieReplaceCommitMetadata => replace.getPartitionToReplaceFileIds.asScala.toSeq.map { case (partition, ids) =>
+              Assertions.assertEquals(before.filter(_._2._1 == partition).keySet, ids.asScala.toSet, s"$what: replaced file groups of $partition")
+              partition
+            }.sorted
+            case _ => Seq.empty
+          }
+          (instant.getAction, metadata.getOperationType, metadata.getMetadata(HoodieCommitMetadata.SCHEMA_KEY),
+            metadata.getMetadata("_commit_note"), replaced,
+            stats.groupBy(_.getPartitionPath).toSeq.sortBy(_._1).map { case (partition, partitionStats) =>
+              partition -> comparableStats(partitionStats, instants, file => columnRanges.getOrElse(file, None))
+            })
+        }
+      }
+      byPath.head.zip(byPath(1)).foreach { case (dataFramePath, recordPath) =>
+        Assertions.assertEquals(recordPath, dataFramePath, s"$arm: commit metadata and write stats of ${recordPath._2}")
+      }
+    }
+  }
+
   /** Options under which the write tasks of both paths write rows with [[FailingRowWriteSupport]]. */
   private def failingWriteOptions(key: String, everyAttempt: Boolean, ignoreFailed: Boolean = false): Map[String, String] = Map(
     "hoodie.parquet.spark.row.write.support.class" -> classOf[FailingRowWriteSupport].getName,
