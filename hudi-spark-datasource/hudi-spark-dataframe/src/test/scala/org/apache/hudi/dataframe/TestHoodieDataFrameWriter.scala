@@ -1484,6 +1484,23 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testGlobalIndexMovesAKeyToAnotherPartitionUnderTheWriteMergeHandleWithAvroRecords(): Unit = {
+    // The column stats index of a table of version 6 keeps the write to Avro records, and the record of the key is
+    // deleted from the file group of the partition it leaves all the same.
+    val name = "test_table_global_move_write_merge_handle_avro"
+    val avroRecordTasks = HoodieDataFrameWriter.avroRecordTaskCount(tempDir.resolve(s"${name}_true").toString)
+    val rows = writeOnBothPaths(name,
+      TABLE_VERSION_SIX ++ Map("hoodie.index.type" -> "GLOBAL_SIMPLE",
+        "hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle"),
+      Seq(
+        "insert" -> Seq(("g1", "pA", 5L, "a1"), ("g2", "pA", 5L, "a2")),
+        "upsert" -> Seq(("g1", "pB", 6L, "moved"))))
+    Assertions.assertEquals(Seq(("g1", "pB", 6L, "moved"), ("g2", "pA", 5L, "a2")), rows)
+    Assertions.assertTrue(HoodieDataFrameWriter.avroRecordTaskCount(tempDir.resolve(s"${name}_true").toString) > avroRecordTasks,
+      "the write tasks built no Avro record")
+  }
+
+  @Test
   def testDeleteOperation(): Unit = {
     Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
       val rows = writeOnBothPaths(s"test_table_delete_$tableType",

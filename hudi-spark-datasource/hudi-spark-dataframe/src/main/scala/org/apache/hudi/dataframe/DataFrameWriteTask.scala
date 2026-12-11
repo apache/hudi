@@ -21,7 +21,7 @@ import org.apache.hudi.{AvroConversionUtils, HoodieCreateRecordUtils}
 import org.apache.hudi.client.WriteStatus
 import org.apache.hudi.common.avro.HoodieAvroUtils
 import org.apache.hudi.common.engine.{ReaderContextFactory, TaskContextSupplier}
-import org.apache.hudi.common.model.{HoodieEmptyRecord, HoodieFileGroupId, HoodieKey, HoodieOperation, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieSparkRecord, WriteOperationType}
+import org.apache.hudi.common.model.{EmptyHoodieRecordPayload, HoodieAvroRecord, HoodieEmptyRecord, HoodieFileGroupId, HoodieKey, HoodieOperation, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieSparkRecord, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaCache}
 import org.apache.hudi.common.table.HoodieTableConfig
@@ -282,18 +282,23 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     val sameSchema = sourceSchema == targetSchema
     val targetAvroSchema = targetSchema.toAvroSchema
     (row, key, isDeleteOperation) => {
-      val converted = toAvro(dataProjection(row))
-      val avroRecord = if (sameSchema) converted else HoodieAvroUtils.rewriteRecordDeep(converted, targetAvroSchema)
-      // Whether the record deletes is left for the handle to find out from the record and its
-      // payload, which may depend on how the handle writes it; only a row that deletes by
-      // operation says so up front.
-      val isDelete: java.lang.Boolean = if (isDeleteOperation) java.lang.Boolean.TRUE else null
-      val record = if (spec.attachOrderingValue) {
-        val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, avroRecord,
-          key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue)
-        HoodieRecordUtils.createHoodieRecord(avroRecord, orderingValue, key, spec.payloadClass, isDelete)
+      val record = if (isDeleteOperation) {
+        // A row that deletes by operation deletes the way the record path deletes a key, with an empty payload,
+        // which the merging of every payload takes as a delete. The delete is also the operation of the record,
+        // which a copy of the record keeps.
+        new HoodieAvroRecord(key, new EmptyHoodieRecordPayload(), HoodieOperation.DELETE)
       } else {
-        HoodieRecordUtils.createHoodieRecord(avroRecord, key, spec.payloadClass, isDelete)
+        val converted = toAvro(dataProjection(row))
+        val avroRecord = if (sameSchema) converted else HoodieAvroUtils.rewriteRecordDeep(converted, targetAvroSchema)
+        // Whether the record deletes is left for the handle to find out from the record and its
+        // payload, which may depend on how the handle writes it.
+        if (spec.attachOrderingValue) {
+          val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, avroRecord,
+            key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue)
+          HoodieRecordUtils.createHoodieRecord(avroRecord, orderingValue, key, spec.payloadClass, null)
+        } else {
+          HoodieRecordUtils.createHoodieRecord(avroRecord, key, spec.payloadClass, null)
+        }
       }
       record.asInstanceOf[HoodieRecord[_]]
     }
