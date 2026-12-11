@@ -315,7 +315,8 @@ class TestHoodieDataFrameWriter {
   @Test
   def testRecordIndexTaggingIsALookupNodeOfThePlan(): Unit = {
     // The keys are looked up by a node of the tagged plan, over the plan of the keys, and the
-    // located keys are not rows handed back to the plan from outside of it.
+    // located keys are not rows handed back to the plan from outside of it. The node reads the
+    // entries of the index from their stored bytes.
     val indexes = Seq(
       "global" -> Map("hoodie.index.type" -> "RECORD_INDEX", "hoodie.metadata.record.index.enable" -> "true"),
       "partitioned" -> partitionedRecordIndex)
@@ -323,12 +324,15 @@ class TestHoodieDataFrameWriter {
       val path = tempDir.resolve(s"test_table_lookup_node_$name").toString
       writeHudi(Seq(("r1", "p1", 1L, "w1"), ("r2", "p1", 1L, "w2"), ("r3", "p2", 1L, "w3")), "insert", path, indexOpts)
       val commands = new java.util.concurrent.ConcurrentLinkedQueue[SparkListenerSQLExecutionStart]()
+      val stages = new java.util.concurrent.ConcurrentLinkedQueue[SparkListenerStageCompleted]()
       val listener = new SparkListener {
         override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
           case start: SparkListenerSQLExecutionStart if start.sparkPlanInfo.nodeName == "Execute HoodieDataFrameWriteCommand" =>
             commands.add(start)
           case _ =>
         }
+
+        override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit = stages.add(stageCompleted)
       }
       spark.sparkContext.addSparkListener(listener)
       try {
@@ -342,6 +346,12 @@ class TestHoodieDataFrameWriter {
       val nodes = nodeNames(commands.peek().sparkPlanInfo)
       Assertions.assertEquals(1, nodes.count(_ == "RecordIndexLookup"), s"nodes of the tagged plan, $name index: $nodes")
       Assertions.assertFalse(nodes.exists(_.contains("ExistingRDD")), s"nodes of the tagged plan, $name index: $nodes")
+      // One of the two keys of the upsert is in the index, and a lookup through the records of the
+      // index decodes no entry. The metric is taken by its name from the stages of the write: the
+      // node that runs is a copy of the node of the plan the command starts with.
+      val decoded = stages.asScala.flatMap(_.stageInfo.accumulables.values)
+        .filter(_.name.contains("number of index entries decoded")).flatMap(_.value).map(_.asInstanceOf[Long])
+      Assertions.assertEquals(Seq(1L), decoded.toSeq, s"index entries decoded, $name index")
       Assertions.assertEquals(Map(
         "r1" -> (1L, "w1", "r1"), "r2" -> (5L, "w2-updated", "r2"), "r3" -> (1L, "w3", "r3"), "r4" -> (2L, "w4", "r4")),
         readAsMap(path), s"$name index")
