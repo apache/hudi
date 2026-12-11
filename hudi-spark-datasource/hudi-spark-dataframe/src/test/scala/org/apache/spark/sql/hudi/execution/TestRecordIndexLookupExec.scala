@@ -179,18 +179,7 @@ class TestRecordIndexLookupExec {
   def testLookupOverStoredBytesReturnsTheRowsOfTheLookupOverRecords(): Unit = {
     Seq(false, true).foreach { partitioned =>
       val path = tempDir.resolve(s"lookup_rows_$partitioned").toString
-      val indexOptions = if (partitioned) {
-        Map("hoodie.index.type" -> "RECORD_LEVEL_INDEX",
-          "hoodie.metadata.global.record.level.index.enable" -> "false",
-          "hoodie.metadata.record.level.index.enable" -> "true",
-          "hoodie.metadata.record.level.index.min.filegroup.count" -> "3",
-          "hoodie.metadata.record.level.index.max.filegroup.count" -> "3")
-      } else {
-        Map("hoodie.index.type" -> "RECORD_INDEX",
-          "hoodie.metadata.record.index.enable" -> "true",
-          "hoodie.metadata.record.index.min.filegroup.count" -> "3",
-          "hoodie.metadata.record.index.max.filegroup.count" -> "3")
-      }
+      val indexOptions = recordIndex(partitioned, numFileGroups = 3)
       val keys = (1 to 40).map(i => (s"p${i % 3}", if (i % 5 == 0) s"\u30ad\u30fc$i\ud83d\ude00" else s"key-$i"))
       write(path, indexOptions, "upsert", keys)
       write(path, indexOptions, "upsert", keys.take(10) ++ Seq(("p1", "late-1"), ("p2", "late-\u00e9")))
@@ -224,6 +213,31 @@ class TestRecordIndexLookupExec {
         Assertions.assertEquals(0L, lookupNode(overRecords).metrics("numDecodedEntries").value)
       } finally {
         metadata.close()
+      }
+    }
+  }
+
+  @Test
+  def testShardIsNotReadFromAnIndexOfAnotherNumberOfFileGroups(): Unit = {
+    Seq(false, true).foreach { partitioned =>
+      // The tables whose index the keys are routed by and a task reads, which are the same table in a write
+      val routedPath = tempDir.resolve(s"routed_$partitioned").toString
+      val readPath = tempDir.resolve(s"read_$partitioned").toString
+      write(routedPath, recordIndex(partitioned, numFileGroups = 2), "upsert", Seq(("p1", "key-1"), ("p2", "key-2")))
+      write(readPath, recordIndex(partitioned, numFileGroups = 1), "upsert", Seq(("p1", "key-1"), ("p2", "key-2")))
+      val routed = tableMetadata(routedPath, Map.empty)
+      val read = tableMetadata(readPath, Map.empty)
+      try {
+        val shards = RecordIndexShards.of(routed, partitioned, HOption.empty())
+        Assertions.assertEquals(if (partitioned) 4 else 2, shards.numShards)
+        (0 until shards.numShards).foreach(shard => Assertions.assertNotNull(shards.fileSlice(routed, shard)))
+        val failure = Assertions.assertThrows(classOf[IllegalStateException], () => shards.fileSlice(read, 1))
+        val fileGroups = if (partitioned) "has 1 file groups for the partition p1, and the keys of shard 1 were routed among 2" else "has 1 file groups, and the keys of shard 1 were routed among 2"
+        Assertions.assertTrue(failure.getMessage.contains(fileGroups), failure.getMessage)
+        Assertions.assertTrue(failure.getMessage.contains(s"read_$partitioned"), failure.getMessage)
+      } finally {
+        routed.close()
+        read.close()
       }
     }
   }
@@ -278,6 +292,20 @@ class TestRecordIndexLookupExec {
     Assertions.assertEquals(1L, decodedEntriesOfCachedFile)
     Assertions.assertTrue(bytesReadOfCachedFile >= baseFileSize,
       s"read $bytesReadOfCachedFile bytes of a base file of $baseFileSize bytes that is read into memory")
+  }
+
+  /** The write options of a record index of the given number of file groups, in all or per data partition. */
+  private def recordIndex(partitioned: Boolean, numFileGroups: Int): Map[String, String] = if (partitioned) {
+    Map("hoodie.index.type" -> "RECORD_LEVEL_INDEX",
+      "hoodie.metadata.global.record.level.index.enable" -> "false",
+      "hoodie.metadata.record.level.index.enable" -> "true",
+      "hoodie.metadata.record.level.index.min.filegroup.count" -> numFileGroups.toString,
+      "hoodie.metadata.record.level.index.max.filegroup.count" -> numFileGroups.toString)
+  } else {
+    Map("hoodie.index.type" -> "RECORD_INDEX",
+      "hoodie.metadata.record.index.enable" -> "true",
+      "hoodie.metadata.record.index.min.filegroup.count" -> numFileGroups.toString,
+      "hoodie.metadata.record.index.max.filegroup.count" -> numFileGroups.toString)
   }
 
   private def write(path: String, indexOptions: Map[String, String], operation: String, rows: Seq[(String, String)]): Unit = {

@@ -22,7 +22,7 @@ import org.apache.hudi.common.data.HoodieListData
 import org.apache.hudi.common.metrics.Registry
 import org.apache.hudi.common.model.{FileSlice, HoodieRecordGlobalLocation, HoodieRecordLocation}
 import org.apache.hudi.common.schema.HoodieSchema
-import org.apache.hudi.common.util.{HoodieDataUtils, HoodieTimer, Option => HOption}
+import org.apache.hudi.common.util.{HoodieDataUtils, HoodieTimer, Option => HOption, ValidationUtils}
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.index.PartitionedRecordIndexFileGroupLookupFunction
 import org.apache.hudi.io.util.IOUtils
@@ -115,13 +115,26 @@ class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
     }
   }
 
-  /** The file slice of a shard, which the record reader of the metadata table reads for the keys of the shard. */
-  private def fileSlice(metadata: HoodieBackedTableMetadata, shard: Int): FileSlice = shardPartitions match {
+  /**
+   * The file slice of a shard, which the record reader of the metadata table reads for the keys
+   * of the shard. The metadata table has to have the file groups the keys were routed among.
+   */
+  private[execution] def fileSlice(metadata: HoodieBackedTableMetadata, shard: Int): FileSlice = shardPartitions match {
     case Some(partitions) =>
       val partition = partitions(shard)
-      metadata.getBucketizedFileGroupsForPartitionedRLI(MetadataPartitionType.RECORD_INDEX).get(partition)
-        .get(shard - router.shardsOf(partition)._1)
-    case None => metadata.getFilegroupsForPartition(MetadataPartitionType.RECORD_INDEX).get(shard)
+      val (first, count) = router.shardsOf(partition)
+      val slices = metadata.getBucketizedFileGroupsForPartitionedRLI(MetadataPartitionType.RECORD_INDEX).get(partition)
+      val numFileGroups = if (slices == null) 0 else slices.size()
+      ValidationUtils.checkState(numFileGroups == count,
+        s"The record index of ${metadata.getMetadataMetaClient.getBasePath} has $numFileGroups file groups for the partition $partition, "
+          + s"and the keys of shard $shard were routed among $count")
+      slices.get(shard - first)
+    case None =>
+      val slices = metadata.getFilegroupsForPartition(MetadataPartitionType.RECORD_INDEX)
+      ValidationUtils.checkState(slices.size() == numShards,
+        s"The record index of ${metadata.getMetadataMetaClient.getBasePath} has ${slices.size()} file groups, "
+          + s"and the keys of shard $shard were routed among $numShards")
+      slices.get(shard)
   }
 
   /** Locates the keys through the records of the index the table metadata reads. */
