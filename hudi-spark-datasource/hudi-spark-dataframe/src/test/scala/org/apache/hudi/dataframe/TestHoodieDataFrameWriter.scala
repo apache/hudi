@@ -2410,6 +2410,74 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  /** The record index entries of the table: the partition and file group of each record key. */
+  private def recordIndexEntries(path: String): Map[String, (String, String)] = {
+    spark.read.format("hudi").load(path + "/.hoodie/metadata").where("recordIndexMetadata is not null")
+      .select("key", "recordIndexMetadata").collect().map { row =>
+        val info = row.getStruct(1)
+        def long(field: String): Long = Option(info.getAs[java.lang.Long](field)).map(_.longValue).getOrElse(0L)
+        def int(field: String): Int = Option(info.getAs[java.lang.Integer](field)).map(_.intValue).getOrElse(0)
+        val location = HoodieTableMetadataUtil.getLocationFromRecordIndexInfo(info.getAs[String]("partitionName"),
+          int("fileIdEncoding"), long("fileIdHighBits"), long("fileIdLowBits"), int("fileIndex"),
+          info.getAs[String]("fileId"), info.getAs[java.lang.Long]("instantTime"))
+        row.getString(0) -> (location.getPartitionPath, location.getFileId)
+      }.toMap
+  }
+
+  @Test
+  def testRecordAndSecondaryIndexEntriesOnBothPaths(): Unit = {
+    // Inserts, an update that defines the secondary index, an insert, an update of the indexed
+    // column, a delete, an update that moves a key to another partition, and an update alone.
+    val writes = Seq(
+      "insert" -> Seq(("i1", "p1", 1L, "a1"), ("i2", "p1", 1L, "a2"), ("i3", "p2", 1L, "a3"), ("i4", "p2", 1L, "a4")),
+      "upsert" -> Seq(("i4", "p2", 2L, "a4")),
+      "insert" -> Seq(("i5", "p1", 2L, "a5")),
+      "upsert" -> Seq(("i1", "p1", 3L, "b1")),
+      "delete" -> Seq(("i2", "p1", 4L, "a2")),
+      "upsert" -> Seq(("i3", "p1", 5L, "c3")),
+      "upsert" -> Seq(("i4", "p2", 6L, "d4")))
+    for (tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ"); streaming <- Seq("true", "false")) {
+      val arm = s"$tableType streaming=$streaming"
+      val opts = Map(
+        DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+        "hoodie.index.type" -> "RECORD_INDEX",
+        "hoodie.metadata.record.index.enable" -> "true",
+        "hoodie.record.index.update.partition.path" -> "true",
+        "hoodie.metadata.index.secondary.column" -> "value",
+        "hoodie.metadata.streaming.write.enabled" -> streaming,
+        "hoodie.embed.timeline.server" -> "true",
+        "hoodie.compact.inline" -> "false")
+      // (rows by partition, whether the record index locates every row where it is, secondary index entries,
+      // the entries the rows call for) after each write
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_index_entries_${tableType}_${streaming}_$enabled").toString
+        writes.zipWithIndex.map { case ((operation, rows), i) =>
+          // The secondary index is defined by the second write, which builds it from the files of the
+          // first. The entries of the rows of that write itself are left out on both paths, so it
+          // changes no indexed value.
+          val writeOpts = if (i == 0) opts - "hoodie.metadata.index.secondary.column" else opts
+          writeHudi(rows, operation, path, writeOpts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+          val table = spark.read.format("hudi").load(path)
+            .select("_hoodie_record_key", "_hoodie_partition_path", "_hoodie_file_name", "value").collect()
+          val located = table.map(r => r.getString(0) -> (r.getString(1), FSUtils.getFileIdFromFileName(r.getString(2)))).toMap
+          val secondaryKeys = spark.read.format("hudi").load(path + "/.hoodie/metadata")
+            .where("SecondaryIndexMetadata is not null and not SecondaryIndexMetadata.isDeleted")
+            .select("key").collect().map(_.getString(0)).toSet
+          (located.map { case (key, (partition, _)) => key -> partition }, located == recordIndexEntries(path),
+            secondaryKeys, table.map(r => r.getString(3) + "$" + r.getString(0)).toSet)
+        }
+      }
+      writes.indices.foreach { i =>
+        val what = s"$arm, ${writes(i)._1} of ${writes(i)._2.map(_._1).mkString(",")}"
+        Assertions.assertEquals(byPath(1)(i), byPath.head(i), s"$what: rows and index entries, DataFrame path vs record path")
+        Assertions.assertTrue(byPath.head(i)._2, s"$what: the record index locates every row where it is")
+        if (i > 0) {
+          Assertions.assertEquals(byPath.head(i)._4, byPath.head(i)._3, s"$what: secondary index entries")
+        }
+      }
+    }
+  }
+
   /** Options under which the write tasks of both paths write rows with [[FailingRowWriteSupport]]. */
   private def failingWriteOptions(key: String, everyAttempt: Boolean, ignoreFailed: Boolean = false): Map[String, String] = Map(
     "hoodie.parquet.spark.row.write.support.class" -> classOf[FailingRowWriteSupport].getName,
