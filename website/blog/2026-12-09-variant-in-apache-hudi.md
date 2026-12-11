@@ -2,7 +2,7 @@
 title: "Variant in Apache Hudi: semi-structured data on a mutable lakehouse"
 excerpt: "Hudi now reads and writes the open Variant type, shreds hot fields into typed Parquet columns automatically on Spark 4.1, and keeps them shredded through upserts, compaction and clustering."
 description: "Hudi now reads and writes the open Variant type, shreds hot fields into typed Parquet columns automatically on Spark 4.1, and keeps them shredded through upserts, compaction and clustering."
-author: voonhous
+author: voonhous and Naga Surya Prathik Vunnava
 category: deep-dive
 image: /assets/images/blog/2026-12-09-variant-in-apache-hudi/1-cover.png
 tags:
