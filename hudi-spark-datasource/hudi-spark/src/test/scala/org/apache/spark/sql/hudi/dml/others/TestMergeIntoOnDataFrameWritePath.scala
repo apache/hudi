@@ -20,12 +20,18 @@
 package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
+import org.apache.hudi.exception.HoodieNotSupportedException
+import org.apache.hudi.hadoop.fs.HadoopFSUtils
 
 import org.apache.spark.sql.execution.CommandResultExec
 import org.apache.spark.sql.hudi.command.HoodieCommandMetrics
 import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
+import org.apache.spark.sql.hudi.dml.others.TestMergeIntoOnDataFrameWritePath.{ClausesInPayload, ClausesInPlan, RddWritePath, WritePath}
+
+import scala.collection.JavaConverters._
 
 /**
  * MERGE INTO under a global record-level index, run on the DataFrame write path and on the RDD
@@ -230,7 +236,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      sourceRows: Seq[String],
                                      merges: Seq[(String, String) => String],
                                      orderingField: Boolean = false,
-                                     tableProperties: Seq[(String, String)] = Seq.empty): Seq[Seq[Any]] = {
+                                     tableProperties: Seq[(String, String)] = Seq.empty,
+                                     expectedPath: WritePath = ClausesInPlan): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> indexType,
@@ -259,15 +266,17 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           val payloadWrites = HoodieDataFrameWriter.payloadWriteCount(tablePath)
           val avroRecordTasks = HoodieDataFrameWriter.avroRecordTaskCount(tablePath)
           spark.sql(statement)
-          val onPath = if (dataFrameWritePath) 1 else 0
-          assertResult(writes + onPath, s"the statement did not take the expected write path: $statement")(
+          val path = if (dataFrameWritePath) expectedPath else RddWritePath
+          assertResult(writes + (if (path == RddWritePath) 0 else 1), s"the statement did not take the expected write path: $statement")(
             HoodieDataFrameWriter.writeCount(tablePath))
-          assertResult(clauseWrites + onPath, s"the clauses were not evaluated in the plan of the write: $statement")(
+          assertResult(clauseWrites + (if (path == ClausesInPlan) 1 else 0), s"the clauses were not evaluated as expected: $statement")(
             HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
-          assertResult(payloadWrites, s"the write merged through a payload class: $statement")(
+          assertResult(payloadWrites + (if (path == ClausesInPayload) 1 else 0), s"the write merged through a payload class: $statement")(
             HoodieDataFrameWriter.payloadWriteCount(tablePath))
-          assertResult(avroRecordTasks, s"a write task built Avro records: $statement")(
-            HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
+          if (path == ClausesInPlan) {
+            assertResult(avroRecordTasks, s"a write task built Avro records: $statement")(
+              HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
+          }
         }
         rows = spark.sql(s"select id, c1, c2, c3, ts, dt from $tableName order by id").collect().map(_.toSeq).toSeq
       }
@@ -464,6 +473,60 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  test("Test MergeInto whose source has a column named like one the write adds is not written on the DataFrame write path") {
+    val readsColumn: (String, String) => String = (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select id, c1, c2, c3, ts, dt, op as _hoodie_row_op from $sourceName) s
+         |on t.id = s.id
+         |when matched and s._hoodie_row_op like 'set%' then update set c1 = s._hoodie_row_op
+       """.stripMargin
+    val expected = Seq(
+      Seq(1L, "a1", "b1", "c1", 10L, "p1"),
+      Seq(2L, "set", "b2", "c2", 10L, "p1"),
+      Seq(3L, "set-first", "b3", "c3", 10L, "p1"),
+      Seq(4L, "a4", "b4", "c4", 10L, "p2"),
+      Seq(5L, "a5", "b5", "c5", 10L, "p2"),
+      Seq(6L, "a6", "b6", "c6", 10L, "p2"))
+    Seq(false, true).foreach { dataFrameWritePath =>
+      assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
+        "SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, Seq(readsColumn), expectedPath = RddWritePath))
+    }
+  }
+
+  test("Test MergeInto whose clauses read a source column the write drops from its rows does not take them in the plan") {
+    withTempDir { tmp =>
+      // Without falling back, the statement fails before it starts an instant, with the reason.
+      withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key -> "false") {
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (id int, c1 string, ts long) using hudi
+             | tblproperties (type = 'cow', primaryKey = 'id')
+             | location '$tablePath'
+       """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10)")
+        def instants: Seq[String] = HoodieTableMetaClient.builder()
+          .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).setBasePath(tablePath).build()
+          .getActiveTimeline.getInstants.asScala.map(_.toString).toSeq
+        val before = instants
+        val failure = intercept[HoodieNotSupportedException](spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 'b1' as c1, 11L as ts, 'I' as _hoodie_operation) s
+             |on t.id = s.id
+             |when matched then update set c1 = concat(s.c1, s._hoodie_operation)
+       """.stripMargin))
+        assert(failure.getMessage.contains("MERGE INTO clauses that read a column the rows of the write do not carry under a name of its own"),
+          failure.getMessage)
+        assertResult(before)(instants)
+        checkAnswer(s"select id, c1, ts from $tableName order by id")(Seq(1, "a1", 10L), Seq(2, "a2", 10L))
+      }
+    }
+  }
+
   test("Test MergeInto keeps the last source row of a key of a table without an ordering field in the plan of the write") {
     // Each key comes twice, and the second branch of the union is the later one of the source.
     val lastRowOfEachKey: (String, String) => String = (tableName, sourceName) =>
@@ -606,4 +669,16 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       }
     }
   }
+}
+
+object TestMergeIntoOnDataFrameWritePath {
+
+  /** The write path a MERGE INTO statement is written on. */
+  sealed trait WritePath
+
+  case object ClausesInPlan extends WritePath
+
+  case object ClausesInPayload extends WritePath
+
+  case object RddWritePath extends WritePath
 }

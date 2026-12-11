@@ -122,6 +122,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         && params.getOrElse(PROFILER, PROFILER_METADATA) == PROFILER_SHUFFLE_STATS,
         "custom merging that combines records with the shuffle-stats profiler"),
       (() => writeConfig.allowOperationMetadataField, "the operation meta field"),
+      (() => spec.inputSchema.fieldNames.exists(isInternalColumn), "input columns named like a column the write adds to its rows"),
       // Rejecting comes before any rollback of the clustering, so only allowing combines with one.
       (() => writeConfig.getClusteringUpdatesStrategyClass != classOf[SparkRejectUpdateStrategy[_]].getName
         && (writeConfig.isRollbackPendingClustering || !allowsUpdatesOfPendingClustering(writeConfig)),
@@ -166,6 +167,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val storedRow = AttributeSet(clauses.targetOutput)
     val readsSource = clauses.references.toSeq.filterNot(storedRow.contains)
     lazy val stored = storedColumns(clauses, writeConfig, tableConfig)
+    val resolver = SQLConf.get.resolver
+    lazy val keptInputColumns = spec.inputSchema.fieldNames.filterNot(name =>
+      HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.exists(resolver(_, name)))
     Seq(
       (() => spec.operation != WriteOperationType.UPSERT || spec.keysFromMetaColumns || spec.locationFromMetaColumns,
         "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
@@ -188,8 +192,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // hold a column under another name.
       (() => stored.nonEmpty && (tableConfig.getBootstrapBasePath.isPresent || writeConfig.getSchemaEvolutionEnable),
         "MERGE INTO clauses that read the stored row of a bootstrapped table or of a table with schema on read"),
-      // A clause reads a column of the input rows by its name.
-      (() => readsSource.exists(attr => !sourceColumns.get(attr.exprId).exists(name => spec.inputSchema.fieldNames.count(_ == name) == 1)),
+      // A clause reads a column of the input rows by its name, which the tagged rows keep apart from the meta columns.
+      (() => readsSource.exists(attr => !sourceColumns.get(attr.exprId).exists(name => keptInputColumns.count(resolver(_, name)) == 1)),
         "MERGE INTO clauses that read a column the rows of the write do not carry under a name of its own"),
       (() => writeConfig.getRecordMerger.getRecordType != HoodieRecordType.SPARK,
         "MERGE INTO clauses evaluated in the plan of a write of Avro records"),
@@ -1549,15 +1553,15 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val keyColumns = Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD)) ++
       (if (partitioned) Seq(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)) else Seq.empty)
     val locations = RecordIndexLookup.locate(keyRows.select(keyColumns: _*), shards,
-      Seq("_hoodie_lookup_key", LOCATED_PARTITION_COL, TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL, TAGGED_POSITION_COL))
-    val keyMatches = prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD) === locations("_hoodie_lookup_key")
+      Seq(LOOKUP_KEY_COL, LOCATED_PARTITION_COL, TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL, TAGGED_POSITION_COL))
+    val keyMatches = prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD) === locations(LOOKUP_KEY_COL)
     if (partitioned) {
       prepared.join(locations,
           keyMatches && prepared(HoodieRecord.PARTITION_PATH_METADATA_FIELD) === locations(LOCATED_PARTITION_COL),
           "left_outer")
-        .drop("_hoodie_lookup_key", LOCATED_PARTITION_COL)
+        .drop(LOOKUP_KEY_COL, LOCATED_PARTITION_COL)
     } else {
-      prepared.join(locations, keyMatches, "left_outer").drop("_hoodie_lookup_key")
+      prepared.join(locations, keyMatches, "left_outer").drop(LOOKUP_KEY_COL)
     }
   }
 
@@ -1936,10 +1940,23 @@ object HoodieDataFrameWriter {
   private val ROUTING_BUCKET_COL = "_hoodie_routing_bucket"
   private val MERGE_CLAUSE_COL = "_hoodie_merge_clause"
   private val BUCKET_ID_COL = "_hoodie_bucket_id"
+  private val LOOKUP_KEY_COL = "_hoodie_lookup_key"
   val ROW_OP_COL = "_hoodie_row_op"
   val ROW_OP_UPSERT = "U"
   val ROW_OP_DELETE = "D"
   private val DELETE_MARKER_COL = HoodieRecord.HOODIE_IS_DELETED_FIELD
+
+  /** The columns the write adds to the rows it writes, which an input column of the same name would clash with. */
+  private val INTERNAL_COLUMNS = Seq(KEYS_COL, INPUT_ORDER_COL, DELETES_COL, STORED_KEY_COL, STORED_PARTITION_COL,
+    TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL, TAGGED_POSITION_COL, LOCATED_PARTITION_COL, EXISTING_KEY_COL, ROUTING_BUCKET_COL,
+    MERGE_CLAUSE_COL, BUCKET_ID_COL, LOOKUP_KEY_COL, ROW_OP_COL)
+  private val INTERNAL_COLUMN_PREFIXES = Seq(STORED_ORDERING_COL_PREFIX, STORED_VALUE_COL_PREFIX)
+
+  private def isInternalColumn(name: String): Boolean = {
+    val resolver = SQLConf.get.resolver
+    INTERNAL_COLUMNS.exists(resolver(_, name)) ||
+      INTERNAL_COLUMN_PREFIXES.exists(prefix => name.length > prefix.length && resolver(prefix, name.substring(0, prefix.length)))
+  }
   private val BASE_FILE_KEY_SCHEMA = StructType(Seq(StructField(HoodieRecord.RECORD_KEY_METADATA_FIELD, StringType)))
   private val BASE_FILE_LOCATION_SCHEMA = StructType(Seq(LOCATED_PARTITION_COL, TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL)
     .map(StructField(_, StringType)))
