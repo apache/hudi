@@ -25,6 +25,8 @@ import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.metrics.FlinkBucketAssignMetrics;
+import org.apache.hudi.sink.partitioner.index.GlobalRecordLevelIndexBackend;
+import org.apache.hudi.sink.partitioner.index.IndexBackendFactory;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 
@@ -38,14 +40,22 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
 
 import java.io.File;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.apache.hudi.utils.TestData.insertRow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Test for {@link MinibatchBucketAssignFunction}.
@@ -236,6 +246,24 @@ public class TestMinibatchBucketAssignFunction {
       assertTrue(row.getFileId() != null && !row.getFileId().isEmpty(), "File ID should be assigned");
       assertEquals("U", row.getInstantTime(), "the record is an update record");
       assertEquals(i == 0 ? "-U" : "I", row.getOperationType());
+    }
+  }
+
+  @Test
+  public void testUpsertFlushWarmsIndexWithoutRequestingLocations() throws Exception {
+    GlobalRecordLevelIndexBackend index = spy(new GlobalRecordLevelIndexBackend(conf, -1));
+    MinibatchBucketAssignFunction upsertFunction = new MinibatchBucketAssignFunction(conf, 2);
+    try (MockedStatic<IndexBackendFactory> factory = mockStatic(IndexBackendFactory.class);
+         OneInputStreamOperatorTestHarness<HoodieFlinkInternalRow, HoodieFlinkInternalRow> harness =
+             new OneInputStreamOperatorTestHarness<>(new MiniBatchBucketAssignOperator(upsertFunction, new OperatorID()), 1, 1, 0)) {
+      factory.when(() -> IndexBackendFactory.create(any(), any())).thenReturn(index);
+      harness.open();
+      harness.processElement(new StreamRecord<>(insertRecord("id1", "par1", 1)));
+      harness.processElement(new StreamRecord<>(insertRecord("id2", "par1", 2)));
+
+      verify(index).warmup(Arrays.asList("id1", "id2"));
+      verify(index, never()).get(anyList());
+      assertEquals(2, harness.extractOutputValues().size());
     }
   }
 
