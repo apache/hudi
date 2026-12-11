@@ -20,6 +20,7 @@ package org.apache.spark.sql.hudi.execution
 import org.apache.spark.{MapOutputStatistics, MapOutputTrackerMaster, Partition, Partitioner, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
+import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.util.ThreadUtils
@@ -136,6 +137,13 @@ object HoodieSqlExecution {
  * map output statistics (free metadata every shuffle produces) on the driver.
  */
 object RoutingShuffle extends Logging {
+
+  /**
+   * Whether the shuffle manager may hold on to the row objects a map task hands it, which a map
+   * task that reuses its row objects then has to copy. A sort-based shuffle serializes each row
+   * as it takes it.
+   */
+  def holdsOnToRows: Boolean = !SparkEnv.get.shuffleManager.isInstanceOf[SortShuffleManager]
 
   /** Runs the map stage of a shuffle on its own, unless it has no map tasks. */
   def runMapStage(dependency: ShuffleDependency[_, _, _]): Option[MapStageStats] = {

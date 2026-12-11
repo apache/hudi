@@ -19,9 +19,8 @@ package org.apache.spark.sql.hudi.execution
 
 import org.apache.hudi.HoodieSparkUtils
 
-import org.apache.spark.{ShuffleDependency, SparkEnv}
+import org.apache.spark.ShuffleDependency
 import org.apache.spark.rdd.RDD
-import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, GenericInternalRow, JoinedRow, Murmur3Hash, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode, UnsafeRowSerializer}
@@ -96,9 +95,7 @@ case class RoutingExchangeExec(child: SparkPlan,
     val routing = this.routing
     val input = child.output
     val seen = if (countsRows) Some(this.seen) else None
-    // A sort-based shuffle serializes each row as it takes it, while other shuffle managers may
-    // hold on to the reused row objects.
-    val copyRows = !SparkEnv.get.shuffleManager.isInstanceOf[SortShuffleManager]
+    val copyRows = RoutingShuffle.holdsOnToRows
     val routed = rows.mapPartitionsWithIndex { (mapIndex, iter) =>
       new RoutedRowIterator(iter, mapIndex, routing, input, seen, copyRows)
     }

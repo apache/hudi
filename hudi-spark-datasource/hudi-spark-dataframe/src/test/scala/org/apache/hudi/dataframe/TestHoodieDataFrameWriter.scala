@@ -51,7 +51,7 @@ import org.apache.spark.sql.{functions, DataFrame, Dataset, Row, SaveMode, Spark
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
+import org.apache.spark.sql.execution.{SparkPlan, SparkPlanInfo, SparkStrategy}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.ui.{SparkListenerDriverAccumUpdates, SparkListenerSQLExecutionStart}
@@ -310,6 +310,42 @@ class TestHoodieDataFrameWriter {
 
     val keys = spark.read.format("hudi").load(path).select("_hoodie_record_key").collect().map(_.getString(0))
     Assertions.assertEquals(keys.length, keys.distinct.length)
+  }
+
+  @Test
+  def testRecordIndexTaggingIsALookupNodeOfThePlan(): Unit = {
+    // The keys are looked up by a node of the tagged plan, over the plan of the keys, and the
+    // located keys are not rows handed back to the plan from outside of it.
+    val indexes = Seq(
+      "global" -> Map("hoodie.index.type" -> "RECORD_INDEX", "hoodie.metadata.record.index.enable" -> "true"),
+      "partitioned" -> partitionedRecordIndex)
+    indexes.foreach { case (name, indexOpts) =>
+      val path = tempDir.resolve(s"test_table_lookup_node_$name").toString
+      writeHudi(Seq(("r1", "p1", 1L, "w1"), ("r2", "p1", 1L, "w2"), ("r3", "p2", 1L, "w3")), "insert", path, indexOpts)
+      val commands = new java.util.concurrent.ConcurrentLinkedQueue[SparkListenerSQLExecutionStart]()
+      val listener = new SparkListener {
+        override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+          case start: SparkListenerSQLExecutionStart if start.sparkPlanInfo.nodeName == "Execute HoodieDataFrameWriteCommand" =>
+            commands.add(start)
+          case _ =>
+        }
+      }
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        writeHudi(Seq(("r2", "p1", 5L, "w2-updated"), ("r4", "p2", 2L, "w4")), "upsert", path, indexOpts)
+        ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+      Assertions.assertEquals(1, commands.size, s"write commands of the upsert, $name index")
+      def nodeNames(plan: SparkPlanInfo): Seq[String] = plan.nodeName +: plan.children.flatMap(nodeNames)
+      val nodes = nodeNames(commands.peek().sparkPlanInfo)
+      Assertions.assertEquals(1, nodes.count(_ == "RecordIndexLookup"), s"nodes of the tagged plan, $name index: $nodes")
+      Assertions.assertFalse(nodes.exists(_.contains("ExistingRDD")), s"nodes of the tagged plan, $name index: $nodes")
+      Assertions.assertEquals(Map(
+        "r1" -> (1L, "w1", "r1"), "r2" -> (5L, "w2-updated", "r2"), "r3" -> (1L, "w3", "r3"), "r4" -> (2L, "w4", "r4")),
+        readAsMap(path), s"$name index")
+    }
   }
 
   @Test

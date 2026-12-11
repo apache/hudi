@@ -24,25 +24,24 @@ import org.apache.hudi.client.utils.SparkValidatorUtils
 import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieReaderConfig, RecordMergeMode, TypedProperties}
 import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.data.HoodieData.HoodieDataCacheKey
-import org.apache.hudi.common.data.HoodieListData
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordGlobalLocation, HoodieRecordLocation, HoodieTableType, MetaFieldsMode, OverwriteWithLatestAvroPayload, WriteOperationType}
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordLocation, HoodieTableType, MetaFieldsMode, OverwriteWithLatestAvroPayload, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType
 import org.apache.hudi.common.table.timeline.HoodieInstant
-import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieDataUtils, HoodieRecordUtils, HoodieTimer, Option => HOption, StringUtils}
+import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieRecordUtils, Option => HOption, StringUtils}
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.config.{HoodieInternalConfig, HoodieWriteConfig}
 import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplicateKeyException, HoodieInsertException, HoodieUpsertException}
-import org.apache.hudi.index.{HoodieIndex, PartitionedRecordIndexFileGroupLookupFunction, SparkHoodieIndexFactory}
+import org.apache.hudi.index.{HoodieIndex, SparkHoodieIndexFactory}
 import org.apache.hudi.io.HoodieKeyLocationFetchHandle
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
 import org.apache.hudi.keygen.constant.KeyGeneratorType
-import org.apache.hudi.metadata.{BucketizedMetadataTableFileGroupIndexParser, HoodieIndexVersion, HoodieTableMetadataUtil, MetadataPartitionType}
+import org.apache.hudi.metadata.{HoodieIndexVersion, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metrics.RecordIndexLookupMetrics
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.table.HoodieTable
@@ -50,7 +49,6 @@ import org.apache.hudi.table.action.HoodieWriteMetadata
 import org.apache.hudi.util.{CommonClientUtils, SparkKeyGenUtils}
 
 import org.apache.hadoop.fs.{FileStatus, Path}
-import org.apache.spark.Partitioner
 import org.apache.spark.api.java.JavaRDD
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
@@ -67,7 +65,7 @@ import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{coalesce, col, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
-import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
+import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -988,7 +986,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       writeConfig.shouldWriteRecordPositions
     def located: (Dataset[Row], Option[Int]) = if (recordIndexReady) {
       log.info("Tagging incoming records via the record-level index")
-      (tagViaRecordIndex(spark, prepared, table, engineContext, writeConfig, partitionedRecordIndex), None)
+      (tagViaRecordIndex(prepared, table, engineContext, writeConfig, partitionedRecordIndex), None)
     } else {
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
@@ -1181,86 +1179,19 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * partition (the update-partition-path semantics of the global record index with the default
    * config); an index kept per data partition locates a key in the partition the row comes with.
    */
-  private def tagViaRecordIndex(spark: org.apache.spark.sql.SparkSession,
-                                prepared: Dataset[Row],
+  private def tagViaRecordIndex(prepared: Dataset[Row],
                                 table: HoodieTable[_, _, _, _],
                                 engineContext: HoodieEngineContext,
                                 writeConfig: HoodieWriteConfig,
                                 partitioned: Boolean): Dataset[Row] = {
-    val tableMetadata = table.getTableMetadata
-    // Resolved on the driver, from the context of the client that commits, so the closure
-    // carries the counters to executors and the commit publishes them.
+    // Resolved on the driver, from the context of the client that commits, so the lookup tasks
+    // carry the counters to executors and the commit publishes them.
     val lookupMetrics = RecordIndexLookupMetrics.resolveRegistry(engineContext, writeConfig)
-
-    val located: RDD[(String, HoodieRecordGlobalLocation)] = if (partitioned) {
-      val fileGroupCounts = new java.util.HashMap[String, Integer]()
-      tableMetadata.getBucketizedFileGroupsForPartitionedRLI(MetadataPartitionType.RECORD_INDEX).asScala
-        .foreach { case (partition, fileGroups) => fileGroupCounts.put(partition, fileGroups.size()) }
-      val shardOffsets = new java.util.HashMap[String, Integer](
-        BucketizedMetadataTableFileGroupIndexParser.generatePartitionToBaseIndexOffsets(fileGroupCounts))
-      val numShards = BucketizedMetadataTableFileGroupIndexParser.calculateNumberOfFileGroups(fileGroupCounts)
-      val keysByShard = prepared
-        .select(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD), col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
-        .queryExecution.toRdd
-        .map(row => (row.getString(0), row.getString(1)))
-        // A partition the index has no file groups for holds no located key.
-        .filter { case (partition, _) => shardOffsets.containsKey(partition) }
-        .map { case (partition, key) =>
-          val shard = shardOffsets.get(partition) +
-            HoodieTableMetadataUtil.mapRecordKeyToFileGroupIndex(key, fileGroupCounts.get(partition))
-          (shard, HoodiePair.of(partition, key))
-        }
-        .partitionBy(new ShardPartitioner(math.max(1, numShards)))
-        .map(_._2)
-      keysByShard.toJavaRDD()
-        .mapPartitionsToPair(new PartitionedRecordIndexFileGroupLookupFunction(tableMetadata, lookupMetrics))
-        .rdd
-    } else {
-      val numFileGroups = tableMetadata.getNumFileGroupsForPartition(MetadataPartitionType.RECORD_INDEX)
-      val indexVersion = HoodieTableMetadataUtil.existingIndexVersionOrDefault(
-        MetadataPartitionType.RECORD_INDEX.getPartitionPath, table.getMetaClient)
-      val mappingFunction = MetadataPartitionType
-        .fromPartitionPath(MetadataPartitionType.RECORD_INDEX.getPartitionPath)
-        .getFileGroupMappingFunction(indexVersion)
-      prepared.select(col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
-        .queryExecution.toRdd
-        .map(row => row.getString(0))
-        .map(key => (mappingFunction.apply(key, numFileGroups).intValue(), key))
-        .partitionBy(new ShardPartitioner(numFileGroups))
-        .map(_._2)
-        .mapPartitions { keys =>
-          val keyList = new java.util.ArrayList[String]()
-          keys.foreach(keyList.add)
-          if (keyList.isEmpty) {
-            Iterator.empty
-          } else {
-            val shardTimer = HoodieTimer.start()
-            val locations = tableMetadata.readRecordIndexLocationsWithKeys(HoodieListData.eager[String](keyList))
-            try {
-              val found = HoodieDataUtils.dedupeAndCollectAsList(locations).asScala
-              if (lookupMetrics.isPresent) {
-                RecordIndexLookupMetrics.recordShardLookup(lookupMetrics.get, keyList,
-                  found.map(_.getKey).toSet.asJava, shardTimer.endTimer())
-              }
-              found.map(pair => (pair.getKey, pair.getValue)).iterator
-            } finally {
-              locations.unpersistWithDependencies()
-            }
-          }
-        }
-    }
-    val locationRows = located.map { case (key, location) =>
-      val position: java.lang.Long =
-        if (HoodieRecordLocation.isPositionValid(location.getPosition)) location.getPosition else null
-      Row(key, location.getPartitionPath, location.getFileId, location.getInstantTime, position)
-    }
-    val locationSchema = StructType(Seq(
-      StructField("_hoodie_lookup_key", StringType),
-      StructField(LOCATED_PARTITION_COL, StringType),
-      StructField(TAGGED_FILE_ID_COL, StringType),
-      StructField(TAGGED_INSTANT_COL, StringType),
-      StructField(TAGGED_POSITION_COL, LongType)))
-    val locations = spark.createDataFrame(locationRows, locationSchema)
+    val shards = RecordIndexShards.of(table.getTableMetadata, partitioned, lookupMetrics)
+    val keyColumns = Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD)) ++
+      (if (partitioned) Seq(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)) else Seq.empty)
+    val locations = RecordIndexLookup.locate(prepared.select(keyColumns: _*), shards,
+      Seq("_hoodie_lookup_key", LOCATED_PARTITION_COL, TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL, TAGGED_POSITION_COL))
     val keyMatches = prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD) === locations("_hoodie_lookup_key")
     if (partitioned) {
       prepared.join(locations,
@@ -1807,13 +1738,4 @@ object HoodieDataFrameWriter {
     Option(writeCounts.get(new StoragePath(basePath).toUri.getPath)).map(_.get()).getOrElse(0L)
 
   private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
-}
-
-/**
- * Passes through pre-computed shard ids as Spark partition ids, aligning the thin-key shuffle
- * with the record index's own file-group hashing (Spark's Murmur3 partitioning does not).
- */
-private class ShardPartitioner(shards: Int) extends Partitioner {
-  override def numPartitions: Int = shards
-  override def getPartition(key: Any): Int = key.asInstanceOf[Int]
 }
