@@ -22,6 +22,8 @@ package org.apache.spark.sql.hudi.dml.others
 import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
 
+import org.apache.spark.sql.execution.CommandResultExec
+import org.apache.spark.sql.hudi.command.HoodieCommandMetrics
 import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 
 /**
@@ -364,6 +366,43 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     val failure = intercept[Exception](
       mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath = false, clauseSourceRows, Seq(twoDeleteClauses)))
     assert(failure.getMessage.contains("Only one deleting action is supported in MERGE INTO statement"))
+  }
+
+  for (dataFrameWritePath <- Seq(true, false)) {
+    test(s"Test MergeInto reports what it wrote as the metrics of the statement (DataFrame write path: $dataFrameWritePath)") {
+      withTempDir { tmp =>
+        withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+          val tableName = generateTableName
+          spark.sql(
+            s"""
+               |create table $tableName (id int, c1 string, ts long) using hudi
+               | tblproperties (type = 'cow', primaryKey = 'id')
+               | location '${tmp.getCanonicalPath}/$tableName'
+       """.stripMargin)
+          spark.sql(s"insert into $tableName values " + (1 to 6).map(i => s"($i, 'a$i', 10)").mkString(", "))
+          // Updates keys 1 and 2, deletes key 3, and inserts keys 7 and 8.
+          val merged = spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (${Seq((1, "a1+"), (2, "a2+"), (3, "a3+"), (7, "a1"), (8, "a2"))
+              .map { case (id, c1) => s"select $id as id, '$c1' as c1, 10L as ts" }.mkString(" union all ")}) s
+               |on t.id = s.id
+               |when matched and s.id = 3 then delete
+               |when matched then update set *
+               |when not matched then insert *
+       """.stripMargin)
+          val metrics = merged.queryExecution.executedPlan.collectFirst {
+            case result: CommandResultExec => result.commandPhysicalPlan.metrics.map { case (name, metric) => name -> metric.value }
+          }.get
+          assertResult(2L)(metrics(HoodieCommandMetrics.NUM_UPDATE_ROWS_KEY))
+          assertResult(1L)(metrics(HoodieCommandMetrics.NUM_DELETE_ROWS_KEY))
+          assertResult(2L)(metrics(HoodieCommandMetrics.NUM_INSERT_ROWS_KEY))
+          assertResult(7L)(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+          checkAnswer(s"select id, c1 from $tableName order by id")(
+            Seq(1, "a1+"), Seq(2, "a2+"), Seq(4, "a4"), Seq(5, "a5"), Seq(6, "a6"), Seq(7, "a1"), Seq(8, "a2"))
+        }
+      }
+    }
   }
 
   test("Test MergeInto that can move a key across partitions under a global index stays on the RDD write path") {

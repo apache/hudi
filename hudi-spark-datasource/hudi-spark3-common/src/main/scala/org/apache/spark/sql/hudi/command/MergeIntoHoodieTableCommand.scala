@@ -48,6 +48,8 @@ import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils._
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig.{combineOptions, getPartitionPathFieldWriteConfig}
@@ -119,6 +121,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   with PredicateHelper {
 
   private var sparkSession: SparkSession = _
+
+  override lazy val metrics: Map[String, SQLMetric] = HoodieCommandMetrics.metrics
 
   // The id each range checked source key column is projected under, kept across derivations of the input plan.
   // It is a new id, since Spark rejects an alias that reuses the id of an attribute and would drop the projection.
@@ -417,6 +421,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       // Refresh the table in the catalog
       sparkSession.catalog.refreshTable(hoodieCatalogTable.table.qualifiedName)
     }
+    postMetrics()
 
     Seq.empty[Row]
   }
@@ -964,6 +969,10 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       updateCommitMetrics(metrics, hoodieCatalogTable.metaClient, commitInstantTime.get())
     }
   }
+
+  /** Posts the metrics of the statement, which the driver sets from its commit, to the SQL execution it runs in. */
+  private def postMetrics(): Unit = SQLMetrics.postDriverMetricUpdates(sparkSession.sparkContext,
+    sparkSession.sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY), metrics.values.toSeq)
 
   /**
    * Execute the update and delete action. All the matched and not-matched actions will
