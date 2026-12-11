@@ -2781,6 +2781,40 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testWritesTheWriteClientRefusesToStartFailTheSameWayOnBothPaths(): Unit = {
+    // (case, options of the table, options of the write that fails, operation)
+    val cases: Seq[(String, Map[String, String], Map[String, String], String)] = Seq(
+      ("bloom index of a table without the record key meta field", Map("hoodie.populate.meta.fields" -> "false"),
+        Map("hoodie.index.type" -> "BLOOM"), "upsert"),
+      ("failing pre-write validator", Map.empty, Map("hoodie.prewrite.validators" -> classOf[FailingPreWriteValidator].getName), "insert"),
+      ("failing pre-write validator of a delete", Map.empty,
+        Map("hoodie.prewrite.validators" -> classOf[FailingPreWriteValidator].getName), "delete"))
+    cases.foreach { case (name, tableOpts, writeOpts, operation) =>
+      val failures = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_refused_start_${name.replace(' ', '_')}_$enabled").toString
+        val opts = tableOpts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writeHudi(Seq(("r1", "p1", 1L, "a1"), ("r2", "p2", 1L, "a2")), "insert", path, opts)
+        val selected = new java.util.concurrent.CopyOnWriteArrayList[Option[String]]()
+        val error = try {
+          DataFrameWritePath.listeningToSelections((_, reason) => selected.add(reason)) {
+            makeDf(Seq(("r1", "p1", 2L, "b1"), ("r3", "p1", 2L, "b3"))).write.format("hudi")
+              .options(writeOptions(operation, opts ++ writeOpts)).mode(SaveMode.Append).save(path)
+          }
+          None
+        } catch {
+          case e: Exception => Some(e)
+        }
+        Assertions.assertEquals(if (enabled.toBoolean) Seq(None) else Seq.empty, selected.asScala.toSeq,
+          s"$name: the write did not take the expected write path, dataframe path $enabled")
+        Assertions.assertTrue(error.isDefined, s"$name: the write did not fail, dataframe path $enabled")
+        Assertions.assertEquals(1, completedCommits(path), s"$name: completed commits, dataframe path $enabled")
+        (error.get.getClass.getName, error.get.getMessage.split("\n").head)
+      }
+      Assertions.assertEquals(failures(1), failures.head, s"$name: failure on the DataFrame path")
+    }
+  }
+
+  @Test
   def testFailedWriteIsRolledBackOnBothPaths(): Unit = {
     // (table type, failed writes clean policy)
     val arms = Seq(("COPY_ON_WRITE", "EAGER"), ("MERGE_ON_READ", "EAGER"), ("COPY_ON_WRITE", "LAZY"))
@@ -3036,4 +3070,16 @@ class KeyWithColumnE1KeyGenerator(props: TypedProperties) extends SimpleKeyGener
 
   override def getRecordKey(row: InternalRow, schema: StructType): UTF8String =
     UTF8String.fromString(super.getRecordKey(row, schema).toString + "@" + row.getString(schema.fieldIndex("e1")))
+}
+
+/** A pre-write validator that fails every write. */
+class FailingPreWriteValidator extends PreWriteValidator {
+
+  override def validate[T](instantTime: String,
+                           writeOperationType: WriteOperationType,
+                           metaClient: HoodieTableMetaClient,
+                           writeConfig: HoodieWriteConfig,
+                           engineContext: HoodieEngineContext,
+                           recordsOpt: HOption[HoodieData[HoodieRecord[T]]]): Unit =
+    throw new HoodieValidationException(s"Failing the write of $instantTime")
 }
