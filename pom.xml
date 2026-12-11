@@ -2066,6 +2066,18 @@
     </dependencies>
   </dependencyManagement>
   <repositories>
+    <!-- Declared explicitly so Central is tried before confluent/jitpack.io (see #18905). -->
+    <repository>
+      <id>central</id>
+      <name>Maven Repository</name>
+      <url>https://repo.maven.apache.org/maven2</url>
+      <releases>
+        <enabled>true</enabled>
+      </releases>
+      <snapshots>
+        <enabled>false</enabled>
+      </snapshots>
+    </repository>
     <repository>
       <id>confluent</id>
       <url>https://packages.confluent.io/maven/</url>
