@@ -89,7 +89,8 @@ public class FlinkStreamingMetadataWriteHandler extends StreamingMetadataWriteHa
    * Start only the metadata table heartbeat for an existing streaming write instant.
    *
    * <p>This is used by coordinator recommit where the metadata table instant and
-   * the streaming index files may already exist and must not be rolled back.
+   * the streaming index files may already exist and must not be rolled back. A heartbeat the
+   * metadata write client still holds for the instant is replaced, since it may have expired already.
    *
    * @param instantTime The instant time
    * @param table       The hoodie table
@@ -102,7 +103,7 @@ public class FlinkStreamingMetadataWriteHandler extends StreamingMetadataWriteHa
         "Flink streaming metadata writes expect a Flink metadata writer");
     FlinkHoodieBackedTableMetadataWriter metadataWriter = (FlinkHoodieBackedTableMetadataWriter) metadataWriterOpt.get();
     if (metadataWriter.getWriteClient().getConfig().getFailedWritesCleanPolicy().isLazy()) {
-      metadataWriter.getWriteClient().getHeartbeatClient().start(instantTime);
+      metadataWriter.getWriteClient().getHeartbeatClient().restart(instantTime);
     }
   }
 
