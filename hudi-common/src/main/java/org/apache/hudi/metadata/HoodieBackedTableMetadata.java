@@ -359,6 +359,26 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     });
   }
 
+  /**
+   * Opens a lookup of record keys in one file slice of the record index that returns the entry
+   * of a key as its stored bytes. The slice is read as {@link #readRecordIndexLocationsWithKeys}
+   * reads it: as of the latest completed instant of the metadata table, with the log blocks of
+   * the valid instants.
+   *
+   * @param fileSlice a file slice of the record index, which holds the keys looked up.
+   */
+  public MetadataKeyedLookup openRecordIndexLookup(FileSlice fileSlice) {
+    ValidationUtils.checkArgument(RECORD_INDEX.getPartitionPath().equals(fileSlice.getPartitionPath()),
+        () -> "Not a file slice of the record index: " + fileSlice.getFileGroupId());
+    String latestMetadataInstantTime = metadataMetaClient.getActiveTimeline().filterCompletedInstants().lastInstant()
+        .map(HoodieInstant::requestedTime).orElse(SOLO_COMMIT_TIMESTAMP);
+    Option<InstantRange> instantRange = Option.of(InstantRange.builder()
+        .rangeType(InstantRange.RangeType.EXACT_MATCH)
+        .explicitInstants(getValidInstantTimestamps()).build());
+    return MetadataKeyedLookup.open(metadataMetaClient, fileSlice, latestMetadataInstantTime, instantRange,
+        ConfigUtils.buildFileGroupReaderProperties(metadataConfig, false));
+  }
+
   @Override
   public HoodiePairData<String, HoodieRecordGlobalLocation> readRecordIndexLocations(
       SerializableFunctionUnchecked<List<FileSlice>, List<FileSlice>> fileSlicesFilter) {

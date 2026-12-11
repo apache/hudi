@@ -1,0 +1,288 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.hudi.dataframe
+
+import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.client.SparkRDDWriteClient
+import org.apache.hudi.client.common.HoodieSparkEngineContext
+import org.apache.hudi.common.config.{HoodieMetadataConfig, TypedProperties}
+import org.apache.hudi.common.data.HoodieListData
+import org.apache.hudi.common.engine.HoodieLocalEngineContext
+import org.apache.hudi.common.model.{FileSlice, HoodieRecordGlobalLocation}
+import org.apache.hudi.common.schema.HoodieSchema
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
+import org.apache.hudi.common.util.{Option => HOption}
+import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import org.apache.hudi.io.util.IOUtils
+import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType, RecordIndexValueDecoder}
+
+import org.apache.avro.util.Utf8
+import org.apache.spark.api.java.JavaSparkContext
+import org.apache.spark.sql.{Row, SaveMode, SparkSession}
+import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, TestInstance}
+import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.{Arguments, MethodSource}
+
+import java.nio.charset.StandardCharsets
+import java.nio.file.Path
+
+import scala.collection.JavaConverters._
+import scala.collection.mutable
+
+/**
+ * Tests that the keyed lookup of the stored bytes of record index entries locates the keys that
+ * the record reader of the metadata table locates, in the same file groups, over the states the
+ * file slices of a record index go through.
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class TestMetadataKeyedLookup {
+
+  @TempDir
+  var tempDir: Path = _
+
+  private var spark: SparkSession = _
+
+  private val schema = StructType(Seq(
+    StructField("key", StringType, nullable = false),
+    StructField("partition", StringType, nullable = false),
+    StructField("ts", LongType, nullable = false)))
+
+  // Keys never written, among them ones that sort before, between and after the keys written.
+  private val absentKeys = Seq("", "a0", "absent", "\u00e9", "\ud83d\ude00", "zz", "\uffff\uffff")
+
+  @BeforeAll
+  def setUp(): Unit = {
+    spark = SparkSession.builder()
+      .master("local[2]")
+      .appName("hoodie-metadata-keyed-lookup-test")
+      .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      .config("spark.sql.shuffle.partitions", "2")
+      .config("spark.ui.enabled", "false")
+      .getOrCreate()
+  }
+
+  @AfterAll
+  def tearDown(): Unit = {
+    if (spark != null) {
+      spark.stop()
+    }
+  }
+
+  /**
+   * Each table version writes the log files of the metadata table its own way. The table type
+   * and the kind of the index alternate over the versions, so that each pair of them is covered.
+   */
+  def tables(): java.util.stream.Stream[Arguments] = {
+    val current = HoodieTableVersion.current().versionCode()
+    java.util.stream.Stream.of(
+      Arguments.of(Int.box(6), "COPY_ON_WRITE", Boolean.box(false)), Arguments.of(Int.box(6), "MERGE_ON_READ", Boolean.box(true)),
+      Arguments.of(Int.box(8), "MERGE_ON_READ", Boolean.box(false)), Arguments.of(Int.box(8), "COPY_ON_WRITE", Boolean.box(true)),
+      Arguments.of(Int.box(9), "COPY_ON_WRITE", Boolean.box(false)), Arguments.of(Int.box(9), "MERGE_ON_READ", Boolean.box(true)),
+      Arguments.of(Int.box(current), "MERGE_ON_READ", Boolean.box(false)), Arguments.of(Int.box(current), "COPY_ON_WRITE", Boolean.box(true)))
+  }
+
+  @ParameterizedTest(name = "table version {0}, {1}, index per partition: {2}")
+  @MethodSource(Array("tables"))
+  def testLocatesTheKeysTheRecordReaderLocates(tableVersion: Int, tableType: String, partitioned: Boolean): Unit = {
+    val path = tempDir.resolve(s"lookup_${tableVersion}_${tableType}_$partitioned").toString
+    val indexOptions = if (partitioned) {
+      Map("hoodie.index.type" -> "RECORD_LEVEL_INDEX",
+        "hoodie.metadata.global.record.level.index.enable" -> "false",
+        "hoodie.metadata.record.level.index.enable" -> "true",
+        "hoodie.metadata.record.level.index.min.filegroup.count" -> "2",
+        "hoodie.metadata.record.level.index.max.filegroup.count" -> "2")
+    } else {
+      Map("hoodie.index.type" -> "RECORD_INDEX",
+        "hoodie.metadata.record.index.enable" -> "true",
+        "hoodie.metadata.record.index.min.filegroup.count" -> "2",
+        "hoodie.metadata.record.index.max.filegroup.count" -> "2")
+    }
+    val options = indexOptions ++ Map(
+      "hoodie.table.name" -> "test_keyed_lookup_table",
+      // The tables are written on the record write path, which does not look keys up this way.
+      DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "false",
+      DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition",
+      "hoodie.datasource.write.precombine.field" -> "ts",
+      "hoodie.datasource.write.table.type" -> tableType,
+      HoodieTableConfig.VERSION.key -> tableVersion.toString,
+      HoodieWriteConfig.WRITE_TABLE_VERSION.key -> tableVersion.toString,
+      "hoodie.compact.inline" -> "false",
+      "hoodie.metadata.compact.max.delta.commits" -> "4",
+      "hoodie.embed.timeline.server" -> "false")
+    // The rows the table holds, by partition and key.
+    val live = mutable.Set[(String, String)]()
+    val everWritten = mutable.Set[(String, String)]()
+    val sliceStates = mutable.Set[String]()
+    var ts = 0L
+
+    def write(operation: String, rows: Seq[(String, String)]): Unit = {
+      ts += 1
+      spark.createDataFrame(rows.map(row => Row(row._2, row._1, ts)).asJava, schema).write.format("hudi")
+        .options(options).option(DataSourceWriteOptions.OPERATION.key, operation).mode(SaveMode.Append).save(path)
+      everWritten ++= rows
+    }
+
+    def upsert(step: String, rows: (String, String)*): Unit = {
+      write("upsert", rows)
+      live ++= rows
+      sliceStates ++= assertLocatesWhatTheRecordReaderLocates(path, partitioned, everWritten.toSet, live.toSet, step)
+    }
+
+    def delete(step: String, rows: (String, String)*): Unit = {
+      write("delete", rows)
+      live --= rows
+      sliceStates ++= assertLocatesWhatTheRecordReaderLocates(path, partitioned, everWritten.toSet, live.toSet, step)
+    }
+
+    def rollBackLastCommit(step: String): Unit = {
+      val metaClient = createMetaClient(path)
+      val lastCommit = metaClient.getActiveTimeline.getCommitsTimeline.filterCompletedInstants.lastInstant.get
+      val client = new SparkRDDWriteClient(new HoodieSparkEngineContext(new JavaSparkContext(spark.sparkContext)),
+        HoodieWriteConfig.newBuilder().withProps(TypedProperties.fromMap(options.asJava)).withPath(path).build())
+      try {
+        Assertions.assertTrue(client.rollback(lastCommit.requestedTime), s"rollback of $lastCommit")
+      } finally {
+        client.close()
+      }
+      sliceStates ++= assertLocatesWhatTheRecordReaderLocates(path, partitioned, everWritten.toSet, live.toSet, step)
+    }
+
+    // Keys of one, two, three and four UTF-8 bytes per character. A character outside of the
+    // basic plane sorts after U+FFFF by its bytes and before it by its UTF-16 code units.
+    val unicodeKeys = Seq("\u043a\u043b\u044e\u0447", "\u30ad\u30fc1", "\uffffz", "k\ud83d\ude00", "\ud835\udd18n", "\u00e9t\u00e9")
+    val first = (1 to 12).map(i => (s"p${i % 2 + 1}", f"a$i%02d")) ++ unicodeKeys.zipWithIndex.map { case (key, i) => (s"p${i % 2 + 1}", key) }
+    upsert("first write", first: _*)
+    upsert("updates and inserts", ("p2", "a01"), ("p1", "a02"), ("p1", "\u043a\u043b\u044e\u0447"), ("p1", "b01"), ("p2", "b\ud83d\ude00"), ("p1", "\uffffy"))
+    delete("deletes", ("p2", "a03"), ("p1", "\u043a\u043b\u044e\u0447"), ("p2", "k\ud83d\ude00"), ("p1", "a04"))
+    upsert("keys written again after their delete", ("p2", "a03"), ("p2", "k\ud83d\ude00"), ("p2", "c01"))
+    // This write compacts the metadata table, so that the writes rolled back next do not: a table
+    // of version 6 does not roll a commit back that its metadata table was compacted with.
+    upsert("updates over the first base files", ("p1", "a02"), ("p2", "e01"))
+    // The rows of a commit that is rolled back are neither added nor deleted.
+    val beforeRollbacks = live.toSet
+    write("upsert", Seq(("p1", "r01"), ("p2", "r\ud83d\ude00"), ("p2", "a05")))
+    rollBackLastCommit("rolled back inserts")
+    write("delete", Seq(("p2", "a05"), ("p2", "\u30ad\u30fc1")))
+    rollBackLastCommit("rolled back deletes")
+    Assertions.assertEquals(beforeRollbacks, live.toSet)
+    delete("deletes after the rollbacks", ("p1", "a06"), ("p1", "\uffffz"))
+    upsert("inserts after the rollbacks", ("p1", "d01"), ("p1", "a06"), ("p2", "d\ud83d\ude00"))
+    if (partitioned) {
+      // A key of an index kept per data partition is located in each partition that has it.
+      upsert("a key in two partitions", ("p1", "c01"), ("p2", "\u043a\u043b\u044e\u0447"))
+      delete("a key deleted in one of its partitions", ("p2", "c01"))
+    }
+    // A commit that is not completed on the timeline of the table, as after a write that failed
+    // between the commit to its metadata table and its own: its entries do not count.
+    write("upsert", Seq(("p1", "u01"), ("p2", "u\ud83d\ude00")))
+    val timeline = createMetaClient(path).getActiveTimeline
+    timeline.deleteInstantFileIfExists(timeline.getCommitsTimeline.filterCompletedInstants.lastInstant.get)
+    sliceStates ++= assertLocatesWhatTheRecordReaderLocates(path, partitioned, everWritten.toSet, live.toSet, "a commit that did not complete")
+
+    Assertions.assertEquals(HoodieTableVersion.fromVersionCode(tableVersion), createMetaClient(path).getTableConfig.getTableVersion)
+    // The lookups ran over file slices of base files alone, of log files alone and of both.
+    Assertions.assertEquals(Set("base", "logs", "base and logs"), sliceStates.toSet)
+  }
+
+  private def createMetaClient(path: String): HoodieTableMetaClient = HoodieTableMetaClient.builder()
+    .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+    .setBasePath(path)
+    .build()
+
+  /**
+   * Looks every key ever written and the absent keys up in each file slice of the record index,
+   * with the keyed lookup and with the record reader, and asserts that both locate the keys the
+   * table holds, in the same places. Returns the states of the file slices looked up in.
+   */
+  private def assertLocatesWhatTheRecordReaderLocates(path: String,
+                                                      partitioned: Boolean,
+                                                      everWritten: Set[(String, String)],
+                                                      live: Set[(String, String)],
+                                                      step: String): Set[String] = {
+    val metaClient = createMetaClient(path)
+    val metadata = new HoodieBackedTableMetadata(new HoodieLocalEngineContext(metaClient.getStorageConf), metaClient.getStorage,
+      HoodieMetadataConfig.newBuilder().enable(true).build(), path)
+    try {
+      // The file slices of each data partition for an index kept per data partition, and all of them otherwise.
+      val shards: Seq[(Option[String], Seq[FileSlice])] = if (partitioned) {
+        metadata.getBucketizedFileGroupsForPartitionedRLI(MetadataPartitionType.RECORD_INDEX).asScala.toSeq
+          .map { case (partition, slices) => (Some(partition), slices.asScala.toSeq) }
+      } else {
+        Seq((None, metadata.getFilegroupsForPartition(MetadataPartitionType.RECORD_INDEX).asScala.toSeq))
+      }
+      val located = mutable.Set[(String, String)]()
+      val states = mutable.Set[String]()
+      for ((dataPartition, slices) <- shards; (slice, index) <- slices.zipWithIndex) {
+        val keys = (everWritten.filter(row => dataPartition.forall(_ == row._1)).map(_._2).toSeq ++ absentKeys).distinct
+          .filter(key => HoodieTableMetadataUtil.mapRecordKeyToFileGroupIndex(key, slices.size) == index)
+        // The record reader takes the file slice of its keys from the first of them, so it is not given none
+        val expected = if (keys.isEmpty) {
+          Map.empty[String, HoodieRecordGlobalLocation]
+        } else {
+          metadata.readRecordIndexLocationsWithKeys(HoodieListData.eager(keys.asJava), HOption.ofNullable(dataPartition.orNull))
+            .collectAsList().asScala.map(pair => pair.getKey -> pair.getValue).toMap
+        }
+        val actual = lookUp(metadata, slice, keys)
+        val state = s"file slice ${slice.getFileId} with base file ${slice.getBaseFile.isPresent} and ${slice.getLogFiles.count()} log files after $step"
+        Assertions.assertEquals(expected, actual, state)
+        located ++= actual.toSeq.map { case (key, location) => (location.getPartitionPath, key) }
+        states += ((slice.getBaseFile.isPresent, slice.getLogFiles.count() > 0) match {
+          case (true, true) => "base and logs"
+          case (true, false) => "base"
+          case _ => "logs"
+        })
+      }
+      Assertions.assertEquals(live, located.toSet, s"located keys after $step")
+      states.toSet
+    } finally {
+      metadata.close()
+    }
+  }
+
+  /** The locations of the keys a file slice of the record index holds, by the keyed lookup of their stored bytes. */
+  private def lookUp(metadata: HoodieBackedTableMetadata, slice: FileSlice, keys: Seq[String]): Map[String, HoodieRecordGlobalLocation] = {
+    val decoders = new java.util.IdentityHashMap[HoodieSchema, RecordIndexValueDecoder]()
+    val lookup = metadata.openRecordIndexLookup(slice)
+    try {
+      keys.map(key => (key, key.getBytes(StandardCharsets.UTF_8)))
+        .sortWith((left, right) => IOUtils.compareTo(left._2, right._2) < 0)
+        .flatMap { case (key, bytes) =>
+          if (lookup.seekTo(bytes)) {
+            var location: HoodieRecordGlobalLocation = null
+            decoders.computeIfAbsent(lookup.getValueSchema, (schema: HoodieSchema) => new RecordIndexValueDecoder(schema))
+              .decode(lookup.getValueBytes, lookup.getValueOffset, lookup.getValueLength, new RecordIndexValueDecoder.Sink {
+                override def accept(partitionName: Utf8, fileIdEncoding: Int, fileIdHighBits: Long, fileIdLowBits: Long,
+                                    fileIndex: Int, fileId: Utf8, instantTime: Long): Unit = {
+                  location = HoodieTableMetadataUtil.getLocationFromRecordIndexInfo(partitionName.toString, fileIdEncoding,
+                    fileIdHighBits, fileIdLowBits, fileIndex, fileId.toString, instantTime)
+                }
+              })
+            Some(key -> location)
+          } else {
+            None
+          }
+        }.toMap
+    } finally {
+      lookup.close()
+    }
+  }
+}
