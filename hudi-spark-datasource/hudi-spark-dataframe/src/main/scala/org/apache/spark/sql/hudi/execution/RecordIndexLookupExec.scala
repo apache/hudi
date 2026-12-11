@@ -18,10 +18,12 @@
 package org.apache.spark.sql.hudi.execution
 
 import org.apache.hudi.SparkAdapterSupport
+import org.apache.hudi.common.config.HoodieReaderConfig
 import org.apache.hudi.common.data.HoodieListData
 import org.apache.hudi.common.metrics.Registry
 import org.apache.hudi.common.model.{FileSlice, HoodieRecordGlobalLocation, HoodieRecordLocation}
 import org.apache.hudi.common.schema.HoodieSchema
+import org.apache.hudi.common.table.read.lsm.LsmReaderUtils
 import org.apache.hudi.common.util.{HoodieDataUtils, HoodieTimer, Option => HOption, ValidationUtils}
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.index.PartitionedRecordIndexFileGroupLookupFunction
@@ -82,12 +84,15 @@ class RecordIndexRouter(val numShards: Int,
  * The record index of a table as the reducers of a lookup of record keys read it, one shard each.
  *
  * @param router          routes the keys to the shards.
- * @param shardPartitions for an index kept per data partition, the data partition of each shard.
- * @param lookupMetrics   where the lookup tasks count the keys they look up, if anywhere.
+ * @param shardPartitions  for an index kept per data partition, the data partition of each shard.
+ * @param readsStoredBytes whether the entries of the index are read from the bytes they are stored
+ *                         in, in the files of the shards. They are read as records otherwise.
+ * @param lookupMetrics    where the lookup tasks count the keys they look up, if anywhere.
  */
 class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
                                 val router: RecordIndexRouter,
                                 shardPartitions: Option[Array[String]],
+                                val readsStoredBytes: Boolean,
                                 lookupMetrics: HOption[Registry]) extends Serializable {
 
   def numShards: Int = router.numShards
@@ -105,13 +110,11 @@ class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
   def locate(shard: Int, keyRows: Iterator[InternalRow], numKeys: SQLMetric, numDecodedEntries: SQLMetric): Iterator[InternalRow] = {
     if (!keyRows.hasNext) {
       Iterator.empty
+    } else if (readsStoredBytes) {
+      val metadata = tableMetadata.asInstanceOf[HoodieBackedTableMetadata]
+      new LocatedKeyIterator(keyRows, () => metadata.openRecordIndexLookup(fileSlice(metadata, shard)), lookupMetrics, numKeys, numDecodedEntries)
     } else {
-      tableMetadata match {
-        // The reader of the metadata table has the files of the shard, and the entries are read from their stored bytes
-        case metadata: HoodieBackedTableMetadata =>
-          new LocatedKeyIterator(keyRows, () => metadata.openRecordIndexLookup(fileSlice(metadata, shard)), lookupMetrics, numKeys, numDecodedEntries)
-        case _ => locateByRecords(shard, keyRows, numKeys)
-      }
+      locateByRecords(shard, keyRows, numKeys)
     }
   }
 
@@ -189,6 +192,14 @@ object RecordIndexShards {
    * @param partitioned whether the index is kept per data partition.
    */
   def of(tableMetadata: HoodieTableMetadata, partitioned: Boolean, lookupMetrics: HOption[Registry]): RecordIndexShards = {
+    // The reader of the metadata table has the files of the shards, which hold the stored bytes
+    // of the entries as the lookup reads them unless the metadata table is of the LSM layout,
+    // which has a reader of its own. Other table metadata has the records of the index only.
+    val readsStoredBytes = tableMetadata match {
+      case metadata: HoodieBackedTableMetadata =>
+        !LsmReaderUtils.shouldUseLsmReader(metadata.getMetadataMetaClient.getTableConfig, HoodieReaderConfig.REALTIME_PAYLOAD_COMBINE)
+      case _ => false
+    }
     if (partitioned) {
       val fileGroups = tableMetadata.getBucketizedFileGroupsForPartitionedRLI(MetadataPartitionType.RECORD_INDEX).asScala
       val fileGroupCounts = new java.util.HashMap[String, Integer]()
@@ -202,10 +213,10 @@ object RecordIndexShards {
           partitionShards.put(UTF8String.fromString(partition), (first.intValue(), count))
           (0 until count).foreach(index => shardPartitions(first + index) = partition)
         }
-      new RecordIndexShards(tableMetadata, new RecordIndexRouter(numShards, Some(partitionShards)), Some(shardPartitions), lookupMetrics)
+      new RecordIndexShards(tableMetadata, new RecordIndexRouter(numShards, Some(partitionShards)), Some(shardPartitions), readsStoredBytes, lookupMetrics)
     } else {
       val numShards = tableMetadata.getNumFileGroupsForPartition(MetadataPartitionType.RECORD_INDEX)
-      new RecordIndexShards(tableMetadata, new RecordIndexRouter(numShards, None), None, lookupMetrics)
+      new RecordIndexShards(tableMetadata, new RecordIndexRouter(numShards, None), None, readsStoredBytes, lookupMetrics)
     }
   }
 

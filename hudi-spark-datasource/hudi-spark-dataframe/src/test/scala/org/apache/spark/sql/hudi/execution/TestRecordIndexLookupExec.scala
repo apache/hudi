@@ -21,7 +21,7 @@ import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieReaderConfig}
 import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.model.FileSlice
-import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType}
@@ -214,6 +214,49 @@ class TestRecordIndexLookupExec {
       } finally {
         metadata.close()
       }
+    }
+  }
+
+  @Test
+  def testLookupInAMetadataTableOfTheLsmLayoutGoesThroughRecords(): Unit = {
+    val path = tempDir.resolve("lsm_layout").toString
+    val keys = (1 to 20).map(i => (s"p${i % 2}", s"key-$i"))
+    write(path, recordIndex(partitioned = false, numFileGroups = 2), "upsert", keys)
+    val keyRows = spark.createDataFrame((keys :+ (("p1", "absent"))).map(row => Row(row._2)).asJava, StructType(Seq(StructField("key", StringType))))
+
+    val metadataOfDefaultLayout = tableMetadata(path, Map.empty)
+    val expected = try {
+      val shards = RecordIndexShards.of(metadataOfDefaultLayout, partitioned = false, HOption.empty())
+      Assertions.assertTrue(shards.readsStoredBytes)
+      val locations = RecordIndexLookup.locate(keyRows, shards, locationColumns)
+      val located = locations.collect().map(_.toSeq).toSet
+      Assertions.assertEquals(keys.size.toLong, lookupNode(locations).metrics("numDecodedEntries").value)
+      located
+    } finally {
+      metadataOfDefaultLayout.close()
+    }
+    Assertions.assertEquals(keys.map(_._2).toSet, expected.map(_.head))
+
+    // The layout a metadata table has when a writer of another engine created it
+    val metadataMetaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(HoodieTableMetadata.getMetadataTableBasePath(path))
+      .build()
+    val layout = new java.util.Properties()
+    layout.setProperty(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key, HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue())
+    HoodieTableConfig.update(metadataMetaClient.getStorage, metadataMetaClient.getMetaPath, layout)
+
+    val metadata = tableMetadata(path, Map.empty)
+    try {
+      Assertions.assertTrue(metadata.getMetadataMetaClient.getTableConfig.isLSMTreeStorageLayout)
+      val shards = RecordIndexShards.of(metadata, partitioned = false, HOption.empty())
+      Assertions.assertFalse(shards.readsStoredBytes)
+      val locations = RecordIndexLookup.locate(keyRows, shards, locationColumns)
+      Assertions.assertEquals(expected, locations.collect().map(_.toSeq).toSet)
+      Assertions.assertEquals(keys.size + 1L, lookupNode(locations).metrics("numKeys").value)
+      Assertions.assertEquals(0L, lookupNode(locations).metrics("numDecodedEntries").value)
+    } finally {
+      metadata.close()
     }
   }
 
