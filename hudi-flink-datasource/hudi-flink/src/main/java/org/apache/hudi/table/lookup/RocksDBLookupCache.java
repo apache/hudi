@@ -19,10 +19,10 @@
 package org.apache.hudi.table.lookup;
 
 import org.apache.hudi.common.serialization.CustomSerializer;
-import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.common.util.collection.RocksDBDAO;
 
+import com.fasterxml.jackson.core.io.NumberOutput;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.core.memory.DataInputDeserializer;
@@ -40,10 +40,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * Off-heap {@link LookupCache} backed by RocksDB.
  *
  * <p>Data is stored on disk / in the OS page cache, keeping JVM heap usage minimal. Each lookup
- * key maps to one or more full dimension-table rows. The compound RocksDB key encodes the lookup
- * key bytes in hexadecimal plus a monotonic counter so that multiple rows sharing the same lookup
- * key can coexist in the store without overwriting each other. Retrieval is a prefix scan on the
- * hex-encoded lookup key.
+ * key maps to one or more full dimension-table rows. Each compound RocksDB key consists of the
+ * lookup key's byte length, the serialized key, and a decimal row counter. The length keeps
+ * distinct lookup keys in separate prefix scans. The decimal suffix preserves the iteration
+ * order of rows sharing a key.
  *
  * <p>Keys are serialized with Flink's {@link TypeSerializer} for the key {@link
  * org.apache.flink.table.types.logical.RowType}, and values (full rows) are serialized with the
@@ -55,15 +55,14 @@ public class RocksDBLookupCache implements LookupCache {
 
   private static final String COLUMN_FAMILY = "lookup_cache";
 
-  /** Separator between the hex-encoded key and the row counter in the compound RocksDB key. */
-  private static final String KEY_SEPARATOR = "_";
-
   private final TypeSerializer<RowData> keySerializer;
   private final TypeSerializer<RowData> rowSerializer;
   private final String rocksDbBasePath;
 
   /** Reusable serialization buffer — single-threaded use only. */
   private final DataOutputSerializer keyOutputBuffer = new DataOutputSerializer(64);
+  // A signed long needs at most 19 decimal digits and a minus sign.
+  private final byte[] counterBuffer = new byte[20];
   private final DataOutputSerializer rowOutputBuffer = new DataOutputSerializer(256);
   private final DataInputDeserializer rowInputBuffer = new DataInputDeserializer();
 
@@ -83,8 +82,10 @@ public class RocksDBLookupCache implements LookupCache {
 
   @Override
   public void addRow(RowData key, RowData row) throws IOException {
-    String compoundKey = serializeKeyToHex(key) + KEY_SEPARATOR + rowCounter++;
-    writeBuffer.add(rocksDBDAO, compoundKey, serializeRow(row));
+    serializeKeyPrefix(key);
+    int counterLength = NumberOutput.outputLong(rowCounter++, counterBuffer, 0);
+    keyOutputBuffer.write(counterBuffer, 0, counterLength);
+    writeBuffer.add(rocksDBDAO, keyOutputBuffer.getCopyOfBuffer(), serializeRow(row));
   }
 
   @Override
@@ -96,10 +97,10 @@ public class RocksDBLookupCache implements LookupCache {
   @Nullable
   public List<RowData> getRows(RowData key) throws IOException {
     flush();
-    String prefix = serializeKeyToHex(key) + KEY_SEPARATOR;
+    serializeKeyPrefix(key);
     List<RowData> result = new ArrayList<>();
-    rocksDBDAO.<byte[], IOException>prefixSearch(COLUMN_FAMILY, prefix,
-        (storedKey, bytes) -> result.add(deserializeRow(bytes)));
+    rocksDBDAO.<byte[], IOException>prefixSearchValues(COLUMN_FAMILY, keyOutputBuffer.getCopyOfBuffer(),
+        bytes -> result.add(deserializeRow(bytes)));
     return result.isEmpty() ? null : result;
   }
 
@@ -132,10 +133,11 @@ public class RocksDBLookupCache implements LookupCache {
     return dao;
   }
 
-  private String serializeKeyToHex(RowData key) throws IOException {
+  private void serializeKeyPrefix(RowData key) throws IOException {
     keyOutputBuffer.clear();
+    keyOutputBuffer.skipBytesToWrite(Integer.BYTES);
     keySerializer.serialize(key, keyOutputBuffer);
-    return StringUtils.toHexString(keyOutputBuffer.getCopyOfBuffer());
+    keyOutputBuffer.writeIntUnsafe(keyOutputBuffer.length() - Integer.BYTES, 0);
   }
 
   private byte[] serializeRow(RowData row) throws IOException {
@@ -157,12 +159,12 @@ public class RocksDBLookupCache implements LookupCache {
     private static final int MAX_ROWS = 1024;
     private static final int MAX_BYTES = 1024 * 1024;
 
-    private final List<Pair<String, byte[]>> entries = new ArrayList<>();
+    private final List<Pair<byte[], byte[]>> entries = new ArrayList<>();
     private long sizeInBytes;
 
-    private void add(RocksDBDAO dao, String key, byte[] value) {
+    private void add(RocksDBDAO dao, byte[] key, byte[] value) {
       entries.add(Pair.of(key, value));
-      sizeInBytes += key.length() + (long) value.length;
+      sizeInBytes += key.length + (long) value.length;
       if (entries.size() >= MAX_ROWS || sizeInBytes >= MAX_BYTES) {
         flush(dao);
       }
@@ -171,7 +173,7 @@ public class RocksDBLookupCache implements LookupCache {
     private void flush(RocksDBDAO dao) {
       if (!entries.isEmpty()) {
         dao.writeBatch(batch -> entries.forEach(
-            entry -> dao.putInBatch(batch, COLUMN_FAMILY, entry.getKey(), entry.getValue())));
+            entry -> dao.putRawKeyInBatch(batch, COLUMN_FAMILY, entry.getKey(), entry.getValue())));
         clear();
       }
     }
