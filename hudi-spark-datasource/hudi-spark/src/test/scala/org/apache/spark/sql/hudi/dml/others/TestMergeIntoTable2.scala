@@ -30,14 +30,14 @@ import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.{Column, DataFrame, Row}
 import org.apache.spark.sql.functions.{col, expr}
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.getLastCommitMetadata
 import org.slf4j.LoggerFactory
 
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.atomic.AtomicLong
 
-class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
+class TestMergeIntoTable2 extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
   private val log = LoggerFactory.getLogger(getClass)
 
   test("Test MergeInto for MOR table 2") {

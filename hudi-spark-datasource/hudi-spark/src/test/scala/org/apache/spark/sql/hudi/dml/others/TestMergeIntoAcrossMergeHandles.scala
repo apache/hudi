@@ -22,7 +22,7 @@ package org.apache.spark.sql.hudi.dml.others
 import org.apache.hudi.config.HoodieIndexConfig
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
 import org.junit.jupiter.api.Assertions.assertTrue
 
@@ -42,7 +42,7 @@ import scala.collection.JavaConverters._
  * The tables use the SIMPLE index, which cannot index log files, so MOR updates to a small file
  * group are merged into its base file through the merge handle rather than appended to a log file.
  */
-class TestMergeIntoAcrossMergeHandles extends HoodieSparkSqlTestBase {
+class TestMergeIntoAcrossMergeHandles extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
 
   private val tableTypes = Seq("cow", "mor")
 

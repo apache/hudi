@@ -28,10 +28,10 @@ import org.apache.hudi.common.model.HoodieRecordMerger.EVENT_TIME_BASED_MERGE_ST
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion}
 import org.apache.hudi.common.testutils.HoodieTestUtils
 
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.validateTableConfig
 
-class TestMergeModeEventTimeOrdering extends HoodieSparkSqlTestBase {
+class TestMergeModeEventTimeOrdering extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
   Seq(
     ("date", "date'2026-10-01'", "date'2026-10-02'", false),
     ("timestamp", "timestamp'2026-10-01 00:00:00'", "timestamp'2026-10-02 00:00:00'", false),

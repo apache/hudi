@@ -26,6 +26,8 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
 
+import java.util.concurrent.CopyOnWriteArrayList
+
 /**
  * A datasource write resolved by the writer's control plane: the operation, the merged write
  * options, the table, and the deduced writer schema.
@@ -102,6 +104,22 @@ object DataFrameWritePath {
 
   def isAvailable: Boolean = implementation.isDefined
 
+  private val selectionListeners = new CopyOnWriteArrayList[(DataFrameWriteSpec, Option[String]) => Unit]()
+
+  /**
+   * Runs `body` with `listener` told of every write the path is enabled for and [[select]] decides
+   * meanwhile, on the thread that decides it: the write, and the reason it stays on the RDD write
+   * path when it does. Tests assert the path of a write with it.
+   */
+  def listeningToSelections[T](listener: (DataFrameWriteSpec, Option[String]) => Unit)(body: => T): T = {
+    selectionListeners.add(listener)
+    try {
+      body
+    } finally {
+      selectionListeners.remove(listener)
+    }
+  }
+
   /**
    * The DataFrame write path for the write, when it is enabled and supports the write;
    * otherwise the write stays on the RDD write path.
@@ -116,6 +134,7 @@ object DataFrameWritePath {
         case None => Some("the hudi-spark-dataframe module is not on the classpath")
         case Some(path) => path.unsupportedReason(spec)
       }
+      selectionListeners.forEach(listener => listener(spec, reason))
       reason match {
         case Some(r) =>
           log.warn(s"$FALLBACK_LOG_PREFIX$r")

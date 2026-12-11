@@ -22,14 +22,14 @@ package org.apache.spark.sql.hudi.dml.others
 import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
 
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 
 /**
  * MERGE INTO under a global record-level index, run on the DataFrame write path and on the RDD
  * write path: each statement has to take the expected path, and both tables have to end up with
  * the rows the statements describe.
  */
-class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase {
+class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
 
   private val globalRecordLevelIndex = Seq(
     "hoodie.index.type" -> "GLOBAL_RECORD_LEVEL_INDEX",
