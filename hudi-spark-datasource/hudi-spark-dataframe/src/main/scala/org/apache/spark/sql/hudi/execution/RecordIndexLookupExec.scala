@@ -423,14 +423,14 @@ private class LocatedKeyIterator(keyRows: Iterator[InternalRow],
                                  lookupMetrics: HOption[Registry],
                                  numKeys: SQLMetric,
                                  numDecodedEntries: SQLMetric) extends Iterator[InternalRow] {
-  private val startNanos = System.nanoTime()
   private val keys: Array[Array[Byte]] = {
     val collected = new ArrayBuffer[Array[Byte]]()
     keyRows.foreach(row => collected += row.getUTF8String(0).getBytes)
-    val sorted = collected.toArray
-    java.util.Arrays.sort(sorted, (left: Array[Byte], right: Array[Byte]) => IOUtils.compareTo(left, right))
-    sorted
+    collected.toArray
   }
+  // The time of the lookup starts with the keys of the shard read from the shuffle, as that of a lookup through records does
+  private val startNanos = System.nanoTime()
+  java.util.Arrays.sort(keys, (left: Array[Byte], right: Array[Byte]) => IOUtils.compareTo(left, right))
   private val lookup = openLookup()
   private val writer = new LocatedKeyWriter()
   private val decoders = new java.util.IdentityHashMap[HoodieSchema, RecordIndexValueDecoder]()
