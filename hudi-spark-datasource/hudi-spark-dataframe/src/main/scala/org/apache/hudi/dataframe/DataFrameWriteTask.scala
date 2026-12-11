@@ -28,13 +28,13 @@ import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.table.read.{BufferedRecordMergerFactory, DeleteContext}
 import org.apache.hudi.common.util.{HoodieRecordUtils, Option => HOption, StringUtils}
 import org.apache.hudi.config.HoodieWriteConfig
-import org.apache.hudi.exception.HoodieClusteringUpdateException
+import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieUpsertException}
 import org.apache.hudi.execution.SparkLazyInsertIterable
 import org.apache.hudi.io.{AppendHandleFactory, CreateHandleFactory, HoodieMergeHandleFactory, HoodieWriteMergeHandle, MergeContext, MergeUtils}
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
 import org.apache.hudi.metadata.HoodieTableMetadataUtil
 import org.apache.hudi.table.HoodieTable
-import org.apache.hudi.table.action.commit.{BaseWriteHelper, BulkInsertDataInternalWriterHelper}
+import org.apache.hudi.table.action.commit.{BaseWriteHelper, BucketType, BulkInsertDataInternalWriterHelper}
 
 import org.apache.spark.sql.HoodieInternalRowUtils
 import org.apache.spark.sql.catalyst.InternalRow
@@ -148,21 +148,34 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
       val bucket = head.getString(bucketOrdinal)
       if (!bucket.startsWith(HoodieDataFrameWriter.INSERT_BUCKET_PREFIX)) {
         // The inserts of a run come first, so a run that starts with a tagged row has none.
-        if (!mergeOnRead || head.isNullAt(taggedOrdinal)) {
-          statuses ++= mergeBucket(buffered, bucket, recordFactory, taskContextSupplier)
-        } else {
-          statuses ++= appendBucket(buffered, bucket, recordFactory, taskContextSupplier)
+        statuses ++= upserting(BucketType.UPDATE, writeTaskIndex) {
+          if (!mergeOnRead || head.isNullAt(taggedOrdinal)) {
+            mergeBucket(buffered, bucket, recordFactory, taskContextSupplier)
+          } else {
+            appendBucket(buffered, bucket, recordFactory, taskContextSupplier)
+          }
         }
       } else {
         val bucketFileIdPrefix = DataFrameWriteTask.newFileIdPrefix(instantTime, writeTaskIndex, bucket)
-        if (recordBasedInserts || handlesTrackSecondaryIndexes) {
-          statuses ++= insertBucket(buffered, bucket, bucketFileIdPrefix, recordFactory, taskContextSupplier)
-        } else {
-          statuses ++= insertRowBucket(buffered, bucketFileIdPrefix, writeSchema, writeProjection, taskContextSupplier)
+        statuses ++= upserting(BucketType.INSERT, writeTaskIndex) {
+          if (recordBasedInserts || handlesTrackSecondaryIndexes) {
+            insertBucket(buffered, bucket, bucketFileIdPrefix, recordFactory, taskContextSupplier)
+          } else {
+            insertRowBucket(buffered, bucketFileIdPrefix, writeSchema, writeProjection, taskContextSupplier)
+          }
         }
       }
     }
     statuses.iterator
+  }
+
+  /** Writes a bucket run, failing as the write client's write of a bucket of the type fails. */
+  private def upserting(bucketType: BucketType, writeTaskIndex: Int)(write: => Seq[WriteStatus]): Seq[WriteStatus] = {
+    try {
+      write
+    } catch {
+      case t: Throwable => throw new HoodieUpsertException(s"Error upserting bucketType $bucketType for partition :$writeTaskIndex", t)
+    }
   }
 
   /**

@@ -35,8 +35,8 @@ import org.apache.hudi.common.util.{MarkerUtils, Option => HOption}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.core.io.storage.HoodieIOFactory
 import org.apache.hudi.data.HoodieJavaRDD
-import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieException, HoodieInsertException, HoodieNotSupportedException,
-  HoodieValidationException}
+import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieEarlyConflictDetectionException, HoodieException, HoodieInsertException,
+  HoodieNotSupportedException, HoodieValidationException, HoodieWriteConflictException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.io.storage.row.HoodieRowParquetWriteSupport
 import org.apache.hudi.keygen.SimpleKeyGenerator
@@ -2949,6 +2949,71 @@ class TestHoodieDataFrameWriter {
   /** The name of the base path of a table, by which the recording test classes key what they record. */
   private def tableNameOf(path: String): String = new StoragePath(path).getName
 
+  @Test
+  def testConcurrentWritersOfAFileGroupOnBothPaths(): Unit = {
+    // A writer is held inside its write tasks, after its merge handle has created its marker, while a
+    // second writer updates the same file group. With early conflict detection the second writer
+    // finds the marker and fails; without it the second writer commits and the first one fails
+    // its conflict resolution at commit.
+    val multiWriter = Map(
+      "hoodie.write.concurrency.mode" -> "optimistic_concurrency_control",
+      "hoodie.write.lock.provider" -> "org.apache.hudi.client.transaction.lock.InProcessLockProvider",
+      "hoodie.cleaner.policy.failed.writes" -> "LAZY",
+      "hoodie.write.markers.type" -> "DIRECT",
+      // Records of the record path are Spark records, which it writes with the held write support.
+      "hoodie.write.record.merge.custom.implementation.classes" -> "org.apache.hudi.DefaultSparkRecordMerger")
+    Seq(true, false).foreach { earlyDetection =>
+      val byPath = Seq("true", "false").map { enabled =>
+        val what = s"early conflict detection $earlyDetection, dataframe path $enabled"
+        val path = tempDir.resolve(s"test_table_concurrent_writers_${earlyDetection}_$enabled").toString
+        val opts = multiWriter ++ Map(
+          "hoodie.write.concurrency.early.conflict.detection.enable" -> earlyDetection.toString,
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writeHudi(Seq(("w1", "p1", 1L, "a1"), ("w2", "p1", 1L, "a2")), "insert", path, opts)
+        val held = BlockingRowWriteSupport.hold(tableNameOf(path))
+        val first = new java.util.concurrent.FutureTask[Option[Throwable]](() => {
+          try {
+            writeHudi(Seq(("w1", "p1", 2L, "b1")), "upsert", path, opts ++ Map(
+              "hoodie.parquet.spark.row.write.support.class" -> classOf[BlockingRowWriteSupport].getName,
+              BlockingRowWriteSupport.TABLE -> tableNameOf(path)))
+            None
+          } catch {
+            case e: Throwable => Some(e)
+          }
+        })
+        new Thread(first).start()
+        Assertions.assertTrue(held.reached.await(120, java.util.concurrent.TimeUnit.SECONDS), s"$what: the first writer was not held")
+        val second = try {
+          writeHudi(Seq(("w2", "p1", 2L, "b2")), "upsert", path, opts)
+          None
+        } catch {
+          case e: Throwable => Some(e)
+        } finally {
+          held.release.countDown()
+        }
+        val firstOutcome = first.get(300, java.util.concurrent.TimeUnit.SECONDS)
+        // The Hudi failures in the causes of each writer's failure.
+        def hudiFailures(error: Option[Throwable]): Seq[String] = error.toSeq
+          .flatMap(e => Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq)
+          .map(_.getClass.getName).filter(_.startsWith("org.apache.hudi"))
+        (hudiFailures(firstOutcome), hudiFailures(second), readAsMap(path))
+      }
+      val (firstFailures, secondFailures, rows) = byPath.head
+      if (earlyDetection) {
+        Assertions.assertEquals(Seq.empty, firstFailures, s"early conflict detection: failures of the first writer")
+        Assertions.assertTrue(secondFailures.contains(classOf[HoodieEarlyConflictDetectionException].getName),
+          s"early conflict detection: failures of the second writer $secondFailures")
+        Assertions.assertEquals(Map("w1" -> (2L, "b1", "w1"), "w2" -> (1L, "a2", "w2")), rows, "early conflict detection: rows")
+      } else {
+        Assertions.assertTrue(firstFailures.contains(classOf[HoodieWriteConflictException].getName),
+          s"conflict resolution: failures of the first writer $firstFailures")
+        Assertions.assertEquals(Seq.empty, secondFailures, s"conflict resolution: failures of the second writer")
+        Assertions.assertEquals(Map("w1" -> (1L, "a1", "w1"), "w2" -> (2L, "b2", "w2")), rows, "conflict resolution: rows")
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"early conflict detection $earlyDetection: failures and rows")
+    }
+  }
+
   /** The completed instants of the active timeline by action, and the number of archived ones. */
   private def timelineShape(path: String): (Map[String, Int], Int) = {
     val metaClient = metaClientOf(path)
@@ -3298,6 +3363,38 @@ class FailingPreWriteValidator extends PreWriteValidator {
                            engineContext: HoodieEngineContext,
                            recordsOpt: HOption[HoodieData[HoodieRecord[T]]]): Unit =
     throw new HoodieValidationException(s"Failing the write of $instantTime")
+}
+
+/** A write support that holds the first write of a row of the table [[BlockingRowWriteSupport.TABLE]] names until released. */
+class BlockingRowWriteSupport(conf: Configuration, structType: StructType, bloomFilterOpt: HOption[BloomFilter], config: HoodieConfig)
+  extends HoodieRowParquetWriteSupport(conf, structType, bloomFilterOpt, config) {
+
+  private val table = config.getString(BlockingRowWriteSupport.TABLE)
+
+  override def write(row: InternalRow): Unit = {
+    Option(table).flatMap(name => Option(BlockingRowWriteSupport.holds.remove(name))).foreach { hold =>
+      hold.reached.countDown()
+      hold.release.await(300, java.util.concurrent.TimeUnit.SECONDS)
+    }
+    super.write(row)
+  }
+}
+
+object BlockingRowWriteSupport {
+
+  val TABLE = "hoodie.test.blocking.write.support.table"
+
+  /** The first write of a row reached the hold, and the hold is released. */
+  case class Hold(reached: java.util.concurrent.CountDownLatch, release: java.util.concurrent.CountDownLatch)
+
+  private val holds = new ConcurrentHashMap[String, Hold]()
+
+  /** Holds the next write of a row of the table named `table`. */
+  def hold(table: String): Hold = {
+    val hold = Hold(new java.util.concurrent.CountDownLatch(1), new java.util.concurrent.CountDownLatch(1))
+    holds.put(table, hold)
+    hold
+  }
 }
 
 /** A commit callback that records the messages of each table, by the name of its base path. */
