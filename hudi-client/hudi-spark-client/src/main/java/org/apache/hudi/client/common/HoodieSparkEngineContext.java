@@ -34,6 +34,7 @@ import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.function.SerializablePairFlatMapFunction;
 import org.apache.hudi.common.function.SerializablePairFunction;
 import org.apache.hudi.common.metrics.Registry;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Functions;
 import org.apache.hudi.common.util.Option;
@@ -371,6 +372,14 @@ public class HoodieSparkEngineContext extends HoodieEngineContext {
       return new AvroReaderContextFactory(metaClient, new TypedProperties());
     }
     return getEngineReaderContextFactory(metaClient);
+  }
+
+  @Override
+  public ReaderContextFactory<?> getReaderContextFactory(HoodieTableMetaClient metaClient, HoodieSchema schemaIfAbsent) {
+    if (metaClient.isMetadataTable()) {
+      return getReaderContextFactory(metaClient);
+    }
+    return new SparkReaderContextFactory(this, metaClient, Option.of(schemaIfAbsent));
   }
 
   @Override

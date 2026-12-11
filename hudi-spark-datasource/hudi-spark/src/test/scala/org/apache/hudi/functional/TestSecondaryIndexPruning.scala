@@ -1904,6 +1904,8 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
    *  - upsert: the creating write updates the secondary key of an existing key, first written without the record index;
    *  - insert: the creating write inserts a new key;
    *  - first_write: the first write of the table creates it with the record index and the secondary index;
+   *  - first_write_orc: the same with ORC base files, whose reader needs the schema of the table before its first commit.
+   *    Only the index entries are checked: a query of the table fails in the ORC reader, also without an index;
    *  - second_index: the table already has a secondary index on another column;
    *  - move_partition: the creating write moves a key to another partition;
    *  - bulk_insert: the creating write is a bulk_insert with the row writer;
@@ -1952,6 +1954,9 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
       case "first_write" =>
         write(rows :+ row3, createIndexOpts, INSERT_OPERATION_OPT_VAL)
         ("row3", row3Entries)
+      case "first_write_orc" =>
+        write(rows :+ row3, createIndexOpts + (HoodieTableConfig.BASE_FILE_FORMAT.key -> HoodieFileFormat.ORC.name), INSERT_OPERATION_OPT_VAL)
+        ("row3", row3Entries)
       case "second_index" =>
         write(rows, indexOpts("idx_ts", "ts"), INSERT_OPERATION_OPT_VAL)
         write(Seq(row1Updated), createIndexOpts, UPSERT_OPERATION_OPT_VAL)
@@ -1995,7 +2000,7 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
         ("row3", row3Entries)
     }
 
-    if (scenario != "bulk_insert_commit_time_only") {
+    if (scenario != "bulk_insert_commit_time_only" && scenario != "first_write_orc") {
       assertRecordKeysWithAndWithoutDataSkipping(hudiOpts, "not_record_key_col = 'xyz'", Seq(recordKey))
     }
     checkSecondaryIndexEntries(expected)
@@ -2461,7 +2466,7 @@ object TestSecondaryIndexPruning {
     // a merge-on-read table populates all the meta fields
     java.util.stream.Stream.of(Seq("COPY_ON_WRITE", "MERGE_ON_READ")
       .flatMap(tableType => scenarios.map(scenario => arguments(tableType, scenario))) :+
-      arguments("COPY_ON_WRITE", "bulk_insert_commit_time_only"): _*)
+      arguments("COPY_ON_WRITE", "bulk_insert_commit_time_only") :+ arguments("COPY_ON_WRITE", "first_write_orc"): _*)
   }
 
   /**

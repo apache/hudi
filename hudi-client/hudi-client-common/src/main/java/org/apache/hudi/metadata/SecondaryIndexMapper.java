@@ -23,6 +23,7 @@ import org.apache.hudi.client.IndexStats;
 import org.apache.hudi.client.SecondaryIndexStats;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
@@ -48,13 +49,14 @@ public class SecondaryIndexMapper extends MetadataIndexMapper {
   private final HoodieSchema tableSchema;
 
   public SecondaryIndexMapper(HoodieWriteConfig dataWriteConfig, HoodieTableMetaClient dataMetaClient, Set<String> secondaryIndexPartitions,
-                              String instantTime, ReaderContextFactory<?> readerContextFactory) {
+                              String instantTime, HoodieEngineContext engineContext) {
     super(dataWriteConfig);
     this.dataMetaClient = dataMetaClient;
     this.secondaryIndexPartitions = secondaryIndexPartitions;
     this.instantTime = instantTime;
-    this.readerContextFactory = readerContextFactory;
     this.tableSchema = SecondaryIndexRecordGenerationUtils.resolveTableSchemaWithMetaFields(dataMetaClient, dataWriteConfig);
+    // the first commit of the table has no schema in the table yet, which a reader of ORC files needs
+    this.readerContextFactory = engineContext.getReaderContextFactory(dataMetaClient, tableSchema);
   }
 
   /**

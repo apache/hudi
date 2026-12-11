@@ -898,8 +898,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
               if (RECORD_INDEX.equals(key)) {
                 return new RecordIndexMapper(dataWriteConfig);
               }
-              return new SecondaryIndexMapper(dataWriteConfig, dataMetaClient, secondaryIndexPartitionsToTag, instantTime,
-                  engineContext.getReaderContextFactory(dataMetaClient));
+              return new SecondaryIndexMapper(dataWriteConfig, dataMetaClient, secondaryIndexPartitionsToTag, instantTime, engineContext);
             }
         ));
 

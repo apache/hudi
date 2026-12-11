@@ -21,6 +21,7 @@ package org.apache.hudi.metadata;
 import org.apache.hudi.avro.model.HoodieRecordIndexInfo;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.data.HoodieListData;
+import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.EmptyHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieAvroRecord;
 import org.apache.hudi.common.model.HoodieKey;
@@ -179,7 +180,7 @@ public class TestMetadataIndexMapper extends HoodieCommonTestHarness {
     try (MockedStatic<SecondaryIndexRecordGenerationUtils> utils = mockStatic(SecondaryIndexRecordGenerationUtils.class)) {
       utils.when(() -> SecondaryIndexRecordGenerationUtils.resolveTableSchemaWithMetaFields(any(), any())).thenReturn(null);
       SecondaryIndexMapper secondaryIndexMapper = new SecondaryIndexMapper(writeConfig, mock(HoodieTableMetaClient.class),
-          Collections.singleton("secondary_index_updated"), InProcessTimeGenerator.createNewInstantTime(), null);
+          Collections.singleton("secondary_index_updated"), InProcessTimeGenerator.createNewInstantTime(), mock(HoodieEngineContext.class));
       List<HoodieRecord> records = new ArrayList<>();
       secondaryIndexMapper.apply(writeStatus).forEachRemaining(records::add);
       assertEquals(1, records.size());
