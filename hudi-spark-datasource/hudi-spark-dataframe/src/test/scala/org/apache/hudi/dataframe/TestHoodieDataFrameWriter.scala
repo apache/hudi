@@ -1402,6 +1402,18 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testGlobalIndexMovesAKeyToAnotherPartitionUnderTheWriteMergeHandle(): Unit = {
+    // The record of the key is deleted from the file group of the partition it leaves.
+    val rows = writeOnBothPaths("test_table_global_move_write_merge_handle",
+      Map("hoodie.index.type" -> "GLOBAL_SIMPLE",
+        "hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle"),
+      Seq(
+        "insert" -> Seq(("g1", "pA", 5L, "a1"), ("g2", "pA", 5L, "a2")),
+        "upsert" -> Seq(("g1", "pB", 6L, "moved"))))
+    Assertions.assertEquals(Seq(("g1", "pB", 6L, "moved"), ("g2", "pA", 5L, "a2")), rows)
+  }
+
+  @Test
   def testDeleteOperation(): Unit = {
     Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
       val rows = writeOnBothPaths(s"test_table_delete_$tableType",

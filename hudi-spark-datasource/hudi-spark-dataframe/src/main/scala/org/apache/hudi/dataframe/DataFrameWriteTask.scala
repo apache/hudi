@@ -21,7 +21,7 @@ import org.apache.hudi.{AvroConversionUtils, HoodieCreateRecordUtils}
 import org.apache.hudi.client.WriteStatus
 import org.apache.hudi.common.avro.HoodieAvroUtils
 import org.apache.hudi.common.engine.{ReaderContextFactory, TaskContextSupplier}
-import org.apache.hudi.common.model.{HoodieEmptyRecord, HoodieFileGroupId, HoodieKey, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieSparkRecord, WriteOperationType}
+import org.apache.hudi.common.model.{HoodieEmptyRecord, HoodieFileGroupId, HoodieKey, HoodieOperation, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieSparkRecord, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaCache}
 import org.apache.hudi.common.table.HoodieTableConfig
@@ -222,8 +222,9 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
       // records, so each record needs its own copy.
       val dataRow = dataProjection(row).copy()
       if (isDelete) {
-        new HoodieSparkRecord(key, dataRow, writerSchema, false,
-          null.asInstanceOf[org.apache.hudi.common.model.HoodieOperation],
+        // The delete is also the operation of the record, which a copy of the record keeps: a merge handle that
+        // copies its incoming records would write the record as an update otherwise.
+        new HoodieSparkRecord(key, dataRow, writerSchema, false, HoodieOperation.DELETE,
           null.asInstanceOf[Comparable[_]], true)
       } else {
         new HoodieSparkRecord(key, dataRow, writerSchema, false)

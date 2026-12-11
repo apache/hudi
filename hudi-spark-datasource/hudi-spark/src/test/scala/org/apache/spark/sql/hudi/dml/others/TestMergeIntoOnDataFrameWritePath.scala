@@ -344,6 +344,16 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  test("Test MergeInto deletes by its clauses in the plan of the write under the merge handle that merges through the record merger") {
+    withSQLConf("hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle") {
+      for (dataFrameWritePath <- Seq(false, true)) {
+        val merges = Seq[(String, String) => String](conditionalClauses, updateOfWrittenKeys, insertOnly, deleteOnly)
+        assertResult(afterClauses, s"commit time ordering, DataFrame write path: $dataFrameWritePath")(
+          mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, merges))
+      }
+    }
+  }
+
   /** Two DELETE clauses with an UPDATE clause between them: key 3 takes the update, as its row fails the first DELETE. */
   private def twoDeleteClauses(tableName: String, sourceName: String): String =
     s"""
