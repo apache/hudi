@@ -36,7 +36,7 @@ import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieRecordUtils,
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.config.{HoodieInternalConfig, HoodieWriteConfig}
 import org.apache.hudi.data.HoodieJavaRDD
-import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplicateKeyException, HoodieInsertException, HoodieUpsertException}
+import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplicateKeyException, HoodieInsertException, HoodieRecordCreationException, HoodieUpsertException}
 import org.apache.hudi.index.{HoodieIndex, SparkHoodieIndexFactory}
 import org.apache.hudi.io.HoodieKeyLocationFetchHandle
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
@@ -181,7 +181,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (() => readsSource.exists(attr => !sourceColumns.get(attr.exprId).exists(name => spec.inputSchema.fieldNames.count(_ == name) == 1)),
         "MERGE INTO clauses that read a column the rows of the write do not carry under a name of its own"),
       (() => writeConfig.getRecordMerger.getRecordType != HoodieRecordType.SPARK,
-        "MERGE INTO clauses evaluated in the plan of a write of Avro records"))
+        "MERGE INTO clauses evaluated in the plan of a write of Avro records"),
+      // The pre-write validators are given the records of the statement, which its payload makes.
+      (() => StringUtils.nonEmpty(writeConfig.getPreWriteValidators),
+        "MERGE INTO clauses evaluated in the plan of a write with pre-write validators"))
   }
 
   /** The schema of the rows the write hands to the file writers: the one the clauses of a MERGE INTO give them, or that of the input. */
@@ -288,7 +291,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * The exception the write client's own write of the operation raises for `e`: a prepped upsert
    * or delete raises `e` as it is, a delete raises a delete failure, and the other writes an upsert
    * failure. The schema check and the duplicate key check of an insert run before that write, and
-   * their insert failures are raised as they are.
+   * their insert failures are raised as they are, as is a failure to make the records of the rows.
    */
   private def writeFailure(spec: DataFrameWriteSpec, instantTime: String, e: Throwable): Throwable = {
     val operation = spec.operation
@@ -297,7 +300,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val deletes = operation == WriteOperationType.DELETE
     e match {
       case _ if spec.keysFromMetaColumns && (operation == WriteOperationType.UPSERT || deletes) => e
-      case _: HoodieUpsertException => e
+      case _: HoodieUpsertException | _: HoodieRecordCreationException => e
       case _: HoodieInsertException if inserts => e
       case _ if deletes => new HoodieUpsertException(s"Failed to delete for commit time $instantTime", e)
       case _ => new HoodieUpsertException(s"Failed to upsert for commit time $instantTime", e)
@@ -353,7 +356,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       case WriteOperationType.DELETE =>
       case _ => table.validateInsertSchema()
     }
-    client.preWrite(instantTime, clientOperation, table.getMetaClient)
+    // The pre-write validators are given the records the write client is given for the rows, made for them alone.
+    val preWriteRecords: HOption[HoodieData[HoodieRecord[AnyRef]]] = spec.recordWriteRecords
+      .filter(_ => StringUtils.nonEmpty(writeConfig.getPreWriteValidators))
+      .map(records => HOption.of[HoodieData[HoodieRecord[AnyRef]]](
+        HoodieJavaRDD.of(records(client, instantTime).asInstanceOf[JavaRDD[HoodieRecord[AnyRef]]])))
+      .getOrElse(HOption.empty())
+    client.asInstanceOf[SparkRDDWriteClient[AnyRef]].preWrite(instantTime, clientOperation, table.getMetaClient, preWriteRecords)
     countWrite(writeConfig.getBasePath)
     if (payloadDecides(writeConfig)) {
       increment(payloadWriteCounts, writeConfig.getBasePath)

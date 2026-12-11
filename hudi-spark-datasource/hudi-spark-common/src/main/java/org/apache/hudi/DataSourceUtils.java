@@ -257,16 +257,23 @@ public class DataSourceUtils {
       String instantTime, boolean isPrepped) {
 
     if (isPrepped) {
-      HoodieRecord.HoodieRecordType recordType = client.getConfig().getRecordMerger().getRecordType();
-      JavaRDD<HoodieRecord> records = hoodieKeysAndLocations.map(tuple -> {
-        HoodieRecord record = new HoodieEmptyRecord(tuple._1, recordType);
-        record.setCurrentLocation(tuple._2.get());
-        return record;
-      });
+      JavaRDD<HoodieRecord> records = preppedDeleteRecords(client.getConfig().getRecordMerger().getRecordType(), hoodieKeysAndLocations);
       return new HoodieWriteResult(client.deletePrepped(records, instantTime));
     }
 
     return new HoodieWriteResult(client.delete(hoodieKeysAndLocations.map(tuple -> tuple._1()), instantTime));
+  }
+
+  /**
+   * The records of a prepped delete: an empty record of the given type per key, at its location.
+   */
+  public static JavaRDD<HoodieRecord> preppedDeleteRecords(HoodieRecord.HoodieRecordType recordType,
+                                                           JavaRDD<Tuple2<HoodieKey, Option<HoodieRecordLocation>>> hoodieKeysAndLocations) {
+    return hoodieKeysAndLocations.map(tuple -> {
+      HoodieRecord record = new HoodieEmptyRecord(tuple._1, recordType);
+      record.setCurrentLocation(tuple._2.get());
+      return record;
+    });
   }
 
   public static HoodieWriteResult doDeletePartitionsOperation(SparkRDDWriteClient client, List<String> partitionsToDelete,

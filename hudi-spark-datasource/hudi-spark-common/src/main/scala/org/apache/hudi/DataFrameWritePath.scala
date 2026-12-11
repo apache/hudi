@@ -18,11 +18,12 @@
 package org.apache.hudi
 
 import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient}
-import org.apache.hudi.common.model.{HoodieCommitMetadata, WriteOperationType}
+import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieRecord, WriteOperationType}
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.exception.HoodieNotSupportedException
 
+import org.apache.spark.api.java.JavaRDD
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression}
 import org.apache.spark.sql.types.{StructField, StructType}
@@ -43,6 +44,9 @@ import java.util.concurrent.CopyOnWriteArrayList
  * @param streaming whether the write is a micro-batch of the streaming sink.
  * @param mergeClauses the clauses of a MERGE INTO for the write to evaluate on its rows, which are
  *                     then the rows of the source of the statement.
+ * @param recordWriteRecords the records the RDD write path gives the write client for the rows,
+ *                           made for an instant started by the given client. The write hands them
+ *                           to the pre-write validators, which the write client gives them to.
  */
 case class DataFrameWriteSpec(operation: WriteOperationType,
                               parameters: Map[String, String],
@@ -52,7 +56,8 @@ case class DataFrameWriteSpec(operation: WriteOperationType,
                               keysFromMetaColumns: Boolean,
                               locationFromMetaColumns: Boolean,
                               streaming: Boolean,
-                              mergeClauses: Option[MergeIntoClauses] = None)
+                              mergeClauses: Option[MergeIntoClauses] = None,
+                              recordWriteRecords: Option[(SparkRDDWriteClient[_], String) => JavaRDD[HoodieRecord[_]]] = None)
 
 /**
  * The clauses of a MERGE INTO statement as expressions the write evaluates on its input rows once

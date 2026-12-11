@@ -32,6 +32,7 @@ import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.util.{MarkerUtils, Option => HOption}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.core.io.storage.HoodieIOFactory
+import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieException, HoodieInsertException, HoodieNotSupportedException,
   HoodieValidationException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
@@ -2766,19 +2767,53 @@ class TestHoodieDataFrameWriter {
     }
   }
 
-  @Disabled("The DataFrame write path runs the pre-write validators without the records of the write")
   @Test
   def testPreWriteValidatorsSeeTheRecordsOnBothPaths(): Unit = {
-    Seq("insert", "upsert").foreach { operation =>
-      Seq("true", "false").foreach { enabled =>
-        val path = tempDir.resolve(s"test_table_pre_write_validator_${operation}_$enabled").toString
-        writeHudi(Seq(("v1", "p1", 1L, "a1"), ("v2", "p1", 1L, "a2"), ("v3", "p2", 1L, "a3")), operation, path,
-          Map("hoodie.prewrite.validators" -> classOf[RecordCountingPreWriteValidator].getName,
-            DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
-        Assertions.assertEquals(Some(3L), RecordCountingPreWriteValidator.seen.get(new StoragePath(path).getName).flatten,
-          s"records the pre-write validator saw, $operation, dataframe path $enabled")
+    val validator = Map("hoodie.prewrite.validators" -> classOf[RecordCountingPreWriteValidator].getName)
+    val table = Seq(("v1", "p1", 1L, "a1"), ("v2", "p1", 1L, "a2"), ("v3", "p2", 1L, "a3"))
+    // (case, write after the table above, options, the keys the validator sees; none for no records)
+    val cases: Seq[(String, (String, Seq[(String, String, Long, String)]), Map[String, String], Option[Seq[String]])] = Seq(
+      ("insert", "insert" -> Seq(("v4", "p1", 2L, "b4"), ("v5", "p3", 2L, "b5")), Map.empty, Some(Seq("v4", "v5"))),
+      // The record key repeats in the input; the write combines them after the validators.
+      ("upsert", "upsert" -> Seq(("v1", "p1", 2L, "b1"), ("v1", "p1", 3L, "c1"), ("v6", "p2", 2L, "b6")), Map.empty,
+        Some(Seq("v1", "v1", "v6"))),
+      ("insert overwrite", "insert_overwrite" -> Seq(("v7", "p1", 2L, "b7")), Map.empty, Some(Seq("v7"))),
+      // The keys the table already has are dropped before the validators see the records.
+      ("insert dropping duplicates", "insert" -> Seq(("v1", "p1", 2L, "b1"), ("v8", "p2", 2L, "b8")),
+        Map("hoodie.datasource.insert.dup.policy" -> "drop"), Some(Seq("v8"))),
+      // A delete gives the write client keys and no records.
+      ("delete", "delete" -> Seq(("v2", "p1", 2L, "a2")), Map.empty, None))
+    cases.foreach { case (name, (operation, rows), opts, expectedKeys) =>
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_pre_write_validator_${name.replace(' ', '_')}_$enabled").toString
+        val pathOpts = Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writeHudi(table, "insert", path, pathOpts)
+        writeHudi(rows, operation, path, pathOpts ++ opts ++ validator)
+        val seen = RecordCountingPreWriteValidator.seen.get(new StoragePath(path).getName).flatten
+        Assertions.assertEquals(expectedKeys, seen.map(_._1.sorted), s"$name: records the pre-write validator saw, dataframe path $enabled")
+        seen
       }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$name: records the pre-write validator saw")
     }
+    // A delete of a table without a record key is a prepped delete of the rows read from the table, whose records
+    // are given to the write client.
+    val byPath = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_pre_write_validator_prepped_delete_$enabled").toString
+      val keyless = writeOptions("insert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)) -
+        DataSourceWriteOptions.RECORDKEY_FIELD.key
+      makeDf(table).write.format("hudi").options(keyless).mode(SaveMode.Append).save(path)
+      val before = HoodieDataFrameWriter.writeCount(path)
+      spark.read.format("hudi").load(path).where("key = 'v2'").write.format("hudi")
+        .options(keyless ++ validator + (DataSourceWriteOptions.OPERATION.key -> "delete"))
+        .mode(SaveMode.Append).save(path)
+      Assertions.assertEquals(before + (if (enabled.toBoolean) 1 else 0), HoodieDataFrameWriter.writeCount(path),
+        s"prepped delete: the write did not take the expected write path, dataframe path $enabled")
+      Assertions.assertEquals(Seq("v1", "v3"), spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).sorted.toSeq)
+      val seen = RecordCountingPreWriteValidator.seen.get(new StoragePath(path).getName).flatten
+      Assertions.assertEquals(Some(1), seen.map(_._1.size), s"prepped delete: records the pre-write validator saw, dataframe path $enabled")
+      seen.map(_._2)
+    }
+    Assertions.assertEquals(byPath(1), byPath.head, "prepped delete: records the pre-write validator saw")
   }
 }
 
@@ -2878,7 +2913,7 @@ object FailingRowWriteSupport {
 class TaggedWriteStatus(trackSuccessRecords: java.lang.Boolean, failureFraction: java.lang.Double, isMetadataTable: java.lang.Boolean)
   extends WriteStatus(trackSuccessRecords, failureFraction, isMetadataTable)
 
-/** A pre-write validator that records how many records it was given, by the name of the base path. */
+/** A pre-write validator that records the records it was given, by the name of the base path. */
 class RecordCountingPreWriteValidator extends PreWriteValidator {
 
   override def validate[T](instantTime: String,
@@ -2887,13 +2922,19 @@ class RecordCountingPreWriteValidator extends PreWriteValidator {
                            writeConfig: HoodieWriteConfig,
                            engineContext: HoodieEngineContext,
                            recordsOpt: HOption[HoodieData[HoodieRecord[T]]]): Unit = {
-    RecordCountingPreWriteValidator.seen.put(metaClient.getBasePath.getName,
-      if (recordsOpt.isPresent) Some(recordsOpt.get.count()) else None)
+    RecordCountingPreWriteValidator.seen.put(metaClient.getBasePath.getName, if (recordsOpt.isPresent) {
+      val records = HoodieJavaRDD.getJavaRDD(recordsOpt.get).rdd.map(record => (record.getRecordKey, record.getClass.getName)).collect()
+      Some((records.map(_._1).toSeq, records.map(_._2).toSet))
+    } else {
+      None
+    })
   }
 }
 
 object RecordCountingPreWriteValidator {
-  val seen: scala.collection.concurrent.Map[String, Option[Long]] = new ConcurrentHashMap[String, Option[Long]]().asScala
+  /** The record keys and record classes the validator was given, by the name of the base path. */
+  val seen: scala.collection.concurrent.Map[String, Option[(Seq[String], Set[String])]] =
+    new ConcurrentHashMap[String, Option[(Seq[String], Set[String])]]().asScala
 }
 
 /** A key generator of the user's that appends column `e1`, which no key generator option names, to the record key. */
