@@ -1,0 +1,162 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package org.apache.spark.sql.hudi.command
+
+import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, MergeIntoClause, MergeIntoClauses}
+import org.apache.hudi.DataSourceWriteOptions.{DATAFRAME_WRITE_PATH_ENABLE, OPERATION}
+import org.apache.hudi.common.schema.HoodieSchema
+import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.exception.HoodieException
+
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.HoodieCatalystExpressionUtils.attributeEquals
+import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InsertAction, MergeIntoTable, UpdateAction}
+import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.{castIfNeeded, isMetaField}
+import org.apache.spark.sql.hudi.command.HoodieCommandMetrics.updateCommitMetrics
+
+/**
+ * The part of a MERGE INTO command that writes the statement with its clauses evaluated in the plan of the DataFrame
+ * write path, and reports what the statement wrote as its metrics.
+ */
+trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand {
+
+  def mergeInto: MergeIntoTable
+
+  protected def sparkSession: SparkSession
+
+  protected def hoodieCatalogTable: HoodieCatalogTable
+
+  protected def targetTableType: String
+
+  /** The id each range checked source key column of the statement is projected under in the source rows. */
+  protected def rangeCheckedKeyIds: scala.collection.Map[ExprId, ExprId]
+
+  protected def updatingActions: Seq[UpdateAction]
+
+  protected def insertingActions: Seq[InsertAction]
+
+  /** The write options of the statement, without a payload class or a record merger of its own. */
+  protected def clauseWriteParameters: Map[String, String]
+
+  protected def getOperationType(parameters: Map[String, String]): String
+
+  protected def getTableSchema: HoodieSchema
+
+  protected def asksForCardinalityCheck(parameters: Map[String, String]): Boolean
+
+  protected def indexSupportsCardinalityCheck(parameters: Map[String, String]): Boolean
+
+  protected def movesRecordsOffLookup(parameters: Map[String, String]): Boolean
+
+  override lazy val metrics: Map[String, SQLMetric] = HoodieCommandMetrics.metrics
+
+  /**
+   * The clauses of the statement as expressions over the rows of `sourceDF` and the data columns of the table, for
+   * a write that evaluates them on its rows: the matched clauses in the order written, where an update clause keeps
+   * the stored value of a column it does not assign, and the not-matched clauses, where an insert clause leaves
+   * such a column null. None when a clause assigns anything but a column.
+   */
+  protected def mergeIntoClauses(sourceDF: DataFrame): Option[MergeIntoClauses] = {
+    val targetOutput = mergeInto.targetTable.output.filterNot(attr => isMetaField(attr.name))
+    def onSourceRows(expr: Expression): Expression = expr.transform {
+      case attr: AttributeReference if rangeCheckedKeyIds.contains(attr.exprId) => attr.withExprId(rangeCheckedKeyIds(attr.exprId))
+    }
+    def values(assignments: Seq[Assignment], unassigned: Attribute => Expression): Seq[Expression] = targetOutput.map { attr =>
+      assignments.collectFirst {
+        case Assignment(assigned: Attribute, value) if attributeEquals(assigned, attr) => castIfNeeded(onSourceRows(value), attr.dataType)
+      }.getOrElse(unassigned(attr))
+    }
+    val assignsColumns = (updatingActions.flatMap(_.assignments) ++ insertingActions.flatMap(_.assignments))
+      .forall(_.key.isInstanceOf[Attribute])
+    if (assignsColumns) {
+      Some(MergeIntoClauses(
+        sourceDF.queryExecution.analyzed.output,
+        targetOutput,
+        mergeInto.matchedActions.map {
+          case update: UpdateAction => MergeIntoClause(update.condition.map(onSourceRows), Some(values(update.assignments, attr => attr)))
+          case action => MergeIntoClause(action.condition.map(onSourceRows), None)
+        },
+        insertingActions.map { insert =>
+          MergeIntoClause(insert.condition.map(onSourceRows), Some(values(insert.assignments, attr => Literal(null, attr.dataType))))
+        }))
+    } else {
+      None
+    }
+  }
+
+  /**
+   * Writes the statement with its clauses evaluated on the rows of the write, with no payload class and no record
+   * merger of its own, which the DataFrame write path does for the statements it supports that way. False when
+   * that path does not take the write, and nothing is written then.
+   */
+  protected def writeWithClauses(sourceDF: DataFrame, payloadParameters: Map[String, String]): Boolean = {
+    val pathEnabled = DataFrameWritePath.isAvailable && payloadParameters.getOrElse(
+      DATAFRAME_WRITE_PATH_ENABLE.key, DATAFRAME_WRITE_PATH_ENABLE.defaultValue.toString).toBoolean
+    val clauses = if (pathEnabled) mergeIntoClauses(sourceDF) else None
+    clauses.exists { mergeClauses =>
+      val parameters = clauseWriteParameters
+      val writeParams = parameters +
+        (OPERATION.key -> getOperationType(parameters)) +
+        (HoodieWriteConfig.WRITE_SCHEMA_OVERRIDE.key -> getTableSchema.toString) +
+        (DataSourceWriteOptions.TABLE_TYPE.key -> targetTableType) +
+        // The source rows of a key are combined before the clauses are evaluated: the one with the greatest ordering
+        // value stays under event time ordering, and the last one of the source otherwise.
+        (HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key -> "true") ++
+        matchedRecordOptions(parameters)
+      val (structName, namespace) = HoodieSchemaConversionUtils.getRecordNameAndNamespace(hoodieCatalogTable.tableName)
+      val schema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(hoodieCatalogTable.tableSchema, structName, namespace)
+      val written = HoodieSparkSqlWriter.writeMergeIntoClauses(sparkSession.sqlContext, writeParams, sourceDF,
+        Option.apply(schema), mergeClauses)
+      written.foreach { case (success, commitInstantTime, _, _, _, _) => reportCommit(success, commitInstantTime) }
+      written.isDefined
+    }
+  }
+
+  /**
+   * The write options for the records the source records match: whether an update moves one off the partition it is
+   * looked up in, and whether more than one source record matching one fails the write.
+   */
+  protected def matchedRecordOptions(parameters: Map[String, String]): Map[String, String] = {
+    val asksForCheck = asksForCardinalityCheck(parameters)
+    Map(
+      HoodieWriteConfig.SPARK_SQL_MERGE_INTO_MOVES_RECORDS_KEY -> movesRecordsOffLookup(parameters).toString,
+      HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key -> (asksForCheck && indexSupportsCardinalityCheck(parameters)).toString) ++
+      // The check combines the source records of a key the table does not hold only with this on, which a table
+      // without ordering fields leaves off. Without the check, it keeps them from becoming two rows of the key.
+      (if (asksForCheck) Map(HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key -> "true") else Map.empty)
+  }
+
+  protected def reportCommit(success: Boolean, commitInstantTime: org.apache.hudi.common.util.Option[String]): Unit = {
+    if (!success) {
+      throw new HoodieException("Merge into Hoodie table command failed")
+    }
+    if (commitInstantTime.isPresent) {
+      updateCommitMetrics(metrics, hoodieCatalogTable.metaClient, commitInstantTime.get())
+    }
+  }
+
+  /** Posts the metrics of the statement, which the driver sets from its commit, to the SQL execution it runs in. */
+  protected def postMetrics(): Unit = SQLMetrics.postDriverMetricUpdates(sparkSession.sparkContext,
+    sparkSession.sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY), metrics.values.toSeq)
+}
