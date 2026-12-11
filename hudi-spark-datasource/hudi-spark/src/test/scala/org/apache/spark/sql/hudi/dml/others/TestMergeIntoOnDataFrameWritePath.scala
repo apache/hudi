@@ -213,6 +213,159 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  /**
+   * Creates a copy-on-write table ordered by commit time with keys 1 to 6, the first three in partition p1 and the
+   * others in p2 when it is partitioned, and a source table holding `sourceRows`. Runs the statements on the write
+   * path the flag selects and returns the rows of the table. On the DataFrame write path each statement has to be
+   * written with its clauses evaluated in the plan: by a write that does not merge through a payload class and
+   * whose tasks build no Avro record.
+   */
+  private def mergeWithClausesInPlan(indexType: String,
+                                     partitioned: Boolean,
+                                     dataFrameWritePath: Boolean,
+                                     sourceRows: Seq[String],
+                                     merges: Seq[(String, String) => String]): Seq[Seq[Any]] = {
+    var rows: Seq[Seq[Any]] = Seq.empty
+    withTempDir { tmp =>
+      withSQLConf("hoodie.index.type" -> indexType,
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+        val tableName = generateTableName
+        val sourceName = s"${tableName}_source"
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (id bigint, c1 string, c2 string, c3 string, ts bigint, dt string) using hudi
+             | ${if (partitioned) "partitioned by (dt)" else ""}
+             | tblproperties (type = 'cow', primaryKey = 'id')
+             | location '$tablePath'
+       """.stripMargin)
+        spark.sql(s"insert into $tableName values " +
+          (1 to 6).map(i => s"($i, 'a$i', 'b$i', 'c$i', 10, '${if (i <= 3) "p1" else "p2"}')").mkString(", "))
+        // The source is read from a table, so that no clause condition is folded away with a literal row.
+        spark.sql(s"create table $sourceName (id bigint, c1 string, c2 string, c3 string, ts bigint, dt string, op string) " +
+          s"using parquet location '${tmp.getCanonicalPath}/$sourceName'")
+        spark.sql(s"insert into $sourceName values ${sourceRows.mkString(", ")}")
+        merges.foreach { merge =>
+          val statement = merge(tableName, sourceName)
+          val writes = HoodieDataFrameWriter.writeCount(tablePath)
+          val clauseWrites = HoodieDataFrameWriter.mergeClauseWriteCount(tablePath)
+          val payloadWrites = HoodieDataFrameWriter.payloadWriteCount(tablePath)
+          val avroRecordTasks = HoodieDataFrameWriter.avroRecordTaskCount(tablePath)
+          spark.sql(statement)
+          val onPath = if (dataFrameWritePath) 1 else 0
+          assertResult(writes + onPath, s"the statement did not take the expected write path: $statement")(
+            HoodieDataFrameWriter.writeCount(tablePath))
+          assertResult(clauseWrites + onPath, s"the clauses were not evaluated in the plan of the write: $statement")(
+            HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
+          assertResult(payloadWrites, s"the write merged through a payload class: $statement")(
+            HoodieDataFrameWriter.payloadWriteCount(tablePath))
+          assertResult(avroRecordTasks, s"a write task built Avro records: $statement")(
+            HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
+        }
+        rows = spark.sql(s"select id, c1, c2, c3, ts, dt from $tableName order by id").collect().map(_.toSeq).toSeq
+      }
+    }
+    rows
+  }
+
+  private val clauseSourceRows: Seq[String] = Seq(
+    "(1, 'x1', 'y1', 'z1', 20, 'p1', 'delete')",
+    "(2, 'x2', 'y2', 'z2', 20, 'p1', 'set')",
+    "(3, 'x3', 'y3', 'z3', 20, 'p1', 'set-first')",
+    "(4, 'x4', 'y4', 'z4', 20, 'p2', 'expr')",
+    "(5, 'x5', 'y5', 'z5', 20, 'p2', 'other')",
+    "(7, 'x7', 'y7', 'z7', 20, 'p2', 'insert')",
+    "(8, 'x8', 'y8', 'z8', 20, 'p2', 'half')",
+    "(9, 'x9', 'y9', 'z9', 20, 'p2', 'other')",
+    "(10, 'x10', 'y10', 'z10', 20, 'p2', 'delete')")
+
+  /**
+   * Six clauses: a row takes the first one that holds, so key 3, whose `set-first` holds for the second and the
+   * third clause, is set from the source as the second one says. Keys 5, 9 and 10 take no clause.
+   */
+  private def conditionalClauses(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched and s.op = 'delete' then delete
+       |when matched and s.op like 'set%' then update set *
+       |when matched and s.op = 'set-first' then update set id = s.id, c1 = 'never', c2 = s.c2, c3 = s.c3, ts = s.ts, dt = s.dt
+       |when matched and s.op = 'expr' then
+       |  update set id = s.id, c1 = concat(s.c1, '!'), c2 = upper(s.c2), c3 = s.op, ts = s.ts + 1, dt = s.dt
+       |when not matched and s.op = 'insert' then insert *
+       |when not matched and s.op = 'half' then insert (id, c1, ts, dt) values (s.id, s.c1, s.ts * 2, s.dt)
+     """.stripMargin
+
+  /** Updates the keys the statement before wrote, and inserts no row: every source row matches or takes no clause. */
+  private def updateOfWrittenKeys(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id, concat(c1, '+') as c1, c2, c3, ts + 100 as ts, dt from $sourceName where id in (2, 7, 8, 10)) s
+       |on t.id = s.id
+       |when matched then update set *
+     """.stripMargin
+
+  private def insertOnly(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id + 1 as id, c1, c2, c3, ts, dt from $sourceName where id in (1, 9)) s
+       |on t.id = s.id
+       |when not matched then insert *
+     """.stripMargin
+
+  private def deleteOnly(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id, dt from $sourceName where id in (4, 9)) s
+       |on t.id = s.id
+       |when matched then delete
+     """.stripMargin
+
+  private val afterClauses: Seq[Seq[Any]] = Seq(
+    Seq(2L, "x2+", "y2", "z2", 120L, "p1"),
+    Seq(3L, "x3", "y3", "z3", 20L, "p1"),
+    Seq(5L, "a5", "b5", "c5", 10L, "p2"),
+    Seq(6L, "a6", "b6", "c6", 10L, "p2"),
+    Seq(7L, "x7+", "y7", "z7", 120L, "p2"),
+    Seq(8L, "x8+", "y8", "z8", 120L, "p2"),
+    Seq(10L, "x9", "y9", "z9", 20L, "p2"))
+
+  for (indexType <- Seq("SIMPLE", "BLOOM"); partitioned <- Seq(true, false)) {
+    test(s"Test MergeInto evaluates its clauses in the plan of the write ($indexType index, partitioned: $partitioned)") {
+      // Key 2 of the insert-only statement is in the table, so its source row takes no clause.
+      val merges = Seq[(String, String) => String](conditionalClauses, updateOfWrittenKeys, insertOnly, deleteOnly)
+      assertResult(afterClauses, "the RDD write path")(
+        mergeWithClausesInPlan(indexType, partitioned, dataFrameWritePath = false, clauseSourceRows, merges))
+      assertResult(afterClauses, "the DataFrame write path")(
+        mergeWithClausesInPlan(indexType, partitioned, dataFrameWritePath = true, clauseSourceRows, merges))
+    }
+  }
+
+  /** Two DELETE clauses with an UPDATE clause between them: key 3 takes the update, as its row fails the first DELETE. */
+  private def twoDeleteClauses(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched and s.op = 'delete' then delete
+       |when matched and s.op = 'set-first' then update set *
+       |when matched and s.op like 'set%' then delete
+     """.stripMargin
+
+  test("Test MergeInto with more than one DELETE clause evaluates its clauses in the plan of the write") {
+    assertResult(Seq(
+      Seq(3L, "x3", "y3", "z3", 20L, "p1"),
+      Seq(4L, "a4", "b4", "c4", 10L, "p2"),
+      Seq(5L, "a5", "b5", "c5", 10L, "p2"),
+      Seq(6L, "a6", "b6", "c6", 10L, "p2")))(
+      mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath = true, clauseSourceRows, Seq(twoDeleteClauses)))
+    // The payload class of the RDD write path takes a single DELETE clause.
+    val failure = intercept[Exception](
+      mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath = false, clauseSourceRows, Seq(twoDeleteClauses)))
+    assert(failure.getMessage.contains("Only one deleting action is supported in MERGE INTO statement"))
+  }
+
   test("Test MergeInto that can move a key across partitions under a global index stays on the RDD write path") {
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> "GLOBAL_SIMPLE", "hoodie.simple.index.update.partition.path" -> "true") {

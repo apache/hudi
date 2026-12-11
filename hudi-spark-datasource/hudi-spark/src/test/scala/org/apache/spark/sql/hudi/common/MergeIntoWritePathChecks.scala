@@ -17,8 +17,9 @@
 
 package org.apache.spark.sql.hudi.common
 
-import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, HoodieSparkSqlWriter}
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSparkSqlWriter}
 
+import org.apache.spark.sql.hudi.command.payload.ExpressionPayload
 import org.scalactic.source
 import org.scalatest.Tag
 
@@ -32,9 +33,10 @@ import scala.io.Source
 
 /**
  * Holds every test of a suite to the write path its MERGE INTO statements take with the DataFrame write path
- * enabled. A test fails when one of its statements stays on the RDD write path for a reason it is not listed with
- * in [[MergeIntoWritePathChecks.EXPECTED_FALLBACKS_RESOURCE]], and when it is listed with a reason none of its
- * statements stays there for any more, so the list is exactly what does not run on the DataFrame write path.
+ * enabled, where a statement is written with its clauses evaluated in the plan of the write. A test fails when one
+ * of its statements stays on the RDD write path, or leaves its clauses to its payload class, for a reason it is not
+ * listed with in [[MergeIntoWritePathChecks.EXPECTED_FALLBACKS_RESOURCE]], and when it is listed with a reason none
+ * of its statements does so for any more, so the list is exactly what does not run that way.
  *
  * With the environment variable [[MergeIntoWritePathChecks.REPORT_FILE_ENV]] naming a file, nothing is checked
  * and what each test's statements did is appended to the file, in the format of the list.
@@ -47,11 +49,28 @@ trait MergeIntoWritePathChecks extends HoodieSparkSqlTestBase {
     super.test(testName, testTags: _*) {
       val testThread = Thread.currentThread()
       val outcomes = new ConcurrentHashMap[String, AtomicInteger]()
+      // Why the write before did not take the clauses of its statement, which is then written again without them.
+      var clausesRefused: Option[String] = None
       // A statement is written on the thread that runs it, which tells the statements of this test from those of
       // a suite running next to it.
       DataFrameWritePath.listeningToSelections { (spec, fallbackReason) =>
         if ((Thread.currentThread() eq testThread) && isMergeInto(spec)) {
-          outcomes.computeIfAbsent(fallbackReason.getOrElse(ON_DATAFRAME_WRITE_PATH), _ => new AtomicInteger()).incrementAndGet()
+          val refused = clausesRefused
+          clausesRefused = None
+          if (spec.mergeClauses.isDefined && fallbackReason.isDefined) {
+            clausesRefused = fallbackReason
+          } else {
+            val outcome = fallbackReason.getOrElse {
+              if (spec.mergeClauses.isDefined) {
+                CLAUSES_IN_PLAN
+              } else if (evaluatesClausesInPayload(spec)) {
+                CLAUSES_IN_PAYLOAD + refused.getOrElse("not offered to the write")
+              } else {
+                ON_DATAFRAME_WRITE_PATH
+              }
+            }
+            outcomes.computeIfAbsent(outcome, _ => new AtomicInteger()).incrementAndGet()
+          }
         }
       } {
         testFun
@@ -59,7 +78,7 @@ trait MergeIntoWritePathChecks extends HoodieSparkSqlTestBase {
       val suite = getClass.getSimpleName
       reportFile match {
         case Some(file) => report(file, suite, testName, outcomes.asScala.map { case (outcome, statements) => outcome -> statements.get }.toMap)
-        case None => check(suite, testName, outcomes.keySet.asScala.toSet - ON_DATAFRAME_WRITE_PATH)
+        case None => check(suite, testName, outcomes.keySet.asScala.toSet - ON_DATAFRAME_WRITE_PATH - CLAUSES_IN_PLAN)
       }
     }
   }
@@ -73,6 +92,10 @@ object MergeIntoWritePathChecks {
   val REPORT_FILE_ENV = "HUDI_MERGE_INTO_WRITE_PATH_REPORT"
 
   private val ON_DATAFRAME_WRITE_PATH = "on the DataFrame write path"
+
+  private val CLAUSES_IN_PLAN = "on the DataFrame write path, clauses evaluated in the plan"
+
+  private val CLAUSES_IN_PAYLOAD = "clauses left to the payload class: "
 
   private def reportFile: Option[String] = Option(System.getenv(REPORT_FILE_ENV)).filter(_.nonEmpty)
 
@@ -91,13 +114,16 @@ object MergeIntoWritePathChecks {
     Seq(HoodieSparkSqlWriter.SQL_MERGE_INTO_WRITES, HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS)
       .exists(config => spec.parameters.getOrElse(config.key, "false").toBoolean)
 
+  private def evaluatesClausesInPayload(spec: DataFrameWriteSpec): Boolean =
+    spec.parameters.get(DataSourceWriteOptions.PAYLOAD_CLASS_NAME.key).contains(classOf[ExpressionPayload].getCanonicalName)
+
   private def check(suite: String, testName: String, fallbacks: Set[String]): Unit = {
     val expected = expectedFallbacks.getOrElse((suite, testName), Set.empty)
     val unexpected = fallbacks -- expected
     val gone = expected -- fallbacks
-    assert(unexpected.isEmpty, s"MERGE INTO stayed on the RDD write path for a reason $EXPECTED_FALLBACKS_RESOURCE "
-      + s"does not list for this test: ${unexpected.mkString("; ")}")
-    assert(gone.isEmpty, s"No MERGE INTO of this test stays on the RDD write path any more for a reason "
+    assert(unexpected.isEmpty, s"MERGE INTO did not run on the DataFrame write path with its clauses evaluated in the "
+      + s"plan, for a reason $EXPECTED_FALLBACKS_RESOURCE does not list for this test: ${unexpected.mkString("; ")}")
+    assert(gone.isEmpty, s"No MERGE INTO of this test is kept from that any more by a reason "
       + s"$EXPECTED_FALLBACKS_RESOURCE lists for it, remove it there: ${gone.mkString("; ")}")
   }
 

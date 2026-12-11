@@ -135,6 +135,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     // Meta columns are nullable in a base file, whichever handle writes it.
     val writeSchema = StructType(routedSchema.fields.take(metaFieldCount).map(_.copy(nullable = true)) ++ writerSchema.fields)
     val writeProjection = DataFrameWriteTask.conformingProjection(routedSchema, 0, metaFieldCount + dataFieldCount, writeSchema)
+    avroRecords.foreach(_ => HoodieDataFrameWriter.countAvroRecordTask(writeConfig.getBasePath))
     val recordFactory = avroRecords.map(avroRecordFactory).getOrElse(sparkRecordFactory)
     recordReducer = if (combineRecords) Some(createRecordReducer()) else None
 

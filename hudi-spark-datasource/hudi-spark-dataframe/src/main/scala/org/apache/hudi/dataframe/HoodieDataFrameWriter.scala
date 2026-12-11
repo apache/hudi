@@ -17,7 +17,7 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.{DataFrameWritePath, DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, SparkAdapterSupport}
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteResult, DataFrameWriteSpec, DataSourceUtils, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, HoodieSparkSqlWriterInternal, HoodieSparkUtils, HoodieWriterUtils, MergeIntoClause, MergeIntoClauses, SparkAdapterSupport}
 import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient, WriteStatus}
 import org.apache.hudi.client.clustering.update.strategy.{SparkAllowUpdateStrategy, SparkRejectUpdateStrategy}
 import org.apache.hudi.client.utils.SparkValidatorUtils
@@ -54,7 +54,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, AttributeSeq, BindReferences, CaseWhen, Expression, IsNotNull, IsNull, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, EqualTo, Expression, If, IsNotNull, IsNull, Literal, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.execution.{SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
@@ -67,7 +67,7 @@ import org.apache.spark.sql.functions.{coalesce, col, lit, monotonically_increas
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
 import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
 import java.util.concurrent.ConcurrentHashMap
@@ -138,9 +138,43 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // Only the partition paths of the rows are derived, whatever the table is.
       None
     } else {
-      checks.collectFirst { case (applies, what) if applies() => s"$what are not supported by it yet" }
+      (checks ++ spec.mergeClauses.toSeq.flatMap(mergeClauseChecks(spec, _, writeConfig)))
+        .collectFirst { case (applies, what) if applies() => s"$what are not supported by it yet" }
     }
   }
+
+  /**
+   * What keeps the write from evaluating the clauses of a MERGE INTO on its rows: the statement is
+   * then written with the clauses left to its payload class.
+   */
+  private def mergeClauseChecks(spec: DataFrameWriteSpec,
+                                clauses: MergeIntoClauses,
+                                writeConfig: HoodieWriteConfig): Seq[(() => Boolean, String)] = {
+    val tableConfig = spec.metaClient.getTableConfig
+    val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
+    val storedRow = AttributeSet(clauses.targetOutput)
+    val readsSource = clauses.references.toSeq.filterNot(storedRow.contains)
+    Seq(
+      (() => spec.operation != WriteOperationType.UPSERT || spec.keysFromMetaColumns || spec.locationFromMetaColumns,
+        "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
+      (() => tableConfig.getTableType == HoodieTableType.MERGE_ON_READ,
+        "MERGE INTO clauses evaluated in the plan of a write to a merge-on-read table"),
+      (() => SparkHoodieIndexFactory.isGlobalIndex(writeConfig),
+        "MERGE INTO clauses evaluated in the plan of a write under a global index"),
+      (() => writeConfig.getRecordMergeMode != RecordMergeMode.COMMIT_TIME_ORDERING
+        || isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig),
+        "MERGE INTO clauses evaluated in the plan of a write that does not order records by commit time"),
+      (() => clauses.references.exists(storedRow.contains),
+        "MERGE INTO clauses that read the stored row"),
+      // A clause reads a column of the input rows by its name.
+      (() => readsSource.exists(attr => !sourceColumns.get(attr.exprId).exists(name => spec.inputSchema.fieldNames.count(_ == name) == 1)),
+        "MERGE INTO clauses that read a column the rows of the write do not carry under a name of its own"),
+      (() => writeConfig.getRecordMerger.getRecordType != HoodieRecordType.SPARK,
+        "MERGE INTO clauses evaluated in the plan of a write of Avro records"))
+  }
+
+  /** The schema of the rows the write hands to the file writers: the one the clauses of a MERGE INTO give them, or that of the input. */
+  private def writtenSchema(spec: DataFrameWriteSpec): StructType = spec.mergeClauses.map(_.outputSchema).getOrElse(spec.inputSchema)
 
   override def clientOptions(spec: DataFrameWriteSpec): Map[String, String] = {
     val params = spec.parameters
@@ -152,8 +186,15 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val writeConfig = DataSourceUtils.createHoodieConfig(spec.writerSchema.map(_.toString).orNull,
         spec.metaClient.getBasePath.toString, params(HoodieWriteConfig.TBL_NAME.key), params.asJava)
       if (canWriteSparkRecords(spec, writeConfig)) {
-        // The engine-native record merger keeps the merge on InternalRow.
-        Map(HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY -> "org.apache.hudi.DefaultSparkRecordMerger")
+        // The engine-native record merger keeps the merge on InternalRow. Under commit-time ordering the row a
+        // clause of a MERGE INTO gives replaces the stored row whatever their ordering values are, also in a
+        // merge handle that leaves the merge to the record merger.
+        val merger = if (spec.mergeClauses.isDefined && writeConfig.getRecordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING) {
+          "org.apache.hudi.OverwriteWithLatestSparkRecordMerger"
+        } else {
+          "org.apache.hudi.DefaultSparkRecordMerger"
+        }
+        Map(HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY -> merger)
       } else {
         // The handles take Avro records, built in the write task.
         Map.empty
@@ -178,7 +219,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       MetadataPartitionType.COLUMN_STATS.getPartitionPath, spec.metaClient).lowerThan(HoodieIndexVersion.V2)
     val variantUnderSchemaOnRead =
       spec.parameters.getOrElse(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key, "false").toBoolean &&
-        containsVariant(spec.writerSchema.map(HoodieInternalRowUtils.getCachedSchema).getOrElse(spec.inputSchema))
+        containsVariant(spec.writerSchema.map(HoodieInternalRowUtils.getCachedSchema).getOrElse(writtenSchema(spec)))
     !isCustomMerge(writeConfig, tableConfig) && !payloadDecides(writeConfig) && !avroLogBlocks &&
       !columnStatsByRecordType && !variantUnderSchemaOnRead && !tableConfig.getBootstrapBasePath.isPresent &&
       rowsConformToWriterSchema(spec)
@@ -194,7 +235,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /** Whether the input rows can be rewritten to the writer schema without leaving InternalRow. */
   private def rowsConformToWriterSchema(spec: DataFrameWriteSpec): Boolean = spec.writerSchema.forall { schema =>
     val metaColumns = HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.toSet
-    val source = StructType(spec.inputSchema.fields.filterNot(field => metaColumns.contains(field.name)))
+    val source = StructType(writtenSchema(spec).fields.filterNot(field => metaColumns.contains(field.name)))
     val target = HoodieInternalRowUtils.getCachedSchema(
       org.apache.hudi.common.schema.HoodieSchemaUtils.removeMetadataFields(schema))
     DataFrameWriteTask.canConform(source, target)
@@ -288,6 +329,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     client.preWrite(instantTime, clientOperation, table.getMetaClient)
     countWrite(writeConfig.getBasePath)
+    if (payloadDecides(writeConfig)) {
+      increment(payloadWriteCounts, writeConfig.getBasePath)
+    }
     val tableConfig = table.getMetaClient.getTableConfig
     // A delete writes no rows, so its schema is the table's, which the client sets for deletes.
     val droppedColumns = droppedPartitionColumns(spec)
@@ -302,12 +346,22 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val (tagged, locatableFileGroups) =
+    val (located, locatableFileGroups) =
       tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table, engineContext, instantTime)
+
+    // The clauses of a MERGE INTO turn the tagged rows of its source into the rows to write.
+    val (tagged, written) = spec.mergeClauses match {
+      case Some(clauses) =>
+        increment(mergeClauseWriteCounts, writeConfig.getBasePath)
+        val dataColumns = clauses.targetOutput.filterNot(attr => droppedColumns.contains(attr.name))
+        (requireVectorDimensions(applyMergeClauses(located, clauses, dataColumns), spec),
+          prepared.copy(dataSchema = StructType(dataColumns.map(attr => StructField(attr.name, attr.dataType)))))
+      case None => (located, prepared)
+    }
 
     // Routing, sizing and the write tasks run as one write command over the tagged plan, which
     // their jobs and what they write are reported under.
-    val taggedWrite = TaggedWrite(spec, writeConfig, engineContext, table, instantTime, prepared, writerSchema, tagged,
+    val taggedWrite = TaggedWrite(spec, writeConfig, engineContext, table, instantTime, written, writerSchema, tagged,
       locatableFileGroups)
     HoodieDataFrameWriteCommand.run(tagged, tableConfig.getTableName, operation.value, instantTime) {
       (taggedPlan, metrics) => routeAndWrite(taggedWrite, taggedPlan, metrics)
@@ -512,6 +566,54 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     writeStats.foreach(stat => written.addWriteStat(stat.getPartitionPath, stat))
     HoodieCommandMetrics.updateCommitMetrics(metrics, written)
     DataFrameWriteResult(new HoodieWriteResult(javaRdd, replacedFileIds), extraMetadata)
+  }
+
+  /**
+   * Evaluates the clauses of a MERGE INTO on the tagged rows of its source. A row located in the
+   * table takes the first matched clause whose condition holds, any other row the first
+   * not-matched one, and the row is dropped when it takes none. The clause a row takes is
+   * decided once, in a projection of its own, and gives the row its operation and, in place of
+   * the columns of the source, the `dataColumns` of the table it writes.
+   */
+  private def applyMergeClauses(tagged: Dataset[Row], clauses: MergeIntoClauses, dataColumns: Seq[Attribute]): Dataset[Row] = {
+    val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
+    def column(expression: Expression): Column = sparkAdapter.createColumnFromExpression(expression)
+    def attribute(rows: Dataset[Row], name: String): Attribute = rows.queryExecution.analyzed.output.filter(_.name == name) match {
+      case Seq(attr) => attr
+      case found => throw new IllegalStateException(s"${found.length} columns named $name in the rows of a MERGE INTO")
+    }
+    // The clauses read the columns of the source, which the rows carry under the names they came with.
+    def onRows(rows: Dataset[Row])(expression: Expression): Expression = expression.transform {
+      case attr: AttributeReference if sourceColumns.contains(attr.exprId) => attribute(rows, sourceColumns(attr.exprId))
+    }
+    def firstOf(conditions: Seq[Option[Expression]], offset: Int): Expression = if (conditions.isEmpty) {
+      Literal(null, IntegerType)
+    } else {
+      CaseWhen(conditions.zipWithIndex.map { case (condition, index) =>
+        (condition.map(onRows(tagged)).getOrElse(Literal.TrueLiteral), Literal(offset + index))
+      })
+    }
+    val clause = If(IsNotNull(attribute(tagged, TAGGED_FILE_ID_COL)),
+      firstOf(clauses.matched.map(_.condition), 0),
+      firstOf(clauses.notMatched.map(_.condition), clauses.matched.length))
+    val decided = tagged.withColumn(MERGE_CLAUSE_COL, column(clause)).filter(col(MERGE_CLAUSE_COL).isNotNull)
+
+    val taken = attribute(decided, MERGE_CLAUSE_COL)
+    val indexed = (clauses.matched ++ clauses.notMatched).zipWithIndex
+    def takes(index: Int): Expression = EqualTo(taken, Literal(index))
+    val values = dataColumns.map { attr =>
+      val ordinal = clauses.targetOutput.indexOf(attr)
+      val branches = indexed.collect { case (MergeIntoClause(_, Some(clauseValues)), index) =>
+        (takes(index), onRows(decided)(clauseValues(ordinal)))
+      }
+      // A row that a clause deletes carries no values.
+      column(if (branches.isEmpty) Literal(null, attr.dataType) else CaseWhen(branches)).as(attr.name)
+    }
+    val deletes = indexed.collect { case (MergeIntoClause(_, None), index) => (takes(index), Literal(ROW_OP_DELETE): Expression) }
+    val rowOp = if (deletes.isEmpty) Literal(ROW_OP_UPSERT) else CaseWhen(deletes, Literal(ROW_OP_UPSERT))
+    decided.select(
+      (HoodieRecord.HOODIE_META_COLUMNS.asScala.toSeq.map(col) ++ values
+        ++ Seq(col(TAGGED_FILE_ID_COL), column(rowOp).as(ROW_OP_COL), col(TAGGED_INSTANT_COL), col(TAGGED_POSITION_COL))): _*)
   }
 
   /**
@@ -861,7 +963,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val isDelete = spec.operation == WriteOperationType.DELETE
     // The meta columns of the input, which a streamed Hudi table brings along, are written from the keys.
     // The data files leave out the partition columns the write drops, which the keys may still read.
-    val leftOut = HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.toSet ++ droppedPartitionColumns(spec)
+    // The clauses of a MERGE INTO read the columns of its source, and what they write leaves the dropped columns out.
+    val leftOut = HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.toSet ++
+      (if (spec.mergeClauses.isDefined) Set.empty[String] else droppedPartitionColumns(spec))
     val dataFields = if (isDelete) {
       Array.empty[StructField]
     } else {
@@ -874,9 +978,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(KeyGeneratorExpression.RECORD_KEY_FIELD),
         col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(KeyGeneratorExpression.PARTITION_PATH_FIELD))
     } else {
+      // The rows a MERGE INTO writes with its clauses evaluated on them are never Avro records.
       KeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
         !tableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient),
-        avroRecordsWithoutThisPath(spec, writeConfig))
+        spec.mergeClauses.isEmpty && avroRecordsWithoutThisPath(spec, writeConfig))
     }
     val location = if (spec.locationFromMetaColumns) {
       val fileIdFromName = udf((fileName: String) => FSUtils.getFileId(fileName))
@@ -889,7 +994,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val combineByWindow = shouldCombine(spec, writeConfig, tableConfig) && !combinesInTask(spec, writeConfig, tableConfig)
     val inputOrder = if (combineByWindow) Seq(monotonically_increasing_id().as(INPUT_ORDER_COL)) else Seq.empty
     val keyed = input.select((keys.as(KEYS_COL) +: (dataColumns ++ location ++ inputOrder)): _*)
-    val withMeta = requireVectorDimensions(keyed, spec).select(
+    val withMeta = (if (spec.mergeClauses.isDefined) keyed else requireVectorDimensions(keyed, spec)).select(
       (Seq(
         lit(null).cast(StringType).as(HoodieRecord.COMMIT_TIME_METADATA_FIELD),
         lit(null).cast(StringType).as(HoodieRecord.COMMIT_SEQNO_METADATA_FIELD),
@@ -977,6 +1082,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       indexType == HoodieIndex.IndexType.GLOBAL_BLOOM
     val deleteMarker: Column = if (operation == WriteOperationType.DELETE) {
       lit(true)
+    } else if (spec.mergeClauses.isDefined) {
+      // The rows are those of the source of a MERGE INTO, which write what its clauses make of them.
+      lit(false)
     } else {
       deleteMarkerOf(prepared, writeConfig, table.getMetaClient.getTableConfig).getOrElse(lit(false))
     }
@@ -1531,6 +1639,7 @@ object HoodieDataFrameWriter {
   private val LOCATED_PARTITION_COL = "_hoodie_located_partition"
   private val EXISTING_KEY_COL = "_hoodie_existing_key"
   private val ROUTING_BUCKET_COL = "_hoodie_routing_bucket"
+  private val MERGE_CLAUSE_COL = "_hoodie_merge_clause"
   val ROW_OP_COL = "_hoodie_row_op"
   val ROW_OP_UPSERT = "U"
   val ROW_OP_DELETE = "D"
@@ -1730,13 +1839,31 @@ object HoodieDataFrameWriter {
   }
 
   private val writeCounts = new ConcurrentHashMap[String, AtomicLong]()
+  private val mergeClauseWriteCounts = new ConcurrentHashMap[String, AtomicLong]()
+  private val payloadWriteCounts = new ConcurrentHashMap[String, AtomicLong]()
+  private val avroRecordTaskCounts = new ConcurrentHashMap[String, AtomicLong]()
 
-  private def countWrite(basePath: String): Unit =
-    writeCounts.computeIfAbsent(new StoragePath(basePath).toUri.getPath, (_: String) => new AtomicLong()).incrementAndGet()
+  private def increment(counts: ConcurrentHashMap[String, AtomicLong], basePath: String): Unit =
+    counts.computeIfAbsent(new StoragePath(basePath).toUri.getPath, (_: String) => new AtomicLong()).incrementAndGet()
+
+  private def counted(counts: ConcurrentHashMap[String, AtomicLong], basePath: String): Long =
+    Option(counts.get(new StoragePath(basePath).toUri.getPath)).map(_.get()).getOrElse(0L)
+
+  private def countWrite(basePath: String): Unit = increment(writeCounts, basePath)
 
   /** Number of writes this JVM ran on the DataFrame write path to the table at `basePath`. */
-  def writeCount(basePath: String): Long =
-    Option(writeCounts.get(new StoragePath(basePath).toUri.getPath)).map(_.get()).getOrElse(0L)
+  def writeCount(basePath: String): Long = counted(writeCounts, basePath)
+
+  /** Number of those writes that evaluated the clauses of a MERGE INTO on their rows. */
+  def mergeClauseWriteCount(basePath: String): Long = counted(mergeClauseWriteCounts, basePath)
+
+  /** Number of those writes whose records merge through a payload class with behavior of its own. */
+  def payloadWriteCount(basePath: String): Long = counted(payloadWriteCounts, basePath)
+
+  private[dataframe] def countAvroRecordTask(basePath: String): Unit = increment(avroRecordTaskCounts, basePath)
+
+  /** Number of write tasks this JVM ran for those writes that built Avro records for the write handles. */
+  def avroRecordTaskCount(basePath: String): Long = counted(avroRecordTaskCounts, basePath)
 
   private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
 }

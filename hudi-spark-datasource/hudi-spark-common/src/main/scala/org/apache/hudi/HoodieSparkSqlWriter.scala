@@ -84,6 +84,7 @@ import java.util.function.{BiConsumer, BiFunction}
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.util.{Failure, Success, Try}
+import scala.util.control.NoStackTrace
 
 object HoodieSparkSqlWriter {
 
@@ -155,6 +156,28 @@ object HoodieSparkSqlWriter {
       schemaFromCatalog = schemaFromCatalog)
   }
 
+  /**
+   * Writes the source rows of a MERGE INTO with the clauses of the statement evaluated on them, which the DataFrame
+   * write path does. None when that path does not take the write: nothing is started for it then, and the caller
+   * writes the statement another way.
+   */
+  def writeMergeIntoClauses(sqlContext: SQLContext,
+                            optParams: Map[String, String],
+                            sourceDf: DataFrame,
+                            schemaFromCatalog: Option[HoodieSchema],
+                            mergeClauses: MergeIntoClauses):
+  Option[(Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig)] = {
+    try {
+      Some(new HoodieSparkSqlWriterInternal().write(sqlContext, SaveMode.Append, optParams, sourceDf,
+        schemaFromCatalog = schemaFromCatalog, mergeClauses = Some(mergeClauses)))
+    } catch {
+      case _: MergeIntoClausesNotWritten => None
+    }
+  }
+
+  /** Raised, before anything is started, for a write whose MERGE INTO clauses the DataFrame write path does not take. */
+  private[hudi] class MergeIntoClausesNotWritten extends RuntimeException with NoStackTrace
+
   def bootstrap(sqlContext: SQLContext,
                 mode: SaveMode,
                 optParams: Map[String, String],
@@ -203,7 +226,8 @@ class HoodieSparkSqlWriterInternal {
             sourceDf: DataFrame,
             streamingWritesParamsOpt: Option[StreamingWriteParams] = Option.empty,
             hoodieWriteClient: Option[SparkRDDWriteClient[_]] = Option.empty,
-            schemaFromCatalog: Option[HoodieSchema] = Option.empty):
+            schemaFromCatalog: Option[HoodieSchema] = Option.empty,
+            mergeClauses: Option[MergeIntoClauses] = Option.empty):
   (Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig) = {
 
     val retryWrite: () => (Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig) = () => {
@@ -216,7 +240,7 @@ class HoodieSparkSqlWriterInternal {
         try {
           startedInstant = None
           toReturn = writeInternal(sqlContext, mode, optParams, sourceDf, streamingWritesParamsOpt, hoodieWriteClient,
-            schemaFromCatalog = schemaFromCatalog)
+            schemaFromCatalog = schemaFromCatalog, mergeClauses = mergeClauses)
           if (counter > 0) {
             log.info(s"Write Succeeded after $counter attempts")
           }
@@ -270,7 +294,8 @@ class HoodieSparkSqlWriterInternal {
                             sourceDf: DataFrame,
                             streamingWritesParamsOpt: Option[StreamingWriteParams] = Option.empty,
                             hoodieWriteClient: Option[SparkRDDWriteClient[_]] = Option.empty,
-                            schemaFromCatalog: Option[HoodieSchema] = Option.empty):
+                            schemaFromCatalog: Option[HoodieSchema] = Option.empty,
+                            mergeClauses: Option[MergeIntoClauses] = Option.empty):
   (Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig) = {
 
     assert(optParams.get("path").exists(!StringUtils.isNullOrEmpty(_)), "'path' must be set")
@@ -460,8 +485,9 @@ class HoodieSparkSqlWriterInternal {
         (s.getName, toScalaOption(s.getNamespace).orNull))
         .getOrElse(getRecordNameAndNamespace(tblName))
 
+      // The rows a MERGE INTO writes with its clauses evaluated on the input are the ones the clauses give.
       val sourceSchema = HoodieSchemaConversionUtils.convertUserStructTypeToHoodieSchema(
-        df.schema, avroRecordName, avroRecordNamespace)
+        mergeClauses.map(_.outputSchema).getOrElse(df.schema), avroRecordName, avroRecordNamespace)
       val internalSchemaOpt = HoodieSchemaUtils.getLatestTableInternalSchema(hoodieConfig, tableMetaClient).orElse {
         // In case we need to reconcile the schema and schema evolution is enabled,
         // we will force-apply schema evolution to the writer's schema
@@ -622,8 +648,12 @@ class HoodieSparkSqlWriterInternal {
             val rowWriterBulkInsert = hoodieConfig.getBoolean(ENABLE_ROW_WRITER) && operation == WriteOperationType.BULK_INSERT
             val dataFrameWriteSpec = DataFrameWriteSpec(operation, schemaEvolutionOpts, tableMetaClient, df.schema, Some(writerSchema),
               preppedSparkSqlWrites || preppedWriteOperation,
-              preppedSparkSqlWrites || preppedWriteOperation || preppedSparkSqlMergeInto, streamingWritesParamsOpt.isDefined)
+              preppedSparkSqlWrites || preppedWriteOperation || preppedSparkSqlMergeInto, streamingWritesParamsOpt.isDefined,
+              mergeClauses)
             val dataFrameWritePath = if (rowWriterBulkInsert) None else DataFrameWritePath.select(dataFrameWriteSpec)
+            if (mergeClauses.isDefined && dataFrameWritePath.isEmpty) {
+              throw new HoodieSparkSqlWriter.MergeIntoClausesNotWritten
+            }
             val finalOpts = schemaEvolutionOpts ++ dataFrameWritePath.map(_.clientOptions(dataFrameWriteSpec)).getOrElse(Map.empty)
             val client = reusableWriteClient(hoodieWriteClient, streamingWritesParamsOpt, processedDataSchema.toString, finalOpts)
               .getOrElse {

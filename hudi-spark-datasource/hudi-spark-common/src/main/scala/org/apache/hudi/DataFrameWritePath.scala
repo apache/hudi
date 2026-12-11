@@ -23,7 +23,8 @@ import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.HoodieTableMetaClient
 
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression}
+import org.apache.spark.sql.types.{StructField, StructType}
 import org.slf4j.LoggerFactory
 
 import java.util.concurrent.CopyOnWriteArrayList
@@ -39,6 +40,8 @@ import java.util.concurrent.CopyOnWriteArrayList
  * @param locationFromMetaColumns whether the input rows carry their file group in the Hudi meta
  *                                columns, as SQL UPDATE, DELETE and MERGE produce them.
  * @param streaming whether the write is a micro-batch of the streaming sink.
+ * @param mergeClauses the clauses of a MERGE INTO for the write to evaluate on its rows, which are
+ *                     then the rows of the source of the statement.
  */
 case class DataFrameWriteSpec(operation: WriteOperationType,
                               parameters: Map[String, String],
@@ -47,7 +50,41 @@ case class DataFrameWriteSpec(operation: WriteOperationType,
                               writerSchema: Option[HoodieSchema],
                               keysFromMetaColumns: Boolean,
                               locationFromMetaColumns: Boolean,
-                              streaming: Boolean)
+                              streaming: Boolean,
+                              mergeClauses: Option[MergeIntoClauses] = None)
+
+/**
+ * The clauses of a MERGE INTO statement as expressions the write evaluates on its input rows once
+ * it has located them in the table: a row located there takes the first matched clause whose
+ * condition holds, any other row the first not-matched one, and a row that takes no clause
+ * writes nothing.
+ *
+ * @param sourceOutput the attributes of the input rows of the write, which the clauses read by name.
+ * @param targetOutput the data columns of the table. A matched clause reads the stored row through them.
+ * @param matched the WHEN MATCHED clauses in the order written.
+ * @param notMatched the WHEN NOT MATCHED clauses in the order written.
+ */
+case class MergeIntoClauses(sourceOutput: Seq[Attribute],
+                            targetOutput: Seq[Attribute],
+                            matched: Seq[MergeIntoClause],
+                            notMatched: Seq[MergeIntoClause]) {
+
+  /** The schema of the rows the clauses write. */
+  def outputSchema: StructType =
+    StructType(targetOutput.map(attr => StructField(attr.name, attr.dataType, attr.nullable, attr.metadata)))
+
+  /** The attributes the clauses read, in their conditions and in the values they write. */
+  def references: AttributeSet =
+    AttributeSet((matched ++ notMatched).flatMap(clause => clause.condition.toSeq ++ clause.values.toSeq.flatten))
+}
+
+/**
+ * A clause of a MERGE INTO statement.
+ *
+ * @param condition the condition a row takes the clause on; none for a clause every row takes.
+ * @param values the value the clause gives each data column of the table, in their order; none for a clause that deletes.
+ */
+case class MergeIntoClause(condition: Option[Expression], values: Option[Seq[Expression]])
 
 /**
  * Result of the record write of the DataFrame write path.
