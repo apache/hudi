@@ -38,6 +38,8 @@ import org.apache.hudi.config.{HoodieInternalConfig, HoodieWriteConfig}
 import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplicateKeyException, HoodieInsertException, HoodieUpsertException}
 import org.apache.hudi.index.{HoodieIndex, SparkHoodieIndexFactory}
+import org.apache.hudi.index.bucket.{BucketIdentifier, HoodieSimpleBucketIndex}
+import org.apache.hudi.index.bucket.partition.{NumBucketsFunction, PartitionBucketIndexUtils}
 import org.apache.hudi.io.HoodieKeyLocationFetchHandle
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils}
 import org.apache.hudi.keygen.constant.KeyGeneratorType
@@ -101,6 +103,15 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (() => !SUPPORTED_OPERATIONS.contains(spec.operation), s"operation ${spec.operation.value}"),
       (() => StringUtils.nonEmpty(writeConfig.getIndexClass), "custom index classes"),
       (() => !SUPPORTED_INDEX_TYPES.contains(writeConfig.getIndexType), s"index type ${writeConfig.getIndexType}"),
+      (() => writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET
+        && writeConfig.getBucketIndexEngineType != HoodieIndex.BucketIndexEngineType.SIMPLE,
+        s"bucket index engine ${writeConfig.getBucketIndexEngineType}"),
+      (() => writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET && (writeConfig.isNonBlockingConcurrencyControl
+        || NumBucketsFunction.fromWriteConfig(writeConfig).isPartitionLevelBucketIndexEnabled
+        || PartitionBucketIndexUtils.isPartitionSimpleBucketIndex(spec.metaClient.getStorageConf, spec.metaClient.getBasePath.toString)),
+        "bucket indexes with non-blocking concurrency control or partition-level bucket numbers"),
+      (() => writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET && params.getOrElse(PROFILER, PROFILER_METADATA) == PROFILER_SHUFFLE_STATS,
+        "bucket indexes with the shuffle-stats profiler"),
       (() => tableConfig.isLSMTreeStorageLayout, "the LSM tree storage layout"),
       (() => tableConfig.getBaseFileFormat != HoodieFileFormat.PARQUET || tableConfig.isMultipleBaseFileFormatsEnabled,
         s"base file format ${tableConfig.getBaseFileFormat}"),
@@ -432,8 +443,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val tableConfig = table.getMetaClient.getTableConfig
     val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
     val overwrite = operation == WriteOperationType.INSERT_OVERWRITE || operation == WriteOperationType.INSERT_OVERWRITE_TABLE
+    val bucketIndexed = isBucketIndexed(writeConfig)
     val routesLocatedRows = operation == WriteOperationType.UPSERT || operation == WriteOperationType.DELETE ||
-      spec.locationFromMetaColumns
+      spec.locationFromMetaColumns || (bucketIndexed && operation == WriteOperationType.INSERT)
 
     // Stage 4: routing on a bucket column; updates pin to their file group, inserts hash
     // across small-file padding slots and new-file buckets planned from table metadata and the
@@ -442,8 +454,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val profilerMode = params.getOrElse(PROFILER, PROFILER_METADATA)
     // The shuffle-stats profiler splits the inserts of a bucket into write tasks by their
     // measured bytes, so it does not size new-file buckets up front.
-    val newFileBucketsOverride = params.get(INSERT_BUCKETS_PER_PARTITION).map(_.toInt)
-      .orElse(if (profilerMode == PROFILER_SHUFFLE_STATS) Some(1) else None)
+    val newFileBucketsOverride = if (bucketIndexed) {
+      Some(writeConfig.getBucketIndexNumBuckets)
+    } else {
+      params.get(INSERT_BUCKETS_PER_PARTITION).map(_.toInt)
+        .orElse(if (profilerMode == PROFILER_SHUFFLE_STATS) Some(1) else None)
+    }
     // Read from the timeline by a view of its own: the plan and the write tasks have to agree on
     // the file groups a pending clustering is rewriting.
     val pendingClusteringFileGroups: Set[HoodieFileGroupId] =
@@ -479,12 +495,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         counted
     }
     val insertPlan = MetadataSizingProfiler.plan(table, writeConfig, insertsByPartition,
-      table.getTableMetadata.getAllPartitionPaths.asScala, newFileBucketsOverride, pads = !overwrite, mergeOnRead,
+      table.getTableMetadata.getAllPartitionPaths.asScala, newFileBucketsOverride, pads = !overwrite && !bucketIndexed, mergeOnRead,
       if (mergeOnRead) MERGE_BUCKET_PREFIX else UPDATE_BUCKET_PREFIX, pendingClusteringFileGroups)
     // The tagged updates of a small file group that takes inserts join them in one bucket, so
     // one handle writes the file group, when the write task can rely on the order of rows
     // within a bucket.
-    val routing = new BucketRouting(insertPlan, colocateUpdatesWithPadding = profilerMode != PROFILER_SHUFFLE_STATS)
+    val routing = new BucketRouting(insertPlan, colocateUpdatesWithPadding = profilerMode != PROFILER_SHUFFLE_STATS, bucketIndexed)
 
     val actionType = CommitUtils.getCommitActionType(operation, tableConfig.getTableType)
     table.getActiveTimeline.transitionRequestedToInflight(
@@ -566,11 +582,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // The row-based create handle takes rows in the writer schema and neither consults a
       // payload class, nor tracks the event-time watermark, nor the records of a table without
       // their record key meta field.
-      recordBasedInserts = payloadDecides(writeConfig) || !rowsConformToWriterSchema(spec) ||
+      // The row-based create handle rolls over to a new file group on size, which a bucket index does not allow.
+      recordBasedInserts = bucketIndexed || payloadDecides(writeConfig) || !rowsConformToWriterSchema(spec) ||
         !tableConfig.getMetaFieldsMode.isRecordKeyPopulated ||
         (ConfigUtils.isTrackingEventTimeWatermark(writeConfig.getProps) && ConfigUtils.getEventTimeFieldName(writeConfig.getProps) != null),
       combineRecords = combinesInTask(spec, writeConfig, tableConfig),
-      sqlConfOverrides = writeTaskConfOverrides(spec, writeConfig))
+      sqlConfOverrides = writeTaskConfOverrides(spec, writeConfig),
+      bucketIndexed = bucketIndexed)
 
     // Each row takes the bucket the plan gives it once its write task has read it. Within a
     // bucket, the inserts that pad the file group come before its tagged updates, so the write
@@ -1144,7 +1162,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * @return the tagged rows and, where the tagging bounds it, the number of file groups they can be located in.
    */
   private def tagRecords(spark: org.apache.spark.sql.SparkSession,
-                         prepared: Dataset[Row],
+                         preparedRows: Dataset[Row],
                          incomingPartitionPaths: DataFrame,
                          spec: DataFrameWriteSpec,
                          writeConfig: HoodieWriteConfig,
@@ -1154,6 +1172,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                          storedColumns: Seq[StructField] = Seq.empty): (Dataset[Row], Option[Int]) = {
     val operation = spec.operation
     val indexType = writeConfig.getIndexType
+    // Under a bucket index every row carries the bucket of its key, which its file group or the new one is named by.
+    val bucketIndexed = isBucketIndexed(writeConfig)
+    val prepared = if (bucketIndexed) withBucketIds(preparedRows, writeConfig) else preparedRows
     val recordIndexConfigured = indexType == HoodieIndex.IndexType.RECORD_INDEX ||
       indexType == HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX
     // The record index of a table is either global or kept per data partition.
@@ -1176,7 +1197,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // Log blocks record the positions of the rows they update in the base file.
     val withPositions = table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
       writeConfig.shouldWriteRecordPositions
-    def located: (Dataset[Row], Option[Int]) = if (recordIndexReady) {
+    def located: (Dataset[Row], Option[Int]) = if (bucketIndexed) {
+      tagViaBucketIndex(prepared, incomingPartitionPaths, table, writeConfig)
+    } else if (recordIndexReady) {
       log.info("Tagging incoming records via the record-level index")
       (tagViaRecordIndex(prepared, table, engineContext, writeConfig, partitionedRecordIndex), None)
     } else {
@@ -1213,10 +1236,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       ((if (globalIndex) kept.drop(LOCATED_PARTITION_COL) else kept)
         .withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
         .withColumn(ROW_OP_COL, lit(ROW_OP_UPSERT)), Some(0))
-    } else if (operation != WriteOperationType.UPSERT && operation != WriteOperationType.DELETE) {
-      // Inserts never tag. Where the handles merge the inserts of a small file group by key, a
-      // delete-marker row removes the record of its key there; anywhere else it has nothing to
-      // delete.
+    } else if (operation != WriteOperationType.UPSERT && operation != WriteOperationType.DELETE
+      && !(bucketIndexed && operation == WriteOperationType.INSERT)) {
+      // Inserts never tag, apart from those of a bucket index, which update the file groups of their
+      // buckets. Where the handles merge the inserts of a small file group by key, a delete-marker
+      // row removes the record of its key there; anywhere else it has nothing to delete.
       ((if (writeConfig.allowDuplicateInserts) prepared.filter(!deleteMarker) else prepared)
         .withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
         .withColumn(ROW_OP_COL, lit(ROW_OP_UPSERT)), Some(0))
@@ -1376,6 +1400,43 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         .drop(LOCATED_PARTITION_COL)
       staying.unionByName(oldCopyDeletes).unionByName(newPartitionInserts)
     }
+  }
+
+  /** Whether the write locates and routes the rows by the simple bucket index. */
+  private def isBucketIndexed(writeConfig: HoodieWriteConfig): Boolean =
+    writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET &&
+      writeConfig.getBucketIndexEngineType == HoodieIndex.BucketIndexEngineType.SIMPLE
+
+  /** The rows with the bucket of their key, as the simple bucket index hashes the key. */
+  private def withBucketIds(rows: Dataset[Row], writeConfig: HoodieWriteConfig): Dataset[Row] = {
+    val indexKeyFields = KeyGenUtils.getIndexKeyFields(writeConfig.getBucketIndexHashField)
+    val numBuckets = writeConfig.getBucketIndexNumBuckets
+    val bucketOf = udf((recordKey: String) => BucketIdentifier.getBucketId(recordKey, indexKeyFields, numBuckets))
+    rows.withColumn(BUCKET_ID_COL, bucketOf(col(HoodieRecord.RECORD_KEY_METADATA_FIELD)))
+  }
+
+  /**
+   * Simple-bucket-index tagging: a row is located in the file group of its bucket in its
+   * partition where the bucket has one, whether or not the file group holds its key, as the
+   * index locates it. The file groups of the buckets of the partitions of the rows are looked up
+   * the way the index looks them up.
+   */
+  private def tagViaBucketIndex(prepared: Dataset[Row],
+                                incomingPartitionPaths: DataFrame,
+                                table: HoodieTable[_, _, _, _],
+                                writeConfig: HoodieWriteConfig): (Dataset[Row], Option[Int]) = {
+    val index = new HoodieSimpleBucketIndex(writeConfig)
+    val fileGroups: Map[(String, Int), (String, String)] = incomingPartitionPaths.distinct().collect().map(_.getString(0)).toSeq
+      .flatMap { partition =>
+        index.loadBucketIdToFileIdMappingForPartition(table, partition).asScala.map { case (bucketId, location) =>
+          ((partition, bucketId.intValue()), (location.getFileId, location.getInstantTime))
+        }
+      }.toMap
+    val fileIdOf = udf((partition: String, bucketId: Int) => fileGroups.get((partition, bucketId)).map(_._1).orNull)
+    val instantOf = udf((partition: String, bucketId: Int) => fileGroups.get((partition, bucketId)).map(_._2).orNull)
+    val partition = col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)
+    (prepared.withColumn(TAGGED_FILE_ID_COL, fileIdOf(partition, col(BUCKET_ID_COL)))
+      .withColumn(TAGGED_INSTANT_COL, instantOf(partition, col(BUCKET_ID_COL))), Some(fileGroups.size))
   }
 
   /**
@@ -1576,7 +1637,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     schema.fieldIndex(HoodieRecord.PARTITION_PATH_METADATA_FIELD),
     schema.fieldIndex(HoodieRecord.RECORD_KEY_METADATA_FIELD),
     schema.fieldIndex(TAGGED_FILE_ID_COL),
-    (partitionPath, taggedFileId, keyHash) => routing.bucket(partitionPath, taggedFileId, keyHash))
+    (partitionPath, taggedFileId, keyHash) => routing.bucket(partitionPath, taggedFileId, keyHash),
+    // The rows of a bucket index carry the bucket of their key, which their insert takes as its slot.
+    if (schema.fieldNames.contains(BUCKET_ID_COL)) Some(schema.fieldIndex(BUCKET_ID_COL)) else None)
 
   /** The expression of a column over `rows`, bound to the positions of their columns. */
   private def boundTo(rows: DataFrame, column: Column): Expression = rows.select(column).queryExecution.analyzed match {
@@ -1758,6 +1821,7 @@ object HoodieDataFrameWriter {
   private val EXISTING_KEY_COL = "_hoodie_existing_key"
   private val ROUTING_BUCKET_COL = "_hoodie_routing_bucket"
   private val MERGE_CLAUSE_COL = "_hoodie_merge_clause"
+  private val BUCKET_ID_COL = "_hoodie_bucket_id"
   val ROW_OP_COL = "_hoodie_row_op"
   val ROW_OP_UPSERT = "U"
   val ROW_OP_DELETE = "D"
@@ -1792,7 +1856,8 @@ object HoodieDataFrameWriter {
     HoodieIndex.IndexType.BLOOM,
     HoodieIndex.IndexType.RECORD_INDEX,
     HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX,
-    HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
+    HoodieIndex.IndexType.RECORD_LEVEL_INDEX,
+    HoodieIndex.IndexType.BUCKET)
 
   private val SUPPORTED_OPERATIONS: Set[WriteOperationType] = Set(
     WriteOperationType.INSERT,
@@ -1883,9 +1948,12 @@ object HoodieDataFrameWriter {
    * the new-file buckets. Where the plan sizes the inserts of a partition, a slot takes the
    * inserts whose key hash falls in its share of them, as the record path picks an insert bucket.
    * With `colocateUpdatesWithPadding`, the tagged updates of a small file group that takes
-   * inserts go to its padding bucket too.
+   * inserts go to its padding bucket too. With `bucketIndexed`, the key hash is the bucket of the
+   * key under a bucket index, and an insert goes to the new-file bucket of that slot.
    */
-  private class BucketRouting(insertPlan: InsertRoutingPlan, colocateUpdatesWithPadding: Boolean) extends Serializable {
+  private class BucketRouting(insertPlan: InsertRoutingPlan,
+                              colocateUpdatesWithPadding: Boolean,
+                              bucketIndexed: Boolean = false) extends Serializable {
     private val smallFileSlots = insertPlan.smallFileSlotsByPartition
 
     /** The buckets of the small file groups that take inserts, in a stable order. */
@@ -1912,6 +1980,8 @@ object HoodieDataFrameWriter {
     def bucket(partitionPath: String, taggedFileId: String, keyHash: Int): String = {
       if (taggedFileId != null) {
         locatedBucket(taggedFileId)
+      } else if (bucketIndexed) {
+        newFileBucket(partitionPath, keyHash)
       } else {
         sizedSlots.get(partitionPath) match {
           case Some((slots, cumulativeInserts)) =>

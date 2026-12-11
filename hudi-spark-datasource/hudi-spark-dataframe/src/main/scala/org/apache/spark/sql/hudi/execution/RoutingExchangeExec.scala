@@ -24,7 +24,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, GenericInternalRow, JoinedRow, Murmur3Hash, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode, UnsafeRowSerializer}
-import org.apache.spark.sql.types.{DataType, StringType}
+import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.AccumulatorV2
 
@@ -35,15 +35,18 @@ import org.apache.spark.util.AccumulatorV2
 case class RowBuckets(partitionPathOrdinal: Int,
                       recordKeyOrdinal: Int,
                       fileIdOrdinal: Int,
-                      bucketOf: (String, String, Int) => String) {
+                      bucketOf: (String, String, Int) => String,
+                      keyHashOrdinal: Option[Int] = None) {
 
   /** The buckets of the rows of one task. */
   private[execution] def ofRows(): RowBucket = new RowBucket(this)
 }
 
 private[execution] class RowBucket(buckets: RowBuckets) {
-  private val keyHash = UnsafeProjection.create(
-    Seq[Expression](new Murmur3Hash(Seq(BoundReference(buckets.recordKeyOrdinal, StringType, nullable = true)))))
+  private val keyHash = UnsafeProjection.create(Seq[Expression](buckets.keyHashOrdinal match {
+    case Some(ordinal) => BoundReference(ordinal, IntegerType, nullable = false)
+    case None => new Murmur3Hash(Seq(BoundReference(buckets.recordKeyOrdinal, StringType, nullable = true)))
+  }))
 
   def partitionPath(row: InternalRow): String = string(row, buckets.partitionPathOrdinal)
 

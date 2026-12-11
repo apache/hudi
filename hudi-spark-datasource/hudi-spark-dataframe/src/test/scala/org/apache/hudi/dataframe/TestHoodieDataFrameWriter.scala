@@ -2820,6 +2820,54 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  /** The bucket ids of the latest file groups of each partition of the table. */
+  private def bucketsByPartition(path: String): Map[String, Seq[String]] = {
+    val metaClient = metaClientOf(path)
+    val view = HoodieTableFileSystemView.fileListingBasedFileSystemView(new HoodieLocalEngineContext(metaClient.getStorageConf),
+      metaClient, metaClient.getCommitsTimeline.filterCompletedInstants())
+    try {
+      FSUtils.getAllPartitionPaths(new HoodieLocalEngineContext(metaClient.getStorageConf), metaClient, false).asScala
+        .map(partition => partition -> view.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId.substring(0, 8)).toSeq.sorted)
+        .filter(_._2.nonEmpty).toMap
+    } finally {
+      view.close()
+    }
+  }
+
+  @Test
+  def testSimpleBucketIndexOnBothPaths(): Unit = {
+    val bucketIndex = Map("hoodie.index.type" -> "BUCKET", "hoodie.bucket.index.num.buckets" -> "4",
+      "hoodie.bucket.index.hash.field" -> "key")
+    // New buckets in two partitions; an update, an insert into a bucket that has a file group and
+    // one that has none, and an insert into a new partition; a delete; an insert; an overwrite of a partition.
+    val writes = Seq(
+      "insert" -> Seq(("b1", "p1", 1L, "a1"), ("b2", "p1", 1L, "a2"), ("b3", "p2", 1L, "a3")),
+      "upsert" -> Seq(("b1", "p1", 2L, "b1"), ("b4", "p1", 2L, "b4"), ("b5", "p1", 2L, "b5"), ("b6", "p1", 2L, "b6"),
+        ("b7", "p3", 2L, "b7")),
+      "delete" -> Seq(("b2", "p1", 3L, "a2")),
+      "insert" -> Seq(("b8", "p1", 4L, "c8"), ("b9", "p2", 4L, "c9"), ("b1", "p1", 4L, "c1")),
+      "insert_overwrite" -> Seq(("b10", "p2", 5L, "d10"), ("b11", "p2", 5L, "d11")))
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_simple_bucket_${tableType}_$enabled").toString
+        val opts = bucketIndex ++ Map(DataSourceWriteOptions.TABLE_TYPE.key -> tableType, "hoodie.compact.inline" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writes.map { case (operation, rows) =>
+          writeHudi(rows, operation, path, opts)
+          (operation, bucketsByPartition(path),
+            spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect().map(_.toString).sorted.toSeq)
+        }
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$tableType: buckets of the file groups and rows after each write")
+      // Each bucket has one file group, named by its bucket.
+      byPath.head.foreach { case (operation, buckets, _) =>
+        buckets.foreach { case (partition, ids) =>
+          Assertions.assertEquals(ids.distinct, ids, s"$tableType $operation: file groups of a bucket of $partition")
+        }
+      }
+    }
+  }
+
   @Test
   def testFailedWriteIsRolledBackOnBothPaths(): Unit = {
     // (table type, failed writes clean policy)

@@ -30,6 +30,7 @@ import org.apache.hudi.common.util.{HoodieRecordUtils, Option => HOption, String
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieUpsertException}
 import org.apache.hudi.execution.SparkLazyInsertIterable
+import org.apache.hudi.index.bucket.BucketIdentifier
 import org.apache.hudi.io.{AppendHandleFactory, CreateHandleFactory, HoodieMergeHandleFactory, HoodieWriteMergeHandle, MergeContext, MergeUtils}
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
 import org.apache.hudi.metadata.HoodieTableMetadataUtil
@@ -104,7 +105,8 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                          avroRecords: Option[AvroRecordSpec],
                          recordBasedInserts: Boolean,
                          combineRecords: Boolean,
-                         sqlConfOverrides: Map[String, String]) extends Serializable {
+                         sqlConfOverrides: Map[String, String],
+                         bucketIndexed: Boolean = false) extends Serializable {
 
   import DataFrameWriteTask.RecordFactory
 
@@ -156,7 +158,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
           }
         }
       } else {
-        val bucketFileIdPrefix = DataFrameWriteTask.newFileIdPrefix(instantTime, writeTaskIndex, bucket)
+        val bucketFileIdPrefix = DataFrameWriteTask.newFileIdPrefix(instantTime, writeTaskIndex, bucket, bucketIndexed)
         statuses ++= upserting(BucketType.INSERT, writeTaskIndex) {
           if (recordBasedInserts || handlesTrackSecondaryIndexes) {
             insertBucket(buffered, bucket, bucketFileIdPrefix, recordFactory, taskContextSupplier)
@@ -440,10 +442,18 @@ object DataFrameWriteTask {
   /**
    * The file id prefix of the file groups an insert run opens. Spark may run a write task more
    * than once, and the record index and the commit can each take the statuses of a different run,
-   * so the prefix is a function of the instant, the write task and the bucket.
+   * so the prefix is a function of the instant, the write task and the bucket. Under a bucket
+   * index it starts with the bucket id, the slot the bucket ends in, as the index names the file
+   * groups of its buckets.
    */
-  def newFileIdPrefix(instantTime: String, writeTaskIndex: Int, bucket: String): String =
-    UUID.nameUUIDFromBytes(s"$instantTime/$writeTaskIndex/$bucket".getBytes(StandardCharsets.UTF_8)).toString
+  def newFileIdPrefix(instantTime: String, writeTaskIndex: Int, bucket: String, bucketIndexed: Boolean = false): String = {
+    val prefix = UUID.nameUUIDFromBytes(s"$instantTime/$writeTaskIndex/$bucket".getBytes(StandardCharsets.UTF_8)).toString
+    if (bucketIndexed) {
+      BucketIdentifier.bucketIdStr(bucket.substring(bucket.lastIndexOf(':') + 1).toInt) + prefix.substring(8)
+    } else {
+      prefix
+    }
+  }
 
   def pendingClusteringUpdateError(fileGroup: HoodieFileGroupId): HoodieClusteringUpdateException =
     new HoodieClusteringUpdateException(
