@@ -192,8 +192,27 @@ public final class MetadataKeyedLookup implements Closeable {
 
   @Override
   public void close() throws IOException {
-    for (Source source : sources) {
-      source.close();
+    closeAll(sources);
+  }
+
+  /** Closes each of them, and then throws the first failure of a close with the later ones suppressed. */
+  static void closeAll(List<? extends Closeable> closeables) throws IOException {
+    Exception failure = null;
+    for (Closeable closeable : closeables) {
+      try {
+        closeable.close();
+      } catch (IOException | RuntimeException e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure instanceof IOException) {
+      throw (IOException) failure;
+    } else if (failure != null) {
+      throw (RuntimeException) failure;
     }
   }
 
