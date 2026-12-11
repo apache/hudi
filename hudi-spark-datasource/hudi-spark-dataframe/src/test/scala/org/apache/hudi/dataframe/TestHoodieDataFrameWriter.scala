@@ -18,7 +18,9 @@
 package org.apache.hudi.dataframe
 
 import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSparkSqlWriter, HoodieWriterUtils, SparkAdapterSupport}
-import org.apache.hudi.client.WriteStatus
+import org.apache.hudi.callback.{HoodieClientInitCallback, HoodieWriteCommitCallback}
+import org.apache.hudi.callback.common.HoodieWriteCommitCallbackMessage
+import org.apache.hudi.client.{BaseHoodieClient, WriteStatus}
 import org.apache.hudi.client.validator.{PreWriteValidator, SparkPreCommitValidator}
 import org.apache.hudi.common.bloom.BloomFilter
 import org.apache.hudi.common.config.{HoodieConfig, TypedProperties}
@@ -26,7 +28,7 @@ import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.engine.{HoodieEngineContext, HoodieLocalEngineContext}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieDeltaWriteStat, HoodieFileFormat, HoodiePartitionMetadata, HoodieRecord, HoodieReplaceCommitMetadata, HoodieWriteStat, WriteOperationType}
-import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.{HoodieTableMetaClient, HoodieTableVersion}
 import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.util.{MarkerUtils, Option => HOption}
@@ -39,11 +41,14 @@ import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.io.storage.row.HoodieRowParquetWriteSupport
 import org.apache.hudi.keygen.SimpleKeyGenerator
 import org.apache.hudi.metadata.HoodieTableMetadataUtil
+import org.apache.hudi.metrics.custom.CustomizableMetricsReporter
 import org.apache.hudi.storage.StoragePath
-import org.apache.hudi.table.HoodieSparkTable
+import org.apache.hudi.table.{HoodieSparkTable, HoodieTable}
 import org.apache.hudi.table.action.HoodieWriteMetadata
+import org.apache.hudi.table.action.ttl.strategy.PartitionTTLStrategy
 import org.apache.hudi.table.marker.{WriteMarkers, WriteMarkersFactory}
 
+import com.codahale.metrics.MetricRegistry
 import org.apache.avro.generic.GenericRecord
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.{ListenerBusTestUtils, ShuffleFilesTestUtils, SparkException, TaskContext}
@@ -58,12 +63,13 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.ui.{SparkListenerDriverAccumUpdates, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.hudi.command.MergeIntoKeyGenerator
-import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Disabled, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
 
 import java.nio.file.{Files, Path, Paths}
+import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -2939,6 +2945,216 @@ class TestHoodieDataFrameWriter {
     }
     Assertions.assertEquals(byPath(1), byPath.head, "prepped delete: records the pre-write validator saw")
   }
+
+  /** The name of the base path of a table, by which the recording test classes key what they record. */
+  private def tableNameOf(path: String): String = new StoragePath(path).getName
+
+  /** The completed instants of the active timeline by action, and the number of archived ones. */
+  private def timelineShape(path: String): (Map[String, Int], Int) = {
+    val metaClient = metaClientOf(path)
+    val active = metaClient.getActiveTimeline.filterCompletedInstants().getInstants.asScala.toSeq
+    val archived = metaClient.getArchivedTimeline.getInstants.asScala.size
+    (active.groupBy(_.getAction).map { case (action, instants) => action -> instants.size }, archived)
+  }
+
+  @Test
+  def testTableServicesAfterEachWriteOnBothPaths(): Unit = {
+    // (arm, table type, options, the action the service completes)
+    val arms: Seq[(String, String, Map[String, String], String)] = Seq(
+      ("inline_compaction", "MERGE_ON_READ", Map("hoodie.compact.inline" -> "true",
+        "hoodie.compact.inline.max.delta.commits" -> "2"), HoodieTimeline.COMMIT_ACTION),
+      ("inline_clustering", "COPY_ON_WRITE", Map("hoodie.clustering.inline" -> "true",
+        "hoodie.clustering.inline.max.commits" -> "2"), HoodieTimeline.REPLACE_COMMIT_ACTION),
+      ("inline_clean", "COPY_ON_WRITE", Map("hoodie.clean.automatic" -> "true",
+        "hoodie.cleaner.commits.retained" -> "1"), HoodieTimeline.CLEAN_ACTION),
+      ("async_clean", "COPY_ON_WRITE", Map("hoodie.clean.automatic" -> "true", "hoodie.clean.async.enabled" -> "true",
+        "hoodie.cleaner.commits.retained" -> "1"), HoodieTimeline.CLEAN_ACTION),
+      ("archival", "COPY_ON_WRITE", Map("hoodie.clean.automatic" -> "true", "hoodie.cleaner.commits.retained" -> "1",
+        "hoodie.keep.min.commits" -> "2", "hoodie.keep.max.commits" -> "3"), HoodieTimeline.CLEAN_ACTION))
+    val writes = Seq(
+      "insert" -> Seq(("s1", "p1", 1L, "a1"), ("s2", "p1", 1L, "a2"), ("s3", "p2", 1L, "a3")),
+      "upsert" -> Seq(("s1", "p1", 2L, "b1"), ("s4", "p2", 2L, "b4")),
+      "upsert" -> Seq(("s2", "p1", 3L, "c2"), ("s3", "p2", 3L, "c3")),
+      "upsert" -> Seq(("s1", "p1", 4L, "d1")),
+      "delete" -> Seq(("s4", "p2", 5L, "b4")),
+      "upsert" -> Seq(("s2", "p1", 6L, "e2"), ("s5", "p3", 6L, "e5")))
+    for ((arm, tableType, armOpts, action) <- arms; server <- Seq("true", "false")) {
+      val what = s"$arm, timeline server $server"
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_services_${arm}_${server}_$enabled").toString
+        val opts = Map("hoodie.compact.inline" -> "false") ++ armOpts ++ Map(
+          DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+          "hoodie.embed.timeline.server" -> server,
+          // Every file group takes the inserts of its partition, so clustering has small file groups to rewrite.
+          "hoodie.clustering.plan.strategy.small.file.limit" -> "1073741824",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writes.foreach { case (operation, rows) => writeHudi(rows, operation, path, opts) }
+        val (actions, archived) = timelineShape(path)
+        Assertions.assertTrue(actions.getOrElse(action, 0) > 0, s"$what: no completed $action, dataframe path $enabled: $actions")
+        if (arm == "archival") {
+          Assertions.assertTrue(archived > 0, s"$what: nothing archived, dataframe path $enabled")
+        }
+        (actions, archived, readAsMap(path))
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$what: completed instants by action, archived instants and rows")
+    }
+  }
+
+  @Test
+  def testCallbacksAndCommitMetricsOfEachWriteOnBothPaths(): Unit = {
+    val writes = Seq(
+      "insert" -> Seq(("b1", "p1", 1L, "a1"), ("b2", "p1", 1L, "a2"), ("b3", "p2", 1L, "a3")),
+      "upsert" -> Seq(("b1", "p1", 2L, "b1"), ("b4", "p3", 2L, "b4")),
+      "delete" -> Seq(("b2", "p1", 3L, "a2")))
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_callbacks_${tableType}_$enabled").toString
+        val opts = Map(
+          DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+          "hoodie.compact.inline" -> "false",
+          "hoodie.write.commit.callback.on" -> "true",
+          "hoodie.write.commit.callback.class" -> classOf[RecordingCommitCallback].getName,
+          "hoodie.client.init.callback.classes" -> classOf[RecordingClientInitCallback].getName,
+          "hoodie.metrics.on" -> "true",
+          "hoodie.metrics.reporter.type" -> "CONSOLE",
+          "hoodie.metrics.reporter.class" -> classOf[RecordingMetricsReporter].getName,
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writes.map { case (operation, rows) =>
+          val name = tableNameOf(path)
+          val initsBefore = RecordingClientInitCallback.count(name)
+          val callbacksBefore = RecordingCommitCallback.messages(name).size
+          writeHudi(rows, operation, path, opts)
+          val instant = commitsOf(path).last._1
+          val callbacks = RecordingCommitCallback.messages(name)
+          Assertions.assertEquals(instant.requestedTime, callbacks.last.getCommitTime, s"$operation: the commit callback of the last write")
+          (operation,
+            RecordingClientInitCallback.count(name) - initsBefore,
+            callbacks.size - callbacksBefore,
+            callbacks.last.getCommitActionType.orElse(null),
+            callbacks.last.getHoodieWriteStat.asScala.map(stat => (stat.getPartitionPath, stat.getNumWrites, stat.getNumDeletes,
+              stat.getNumUpdateWrites, stat.getNumInserts)).sorted.toList,
+            RecordingMetricsReporter.commitGauges(path, instant.getAction))
+        }
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$tableType: callbacks and commit metrics of each write")
+      byPath.head.foreach { case (operation, inits, callbacks, _, _, gauges) =>
+        Assertions.assertTrue(inits > 0, s"$tableType $operation: no client init callback")
+        Assertions.assertEquals(1, callbacks, s"$tableType $operation: commit callbacks")
+        // The commit of a delete leaves no counts of records and files among the gauges, on either path.
+        Assertions.assertTrue(operation == "delete" || gauges.nonEmpty, s"$tableType $operation: no commit metrics")
+      }
+    }
+  }
+
+  @Test
+  def testSchemaEvolutionOnWriteOnBothPaths(): Unit = {
+    val base = StructType(Seq(StructField("key", StringType, nullable = false), StructField("partition", StringType, nullable = false),
+      StructField("ts", LongType, nullable = false), StructField("value", StringType), StructField("n", IntegerType)))
+    // (case, schema of the second write, its rows, options)
+    val cases: Seq[(String, StructType, Seq[Row], Map[String, String])] = Seq(
+      ("added column", base.add(StructField("extra", StringType)),
+        Seq(Row("e1", "p1", 2L, "b1", 2, "x1"), Row("e3", "p2", 2L, "b3", 3, "x3")), Map.empty),
+      ("widened type", StructType(base.fields.map(f => if (f.name == "n") StructField("n", LongType) else f)),
+        Seq(Row("e1", "p1", 2L, "b1", 5000000000L), Row("e3", "p2", 2L, "b3", 3L)), Map.empty),
+      ("missing column set to null", StructType(base.fields.filterNot(_.name == "value")),
+        Seq(Row("e1", "p1", 2L, 2), Row("e3", "p2", 2L, 3)), Map("hoodie.write.set.null.for.missing.columns" -> "true")))
+    for ((name, secondSchema, secondRows, caseOpts) <- cases; tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ")) {
+      val what = s"$name, $tableType"
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_schema_evolution_${name.replace(' ', '_')}_${tableType}_$enabled").toString
+        val opts = Map(DataSourceWriteOptions.TABLE_TYPE.key -> tableType, "hoodie.compact.inline" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled) ++ caseOpts
+        Seq(("insert", base, Seq(Row("e1", "p1", 1L, "a1", 1), Row("e2", "p1", 1L, "a2", 1))), ("upsert", secondSchema, secondRows))
+          .foreach { case (operation, writeSchema, rows) =>
+            val writes = HoodieDataFrameWriter.writeCount(path)
+            spark.createDataFrame(rows.asJava, writeSchema).write.format("hudi").options(writeOptions(operation, opts))
+              .mode(SaveMode.Append).save(path)
+            Assertions.assertEquals(writes + (if (enabled.toBoolean) 1 else 0), HoodieDataFrameWriter.writeCount(path),
+              s"$what: the write did not take the expected write path, dataframe path $enabled")
+          }
+        val table = spark.read.format("hudi").load(path)
+        val columns = table.schema.fields.filterNot(_.name.startsWith("_hoodie")).map(f => s"${f.name} ${f.dataType.simpleString}").toSeq
+        (columns, table.drop(HoodieRecord.HOODIE_META_COLUMNS.asScala.toSeq: _*).collect().map(_.toString).sorted.toSeq)
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$what: table schema and rows")
+    }
+  }
+
+  @Test
+  def testTableUpgradeOnWriteOnBothPaths(): Unit = {
+    Seq("6", "8").foreach { version =>
+      Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+        val what = s"version $version, $tableType"
+        val byPath = Seq("true", "false").map { enabled =>
+          val path = tempDir.resolve(s"test_table_upgrade_${version}_${tableType}_$enabled").toString
+          val opts = Map(DataSourceWriteOptions.TABLE_TYPE.key -> tableType, "hoodie.compact.inline" -> "false",
+            DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+          writeHudi(Seq(("u1", "p1", 1L, "a1"), ("u2", "p1", 1L, "a2"), ("u3", "p2", 1L, "a3")), "insert", path,
+            opts + ("hoodie.write.table.version" -> version))
+          Assertions.assertEquals(version.toInt, metaClientOf(path).getTableConfig.getTableVersion.versionCode, s"$what: table version")
+          writeHudi(Seq(("u1", "p1", 2L, "b1"), ("u4", "p2", 2L, "b4")), "upsert", path, opts)
+          writeHudi(Seq(("u2", "p1", 3L, "a2")), "delete", path, opts)
+          (metaClientOf(path).getTableConfig.getTableVersion, readAsMap(path))
+        }
+        Assertions.assertEquals(HoodieTableVersion.current, byPath.head._1, s"$what: table version after the writes")
+        Assertions.assertEquals(byPath(1), byPath.head, s"$what: table version and rows")
+      }
+    }
+  }
+
+  @Test
+  def testPartitionTtlAfterAWriteOnBothPaths(): Unit = {
+    val byPath = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_partition_ttl_$enabled").toString
+      val opts = Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p2", 1L, "a2"), ("t3", "p3", 1L, "a3")), "insert", path, opts)
+      writeHudi(Seq(("t1", "p1", 2L, "b1"), ("t4", "p2", 2L, "b4")), "upsert", path, opts ++ Map(
+        "hoodie.partition.ttl.inline" -> "true",
+        "hoodie.partition.ttl.strategy.class" -> classOf[ExpireSelectedPartitionsStrategy].getName,
+        "hoodie.partition.ttl.strategy.partition.selected" -> "p2"))
+      val (actions, _) = timelineShape(path)
+      (actions, readAsMap(path))
+    }
+    Assertions.assertEquals(Map("t1" -> (2L, "b1", "t1"), "t3" -> (1L, "a3", "t3")), byPath.head._2, "rows after the partition expired")
+    Assertions.assertEquals(byPath(1), byPath.head, "completed instants by action and rows")
+  }
+
+  @Test
+  def testKeyGeneratorsOnBothPaths(): Unit = {
+    // (case, options)
+    val cases: Seq[(String, Map[String, String])] = Seq(
+      ("complex", Map(DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key,ts",
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.ComplexKeyGenerator")),
+      ("complex hive style", Map(DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key,partition",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition,ts",
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.ComplexKeyGenerator",
+        "hoodie.datasource.write.hive_style_partitioning" -> "true")),
+      ("custom", Map(DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition:simple,ts:timestamp",
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.CustomKeyGenerator",
+        "hoodie.keygen.timebased.timestamp.type" -> "EPOCHMILLISECONDS",
+        "hoodie.keygen.timebased.output.dateformat" -> "yyyyMMdd")),
+      ("non-partitioned", Map(DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "",
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")),
+      ("non-partitioned global index", Map(DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "",
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+        "hoodie.index.type" -> "GLOBAL_SIMPLE")))
+    val writes = Seq(
+      "insert" -> Seq(("k1", "p1", 1L, "a1"), ("k2", "p1", 1L, "a2"), ("k3", "p2", 1L, "a3")),
+      "upsert" -> Seq(("k1", "p1", 1L, "b1"), ("k4", "p2", 2L, "b4")),
+      "delete" -> Seq(("k2", "p1", 1L, "a2")))
+    for ((name, caseOpts) <- cases; tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ")) {
+      val byPath = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_key_generators_${name.replaceAll("[ -]", "_")}_${tableType}_$enabled").toString
+        val opts = caseOpts ++ Map(DataSourceWriteOptions.TABLE_TYPE.key -> tableType, "hoodie.compact.inline" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writes.foreach { case (operation, rows) => writeHudi(rows, operation, path, opts) }
+        spark.read.format("hudi").load(path).select("_hoodie_record_key", "_hoodie_partition_path", "key", "ts", "value")
+          .collect().map(_.toString).sorted.toSeq
+      }
+      Assertions.assertEquals(byPath(1), byPath.head, s"$name, $tableType: keys, partition paths and rows")
+      Assertions.assertEquals(3, byPath.head.size, s"$name, $tableType: rows")
+    }
+  }
 }
 
 /** What a write left between its write tasks and its commit, as [[WriteInspectingValidator]] saw it. */
@@ -3082,4 +3298,66 @@ class FailingPreWriteValidator extends PreWriteValidator {
                            engineContext: HoodieEngineContext,
                            recordsOpt: HOption[HoodieData[HoodieRecord[T]]]): Unit =
     throw new HoodieValidationException(s"Failing the write of $instantTime")
+}
+
+/** A commit callback that records the messages of each table, by the name of its base path. */
+class RecordingCommitCallback(config: HoodieWriteConfig) extends HoodieWriteCommitCallback {
+
+  override def call(message: HoodieWriteCommitCallbackMessage): Unit =
+    RecordingCommitCallback.recorded.computeIfAbsent(new StoragePath(message.getBasePath).getName,
+      (_: String) => new java.util.concurrent.CopyOnWriteArrayList[HoodieWriteCommitCallbackMessage]()).add(message)
+}
+
+object RecordingCommitCallback {
+  private val recorded = new ConcurrentHashMap[String, java.util.List[HoodieWriteCommitCallbackMessage]]()
+
+  def messages(table: String): Seq[HoodieWriteCommitCallbackMessage] =
+    Option(recorded.get(table)).map(_.asScala.toSeq).getOrElse(Seq.empty)
+}
+
+/** A client init callback that counts the clients of each table, by the name of its base path. */
+class RecordingClientInitCallback extends HoodieClientInitCallback {
+
+  override def call(hoodieClient: BaseHoodieClient): Unit =
+    RecordingClientInitCallback.counts.computeIfAbsent(new StoragePath(hoodieClient.getConfig.getBasePath).getName,
+      (_: String) => new AtomicInteger()).incrementAndGet()
+}
+
+object RecordingClientInitCallback {
+  private val counts = new ConcurrentHashMap[String, AtomicInteger]()
+
+  def count(table: String): Int = Option(counts.get(table)).map(_.get).getOrElse(0)
+}
+
+/** A metrics reporter that keeps the registry of each table, by its base path. */
+class RecordingMetricsReporter(props: Properties, registry: MetricRegistry) extends CustomizableMetricsReporter(props, registry) {
+
+  RecordingMetricsReporter.registries.put(new StoragePath(props.getProperty("hoodie.base.path")).toUri.getPath, registry)
+
+  override def start(): Unit = {}
+
+  override def report(): Unit = {}
+
+  override def stop(): Unit = {}
+}
+
+object RecordingMetricsReporter {
+  private val registries = new ConcurrentHashMap[String, MetricRegistry]()
+
+  /**
+   * The commit metrics of `action` of the table at `path` that count records and files, the last
+   * commit's: durations, times, instants and byte sizes are left out.
+   */
+  def commitGauges(path: String, action: String): Map[String, Any] =
+    Option(registries.get(new StoragePath(path).toUri.getPath)).map(_.getGauges.asScala.toMap).getOrElse(Map.empty)
+      .collect { case (name, gauge) if name.contains(s".$action.") && !name.matches("(?i).*(time|duration|byte|size|instant).*") =>
+        name.substring(name.indexOf(s".$action.") + 1) -> gauge.getValue
+      }
+}
+
+/** A partition TTL strategy that expires the partitions it is given. */
+class ExpireSelectedPartitionsStrategy(table: HoodieTable[_, _, _, _], instantTime: String)
+  extends PartitionTTLStrategy(table, instantTime) {
+
+  override def getExpiredPartitionPaths: java.util.List[String] = getPartitionPathsForTTL
 }
