@@ -914,9 +914,17 @@ class TestHoodieDataFrameWriter {
     val upserts = (0 until 40 by 4).map(i => (f"k$i%02d", s"p${i % 4}", 2L, "b")) ++
       (40 until 50).map(i => (f"k$i%02d", s"p${i % 5}", 2L, "c"))
     val rddsOfStages = new java.util.concurrent.ConcurrentLinkedQueue[Seq[(String, Option[String])]]()
+    // The shuffle records read by each stage that runs the nodes of the write tasks, in order.
+    val shuffleRecordsOfWriteStages = new java.util.concurrent.ConcurrentLinkedQueue[(Int, Long)]()
+    val writeNodes = Seq("RoutedRows", "RoutingBucket", "Sort")
     val listener = new SparkListener {
-      override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit =
-        rddsOfStages.add(stageCompleted.stageInfo.rddInfos.map(rdd => (rdd.name, rdd.scope.map(_.name))).toSeq)
+      override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit = {
+        val stage = stageCompleted.stageInfo
+        rddsOfStages.add(stage.rddInfos.map(rdd => (rdd.name, rdd.scope.map(_.name))).toSeq)
+        if (writeNodes.forall(node => stage.rddInfos.exists(_.scope.exists(_.name == node)))) {
+          shuffleRecordsOfWriteStages.add((stage.stageId, stage.taskMetrics.shuffleReadMetrics.recordsRead))
+        }
+      }
     }
     spark.sparkContext.addSparkListener(listener)
     try {
@@ -931,9 +939,12 @@ class TestHoodieDataFrameWriter {
       "stages that run a plan executed apart from the plan of the write")
     // The write tasks read the routed rows, each with its bucket, sorted, off the nodes of the plan.
     // Each write runs them in one stage, and its commit reads the write statuses they left in a
-    // second stage of the same lineage.
-    val writeStages = stages.filter(stage => Seq("RoutedRows", "RoutingBucket", "Sort").forall(node => stage.exists(_._2.contains(node))))
+    // second stage of the same lineage, which reads no routed row again.
+    val writeStages = stages.filter(stage => writeNodes.forall(node => stage.exists(_._2.contains(node))))
     Assertions.assertEquals(4, writeStages.size, s"stages of the writes: $stages")
+    val shuffleRecords = shuffleRecordsOfWriteStages.asScala.toSeq.sortBy(_._1).map(_._2)
+    Assertions.assertEquals(Seq(true, false, true, false), shuffleRecords.map(_ > 0),
+      s"shuffle records read by the stages of the writes: $shuffleRecords")
     val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
     Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
       .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
@@ -1562,7 +1573,7 @@ class TestHoodieDataFrameWriter {
   @Test
   def testNullOrderingValueFailsTheWrite(): Unit = {
     val nullableSchema = StructType(schema.map(_.copy(nullable = true)))
-    Seq("true", "false").foreach { enabled =>
+    val failures = Seq("true", "false").map { enabled =>
       val path = tempDir.resolve(s"test_table_null_ordering_$enabled").toString
       val df = spark.createDataFrame(Seq(Row("u1", "p1", null, "a1")).asJava, nullableSchema)
       val failure = Assertions.assertThrows(classOf[Exception], () =>
@@ -1576,7 +1587,11 @@ class TestHoodieDataFrameWriter {
       Assertions.assertTrue(cause.isInstanceOf[IllegalArgumentException], s"unexpected failure: $cause")
       Assertions.assertTrue(cause.getMessage.contains("Ordering field 'ts' has null value for record key 'u1'"),
         cause.getMessage)
+      failure
     }
+    // The failure of a write task is raised the same way on both paths.
+    Assertions.assertEquals(failures(1).getClass, failures.head.getClass,
+      s"failure on the path: ${failures.head}, failure on the record path: ${failures(1)}")
   }
 
   @Test

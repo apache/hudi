@@ -213,7 +213,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         writeRows(spec, client, instantTime, df)
       } catch {
         case e: WriteTasksFailure => throw e.getCause
-        // What fails before the write tasks run fails the way the write client's own write does.
+        // What fails before the write stats are collected fails the way the write client's own write does.
         case e: Throwable => throw writeFailure(spec, instantTime, e)
       }
     }
@@ -501,8 +501,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       writeMetadata.setPartitionToReplaceFileIds(replacedFileIds)
       SparkValidatorUtils.runValidators(writeConfig, writeMetadata, engineContext, table, instantTime)
     }
-    // The write tasks have run once their write stats are here. What fails in them is raised as
-    // it is, the way the commit raises it where they first run there.
+    // Unless the replaced partitions of an overwrite or a pre-commit validator read the write
+    // statuses above, the write tasks run here, and what fails in them here is raised as it is,
+    // the way the commit raised it. The command reports what they wrote, whether or not the
+    // commit that follows completes.
     val writeStats = try {
       javaRdd.rdd.map(_.getStat).collect()
     } catch {
@@ -517,7 +519,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /**
    * Fails the write, before anything is written, when it updates a file group that a pending
    * clustering is rewriting. The write tasks refuse such an update as well, but only once they
-   * run, which is when the write is committed.
+   * run, after files of other tasks may have been written.
    */
   private def rejectUpdatesOfPendingClustering(tagged: Dataset[Row], pendingClusteringFileGroups: Set[HoodieFileGroupId]): Unit = {
     if (pendingClusteringFileGroups.nonEmpty) {

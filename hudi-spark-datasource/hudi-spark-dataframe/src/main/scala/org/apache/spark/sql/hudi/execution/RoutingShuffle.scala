@@ -116,15 +116,7 @@ class MapStageStats private[execution](private[execution] val stats: MapOutputSt
   def totalBytes: Long = stats.bytesByPartitionId.sum
 }
 
-/**
- * Runs a body under a Spark SQL execution id so the catalyst plan of the write shows up in the
- * SQL tab and its jobs link to it (SQLExecution is private[sql], hence this shim's package).
- */
 object HoodieSqlExecution {
-  def withExecutionId[T](queryExecution: org.apache.spark.sql.execution.QueryExecution,
-                         name: String)(body: => T): T = {
-    org.apache.spark.sql.execution.SQLExecution.withNewExecutionId(queryExecution, Some(name))(body)
-  }
 
   /** Runs a body with `spark` as the active session, the one the plan nodes it creates belong to. */
   def withActiveSession[T](spark: SparkSession)(body: => T): T = {
