@@ -93,7 +93,8 @@ class TestHoodieDataFrameWriter {
       "hudi-spark-common on the test classpath does not resolve the DataFrame write path; "
         + "rebuild it from this branch")
     spark = SparkSession.builder()
-      .master("local[2]")
+      // A failed task runs once more, as on a cluster, so that a write task can fail once and succeed.
+      .master("local[2, 2]")
       .appName("hoodie-dataframe-write-path-test")
       .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
       .config("spark.sql.shuffle.partitions", "2")
@@ -2244,6 +2245,169 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  /** Options under which the write tasks of both paths write rows with [[FailingRowWriteSupport]]. */
+  private def failingWriteOptions(key: String, everyAttempt: Boolean, ignoreFailed: Boolean = false): Map[String, String] = Map(
+    "hoodie.parquet.spark.row.write.support.class" -> classOf[FailingRowWriteSupport].getName,
+    // Unless write failures are ignored, a handle raises what fails the write of a record, which fails its task.
+    "hoodie.write.ignore.failed" -> ignoreFailed.toString,
+    FailingRowWriteSupport.KEY -> key,
+    FailingRowWriteSupport.EVERY_ATTEMPT -> everyAttempt.toString,
+    // Records of the record path are Spark records, which it writes with the same write support.
+    "hoodie.write.record.merge.custom.implementation.classes" -> "org.apache.hudi.DefaultSparkRecordMerger")
+
+  /** The data files of the table that carry the instant in their names, by path relative to the table. */
+  private def dataFilesOf(path: String, instant: String): Set[String] =
+    WriteInspectingValidator.dataFiles(Paths.get(path)).filter(file => fileName(file).contains(instant))
+
+  @Test
+  def testFilesOfAWriteTaskThatFailsOnceAreNotKept(): Unit = {
+    // (arm, table type, operation of the write whose task fails once, options)
+    val arms: Seq[(String, String, String, Map[String, String])] = Seq(
+      ("cow_create", "COPY_ON_WRITE", "insert", Map.empty),
+      ("cow_merge", "COPY_ON_WRITE", "upsert", Map.empty),
+      ("mor_append", "MERGE_ON_READ", "upsert", Map("hoodie.logfile.data.block.format" -> "parquet")))
+    val stored = Seq(("f1", "p1", 1L, "a1"), ("f2", "p1", 1L, "a2"), ("zz", "p1", 1L, "a3"))
+    arms.foreach { case (arm, tableType, operation, armOpts) =>
+      val opts = inspectWrites ++ armOpts ++ Map(
+        DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+        "hoodie.compact.inline" -> "false",
+        "hoodie.embed.timeline.server" -> "true")
+      val byPath = Seq("true", "false").map { enabled =>
+        val what = s"$arm, dataframe path $enabled"
+        val path = tempDir.resolve(s"test_table_task_fails_once_${arm}_$enabled").toString
+        val pathOpts = opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        val rows = if (operation == "insert") {
+          stored
+        } else {
+          writeHudi(stored, "insert", path, pathOpts)
+          Seq(("f1", "p1", 2L, "b1"), ("zz", "p1", 2L, "b3"))
+        }
+        FailingRowWriteSupport.failures.set(0)
+        writeHudi(rows, operation, path, pathOpts ++ failingWriteOptions("zz", everyAttempt = false))
+        Assertions.assertEquals(1, FailingRowWriteSupport.failures.get, s"$what: failed attempts")
+
+        val inspection = lastInspection(path)
+        val instant = inspection.instantTime
+        val committed = commitsOf(path).last._2.getWriteStats.asScala.map(_.getPath).toSet
+        val leftBehind = inspection.dataFiles.filter(file => fileName(file).contains(instant)) -- committed
+        if (tableType == "COPY_ON_WRITE") {
+          // The failed attempt opened its file before it failed, in the file group the commit keeps.
+          Assertions.assertTrue(leftBehind.nonEmpty, s"$what: no file of the failed attempt before the commit")
+          Assertions.assertEquals(leftBehind.map(file => FSUtils.getFileIdFromFileName(fileName(file))),
+            leftBehind.map(file => FSUtils.getFileIdFromFileName(fileName(file)))
+              .intersect(committed.map(file => FSUtils.getFileIdFromFileName(fileName(file)))),
+            s"$what: file ids of the failed attempt")
+        }
+        val remaining = dataFilesOf(path, instant) -- committed
+        Assertions.assertEquals(Set.empty[String], remaining.filterNot(isLogFile), s"$what: base files outside the commit")
+        (readAsMap(path), remaining.map(isLogFile).toSeq.sorted)
+      }
+      val expectedRows = if (operation == "insert") {
+        Map("f1" -> (1L, "a1", "f1"), "f2" -> (1L, "a2", "f2"), "zz" -> (1L, "a3", "zz"))
+      } else {
+        Map("f1" -> (2L, "b1", "f1"), "f2" -> (1L, "a2", "f2"), "zz" -> (2L, "b3", "zz"))
+      }
+      Assertions.assertEquals(expectedRows, byPath.head._1, s"$arm: rows")
+      Assertions.assertEquals(byPath(1), byPath.head, s"$arm: rows and kinds of the files outside the commit")
+    }
+  }
+
+  @Test
+  def testWriteTaskThatFailsOnEveryAttemptFailsTheSameWayOnBothPaths(): Unit = {
+    // A write handle that raises fails its task, and the job that runs the write tasks raises the
+    // failure of the task as it is. With write failures ignored, the record is a write error and
+    // the commit is refused.
+    Seq(false, true).foreach { ignoreFailed =>
+      val failures = Seq("true", "false").map { enabled =>
+        val what = s"ignore failed $ignoreFailed, dataframe path $enabled"
+        val path = tempDir.resolve(s"test_table_task_fails_always_${ignoreFailed}_$enabled").toString
+        val writes = HoodieDataFrameWriter.writeCount(path)
+        FailingRowWriteSupport.failures.set(0)
+        val error = try {
+          makeDf(Seq(("f1", "p1", 1L, "a1"), ("zz", "p1", 1L, "a2"))).write.format("hudi")
+            .options(writeOptions("insert", failingWriteOptions("zz", everyAttempt = true, ignoreFailed)
+              + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+            .mode(SaveMode.Append)
+            .save(path)
+          None
+        } catch {
+          case e: Exception => Some(e)
+        }
+        Assertions.assertTrue(error.isDefined, s"$what: the write did not fail")
+        Assertions.assertEquals(writes + (if (enabled.toBoolean) 1 else 0), HoodieDataFrameWriter.writeCount(path),
+          s"$what: the write did not take the expected write path")
+        Assertions.assertTrue(FailingRowWriteSupport.failures.get > 0, s"$what: no write of a row failed")
+        Assertions.assertEquals(0, completedCommits(path), s"$what: completed commits")
+        if (!ignoreFailed) {
+          val causes = Iterator.iterate[Throwable](error.get)(_.getCause).takeWhile(_ != null).toSeq
+          Assertions.assertTrue(causes.exists(_.getMessage.contains("Failing the write of zz")), s"$what: causes $causes")
+        }
+        (error.get.getClass, error.get.getMessage.split("\n").head.replaceAll("[0-9]", ""))
+      }
+      val expected = if (ignoreFailed) classOf[HoodieException] else classOf[SparkException]
+      Assertions.assertEquals(expected, failures(1)._1, s"ignore failed $ignoreFailed: failure of the record path")
+      if (ignoreFailed) {
+        Assertions.assertEquals(failures(1), failures.head, s"ignore failed $ignoreFailed: failure of the DataFrame path")
+      } else {
+        // The message names the stage and task of the failure, which differ between the paths.
+        Assertions.assertEquals(failures(1)._1, failures.head._1, s"ignore failed $ignoreFailed: failure of the DataFrame path")
+      }
+    }
+  }
+
+  @Test
+  def testFailedWriteIsRolledBackOnBothPaths(): Unit = {
+    // (table type, failed writes clean policy)
+    val arms = Seq(("COPY_ON_WRITE", "EAGER"), ("MERGE_ON_READ", "EAGER"), ("COPY_ON_WRITE", "LAZY"))
+    arms.foreach { case (tableType, policy) =>
+      val byPath = Seq("true", "false").map { enabled =>
+        val what = s"$tableType $policy, dataframe path $enabled"
+        val path = tempDir.resolve(s"test_table_failed_write_${tableType}_${policy}_$enabled").toString
+        val opts = inspectWrites ++ Map(
+          DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+          "hoodie.cleaner.policy.failed.writes" -> policy,
+          "hoodie.compact.inline" -> "false",
+          "hoodie.embed.timeline.server" -> "true",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writeHudi(Seq(("r1", "p1", 1L, "a1"), ("r2", "p1", 1L, "a2"), ("r3", "p2", 1L, "a3")), "insert", path, opts)
+        // The pre-commit validator fails the write once its files are written, which leaves its instant inflight.
+        val failed = try {
+          writeHudi(Seq(("r1", "p1", 2L, "b1"), ("r4", "p2", 2L, "b4"), ("r5", "p3", 2L, "b5")), "upsert", path,
+            opts + (WriteInspectingValidator.FAIL -> "true"))
+          false
+        } catch {
+          case _: Exception => true
+        }
+        Assertions.assertTrue(failed, s"$what: the write did not fail")
+        val failedInstant = WriteInspectingValidator.last(path).instantTime
+        val failedFiles = dataFilesOf(path, failedInstant)
+        Assertions.assertTrue(failedFiles.nonEmpty, s"$what: no files of the failed write")
+        val metaClient = metaClientOf(path)
+        Assertions.assertTrue(metaClient.getActiveTimeline.filterInflightsAndRequested().containsInstant(failedInstant),
+          s"$what: the failed write is not pending")
+        val markerDir = new StoragePath(metaClient.getMarkerFolderPath(failedInstant))
+        Assertions.assertTrue(metaClient.getStorage.exists(markerDir), s"$what: no markers of the failed write")
+        if (policy == "LAZY") {
+          // The writer of the failed write is gone: its heartbeat expires.
+          metaClient.getStorage.deleteFile(new StoragePath(HoodieTableMetaClient.getHeartbeatFolderPath(path), failedInstant))
+        }
+
+        writeHudi(Seq(("r2", "p1", 3L, "c2")), "upsert", path, opts)
+        val after = metaClientOf(path)
+        Assertions.assertFalse(after.getActiveTimeline.getCommitsTimeline.containsInstant(failedInstant),
+          s"$what: the failed write is still on the timeline")
+        Assertions.assertFalse(after.getActiveTimeline.getRollbackTimeline.filterCompletedInstants().empty(),
+          s"$what: no rollback")
+        Assertions.assertEquals(Set.empty[String], dataFilesOf(path, failedInstant), s"$what: files of the failed write")
+        Assertions.assertFalse(after.getStorage.exists(markerDir), s"$what: markers of the failed write")
+        readAsMap(path)
+      }
+      Assertions.assertEquals(Map("r1" -> (1L, "a1", "r1"), "r2" -> (3L, "c2", "r2"), "r3" -> (1L, "a3", "r3")), byPath.head,
+        s"$tableType $policy: rows")
+      Assertions.assertEquals(byPath(1), byPath.head, s"$tableType $policy: rows")
+    }
+  }
+
 }
 
 /** What a write left between its write tasks and its commit, as [[WriteInspectingValidator]] saw it. */
@@ -2307,6 +2471,35 @@ object WriteInspectingValidator {
     .map(file => basePath.relativize(file).toString)
     .filter(file => file.endsWith(".parquet") || FSUtils.isLogFile(new StoragePath(file).getName))
     .toSet
+}
+
+/** A write support that fails the write of the row with the record key [[FailingRowWriteSupport.KEY]] names. */
+class FailingRowWriteSupport(conf: Configuration, structType: StructType, bloomFilterOpt: HOption[BloomFilter], config: HoodieConfig)
+  extends HoodieRowParquetWriteSupport(conf, structType, bloomFilterOpt, config) {
+
+  private val failingKey = config.getString(FailingRowWriteSupport.KEY)
+  private val everyAttempt = config.getBooleanOrDefault(FailingRowWriteSupport.EVERY_ATTEMPT, false)
+
+  override def write(row: InternalRow): Unit = {
+    val task = TaskContext.get()
+    if (failingKey != null && task != null && (everyAttempt || task.attemptNumber() == 0)
+      && row.numFields > HoodieRecord.RECORD_KEY_META_FIELD_ORD && !row.isNullAt(HoodieRecord.RECORD_KEY_META_FIELD_ORD)
+      && row.getUTF8String(HoodieRecord.RECORD_KEY_META_FIELD_ORD).toString == failingKey) {
+      FailingRowWriteSupport.failures.incrementAndGet()
+      throw new IllegalStateException(s"Failing the write of $failingKey in attempt ${task.attemptNumber()}")
+    }
+    super.write(row)
+  }
+}
+
+object FailingRowWriteSupport {
+
+  val KEY = "hoodie.test.failing.write.support.key"
+
+  /** Whether every attempt of the task fails, rather than only its first. */
+  val EVERY_ATTEMPT = "hoodie.test.failing.write.support.every.attempt"
+
+  val failures = new AtomicInteger()
 }
 
 /** A key generator of the user's that appends column `e1`, which no key generator option names, to the record key. */
