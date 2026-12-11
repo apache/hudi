@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" role="img" aria-labelledby="t d">
+  <title id="t">Unshredded and shredded Parquet layouts of a Variant column</title>
+  <desc id="d">Unshredded, the column v is two binary blobs per row, and reading one field means reading and decoding the whole blob. Shredded, frequent fields such as user_id and event get their own typed Parquet columns under typed_value, so variant_get on user_id reads only the user_id typed_value column. Fields that were not shredded stay in the residual value column.</desc>
+  <style>
+    .viz-root { --surface:#ffffff; --ink:#191919; --ink2:#666666; --line:#c2c2c2;
+      --blue:#257de0; --orange:#f47230; --aqua:#00b894; }
+    .bg { fill: var(--surface); }
+    .h { font: 600 16px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .lbl { font: 600 13px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .sub { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink2); }
+    .code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--ink); }
+    .codeb { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--ink); }
+    .blob { fill: var(--orange); fill-opacity: .12; stroke: var(--orange); stroke-width: 2; }
+    .meta { fill: var(--aqua); fill-opacity: .12; stroke: var(--aqua); stroke-width: 2; }
+    .typed { fill: var(--blue); fill-opacity: .10; stroke: var(--blue); stroke-width: 2; }
+    .hit { fill: var(--blue); fill-opacity: .28; stroke: var(--blue); stroke-width: 3; }
+    .tree { stroke: var(--line); stroke-width: 1.5; fill: none; }
+    .divider { stroke: var(--line); stroke-width: 1; stroke-dasharray: 4 4; }
+    .q { fill: none; stroke: var(--blue); stroke-width: 2; stroke-dasharray: 5 4; }
+  </style>
+  <g class="viz-root">
+    <rect class="bg" width="960" height="470" rx="8"/>
+
+    <!-- left: unshredded -->
+    <text class="h" x="32" y="40">Unshredded</text>
+    <text class="sub" x="32" y="60">one opaque value per row</text>
+    <text class="codeb" x="32" y="100">v</text>
+    <path class="tree" d="M40,108 L40,268"/>
+    <path class="tree" d="M40,140 L60,140"/>
+    <path class="tree" d="M40,236 L60,236"/>
+    <rect class="meta" x="60" y="120" width="250" height="40" rx="4"/>
+    <text class="code" x="72" y="145">metadata   binary</text>
+    <rect class="blob" x="60" y="176" width="250" height="120" rx="4"/>
+    <text class="code" x="72" y="201">value      binary</text>
+    <text class="sub" x="72" y="226">{"user_id": 42, "event": "click",</text>
+    <text class="sub" x="72" y="244"> "tags": ["a","b"], "ua": "..."}</text>
+    <text class="sub" x="72" y="270">all fields, every row</text>
+
+    <text class="lbl" x="32" y="340">variant_get(v, '$.user_id', 'bigint')</text>
+    <text class="sub" x="32" y="360">reads the whole value column and decodes</text>
+    <text class="sub" x="32" y="378">each row to find one field.</text>
+
+    <path class="divider" d="M352,24 L352,446"/>
+
+    <!-- right: shredded -->
+    <text class="h" x="384" y="40">Shredded</text>
+    <text class="sub" x="384" y="60">frequent fields become typed Parquet columns</text>
+    <text class="codeb" x="384" y="100">v</text>
+    <path class="tree" d="M392,108 L392,378"/>
+    <path class="tree" d="M392,134 L412,134"/>
+    <path class="tree" d="M392,182 L412,182"/>
+    <path class="tree" d="M392,226 L412,226"/>
+    <rect class="meta" x="412" y="116" width="250" height="36" rx="4"/>
+    <text class="code" x="424" y="139">metadata   binary</text>
+    <rect class="blob" x="412" y="164" width="250" height="36" rx="4"/>
+    <text class="code" x="424" y="187">value      binary</text>
+    <text class="sub" x="672" y="179">residual: fields not shredded,</text>
+    <text class="sub" x="672" y="195">here only "ua"</text>
+    <text class="codeb" x="412" y="231">typed_value</text>
+
+    <path class="tree" d="M424,238 L424,412"/>
+    <path class="tree" d="M424,262 L444,262"/>
+    <path class="tree" d="M424,318 L444,318"/>
+    <path class="tree" d="M424,374 L444,374"/>
+
+    <text class="code" x="444" y="256">user_id</text>
+    <rect class="blob" x="520" y="244" width="140" height="30" rx="4"/>
+    <text class="code" x="530" y="264">value</text>
+    <rect class="hit" x="668" y="244" width="190" height="30" rx="4"/>
+    <text class="codeb" x="678" y="264">typed_value int64</text>
+
+    <text class="code" x="444" y="312">event</text>
+    <rect class="blob" x="520" y="300" width="140" height="30" rx="4"/>
+    <text class="code" x="530" y="320">value</text>
+    <rect class="typed" x="668" y="300" width="190" height="30" rx="4"/>
+    <text class="code" x="678" y="320">typed_value string</text>
+
+    <text class="code" x="444" y="368">tags</text>
+    <rect class="blob" x="520" y="356" width="140" height="30" rx="4"/>
+    <text class="code" x="530" y="376">value</text>
+    <rect class="typed" x="668" y="356" width="190" height="30" rx="4"/>
+    <text class="code" x="678" y="376">typed_value list</text>
+
+    <path class="q" d="M864,259 L900,259 L900,430 L612,430"/>
+    <text class="lbl" x="384" y="434">variant_get(v, '$.user_id', 'bigint')</text>
+    <text class="sub" x="384" y="454">reads only the int64 column for user_id; the other columns are skipped.</text>
+  </g>
+</svg>

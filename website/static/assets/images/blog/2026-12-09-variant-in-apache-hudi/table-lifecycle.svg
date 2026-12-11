@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d">
+  <title id="t">Shredded and unshredded files in one Hudi table</title>
+  <desc id="d">Over several commits a table can hold an unshredded file written before shredding was turned on, and shredded files whose typed_value layouts differ because each file infers its own. A Spark 4.1 reader rebuilds the same Variant values from all of them. Compaction and clustering read every layout and write a new file with a freshly inferred layout.</desc>
+  <style>
+    .viz-root { --surface:#ffffff; --ink:#191919; --ink2:#666666; --line:#c2c2c2;
+      --blue:#257de0; --orange:#f47230; --aqua:#00b894; }
+    .bg { fill: var(--surface); }
+    .h { font: 600 16px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .lbl { font: 600 13px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .sub { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink2); }
+    .code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--ink); }
+    .step { fill: var(--surface); stroke: var(--line); stroke-width: 1.5; }
+    .typed { fill: var(--blue); fill-opacity: .10; stroke: var(--blue); stroke-width: 2; }
+    .blob { fill: var(--orange); fill-opacity: .12; stroke: var(--orange); stroke-width: 2; }
+    .infer { fill: var(--aqua); fill-opacity: .12; stroke: var(--aqua); stroke-width: 2; }
+    .axis { stroke: var(--line); stroke-width: 1.5; fill: none; marker-end: url(#ah); }
+    .arrow { stroke: var(--ink2); stroke-width: 2; fill: none; marker-end: url(#ah); }
+    .ah { fill: var(--ink2); }
+  </style>
+  <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path class="ah" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+  <g class="viz-root">
+    <rect class="bg" width="960" height="400" rx="8"/>
+    <text class="h" x="32" y="40">One table, several file layouts</text>
+
+    <path class="axis" d="M32,72 L700,72"/>
+    <text class="sub" x="32" y="62">commit 1</text>
+    <text class="sub" x="252" y="62">commit 2</text>
+    <text class="sub" x="472" y="62">commit 3</text>
+
+    <rect class="blob" x="32" y="92" width="200" height="104" rx="6"/>
+    <text class="lbl" x="48" y="118">Unshredded file</text>
+    <text class="sub" x="48" y="140">written with shredding off,</text>
+    <text class="sub" x="48" y="158">or by Spark 4.0</text>
+    <text class="code" x="48" y="182">metadata, value</text>
+
+    <rect class="typed" x="252" y="92" width="200" height="104" rx="6"/>
+    <text class="lbl" x="268" y="118">Shredded file</text>
+    <text class="sub" x="268" y="140">inferred from its records</text>
+    <text class="code" x="268" y="164">typed_value:</text>
+    <text class="code" x="268" y="182">  user_id, event</text>
+
+    <rect class="typed" x="472" y="92" width="200" height="104" rx="6"/>
+    <text class="lbl" x="488" y="118">Shredded file</text>
+    <text class="sub" x="488" y="140">new field in the data</text>
+    <text class="code" x="488" y="164">typed_value:</text>
+    <text class="code" x="488" y="182">  user_id, event, country</text>
+
+    <path class="arrow" d="M132,200 L330,252"/>
+    <path class="arrow" d="M352,200 L352,252"/>
+    <path class="arrow" d="M572,200 L374,252"/>
+
+    <rect class="step" x="232" y="256" width="240" height="96" rx="6"/>
+    <text class="lbl" x="248" y="282">Spark 4.1 query</text>
+    <text class="sub" x="248" y="304">rebuilds the same Variant values</text>
+    <text class="sub" x="248" y="322">from every layout; no rewrite</text>
+    <text class="sub" x="248" y="340">needed to turn shredding on</text>
+
+    <path class="arrow" d="M676,144 L740,144"/>
+    <rect class="infer" x="744" y="92" width="184" height="104" rx="6"/>
+    <text class="lbl" x="760" y="118">Compaction or</text>
+    <text class="lbl" x="760" y="136">clustering</text>
+    <text class="sub" x="760" y="158">reads every layout,</text>
+    <text class="sub" x="760" y="176">writes one new file</text>
+    <path class="arrow" d="M836,200 L836,252"/>
+    <rect class="typed" x="744" y="256" width="184" height="96" rx="6"/>
+    <text class="lbl" x="760" y="282">Shredded file</text>
+    <text class="sub" x="760" y="304">layout inferred again</text>
+    <text class="sub" x="760" y="322">from the merged records</text>
+
+    <text class="sub" x="32" y="384">Clustering with shredding off goes the other way: it rewrites shredded files as unshredded ones.</text>
+  </g>
+</svg>
