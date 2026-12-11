@@ -39,7 +39,6 @@ import org.apache.hudi.common.table.log.block.HoodieHFileDataBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
 import org.apache.hudi.common.table.log.block.HoodieNativeLogDataBlock;
-import org.apache.hudi.common.table.log.block.HoodieNativeLogDeleteBlock;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.buffer.HoodieFileGroupRecordBuffer;
@@ -79,7 +78,7 @@ import static org.apache.hudi.common.util.StringUtils.getUTF8Bytes;
  * key whose newest version is a delete.
  *
  * <p>The base file and the data blocks of the log files are HFiles sorted by key, and each is
- * read with seeks that only move forward. Which log blocks count, and in which order they merge,
+ * read with seeks that only move forward. The deletes of a log file are read whole. Which log blocks count, and in which order they merge,
  * is what the log scan of the file group reader decides: blocks of instants that are rolled back,
  * not committed or out of the instant range are not read. A key is looked for from the newest
  * source to the oldest, and the first source that has it decides: its value, or no value where
@@ -122,7 +121,7 @@ public final class MetadataKeyedLookup implements Closeable {
       if (baseFile.getPathInfo() != null) {
         reader.withFileSize(baseFile.getPathInfo().getLength());
       }
-      lookup.sources.add(new HFileSource(reader.build(), baseFile.getStoragePath(), false, null));
+      lookup.sources.add(new HFileSource(reader.build(), baseFile.getStoragePath(), null));
     }
     List<HoodieLogFile> logFiles = fileSlice.getLogFiles()
         .sorted(HoodieLogFile.getLogFileComparator()).collect(Collectors.toList());
@@ -221,8 +220,8 @@ public final class MetadataKeyedLookup implements Closeable {
     private boolean empty;
     private HoodieSchema schema;
 
-    HFileSource(HFileReaderFactory readerFactory, StoragePath path, boolean deletes, String statedSchema) {
-      super(deletes);
+    HFileSource(HFileReaderFactory readerFactory, StoragePath path, String statedSchema) {
+      super(false);
       this.readerFactory = readerFactory;
       this.path = path;
       this.statedSchema = statedSchema;
@@ -255,7 +254,10 @@ public final class MetadataKeyedLookup implements Closeable {
     }
   }
 
-  /** The keys a delete block of a log file deletes, read by the first seek. */
+  /**
+   * The keys a delete block or a delete log file deletes, read whole by the first seek and sorted
+   * here: nothing a writer does makes their stored order the order of their bytes.
+   */
   private static final class DeleteBlockSource extends Source {
     private final HoodieDeleteBlock block;
     private byte[][] sortedKeys;
@@ -301,9 +303,9 @@ public final class MetadataKeyedLookup implements Closeable {
       HoodieLogBlock.HoodieLogBlockContentLocation location = dataBlock.getBlockContentLocation().get();
       if (dataBlock instanceof HoodieHFileDataBlock) {
         sources.add(new HFileSource(((HoodieHFileDataBlock) dataBlock).hfileReaderFactory(props),
-            location.getLogFile().getPath(), false, dataBlock.getLogBlockHeader().get(HeaderMetadataType.SCHEMA)));
+            location.getLogFile().getPath(), dataBlock.getLogBlockHeader().get(HeaderMetadataType.SCHEMA)));
       } else if (dataBlock instanceof HoodieNativeLogDataBlock) {
-        sources.add(nativeHFileSource(location, false));
+        sources.add(nativeHFileSource(location));
       } else {
         throw new HoodieMetadataException("Cannot look keys up in a " + dataBlock.getBlockType() + " of " + location.getLogFile());
       }
@@ -311,21 +313,17 @@ public final class MetadataKeyedLookup implements Closeable {
 
     @Override
     public void processDeleteBlock(HoodieDeleteBlock deleteBlock) {
-      if (deleteBlock instanceof HoodieNativeLogDeleteBlock) {
-        sources.add(nativeHFileSource(deleteBlock.getBlockContentLocation().get(), true));
-      } else {
-        sources.add(new DeleteBlockSource(deleteBlock));
-      }
+      sources.add(new DeleteBlockSource(deleteBlock));
     }
 
-    /** The source of a log file that is an HFile of its own, keyed by record key. */
-    private HFileSource nativeHFileSource(HoodieLogBlock.HoodieLogBlockContentLocation location, boolean deletes) {
+    /** The source of a data log file that is an HFile of its own, keyed by record key. */
+    private HFileSource nativeHFileSource(HoodieLogBlock.HoodieLogBlockContentLocation location) {
       HoodieLogFile logFile = location.getLogFile();
       if (HoodieFileFormat.fromFileExtension("." + logFile.getSuffix()) != HoodieFileFormat.HFILE) {
         throw new HoodieMetadataException("Cannot look keys up in " + logFile + ", which is not an HFile");
       }
       return new HFileSource(HFileReaderFactory.builder().withStorage(location.getStorage()).withProps(props)
-          .withPath(logFile.getPath()).withFileSize(location.getBlockSize()).build(), logFile.getPath(), deletes, null);
+          .withPath(logFile.getPath()).withFileSize(location.getBlockSize()).build(), logFile.getPath(), null);
     }
 
     @Override
