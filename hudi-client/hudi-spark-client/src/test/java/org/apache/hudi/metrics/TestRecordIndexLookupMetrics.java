@@ -31,11 +31,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Map;
 
 import static org.apache.hudi.metrics.RecordIndexLookupMetrics.KEY_COUNT;
 import static org.apache.hudi.metrics.RecordIndexLookupMetrics.KEY_HIT_COUNT;
 import static org.apache.hudi.metrics.RecordIndexLookupMetrics.KEY_MISS_COUNT;
+import static org.apache.hudi.metrics.RecordIndexLookupMetrics.LOOKUP_TIME;
+import static org.apache.hudi.metrics.RecordIndexLookupMetrics.SHARDS_READ;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -119,6 +122,26 @@ public class TestRecordIndexLookupMetrics {
     Map<String, com.codahale.metrics.Gauge> gauges = metrics.getMetrics().getRegistry().getGauges();
     com.codahale.metrics.Gauge<?> g = gauges.get(gaugeName(metrics, metric));
     return g == null ? null : (Long) g.getValue();
+  }
+
+  /** A lookup that counted its records as it went records what a lookup that hands its keys over records. */
+  @Test
+  void shardLookupGivenCountsRecordsWhatOneGivenKeysRecords() {
+    Registry byKeys = seedRegistry(config(BASE_PATH, true), 0L, 0L, 0L);
+    Registry byCounts = seedRegistry(config(OTHER_BASE_PATH, true), 0L, 0L, 0L);
+
+    RecordIndexLookupMetrics.recordShardLookup(byKeys, Arrays.asList("k1", "k2", "k2", "k3"), Arrays.asList("k2", "k3"), 5L);
+    RecordIndexLookupMetrics.recordShardLookup(byCounts, 4L, 3L, 5L);
+    // A shard no record was routed to is not counted as read
+    RecordIndexLookupMetrics.recordShardLookup(byCounts, 0L, 0L, 7L);
+
+    Map<String, Long> counts = byCounts.getAllCounts(false);
+    assertEquals(byKeys.getAllCounts(false), counts);
+    assertEquals(4L, counts.get(KEY_COUNT));
+    assertEquals(3L, counts.get(KEY_HIT_COUNT));
+    assertEquals(1L, counts.get(KEY_MISS_COUNT));
+    assertEquals(1L, counts.get(SHARDS_READ));
+    assertEquals(5L, counts.get(LOOKUP_TIME));
   }
 
   @Test

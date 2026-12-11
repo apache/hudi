@@ -113,6 +113,21 @@ public class RecordIndexLookupMetrics {
     Set<String> found = foundKeys instanceof Set ? (Set<String>) foundKeys : new HashSet<>(foundKeys);
     long records = keysLookedUp.size();
     long hits = found.isEmpty() ? 0L : keysLookedUp.stream().filter(found::contains).count();
+    recordShardLookup(registry, records, hits, elapsedMs);
+  }
+
+  /**
+   * Records one shard's lookup outcome, for a lookup that counted its records as it went.
+   *
+   * @param registry  where to collect, never null
+   * @param records   the records routed to this shard, a repeated key once per record
+   * @param hits      how many of those records have their key in the index
+   * @param elapsedMs wall-clock spent reading this shard
+   */
+  public static void recordShardLookup(Registry registry, long records, long hits, long elapsedMs) {
+    if (records == 0) {
+      return;
+    }
     registry.add(KEY_COUNT, records);
     registry.add(KEY_HIT_COUNT, hits);
     registry.add(KEY_MISS_COUNT, records - hits);
