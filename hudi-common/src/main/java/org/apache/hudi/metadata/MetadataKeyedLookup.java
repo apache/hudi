@@ -47,6 +47,7 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.core.io.storage.HFileReaderFactory;
 import org.apache.hudi.core.io.storage.HoodieAvroHFileReaderImplBase;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.io.hfile.HFileByteUtils;
 import org.apache.hudi.io.hfile.HFileReader;
 import org.apache.hudi.io.hfile.KeyValue;
 import org.apache.hudi.io.hfile.UTF8StringKey;
@@ -72,20 +73,26 @@ import static org.apache.hudi.common.util.StringUtils.fromUTF8Bytes;
 import static org.apache.hudi.common.util.StringUtils.getUTF8Bytes;
 
 /**
- * Point lookups of keys in one file slice of the metadata table, for a metadata partition whose
- * records merge by keeping the newest one. A lookup returns the value of the newest version of a
- * key as the bytes it is stored in, with the schema they were written with, and nothing for a
- * key whose newest version is a delete.
+ * Lookups of keys in one file slice of the metadata table that return their values as the bytes
+ * they are stored in, with the schema they were written with.
  *
  * <p>The base file and the data blocks of the log files are HFiles sorted by key, and each is
  * read with seeks that only move forward. The deletes of a log file are read whole. Which log blocks count, and in which order they merge,
  * is what the log scan of the file group reader decides: blocks of instants that are rolled back,
- * not committed or out of the instant range are not read. A key is looked for from the newest
- * source to the oldest, and the first source that has it decides: its value, or no value where
- * the source holds deletes.
+ * not committed or out of the instant range are not read.
  *
- * <p>The keys of consecutive lookups have to ascend in the order of their UTF-8 bytes. A lookup
- * is not thread-safe.
+ * <p>A lookup either seeks keys or scans the keys that start with given prefixes:
+ * <ul>
+ *   <li>{@link #seekTo} serves a metadata partition whose records merge by keeping the newest one.
+ *   A key is looked for from the newest source to the oldest, and the first source that has it
+ *   decides: its value, or no value where the source holds deletes.</li>
+ *   <li>{@link #startPrefixScan} and {@link #nextKey} move over the keys that start with a prefix,
+ *   and give every version of each key, from the newest source to the oldest, for the caller to
+ *   merge.</li>
+ * </ul>
+ *
+ * <p>The keys of consecutive seeks, and the prefixes of consecutive scans, have to ascend in the
+ * order of their UTF-8 bytes. A lookup is not thread-safe.
  */
 public final class MetadataKeyedLookup implements Closeable {
 
@@ -95,6 +102,10 @@ public final class MetadataKeyedLookup implements Closeable {
   private final TypedProperties props;
   private KeyValue value;
   private HoodieSchema valueSchema;
+  // The prefix of the current scan, and the sources that hold the current key of it, the newest first
+  private UTF8StringKey prefix;
+  private int[] versions;
+  private int versionCount;
 
   private MetadataKeyedLookup(TypedProperties props) {
     this.props = props;
@@ -144,6 +155,7 @@ public final class MetadataKeyedLookup implements Closeable {
           .close();
     }
     Collections.reverse(lookup.sources);
+    lookup.versions = new int[lookup.sources.size()];
     return lookup;
   }
 
@@ -167,6 +179,74 @@ public final class MetadataKeyedLookup implements Closeable {
       }
     }
     return false;
+  }
+
+  /**
+   * Starts a scan of the keys that start with a prefix, given as its UTF-8 bytes, which
+   * {@link #nextKey()} moves over in ascending order. A prefix that starts with the prefix of the
+   * scan before finds none of the keys that scan moved over.
+   */
+  public void startPrefixScan(byte[] keyPrefix) throws IOException {
+    prefix = new UTF8StringKey(keyPrefix);
+    versionCount = 0;
+    for (Source source : sources) {
+      source.moveToKeyNotBelow(prefix);
+    }
+  }
+
+  /**
+   * Moves to the next key of the scan, and returns whether there is one. Its versions are then
+   * those of the sources that hold it, from the newest to the oldest.
+   */
+  public boolean nextKey() throws IOException {
+    for (int i = 0; i < versionCount; i++) {
+      sources.get(versions[i]).moveToNextKey();
+    }
+    versionCount = 0;
+    Source smallest = null;
+    for (int i = 0; i < sources.size(); i++) {
+      Source source = sources.get(i);
+      if (!source.isAtKeyWithPrefix(prefix)) {
+        continue;
+      }
+      int compared = smallest == null ? -1 : compareKeys(source, smallest);
+      if (compared < 0) {
+        smallest = source;
+        versionCount = 0;
+      }
+      if (compared <= 0) {
+        versions[versionCount++] = i;
+      }
+    }
+    return versionCount > 0;
+  }
+
+  /** The array that holds the UTF-8 bytes of the current key of the scan. */
+  public byte[] getKeyBytes() {
+    return sources.get(versions[0]).keyBytes();
+  }
+
+  public int getKeyOffset() {
+    return sources.get(versions[0]).keyOffset();
+  }
+
+  public int getKeyLength() {
+    return sources.get(versions[0]).keyLength();
+  }
+
+  /** The number of versions of the current key of the scan. */
+  public int getVersionCount() {
+    return versionCount;
+  }
+
+  /** Whether a version of the current key of the scan, 0 for the newest, is a delete. */
+  public boolean isDelete(int version) {
+    return sources.get(versions[version]).deletes;
+  }
+
+  private static int compareKeys(Source left, Source right) {
+    return IOUtils.compareTo(left.keyBytes(), left.keyOffset(), left.keyLength(),
+        right.keyBytes(), right.keyOffset(), right.keyLength());
   }
 
   /** The array that holds the bytes of the value of the last key found. */
@@ -227,6 +307,26 @@ public final class MetadataKeyedLookup implements Closeable {
 
     /** Whether the source has the key, which is not smaller than the key of the seek before. */
     abstract boolean seekTo(UTF8StringKey key) throws IOException;
+
+    /** Moves to the smallest key not below the given one, unless the current key is not below it. */
+    abstract void moveToKeyNotBelow(UTF8StringKey key) throws IOException;
+
+    abstract void moveToNextKey() throws IOException;
+
+    /** Whether the source is at a key, which {@link #keyBytes} and the others then return. */
+    abstract boolean isAtKey();
+
+    abstract byte[] keyBytes();
+
+    abstract int keyOffset();
+
+    abstract int keyLength();
+
+    boolean isAtKeyWithPrefix(UTF8StringKey keyPrefix) {
+      int length = keyPrefix.getContentLength();
+      return isAtKey() && keyLength() >= length && IOUtils.compareTo(keyBytes(), keyOffset(), length,
+          keyPrefix.getBytes(), keyPrefix.getContentOffset(), length) == 0;
+    }
   }
 
   /** An HFile, opened by the first seek. */
@@ -238,6 +338,8 @@ public final class MetadataKeyedLookup implements Closeable {
     private HFileReader reader;
     private boolean empty;
     private HoodieSchema schema;
+    // The entry a scan is at, null past the last one
+    private KeyValue current;
 
     HFileSource(HFileReaderFactory readerFactory, StoragePath path, String statedSchema) {
       super(false);
@@ -246,13 +348,58 @@ public final class MetadataKeyedLookup implements Closeable {
       this.statedSchema = statedSchema;
     }
 
-    @Override
-    boolean seekTo(UTF8StringKey key) throws IOException {
+    private void open() throws IOException {
       if (reader == null) {
         reader = readerFactory.createHFileReader();
         empty = !reader.seekTo();
+        current = empty ? null : reader.getKeyValue().get();
       }
+    }
+
+    @Override
+    boolean seekTo(UTF8StringKey key) throws IOException {
+      open();
       return !empty && reader.seekTo(key) == HFileReader.SEEK_TO_FOUND;
+    }
+
+    @Override
+    void moveToKeyNotBelow(UTF8StringKey key) throws IOException {
+      open();
+      if (current == null || HFileByteUtils.compareKeys(current.getKey(), key) >= 0) {
+        return;
+      }
+      int found = reader.seekTo(key);
+      // In range, the reader is at the largest key below the one sought
+      if (found == HFileReader.SEEK_TO_EOF || (found == HFileReader.SEEK_TO_IN_RANGE && !reader.next())) {
+        current = null;
+      } else {
+        current = reader.getKeyValue().get();
+      }
+    }
+
+    @Override
+    void moveToNextKey() throws IOException {
+      current = reader.next() ? reader.getKeyValue().get() : null;
+    }
+
+    @Override
+    boolean isAtKey() {
+      return current != null;
+    }
+
+    @Override
+    byte[] keyBytes() {
+      return current.getBytes();
+    }
+
+    @Override
+    int keyOffset() {
+      return current.getKeyContentOffset();
+    }
+
+    @Override
+    int keyLength() {
+      return current.getKeyContentLength();
     }
 
     HoodieSchema schema(Map<String, HoodieSchema> schemas) throws IOException {
@@ -287,8 +434,7 @@ public final class MetadataKeyedLookup implements Closeable {
       this.block = block;
     }
 
-    @Override
-    boolean seekTo(UTF8StringKey key) {
+    private void readKeys() {
       if (sortedKeys == null) {
         DeleteRecord[] deletes = block.getRecordsToDelete();
         sortedKeys = new byte[deletes.length][];
@@ -297,12 +443,54 @@ public final class MetadataKeyedLookup implements Closeable {
         }
         Arrays.sort(sortedKeys, IOUtils::compareTo);
       }
+    }
+
+    @Override
+    boolean seekTo(UTF8StringKey key) {
+      readKeys();
       int compared = -1;
       while (position < sortedKeys.length
           && (compared = IOUtils.compareTo(sortedKeys[position], key.getBytes())) < 0) {
         position++;
       }
       return position < sortedKeys.length && compared == 0;
+    }
+
+    @Override
+    void moveToKeyNotBelow(UTF8StringKey key) {
+      readKeys();
+      while (position < sortedKeys.length && IOUtils.compareTo(sortedKeys[position], key.getBytes()) < 0) {
+        position++;
+      }
+    }
+
+    @Override
+    void moveToNextKey() {
+      // A key the block deletes more than once is one version of it
+      byte[] key = sortedKeys[position++];
+      while (position < sortedKeys.length && IOUtils.compareTo(sortedKeys[position], key) == 0) {
+        position++;
+      }
+    }
+
+    @Override
+    boolean isAtKey() {
+      return position < sortedKeys.length;
+    }
+
+    @Override
+    byte[] keyBytes() {
+      return sortedKeys[position];
+    }
+
+    @Override
+    int keyOffset() {
+      return 0;
+    }
+
+    @Override
+    int keyLength() {
+      return sortedKeys[position].length;
     }
 
     @Override

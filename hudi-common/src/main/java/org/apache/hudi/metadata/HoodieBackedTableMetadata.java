@@ -372,6 +372,18 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
         "Record index is not initialized in MDT");
     ValidationUtils.checkArgument(RECORD_INDEX.getPartitionPath().equals(fileSlice.getPartitionPath()),
         () -> "Not a file slice of the record index: " + fileSlice.getFileGroupId());
+    return openIndexLookup(fileSlice);
+  }
+
+  /**
+   * Opens a lookup of keys in one file slice of an index partition of the metadata table that
+   * returns the entries of the keys as their stored bytes. The slice is read as the record reader
+   * of the index reads it: as of the latest completed instant of the metadata table, with the log
+   * blocks of the valid instants.
+   */
+  public MetadataKeyedLookup openIndexLookup(FileSlice fileSlice) {
+    ValidationUtils.checkArgument(!MetadataPartitionType.FILES.getPartitionPath().equals(fileSlice.getPartitionPath()),
+        () -> "The entries of the files index merge with each other: " + fileSlice.getFileGroupId());
     String latestMetadataInstantTime = metadataMetaClient.getActiveTimeline().filterCompletedInstants().lastInstant()
         .map(HoodieInstant::requestedTime).orElse(SOLO_COMMIT_TIMESTAMP);
     Option<InstantRange> instantRange = Option.of(InstantRange.builder()
