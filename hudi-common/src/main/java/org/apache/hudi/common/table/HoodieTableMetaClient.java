@@ -664,10 +664,14 @@ public class HoodieTableMetaClient implements Serializable {
                                                 boolean shouldCreateTableConfig) throws IOException {
     log.info("Initializing {} as hoodie table", basePath);
     final HoodieStorage storage = HoodieStorageUtils.getStorage(basePath, storageConf);
+    StoragePath metaPathDir = new StoragePath(basePath, METAFOLDER_NAME);
+    timelineLayout = timelineLayout == null ? TimelineLayoutVersion.CURR_VERSION : timelineLayout;
+    if (shouldCreateTableConfig && !storage.exists(new StoragePath(metaPathDir, HoodieTableConfig.HOODIE_PROPERTIES_FILE))) {
+      HoodieTableConfig.validateCreateSchema(props, new TimelineLayoutVersion(timelineLayout));
+    }
     if (!storage.exists(basePath)) {
       storage.createDirectory(basePath);
     }
-    StoragePath metaPathDir = new StoragePath(basePath, METAFOLDER_NAME);
     if (!storage.exists(metaPathDir)) {
       storage.createDirectory(metaPathDir);
     }
@@ -681,7 +685,6 @@ public class HoodieTableMetaClient implements Serializable {
     // if anything other than default timeline path is specified, create that too
     String timelinePropVal = ConfigUtils.getStringWithAltKeys(props, TIMELINE_PATH, true);
     StoragePath timelineDir = metaPathDir;
-    timelineLayout = timelineLayout == null ? TimelineLayoutVersion.CURR_VERSION : timelineLayout;
     if (!StringUtils.isNullOrEmpty(timelinePropVal) && TimelineLayoutVersion.VERSION_2.equals(timelineLayout)) {
       timelineDir = new StoragePath(metaPathDir, timelinePropVal);
       if (!storage.exists(timelineDir)) {
