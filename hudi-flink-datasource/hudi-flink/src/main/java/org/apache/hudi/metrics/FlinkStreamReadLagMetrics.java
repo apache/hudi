@@ -19,6 +19,8 @@
 package org.apache.hudi.metrics;
 
 import org.apache.hudi.common.util.VisibleForTesting;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.SplitLagInfo;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCommits;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 
 import org.apache.flink.metrics.MetricGroup;
@@ -31,6 +33,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -38,9 +41,11 @@ import java.util.TreeMap;
 /** Tracks queued and assigned splits until the reader finishes emitting them. */
 public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
   private final Clock clock;
-  // A null time means the split is already counted and its timestamp is still unknown.
-  private final Map<String, Instant> pending = new HashMap<>();
+  // A null entry means the split is already counted and its lag info is still unknown.
+  private final Map<String, SplitLagInfo> pending = new HashMap<>();
+  private final Map<String, Integer> inFlightCommits = new HashMap<>();
   private final TreeMap<Instant, Integer> completionTimes = new TreeMap<>();
+  private int undiscoveredCommits;
   @Nullable
   private Instant oldestUndiscovered;
 
@@ -57,6 +62,7 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
   @Override
   public void registerMetrics() {
     metricGroup.gauge("readLagSeconds", this::getReadLagSeconds);
+    metricGroup.gauge("pendingCommits", this::getPendingCommits);
     metricGroup.gauge("pendingSplits", this::getPendingSplits);
   }
 
@@ -72,26 +78,47 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
     return added;
   }
 
-  public synchronized void resolveCompletionTimes(Map<String, Instant> resolved) {
-    resolved.forEach((key, time) -> {
-      // A reader can finish a split while the timestamp lookup is in progress.
-      if (time != null && pending.replace(key, null, time)) {
-        completionTimes.merge(time, 1, Integer::sum);
+  public synchronized void resolveSplits(Map<String, SplitLagInfo> resolved) {
+    Map<SplitLagInfo, Integer> added = new IdentityHashMap<>();
+    resolved.forEach((key, info) -> {
+      // A reader can finish a split while the lookup is in progress.
+      if (info != null && pending.replace(key, null, info)) {
+        added.merge(info, 1, Integer::sum);
       }
     });
+    added.forEach(this::addInfo);
   }
 
   public synchronized void finishSplits(Collection<String> keys) {
-    for (String key : keys) {
-      Instant time = pending.remove(key);
-      if (time != null) {
-        completionTimes.computeIfPresent(time, (k, count) -> count == 1 ? null : count - 1);
+    if (keys.size() == 1) {
+      SplitLagInfo info = pending.remove(keys.iterator().next());
+      if (info != null) {
+        removeInfo(info, 1);
       }
+      return;
+    }
+    Map<SplitLagInfo, Integer> removed = new IdentityHashMap<>();
+    for (String key : keys) {
+      SplitLagInfo info = pending.remove(key);
+      if (info != null) {
+        removed.merge(info, 1, Integer::sum);
+      }
+    }
+    removed.forEach(this::removeInfo);
+  }
+
+  public synchronized void setUndiscoveredCommits(@Nullable UndiscoveredCommits undiscovered) {
+    if (undiscovered == null || undiscovered.getCount() <= 0) {
+      undiscoveredCommits = 0;
+      oldestUndiscovered = null;
+    } else {
+      undiscoveredCommits = undiscovered.getCount();
+      oldestUndiscovered = undiscovered.getOldestCompletionTime();
     }
   }
 
-  public synchronized void setOldestUndiscovered(@Nullable Instant time) {
-    oldestUndiscovered = time;
+  private synchronized long getPendingCommits() {
+    return (long) undiscoveredCommits + inFlightCommits.size();
   }
 
   private synchronized long getPendingSplits() {
@@ -104,5 +131,27 @@ public class FlinkStreamReadLagMetrics extends HoodieFlinkMetrics {
       oldest = completionTimes.firstKey();
     }
     return oldest == null ? 0L : Math.max(0L, Duration.between(oldest, clock.instant()).getSeconds());
+  }
+
+  private void addInfo(SplitLagInfo info, int count) {
+    if (info.getOldestCompletionTime() != null) {
+      completionTimes.merge(info.getOldestCompletionTime(), count, Integer::sum);
+    }
+    if (info.getCommits() != null) {
+      info.getCommits().forEach(commit -> inFlightCommits.merge(commit, count, Integer::sum));
+    }
+  }
+
+  private void removeInfo(SplitLagInfo info, int count) {
+    if (info.getOldestCompletionTime() != null) {
+      decrement(completionTimes, info.getOldestCompletionTime(), count);
+    }
+    if (info.getCommits() != null) {
+      info.getCommits().forEach(commit -> decrement(inFlightCommits, commit, count));
+    }
+  }
+
+  private static <K> void decrement(Map<K, Integer> counts, K key, int delta) {
+    counts.computeIfPresent(key, (k, count) -> count > delta ? count - delta : null);
   }
 }

@@ -19,6 +19,7 @@
 package org.apache.hudi.source.split;
 
 import org.apache.hudi.common.model.HoodieFileGroupId;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
@@ -29,8 +30,11 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.source.HoodieScanContext;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.SplitLagInfo;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCommits;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -49,30 +53,35 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.stream.Stream;
 
 import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN_OR_EQUALS;
 import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 
-/** Resolves commit completion times for the Flink streaming source's read lag gauge. */
+/** Resolves commit completion times and commit sets for the Flink streaming source's read lag metrics. */
 @Slf4j
 final class SplitReadLagUtils {
   private SplitReadLagUtils() {
   }
 
-  @Nullable
-  static Instant getOldestUndiscovered(HoodieTableMetaClient client, HoodieScanContext scanContext, String offset) {
+  static UndiscoveredCommits getUndiscoveredCommits(HoodieTableMetaClient client, HoodieScanContext scanContext, String offset) {
     // filter by completion time before applying user skip configs, so skipClustering and
     // skipInsertOverwrite do not read replace-commit metadata for already-consumed commits
     String endCommit = scanContext.getConf().get(FlinkOptions.READ_END_COMMIT);
+    // MOR changelogs are produced on compaction, so changelog-only reads skip delta commits.
+    boolean skipDeltaCommits = client.getTableType() == HoodieTableType.MERGE_ON_READ
+        && client.getTableConfig().isCDCEnabled() && scanContext.getConf().get(FlinkOptions.READ_CDC_FROM_CHANGELOG);
     HoodieTimeline candidateTimeline = client.getCommitsAndCompactionTimeline()
         .filterCompletedInstants()
         .filter(instant -> {
           String completionTime = instant.getCompletionTime();
           return completionTime != null
               && completionTime.compareTo(offset) > 0
+              && !(skipDeltaCommits && HoodieTimeline.DELTA_COMMIT_ACTION.equals(instant.getAction()))
               && (endCommit == null || compareTimestamps(completionTime, LESSER_THAN_OR_EQUALS, endCommit));
         });
+    if (candidateTimeline.empty()) {
+      return UndiscoveredCommits.EMPTY;
+    }
     HoodieTimeline timeline = IncrementalQueryAnalyzer.filterInstantsAsPerUserConfigs(
         client,
         candidateTimeline,
@@ -80,17 +89,19 @@ final class SplitReadLagUtils {
         scanContext.isSkipClustering(),
         scanContext.isSkipInsertOverwrite());
     ZoneId zone = client.getTableConfig().getTimelineTimezone().getZoneId();
-    return timeline.getInstantsAsStream().map(instant -> completionTime(instant, zone))
+    Instant oldest = timeline.getInstantsAsStream().map(instant -> completionTime(instant, zone))
         .filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
+    return new UndiscoveredCommits(timeline.countInstants(), oldest);
   }
 
-  static Map<String, Instant> getSplitCompletionTimes(HoodieTableMetaClient client, Collection<HoodieSourceSplit> splits) {
-    Map<HoodieSourceSplit, Collection<String>> ranges = new IdentityHashMap<>();
-    Set<Collection<String>> seenRanges = Collections.newSetFromMap(new IdentityHashMap<>());
+  static Map<String, SplitLagInfo> getSplitLagInfo(HoodieTableMetaClient client, Collection<HoodieSourceSplit> splits) {
+    Map<HoodieSourceSplit, Set<String>> ranges = new IdentityHashMap<>();
+    Set<Set<String>> seenRanges = Collections.newSetFromMap(new IdentityHashMap<>());
+    Map<String, Set<String>> singleCommitRanges = new HashMap<>();
     Set<String> requested = new HashSet<>();
     Set<String> needWriteStats = new HashSet<>();
     for (HoodieSourceSplit split : splits) {
-      Collection<String> range = getRangeCommits(split);
+      Set<String> range = getRangeCommits(split, singleCommitRanges);
       ranges.put(split, range);
       if (seenRanges.add(range)) {
         requested.addAll(range);
@@ -122,25 +133,53 @@ final class SplitReadLagUtils {
       }
     }
 
-    Map<Collection<String>, Instant> oldestByRange = new IdentityHashMap<>();
-    Map<String, Instant> result = new HashMap<>();
+    Map<Set<String>, Instant> oldestByRange = new IdentityHashMap<>();
+    // CDC and deserialized splits have distinct sets even when they cover the same commits.
+    Map<Set<String>, SplitLagInfo> infoByRange = new HashMap<>();
+    Map<SplitLagInfo, SplitLagInfo> internedInfos = new HashMap<>();
+    Map<String, SplitLagInfo> result = new HashMap<>();
     ranges.forEach((split, range) -> {
-      Instant oldest = null;
+      SplitLagInfo info = null;
       if (range.size() > 1 && isExactMatch(split)) {
         // A commit with unavailable metadata might also have written this file group.
-        Set<String> commits = writes.getOrDefault(new HoodieFileGroupId(split.getPartitionPath(), split.getFileId()), Collections.emptySet());
-        oldest = Stream.concat(commits.stream(), needWriteStats.stream())
-            .filter(range::contains).map(times::get).filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
+        Set<String> fgCommits = writes.get(new HoodieFileGroupId(split.getPartitionPath(), split.getFileId()));
+        Set<String> matched = new HashSet<>();
+        if (fgCommits != null) {
+          for (String commit : fgCommits) {
+            if (range.contains(commit)) {
+              matched.add(commit);
+            }
+          }
+        }
+        for (String commit : needWriteStats) {
+          if (range.contains(commit)) {
+            matched.add(commit);
+          }
+        }
+        if (!matched.isEmpty()) {
+          Instant oldest = oldestCompletionTime(matched, times);
+          if (oldest == null) {
+            oldest = oldestByRange.computeIfAbsent(range, r -> oldestCompletionTime(r, times));
+          }
+          info = internedInfos.computeIfAbsent(
+              new SplitLagInfo(Collections.unmodifiableSet(matched), oldest),
+              k -> k);
+        }
       }
-      if (oldest == null) {
-        oldest = oldestByRange.computeIfAbsent(range, r ->
-            r.stream().map(times::get).filter(Objects::nonNull).min(Instant::compareTo).orElse(null));
+      if (info == null) {
+        info = infoByRange.computeIfAbsent(range, r ->
+            new SplitLagInfo(Collections.unmodifiableSet(r), oldestByRange.computeIfAbsent(r, k -> oldestCompletionTime(k, times))));
       }
-      if (oldest != null) {
-        result.put(split.trackingKey(), oldest);
+      if (!info.getCommits().isEmpty() || info.getOldestCompletionTime() != null) {
+        result.put(split.trackingKey(), info);
       }
     });
     return result;
+  }
+
+  @Nullable
+  private static Instant oldestCompletionTime(Set<String> commits, Map<String, Instant> times) {
+    return commits.stream().map(times::get).filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
   }
 
   private static void readTimeline(
@@ -172,21 +211,28 @@ final class SplitReadLagUtils {
     return split.getInstantRange().isPresent() && split.getInstantRange().get() instanceof InstantRange.ExactMatchRange;
   }
 
-  private static Collection<String> getRangeCommits(HoodieSourceSplit split) {
+  private static Set<String> getRangeCommits(HoodieSourceSplit split, Map<String, Set<String>> singleCommitRanges) {
     if (split instanceof HoodieCdcSourceSplit) {
       HoodieCDCFileSplit[] changes = ((HoodieCdcSourceSplit) split).getChanges();
       if (changes != null && changes.length > 0) {
         Set<String> instants = new HashSet<>();
         for (HoodieCDCFileSplit change : changes) {
-          instants.add(change.getInstant());
+          if (!StringUtils.isNullOrEmpty(change.getInstant())) {
+            instants.add(change.getInstant());
+          }
         }
-        return instants;
+        if (!instants.isEmpty()) {
+          return instants;
+        }
       }
     }
     if (isExactMatch(split)) {
       return ((InstantRange.ExactMatchRange) split.getInstantRange().get()).getInstants();
     }
-    return Collections.singletonList(split.getLatestCommit());
+    String latestCommit = split.getLatestCommit();
+    return StringUtils.isNullOrEmpty(latestCommit)
+        ? Collections.emptySet()
+        : singleCommitRanges.computeIfAbsent(latestCommit, Collections::singleton);
   }
 
   @Nullable
