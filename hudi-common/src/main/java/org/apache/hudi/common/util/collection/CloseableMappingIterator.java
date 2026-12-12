@@ -34,4 +34,9 @@ public class CloseableMappingIterator<I, O> extends MappingIterator<I, O>
   public void close() {
     ((ClosableIterator<I>) source).close();
   }
+
+  @Override
+  public long getRetainedSizeInBytes() {
+    return ((ClosableIterator<I>) source).getRetainedSizeInBytes();
+  }
 }
