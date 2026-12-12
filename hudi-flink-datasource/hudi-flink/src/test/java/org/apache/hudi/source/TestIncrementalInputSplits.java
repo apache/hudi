@@ -1090,4 +1090,58 @@ public class TestIncrementalInputSplits extends HoodieCommonTestHarness {
     assertEquals(List.of(1), mergeList.invoke(null, List.of(1), Collections.emptyList()));
     assertEquals(List.of(1, 2), mergeList.invoke(null, List.of(1), List.of(2)));
   }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableType.class)
+  void testInputSplitsWithDirectoryBatchedExistenceCheck(HoodieTableType tableType) throws Exception {
+    metaClient = HoodieTestUtils.init(basePath, tableType);
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.TABLE_TYPE, tableType.name());
+
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    metaClient.reloadActiveTimeline();
+    String firstCommitCompletionTime = metaClient.getActiveTimeline().getCommitsTimeline()
+        .filterCompletedInstants().firstInstant().get().getCompletionTime();
+    TestData.writeData(TestData.DATA_SET_UPDATE_INSERT, conf);
+    metaClient.reloadActiveTimeline();
+
+    Configuration batchedConf = conf.clone();
+    batchedConf.set(FlinkOptions.READ_FILE_EXISTENCE_CHECK_LIST_THRESHOLD, 1);
+    batchedConf.set(FlinkOptions.READ_FILE_EXISTENCE_CHECK_PARALLELISM, 2);
+
+    // Streaming incremental path (ignoreMissingFiles = true)
+    IncrementalInputSplits defaultSplits = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE).build();
+    IncrementalInputSplits batchedSplits = IncrementalInputSplits.builder()
+        .conf(batchedConf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE).build();
+
+    IncrementalInputSplits.Result defaultStreaming = defaultSplits.inputSplits(metaClient, firstCommitCompletionTime, false);
+    IncrementalInputSplits.Result batchedStreaming = batchedSplits.inputSplits(metaClient, firstCommitCompletionTime, false);
+    assertFalse(defaultStreaming.getInputSplits().isEmpty());
+    assertEquals(splitDescriptors(defaultStreaming.getInputSplits()), splitDescriptors(batchedStreaming.getInputSplits()));
+
+    // Bounded incremental path (ignoreMissingFiles = false)
+    conf.set(FlinkOptions.READ_START_COMMIT, firstCommitCompletionTime);
+    batchedConf.set(FlinkOptions.READ_START_COMMIT, firstCommitCompletionTime);
+    IncrementalInputSplits defaultBatchSplits = IncrementalInputSplits.builder()
+        .conf(conf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE).build();
+    IncrementalInputSplits batchedBatchSplits = IncrementalInputSplits.builder()
+        .conf(batchedConf).path(new Path(basePath)).rowType(TestConfigurations.ROW_TYPE).build();
+
+    IncrementalInputSplits.Result defaultBatch = defaultBatchSplits.inputSplits(metaClient, false);
+    IncrementalInputSplits.Result batchedBatch = batchedBatchSplits.inputSplits(metaClient, false);
+    assertFalse(defaultBatch.getInputSplits().isEmpty());
+    assertEquals(splitDescriptors(defaultBatch.getInputSplits()), splitDescriptors(batchedBatch.getInputSplits()));
+  }
+
+  private static List<String> splitDescriptors(List<MergeOnReadInputSplit> splits) {
+    return splits.stream()
+        .map(split -> split.getFileId()
+            + "|" + split.getBasePath().orElse("")
+            + "|" + split.getLogPaths()
+                .map(paths -> paths.stream().sorted().collect(Collectors.joining(",")))
+                .orElse(""))
+        .sorted()
+        .collect(Collectors.toList());
+  }
 }
