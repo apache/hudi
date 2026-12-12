@@ -64,11 +64,16 @@ import org.apache.hudi.table.HoodieTable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -194,6 +199,42 @@ public class TestHoodieBackedTableMetadata extends TestHoodieMetadataBase {
         .getTableConfig().getTableVersion();
     assertEquals(tableVersion, finalTableVersion.versionCode());
     tableMetadata.close();
+  }
+
+  /**
+   * A reader that reached this JVM through Java serialization holds files-partition slices whose base
+   * files carry no path info; the reader-reuse branch must still open them, by path.
+   */
+  @Test
+  public void testReusedReaderOpensJavaSerializedBaseFileWithoutPathInfo() throws Exception {
+    initPath();
+    HoodieWriteConfig config = getWriteConfigBuilder(HoodieFailedWritesCleaningPolicy.EAGER, true, true, false, true, false)
+        .build();
+    init(COPY_ON_WRITE, config);
+    testTable.doWriteOperation("000001", INSERT, emptyList(), asList("p1"), 1);
+    testTable.doWriteOperation("000002", INSERT, emptyList(), asList("p2"), 2);
+    try (HoodieBackedTableMetadata onDriver = new HoodieBackedTableMetadata(
+        context, storage, writeConfig.getMetadataConfig(), writeConfig.getBasePath(), true)) {
+      StoragePath p2 = new StoragePath(basePath + "/p2");
+      List<String> expected = fileNames(onDriver.getAllFilesInPartition(p2));
+      assertEquals(2, expected.size());
+
+      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+      try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+        out.writeObject(onDriver);
+      }
+      try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+           HoodieBackedTableMetadata onExecutor = (HoodieBackedTableMetadata) in.readObject()) {
+        List<FileSlice> shipped = onExecutor.getFilegroupsForPartition(FILES);
+        assertTrue(shipped.stream().anyMatch(slice -> slice.getBaseFile().isPresent()
+            && slice.getBaseFile().get().getPathInfo() == null), "a shipped files-partition base file has no path info");
+        assertEquals(expected, fileNames(onExecutor.getAllFilesInPartition(p2)));
+      }
+    }
+  }
+
+  private static List<String> fileNames(List<StoragePathInfo> files) {
+    return files.stream().map(f -> f.getPath().getName()).sorted().collect(Collectors.toList());
   }
 
   private void doWriteInsertAndUpsert(HoodieTestTable testTable) throws Exception {
