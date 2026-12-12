@@ -41,10 +41,12 @@ case class InsertRoutingPlan(smallFileSlotsByPartition: Map[String, Array[String
 
 /**
  * The inserts of a partition split across its buckets: its small file groups, in the order of
- * their slots in the plan, take `paddingRecords` each, and `newFileBuckets` new-file buckets
- * share the rest evenly.
+ * their slots in the plan, take `paddingRecords` each, and its new-file buckets take
+ * `newFileRecords` each.
  */
-case class SizedInserts(inserts: Long, paddingRecords: Array[Long], newFileBuckets: Int) extends Serializable
+case class SizedInserts(inserts: Long, paddingRecords: Array[Long], newFileRecords: Array[Long]) extends Serializable {
+  def newFileBuckets: Int = newFileRecords.length
+}
 
 /**
  * Plans insert routing from table metadata only, with no pass over the incoming data: the
@@ -146,7 +148,16 @@ object MetadataSizingProfiler extends Logging {
           } else {
             math.max(1, newFileBucketsOverride.getOrElse(math.min(Int.MaxValue, (unassigned + recordsPerBucket - 1) / recordsPerBucket).toInt))
           }
-          (partition, (padding, SizedInserts(inserts, padding.map(_._2).toArray, buckets)))
+          // Each new-file bucket takes a base file's worth of records and the last one the rest, as on the record
+          // path; a number of buckets given in place of sizing them shares the rest evenly.
+          val newFileRecords = Array.tabulate(buckets) { bucket =>
+            if (newFileBucketsOverride.isDefined) {
+              unassigned * (bucket + 1) / buckets - unassigned * bucket / buckets
+            } else {
+              math.min(recordsPerBucket, unassigned - bucket * recordsPerBucket)
+            }
+          }
+          (partition, (padding, SizedInserts(inserts, padding.map(_._2).toArray, newFileRecords)))
         }
         InsertRoutingPlan(
           sized.collect { case (partition, (padding, _)) if padding.nonEmpty => (partition, padding.map(_._1).toArray) },

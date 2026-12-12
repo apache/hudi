@@ -32,12 +32,13 @@ import org.apache.spark.util.AccumulatorV2
 
 /**
  * The routing bucket of a row, from its partition path, the file group the tagging located it in
- * (none for an insert) and the hash of its record key, the way `hash` over the key column gives it.
+ * (none for an insert), the hash of its record key, the way `hash` over the key column gives it,
+ * and its record key.
  */
 case class RowBuckets(partitionPathOrdinal: Int,
                       recordKeyOrdinal: Int,
                       fileIdOrdinal: Int,
-                      bucketOf: (String, String, Int) => String,
+                      bucketOf: (String, String, Int, UTF8String) => String,
                       keyHashOrdinal: Option[Int] = None) {
 
   /** The buckets of the rows of one task. */
@@ -55,7 +56,7 @@ private[execution] class RowBucket(buckets: RowBuckets) {
   def fileId(row: InternalRow): String = string(row, buckets.fileIdOrdinal)
 
   def apply(row: InternalRow, partitionPath: String, fileId: String): String =
-    buckets.bucketOf(partitionPath, fileId, keyHash(row).getInt(0))
+    buckets.bucketOf(partitionPath, fileId, keyHash(row).getInt(0), row.getUTF8String(buckets.recordKeyOrdinal))
 
   private def string(row: InternalRow, ordinal: Int): String =
     if (row.isNullAt(ordinal)) null else row.getString(ordinal)

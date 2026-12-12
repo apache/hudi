@@ -1231,6 +1231,56 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  @Test
+  def testInsertsTakeTheFileGroupsOfTheRecordPath(): Unit = {
+    // Each insert of a sized partition goes to the bucket the record path's partitioner picks for its key, so every
+    // file group holds the same keys on both paths.
+    val keys = (1 to 7).map(i => (s"k$i", "p1", 2L, "v2"))
+    // A small file with room for 2 records of the estimated size, and a new file group for the rest.
+    val fixedSize = Map("hoodie.copyonwrite.record.size.estimate" -> "1024", "hoodie.record.size.estimation.threshold" -> "1000000")
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val name = s"small_file_$tableType"
+      val byPath = keysByFileGroupOnBothPaths(name, fixedSize + (DataSourceWriteOptions.TABLE_TYPE.key -> tableType)) { (path, opts) =>
+        writeHudi(Seq(("k0", "p1", 1L, "v1")), "insert", path, opts)
+        val (partition, fileName) = latestFileByFileGroup(path).values.head
+        val maxFileSize = java.nio.file.Files.size(java.nio.file.Paths.get(path, partition, fileName)) + 2 * 1024 + 512
+        writeHudi(keys, "insert", path, opts + ("hoodie.parquet.max.file.size" -> maxFileSize.toString))
+      }
+      Assertions.assertEquals(2, byPath.size, s"$name: $byPath")
+      Assertions.assertTrue(byPath.exists(_._2.contains("k0")), s"$name: $byPath")
+    }
+    // New-file buckets of 2 records each and the last one with the rest: 4 buckets for 7 inserts, of which the record
+    // path leaves the last one of a single record empty, as no key hashes past the weight of the first three; 3 for 6.
+    val split = Map("hoodie.parquet.small.file.limit" -> "0", "hoodie.copyonwrite.insert.auto.split" -> "false",
+      "hoodie.copyonwrite.insert.split.size" -> "2")
+    val overwrite = (1 to 6).map(i => (s"b$i", "p1", 2L, "v2"))
+    Seq(("insert", keys, 3), ("insert_overwrite", overwrite, 3)).foreach { case (operation, rows, fileGroups) =>
+      val byPath = keysByFileGroupOnBothPaths(s"split_$operation", split) { (path, opts) =>
+        writeHudi(Seq(("k0", "p1", 1L, "v1")), "insert", path, opts)
+        writeHudi(rows, operation, path, opts)
+      }
+      val inserted = byPath.filterNot(_._2.contains("k0"))
+      Assertions.assertEquals(fileGroups, inserted.size, s"$operation: $byPath")
+    }
+  }
+
+  /**
+   * Runs `writes` on a table of the DataFrame write path and one of the RDD write path, asserts both
+   * hold the same keys in each file group, and returns them by file group of the RDD path's table.
+   */
+  private def keysByFileGroupOnBothPaths(name: String, opts: Map[String, String])
+                                        (writes: (String, Map[String, String]) => Unit): Seq[(String, Seq[String])] = {
+    val byPath = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_record_path_buckets_${name}_$enabled").toString
+      writes(path, opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+      spark.read.format("hudi").load(path).select("_hoodie_partition_path", "_hoodie_file_name", "key").collect()
+        .groupBy(r => (r.getString(0), FSUtils.getFileId(r.getString(1)))).toSeq
+        .map { case ((partition, _), rows) => (partition, rows.map(_.getString(2)).sorted.toSeq) }.sortBy(_.toString)
+    }
+    Assertions.assertEquals(byPath(1), byPath.head, s"$name: keys by file group on the DataFrame and the record path")
+    byPath(1)
+  }
+
   /** The number of records each write task (by its partition) of the last commit wrote into new file groups. */
   private def newFileWriteTasks(path: String): Map[String, Long] = {
     val metaClient = HoodieTableMetaClient.builder()

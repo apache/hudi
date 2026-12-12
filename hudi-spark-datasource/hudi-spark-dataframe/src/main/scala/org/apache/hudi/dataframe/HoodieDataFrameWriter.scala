@@ -32,7 +32,7 @@ import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType
 import org.apache.hudi.common.table.timeline.HoodieInstant
-import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieRecordUtils, Option => HOption, StringUtils}
+import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieRecordUtils, NumericUtils, Option => HOption, StringUtils}
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.config.{HoodieInternalConfig, HoodieWriteConfig}
 import org.apache.hudi.data.HoodieJavaRDD
@@ -1781,7 +1781,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     schema.fieldIndex(HoodieRecord.PARTITION_PATH_METADATA_FIELD),
     schema.fieldIndex(HoodieRecord.RECORD_KEY_METADATA_FIELD),
     schema.fieldIndex(TAGGED_FILE_ID_COL),
-    (partitionPath, taggedFileId, keyHash) => routing.bucket(partitionPath, taggedFileId, keyHash),
+    (partitionPath, taggedFileId, keyHash, recordKey) => routing.bucket(partitionPath, taggedFileId, keyHash, recordKey),
     // The rows of a bucket index carry the bucket of their key, which their insert takes as its slot.
     if (schema.fieldNames.contains(BUCKET_ID_COL)) Some(schema.fieldIndex(BUCKET_ID_COL)) else None)
 
@@ -2017,17 +2017,6 @@ object HoodieDataFrameWriter {
 
   private def newFileBucket(partitionPath: String, slot: Int): String = insertBucketPrefix(partitionPath) + "%010d".format(slot)
 
-  /** The index of the first of the ascending `values` that is above `value`, as the last one is. */
-  private def firstAbove(values: Array[Long], value: Long): Int = {
-    var low = 0
-    var high = values.length - 1
-    while (low < high) {
-      val mid = (low + high) >>> 1
-      if (values(mid) > value) high = mid else low = mid + 1
-    }
-    low
-  }
-
   private val SUPPORTED_INDEX_TYPES: Set[HoodieIndex.IndexType] = Set(
     HoodieIndex.IndexType.SIMPLE,
     HoodieIndex.IndexType.GLOBAL_SIMPLE,
@@ -2135,10 +2124,11 @@ object HoodieDataFrameWriter {
   /**
    * The routing bucket of a row. Tagged updates pin to their file group. Inserts hash across
    * their partition's slots: the small file groups that take inserts, whose buckets merge, and
-   * the new-file buckets. Where the plan sizes the inserts of a partition, a slot takes the
-   * inserts whose key hash falls in its share of them, as the record path picks an insert bucket.
-   * With `colocateUpdatesWithPadding`, the tagged updates of a small file group that takes
-   * inserts go to its padding bucket too. With `bucketIndexed`, the key hash is the bucket of the
+   * the new-file buckets. Where the plan sizes the inserts of a partition, an insert goes to the
+   * slot the record path's `UpsertPartitioner` picks for its key: by the MD5 hash of the key, the
+   * cumulative weights of the slots' records and the same arithmetic and search. With
+   * `colocateUpdatesWithPadding`, the tagged updates of a small file group that takes inserts go
+   * to its padding bucket too. With `bucketIndexed`, the key hash is the bucket of the
    * key under a bucket index, and an insert goes to the new-file bucket of that slot.
    */
   private class BucketRouting(insertPlan: InsertRoutingPlan,
@@ -2152,13 +2142,12 @@ object HoodieDataFrameWriter {
     private val paddingBuckets: Set[String] = if (colocateUpdatesWithPadding) paddingSlots.toSet else Set.empty
     private val paddingPrefix = paddingSlots.headOption.map(_.substring(0, 2)).getOrElse(UPDATE_BUCKET_PREFIX)
     private val newFileBuckets = insertPlan.newFileBuckets
-    // Per sized partition, its slots and the cumulative number of inserts they take.
-    private val sizedSlots: Map[String, (Array[String], Array[Long])] = insertPlan.sizedPartitions.map { case (partition, sized) =>
-      val padded = sized.paddingRecords.sum
+    // Per sized partition, its slots, their cumulative weights and its number of inserts.
+    private val sizedSlots: Map[String, (Array[String], Array[Double], Long)] = insertPlan.sizedPartitions.map { case (partition, sized) =>
       val newFileSlots = (0 until sized.newFileBuckets).map(newFileBucket(partition, _))
-      val newFileShares = (1 to sized.newFileBuckets).map(bucket => padded + (sized.inserts - padded) * bucket / sized.newFileBuckets)
+      val weights = (sized.paddingRecords ++ sized.newFileRecords).map(records => (1.0 * records) / sized.inserts)
       (partition, (smallFileSlots.getOrElse(partition, Array.empty[String]) ++ newFileSlots,
-        sized.paddingRecords.scanLeft(0L)(_ + _).tail ++ newFileShares))
+        weights.scanLeft(0.0)(_ + _).tail, math.max(1L, sized.inserts)))
     }
 
     /** The bucket of the rows located in a file group. */
@@ -2167,16 +2156,18 @@ object HoodieDataFrameWriter {
       if (paddingBuckets.contains(paddingBucket)) paddingBucket else fileGroupBucket(UPDATE_BUCKET_PREFIX, partitionPath, fileId)
     }
 
-    def bucket(partitionPath: String, taggedFileId: String, keyHash: Int): String = {
+    def bucket(partitionPath: String, taggedFileId: String, keyHash: Int, recordKey: UTF8String): String = {
       if (taggedFileId != null) {
         locatedBucket(partitionPath, taggedFileId)
       } else if (bucketIndexed) {
         newFileBucket(partitionPath, keyHash)
       } else {
         sizedSlots.get(partitionPath) match {
-          case Some((slots, cumulativeInserts)) =>
-            val position = java.lang.Math.floorMod(keyHash.toLong, cumulativeInserts.last)
-            slots(firstAbove(cumulativeInserts, position))
+          case Some((slots, cumulativeWeights, inserts)) =>
+            val hash = NumericUtils.getMessageDigestHash("MD5", recordKey.toString)
+            val index = java.util.Arrays.binarySearch(cumulativeWeights, 1.0 * java.lang.Math.floorMod(hash, inserts) / inserts)
+            val slot = if (index >= 0) index else -index - 1
+            slots(if (slot < slots.length) slot else 0)
           case None =>
             // Padding-first: without the number of inserts there is no record budget per small
             // file group, so a partition's inserts fill its small file groups before any new one opens.
