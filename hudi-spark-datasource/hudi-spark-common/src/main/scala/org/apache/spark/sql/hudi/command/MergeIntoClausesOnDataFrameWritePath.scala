@@ -110,8 +110,8 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand {
    * Writes the statement with its clauses evaluated on the rows of the write, with no payload class and no record
    * merger of its own, which the DataFrame write path does for the statements it supports that way. False when
    * that path does not take the write, and nothing is written then; with falling back disabled, the statement fails
-   * with the reason instead, unless a clause assigns anything but a column. What the table alone keeps from that is
-   * known before the write is set up.
+   * with the reason instead. A statement whose clause assigns anything but a column is left to the payload path,
+   * which refuses it. What the table alone keeps from that is known before the write is set up.
    */
   protected def writeWithClauses(sourceDF: DataFrame, payloadParameters: Map[String, String]): Boolean = {
     val pathEnabled = DataFrameWritePath.isAvailable && payloadParameters.getOrElse(
