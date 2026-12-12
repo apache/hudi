@@ -190,6 +190,8 @@ public class TestSparkExternalFileClusteringExecutionStrategy extends HoodieSpar
       assertEquals(clusteringInstant, FSUtils.getCommitTime(clusteredPath.getName()));
       assertEquals(stat.getFileId(), FSUtils.getFileId(clusteredPath.getName()));
       assertEquals(writeStatuses.get(0).getFileId(), stat.getFileId());
+      // the rows keep their secondary keys, so the streaming metadata update reads no secondary index from the file
+      assertTrue(writeStatuses.get(0).getIndexStats().isSecondaryKeysPreserved());
       assertEquals(stat.getNumWrites(), new ParquetUtils().getRowCount(storage, clusteredPath));
       // The transformation is a plain file copy, so each clustered file must equal its input exactly.
       assertEquals(readParquetAsJson(sourceFile.getPath()), readParquetAsJson(clusteredPath.toString()),

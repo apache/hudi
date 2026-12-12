@@ -40,6 +40,11 @@ public class IndexStats implements Serializable {
 
   private List<HoodieRecordDelegate> writtenRecordDelegates = new ArrayList<>();
   private Map<String, List<SecondaryIndexStats>> secondaryIndexStats = new HashMap<>();
+  /**
+   * Whether the write keeps the secondary keys of all the records it writes, like compaction and clustering, so that
+   * it changes no secondary index and tracks no secondary index stats.
+   */
+  private boolean secondaryKeysPreserved = false;
 
   void addHoodieRecordDelegate(HoodieRecordDelegate hoodieRecordDelegate) {
     this.writtenRecordDelegates.add(hoodieRecordDelegate);
@@ -47,6 +52,15 @@ public class IndexStats implements Serializable {
 
   public void initSecondaryIndexStats(String secondaryIndexPartitionPath) {
     secondaryIndexStats.put(secondaryIndexPartitionPath, new ArrayList<>());
+  }
+
+  /**
+   * Returns whether the write covered the given secondary index: it tracked the changes to the index, which may be
+   * none, or it keeps the secondary keys of all its records. A write that started before the index was created, or a
+   * write handle that tracks no secondary index stats, does not cover it.
+   */
+  public boolean coversSecondaryIndex(String secondaryIndexPartitionPath) {
+    return secondaryKeysPreserved || secondaryIndexStats.containsKey(secondaryIndexPartitionPath);
   }
 
   public void addSecondaryIndexStats(String secondaryIndexPartitionPath, String recordKey, String secondaryIndexValue, boolean isDeleted) {

@@ -46,6 +46,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -293,6 +294,51 @@ public class TestSecondaryIndexStreamingTrackerFileSlice {
           .containsKey(fareIndex.getIndexName()));
       assertTrue(writeStatus.getIndexStats().getSecondaryIndexStats()
           .containsKey(nameIndex.getIndexName()));
+    }
+  }
+
+  /**
+   * Given: An existing file slice, new log files that update a record, and two secondary indexes
+   * When: trackSecondaryIndexStats is called
+   * Then: Both indexes get the update, the file slice before the write of the second index does not include the new
+   *       log files
+   */
+  @Test
+  public void testTrackSecondaryIndexStats_MultipleIndexesWithExistingFileSlice() {
+    String partitionPath = "2023/01/01";
+    String fileId = "file-005";
+    List<String> newLogFiles = Collections.singletonList(
+        partitionPath + "/.file-005_20231201160000.log.1");
+    String instantTime = "20231201160000";
+
+    FileSlice existingFileSlice = new FileSlice(
+        new HoodieFileGroupId(partitionPath, fileId), instantTime);
+    List<HoodieIndexDefinition> indexDefs = Arrays.asList("_fare_index", "_name_index").stream()
+        .map(name -> HoodieIndexDefinition.newBuilder()
+            .withIndexName(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath() + name)
+            .withIndexType("SECONDARY_INDEX")
+            .withSourceFields(Collections.singletonList(name))
+            .build())
+        .collect(Collectors.toList());
+
+    try (MockedStatic<SecondaryIndexRecordGenerationUtils> mockedUtils =
+            mockStatic(SecondaryIndexRecordGenerationUtils.class)) {
+      // the file slice with the new log files has the updated value
+      mockedUtils.when(() -> SecondaryIndexRecordGenerationUtils.getRecordKeyToSecondaryKey(
+          eq(metaClient), eq(readerContext), any(FileSlice.class), eq(schema),
+          any(HoodieIndexDefinition.class), eq(instantTime), any(TypedProperties.class), anyBoolean()))
+          .thenAnswer(invocation -> Collections.singletonMap("key1",
+              ((FileSlice) invocation.getArgument(2)).hasLogFiles() ? "new" : "old"));
+
+      SecondaryIndexStreamingTracker.trackSecondaryIndexStats(
+          partitionPath, fileId, Option.of(existingFileSlice), newLogFiles, writeStatus,
+          hoodieTable, indexDefs, config, instantTime, schema);
+
+      for (HoodieIndexDefinition indexDef : indexDefs) {
+        List<SecondaryIndexStats> stats = writeStatus.getIndexStats().getSecondaryIndexStats().get(indexDef.getIndexName());
+        assertEquals(2, stats == null ? 0 : stats.size(), "Should update index " + indexDef.getIndexName());
+      }
+      assertFalse(existingFileSlice.hasLogFiles());
     }
   }
 
