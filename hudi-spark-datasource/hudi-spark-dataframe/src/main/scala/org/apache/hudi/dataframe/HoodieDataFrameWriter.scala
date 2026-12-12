@@ -219,10 +219,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // The pre-write validators are given the records of the statement, which its payload makes.
       (() => StringUtils.nonEmpty(writeConfig.getPreWriteValidators),
         "MERGE INTO clauses evaluated in the plan of a write with pre-write validators"),
-      // The base files of a merge-on-read table do not hold the current stored rows, which a statement that only
-      // inserts and deletes reads too: its source rows take the insert clauses where the stored row is deleted.
-      (() => mergeOnRead && (stored.nonEmpty || (!clauses.matched.exists(_.values.isDefined) && clauses.notMatched.nonEmpty)),
-        "MERGE INTO clauses that read the stored rows of a merge-on-read table"),
+      // The matched clauses of a statement that reads no field of a merge-on-read table are evaluated on the source
+      // row alone, for each row the index locates, whatever the log files hold for it. The column an update leaves
+      // unassigned is the one such a clause reads, which the payload class leaves out of a partial log block, or sets
+      // to null.
+      (() => mergeOnRead && stored.nonEmpty,
+        "MERGE INTO updates that leave columns of a merge-on-read table unassigned"),
       // A delete in a log file is held against the stored row by the ordering value it comes with, which the plan
       // does not give the delete of a clause.
       (() => mergeOnRead && orderingFieldsOf(writeConfig, tableConfig).nonEmpty && clauses.matched.exists(_.values.isEmpty),
@@ -246,12 +248,17 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /**
    * The data columns of the table whose stored values the write of a MERGE INTO reads for the rows
-   * it locates: the ones its clauses read and, for a statement that updates, the ordering fields,
-   * which decide whether an update applies.
+   * it locates: the ones its clauses read and, for a statement that updates a copy-on-write table,
+   * the ordering fields, which decide whether an update applies. An update of a merge-on-read table
+   * is appended to its log files and held against the stored row when the file group is read.
    */
   private def storedColumns(clauses: MergeIntoClauses, writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Seq[Attribute] = {
     val read = clauses.references
-    val ordering = if (clauses.matched.exists(_.values.isDefined)) orderingFieldsOf(writeConfig, tableConfig).toSet else Set.empty[String]
+    val ordering = if (clauses.matched.exists(_.values.isDefined) && tableConfig.getTableType == HoodieTableType.COPY_ON_WRITE) {
+      orderingFieldsOf(writeConfig, tableConfig).toSet
+    } else {
+      Set.empty[String]
+    }
     clauses.targetOutput.filter(attr => read.contains(attr) || ordering.contains(attr.name))
   }
 
@@ -722,9 +729,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * not-matched one, and the row is dropped when it takes none. The clause a row takes is
    * decided once, in a projection of its own, and gives the row its operation and, in place of
    * the columns of the source, the `dataColumns` of the table it writes. A matched clause reads
-   * the stored row from the `stored` columns the tagging brought along. Under event-time ordering
-   * an update whose `orderingFields` are behind those of the stored row is dropped, and the stored
-   * row stays, as is one whose `orderingFields` equal them unless `updatesOnSameOrdering`.
+   * the stored row from the `stored` columns the tagging brought along. Under event-time ordering,
+   * where `stored` holds the `orderingFields`, an update whose `orderingFields` are behind those of
+   * the stored row is dropped, and the stored row stays, as is one whose `orderingFields` equal
+   * them unless `updatesOnSameOrdering`.
    */
   private def applyMergeClauses(tagged: Dataset[Row],
                                 clauses: MergeIntoClauses,

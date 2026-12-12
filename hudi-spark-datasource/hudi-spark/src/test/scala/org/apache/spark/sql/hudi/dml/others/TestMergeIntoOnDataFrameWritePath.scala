@@ -886,6 +886,62 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  /**
+   * Source rows by their `ts` against the stored 10: key 1 is ahead, key 2 behind and key 3 equal; keys 7 and 8 are
+   * new.
+   */
+  private val eventTimeSourceRows: Seq[String] = Seq(
+    "(1, 'x1', 'y1', 'z1', 20, 'p1', 'u')",
+    "(2, 'x2', 'y2', 'z2', 5, 'p1', 'u')",
+    "(3, 'x3', 'y3', 'z3', 10, 'p1', 'u')",
+    "(7, 'x7', 'y7', 'z7', 20, 'p2', 'u')",
+    "(8, 'x8', 'y8', 'z8', 20, 'p2', 'n')")
+
+  private def updateOrInsert(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName where op = 'u') s
+       |on t.id = s.id
+       |when matched then update set *
+       |when not matched then insert *
+     """.stripMargin
+
+  /** Updates key 1 behind the `ts` of 20 its log file holds, though ahead of its base file, and key 3 ahead. */
+  private def updateBehindLogFile(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id, concat(c1, '+') as c1, c2, c3, if(id = 1, 15L, 30L) as ts, dt from $sourceName where id in (1, 3)) s
+       |on t.id = s.id
+       |when matched then update set *
+     """.stripMargin
+
+  /** Inserts only: key 2 is located in the table and takes no clause, key 8 is new. */
+  private def insertOnlyOfLocatedAndNewKey(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName where id in (2, 8)) s
+       |on t.id = s.id
+       |when not matched then insert *
+     """.stripMargin
+
+  for (indexType <- Seq("SIMPLE", "BLOOM")) {
+    test(s"Test MergeInto evaluates clauses that read no stored field of a merge-on-read table ordered by event time in "
+      + s"the plan of the write ($indexType index)") {
+      // Each update is appended to the log files, and the read keeps the row with the greatest ts: the base row of key
+      // 2, and for key 1 the update before.
+      val expected = unchangedExcept(
+        Seq(1L, "x1", "y1", "z1", 20L, "p1"),
+        Seq(3L, "x3+", "y3", "z3", 30L, "p1"),
+        Seq(7L, "x7", "y7", "z7", 20L, "p2"),
+        Seq(8L, "x8", "y8", "z8", 20L, "p2"))
+      val merges = Seq[(String, String) => String](updateOrInsert, updateBehindLogFile, insertOnlyOfLocatedAndNewKey)
+      Seq(false, true).foreach { dataFrameWritePath =>
+        assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(indexType, partitioned = true,
+          dataFrameWritePath, eventTimeSourceRows, merges, orderingField = true, tableType = "mor"))
+      }
+    }
+  }
+
   /** Updates key 1 assigning `c1` alone of the data columns, and `ts` with `assignsTs`, and inserts key 7. */
   private def updateAssigningSomeColumns(assignsTs: Boolean)(tableName: String, sourceName: String): String =
     s"""
@@ -1000,14 +1056,15 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
     // Under event time ordering an update ahead of the deleted row wins; a partial update takes the columns it leaves
     // unassigned from the deleted row.
-    updatesOfDeletedKey(orderingField = true, 20, updateOfEveryColumn, ClausesInPayload).foreach { rows =>
+    updatesOfDeletedKey(orderingField = true, 20, updateOfEveryColumn, ClausesInPlan).foreach { rows =>
       assertResult(unchangedExcept(Seq(1L, "x1", "y1", "z1", 20L, "p1"), Seq(2L, "x2", "y2", "z2", 20L, "p1")))(rows)
     }
     updatesOfDeletedKey(orderingField = true, 20, updateOfFirstColumn, ClausesInPayload).foreach { rows =>
       assertResult(unchangedExcept(Seq(1L, "x1", "b1", "c1", 20L, "p1"), Seq(2L, "x2", "b2", "c2", 20L, "p1")))(rows)
     }
-    // An update behind the deleted row: both write paths give the same rows (see the ignored test below for which).
-    val Seq(rddRows, dataFrameRows) = updatesOfDeletedKey(orderingField = true, 5, updateOfEveryColumn, ClausesInPayload)
+    // An update behind the deleted row is appended all the same: both write paths give the same rows (see the
+    // ignored test below for which).
+    val Seq(rddRows, dataFrameRows) = updatesOfDeletedKey(orderingField = true, 5, updateOfEveryColumn, ClausesInPlan)
     assertResult(rddRows, "the DataFrame write path against the RDD write path")(dataFrameRows)
     assertResult(unchangedExcept().tail)(rddRows.filterNot(_.head == 1L))
   }
@@ -1017,7 +1074,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   // of its condition only), so an update behind that row wins over the delete in the log files and then loses to
   // the row in the base file, which comes back with the values it had before the delete.
   ignore("Test MergeInto does not bring back a row Spark SQL DELETE removed from a merge-on-read table with an update behind it") {
-    updatesOfDeletedKey(orderingField = true, 5, updateOfEveryColumn, ClausesInPayload).foreach { rows =>
+    updatesOfDeletedKey(orderingField = true, 5, updateOfEveryColumn, ClausesInPlan).foreach { rows =>
       assert(!rows.contains(Seq(1L, "a1", "b1", "c1", 10L, "p1")), rows)
     }
   }
