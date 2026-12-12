@@ -1,0 +1,236 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.hudi.dataframe
+
+import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions}
+
+import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
+import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, TestInstance}
+import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.{Arguments, MethodSource}
+
+import java.nio.file.Path
+
+import scala.collection.JavaConverters._
+
+/**
+ * How the DataFrame write path combines the rows of a key that come more than once in the input of a write, with the
+ * copies of a key spread over several partitions of the input, compared with the RDD write path.
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class TestDataFrameWriteDedup {
+
+  @TempDir
+  var tempDir: Path = _
+
+  private var spark: SparkSession = _
+
+  private type Rec = (String, String, Long, String)
+
+  private val schema = StructType(Seq(
+    StructField("key", StringType, nullable = false),
+    StructField("partition", StringType, nullable = false),
+    StructField("ts", LongType, nullable = false),
+    StructField("value", StringType, nullable = false)))
+
+  @BeforeAll
+  def setUp(): Unit = {
+    Assertions.assertTrue(DataFrameWritePath.isAvailable,
+      "hudi-spark-common on the test classpath does not resolve the DataFrame write path; rebuild it from this branch")
+    spark = SparkSession.builder()
+      .master("local[2, 2]")
+      .appName("hoodie-dataframe-write-dedup-test")
+      .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      .config("spark.sql.shuffle.partitions", "2")
+      .config("spark.ui.enabled", "false")
+      .getOrCreate()
+  }
+
+  @AfterAll
+  def tearDown(): Unit = {
+    if (spark != null) {
+      spark.stop()
+    }
+  }
+
+  /** The rows of `slices` as a frame with one partition per slice, in the order they are given. */
+  private def frame(slices: Seq[Seq[Rec]]): DataFrame = {
+    val rows = slices.map(_.map { case (key, partition, ts, value) => Row(key, partition, ts, value) })
+    spark.createDataFrame(spark.sparkContext.parallelize(rows, rows.size).flatMap(identity), schema)
+  }
+
+  private def options(operation: String, extra: Map[String, String]): Map[String, String] = Map(
+    "hoodie.table.name" -> "test_dedup_table",
+    DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key",
+    DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition",
+    "hoodie.datasource.write.precombine.field" -> "ts",
+    "hoodie.embed.timeline.server" -> "false",
+    "hoodie.compact.inline" -> "false",
+    DataSourceWriteOptions.OPERATION.key -> operation) ++ extra
+
+  /** Writes `slices` to `path`, asserting that the write took the DataFrame write path where it is enabled. */
+  private def write(slices: Seq[Seq[Rec]], operation: String, path: String, extra: Map[String, String]): Unit = {
+    val opts = options(operation, extra)
+    val expectedWrites = HoodieDataFrameWriter.writeCount(path) +
+      (if (opts(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key).toBoolean) 1 else 0)
+    frame(slices).write.format("hudi").options(opts).mode(SaveMode.Append).save(path)
+    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path), "the write did not take the expected write path")
+  }
+
+  private def read(path: String): Seq[Rec] = spark.read.format("hudi").load(path).select("key", "partition", "ts", "value")
+    .collect().map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted
+
+  /** Runs the writes on both write paths, asserts both tables read back the same rows, and returns them. */
+  private def writeOnBothPaths(name: String, extra: Map[String, String], writes: Seq[(String, Seq[Seq[Rec]])]): Seq[Rec] = {
+    val snapshots = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"${name}_$enabled").toString
+      writes.foreach { case (operation, slices) =>
+        write(slices, operation, path, extra + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+      }
+      read(path)
+    }
+    Assertions.assertEquals(snapshots(1), snapshots.head, s"$name: rows of the DataFrame write path (left) and of the RDD write path")
+    snapshots.head
+  }
+
+  /**
+   * The rows of a table that held `stored` after a write of `incoming` combines the copies of each key: by record key
+   * alone where `byKeyAlone`, and by record key and partition otherwise. The copy with the greatest ordering value
+   * wins under event-time ordering, and among equal ones, and under commit-time ordering, the one that comes last.
+   * Each incoming row is newer than the stored row of its key. With `keepsStoredPartition`, a key the table has stays
+   * in the partition it is stored in.
+   */
+  private def expected(stored: Seq[Rec], incoming: Seq[Seq[Rec]], byKeyAlone: Boolean, eventTime: Boolean, combines: Boolean,
+                       keepsStoredPartition: Boolean = false): Seq[Rec] = {
+    def keyOf(row: Rec): (String, String) = if (byKeyAlone) (row._1, "") else (row._1, row._2)
+    val ordered = incoming.flatten
+    val written = if (combines) {
+      ordered.zipWithIndex.groupBy(copy => keyOf(copy._1)).values
+        .map(_.maxBy { case (row, position) => (if (eventTime) row._3 else 0L, position) }._1).toSeq
+    } else {
+      ordered
+    }
+    val placed = written.map { row =>
+      stored.find(keyOf(_) == keyOf(row)).filter(_ => keepsStoredPartition).map(kept => row.copy(_2 = kept._2)).getOrElse(row)
+    }
+    (stored.filterNot(row => written.exists(keyOf(_) == keyOf(row))) ++ placed).sorted
+  }
+
+  private val stored: Seq[Rec] = Seq(("a", "p1", 1L, "a1"), ("b", "p1", 1L, "b1"), ("c", "p2", 1L, "c1"))
+
+  /**
+   * Copies of existing and new keys over four input partitions: a key with three copies, a new key with two, two
+   * copies with the same ordering value, a new key that comes with two partitions, and an existing key that also
+   * comes with another partition.
+   */
+  private val upserts: Seq[Seq[Rec]] = Seq(
+    Seq(("a", "p1", 5L, "a5"), ("n", "p1", 3L, "n3"), ("c", "p1", 3L, "c3")),
+    Seq(("a", "p1", 9L, "a9"), ("b", "p1", 4L, "b4x")),
+    Seq(("n", "p1", 2L, "n2"), ("m", "p1", 6L, "m-p1")),
+    Seq(("a", "p1", 7L, "a7"), ("b", "p1", 4L, "b4y"), ("m", "p2", 5L, "m-p2"), ("c", "p2", 2L, "c2")))
+
+  /** Copies of new keys only over four input partitions. */
+  private val inserts: Seq[Seq[Rec]] = Seq(
+    Seq(("n", "p1", 3L, "n3"), ("d", "p1", 5L, "d5")),
+    Seq(("d", "p1", 9L, "d9")),
+    Seq(("n", "p1", 2L, "n2"), ("m", "p1", 6L, "m-p1")),
+    Seq(("d", "p1", 7L, "d7"), ("m", "p2", 5L, "m-p2"), ("e", "p2", 1L, "e1")))
+
+  private val globalIndexes = Set("GLOBAL_SIMPLE", "RECORD_INDEX")
+
+  private def tableOptions(tableType: String, index: String, mergeMode: String, partitioned: Boolean): Map[String, String] = {
+    val indexOptions = index match {
+      case "RECORD_INDEX" => Map("hoodie.index.type" -> index, "hoodie.metadata.record.index.enable" -> "true")
+      case "BUCKET" => Map("hoodie.index.type" -> index, "hoodie.bucket.index.num.buckets" -> "2", "hoodie.bucket.index.hash.field" -> "key")
+      case _ => Map("hoodie.index.type" -> index)
+    }
+    val partitioning = if (partitioned) {
+      Map.empty[String, String]
+    } else {
+      Map(DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "",
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
+    }
+    indexOptions ++ partitioning ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+      "hoodie.write.record.merge.mode" -> mergeMode)
+  }
+
+  /** Runs `body` with the session's configuration set to `conf`. */
+  private def withSessionConf[T](conf: Map[String, String])(body: => T): T = {
+    val previous = conf.keys.map(key => key -> spark.conf.getOption(key)).toMap
+    conf.foreach { case (key, value) => spark.conf.set(key, value) }
+    try {
+      body
+    } finally {
+      previous.foreach { case (key, value) => value.map(spark.conf.set(key, _)).getOrElse(spark.conf.unset(key)) }
+    }
+  }
+
+  /** The session configuration under which the tagging joins the rows with the stored keys by broadcasting them, or not. */
+  private def joins(broadcast: Boolean): Map[String, String] =
+    if (broadcast) Map.empty else Map("spark.sql.autoBroadcastJoinThreshold" -> "-1")
+
+  def upsertCases(): java.util.stream.Stream[Arguments] = {
+    val cases = for {
+      tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ")
+      index <- Seq("SIMPLE", "GLOBAL_SIMPLE", "BLOOM", "RECORD_INDEX", "BUCKET")
+      mergeMode <- Seq("EVENT_TIME_ORDERING", "COMMIT_TIME_ORDERING")
+      partitioned <- Seq(true, false)
+      // The stored keys of these tables are small enough to be broadcast to the join that tags the rows.
+      broadcast <- if (tableType == "COPY_ON_WRITE" && index != "BUCKET") Seq(true, false) else Seq(true)
+    } yield Arguments.of(tableType, index, mergeMode, Boolean.box(partitioned), Boolean.box(broadcast))
+    cases.asJava.stream()
+  }
+
+  @ParameterizedTest(name = "{0} {1} {2} partitioned: {3} broadcast join: {4}")
+  @MethodSource(Array("upsertCases"))
+  def testUpsertCombinesTheCopiesOfAKeyAcrossInputPartitions(tableType: String, index: String, mergeMode: String, partitioned: Boolean,
+                                                              broadcast: Boolean): Unit = {
+    val rows = withSessionConf(joins(broadcast)) {
+      writeOnBothPaths(s"upsert_${tableType}_${index}_${mergeMode}_${partitioned}_$broadcast",
+        tableOptions(tableType, index, mergeMode, partitioned), Seq("insert" -> Seq(stored), "upsert" -> upserts))
+    }
+    // The global record index keeps a key in its partition by default.
+    Assertions.assertEquals(expected(stored, upserts, byKeyAlone = !partitioned || globalIndexes.contains(index),
+      eventTime = mergeMode == "EVENT_TIME_ORDERING", combines = true, keepsStoredPartition = partitioned && index == "RECORD_INDEX"), rows)
+  }
+
+  def insertCases(): java.util.stream.Stream[Arguments] = {
+    val cases = for {
+      tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ")
+      index <- Seq("SIMPLE", "GLOBAL_SIMPLE", "BUCKET")
+      partitioned <- Seq(true, false)
+      (mergeMode, combines) <- Seq(("EVENT_TIME_ORDERING", true), ("COMMIT_TIME_ORDERING", true), ("EVENT_TIME_ORDERING", false))
+    } yield Arguments.of(tableType, index, mergeMode, Boolean.box(partitioned), Boolean.box(combines))
+    cases.asJava.stream()
+  }
+
+  @ParameterizedTest(name = "{0} {1} {2} partitioned: {3} combine: {4}")
+  @MethodSource(Array("insertCases"))
+  def testInsertCombinesTheCopiesOfAKeyAcrossInputPartitions(tableType: String, index: String, mergeMode: String,
+                                                              partitioned: Boolean, combines: Boolean): Unit = {
+    val opts = tableOptions(tableType, index, mergeMode, partitioned) + ("hoodie.combine.before.insert" -> combines.toString)
+    val rows = writeOnBothPaths(s"insert_${tableType}_${index}_${mergeMode}_${partitioned}_$combines", opts,
+      Seq("insert" -> Seq(stored), "insert" -> inserts))
+    // The inserts of a bucket of a merge-on-read table go to its log, and a read merges the records of a key there.
+    Assertions.assertEquals(expected(stored, inserts, byKeyAlone = !partitioned || globalIndexes.contains(index),
+      eventTime = mergeMode == "EVENT_TIME_ORDERING", combines = combines || (tableType == "MERGE_ON_READ" && index == "BUCKET")), rows)
+  }
+}
