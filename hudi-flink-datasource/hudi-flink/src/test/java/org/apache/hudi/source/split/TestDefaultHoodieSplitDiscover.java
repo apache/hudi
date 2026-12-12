@@ -80,6 +80,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -532,7 +533,6 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
   @Test
   void testCompletionTimesUseTableTimezoneWhenTableIsCreatedAfterDiscoverStarts() throws Exception {
     TimeZone defaultZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
     try {
       Configuration conf = TestConfigurations.getDefaultConf(basePath);
       conf.set(FlinkOptions.READ_AS_STREAMING, true);
@@ -541,12 +541,11 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
       // First poll before the table exists.
       assertTrue(discover.discoverSplits(null).getSplits().isEmpty());
 
-      // Create the table later with UTC timeline timezone.
-      Properties properties = new Properties();
-      properties.setProperty(HoodieTableConfig.TIMELINE_TIMEZONE.key(), HoodieTimelineTimeZone.UTC.name());
-      metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE, properties);
+      metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
       TestData.writeData(TestData.DATA_SET_INSERT, conf);
       TestData.writeData(TestData.DATA_SET_INSERT, conf);
+      useUtcTimeline();
+      TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
       List<HoodieInstant> commits = getCompletedCommits();
 
       UndiscoveredCommits undiscovered =
@@ -583,8 +582,11 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
         1, basePath, 1024L, "file-1", "par1", changes, "read_optimized", commits.get(1).requestedTime());
 
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
-    SplitLagInfo lagInfo =
-        discover.getSplitLagInfo(Collections.singletonList(cdcSplit)).get(cdcSplit.trackingKey());
+    HoodieCdcSourceSplit other = new HoodieCdcSourceSplit(
+        2, basePath, 1024L, "file-2", "par1", changes, "read_optimized", commits.get(1).requestedTime());
+    Map<String, SplitLagInfo> infos = discover.getSplitLagInfo(Arrays.asList(cdcSplit, other));
+    SplitLagInfo lagInfo = infos.get(cdcSplit.trackingKey());
+    assertSame(lagInfo, infos.get(other.trackingKey()));
 
     assertEquals(
         new SplitLagInfo(
@@ -643,10 +645,11 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
         firstCommit.requestedTime(), firstFileId,
         Option.of(new InstantRange.ExactMatchRange(Collections.singleton(firstCommit.requestedTime()))));
 
-    SplitLagInfo incrementalLagInfo =
-        discover.getSplitLagInfo(Collections.singletonList(incrementalSplit)).get(incrementalSplit.trackingKey());
-
-    assertEquals(expected, incrementalLagInfo);
+    HoodieSourceSplitSerializer serializer = new HoodieSourceSplitSerializer();
+    HoodieSourceSplit restored = serializer.deserialize(serializer.getVersion(), serializer.serialize(incrementalSplit));
+    Map<String, SplitLagInfo> infos = discover.getSplitLagInfo(Arrays.asList(snapshotSplit, restored));
+    assertEquals(expected, infos.get(restored.trackingKey()));
+    assertSame(infos.get(snapshotSplit.trackingKey()), infos.get(restored.trackingKey()));
     verify(spyMetaClient, never()).getArchivedTimeline(anyString(), anyBoolean());
   }
 
@@ -699,13 +702,27 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
   }
 
   @Test
+  void testUndiscoveredCommitsRespectChangelogOnlyCdc() throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty(HoodieTableConfig.CDC_ENABLED.key(), "true");
+    metaClient = HoodieTestUtils.init(basePath, HoodieTableType.MERGE_ON_READ, properties);
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.READ_CDC_FROM_CHANGELOG, true);
+    File delta = new File(metaClient.getTimelinePath().toUri().getPath(), "20261109120000000_20261109130000000.deltacommit");
+    assertTrue(delta.createNewFile());
+    DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
+    assertEquals(0, discover.getUndiscoveredCommits("20261109110000000", true).getCount());
+    conf.set(FlinkOptions.READ_CDC_FROM_CHANGELOG, false);
+    assertEquals(1, discover.getUndiscoveredCommits("20261109110000000", false).getCount());
+  }
+
+  @Test
   void testGetUndiscoveredCommitsHandlesLegacyAndModernInstants() throws Exception {
     TimeZone defaultZone = TimeZone.getDefault();
     TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
     try {
-      Properties properties = new Properties();
-      properties.setProperty(HoodieTableConfig.TIMELINE_TIMEZONE.key(), HoodieTimelineTimeZone.UTC.name());
-      metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE, properties);
+      metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
+      useUtcTimeline();
       Configuration conf = TestConfigurations.getDefaultConf(basePath);
       conf.set(FlinkOptions.READ_AS_STREAMING, true);
 
@@ -736,6 +753,13 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
   }
 
   // Helper methods
+
+  private void useUtcTimeline() {
+    // Setting the timezone during table creation also changes the JVM-wide instant generator.
+    Properties properties = new Properties();
+    properties.setProperty(HoodieTableConfig.TIMELINE_TIMEZONE.key(), HoodieTimelineTimeZone.UTC.name());
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), properties);
+  }
 
   private Instant toInstant(String completionTime) {
     return toInstant(completionTime, metaClient.getTableConfig().getTimelineTimezone().getZoneId());

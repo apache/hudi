@@ -82,7 +82,8 @@ final class SplitReadLagUtils {
         candidateTimeline,
         scanContext.isSkipCompaction(),
         scanContext.isSkipClustering(),
-        scanContext.isSkipInsertOverwrite());
+        scanContext.isSkipInsertOverwrite(),
+        scanContext.getConf().get(FlinkOptions.READ_CDC_FROM_CHANGELOG));
     ZoneId zone = client.getTableConfig().getTimelineTimezone().getZoneId();
     int count = 0;
     Instant oldest = null;
@@ -136,7 +137,8 @@ final class SplitReadLagUtils {
     }
 
     Map<Set<String>, Instant> oldestByRange = new IdentityHashMap<>();
-    Map<Set<String>, SplitLagInfo> infoByRange = new IdentityHashMap<>();
+    // CDC and deserialized splits have distinct sets even when they cover the same commits.
+    Map<Set<String>, SplitLagInfo> infoByRange = new HashMap<>();
     Map<SplitLagInfo, SplitLagInfo> internedInfos = new HashMap<>();
     Map<String, SplitLagInfo> result = new HashMap<>();
     ranges.forEach((split, range) -> {

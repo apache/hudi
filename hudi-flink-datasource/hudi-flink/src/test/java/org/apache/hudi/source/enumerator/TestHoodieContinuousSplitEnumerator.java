@@ -31,6 +31,7 @@ import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCo
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSourceSplitStatus;
+import org.apache.hudi.source.split.RestoredSplitsEvent;
 import org.apache.hudi.source.split.SplitRequestEvent;
 import org.apache.hudi.source.split.assign.HoodieSplitNumberAssigner;
 import org.apache.hudi.storage.StoragePath;
@@ -832,16 +833,18 @@ public class TestHoodieContinuousSplitEnumerator {
         TABLE_NAME, firstContext, splitProvider, splitDiscover, scanContext, Option.empty());
     firstEnumerator.start();
     firstContext.executeAsyncCallbacks();
+    firstContext.registerReader(new ReaderInfo(0, "localhost"));
+    firstEnumerator.handleSplitRequest(0, "localhost");
 
     HoodieEnumeratorStateSerializer serializer = new HoodieEnumeratorStateSerializer();
     byte[] serialized = serializer.serialize(firstEnumerator.snapshotState(1L));
     HoodieSplitEnumeratorState restoredState = serializer.deserialize(serializer.getVersion(), serialized);
+    assertTrue(restoredState.getPendingSplitStates().isEmpty());
 
     // Simulate a JobManager restart where the split-number generator resets and emits 0:file-1 again for a new commit.
     CapturingMetricGroup restoredMetrics = new CapturingMetricGroup();
     MockSplitEnumeratorContext restoredContext = new MockSplitEnumeratorContext(mockMetricGroup(restoredMetrics));
     DefaultHoodieSplitProvider restoredProvider = new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(2));
-    restoredProvider.onDiscoveredSplits(Collections.singletonList(firstSplit));
     MockContinuousSplitDiscover restoredDiscover = new MockContinuousSplitDiscover();
     HoodieSourceSplit secondSplit = createTestSplit(0, "file-1", "20231201110000000");
     assertEquals(firstSplit.splitId(), secondSplit.splitId());
@@ -853,6 +856,8 @@ public class TestHoodieContinuousSplitEnumerator {
     HoodieContinuousSplitEnumerator restoredEnumerator = new HoodieContinuousSplitEnumerator(
         TABLE_NAME, restoredContext, restoredProvider, restoredDiscover, scanContext, Option.of(restoredState));
     restoredEnumerator.start();
+    restoredEnumerator.handleSourceEvent(0, new RestoredSplitsEvent(firstContext.getAssignedSplits().get(0)));
+    assertEquals(0, restoredProvider.pendingSplitCount());
     assertEquals(1L, restoredMetrics.gauge("pendingSplits"));
     restoredContext.executeAsyncCallbacks();
     assertEquals(2L, restoredMetrics.gauge("pendingSplits"));
@@ -872,6 +877,29 @@ public class TestHoodieContinuousSplitEnumerator {
         null));
     assertEquals(0L, restoredMetrics.gauge("pendingSplits"));
     assertEquals(0L, restoredMetrics.gauge("pendingCommits"));
+  }
+
+  @Test
+  public void testAdvancingOffsetInvalidatesUndiscoveredCountAndOutstandingRefresh() {
+    Instant completion = Instant.parse("2023-12-01T13:00:00Z");
+    splitDiscover.setUndiscoveredCommits(new UndiscoveredCommits(1, completion));
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(Collections.emptyList(), "a", "a1"));
+    enumerator = new HoodieContinuousSplitEnumerator(TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+    metricContext.executeAsyncCallbacks();
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
+
+    metricContext.executeAsyncTask(0);
+    Runnable staleRefresh = metricContext.startAsyncTask(2);
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(Collections.singletonList(split1), "b", "b1"));
+    splitDiscover.setSplitLagInfo(split1, new SplitLagInfo(Collections.singleton("b"), completion));
+    splitDiscover.setThrowOnUndiscoveredCommits(true);
+    metricContext.executeAsyncTask(0);
+    metricContext.executeAsyncTask(4); // Split lookup completes before the new refresh.
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
+    staleRefresh.run();
+    metricContext.executeAsyncTask(3);
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
   }
 
   @Test

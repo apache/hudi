@@ -26,6 +26,7 @@ import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.source.split.RestoredSplitsEvent;
 import org.apache.hudi.source.split.SerializableComparator;
 import org.apache.hudi.source.split.SplitRequestEvent;
 import org.apache.hudi.source.split.TableStateEvent;
@@ -102,7 +103,9 @@ public class HoodieSourceReader<T> extends
   @Override
   public void start() {
     // A restored split waiting for TableState already belongs to this reader, even if the base reader counts zero.
-    if (getNumberOfCurrentlyAssignedSplits() == 0 && splitsAwaitingTableState.isEmpty()) {
+    if (!splitsAwaitingTableState.isEmpty()) {
+      reportRestoredSplits(splitsAwaitingTableState);
+    } else if (getNumberOfCurrentlyAssignedSplits() == 0) {
       requestedInitialSplit = true;
       requestSplit(Collections.emptyList(), Collections.emptyList());
     }
@@ -119,11 +122,18 @@ public class HoodieSourceReader<T> extends
     // Load A's TableState once from this reader's scan context and reuse it for the replayed splits.
     if (tableState == null && requestedInitialSplit && !splits.isEmpty()) {
       tableState = scanContext.loadCurrentReaderTableState();
+      reportRestoredSplits(splits);
     }
     if (tableState == null) {
       splitsAwaitingTableState.addAll(splits);
     } else {
       assignWithCurrentState(splits);
+    }
+  }
+
+  private void reportRestoredSplits(List<HoodieSourceSplit> splits) {
+    if (scanContext.isStreaming()) {
+      context.sendSourceEventToCoordinator(new RestoredSplitsEvent(new ArrayList<>(splits)));
     }
   }
 

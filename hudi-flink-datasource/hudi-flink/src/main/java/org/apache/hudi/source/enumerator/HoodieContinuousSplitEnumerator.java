@@ -24,12 +24,15 @@ import org.apache.hudi.metrics.FlinkStreamReadLagMetrics;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.split.HoodieContinuousSplitBatch;
 import org.apache.hudi.source.split.HoodieContinuousSplitDiscover;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCommits;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSplitProvider;
+import org.apache.hudi.source.split.RestoredSplitsEvent;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 
 import javax.annotation.Nullable;
@@ -118,6 +121,15 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   @Override
   public HoodieSplitEnumeratorState snapshotState(long checkpointId) throws Exception {
     return new HoodieSplitEnumeratorState(splitProvider.state(), position.get().getIssuedInstant(), position.get().getIssuedOffset());
+  }
+
+  @Override
+  public void handleSourceEvent(int subtaskId, SourceEvent event) {
+    if (event instanceof RestoredSplitsEvent) {
+      trackSplits(((RestoredSplitsEvent) event).getSplits());
+    } else {
+      super.handleSourceEvent(subtaskId, event);
+    }
   }
 
   @Override
@@ -217,6 +229,11 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       // due to too many pending splits. Preserving the current position ensures the next scan
       // resumes from the correct point, which is required for READ_COMMITS_LIMIT to work correctly.
       if (!StringUtils.isNullOrEmpty(batch.getOffset())) {
+        if (lagMetrics != null && !batch.getOffset().equals(position.get().getIssuedOffset().orElse(null))) {
+          // The previous count and outstanding refreshes may include commits now in flight.
+          appliedRefresh = nextRefresh;
+          lagMetrics.setUndiscoveredCommits(UndiscoveredCommits.EMPTY);
+        }
         position.set(HoodieEnumeratorPosition.of(batch.getEndInstant(), batch.getOffset()));
         log.info("Update enumerator position to {}", position.get());
       }
