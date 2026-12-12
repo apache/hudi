@@ -100,8 +100,7 @@ public class SparkMetadataTableGlobalRecordLevelIndex extends HoodieIndex<Object
     HoodiePairData<String, HoodieRecordGlobalLocation> keyAndExistingLocations = lookupRecords(records, context, hoodieTable, fileGroupSize);
 
     // Tag the incoming records, as inserts or updates, by joining with existing record keys
-    HoodieData<HoodieRecord<R>> taggedRecords = tagGlobalLocationBackToRecords(records, keyAndExistingLocations,
-        false, shouldUpdatePartitionPath(hoodieTable), config, hoodieTable);
+    HoodieData<HoodieRecord<R>> taggedRecords = tagLocationBackToRecords(records, keyAndExistingLocations, hoodieTable);
 
     if (config.getRecordIndexUseCaching()) {
       records.unpersist();
@@ -145,6 +144,14 @@ public class SparkMetadataTableGlobalRecordLevelIndex extends HoodieIndex<Object
 
   protected int getTotalFileGroupCount(Either<Integer, Map<String, Integer>> fileGroupSize) {
     return fileGroupSize.asLeft();
+  }
+
+  protected <R> HoodieData<HoodieRecord<R>> tagLocationBackToRecords(
+      HoodieData<HoodieRecord<R>> records,
+      HoodiePairData<String, HoodieRecordGlobalLocation> keyAndExistingLocations,
+      HoodieTable hoodieTable) {
+    return tagGlobalLocationBackToRecords(records, keyAndExistingLocations,
+        false, shouldUpdatePartitionPath(hoodieTable), config, hoodieTable);
   }
 
   protected boolean shouldUpdatePartitionPath(HoodieTable hoodieTable) {
