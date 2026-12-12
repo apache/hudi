@@ -143,11 +143,11 @@ public class SecondaryIndexer extends BaseIndexer {
 
   @Override
   public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context) {
-    Set<String> indexPartitions = dataTableMetaClient.getTableConfig().getMetadataPartitions()
+    // the secondary index partitions of the table config are read only when the commit updates the index
+    return buildUpdateOfPartitions(context, () -> dataTableMetaClient.getTableConfig().getMetadataPartitions()
         .stream()
         .filter(partition -> partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX))
-        .collect(Collectors.toSet());
-    return buildUpdate(context, indexPartitions, false);
+        .collect(Collectors.toSet()), false);
   }
 
   /**
@@ -161,6 +161,11 @@ public class SecondaryIndexer extends BaseIndexer {
    *                        Otherwise such a log file fails the update.
    */
   public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context, Set<String> indexPartitions, boolean allowLogInserts) {
+    return buildUpdateOfPartitions(context, () -> indexPartitions, allowLogInserts);
+  }
+
+  private List<IndexPartitionAndRecords> buildUpdateOfPartitions(IndexUpdateContext context, Supplier<Set<String>> indexPartitions,
+                                                                 boolean allowLogInserts) {
     if (!SECONDARY_INDEX.isMetadataPartitionAvailable(dataTableMetaClient)) {
       return Collections.emptyList();
     }
@@ -173,7 +178,7 @@ public class SecondaryIndexer extends BaseIndexer {
       return Collections.emptyList();
     }
 
-    return indexPartitions.stream()
+    return indexPartitions.get().stream()
         .map(partition -> {
           HoodieData<HoodieRecord> secondaryIndexRecords;
           try {
