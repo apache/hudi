@@ -69,9 +69,11 @@ import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -174,6 +176,59 @@ public class TestFileIndex {
 
     assertEquals(fileSlices, fileIndex.filterFileSlices(fileSlices));
     verify(fileSlice, never()).getAllFileNames();
+  }
+
+  @Test
+  void testBucketPruningResolvesOncePerPartitionPerInvocation() {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    Map<String, Integer> resolutions = new HashMap<>();
+    AtomicInteger hash = new AtomicInteger(7);
+    try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
+        .rowType(TestConfigurations.ROW_TYPE)
+        .partitionBucketIdFunc(partition -> {
+          resolutions.merge(partition, 1, Integer::sum);
+          int bucketCount = partition.equals("par1") ? 4 : 3;
+          return hash.get() % bucketCount;
+        }).build()) {
+      FileSlice p1Bucket3 = new FileSlice("par1", "001", "prefix-00000003-a");
+      FileSlice p1Bucket2 = new FileSlice("par1", "001", "00000002-a");
+      FileSlice p2Bucket1 = new FileSlice("par2", "001", "00000001-a");
+      FileSlice p2Bucket0 = new FileSlice("par2", "001", "00000000-a");
+      FileSlice p1Bucket3Second = new FileSlice("par1", "001", "00000003-b");
+      List<FileSlice> slices = Arrays.asList(p1Bucket3, p2Bucket1, p1Bucket2, p2Bucket0, p1Bucket3Second);
+
+      List<FileSlice> firstResult = fileIndex.filterFileSlices(slices);
+      Map<String, Integer> firstResolutions = new HashMap<>(resolutions);
+      hash.set(6);
+      List<FileSlice> secondResult = fileIndex.filterFileSlices(slices);
+
+      assertEquals(Arrays.asList(p1Bucket3, p2Bucket1, p1Bucket3Second), firstResult);
+      assertEquals(Arrays.asList(p1Bucket2, p2Bucket0), secondResult);
+      assertEquals(Map.of("par1", 1, "par2", 1), firstResolutions);
+      assertEquals(Map.of("par1", 2, "par2", 2), resolutions);
+    }
+  }
+
+  @Test
+  void testBucketPruningUnpartitionedAndEmptyInput() {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    AtomicInteger resolutions = new AtomicInteger();
+    try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
+        .rowType(TestConfigurations.ROW_TYPE)
+        .partitionBucketIdFunc(partition -> {
+          assertEquals("", partition);
+          resolutions.incrementAndGet();
+          return 0;
+        }).build()) {
+      FileSlice bucket0 = new FileSlice("", "001", "00000000-a");
+      FileSlice bucket1 = new FileSlice("", "001", "00000001-a");
+      assertEquals(Collections.emptyList(), fileIndex.filterFileSlices(Collections.emptyList()));
+      assertEquals(0, resolutions.get());
+      assertEquals(Collections.emptyList(), fileIndex.filterFileSlices(Collections.singletonList(bucket1)));
+      assertEquals(1, resolutions.get());
+      assertEquals(Collections.singletonList(bucket0), fileIndex.filterFileSlices(Arrays.asList(bucket0, bucket1)));
+      assertEquals(2, resolutions.get());
+    }
   }
 
   @Test

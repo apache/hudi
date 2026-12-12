@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -178,8 +179,10 @@ public class FileIndex implements Serializable, AutoCloseable {
     List<FileSlice> filteredFileSlices;
     // bucket pruning
     if (this.partitionBucketIdFunc != null) {
+      Map<String, String> bucketIdsByPartition = new HashMap<>();
+      Function<String, String> resolveBucketId = partitionPath -> BucketIdentifier.bucketIdStr(partitionBucketIdFunc.apply(partitionPath));
       filteredFileSlices = fileSlices.stream().filter(fileSlice -> {
-        String bucketIdStr = BucketIdentifier.bucketIdStr(partitionBucketIdFunc.apply(fileSlice.getPartitionPath()));
+        String bucketIdStr = bucketIdsByPartition.computeIfAbsent(fileSlice.getPartitionPath(), resolveBucketId);
         return fileSlice.getFileGroupId().getFileId().contains(bucketIdStr);
       }).collect(Collectors.toList());
       logPruningMsg(fileSlices.size(), filteredFileSlices.size(), "bucket pruning");
