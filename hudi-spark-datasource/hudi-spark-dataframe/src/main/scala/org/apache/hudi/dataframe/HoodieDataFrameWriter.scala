@@ -167,8 +167,6 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   private def tableClauseChecks(tableConfig: HoodieTableConfig): Seq[(() => Boolean, String)] = Seq(
     (() => !tableConfig.getRecordKeyFields.isPresent,
       "MERGE INTO clauses evaluated in the plan of a write to a table without a record key"),
-    (() => tableConfig.getTableType == HoodieTableType.MERGE_ON_READ,
-      "MERGE INTO clauses evaluated in the plan of a write to a merge-on-read table"),
     (() => tableConfig.getRecordMergeMode == RecordMergeMode.CUSTOM || tableConfig.getPartialUpdateMode.isPresent,
       ORDERED_MERGE_REASON))
 
@@ -184,6 +182,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val storedRow = AttributeSet(clauses.targetOutput)
     val readsSource = clauses.references.toSeq.filterNot(storedRow.contains)
     lazy val stored = storedColumns(clauses, writeConfig, tableConfig)
+    val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
     val resolver = SQLConf.get.resolver
     lazy val keptInputColumns = spec.inputSchema.fieldNames.filterNot(name =>
       HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.exists(resolver(_, name)))
@@ -210,14 +209,20 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // A clause reads a column of the input rows by its name, which the tagged rows keep apart from the meta columns.
       (() => readsSource.exists(attr => !sourceColumns.get(attr.exprId).exists(name => keptInputColumns.count(resolver(_, name)) == 1)),
         "MERGE INTO clauses that read a column the rows of the write do not carry under a name of its own"),
-      (() => writeConfig.getRecordMerger.getRecordType != HoodieRecordType.SPARK,
-        "MERGE INTO clauses evaluated in the plan of a write of Avro records"),
       // The stored row comes with the record key the base files hold in their meta column.
       (() => stored.nonEmpty && HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig).isPresent,
         "MERGE INTO clauses that read the stored row of a table that does not populate the record key meta field"),
       // The pre-write validators are given the records of the statement, which its payload makes.
       (() => StringUtils.nonEmpty(writeConfig.getPreWriteValidators),
-        "MERGE INTO clauses evaluated in the plan of a write with pre-write validators"))
+        "MERGE INTO clauses evaluated in the plan of a write with pre-write validators"),
+      // The base files of a merge-on-read table do not hold the current stored rows, which a statement that only
+      // inserts and deletes reads too: its source rows take the insert clauses where the stored row is deleted.
+      (() => mergeOnRead && (stored.nonEmpty || (!clauses.matched.exists(_.values.isDefined) && clauses.notMatched.nonEmpty)),
+        "MERGE INTO clauses that read the stored rows of a merge-on-read table"),
+      // A delete in a log file is held against the stored row by the ordering value it comes with, which the plan
+      // does not give the delete of a clause.
+      (() => mergeOnRead && orderingFieldsOf(writeConfig, tableConfig).nonEmpty && clauses.matched.exists(_.values.isEmpty),
+        "MERGE INTO DELETE clauses on a merge-on-read table ordered by event time"))
   }
 
   /** The schema of the rows the write hands to the file writers: the one the clauses of a MERGE INTO give them, or that of the input. */

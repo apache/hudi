@@ -239,7 +239,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      merges: Seq[(String, String) => String],
                                      orderingField: Boolean = false,
                                      tableProperties: Seq[(String, String)] = Seq.empty,
-                                     expectedPath: WritePath = ClausesInPlan): Seq[Seq[Any]] = {
+                                     expectedPath: WritePath = ClausesInPlan,
+                                     tableType: String = "cow"): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> indexType,
@@ -251,7 +252,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           s"""
              |create table $tableName (id bigint, c1 string, c2 string, c3 string, ts bigint, dt string) using hudi
              | ${if (partitioned) "partitioned by (dt)" else ""}
-             | tblproperties (type = 'cow', primaryKey = 'id'${if (orderingField) ", preCombineField = 'ts'" else ""}
+             | tblproperties (type = '$tableType', primaryKey = 'id'${if (orderingField) ", preCombineField = 'ts'" else ""}
              |   ${tableProperties.map { case (key, value) => s", $key = '$value'" }.mkString})
              | location '$tablePath'
        """.stripMargin)
@@ -275,7 +276,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
             HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
           assertResult(payloadWrites + (if (path == ClausesInPayload) 1 else 0), s"the write merged through a payload class: $statement")(
             HoodieDataFrameWriter.payloadWriteCount(tablePath))
-          if (path == ClausesInPlan) {
+          // The log blocks of a merge-on-read table are Avro ones unless the write says otherwise.
+          if (path == ClausesInPlan && (tableType == "cow" || spark.conf.getOption("hoodie.logfile.data.block.format").contains("parquet"))) {
             assertResult(avroRecordTasks, s"a write task built Avro records: $statement")(
               HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
           }
@@ -454,6 +456,19 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         // The delete of key 4 applies with a ts behind that of the stored row.
         assertResult(afterOrderedMerges, s"event time ordering, DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
           "SIMPLE", partitioned = true, dataFrameWritePath, orderedSourceRows, orderedMerges, orderingField = true))
+      }
+    }
+  }
+
+  for (logBlockFormat <- Seq("avro", "parquet")) {
+    test(s"Test MergeInto evaluates its clauses in the plan of a write to a merge-on-read table ($logBlockFormat log blocks)") {
+      withSQLConf("hoodie.compact.inline" -> "false", "hoodie.logfile.data.block.format" -> logBlockFormat) {
+        // Clauses that read no stored row: updates of whole rows, deletes and inserts, appended to log files.
+        val merges = Seq[(String, String) => String](conditionalClauses, updateOfWrittenKeys, deleteOnly)
+        Seq(false, true).foreach { dataFrameWritePath =>
+          assertResult(afterClauses.filterNot(_.head == 10L), s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
+            "SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, merges, tableType = "mor"))
+        }
       }
     }
   }
