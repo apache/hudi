@@ -85,8 +85,8 @@ case class AvroRecordSpec(sourceSchema: String,
  *
  * <p>With {@code combineRecords}, rows arrive sorted by record key within a bucket and the
  * records of a key are reduced to one with the table's record merger before they reach a handle,
- * which is how the write combines records whose merging a window over the ordering fields
- * cannot express (payload classes, custom mergers).
+ * which is how the write combines records whose merging is more than keeping one copy by the
+ * ordering fields (payload classes, custom mergers).
  *
  * <p>With {@code combinesCopies}, the rows of a key come next to each other within a bucket, the
  * copy the write keeps first, and only that copy is written.

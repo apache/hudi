@@ -614,7 +614,8 @@ object DataSourceWriteOptions {
     .withDocumentation("When the DataFrame write path is enabled and does not support a write, the write runs on "
       + "the RDD write path, and a MERGE INTO whose clauses it cannot evaluate runs them in a record payload. Set "
       + "this to false to fail such a write instead, before it starts, with the reason the DataFrame write path "
-      + "does not support it.")
+      + "does not support it. A MERGE INTO whose clauses assign anything but a column runs them in a record payload "
+      + "either way.")
 
   val ENABLE_ROW_WRITER: ConfigProperty[String] = ConfigProperty
     .key("hoodie.datasource.write.row.writer.enable")

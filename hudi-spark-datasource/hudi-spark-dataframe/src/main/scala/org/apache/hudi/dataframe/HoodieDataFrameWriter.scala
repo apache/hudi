@@ -661,8 +661,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // Each row takes the bucket the plan gives it once its write task has read it. Within a
     // bucket, the inserts that pad the file group come before its tagged updates, so the write
     // task sees from the first row whether the run pads. Combining in the write task also needs
-    // the records of a key next to each other, the copy to keep first. Inserts come in key order,
-    // so that a write task Spark runs again rolls over to the next file group after the same keys.
+    // the records of a key next to each other, and keeping one copy of a key needs the copy to
+    // keep first. Inserts come in key order, so that a write task Spark runs again rolls over to
+    // the next file group after the same keys.
     val combines = combinesInTask(spec, writeConfig, tableConfig)
     val copyOrder = if (combinesCopies) {
       prepared.combine.toSeq.flatMap(_.ordering).map(column => SortOrder(boundTo(tagged, column), Descending))
@@ -989,8 +990,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /**
    * Whether the records of a key are combined in the write task with the table's record merger,
-   * as custom mergers and payload classes need; otherwise combining is a window over the
-   * ordering fields.
+   * as custom mergers and payload classes need; otherwise one copy of each key is kept by the
+   * ordering fields, by `FirstRowOfKey` in the tagging or by the write task.
    */
   private def combinesInTask(spec: DataFrameWriteSpec,
                              writeConfig: HoodieWriteConfig,
@@ -1124,8 +1125,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * The prepare stage as projections: the record key and partition path from the table's key
    * generator (or from the meta columns of prepped rows), the remaining meta columns as
    * placeholders, the data columns, and for rows that carry their location the file group they
-   * are in. Where the write combines the rows of a key, each row also carries its position in
-   * the input, and the order the copies of a key take, the one to keep first, comes with them.
+   * are in. Where the write keeps one copy of each key by its ordering, each row also carries its
+   * position in the input, and the order the copies of a key take, the one to keep first, comes
+   * with them.
    */
   private def prepareInput(input: DataFrame,
                            spec: DataFrameWriteSpec,
@@ -1270,15 +1272,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   }
 
   /**
-   * Tags incoming rows with their target file group: the record-level-index strategy when the
-   * index is configured and its metadata partition exists, else the simple-index-style join
-   * against the latest base files' meta columns. Inserts come back with a null file id. Rows
-   * that carry their location are tagged already, and inserts and overwrites never tag. The
-   * join brings the `storedColumns` of the located rows along, null for a row it does not locate.
-   * Where the write combines the rows of a key by `combine`, the copies of a key are combined in the
-   * stage of a join of the tagging, and the record level index is asked for the keys of every row.
-   * Where no sort-merge join of the tagging takes them, every copy is tagged, with its position in
-   * the input, and the write task combines them.
+   * Tags incoming rows with their target file group: by the file group of the bucket of their key
+   * under a bucket index, by the record level index when the index is configured and its metadata
+   * partition exists, and otherwise by a join against the meta columns of the latest base files.
+   * Inserts come back with a null file id. Rows that carry their location are tagged already, and
+   * inserts and overwrites never tag, apart from the inserts of a bucket index. The join brings the
+   * `storedColumns` of the located rows along, null for a row it does not locate. Where the write
+   * keeps one copy of each key by `combine`, the copy is kept before the tagging, in the stage of a
+   * sort-merge join of the tagging where one takes it, and the record level index is asked for the
+   * keys of every row. Where no sort-merge join takes the copies and the write task can combine
+   * them, every copy is tagged, with its position in the input, and the write task keeps one.
    *
    * @return the tagged rows and, where the tagging bounds it, the number of file groups they can be located in.
    */
@@ -1680,8 +1683,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (location, fileStatusOf(table, baseFile))
     }
     val fileIndex = new KnownFilesIndex(new Path(table.getMetaClient.getBasePath.toUri), BASE_FILE_LOCATION_SCHEMA, files)
-    // Only the record key is read, with its schema given: the other columns of a file need not be
-    // ones the file source of every Spark version can infer.
+    // Only the columns the tagging needs are read, with their schema given: the other columns of a
+    // file need not be ones the file source of every Spark version can infer.
     // Stored columns are read the way a query reads them from a base file, which follows the types
     // the files were written with.
     val (dataSchema, fileFormat) = if (storedKeys.isDefined) {
@@ -2064,7 +2067,7 @@ object HoodieDataFrameWriter {
   /**
    * The prepared rows, the schema of the data columns they carry after the meta columns, and the
    * partition path of each input row, which reads only the columns the keys come from, and, where
-   * the write combines the rows of a key, the order their copies take.
+   * the write keeps one copy of each key by its ordering, the order their copies take.
    */
   private case class PreparedRows(rows: DataFrame, dataSchema: StructType, partitionPaths: DataFrame,
                                   combine: Option[CopyOrder] = None)

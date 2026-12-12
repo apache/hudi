@@ -159,7 +159,7 @@ object HoodieSparkSqlWriter {
   /**
    * Writes the source rows of a MERGE INTO with the clauses of the statement evaluated on them, which the DataFrame
    * write path does. None when that path does not take the write: nothing is started for it then, and the caller
-   * writes the statement another way.
+   * writes the statement another way. With falling back disabled, the write fails with the reason instead.
    */
   def writeMergeIntoClauses(sqlContext: SQLContext,
                             optParams: Map[String, String],

@@ -116,7 +116,7 @@ trait DataFrameWritePath {
 
   /**
    * Why the path cannot evaluate the clauses of a MERGE INTO in the plan of a write to the table, by what the table
-   * alone says, if it cannot. [[unsupportedReason]] gives the same reason for such a write.
+   * alone says, if it cannot. [[unsupportedReason]] declines such a write as well.
    */
   def mergeClausesUnsupportedByTable(spec: DataFrameWriteSpec): Option[String]
 
@@ -162,7 +162,8 @@ object DataFrameWritePath {
   /**
    * Runs `body` with `listener` told of every write the path is enabled for and [[select]] decides
    * meanwhile, on the thread that decides it: the write, and the reason it stays on the RDD write
-   * path when it does. Tests assert the path of a write with it.
+   * path when it does; and of every MERGE INTO whose clauses [[offersMergeClauses]] keeps from the
+   * path, with the reason. Tests assert the path of a write with it.
    */
   def listeningToSelections[T](listener: (DataFrameWriteSpec, Option[String]) => Unit)(body: => T): T = {
     selectionListeners.add(listener)
