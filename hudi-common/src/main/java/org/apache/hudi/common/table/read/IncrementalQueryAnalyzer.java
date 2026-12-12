@@ -253,7 +253,7 @@ public class IncrementalQueryAnalyzer {
    *
    * @return the filtered timeline
    */
-  public static HoodieTimeline filterInstantsAsPerUserConfigs(
+  private static HoodieTimeline filterInstantsAsPerUserConfigs(
       HoodieTableMetaClient metaClient,
       HoodieTimeline timeline,
       boolean skipCompaction,

@@ -19,6 +19,7 @@
 package org.apache.hudi.source.split;
 
 import org.apache.hudi.common.model.HoodieFileGroupId;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
@@ -66,12 +67,16 @@ final class SplitReadLagUtils {
     // filter by completion time before applying user skip configs, so skipClustering and
     // skipInsertOverwrite do not read replace-commit metadata for already-consumed commits
     String endCommit = scanContext.getConf().get(FlinkOptions.READ_END_COMMIT);
+    // MOR changelogs are produced on compaction, so changelog-only reads skip delta commits.
+    boolean skipDeltaCommits = client.getTableType() == HoodieTableType.MERGE_ON_READ
+        && client.getTableConfig().isCDCEnabled() && scanContext.getConf().get(FlinkOptions.READ_CDC_FROM_CHANGELOG);
     HoodieTimeline candidateTimeline = client.getCommitsAndCompactionTimeline()
         .filterCompletedInstants()
         .filter(instant -> {
           String completionTime = instant.getCompletionTime();
           return completionTime != null
               && completionTime.compareTo(offset) > 0
+              && !(skipDeltaCommits && HoodieTimeline.DELTA_COMMIT_ACTION.equals(instant.getAction()))
               && (endCommit == null || compareTimestamps(completionTime, LESSER_THAN_OR_EQUALS, endCommit));
         });
     if (candidateTimeline.empty()) {
@@ -82,19 +87,11 @@ final class SplitReadLagUtils {
         candidateTimeline,
         scanContext.isSkipCompaction(),
         scanContext.isSkipClustering(),
-        scanContext.isSkipInsertOverwrite(),
-        scanContext.getConf().get(FlinkOptions.READ_CDC_FROM_CHANGELOG));
+        scanContext.isSkipInsertOverwrite());
     ZoneId zone = client.getTableConfig().getTimelineTimezone().getZoneId();
-    int count = 0;
-    Instant oldest = null;
-    for (HoodieInstant instant : timeline.getInstants()) {
-      count++;
-      Instant time = completionTime(instant, zone);
-      if (time != null && (oldest == null || time.isBefore(oldest))) {
-        oldest = time;
-      }
-    }
-    return count == 0 ? UndiscoveredCommits.EMPTY : new UndiscoveredCommits(count, oldest);
+    Instant oldest = timeline.getInstantsAsStream().map(instant -> completionTime(instant, zone))
+        .filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
+    return new UndiscoveredCommits(timeline.countInstants(), oldest);
   }
 
   static Map<String, SplitLagInfo> getSplitLagInfo(HoodieTableMetaClient client, Collection<HoodieSourceSplit> splits) {
