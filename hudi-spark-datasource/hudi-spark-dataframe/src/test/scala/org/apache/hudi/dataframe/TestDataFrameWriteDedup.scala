@@ -193,8 +193,15 @@ class TestDataFrameWriteDedup {
   }
 
   /** The session configuration under which the tagging joins the rows with the stored keys by broadcasting them, or not. */
-  private def joins(broadcast: Boolean): Map[String, String] =
-    if (broadcast) Map.empty else Map("spark.sql.autoBroadcastJoinThreshold" -> "-1")
+  /**
+   * Session conf under which the joins of the tagging broadcast the stored keys or are sort-merge joins, as planned
+   * and as adaptive query execution runs them.
+   */
+  private def joins(broadcast: Boolean): Map[String, String] = {
+    val threshold = if (broadcast) "10MB" else "-1"
+    Map("spark.sql.adaptive.enabled" -> "true", "spark.sql.autoBroadcastJoinThreshold" -> threshold,
+      "spark.sql.adaptive.autoBroadcastJoinThreshold" -> threshold)
+  }
 
   def upsertCases(): java.util.stream.Stream[Arguments] = {
     val cases = for {
@@ -361,7 +368,9 @@ class TestDataFrameWriteDedup {
         Seq.empty[Rec], "upsert", upserts, true),
       ("bucket_index", tableOptions("MERGE_ON_READ", "BUCKET", eventTime, partitioned = true), stored, "upsert", upserts, false))
     cases.foreach { case (name, opts, setup, operation, incoming, byKeyAlone) =>
-      val (nodes, rows) = taggedPlanOfWrite(s"write_task_$name", opts, setup, operation, incoming)
+      val (nodes, rows) = withSessionConf(joins(broadcast = true)) {
+        taggedPlanOfWrite(s"write_task_$name", opts, setup, operation, incoming)
+      }
       Assertions.assertEquals(expected(setup, incoming, byKeyAlone, eventTime = opts("hoodie.write.record.merge.mode") == eventTime,
         combines = true), rows, name)
       Assertions.assertEquals(Seq.empty, nodes.map(_.nodeName).filter(node => node == "Window" || node == "FirstRowOfKey"), name)
@@ -413,7 +422,9 @@ class TestDataFrameWriteDedup {
       ("global_simple_unpartitioned", tableOptions("COPY_ON_WRITE", "GLOBAL_SIMPLE", "EVENT_TIME_ORDERING", partitioned = false), true, true),
       ("global_simple_partitioned", tableOptions("COPY_ON_WRITE", "GLOBAL_SIMPLE", "EVENT_TIME_ORDERING", partitioned = true), true, false))
     cases.foreach { case (name, opts, byKeyAlone, inTask) =>
-      val (nodes, rows) = taggedPlanOfWrite(s"broadcast_$name", opts, stored, "upsert", upserts)
+      val (nodes, rows) = withSessionConf(joins(broadcast = true)) {
+        taggedPlanOfWrite(s"broadcast_$name", opts, stored, "upsert", upserts)
+      }
       Assertions.assertEquals(expected(stored, upserts, byKeyAlone, eventTime = opts("hoodie.write.record.merge.mode") == "EVENT_TIME_ORDERING",
         combines = true), rows, name)
       Assertions.assertTrue(nodes.exists(_.nodeName == "BroadcastHashJoin"), s"$name: ${nodes.map(_.nodeName)}")
