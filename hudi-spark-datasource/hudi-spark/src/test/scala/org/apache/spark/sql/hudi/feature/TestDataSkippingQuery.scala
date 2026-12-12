@@ -788,4 +788,44 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
       }
     }
   }
+
+  test("From UTC timestamp prunes files after the last transition of a region time zone") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      withSQLConf(
+        "hoodie.metadata.enable" -> "true",
+        "hoodie.metadata.index.column.stats.enable" -> "true",
+        "hoodie.metadata.index.column.stats.column.list" -> "ts",
+        "hoodie.enable.data.skipping" -> "true",
+        "hoodie.fileIndex.dataSkippingFailureMode" -> "strict",
+        "hoodie.parquet.small.file.limit" -> "0",
+        "spark.sql.session.timeZone" -> "UTC",
+        "spark.sql.adaptive.enabled" -> "false"
+      ) {
+        spark.sql(
+          s"""
+             |create table $tableName (id int, ts timestamp) using hudi
+             |tblproperties (primaryKey = 'id', type = 'cow')
+             |location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        // A file that spans the fall-back must remain a candidate: local time goes backwards.
+        spark.sql(s"insert into $tableName values " +
+          "(1, timestamp'1991-09-14 16:50:00'), (2, timestamp'1991-09-14 17:10:00')")
+        spark.sql(s"insert into $tableName values (3, timestamp'2025-01-01 00:00:00')")
+        spark.sql(s"insert into $tableName values (4, timestamp'2025-03-01 00:00:00')")
+
+        val shifted = "from_utc_timestamp(ts, 'Asia/Shanghai')"
+        val df = spark.sql(s"select id from $tableName where $shifted >= timestamp'2025-03-01 00:00:00'")
+        assertResult(Seq(4))(df.collect().map(_.getInt(0)).toSeq)
+        val scannedFiles = df.queryExecution.executedPlan.collect {
+          case scan: FileSourceScanExec => scan.metrics("numFiles").value
+        }.sum
+        // The historical and March files are kept. The January file can be skipped.
+        assertResult(2)(scannedFiles)
+
+        checkAnswer(s"select id from $tableName where $shifted >= timestamp'1991-09-15 01:45:00' " +
+          s"and $shifted < timestamp'1991-09-15 02:00:00'")(Seq(1))
+      }
+    }
+  }
 }
