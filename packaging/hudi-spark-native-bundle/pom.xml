@@ -261,6 +261,14 @@
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-jar-plugin</artifactId>
+            <configuration>
+              <!-- Shade and license assembly replace this jar during package. -->
+              <forceCreation>true</forceCreation>
+            </configuration>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-shade-plugin</artifactId>
             <version>${maven-shade-plugin.version}</version>
             <executions>
@@ -273,6 +281,46 @@
                       <include>org.apache.hudi:hudi-spark-comet_${scala.binary.version}</include>
                     </includes>
                   </artifactSet>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-resources-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>hudi-distribution-licenses</id>
+                <phase>prepare-package</phase>
+                <goals><goal>copy-resources</goal></goals>
+                <configuration>
+                  <outputDirectory>${project.build.outputDirectory}/META-INF</outputDirectory>
+                  <overwrite>true</overwrite>
+                  <resources>
+                    <resource>
+                      <directory>${project.basedir}/../..</directory>
+                      <includes><include>LICENSE</include><include>NOTICE</include></includes>
+                    </resource>
+                  </resources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>exec-maven-plugin</artifactId>
+            <version>3.1.0</version>
+            <executions>
+              <execution>
+                <id>assemble-native-bundle-licenses</id>
+                <phase>${hudi.spark.native.bundle.jar.phase}</phase>
+                <goals><goal>exec</goal></goals>
+                <configuration>
+                  <executable>${java.home}/bin/java</executable>
+                  <arguments>
+                    <argument>${project.basedir}/src/build/java/BundleNativeLicenses.java</argument>
+                    <argument>${project.build.directory}/${project.build.finalName}.jar</argument>
+                  </arguments>
                 </configuration>
               </execution>
             </executions>

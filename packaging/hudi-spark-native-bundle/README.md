@@ -121,3 +121,5 @@ whose `metricRegistry()` must keep returning the `com.codahale.metrics.MetricReg
 Anything else shaded in next to Comet is therefore unrelocated too, and must not call a Hudi API
 whose signature exposes a relocated type (`Metrics.getRegistry()`, for example): it compiles and fails
 at runtime with `NoSuchMethodError`.
+
+For Linux bundles built with `-Dcomet.hudi.build`, see [native licenses and JAR verification](comet/README.md#native-licenses).
