@@ -133,6 +133,20 @@ public class HoodieStreamerConfig extends HoodieConfig {
       .withDocumentation("Number of records to sample from the first write. To improve the estimation's accuracy, "
           + "for smaller or more compressable record size, set the sample size bigger. For bigger or less compressable record size, set smaller.");
 
+  /**
+   * 64 MB is a small fraction of any executor heap, yet still hundreds of records when rows are a few hundred KB,
+   * and small rows reach the record count first.
+   */
+  public static final ConfigProperty<Long> SAMPLE_WRITES_MAX_BYTES = ConfigProperty
+      .key(STREAMER_CONFIG_PREFIX + "sample.writes.max.bytes")
+      .defaultValue(64L * 1024 * 1024)
+      .markAdvanced()
+      .withDocumentation("Maximum total in-memory size, in bytes, of the records sampled for record size estimation. "
+          + "Sampling stops at whichever comes first: " + SAMPLE_WRITES_SIZE.key() + " records or this many bytes. "
+          + "Protects the single sampling task from running out of memory on tables with large rows. "
+          + "A value <= 0 disables the byte limit. Objects the sampled records share, such as the schema, "
+          + "are counted once.");
+
   public static final ConfigProperty<Boolean> ROW_THROW_EXPLICIT_EXCEPTIONS = ConfigProperty
       .key(STREAMER_CONFIG_PREFIX + "row.throw.explicit.exceptions")
       .defaultValue(false)
