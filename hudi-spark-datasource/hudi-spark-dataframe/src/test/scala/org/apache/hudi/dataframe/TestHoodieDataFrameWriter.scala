@@ -2900,13 +2900,17 @@ class TestHoodieDataFrameWriter {
   }
 
   /** The bucket ids of the latest file groups of each partition of the table. */
-  private def bucketsByPartition(path: String): Map[String, Seq[String]] = {
+  private def bucketsByPartition(path: String): Map[String, Seq[String]] =
+    fileIdsByPartition(path).map { case (partition, fileIds) => partition -> fileIds.map(_.substring(0, 8)) }
+
+  /** The file ids of the latest file groups of each partition of the table. */
+  private def fileIdsByPartition(path: String): Map[String, Seq[String]] = {
     val metaClient = metaClientOf(path)
     val view = HoodieTableFileSystemView.fileListingBasedFileSystemView(new HoodieLocalEngineContext(metaClient.getStorageConf),
       metaClient, metaClient.getCommitsTimeline.filterCompletedInstants())
     try {
       FSUtils.getAllPartitionPaths(new HoodieLocalEngineContext(metaClient.getStorageConf), metaClient, false).asScala
-        .map(partition => partition -> view.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId.substring(0, 8)).toSeq.sorted)
+        .map(partition => partition -> view.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId).toSeq.sorted)
         .filter(_._2.nonEmpty).toMap
     } finally {
       view.close()
@@ -2945,6 +2949,31 @@ class TestHoodieDataFrameWriter {
         }
       }
     }
+  }
+
+  @Test
+  def testBucketsWhoseFileGroupsShareAFileIdAcrossPartitionsOnBothPaths(): Unit = {
+    // Under non-blocking concurrency control the file group of a bucket has the same file id in every partition. A
+    // later upsert without it updates key n1 in both partitions, each in the file group of its own partition.
+    val nonBlocking = Map("hoodie.write.concurrency.mode" -> "NON_BLOCKING_CONCURRENCY_CONTROL",
+      "hoodie.clean.failed.writes.policy" -> "LAZY",
+      "hoodie.write.lock.provider" -> "org.apache.hudi.client.transaction.lock.InProcessLockProvider")
+    val opts = Map("hoodie.index.type" -> "BUCKET", "hoodie.bucket.index.num.buckets" -> "1",
+      DataSourceWriteOptions.TABLE_TYPE.key -> "MERGE_ON_READ", "hoodie.compact.inline" -> "false")
+    val byPath = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_bucket_file_id_of_every_partition_$enabled").toString
+      // The DataFrame write path leaves a write under non-blocking concurrency control to the RDD write path.
+      writeHudi(Seq(("n1", "d1", 1L, "a1"), ("n1", "d2", 1L, "a2"), ("n2", "d1", 1L, "a3")), "insert", path,
+        opts ++ nonBlocking + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "false"))
+      val fileIds = fileIdsByPartition(path)
+      Assertions.assertEquals(fileIds("d1"), fileIds("d2"), s"file ids of the partitions, dataframe path $enabled")
+      writeHudi(Seq(("n1", "d1", 2L, "b1"), ("n1", "d2", 2L, "b2")), "upsert", path,
+        opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+      spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq
+    }
+    Assertions.assertEquals(Seq(("n1", "d1", 2L, "b1"), ("n1", "d2", 2L, "b2"), ("n2", "d1", 1L, "a3")), byPath(1), "the RDD write path")
+    Assertions.assertEquals(byPath(1), byPath.head, "the DataFrame write path")
   }
 
   @Test

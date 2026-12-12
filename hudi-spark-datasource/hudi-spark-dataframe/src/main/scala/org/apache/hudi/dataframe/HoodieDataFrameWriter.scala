@@ -540,7 +540,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     val insertsByPartition = located match {
       case Some(byFileGroup) =>
-        protectedFileGroups.find(fileGroup => byFileGroup.locatedFileIds.contains(fileGroup.getFileId))
+        protectedFileGroups.find(byFileGroup.locatedFileGroups.contains)
           .foreach(fileGroup => throw DataFrameWriteTask.pendingClusteringUpdateError(fileGroup))
         Some(byFileGroup.insertsByPartition)
       case None =>
@@ -625,7 +625,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     val writeTasks = assignWriteTasks(plannedTasks, pinned, partitioner.pinnedReducers, located, routing,
       if (profilerMode == PROFILER_SHUFFLE_STATS) Int.MaxValue else params.get(WRITE_TASKS).map(tasks => math.max(1, tasks.toInt)).getOrElse(Int.MaxValue))
-    log.info(s"Routing ${pinned.length} pinned buckets, ${located.map(_.locatedFileIds.size).getOrElse(0)} file groups "
+    log.info(s"Routing ${pinned.length} pinned buckets, ${located.map(_.locatedFileGroups.size).getOrElse(0)} file groups "
       + s"routed by file group, and $insertReducers insert reducers to ${writeTasks.length} write tasks")
 
     val sparkTable = table.asInstanceOf[HoodieTable[InternalRow, _, _, _]]
@@ -788,6 +788,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val pendingFileIds = pendingClusteringFileGroups.map(_.getFileId).toSeq
       tagged.filter(col(TAGGED_FILE_ID_COL).isin(pendingFileIds: _*))
         .select(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD), col(TAGGED_FILE_ID_COL))
+        .filter((row: Row) => pendingClusteringFileGroups.contains(new HoodieFileGroupId(row.getString(0), row.getString(1))))
         .head(1)
         .foreach(row => throw DataFrameWriteTask.pendingClusteringUpdateError(new HoodieFileGroupId(row.getString(0), row.getString(1))))
     }
@@ -1828,9 +1829,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }.toMap
     val joining = scala.collection.mutable.Map[Int, Seq[ShuffleRead]]()
     val ownTasks = located.toSeq.flatMap { byFileGroup =>
-      byFileGroup.locatedFileIds.toSeq.sorted.flatMap { fileId =>
-        val read = byFileGroup.updateRead(fileId)
-        taskOfPinnedBucket.get(routing.locatedBucket(fileId)) match {
+      byFileGroup.locatedFileGroups.toSeq.sortBy(fileGroup => (fileGroup.getPartitionPath, fileGroup.getFileId)).flatMap { fileGroup =>
+        val read = byFileGroup.updateRead(fileGroup)
+        taskOfPinnedBucket.get(routing.locatedBucket(fileGroup.getPartitionPath, fileGroup.getFileId)) match {
           case Some(task) =>
             joining(task) = joining.getOrElse(task, Seq.empty) :+ read
             None
@@ -1901,8 +1902,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val updates = if (routesLocatedRows) {
       val fsView = table.getHoodieView
       table.getTableMetadata.getAllPartitionPaths.asScala.iterator
-        .flatMap(partition => fsView.getLatestFileSlices(partition).iterator().asScala.map(_.getFileId))
-        .map(routing.locatedBucket)
+        .flatMap(partition => fsView.getLatestFileSlices(partition).iterator().asScala.map(slice => routing.locatedBucket(partition, slice.getFileId)))
         .toSeq
     } else {
       Seq.empty
@@ -1987,6 +1987,17 @@ object HoodieDataFrameWriter {
   val UPDATE_BUCKET_PREFIX = "u:"
   val MERGE_BUCKET_PREFIX = "s:"
   val INSERT_BUCKET_PREFIX = "i:"
+
+  /**
+   * The routing bucket of the rows located in the file group `fileId` of the partition `partitionPath`, which starts
+   * with `prefix`. A file id names a file group only within its partition: under a bucket index the file group of a
+   * bucket can have the same file id in every partition.
+   */
+  private[dataframe] def fileGroupBucket(prefix: String, partitionPath: String, fileId: String): String =
+    prefix + fileId + "/" + partitionPath
+
+  /** The file id of the file group whose rows a bucket of [[fileGroupBucket]] holds. A file id holds no "/". */
+  private[dataframe] def fileIdOfBucket(bucket: String): String = bucket.substring(2, bucket.indexOf('/'))
 
   /** The start of the routing buckets of the new files of a partition, which end in their slot. */
   private def insertBucketPrefix(partitionPath: String): String = INSERT_BUCKET_PREFIX + partitionPath + ":"
@@ -2138,14 +2149,14 @@ object HoodieDataFrameWriter {
     }
 
     /** The bucket of the rows located in a file group. */
-    def locatedBucket(fileId: String): String = {
-      val paddingBucket = paddingPrefix + fileId
-      if (paddingBuckets.contains(paddingBucket)) paddingBucket else UPDATE_BUCKET_PREFIX + fileId
+    def locatedBucket(partitionPath: String, fileId: String): String = {
+      val paddingBucket = fileGroupBucket(paddingPrefix, partitionPath, fileId)
+      if (paddingBuckets.contains(paddingBucket)) paddingBucket else fileGroupBucket(UPDATE_BUCKET_PREFIX, partitionPath, fileId)
     }
 
     def bucket(partitionPath: String, taggedFileId: String, keyHash: Int): String = {
       if (taggedFileId != null) {
-        locatedBucket(taggedFileId)
+        locatedBucket(partitionPath, taggedFileId)
       } else if (bucketIndexed) {
         newFileBucket(partitionPath, keyHash)
       } else {
@@ -2174,17 +2185,18 @@ object HoodieDataFrameWriter {
     private val partitioner = exchange.routing.partitioner
     private val mapTasks = exchange.mapTasks
     val insertsByPartition: Map[String, Long] = exchange.insertsByPartition
-    val locatedFileIds: Set[String] = exchange.locatedFileIds
+    val locatedFileGroups: Set[HoodieFileGroupId] = exchange.locatedFileGroups
 
-    private def reducerOf(fileId: String): Int = partitioner.getPartition(UPDATE_BUCKET_PREFIX + fileId)
+    private def reducerOf(fileGroup: HoodieFileGroupId): Int =
+      partitioner.getPartition(fileGroupBucket(UPDATE_BUCKET_PREFIX, fileGroup.getPartitionPath, fileGroup.getFileId))
 
     private val sharedReducers: Set[Int] =
-      locatedFileIds.groupBy(reducerOf).collect { case (reducer, fileIds) if fileIds.size > 1 => reducer }.toSet
+      locatedFileGroups.groupBy(reducerOf).collect { case (reducer, fileGroups) if fileGroups.size > 1 => reducer }.toSet
 
     /** The slice of the exchange that holds the rows located in a file group. */
-    def updateRead(fileId: String): ShuffleRead = {
-      val reducer = reducerOf(fileId)
-      ShuffleRead(0, reducer, 0, mapTasks, if (sharedReducers.contains(reducer)) Some(Set(fileId)) else None)
+    def updateRead(fileGroup: HoodieFileGroupId): ShuffleRead = {
+      val reducer = reducerOf(fileGroup)
+      ShuffleRead(0, reducer, 0, mapTasks, if (sharedReducers.contains(reducer)) Some(Set(fileGroup)) else None)
     }
 
     /** The inserts, one partition per insert reducer, unless there are none. */

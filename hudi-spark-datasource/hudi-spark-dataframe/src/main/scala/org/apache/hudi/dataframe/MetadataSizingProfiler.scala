@@ -117,7 +117,7 @@ object MetadataSizingProfiler extends Logging {
         // A file group that a pending clustering is rewriting takes no new records.
         sized
           .filterNot { case (partition, fileId, _) => pendingClusteringFileGroups.contains(new HoodieFileGroupId(partition, fileId)) }
-          .map { case (partition, fileId, room) => (partition, paddingBucketPrefix + fileId, room) }
+          .map { case (partition, fileId, room) => (partition, HoodieDataFrameWriter.fileGroupBucket(paddingBucketPrefix, partition, fileId), room) }
           .toSeq
       }
     val candidatesByPartition: Map[String, Seq[(String, Long)]] =

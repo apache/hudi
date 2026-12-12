@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.hudi.execution
 
+import org.apache.hudi.common.model.HoodieFileGroupId
+
 import org.apache.spark.{MapOutputStatistics, MapOutputTrackerMaster, Partition, Partitioner, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
@@ -77,9 +79,9 @@ class BucketRangePartitioner(pinnedBuckets: Array[String],
 /**
  * A slice of a routing shuffle that a write task reads: the map-output range of one reducer of
  * the `shuffle`-th dependency, and, where the reducer also holds the rows of file groups other
- * tasks write, the file ids of the rows the task keeps.
+ * tasks write, the file groups of the rows the task keeps.
  */
-case class ShuffleRead(shuffle: Int, reducerId: Int, startMapIndex: Int, endMapIndex: Int, fileIds: Option[Set[String]] = None)
+case class ShuffleRead(shuffle: Int, reducerId: Int, startMapIndex: Int, endMapIndex: Int, fileGroups: Option[Set[HoodieFileGroupId]] = None)
 
 private class ShuffleReadsPartition(override val index: Int, val reads: Seq[ShuffleRead]) extends Partition
 
@@ -92,6 +94,7 @@ private class ShuffleReadsPartition(override val index: Int, val reads: Seq[Shuf
 class ShuffleReadsRdd(@transient sc: SparkContext,
                       dependencies: Seq[ShuffleDependency[_, InternalRow, InternalRow]],
                       tasks: Array[Seq[ShuffleRead]],
+                      partitionPathOrdinal: Int,
                       fileIdOrdinal: Int)
   extends RDD[InternalRow](sc, dependencies) {
 
@@ -104,8 +107,9 @@ class ShuffleReadsRdd(@transient sc: SparkContext,
         dependencies(read.shuffle).shuffleHandle, read.startMapIndex, read.endMapIndex, read.reducerId, read.reducerId + 1,
         context, context.taskMetrics().createTempShuffleReadMetrics())
       val rows = reader.read().map(_._2)
-      read.fileIds match {
-        case Some(fileIds) => rows.filter(row => !row.isNullAt(fileIdOrdinal) && fileIds.contains(row.getString(fileIdOrdinal)))
+      read.fileGroups match {
+        case Some(fileGroups) => rows.filter(row => !row.isNullAt(fileIdOrdinal)
+          && fileGroups.contains(new HoodieFileGroupId(row.getString(partitionPathOrdinal), row.getString(fileIdOrdinal))))
         case None => rows
       }
     }

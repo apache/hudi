@@ -383,7 +383,7 @@ case class RecordIndexLookupExec(recordKey: Attribute,
     val numKeys = longMetric("numKeys")
     val numDecodedEntries = longMetric("numDecodedEntries")
     val reads = Array.tabulate(shards.numShards)(shard => Seq(ShuffleRead(0, shard, 0, Int.MaxValue)))
-    new ShuffleReadsRdd(sparkContext, Seq(dependency), reads, -1).mapPartitionsWithIndex { (shard, keyRows) =>
+    new ShuffleReadsRdd(sparkContext, Seq(dependency), reads, -1, -1).mapPartitionsWithIndex { (shard, keyRows) =>
       shards.locate(shard, keyRows, numKeys, numDecodedEntries)
     }
   }

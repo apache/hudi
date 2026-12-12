@@ -370,7 +370,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                                bucket: String,
                                recordFactory: RecordFactory,
                                located: Boolean): Iterator[HoodieRecord[InternalRow]] = {
-    val fileId = bucket.substring(2)
+    val fileId = if (located) HoodieDataFrameWriter.fileIdOfBucket(bucket) else null
     new Iterator[HoodieRecord[InternalRow]] {
       override def hasNext: Boolean =
         rows.hasNext && rows.head.getString(bucketOrdinal) == bucket
@@ -406,7 +406,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                           bucket: String,
                           recordFactory: RecordFactory,
                           taskContextSupplier: TaskContextSupplier): Seq[WriteStatus] = {
-    val fileId = bucket.substring(2)
+    val fileId = HoodieDataFrameWriter.fileIdOfBucket(bucket)
     val partitionPath = buffered.head.getString(HoodieRecord.PARTITION_PATH_META_FIELD_ORD)
     rejectUpdateToPendingClustering(partitionPath, fileId)
     val recordItr = bucketRecordIterator(buffered, bucket, recordFactory, located = false)
@@ -430,7 +430,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                            bucket: String,
                            recordFactory: RecordFactory,
                            taskContextSupplier: TaskContextSupplier): Seq[WriteStatus] = {
-    val fileId = bucket.substring(2)
+    val fileId = HoodieDataFrameWriter.fileIdOfBucket(bucket)
     val partitionPath = buffered.head.getString(HoodieRecord.PARTITION_PATH_META_FIELD_ORD)
     rejectUpdateToPendingClustering(partitionPath, fileId)
     val recordItr = bucketRecordIterator(buffered, bucket, recordFactory, located = true)

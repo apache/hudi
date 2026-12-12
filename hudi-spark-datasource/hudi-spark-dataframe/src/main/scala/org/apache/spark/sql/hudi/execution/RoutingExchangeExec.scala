@@ -18,6 +18,7 @@
 package org.apache.spark.sql.hudi.execution
 
 import org.apache.hudi.HoodieSparkUtils
+import org.apache.hudi.common.model.HoodieFileGroupId
 
 import org.apache.spark.ShuffleDependency
 import org.apache.spark.rdd.RDD
@@ -120,7 +121,7 @@ case class RoutingExchangeExec(child: SparkPlan,
   def insertsByPartition: Map[String, Long] = seen.insertsByPartition
 
   /** The file groups the map tasks saw located rows go to. */
-  def locatedFileIds: Set[String] = seen.locatedFileIds
+  def locatedFileGroups: Set[HoodieFileGroupId] = seen.locatedFileGroups
 
   override protected def doExecute(): RDD[InternalRow] =
     throw new UnsupportedOperationException(s"The rows of $nodeName are read by the slices write tasks take of it")
@@ -144,7 +145,8 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
   private val inserts = new java.util.HashMap[String, Array[Long]]()
   // The record keys of the inserts of each partition, where they are counted once each.
   private val insertKeys = new java.util.HashMap[String, InternalRow]()
-  private val located = new java.util.HashSet[String]()
+  // The file ids of the file groups located rows go to, by partition.
+  private val located = new java.util.HashMap[String, java.util.HashSet[String]]()
   private var routed: (Int, InternalRow) = _
   private var published = false
 
@@ -166,7 +168,7 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
             val count = inserts.get(partitionPath)
             if (count == null) inserts.put(partitionPath, Array(1L)) else count(0) += 1
           } else {
-            located.add(fileId)
+            located.computeIfAbsent(partitionPath, _ => new java.util.HashSet[String]()).add(fileId)
           }
         }
         routed = (routing.partitioner.getPartition(bucket), if (copyRows) row.copy() else row)
@@ -177,11 +179,11 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
       seen.foreach { accumulator =>
         val counted = new scala.collection.mutable.HashMap[String, Long]()
         inserts.forEach((partition, count) => counted.put(partition, count(0)))
-        val locatedFileIds = scala.collection.mutable.HashSet[String]()
-        located.forEach(fileId => locatedFileIds.add(fileId))
+        val locatedFileGroups = scala.collection.mutable.HashSet[HoodieFileGroupId]()
+        located.forEach((partition, fileIds) => fileIds.forEach(fileId => locatedFileGroups.add(new HoodieFileGroupId(partition, fileId))))
         val keySketches = new scala.collection.mutable.HashMap[String, Array[Long]]()
         insertKeys.forEach((partition, sketch) => keySketches.put(partition, RoutedRowsSeen.words(sketch)))
-        accumulator.add(RoutedRowsOfMapTask(mapIndex, counted.toMap, locatedFileIds.toSet, keySketches.toMap))
+        accumulator.add(RoutedRowsOfMapTask(mapIndex, counted.toMap, locatedFileGroups.toSet, keySketches.toMap))
       }
     }
     routed != null
@@ -200,7 +202,7 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
 /** What a map task of a routing exchange saw: see [[RoutedRowsSeen]]. */
 private case class RoutedRowsOfMapTask(mapIndex: Int,
                                        inserts: Map[String, Long],
-                                       locatedFileIds: Set[String],
+                                       locatedFileGroups: Set[HoodieFileGroupId],
                                        insertKeys: Map[String, Array[Long]])
 
 /**
@@ -211,7 +213,7 @@ private case class RoutedRowsOfMapTask(mapIndex: Int,
  */
 private class RoutedRowsSeen extends AccumulatorV2[RoutedRowsOfMapTask, RoutedRowsSeen] {
   private val insertsByMapTask = scala.collection.mutable.HashMap[Int, Map[String, Long]]()
-  private val located = scala.collection.mutable.HashSet[String]()
+  private val located = scala.collection.mutable.HashSet[HoodieFileGroupId]()
   private val insertKeys = scala.collection.mutable.HashMap[String, InternalRow]()
 
   override def isZero: Boolean = insertsByMapTask.isEmpty && located.isEmpty && insertKeys.isEmpty
@@ -230,7 +232,7 @@ private class RoutedRowsSeen extends AccumulatorV2[RoutedRowsOfMapTask, RoutedRo
 
   override def add(seen: RoutedRowsOfMapTask): Unit = {
     insertsByMapTask(seen.mapIndex) = seen.inserts
-    located ++= seen.locatedFileIds
+    located ++= seen.locatedFileGroups
     seen.insertKeys.foreach { case (partition, words) => mergeKeys(partition, RoutedRowsSeen.sketchOf(words)) }
   }
 
@@ -252,7 +254,7 @@ private class RoutedRowsSeen extends AccumulatorV2[RoutedRowsOfMapTask, RoutedRo
     .groupBy(_._1).map { case (partition, counts) => (partition, counts.map(_._2).sum) } ++
     insertKeys.map { case (partition, sketch) => (partition, RoutedRowsSeen.SKETCH.query(sketch, 0)) }
 
-  def locatedFileIds: Set[String] = located.toSet
+  def locatedFileGroups: Set[HoodieFileGroupId] = located.toSet
 }
 
 private object RoutedRowsSeen {
@@ -278,7 +280,8 @@ case class RoutedRowsExec(exchanges: Seq[RoutingExchangeExec], @transient tasks:
   override def output: Seq[Attribute] = exchanges.head.output
 
   override protected def doExecute(): RDD[InternalRow] = new ShuffleReadsRdd(
-    sparkContext, exchanges.map(_.dependency), tasks.toArray, exchanges.head.routing.buckets.fileIdOrdinal)
+    sparkContext, exchanges.map(_.dependency), tasks.toArray, exchanges.head.routing.buckets.partitionPathOrdinal,
+    exchanges.head.routing.buckets.fileIdOrdinal)
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[SparkPlan]): RoutedRowsExec =
     copy(exchanges = newChildren.map(_.asInstanceOf[RoutingExchangeExec]))
