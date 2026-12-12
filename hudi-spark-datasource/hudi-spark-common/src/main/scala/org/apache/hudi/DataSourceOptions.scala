@@ -611,6 +611,7 @@ object DataSourceWriteOptions {
     .key("hoodie.datasource.write.dataframe.path.fallback.enable")
     .defaultValue(true)
     .markAdvanced()
+    .sinceVersion("1.3.0")
     .withDocumentation("When the DataFrame write path is enabled and does not support a write, the write runs on "
       + "the RDD write path, and a MERGE INTO whose clauses it cannot evaluate runs them in a record payload. Set "
       + "this to false to fail such a write instead, before it starts, with the reason the DataFrame write path "
