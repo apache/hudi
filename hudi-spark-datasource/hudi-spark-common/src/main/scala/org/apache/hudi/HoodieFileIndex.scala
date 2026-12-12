@@ -22,6 +22,7 @@ import org.apache.hudi.HoodieFileIndex.{collectReferencedColumns, convertFilterF
 import org.apache.hudi.HoodieSparkConfUtils.getConfigValue
 import org.apache.hudi.common.config.{HoodieConfig, HoodieMetadataConfig, TypedProperties}
 import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT}
+import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieLogFile}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.util.{ConfigUtils, StringUtils}
@@ -296,23 +297,33 @@ case class HoodieFileIndex(spark: SparkSession,
       var totalFileSliceSize = 0
       var candidateFileSliceSize = 0
 
+      // The file ids parsed out of the candidate file names. A slice whose base file is named after its file id, and
+      // whose file id is not among these, holds none of the candidates, so it is rejected on that one set lookup,
+      // without collecting its file names. A slice whose base file is named otherwise (a fast-bootstrapped slice, see
+      // getBaseFileInfo, or a file written outside Hudi) always takes the file-name check. Each name contributes the
+      // file id it parses to and the part before its first '_', which baseFileIsNamedAfterFileId compares with.
+      val candidateFileIdsOpt: Option[Set[String]] = candidateFilesNamesOpt.map(_.flatMap(name =>
+        Seq(FSUtils.getFileIdFromFilePath(new StoragePath(name)), FSUtils.getFileId(name))))
+
       val prunedPartitionsAndFilteredFileSlices = prunedPartitionsAndFileSlices.map {
         case (partitionOpt, fileSlices) =>
           // Filter in candidate files based on the col-stats or record level index lookup
-          val candidateFileSlices: Seq[FileSlice] = {
-            fileSlices.filter(fs => {
-              val fileSliceFiles = fs.getLogFiles.map[String](JFunction.toJavaFunction[HoodieLogFile, String](lf => lf.getPath.getName))
-                .collect(Collectors.toSet[String])
-              val baseFileStatusOpt = getBaseFileInfo(Option.apply(fs.getBaseFile.orElse(null)))
-              baseFileStatusOpt.exists(f => fileSliceFiles.add(f.getPath.getName))
-              if (candidateFilesNamesOpt.isDefined) {
-                // if any file in the file slice is part of candidate file names, we need to inclue the file slice.
-                // in other words, if all files in the file slice is not present in candidate file names, we can filter out the file slice.
-                fileSliceFiles.stream().filter(fileSliceFile => candidateFilesNamesOpt.get.contains(fileSliceFile)).findAny().isPresent
-              } else {
-                true
-              }
-            })
+          val candidateFileSlices: Seq[FileSlice] = candidateFilesNamesOpt match {
+            case None => fileSlices
+            case Some(candidateFileNames) =>
+              fileSlices.filter(fs => {
+                if (!candidateFileIdsOpt.get.contains(fs.getFileId) && baseFileIsNamedAfterFileId(fs)) {
+                  false
+                } else {
+                  val fileSliceFiles = fs.getLogFiles.map[String](JFunction.toJavaFunction[HoodieLogFile, String](lf => lf.getPath.getName))
+                    .collect(Collectors.toSet[String])
+                  val baseFileStatusOpt = getBaseFileInfo(Option.apply(fs.getBaseFile.orElse(null)))
+                  baseFileStatusOpt.exists(f => fileSliceFiles.add(f.getPath.getName))
+                  // if any file in the file slice is part of candidate file names, we need to inclue the file slice.
+                  // in other words, if all files in the file slice is not present in candidate file names, we can filter out the file slice.
+                  fileSliceFiles.stream().filter(fileSliceFile => candidateFileNames.contains(fileSliceFile)).findAny().isPresent
+                }
+              })
           }
 
           totalFileSliceSize += fileSlices.size
@@ -421,6 +432,17 @@ case class HoodieFileIndex(spark: SparkSession,
 
   private def getExpressionIndexSupport: ExpressionIndexSupport = {
     indicesSupport.find(indexSupport => indexSupport.isInstanceOf[ExpressionIndexSupport]).get.asInstanceOf[ExpressionIndexSupport]
+  }
+
+  /**
+   * Whether the name the file-name check in [[filterFileSlices]] uses for the slice's base file starts with the
+   * slice's file id, as Hudi names its files. Not the case for a fast-bootstrapped slice, whose base file is reported
+   * under the bootstrap source file's name (see [[getBaseFileInfo]]), nor for a file written outside Hudi. A slice
+   * without a base file has only log files, which are always named after their file id.
+   */
+  private def baseFileIsNamedAfterFileId(fileSlice: FileSlice): Boolean = {
+    getBaseFileInfo(Option.apply(fileSlice.getBaseFile.orElse(null)))
+      .forall(info => FSUtils.getFileId(info.getPath.getName) == fileSlice.getFileId)
   }
 
   /**
