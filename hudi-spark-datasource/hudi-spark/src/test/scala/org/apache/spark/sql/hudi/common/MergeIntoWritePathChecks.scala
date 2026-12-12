@@ -47,18 +47,19 @@ trait MergeIntoWritePathChecks extends HoodieSparkSqlTestBase {
 
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit pos: source.Position): Unit = {
     super.test(testName, testTags: _*) {
-      val testThread = Thread.currentThread()
       val outcomes = new ConcurrentHashMap[String, AtomicInteger]()
-      // Why the write before did not take the clauses of its statement, which is then written again without them.
-      var clausesRefused: Option[String] = None
-      // A statement is written on the thread that runs it, which tells the statements of this test from those of
-      // a suite running next to it.
-      DataFrameWritePath.listeningToSelections { (spec, fallbackReason) =>
-        if ((Thread.currentThread() eq testThread) && isMergeInto(spec)) {
-          val refused = clausesRefused
-          clausesRefused = None
+      // Why the write before on the same thread did not take the clauses of its statement, which is then written
+      // again without them.
+      val clausesRefused = new ConcurrentHashMap[Thread, String]()
+      // The suites of a run are run one after the other, so every statement written meanwhile, on any thread, is
+      // one of this test.
+      val suite = getClass.getSimpleName
+      def statements: Map[String, Int] = outcomes.asScala.map { case (outcome, count) => outcome -> count.get }.toMap
+      try DataFrameWritePath.listeningToSelections { (spec, fallbackReason) =>
+        if (isMergeInto(spec)) {
+          val refused = Option(clausesRefused.remove(Thread.currentThread()))
           if (spec.mergeClauses.isDefined && fallbackReason.isDefined) {
-            clausesRefused = fallbackReason
+            clausesRefused.put(Thread.currentThread(), fallbackReason.get)
           } else {
             val outcome = fallbackReason.getOrElse {
               if (spec.mergeClauses.isDefined) {
@@ -74,11 +75,11 @@ trait MergeIntoWritePathChecks extends HoodieSparkSqlTestBase {
         }
       } {
         testFun
+      } finally {
+        reportFile.foreach(file => report(file, suite, testName, statements))
       }
-      val suite = getClass.getSimpleName
-      reportFile match {
-        case Some(file) => report(file, suite, testName, outcomes.asScala.map { case (outcome, statements) => outcome -> statements.get }.toMap)
-        case None => check(suite, testName, outcomes.keySet.asScala.toSet - ON_DATAFRAME_WRITE_PATH - CLAUSES_IN_PLAN)
+      if (reportFile.isEmpty) {
+        check(suite, testName, statements.keySet - ON_DATAFRAME_WRITE_PATH - CLAUSES_IN_PLAN)
       }
     }
   }
