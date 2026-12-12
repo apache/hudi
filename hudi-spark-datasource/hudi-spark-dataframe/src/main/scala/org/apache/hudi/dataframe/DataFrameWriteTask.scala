@@ -60,6 +60,8 @@ import scala.collection.mutable.ListBuffer
  * @param deletesCarryOrderingValue whether a row that deletes carries the ordering value its row
  *                                  holds, as the delete of a MERGE INTO clause does on a merge-on-read
  *                                  table ordered by event time.
+ * @param partialUpdateSchema the schema of the partial updates of a MERGE INTO, which a located row
+ *                            that updates is rewritten to after its ordering value is taken.
  */
 case class AvroRecordSpec(sourceSchema: String,
                           writerSchema: String,
@@ -67,6 +69,7 @@ case class AvroRecordSpec(sourceSchema: String,
                           orderingFields: java.util.List[String],
                           attachOrderingValue: Boolean,
                           deletesCarryOrderingValue: Boolean,
+                          partialUpdateSchema: Option[String],
                           requiresOrderingValue: Boolean,
                           consistentLogicalTimestamp: Boolean)
 
@@ -94,6 +97,9 @@ case class AvroRecordSpec(sourceSchema: String,
  *
  * <p>With {@code combinesCopies}, the rows of a key come next to each other within a bucket, the
  * copy the write keeps first, and only that copy is written.
+ *
+ * <p>With {@code partialUpdateSchema}, the rows appended to a file group carry the fields of that
+ * schema alone, which the append handle writes as partial updates.
  */
 class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                          table: HoodieTable[InternalRow, _, _, _],
@@ -115,7 +121,8 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                          combineRecords: Boolean,
                          sqlConfOverrides: Map[String, String],
                          bucketIndexed: Boolean = false,
-                         combinesCopies: Boolean = false) extends Serializable {
+                         combinesCopies: Boolean = false,
+                         partialUpdateSchema: Option[StructType] = None) extends Serializable {
 
   import DataFrameWriteTask.RecordFactory
 
@@ -147,7 +154,9 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     val writeSchema = StructType(routedSchema.fields.take(metaFieldCount).map(_.copy(nullable = true)) ++ writerSchema.fields)
     val writeProjection = DataFrameWriteTask.conformingProjection(routedSchema, 0, metaFieldCount + dataFieldCount, writeSchema)
     avroRecords.foreach(_ => HoodieDataFrameWriter.countAvroRecordTask(writeConfig.getBasePath))
-    val recordFactory = avroRecords.map(avroRecordFactory).getOrElse(sparkRecordFactory)
+    val recordFactory = avroRecords.map(avroRecordFactory(_, partial = false)).getOrElse(sparkRecordFactory(writerSchema))
+    val appendRecordFactory = partialUpdateSchema.map(schema =>
+      avroRecords.map(avroRecordFactory(_, partial = true)).getOrElse(sparkRecordFactory(schema))).getOrElse(recordFactory)
     recordReducer = if (combineRecords) Some(createRecordReducer()) else None
 
     val taskContextSupplier = table.getTaskContextSupplier
@@ -163,7 +172,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
           if (!mergeOnRead || head.isNullAt(taggedOrdinal)) {
             mergeBucket(buffered, bucket, recordFactory, taskContextSupplier)
           } else {
-            appendBucket(buffered, bucket, recordFactory, taskContextSupplier)
+            appendBucket(buffered, bucket, appendRecordFactory, taskContextSupplier)
           }
         }
       } else {
@@ -256,9 +265,10 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
         .exists(_.getIndexName.startsWith(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX_PREFIX))
   }
 
-  private def sparkRecordFactory: RecordFactory = {
+  /** Builds engine-native records of `recordSchema`, the writer schema or the partial update schema. */
+  private def sparkRecordFactory(recordSchema: StructType): RecordFactory = {
     val dataProjection = DataFrameWriteTask.conformingProjection(
-      routedSchema, HoodieRecord.HOODIE_META_COLUMNS.size(), dataFieldCount, writerSchema)
+      routedSchema, HoodieRecord.HOODIE_META_COLUMNS.size(), dataFieldCount, recordSchema)
     (row, key, isDelete) => {
       // The projection reuses its output buffer, and the merge machinery buffers incoming
       // records, so each record needs its own copy.
@@ -266,15 +276,16 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
       if (isDelete) {
         // The delete is also the operation of the record, which a copy of the record keeps: a merge handle that
         // copies its incoming records would write the record as an update otherwise.
-        new HoodieSparkRecord(key, dataRow, writerSchema, false, HoodieOperation.DELETE,
+        new HoodieSparkRecord(key, dataRow, recordSchema, false, HoodieOperation.DELETE,
           null.asInstanceOf[Comparable[_]], true)
       } else {
-        new HoodieSparkRecord(key, dataRow, writerSchema, false)
+        new HoodieSparkRecord(key, dataRow, recordSchema, false)
       }
     }
   }
 
-  private def avroRecordFactory(spec: AvroRecordSpec): RecordFactory = {
+  /** Builds Avro records of the writer schema, or with `partial` the updates of the partial update schema. */
+  private def avroRecordFactory(spec: AvroRecordSpec, partial: Boolean): RecordFactory = {
     val metaFieldCount = HoodieRecord.HOODIE_META_COLUMNS.size()
     val sourceStructType = StructType(routedSchema.fields.slice(metaFieldCount, metaFieldCount + dataFieldCount))
     val sourceSchema = HoodieSchema.parse(spec.sourceSchema)
@@ -285,6 +296,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     val toAvro = AvroConversionUtils.createInternalRowToAvroConverter(sourceStructType, sourceSchema, sourceSchema.isNullable)
     val sameSchema = sourceSchema == targetSchema
     val targetAvroSchema = targetSchema.toAvroSchema
+    val partialAvroSchema = spec.partialUpdateSchema.filter(_ => partial).map(HoodieSchema.parse(_).toAvroSchema)
     (row, key, isDeleteOperation) => {
       val record = if (isDeleteOperation && spec.deletesCarryOrderingValue) {
         val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, toAvro(dataProjection(row)),
@@ -298,14 +310,15 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
       } else {
         val converted = toAvro(dataProjection(row))
         val avroRecord = if (sameSchema) converted else HoodieAvroUtils.rewriteRecordDeep(converted, targetAvroSchema)
+        val written = partialAvroSchema.map(HoodieAvroUtils.rewriteRecordDeep(avroRecord, _)).getOrElse(avroRecord)
         // Whether the record deletes is left for the handle to find out from the record and its
         // payload, which may depend on how the handle writes it.
         if (spec.attachOrderingValue) {
           val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, avroRecord,
             key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue)
-          HoodieRecordUtils.createHoodieRecord(avroRecord, orderingValue, key, spec.payloadClass, null)
+          HoodieRecordUtils.createHoodieRecord(written, orderingValue, key, spec.payloadClass, null)
         } else {
-          HoodieRecordUtils.createHoodieRecord(avroRecord, key, spec.payloadClass, null)
+          HoodieRecordUtils.createHoodieRecord(written, key, spec.payloadClass, null)
         }
       }
       record.asInstanceOf[HoodieRecord[_]]

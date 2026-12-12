@@ -65,6 +65,8 @@ object MetadataSizingProfiler extends Logging {
    * @param newFileBucketsOverride the number of new-file buckets of a partition that opens new
    *                               files, in place of sizing them by its inserts.
    * @param pads                   whether inserts may go to small file groups.
+   * @param updatedFileGroups      the file groups of a merge-on-read table that take no inserts for the
+   *                               updates the write appends to them.
    */
   def plan(table: HoodieTable[_, _, _, _],
            writeConfig: HoodieWriteConfig,
@@ -74,7 +76,8 @@ object MetadataSizingProfiler extends Logging {
            pads: Boolean,
            mergeOnRead: Boolean,
            paddingBucketPrefix: String,
-           pendingClusteringFileGroups: Set[HoodieFileGroupId]): InsertRoutingPlan = {
+           pendingClusteringFileGroups: Set[HoodieFileGroupId],
+           updatedFileGroups: Set[HoodieFileGroupId]): InsertRoutingPlan = {
     val smallFileLimit = writeConfig.getParquetSmallFileLimit
     val maxFileSize = writeConfig.getParquetMaxFileSize
     val completedCommits = table.getMetaClient.getActiveTimeline
@@ -83,10 +86,9 @@ object MetadataSizingProfiler extends Logging {
     val paddedPartitions = insertsByPartition.map(_.collect { case (partition, inserts) if inserts > 0 => partition })
       .getOrElse(partitions)
     // (partition, routing bucket, records it has room for) of the small file groups with room for
-    // at least one more record. Partial updates only exist as log blocks, so a write that carries
-    // them never merges inserts into a base file alongside them.
+    // at least one more record.
     val candidates: Seq[(String, String, Long)] =
-      if (!pads || smallFileLimit <= 0 || completedCommits.countInstants() == 0 || writeConfig.shouldWritePartialUpdates) {
+      if (!pads || smallFileLimit <= 0 || completedCommits.countInstants() == 0) {
         Seq.empty
       } else {
         val fsView = table.getHoodieView
@@ -94,7 +96,8 @@ object MetadataSizingProfiler extends Logging {
           // Slice-based sizing, and never pad a slice that has log files: the write-path merge
           // handle reads only the base file, so padding a logged slice would drop its log records.
           // Pending-compaction slices are excluded so the rewrite cannot race the compactor. A
-          // partition offers its smallest slices, as many as the candidates limit allows.
+          // partition offers its smallest slices other than those of `updatedFileGroups`, as many as
+          // the candidates limit allows.
           val candidatesLimit = writeConfig.getSmallFileGroupCandidatesLimit
           val latestCompleted = completedCommits.lastInstant().get().requestedTime()
           paddedPartitions.iterator.flatMap { partition =>
@@ -102,7 +105,8 @@ object MetadataSizingProfiler extends Logging {
               .filter(slice => slice.getLogFiles.count() == 0
                 && slice.getBaseFile.isPresent
                 && slice.getBaseFile.get().getFileSize > 0
-                && slice.getTotalFileSizeAsParquetFormat(writeConfig) < smallFileLimit)
+                && slice.getTotalFileSizeAsParquetFormat(writeConfig) < smallFileLimit
+                && !updatedFileGroups.contains(new HoodieFileGroupId(partition, slice.getFileId)))
               .map(slice => (slice, (maxFileSize - slice.getTotalFileSizeAsParquetFormat(writeConfig)) / avgRecordSize))
               .filter(_._2 > 0)
               .toSeq.sortBy(_._1.getBaseFile.get().getFileSize).take(candidatesLimit)

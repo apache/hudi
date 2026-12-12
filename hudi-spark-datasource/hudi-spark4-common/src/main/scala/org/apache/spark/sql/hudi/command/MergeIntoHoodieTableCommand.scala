@@ -914,44 +914,9 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
       (HoodieWriteConfig.WRITE_SCHEMA_OVERRIDE.key -> fullSchema.toString) +
       (DataSourceWriteOptions.TABLE_TYPE.key -> targetTableType)
 
-    // Only enable writing partial updates to data blocks for upserts to MOR tables,
-    // when ENABLE_MERGE_INTO_PARTIAL_UPDATES is set to true,
-    // and not all fields are updated
-    val writePartialUpdates = if (isPartialUpdateActionForMOR(parameters)) {
-      val updatedFieldSet = getUpdatedFields(updatingActions.map(a => a.assignments))
-      // Only enable partial updates if not all fields are updated
-      if (!areAllFieldsUpdated(updatedFieldSet)) {
-        val orderedUpdatedFieldSeq = getOrderedUpdatedFields(updatedFieldSet)
-        writeParams ++= Seq(
-          WRITE_PARTIAL_UPDATE_SCHEMA.key ->
-            HoodieSchemaUtils.generateProjectionSchema(fullSchema, orderedUpdatedFieldSeq.asJava).toString
-        )
-        true
-      } else {
-        false
-      }
-    } else {
-      false
-    }
-
-    // validate that we can support partial updates
-    if (writePartialUpdates) {
-      if (hoodieCatalogTable.tableConfig.getBootstrapBasePath.isPresent) {
-        throw new HoodieNotSupportedException(
-          "Partial updates are not supported for bootstrap tables. " + userGuideString)
-      }
-
-      if (!hoodieCatalogTable.tableConfig.populateMetaFields()) {
-        throw new HoodieNotSupportedException(
-          "Partial updates are not supported for virtual key tables. " + userGuideString)
-      }
-
-      if (parameters.getOrElse(DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.key(),
-        DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.defaultValue().toString).toBoolean) {
-        throw new HoodieNotSupportedException(
-          "Partial updates are not supported for tables with schema on read evolution. " + userGuideString)
-      }
-    }
+    val partialSchema = partialUpdateSchema(parameters)
+    val writePartialUpdates = partialSchema.isDefined
+    writeParams ++= partialSchema.map(schema => WRITE_PARTIAL_UPDATE_SCHEMA.key -> schema.toString)
 
     val movedRecords = movedRecordClauses(parameters)
     def clauseCondition(condition: Option[Expression]): Option[Expression] =
@@ -1082,6 +1047,38 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
       StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(parameters.asJava)) &&
       Seq(HoodieIndex.IndexType.SIMPLE, HoodieIndex.IndexType.BLOOM).exists(
         _.name == parameters.getOrElse(HoodieIndexConfig.INDEX_TYPE.key, HoodieIndex.IndexType.SIMPLE.name))
+
+  /**
+   * The schema of the fields the update clauses assign, in the order of the target table, which the updates are
+   * written to the data blocks with as partial updates: only for upserts to MOR tables, when
+   * ENABLE_MERGE_INTO_PARTIAL_UPDATES is set to true, and not all fields are updated. Fails the statement on a table
+   * that does not support partial updates.
+   */
+  private def partialUpdateSchema(parameters: Map[String, String]): Option[HoodieSchema] = {
+    val updatedFieldSet = if (isPartialUpdateActionForMOR(parameters)) {
+      Some(getUpdatedFields(updatingActions.map(a => a.assignments)))
+    } else {
+      None
+    }
+    updatedFieldSet.filterNot(areAllFieldsUpdated).map { updatedFields =>
+      if (hoodieCatalogTable.tableConfig.getBootstrapBasePath.isPresent) {
+        throw new HoodieNotSupportedException(
+          "Partial updates are not supported for bootstrap tables. " + userGuideString)
+      }
+
+      if (!hoodieCatalogTable.tableConfig.populateMetaFields()) {
+        throw new HoodieNotSupportedException(
+          "Partial updates are not supported for virtual key tables. " + userGuideString)
+      }
+
+      if (parameters.getOrElse(DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.key(),
+        DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.defaultValue().toString).toBoolean) {
+        throw new HoodieNotSupportedException(
+          "Partial updates are not supported for tables with schema on read evolution. " + userGuideString)
+      }
+      HoodieSchemaUtils.generateProjectionSchema(getTableSchema, getOrderedUpdatedFields(updatedFields).asJava)
+    }
+  }
 
   private def isPartialUpdateActionForMOR(parameters: Map[String, String]) = {
     (evaluatesMatchedClausesOnSourceOnly
@@ -1349,7 +1346,10 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
       })
   }
 
-  protected def clauseWriteParameters: Map[String, String] = buildMergeIntoConfig(hoodieCatalogTable, evaluatesClausesInPayload = false)
+  protected def clauseWriteParameters: Map[String, String] = {
+    val parameters = buildMergeIntoConfig(hoodieCatalogTable, evaluatesClausesInPayload = false)
+    parameters ++ partialUpdateSchema(parameters).map(schema => WRITE_PARTIAL_UPDATE_SCHEMA.key -> schema.toString)
+  }
 
   /**
    * Create the config for hoodie writer.

@@ -986,6 +986,44 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   }
 
   /**
+   * Deletes the matched keys whose `op` is `delete`, updates the others assigning `c1` alone of the data columns and
+   * `ts` with `assignsTs`, and inserts the keys it does not match.
+   */
+  private def partialUpdateDeleteAndInsert(assignsTs: Boolean)(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched and s.op = 'delete' then delete
+       |when matched then update set id = s.id, c1 = s.c1${if (assignsTs) ", ts = s.ts" else ""}
+       |when not matched then insert *
+     """.stripMargin
+
+  // Key 7 goes to the partition of key 1, whose small base file takes no insert while the statement updates it.
+  private val partialUpdateRows = Seq(
+    "(1, 'x1', 'y1', 'z1', 20, 'p1', 'u')", "(2, 'x2', 'y2', 'z2', 5, 'p1', 'delete')", "(7, 'x7', 'y7', 'z7', 20, 'p1', 'i')")
+
+  for (logBlockFormat <- Seq("avro", "parquet"); orderingField <- Seq(true, false)) {
+    test(s"Test MergeInto appends an update that assigns some columns of a merge-on-read table as a partial update in "
+      + s"the plan of the write ($logBlockFormat log blocks and ${if (orderingField) "an" else "no"} ordering field)") {
+      withSQLConf("hoodie.logfile.data.block.format" -> logBlockFormat) {
+        // Under event time ordering the update assigns the ordering field, and the delete of key 2 is behind its stored row.
+        val inserted = Seq(7L, "x7", "y7", "z7", 20L, "p1")
+        val merges = Seq(true) ++ (if (orderingField) Seq.empty else Seq(false))
+        merges.foreach { assignsTs =>
+          val expected = unchangedExcept(Seq(1L, "x1", "b1", "c1", if (assignsTs) 20L else 10L, "p1"), inserted)
+            .filterNot(row => !orderingField && row.head == 2L)
+          Seq(false, true).foreach { dataFrameWritePath =>
+            assertResult(expected, s"DataFrame write path: $dataFrameWritePath, assigns ts: $assignsTs")(mergeWithClausesInPlan("SIMPLE",
+              partitioned = true, dataFrameWritePath, partialUpdateRows, Seq(partialUpdateDeleteAndInsert(assignsTs)), orderingField,
+              tableType = "mor"))
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Deletes the matched keys whose `op` is `delete` and updates the others, setting `ts` from a source column of
    * another name. The delete carries the ordering value of the source column `ts`, not the one the update assigns.
    */
@@ -1078,7 +1116,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     updatesOfDeletedKey(orderingField = true, 20, updateOfEveryColumn, ClausesInPlan).foreach { rows =>
       assertResult(unchangedExcept(Seq(1L, "x1", "y1", "z1", 20L, "p1"), Seq(2L, "x2", "y2", "z2", 20L, "p1")))(rows)
     }
-    updatesOfDeletedKey(orderingField = true, 20, updateOfFirstColumn, ClausesInPayload).foreach { rows =>
+    updatesOfDeletedKey(orderingField = true, 20, updateOfFirstColumn, ClausesInPlan).foreach { rows =>
       assertResult(unchangedExcept(Seq(1L, "x1", "b1", "c1", 20L, "p1"), Seq(2L, "x2", "b2", "c2", 20L, "p1")))(rows)
     }
     // An update behind the deleted row is appended all the same: both write paths give the same rows (see the
@@ -1101,7 +1139,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   // Ignored for a defect of the file group reader: under commit time ordering, merging a partial update with a delete
   // of its key in the log files fails with a NullPointerException in OverwriteWithLatestSparkRecordMerger.partialMerge.
   ignore("Test MergeInto partially updates a key deleted in a log file of a merge-on-read table ordered by commit time") {
-    updatesOfDeletedKey(orderingField = false, 5, updateOfFirstColumn, ClausesInPayload).foreach { rows =>
+    updatesOfDeletedKey(orderingField = false, 5, updateOfFirstColumn, ClausesInPlan).foreach { rows =>
       assertResult(Seq(1L, "x1"))(rows.head.take(2))
     }
   }

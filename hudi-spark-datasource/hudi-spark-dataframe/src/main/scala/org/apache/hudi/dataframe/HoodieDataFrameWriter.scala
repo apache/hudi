@@ -151,7 +151,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // Only the partition paths of the rows are derived, whatever the table is.
       None
     } else {
-      firstUnsupported(checks ++ spec.mergeClauses.toSeq.flatMap(mergeClauseChecks(spec, _, writeConfig)))
+      firstUnsupported(checks ++ spec.mergeClauses.toSeq.flatMap(clauses =>
+        mergeClauseChecks(spec, clausesOfWrite(clauses, writeConfig, tableConfig), writeConfig)))
     }
   }
 
@@ -227,6 +228,44 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (() => mergeOnRead && stored.nonEmpty,
         "MERGE INTO updates that leave columns of a merge-on-read table unassigned"))
   }
+
+  /**
+   * The data fields of the partial update schema the updates of a merge-on-read table are appended with, where the
+   * write appends partial updates.
+   */
+  private def partialUpdateFields(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Option[Seq[String]] =
+    partialUpdateSchemaOf(writeConfig, tableConfig).map(_.getFields.asScala.map(_.name).toSeq)
+
+  /**
+   * The schema the write task builds the records of the updates of a MERGE INTO it appends with, where they are
+   * partial updates. A payload class of a statement builds its records for that schema itself.
+   */
+  private def partialUpdateSchemaOfClauses(spec: DataFrameWriteSpec,
+                                           writeConfig: HoodieWriteConfig,
+                                           tableConfig: HoodieTableConfig): Option[HoodieSchema] =
+    spec.mergeClauses.flatMap(_ => partialUpdateSchemaOf(writeConfig, tableConfig))
+
+  private def partialUpdateSchemaOf(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Option[HoodieSchema] =
+    if (tableConfig.getTableType == HoodieTableType.MERGE_ON_READ && writeConfig.shouldWritePartialUpdates) {
+      Some(org.apache.hudi.common.schema.HoodieSchemaUtils.removeMetadataFields(HoodieSchema.parse(writeConfig.getPartialUpdateSchema)))
+    } else {
+      None
+    }
+
+  /**
+   * The clauses of a MERGE INTO as the write evaluates them. An update appended as a partial update writes the fields
+   * of the partial update schema alone, which hold the ordering fields under event-time ordering, as the statement
+   * assigns them, and gives the columns it leaves out no value.
+   */
+  private def clausesOfWrite(clauses: MergeIntoClauses, writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): MergeIntoClauses =
+    partialUpdateFields(writeConfig, tableConfig) match {
+      case None => clauses
+      case Some(fields) =>
+        val leftOut = clauses.targetOutput.map(attr => if (fields.contains(attr.name)) None else Some(Literal(null, attr.dataType)))
+        clauses.copy(matched = clauses.matched.map(clause => clause.copy(values = clause.values.map(_.zip(leftOut).map {
+          case (value, written) => written.getOrElse(value)
+        }))))
+    }
 
   /** The schema of the rows the write hands to the file writers: the one the clauses of a MERGE INTO give them, or that of the input. */
   private def writtenSchema(spec: DataFrameWriteSpec): StructType = spec.mergeClauses.map(_.outputSchema).getOrElse(spec.inputSchema)
@@ -478,12 +517,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
-    val stored = spec.mergeClauses.toSeq.flatMap(storedColumns(_, writeConfig, tableConfig))
+    val mergeClauses = spec.mergeClauses.map(clausesOfWrite(_, writeConfig, tableConfig))
+    val stored = mergeClauses.toSeq.flatMap(storedColumns(_, writeConfig, tableConfig))
     val (located, locatableFileGroups) = tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table,
       engineContext, instantTime, stored.map(attr => StructField(attr.name, attr.dataType)), prepared.combine)
 
     // The clauses of a MERGE INTO turn the tagged rows of its source into the rows to write.
-    val (tagged, written) = spec.mergeClauses match {
+    val (tagged, written) = mergeClauses match {
       case Some(clauses) =>
         increment(mergeClauseWriteCounts, writeConfig.getBasePath)
         val dataColumns = clauses.targetOutput.filterNot(attr => droppedColumns.contains(attr.name))
@@ -554,7 +594,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // the table are routed by file group either way, so that the tagging runs once and only the
     // file groups the write touches get a write task, and their inserts are the distinct keys.
     val locatesCopies = combinesCopies && routesLocatedRows && !locatableFileGroups.contains(0)
-    val located = if (readsSourceInLastStage(taggedPlan) && !locatesCopies) {
+    // The merge that packs inserts into a small base file takes every record of its file group, and would take the
+    // partial updates of the write for full records: the file groups the write updates take no inserts, and the rows
+    // are routed by file group to find them.
+    val excludesUpdatedFileGroups = mergeOnRead && writeConfig.shouldWritePartialUpdates
+    val located = if (readsSourceInLastStage(taggedPlan) && !locatesCopies && !excludesUpdatedFileGroups) {
       None
     } else {
       Some(routeByFileGroup(spark, taggedPlan, tagged.schema, operation, locatableFileGroups,
@@ -574,9 +618,14 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         rejectUpdatesOfPendingClustering(tagged, protectedFileGroups)
         counted
     }
+    val updatedFileGroups = if (excludesUpdatedFileGroups) {
+      located.map(_.locatedFileGroups).getOrElse(Set.empty[HoodieFileGroupId])
+    } else {
+      Set.empty[HoodieFileGroupId]
+    }
     val insertPlan = MetadataSizingProfiler.plan(table, writeConfig, insertsByPartition,
       table.getTableMetadata.getAllPartitionPaths.asScala, newFileBucketsOverride, pads = !overwrite && !bucketIndexed, mergeOnRead,
-      if (mergeOnRead) MERGE_BUCKET_PREFIX else UPDATE_BUCKET_PREFIX, pendingClusteringFileGroups)
+      if (mergeOnRead) MERGE_BUCKET_PREFIX else UPDATE_BUCKET_PREFIX, pendingClusteringFileGroups, updatedFileGroups)
     // The tagged updates of a small file group that takes inserts join them in one bucket, so
     // one handle writes the file group, when the write task can rely on the order of rows
     // within a bucket.
@@ -669,7 +718,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       combineRecords = combinesInTask(spec, writeConfig, tableConfig),
       sqlConfOverrides = writeTaskConfOverrides(spec, writeConfig),
       bucketIndexed = bucketIndexed,
-      combinesCopies = combinesCopies)
+      combinesCopies = combinesCopies,
+      partialUpdateSchema = partialUpdateSchemaOfClauses(spec, writeConfig, tableConfig).map(HoodieInternalRowUtils.getCachedSchema))
 
     // Each row takes the bucket the plan gives it once its write task has read it. Within a
     // bucket, the inserts that pad the file group come before its tagged updates, so the write
@@ -927,6 +977,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         orderingFields = orderingFields,
         attachOrderingValue = shouldCombine(spec, writeConfig, tableConfig) && !orderingFields.isEmpty,
         deletesCarryOrderingValue = spec.mergeClauses.isDefined && clauseDeleteOrderingFields(writeConfig, tableConfig).nonEmpty,
+        partialUpdateSchema = partialUpdateSchemaOfClauses(spec, writeConfig, tableConfig).map(_.toString),
         requiresOrderingValue = !(tableConfig.getRecordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING
           || classOf[OverwriteWithLatestAvroPayload].getName == payloadClass),
         consistentLogicalTimestamp = spec.parameters.getOrElse(
