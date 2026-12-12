@@ -709,6 +709,39 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  test("Test MergeInto into a table that keeps its clauses from the plan of the write fails without falling back") {
+    withTempDir { tmp =>
+      withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key -> "false") {
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        // A table without a record key
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, ts long) using hudi
+             | tblproperties (type = 'cow')
+             | location '$tablePath'
+       """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10)")
+        def instants: Seq[String] = HoodieTableMetaClient.builder()
+          .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).setBasePath(tablePath).build()
+          .getActiveTimeline.getInstants.asScala.map(_.toString).toSeq
+        val before = instants
+        val failure = intercept[HoodieNotSupportedException](spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 'b1' as name, 11L as ts) s
+             |on t.id = s.id
+             |when matched then update set *
+       """.stripMargin))
+        assert(failure.getMessage.contains("MERGE INTO clauses evaluated in the plan of a write to a table without a record key"),
+          failure.getMessage)
+        assertResult(before)(instants)
+        checkAnswer(s"select id, name, ts from $tableName order by id")(Seq(1, "a1", 10L), Seq(2, "a2", 10L))
+      }
+    }
+  }
+
   test("Test MergeInto keeps the last source row of a key of a table without an ordering field in the plan of the write") {
     // Each key comes twice, and the second branch of the union is the later one of the source.
     val lastRowOfEachKey: (String, String) => String = (tableName, sourceName) =>
