@@ -1,0 +1,2090 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.hudi.dataframe
+
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSparkSqlWriter, HoodieWriterUtils, SparkAdapterSupport}
+import org.apache.hudi.common.config.TypedProperties
+import org.apache.hudi.common.engine.HoodieLocalEngineContext
+import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.model.WriteOperationType
+import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieInsertException}
+import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import org.apache.hudi.keygen.SimpleKeyGenerator
+import org.apache.hudi.storage.StoragePath
+
+import org.apache.avro.generic.GenericRecord
+import org.apache.spark.{ListenerBusTestUtils, ShuffleFilesTestUtils}
+import org.apache.spark.metrics.source.HiveCatalogMetrics
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
+import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.planning.PhysicalOperation
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.hudi.command.MergeIntoKeyGenerator
+import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
+import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Disabled, Test, TestInstance}
+import org.junit.jupiter.api.io.TempDir
+
+import java.nio.file.{Files, Path, Paths}
+
+import scala.collection.JavaConverters._
+
+/**
+ * End-to-end tests of the DataFrame write path through the Spark datasource:
+ * insert then multiple upsert commits, read back with the regular Hudi datasource.
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class TestHoodieDataFrameWriter {
+
+  @TempDir
+  var tempDir: Path = _
+
+  private var spark: SparkSession = _
+
+  private val schema = StructType(Seq(
+    StructField("key", StringType, nullable = false),
+    StructField("partition", StringType, nullable = false),
+    StructField("ts", LongType, nullable = false),
+    StructField("value", StringType, nullable = false)))
+
+  @BeforeAll
+  def setUp(): Unit = {
+    // A stale hudi-spark-common on the classpath (e.g. reinstalled from another branch) cannot
+    // reach this module, and every write below would silently exercise the RDD write path.
+    Assertions.assertTrue(DataFrameWritePath.isAvailable,
+      "hudi-spark-common on the test classpath does not resolve the DataFrame write path; "
+        + "rebuild it from this branch")
+    spark = SparkSession.builder()
+      .master("local[2]")
+      .appName("hoodie-dataframe-write-path-test")
+      .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      .config("spark.sql.shuffle.partitions", "2")
+      .config("spark.ui.enabled", "false")
+      .getOrCreate()
+  }
+
+  @AfterAll
+  def tearDown(): Unit = {
+    if (spark != null) {
+      spark.stop()
+    }
+  }
+
+  private def writeOptions(operation: String,
+                           extraOpts: Map[String, String] = Map.empty): Map[String, String] = Map(
+    "hoodie.table.name" -> "test_dataframe_table",
+    DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
+    DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key",
+    DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition",
+    "hoodie.datasource.write.precombine.field" -> "ts",
+    "hoodie.embed.timeline.server" -> "false",
+    DataSourceWriteOptions.OPERATION.key -> operation) ++ extraOpts
+
+  private def makeDf(rows: Seq[(String, String, Long, String)]) = {
+    spark.createDataFrame(
+      rows.map(r => Row(r._1, r._2, r._3, r._4)).asJava, schema)
+  }
+
+  private def writeHudi(rows: Seq[(String, String, Long, String)],
+                        operation: String,
+                        path: String,
+                        extraOpts: Map[String, String] = Map.empty): Unit = {
+    val options = writeOptions(operation, extraOpts)
+    val expectedWrites = HoodieDataFrameWriter.writeCount(path) +
+      (if (options(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key).toBoolean) 1 else 0)
+    makeDf(rows).write.format("hudi")
+      .options(options)
+      .mode(SaveMode.Append)
+      .save(path)
+    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path),
+      "the write did not take the expected write path")
+  }
+
+  /**
+   * Runs the same writes through the DataFrame write path and the RDD write path, asserts both
+   * tables read back the same rows, and returns them.
+   */
+  private def writeOnBothPaths(name: String,
+                               extraOpts: Map[String, String],
+                               writes: Seq[(String, Seq[(String, String, Long, String)])]): Seq[(String, String, Long, String)] = {
+    val snapshots = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"${name}_$enabled").toString
+      val opts = extraOpts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writes.foreach { case (operation, rows) => writeHudi(rows, operation, path, opts) }
+      spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq
+    }
+    Assertions.assertEquals(snapshots(1), snapshots.head)
+    snapshots.head
+  }
+
+  private def readAsMap(path: String): Map[String, (Long, String, String)] = {
+    spark.read.format("hudi").load(path)
+      .select("key", "ts", "value", "_hoodie_record_key")
+      .collect()
+      .map(r => r.getString(0) -> (r.getLong(1), r.getString(2), r.getString(3)))
+      .toMap
+  }
+
+  private def completedCommits(path: String): Int = {
+    HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+      .getActiveTimeline.getCommitsTimeline.filterCompletedInstants.countInstants()
+  }
+
+  @Test
+  def testInsertAndMultipleUpsertsEndToEnd(): Unit = {
+    val path = tempDir.resolve("test_table").toString
+
+    // Commit 1: insert into two partitions.
+    writeHudi(Seq(
+      ("k1", "p1", 1L, "v1"),
+      ("k2", "p1", 1L, "v2"),
+      ("k3", "p2", 1L, "v3"),
+      ("k4", "p2", 1L, "v4")), "insert", path)
+
+    var result = readAsMap(path)
+    Assertions.assertEquals(4, result.size)
+    Assertions.assertEquals((1L, "v1", "k1"), result("k1"))
+    Assertions.assertEquals((1L, "v3", "k3"), result("k3"))
+    Assertions.assertEquals(1, completedCommits(path))
+
+    // Commit 2: upsert updating existing keys, deduping within the batch by ordering value,
+    // and inserting a new key.
+    writeHudi(Seq(
+      ("k2", "p1", 2L, "v2-updated"),
+      ("k3", "p2", 5L, "v3-stale"),
+      ("k3", "p2", 10L, "v3-updated"),
+      ("k5", "p2", 2L, "v5")), "upsert", path)
+
+    result = readAsMap(path)
+    Assertions.assertEquals(5, result.size)
+    Assertions.assertEquals((1L, "v1", "k1"), result("k1"))
+    Assertions.assertEquals((2L, "v2-updated", "k2"), result("k2"))
+    Assertions.assertEquals((10L, "v3-updated", "k3"), result("k3"))
+    Assertions.assertEquals((1L, "v4", "k4"), result("k4"))
+    Assertions.assertEquals((2L, "v5", "k5"), result("k5"))
+    Assertions.assertEquals(2, completedCommits(path))
+
+    // Commit 3: another upsert on top, updating the previously inserted key.
+    writeHudi(Seq(
+      ("k5", "p2", 3L, "v5-updated"),
+      ("k1", "p1", 4L, "v1-updated")), "upsert", path)
+
+    result = readAsMap(path)
+    Assertions.assertEquals(5, result.size)
+    Assertions.assertEquals((4L, "v1-updated", "k1"), result("k1"))
+    Assertions.assertEquals((3L, "v5-updated", "k5"), result("k5"))
+    Assertions.assertEquals((10L, "v3-updated", "k3"), result("k3"))
+    Assertions.assertEquals(3, completedCommits(path))
+
+    // Commit 4: read-modify-write round trip; the input carries Hudi meta columns which the
+    // writer must drop and regenerate.
+    spark.read.format("hudi").load(path)
+      .filter(functions.col("key") === "k1")
+      .withColumn("ts", functions.lit(100L))
+      .withColumn("value", functions.lit("v1-roundtrip"))
+      .write.format("hudi")
+      .options(writeOptions("upsert"))
+      .mode(SaveMode.Append)
+      .save(path)
+
+    result = readAsMap(path)
+    Assertions.assertEquals(5, result.size)
+    Assertions.assertEquals((100L, "v1-roundtrip", "k1"), result("k1"))
+    Assertions.assertEquals((3L, "v5-updated", "k5"), result("k5"))
+    Assertions.assertEquals(4, completedCommits(path))
+
+    // No duplicate record keys across the table after the merges.
+    val keys = spark.read.format("hudi").load(path).select("_hoodie_record_key").collect().map(_.getString(0))
+    Assertions.assertEquals(keys.length, keys.distinct.length)
+  }
+
+  @Test
+  def testInsertPaddingKeepsDuplicateKeysLikeLegacyPath(): Unit = {
+    val snapshots = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_insert_dups_$enabled").toString
+      val opts = Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(Seq(("d1", "p1", 1L, "x1"), ("d2", "p1", 1L, "x2")), "insert", path, opts)
+      writeHudi(Seq(("d1", "p1", 2L, "y1"), ("d3", "p1", 2L, "y3")), "insert", path, opts)
+      spark.read.format("hudi").load(path).select("key", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getLong(1), r.getString(2))).sorted.toSeq
+    }
+    // Inserts allow duplicate keys by default, so the second d1 lands next to the first one
+    // even when it pads the same small file group.
+    Assertions.assertEquals(
+      Seq(("d1", 1L, "x1"), ("d1", 2L, "y1"), ("d2", 1L, "x2"), ("d3", 2L, "y3")), snapshots.head)
+    Assertions.assertEquals(snapshots(1), snapshots.head)
+  }
+
+  @Test
+  def testInsertsPadExistingSmallFiles(): Unit = {
+    val path = tempDir.resolve("test_table_padding").toString
+
+    writeHudi(Seq(("s1", "p1", 1L, "x1"), ("s2", "p1", 1L, "x2")), "insert", path)
+    writeHudi(Seq(("s3", "p1", 1L, "x3"), ("s4", "p1", 1L, "x4")), "insert", path)
+
+    val snapshot = spark.read.format("hudi").load(path)
+    Assertions.assertEquals(4, snapshot.count())
+    // The second insert pads the small file group from the first commit instead of opening a
+    // new one.
+    val fileIds = snapshot.select("_hoodie_file_name").collect()
+      .map(r => org.apache.hudi.common.fs.FSUtils.getFileId(r.getString(0))).distinct
+    Assertions.assertEquals(1, fileIds.length)
+    Assertions.assertEquals(2, completedCommits(path))
+  }
+
+  @Test
+  def testUpsertWithRecordLevelIndexTagging(): Unit = {
+    val path = tempDir.resolve("test_table_rli").toString
+    val rliOpts = Map(
+      "hoodie.metadata.record.index.enable" -> "true",
+      "hoodie.index.type" -> "RECORD_INDEX")
+
+    writeHudi(Seq(
+      ("r1", "p1", 1L, "w1"),
+      ("r2", "p1", 1L, "w2"),
+      ("r3", "p2", 1L, "w3")), "insert", path, rliOpts)
+
+    // The record index partition exists after the first commit, so the second write tags
+    // through the point-lookup strategy.
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    Assertions.assertTrue(metaClient.getTableConfig.isMetadataPartitionAvailable(
+      org.apache.hudi.metadata.MetadataPartitionType.RECORD_INDEX))
+
+    writeHudi(Seq(
+      ("r2", "p1", 5L, "w2-updated"),
+      ("r4", "p2", 2L, "w4")), "upsert", path, rliOpts)
+
+    val result = readAsMap(path)
+    Assertions.assertEquals(4, result.size)
+    Assertions.assertEquals((1L, "w1", "r1"), result("r1"))
+    Assertions.assertEquals((5L, "w2-updated", "r2"), result("r2"))
+    Assertions.assertEquals((1L, "w3", "r3"), result("r3"))
+    Assertions.assertEquals((2L, "w4", "r4"), result("r4"))
+    Assertions.assertEquals(2, completedCommits(path))
+
+    val keys = spark.read.format("hudi").load(path).select("_hoodie_record_key").collect().map(_.getString(0))
+    Assertions.assertEquals(keys.length, keys.distinct.length)
+  }
+
+  @Test
+  def testShuffleStatsProfilerEndToEnd(): Unit = {
+    val path = tempDir.resolve("test_table_shuffle_stats").toString
+    val extra = Map(
+      HoodieDataFrameWriter.PROFILER -> HoodieDataFrameWriter.PROFILER_SHUFFLE_STATS,
+      HoodieDataFrameWriter.SHUFFLE_INSERT_REDUCERS -> "4")
+
+    writeHudi(Seq(
+      ("h1", "p1", 1L, "y1"),
+      ("h2", "p1", 1L, "y2"),
+      ("h3", "p2", 1L, "y3"),
+      ("h4", "p2", 1L, "y4")), "insert", path, extra)
+    writeHudi(Seq(
+      ("h2", "p1", 3L, "y2-updated"),
+      ("h4", "p2", 3L, "y4-updated"),
+      ("h5", "p2", 2L, "y5")), "upsert", path, extra)
+
+    val result = readAsMap(path)
+    Assertions.assertEquals(5, result.size)
+    Assertions.assertEquals((1L, "y1", "h1"), result("h1"))
+    Assertions.assertEquals((3L, "y2-updated", "h2"), result("h2"))
+    Assertions.assertEquals((1L, "y3", "h3"), result("h3"))
+    Assertions.assertEquals((3L, "y4-updated", "h4"), result("h4"))
+    Assertions.assertEquals((2L, "y5", "h5"), result("h5"))
+    Assertions.assertEquals(2, completedCommits(path))
+
+    // The shuffle bytes land in commit metadata so later writes can calibrate bin sizes.
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    val lastInstant = metaClient.getActiveTimeline.getCommitsTimeline.filterCompletedInstants().lastInstant().get()
+    val commitMetadata = metaClient.getActiveTimeline.readCommitMetadata(lastInstant)
+    Assertions.assertTrue(
+      commitMetadata.getExtraMetadata.containsKey(HoodieDataFrameWriter.SHUFFLE_BYTES_METADATA_KEY))
+    Assertions.assertTrue(
+      commitMetadata.getExtraMetadata.get(HoodieDataFrameWriter.SHUFFLE_BYTES_METADATA_KEY).toLong > 0)
+
+    val keys = spark.read.format("hudi").load(path).select("_hoodie_record_key").collect().map(_.getString(0))
+    Assertions.assertEquals(keys.length, keys.distinct.length)
+  }
+
+  @Test
+  def testComplexKeysWithHiveStylePartitioning(): Unit = {
+    val path = tempDir.resolve("test_table_complex").toString
+    val opts = writeOptions("insert", Map(
+      DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key,partition",
+      "hoodie.datasource.write.hive_style_partitioning" -> "true"))
+    makeDf(Seq(("c1", "p1", 1L, "z1"), ("c2", "p2", 1L, "z2"))).write.format("hudi")
+      .options(opts).mode(SaveMode.Append).save(path)
+    makeDf(Seq(("c1", "p1", 5L, "z1-updated"))).write.format("hudi")
+      .options(opts + (DataSourceWriteOptions.OPERATION.key -> "upsert")).mode(SaveMode.Append).save(path)
+
+    val rows = spark.read.format("hudi").load(path)
+      .select("_hoodie_record_key", "_hoodie_partition_path", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSet
+    Assertions.assertEquals(Set(
+      ("key:c1,partition:p1", "partition=p1", "z1-updated"),
+      ("key:c2,partition:p2", "partition=p2", "z2")), rows)
+  }
+
+  @Test
+  def testTimestampKeyGeneratorPartitioning(): Unit = {
+    val snapshots = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_timestamp_$enabled").toString
+      val opts = writeOptions("insert", Map(
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+        "hoodie.datasource.write.keygenerator.class" -> "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "ts",
+        "hoodie.keygen.timebased.timestamp.type" -> "UNIX_TIMESTAMP",
+        "hoodie.keygen.timebased.output.dateformat" -> "yyyyMMdd",
+        "hoodie.keygen.timebased.timezone" -> "UTC"))
+      makeDf(Seq(("t1", "unused", 0L, "a"), ("t2", "unused", 86400L, "b"))).write.format("hudi")
+        .options(opts).mode(SaveMode.Append).save(path)
+      makeDf(Seq(("t1", "unused", 3600L, "a-updated"))).write.format("hudi")
+        .options(opts + (DataSourceWriteOptions.OPERATION.key -> "upsert")).mode(SaveMode.Append).save(path)
+      spark.read.format("hudi").load(path)
+        .select("key", "_hoodie_partition_path", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSet
+    }
+    Assertions.assertEquals(Set(
+      ("t1", "19700101", "a-updated"),
+      ("t2", "19700102", "b")), snapshots.head)
+    Assertions.assertEquals(snapshots(1), snapshots.head)
+  }
+
+  @Test
+  def testUpsertWithoutPrecombineUsesCommitTimeOrdering(): Unit = {
+    val snapshots = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_no_precombine_$enabled").toString
+      val opts = writeOptions("insert") - "hoodie.datasource.write.precombine.field" +
+        (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      makeDf(Seq(("n1", "p1", 9L, "before"))).write.format("hudi")
+        .options(opts).mode(SaveMode.Append).save(path)
+      makeDf(Seq(("n1", "p1", 5L, "mid"), ("n2", "p1", 5L, "dup-a"), ("n2", "p1", 1L, "dup-b"), ("n1", "p1", 1L, "after")))
+        .write.format("hudi")
+        .options(opts + (DataSourceWriteOptions.OPERATION.key -> "upsert")).mode(SaveMode.Append).save(path)
+      Assertions.assertEquals(2, completedCommits(path))
+      readAsMap(path).map { case (key, (_, value, _)) => key -> value }
+    }
+    // With no ordering field, the row that comes last in the batch wins.
+    Assertions.assertEquals(Map("n1" -> "after", "n2" -> "dup-b"), snapshots.head)
+    Assertions.assertEquals(snapshots(1), snapshots.head)
+  }
+
+  @Test
+  def testSecondWriteBackfillsOptionsFromTableConfig(): Unit = {
+    val path = tempDir.resolve("test_table_backfill").toString
+    writeHudi(Seq(("b1", "p1", 1L, "one"), ("b2", "p2", 1L, "two")), "insert", path)
+
+    // Only the path, the flag, and the operation: everything else comes from the table config.
+    makeDf(Seq(("b1", "p1", 9L, "one-updated"))).write.format("hudi")
+      .option(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key, "true")
+      .option(DataSourceWriteOptions.OPERATION.key, "upsert")
+      .option("hoodie.embed.timeline.server", "false")
+      .mode(SaveMode.Append)
+      .save(path)
+
+    val result = readAsMap(path)
+    Assertions.assertEquals(2, result.size)
+    Assertions.assertEquals((9L, "one-updated", "b1"), result("b1"))
+    Assertions.assertEquals(2, completedCommits(path))
+  }
+
+  @Test
+  def testGlobalSimpleIndexMovesRecordAcrossPartitions(): Unit = {
+    val path = tempDir.resolve("test_table_global_move").toString
+    writeHudi(Seq(("g1", "pA", 1L, "orig"), ("g2", "pA", 1L, "keep")), "insert", path,
+      Map("hoodie.index.type" -> "GLOBAL_SIMPLE"))
+    // Default update-partition-path for the global simple index is true: the key moves to pB.
+    writeHudi(Seq(("g1", "pB", 5L, "moved")), "upsert", path, Map("hoodie.index.type" -> "GLOBAL_SIMPLE"))
+
+    val rows = spark.read.format("hudi").load(path)
+      .select("key", "_hoodie_partition_path", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSet
+    Assertions.assertEquals(Set(("g1", "pB", "moved"), ("g2", "pA", "keep")), rows)
+  }
+
+  @Test
+  def testGlobalSimpleIndexUpdatesOldPartitionWhenMigrationDisabled(): Unit = {
+    val path = tempDir.resolve("test_table_global_stay").toString
+    val extra = Map(
+      "hoodie.index.type" -> "GLOBAL_SIMPLE",
+      "hoodie.simple.index.update.partition.path" -> "false")
+    writeHudi(Seq(("s1", "pA", 1L, "orig")), "insert", path, extra)
+    writeHudi(Seq(("s1", "pB", 5L, "updated")), "upsert", path, extra)
+
+    val rows = spark.read.format("hudi").load(path)
+      .select("key", "_hoodie_partition_path", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSet
+    Assertions.assertEquals(Set(("s1", "pA", "updated")), rows)
+  }
+
+  @Test
+  def testSimpleIndexTaggingReadsOnlyTheRecordKeysOfTheLatestBaseFiles(): Unit = {
+    val cases = Seq(
+      "simple_cow" -> Map("hoodie.index.type" -> "SIMPLE"),
+      "global_simple_mor" -> Map(
+        "hoodie.index.type" -> "GLOBAL_SIMPLE",
+        "hoodie.simple.index.update.partition.path" -> "false",
+        "hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
+        "hoodie.compact.inline" -> "true",
+        "hoodie.compact.inline.max.delta.commits" -> "1"))
+    cases.foreach { case (name, opts) =>
+      val path = tempDir.resolve(s"test_table_tagging_scan_$name").toString
+      writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p1", 1L, "b1"), ("t3", "p2", 1L, "c1"), ("t5", "p3", 1L, "e1")),
+        "insert", path, opts)
+      writeHudi(Seq(("t1", "p1", 2L, "a2"), ("t3", "p2", 2L, "c2")), "upsert", path, opts)
+      val (latest, all) = baseFileNames(path)
+      Assertions.assertTrue(latest.nonEmpty && all.size > latest.size, s"$name: latest base files $latest of $all")
+      // The upsert below has no row in p3: a partition-local index has no key to look up there.
+      val untouched = Files.list(Paths.get(path, "p3")).iterator().asScala.map(_.getFileName.toString).toSet
+      val scanned = if (opts("hoodie.index.type") == "SIMPLE") latest -- untouched else latest
+      Assertions.assertTrue(latest.exists(untouched.contains), s"$name: latest base files $latest, files of p3 $untouched")
+
+      val recorder = new TableFileScanRecorder(path)
+      HiveCatalogMetrics.reset()
+      spark.experimental.extraStrategies = Seq(recorder)
+      try {
+        writeHudi(Seq(("t2", "p1", 3L, "b3"), ("t4", "p2", 3L, "d3")), "upsert", path, opts)
+      } finally {
+        spark.experimental.extraStrategies = Nil
+      }
+      Assertions.assertEquals((0L, Set((Set("_hoodie_record_key"), scanned))),
+        (HiveCatalogMetrics.METRIC_FILES_DISCOVERED.getCount, recorder.scans.asScala.toSet),
+        s"$name: files listed by Spark, and the data columns and files of the scans of the table's base files")
+      Assertions.assertEquals(Map("t1" -> (2L, "a2", "t1"), "t2" -> (3L, "b3", "t2"), "t3" -> (2L, "c2", "t3"),
+        "t4" -> (3L, "d3", "t4"), "t5" -> (1L, "e1", "t5")), readAsMap(path), name)
+    }
+  }
+
+  @Test
+  def testSimpleIndexesTagWhatTheOtherWritePathTags(): Unit = {
+    val nonPartitioned = Map(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
+    // k3 comes with another partition in the second upsert.
+    val writes = Seq(
+      "insert" -> Seq(("k1", "pA", 1L, "v1"), ("k2", "pA", 1L, "v1"), ("k3", "pA", 1L, "v1"), ("k4", "pB", 1L, "v1")),
+      "upsert" -> Seq(("k1", "pA", 2L, "v2"), ("k4", "pB", 2L, "v2"), ("k5", "pB", 2L, "v2")),
+      "upsert" -> Seq(("k1", "pA", 3L, "v3"), ("k3", "pB", 3L, "v3"), ("k6", "pA", 3L, "v3")),
+      "upsert" -> Seq(("k1", "pA", 4L, "v4"), ("k2", "pA", 4L, "v4"), ("k5", "pB", 4L, "v4")))
+    for (indexType <- Seq("SIMPLE", "GLOBAL_SIMPLE"); tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ"); partitioned <- Seq(true, false)) {
+      val name = s"test_table_simple_parity_${indexType}_${tableType}_$partitioned"
+      val compaction = if (tableType == "MERGE_ON_READ") {
+        Map("hoodie.compact.inline" -> "true", "hoodie.compact.inline.max.delta.commits" -> "2")
+      } else {
+        Map.empty[String, String]
+      }
+      val opts = Map("hoodie.index.type" -> indexType, "hoodie.datasource.write.table.type" -> tableType) ++ compaction ++
+        (if (partitioned) Map.empty else nonPartitioned)
+      // Only a partition-local index on a partitioned table keeps a key once per partition.
+      val expected = writes.flatMap(_._2).groupBy(r => if (partitioned && indexType == "SIMPLE") (r._1, r._2) else (r._1, ""))
+        .values.map(_.maxBy(_._3)).toSeq.sorted
+      Assertions.assertEquals(expected, writeOnBothPaths(name, opts, writes), name)
+    }
+  }
+
+  @Test
+  def testDeleteMarkerColumnDeletesRows(): Unit = {
+    val path = tempDir.resolve("test_table_delete_marker").toString
+    val deleteSchema = StructType(schema.fields :+ StructField("_hoodie_is_deleted", org.apache.spark.sql.types.BooleanType, nullable = false))
+    def df(rows: Seq[(String, String, Long, String, Boolean)]) = spark.createDataFrame(
+      rows.map(r => Row(r._1, r._2, r._3, r._4, r._5)).asJava, deleteSchema)
+
+    df(Seq(("d1", "p1", 1L, "one", false), ("d2", "p1", 1L, "two", false)))
+      .write.format("hudi").options(writeOptions("insert")).mode(SaveMode.Append).save(path)
+    // d1 flagged for delete, d9 is a no-op delete of a missing key, d3 is a live insert.
+    df(Seq(("d1", "p1", 2L, "gone", true), ("d9", "p1", 2L, "ghost", true), ("d3", "p1", 2L, "three", false)))
+      .write.format("hudi").options(writeOptions("upsert")).mode(SaveMode.Append).save(path)
+
+    val keys = spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSet
+    Assertions.assertEquals(Set("d2", "d3"), keys)
+    Assertions.assertEquals(2, completedCommits(path))
+  }
+
+  @Test
+  def testDeleteBehindTheStoredRowLeavesItsRecordIndexEntry(): Unit = {
+    val deleteSchema = StructType(schema.fields :+ StructField("_hoodie_is_deleted", org.apache.spark.sql.types.BooleanType, nullable = false))
+    def df(rows: Seq[(String, String, Long, String, Boolean)]) = spark.createDataFrame(
+      rows.map(r => Row(r._1, r._2, r._3, r._4, r._5)).asJava, deleteSchema)
+    val indexOpts = Seq(
+      Map("hoodie.index.type" -> "RECORD_LEVEL_INDEX",
+        "hoodie.metadata.global.record.level.index.enable" -> "false",
+        "hoodie.metadata.record.level.index.enable" -> "true"),
+      Map("hoodie.index.type" -> "RECORD_INDEX",
+        "hoodie.metadata.record.index.enable" -> "true"))
+    for (opts <- indexOpts; enabled <- Seq("true", "false")) {
+      val path = tempDir.resolve(s"test_table_delete_behind_${opts("hoodie.index.type")}_$enabled").toString
+      val options = opts ++ Map(
+        "hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
+        "hoodie.compact.inline" -> "false",
+        "hoodie.embed.timeline.server" -> "true",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      df(Seq(("e1", "p1", 5L, "one", false), ("e2", "p1", 5L, "two", false), ("e3", "p1", 5L, "three", false)))
+        .write.format("hudi").options(writeOptions("insert", options)).mode(SaveMode.Append).save(path)
+      // The delete of e1 is behind the stored row, the one of e2 is ahead of it.
+      df(Seq(("e1", "p1", 1L, "behind", true), ("e2", "p1", 9L, "ahead", true)))
+        .write.format("hudi").options(writeOptions("upsert", options)).mode(SaveMode.Append).save(path)
+
+      val keys = spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSet
+      Assertions.assertEquals(Set("e1", "e3"), keys, s"rows with $options")
+      def indexed: Long = spark.read.format("hudi").load(path + "/.hoodie/metadata")
+        .where("recordIndexMetadata is not null").count()
+      Assertions.assertEquals(2L, indexed, s"record index entries with $options")
+
+      // A key that was deleted is written again, and gets its index entry back.
+      df(Seq(("e2", "p1", 20L, "again", false)))
+        .write.format("hudi").options(writeOptions("upsert", options)).mode(SaveMode.Append).save(path)
+      Assertions.assertEquals(Set("e1", "e2", "e3"),
+        spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSet, s"rows with $options")
+      Assertions.assertEquals(3L, indexed, s"record index entries with $options")
+    }
+  }
+
+  @Test
+  def testInsertsIntoNewFilesGetSecondaryIndexEntries(): Unit = {
+    val entries = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_secondary_index_$enabled").toString
+      val options = Map(
+        "hoodie.metadata.record.index.enable" -> "true",
+        "hoodie.metadata.index.secondary.column" -> "value",
+        "hoodie.parquet.small.file.limit" -> "0",
+        "hoodie.embed.timeline.server" -> "true",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(Seq(("s1", "p1", 1L, "a1"), ("s2", "p1", 1L, "a2")), "insert", path, options)
+      // The index exists by now, so the entries of these rows come with the write.
+      writeHudi(Seq(("s3", "p1", 2L, "a3")), "insert", path, options)
+      writeHudi(Seq(("s4", "p2", 3L, "a4")), "upsert", path, options)
+
+      spark.read.format("hudi").load(path + "/.hoodie/metadata")
+        .where("SecondaryIndexMetadata is not null").select("key").collect().map(_.getString(0)).toSet
+    }
+    Assertions.assertEquals(entries(1), entries.head)
+    Assertions.assertTrue(Set("a3$s3", "a4$s4").subsetOf(entries.head), s"secondary index entries: ${entries.head}")
+  }
+
+  @Test
+  def testInsertedBaseFilesHaveTheParquetSchemaOfTheOtherWritePath(): Unit = {
+    val fileInfos = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_parquet_schema_$enabled").toString
+      writeHudi(Seq(("q1", "p1", 1L, "a1"), ("q2", "p1", 1L, "a2")), "insert", path,
+        Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+      val baseFile = java.nio.file.Files.walk(java.nio.file.Paths.get(path, "p1")).iterator().asScala
+        .map(_.toString).filter(_.endsWith(".parquet")).toSeq.head
+      org.apache.hudi.parquet.io.ParquetBinaryCopyChecker.collectFileInfo(spark.sparkContext.hadoopConfiguration, baseFile)
+    }
+    // Same bloom filter type, and every field as optional or required in one file as in the other.
+    Assertions.assertTrue(org.apache.hudi.parquet.io.ParquetBinaryCopyChecker.verifyFiles(fileInfos.asJava),
+      s"parquet schemas differ: ${fileInfos.map(_.getSchema)}")
+  }
+
+  @Test
+  def testDroppedPartitionColumnsStayOutOfTheDataFiles(): Unit = {
+    val tables = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_drop_partition_columns_$enabled").toString
+      val opts = Map(DataSourceWriteOptions.DROP_PARTITION_COLUMNS.key -> "true",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(Seq(("d1", "p1", 1L, "a1"), ("d2", "p2", 1L, "a2")), "insert", path, opts)
+      writeHudi(Seq(("d1", "p1", 2L, "b1"), ("d3", "p1", 2L, "a3")), "upsert", path, opts)
+      val rows = spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq
+      val fileColumns = java.nio.file.Files.walk(java.nio.file.Paths.get(path)).iterator().asScala
+        .map(_.toString).filter(file => file.endsWith(".parquet") && !file.contains("/.hoodie/"))
+        .map(file => spark.read.parquet(file).columns.toSeq).toSet
+      (rows, fileColumns)
+    }
+    Assertions.assertEquals(tables(1), tables.head)
+    Assertions.assertEquals(Seq(("d1", "p1", 2L, "b1"), ("d2", "p2", 1L, "a2"), ("d3", "p1", 2L, "a3")), tables.head._1)
+    Assertions.assertTrue(tables.head._2.nonEmpty && tables.head._2.forall(!_.contains("partition")),
+      s"data file columns: ${tables.head._2}")
+  }
+
+  @Test
+  def testChangeDataOfACdcTableIsTheOneOfTheOtherWritePath(): Unit = {
+    for (tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ"); loggingMode <- Seq("OP_KEY_ONLY", "DATA_BEFORE_AFTER")) {
+      val changes = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_cdc_${tableType}_${loggingMode}_$enabled").toString
+        val opts = Map(
+          "hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.table.cdc.enabled" -> "true",
+          "hoodie.table.cdc.supplemental.logging.mode" -> loggingMode,
+          "hoodie.compact.inline" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        writeHudi(Seq(("c1", "p1", 1L, "a1"), ("c2", "p1", 1L, "a2"), ("c3", "p2", 1L, "a3")), "insert", path, opts)
+        writeHudi(Seq(("c1", "p1", 2L, "b1"), ("c4", "p1", 2L, "a4")), "upsert", path, opts)
+        writeHudi(Seq(("c2", "p1", 3L, "x")), "delete", path, opts)
+        spark.read.format("hudi")
+          .option("hoodie.datasource.query.type", "incremental")
+          .option("hoodie.datasource.query.incremental.format", "cdc")
+          .option("hoodie.datasource.read.begin.instanttime", "0")
+          .load(path).select("op", "before", "after").collect()
+          .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSeq
+      }
+      def normalized(rows: Seq[(String, String, String)]): Seq[(String, String, String)] = {
+        // The images carry the commit time and file name of the write that made them.
+        def image(json: String): String = if (json == null) "" else {
+          json.replaceAll("\"_hoodie_(commit_time|commit_seqno|file_name)\":\"[^\"]*\",?", "")
+        }
+        rows.map(r => (r._1, image(r._2), image(r._3))).sorted
+      }
+      Assertions.assertEquals(normalized(changes(1)), normalized(changes.head), s"$tableType, $loggingMode")
+      Assertions.assertEquals(Seq("d", "i", "i", "i", "i", "u"), changes.head.map(_._1).sorted, s"$tableType, $loggingMode")
+    }
+  }
+
+  @Test
+  def testCustomDeleteMarkerDeletesWithASparkRecordMerger(): Unit = {
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"test_table_custom_delete_marker_$tableType", Map(
+        "hoodie.datasource.write.table.type" -> tableType,
+        "hoodie.compact.inline" -> "false",
+        "hoodie.write.record.merge.custom.implementation.classes" -> "org.apache.hudi.DefaultSparkRecordMerger",
+        "hoodie.logfile.data.block.format" -> "parquet",
+        "hoodie.payload.delete.field" -> "value",
+        "hoodie.payload.delete.marker" -> "gone"),
+        Seq(
+          "insert" -> Seq(("m1", "p1", 1L, "a1"), ("m2", "p1", 1L, "a2")),
+          // m1 is deleted, m9 has no record to delete, and m3 is new.
+          "upsert" -> Seq(("m1", "p1", 2L, "gone"), ("m9", "p2", 2L, "gone"), ("m3", "p1", 2L, "a3"))))
+      Assertions.assertEquals(Seq(("m2", "p1", 1L, "a2"), ("m3", "p1", 2L, "a3")), rows, tableType)
+    }
+  }
+
+  @Test
+  def testDeleteRowOfAPayloadWithItsOwnMarkerIsNotInserted(): Unit = {
+    val dmsSchema = StructType(schema.fields :+ StructField("Op", StringType, nullable = false))
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val keys = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_dms_first_write_${tableType}_$enabled").toString
+        val options = writeOptions("upsert", Map(
+          "hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.AWSDmsAvroPayload",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+        val expectedWrites = HoodieDataFrameWriter.writeCount(path) + (if (enabled.toBoolean) 1 else 0)
+        // The latest row of w2 deletes it, and the table has no record of w2 to delete.
+        spark.createDataFrame(Seq(
+          Row("w1", "p1", 1L, "a1", "I"), Row("w2", "p1", 1L, "a2", "I"), Row("w2", "p1", 2L, "a2", "D")).asJava, dmsSchema)
+          .write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+        Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path), "the write did not take the expected write path")
+        spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSeq
+      }
+      Assertions.assertEquals(keys(1), keys.head, tableType)
+      Assertions.assertEquals(Seq("w1"), keys.head, tableType)
+    }
+  }
+
+  @Test
+  def testUpsertIntoABootstrappedTableWritesWhatTheOtherWritePathDoes(): Unit = {
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val snapshots = Seq("true", "false").map { enabled =>
+        val source = tempDir.resolve(s"test_bootstrap_source_${tableType}_$enabled").toString
+        val path = tempDir.resolve(s"test_table_bootstrap_${tableType}_$enabled").toString
+        makeDf(Seq(("t1", "p1", 1L, "a1"), ("t2", "p1", 1L, "a2"), ("t3", "p2", 1L, "a3")))
+          .write.partitionBy("partition").parquet(source)
+        val opts = Map(
+          "hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.compact.inline" -> "false",
+          "hoodie.datasource.write.hive_style_partitioning" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+        spark.emptyDataFrame.write.format("hudi")
+          .options(writeOptions("bootstrap", opts + ("hoodie.bootstrap.base.path" -> source)))
+          .mode(SaveMode.Overwrite).save(path)
+        // t1 is updated in its bootstrapped file group, and t4 is new.
+        writeHudi(Seq(("t1", "p1", 2L, "b1"), ("t4", "p2", 2L, "a4")), "upsert", path, opts)
+        spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+          .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq
+      }
+      Assertions.assertEquals(snapshots(1), snapshots.head, tableType)
+      Assertions.assertEquals(
+        Seq(("t1", "p1", 2L, "b1"), ("t2", "p1", 1L, "a2"), ("t3", "p2", 1L, "a3"), ("t4", "p2", 2L, "a4")), snapshots.head, tableType)
+    }
+  }
+
+  @Test
+  def testEachInsertBucketGetsAFile(): Unit = {
+    val path = tempDir.resolve("test_table_insert_buckets").toString
+    val rows = (1 to 40).map(i => (s"b$i", "p1", 1L, s"v$i"))
+    // One write task takes every bucket, and each bucket still gets a file of its own.
+    writeHudi(rows, "insert", path, Map(
+      "hoodie.datasource.write.dataframe.insert.buckets" -> "4",
+      "hoodie.datasource.write.dataframe.write.tasks" -> "1"))
+    val baseFiles = java.nio.file.Files.list(java.nio.file.Paths.get(path, "p1")).iterator().asScala
+      .map(_.getFileName.toString).filter(_.endsWith(".parquet")).toSeq
+    Assertions.assertEquals(4, baseFiles.size, s"base files: $baseFiles")
+    Assertions.assertEquals(40L, spark.read.format("hudi").load(path).count())
+  }
+
+  /**
+   * The write task (stage and partition) that wrote each file group in the last commit, from the
+   * write token in the file name.
+   */
+  private def writeTaskByFileGroup(path: String): Map[String, String] = {
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    val timeline = metaClient.getActiveTimeline
+    timeline.readCommitMetadata(timeline.getCommitsTimeline.filterCompletedInstants().lastInstant().get())
+      .getWriteStats.asScala.map { stat =>
+        val writeToken = FSUtils.getWriteTokenFromBaseFile(new StoragePath(stat.getPath).getName)
+        stat.getFileId -> writeToken.split("-").take(2).mkString("-")
+      }.toMap
+  }
+
+  @Test
+  def testEachUpdatedFileGroupGetsAWriteTaskOfItsOwn(): Unit = {
+    // More file groups than the local session's default parallelism and than the update
+    // reducers the shuffle-stats profiler hashed buckets onto, so hashing could not keep them apart.
+    val rows = (1 to 1000).map(i => (s"g$i", "p1", 1L, s"v$i"))
+    Seq(HoodieDataFrameWriter.PROFILER_METADATA, HoodieDataFrameWriter.PROFILER_SHUFFLE_STATS).foreach { profiler =>
+      val path = tempDir.resolve(s"test_table_task_per_file_group_$profiler").toString
+      val opts = Map(HoodieDataFrameWriter.PROFILER -> profiler)
+      writeHudi(rows, "insert", path, opts + (HoodieDataFrameWriter.INSERT_BUCKETS_PER_PARTITION -> "60"))
+      val keyByFileGroup = spark.read.format("hudi").load(path).select("_hoodie_file_name", "key").collect()
+        .map(r => FSUtils.getFileId(r.getString(0)) -> r.getString(1)).toMap
+      Assertions.assertEquals(60, keyByFileGroup.size, profiler)
+
+      // One update per file group.
+      writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 2L, "updated")), "upsert", path, opts)
+      val taskByFileGroup = writeTaskByFileGroup(path)
+      Assertions.assertEquals(keyByFileGroup.keySet, taskByFileGroup.keySet, profiler)
+      Assertions.assertEquals(taskByFileGroup.size, taskByFileGroup.values.toSet.size,
+        s"$profiler: file groups per write task: ${taskByFileGroup.groupBy(_._2).values.map(_.size).toSeq.sorted}")
+
+      if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
+        // File groups whose updates share a reducer of the routing by file group still get a
+        // write task each.
+        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 3L, "shared")), "upsert", path,
+          opts + (HoodieDataFrameWriter.FILE_GROUP_REDUCERS -> "1"))
+        val sharedTaskByFileGroup = writeTaskByFileGroup(path)
+        Assertions.assertEquals(keyByFileGroup.keySet, sharedTaskByFileGroup.keySet)
+        Assertions.assertEquals(sharedTaskByFileGroup.size, sharedTaskByFileGroup.values.toSet.size,
+          s"file groups per write task: ${sharedTaskByFileGroup.groupBy(_._2).values.map(_.size).toSeq.sorted}")
+        Assertions.assertEquals(Set("shared"), spark.read.format("hudi").load(path)
+          .filter(functions.col("key").isin(keyByFileGroup.values.toSeq: _*)).select("value").collect().map(_.getString(0)).toSet)
+
+        // Capped, the file groups are dealt evenly across the write tasks.
+        writeHudi(keyByFileGroup.values.toSeq.map(key => (key, "p1", 4L, "capped")), "upsert", path,
+          opts + (HoodieDataFrameWriter.WRITE_TASKS -> "4"))
+        val fileGroupsPerTask = writeTaskByFileGroup(path).groupBy(_._2).values.map(_.size)
+        Assertions.assertEquals(Seq(15, 15, 15, 15), fileGroupsPerTask.toSeq, s"file groups per write task: $fileGroupsPerTask")
+      }
+      Assertions.assertEquals(1000L, spark.read.format("hudi").load(path).count(), profiler)
+    }
+  }
+
+  @Test
+  def testFileGroupReducersFollowTheLocatableFileGroups(): Unit = {
+    val path = tempDir.resolve("test_table_file_group_reducers").toString
+    val opts = Map("hoodie.index.type" -> "SIMPLE")
+    val rows = (1 to 40).map(i => (s"k$i", "p1", 1L, s"v$i"))
+    writeHudi(rows, "insert", path, opts + (HoodieDataFrameWriter.INSERT_BUCKETS_PER_PARTITION -> "4"))
+    Assertions.assertEquals(4L, spark.read.format("hudi").load(path).select("_hoodie_file_name").distinct().count())
+
+    val before = ShuffleFilesTestUtils.reducersByShuffle().keySet
+    writeHudi(rows.map(row => (row._1, row._2, 2L, "updated")), "upsert", path, opts)
+    val reducers = ShuffleFilesTestUtils.reducersByShuffle().filter(shuffle => !before.contains(shuffle._1)).values.toSet
+    // The routing by file group has the most: eight for each of the four latest base files the
+    // tagging joins against, and one for the inserts of each of its (at most two) map tasks.
+    Assertions.assertTrue(reducers.nonEmpty && reducers.max > 32 && reducers.max <= 34,
+      s"reducers of the shuffles of the upsert: $reducers")
+    Assertions.assertEquals(Set("updated"), spark.read.format("hudi").load(path).select("value").collect().map(_.getString(0)).toSet)
+  }
+
+  @Test
+  def testFileGroupReducers(): Unit = {
+    // Eight per locatable file group, within the cost bound.
+    Assertions.assertEquals(1, HoodieDataFrameWriter.fileGroupReducers(Some(0), 4))
+    Assertions.assertEquals(480, HoodieDataFrameWriter.fileGroupReducers(Some(60), 4))
+    Assertions.assertEquals(1 << 15, HoodieDataFrameWriter.fileGroupReducers(Some(1 << 20), 4))
+    Assertions.assertEquals(1 << 13, HoodieDataFrameWriter.fileGroupReducers(Some(1 << 20), 1 << 12))
+    // Unbounded file groups: 2^25 map task x reducer cells, between 2^12 and 2^15 reducers.
+    Assertions.assertEquals(1 << 15, HoodieDataFrameWriter.fileGroupReducers(None, 1))
+    Assertions.assertEquals(1 << 15, HoodieDataFrameWriter.fileGroupReducers(None, 1 << 10))
+    Assertions.assertEquals(1 << 13, HoodieDataFrameWriter.fileGroupReducers(None, 1 << 12))
+    Assertions.assertEquals(1 << 12, HoodieDataFrameWriter.fileGroupReducers(None, 1 << 20))
+  }
+
+  private val partitionedRecordIndex = Map(
+    "hoodie.index.type" -> "RECORD_LEVEL_INDEX",
+    "hoodie.metadata.global.record.level.index.enable" -> "false",
+    "hoodie.metadata.record.level.index.enable" -> "true",
+    "hoodie.compact.inline" -> "false")
+
+  /**
+   * An upsert that writes keys stored in p1 into both p1 and p2: a only in p1 with the p2 row newer,
+   * c only in p1 with the p2 row older, and b stored in both partitions.
+   */
+  private val keysInTwoPartitionsOfOneUpsert = Seq(
+    "insert" -> Seq(("a", "p1", 1L, "a1"), ("b", "p1", 1L, "b1"), ("b", "p2", 1L, "b2"), ("c", "p1", 1L, "c1")),
+    "upsert" -> Seq(("a", "p1", 2L, "a1u"), ("a", "p2", 3L, "a2u"), ("b", "p1", 2L, "b1u"), ("b", "p2", 2L, "b2u"),
+      ("c", "p1", 3L, "c1u"), ("c", "p2", 2L, "c2u")))
+
+  @Test
+  def testPartitionedRecordIndexKeepsAKeyOfEachPartitionApart(): Unit = {
+    // The index maps a pair of partition path and record key to a location, so each row of the
+    // upsert updates or inserts the record of its own partition.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val path = tempDir.resolve(s"test_table_key_in_two_partitions_$tableType").toString
+      val opts = partitionedRecordIndex + ("hoodie.datasource.write.table.type" -> tableType)
+      keysInTwoPartitionsOfOneUpsert.foreach { case (operation, rows) => writeHudi(rows, operation, path, opts) }
+      val rows = spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq
+      Assertions.assertEquals(keysInTwoPartitionsOfOneUpsert(1)._2.sorted, rows, tableType)
+    }
+  }
+
+  @Disabled("The record path joins the locations the partitioned record index finds back on the record key alone, "
+    + "so a row of a key the batch also has in another partition is merged into that partition's record")
+  @Test
+  def testPartitionedRecordIndexKeepsAKeyOfEachPartitionApartOnBothPaths(): Unit = {
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      Assertions.assertEquals(keysInTwoPartitionsOfOneUpsert(1)._2.sorted,
+        writeOnBothPaths(s"test_table_key_in_two_partitions_both_$tableType",
+          partitionedRecordIndex + ("hoodie.datasource.write.table.type" -> tableType), keysInTwoPartitionsOfOneUpsert), tableType)
+    }
+  }
+
+  @Test
+  def testTaggedRowsAreReadOnceForTheirRouting(): Unit = {
+    // The upfront combine ends the tagging in an exchange, whose reading stage runs once: in the
+    // map stage that routes the tagged rows, and not again to count the inserts the plan sizes.
+    val path = tempDir.resolve("test_table_tagged_rows_read_once").toString
+    val initial = (0 until 40).map(i => (f"k$i%02d", s"p${i % 4}", 1L, "a"))
+    writeHudi(initial, "insert", path)
+    val upserts = (0 until 40 by 4).map(i => (f"k$i%02d", s"p${i % 4}", 2L, "b")) ++
+      (40 until 50).map(i => (f"k$i%02d", s"p${i % 5}", 2L, "c"))
+    val stagesReadingShuffle = new java.util.concurrent.ConcurrentHashMap[Int, Integer]()
+    val listener = new SparkListener {
+      override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit =
+        stageCompleted.stageInfo.rddInfos.filter(_.name == "ShuffledRowRDD")
+          .foreach(rdd => stagesReadingShuffle.merge(rdd.id, 1, (a: Integer, b: Integer) => Integer.valueOf(a + b)))
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      writeHudi(upserts, "upsert", path)
+      ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    Assertions.assertFalse(stagesReadingShuffle.isEmpty, "no stage of the upsert read an exchange")
+    Assertions.assertTrue(stagesReadingShuffle.values.asScala.forall(_ == 1),
+      s"stages that read each exchange: $stagesReadingShuffle")
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
+  }
+
+  @Test
+  def testRowsStayInThePlanOfTheWriteFromTheirTaggingToTheWriteTasks(): Unit = {
+    // A plan that is executed and wrapped into a frame again shows as an RDD of a SQL execution
+    // in the stages that run it. The insert routes the rows of its source once, by the plan; the
+    // upsert routes its tagged rows by file group first and its inserts once more.
+    val path = tempDir.resolve("test_table_rows_stay_in_plan").toString
+    val initial = (0 until 40).map(i => (f"k$i%02d", s"p${i % 4}", 1L, "a"))
+    val upserts = (0 until 40 by 4).map(i => (f"k$i%02d", s"p${i % 4}", 2L, "b")) ++
+      (40 until 50).map(i => (f"k$i%02d", s"p${i % 5}", 2L, "c"))
+    val rddsOfStages = new java.util.concurrent.ConcurrentLinkedQueue[Seq[(String, Option[String])]]()
+    val listener = new SparkListener {
+      override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit =
+        rddsOfStages.add(stageCompleted.stageInfo.rddInfos.map(rdd => (rdd.name, rdd.scope.map(_.name))).toSeq)
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      writeHudi(initial, "insert", path)
+      writeHudi(upserts, "upsert", path)
+      ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    val stages = rddsOfStages.asScala.toSeq
+    Assertions.assertEquals(Seq.empty, stages.filter(_.exists(_._1 == "SQLExecutionRDD")),
+      "stages that run a plan executed apart from the plan of the write")
+    // The write tasks read the routed rows, each with its bucket, sorted, off the nodes of the plan.
+    val writeStages = stages.filter(stage => Seq("RoutedRows", "RoutingBucket", "Sort").forall(node => stage.exists(_._2.contains(node))))
+    Assertions.assertEquals(2, writeStages.size, s"stages of the writes: $stages")
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
+  }
+
+  @Test
+  def testUpsertFromAThreadWithoutAnActiveSession(): Unit = {
+    // The nodes the write puts over the plan of its rows take the session of the rows, which a
+    // caller of the writer need not have made the active one of its thread.
+    val path = tempDir.resolve("test_table_no_active_session").toString
+    val initial = Seq(("k1", "p1", 1L, "a"), ("k2", "p1", 1L, "a"))
+    val upserts = Seq(("k2", "p1", 2L, "b"), ("k3", "p2", 2L, "b"))
+    writeHudi(initial, "insert", path)
+    val frame = makeDf(upserts)
+    val active = SparkSession.getActiveSession
+    SparkSession.clearActiveSession()
+    try {
+      HoodieSparkSqlWriter.write(spark.sqlContext, SaveMode.Append, writeOptions("upsert") + ("path" -> path), frame)
+    } finally {
+      SparkSession.setActiveSession(active.orNull)
+    }
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Assertions.assertEquals(expected, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted)
+  }
+
+  @Test
+  def testRoutingPlansOnlyThePartitionsTheWriteTouches(): Unit = {
+    val partitionedIndex = Map(
+      "hoodie.index.type" -> "RECORD_LEVEL_INDEX",
+      "hoodie.metadata.global.record.level.index.enable" -> "false",
+      "hoodie.metadata.record.level.index.enable" -> "true")
+    val globalIndex = Map(
+      "hoodie.index.type" -> "RECORD_INDEX",
+      "hoodie.metadata.record.index.enable" -> "true")
+    val cases = Seq(
+      ("partitioned_index", HoodieDataFrameWriter.PROFILER_METADATA, partitionedIndex),
+      ("global_index", HoodieDataFrameWriter.PROFILER_METADATA, globalIndex),
+      ("shuffle_stats", HoodieDataFrameWriter.PROFILER_SHUFFLE_STATS, partitionedIndex))
+    val partitions = (0 until 24).map(i => f"p$i%02d")
+    val initial = partitions.flatMap(p => Seq((s"$p-a", p, 1L, "v1"), (s"$p-b", p, 1L, "v1")))
+    // Updates in three partitions, an insert that pads the small file group of one of them, and
+    // inserts into a partition the table does not have yet.
+    val upserts = Seq(
+      ("p03-a", "p03", 2L, "v2"), ("p11-b", "p11", 2L, "v2"), ("p17-a", "p17", 2L, "v2"),
+      ("p11-c", "p11", 2L, "v2"), ("pnew-a", "pnew", 2L, "v2"), ("pnew-b", "pnew", 2L, "v2"))
+    cases.foreach { case (name, profiler, indexOpts) =>
+      val path = tempDir.resolve(s"test_table_touched_partitions_$name").toString
+      val opts = indexOpts + (HoodieDataFrameWriter.PROFILER -> profiler)
+      writeHudi(initial, "insert", path, opts)
+      val filesBefore = latestFileByFileGroup(path)
+      Assertions.assertEquals(partitions.toSet, filesBefore.values.map(_._1).toSet, name)
+      writeHudi(upserts, "upsert", path, opts)
+
+      if (profiler == HoodieDataFrameWriter.PROFILER_METADATA) {
+        val writeTaskByFile = writeTaskByFileGroup(path)
+        // With streaming metadata writes a second stage reads the persisted write statuses, and a
+        // file is written by whichever of the two stages computes its partition first. Both run
+        // over the routed partitions, so each has the same number of tasks.
+        val writeStages = writeTaskByFile.values.map(_.split("-")(1).toInt).toSet
+        Assertions.assertEquals(writeTaskByFile.size, writeTaskByFile.values.map(_.split("-")(0)).toSet.size,
+          s"$name: two file groups were written by one task")
+        writeStages.foreach { stage =>
+          val writeTasks = spark.sparkContext.statusTracker.getStageInfo(stage).get.numTasks
+          // A write task of its own for each file group the write touches (p03, p17, and p11 whose
+          // update joins the insert that pads it), and one insert reducer for the one new-file
+          // bucket of pnew.
+          Assertions.assertEquals(4, writeTasks, s"$name: $writeTasks write tasks")
+        }
+      }
+
+      val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+      val actual = spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).toSeq.sorted
+      Assertions.assertEquals(expected, actual, name)
+
+      // The insert into p11 pads its small file group and the new partition gets one file group;
+      // only the touched file groups get a new file.
+      val filesAfter = latestFileByFileGroup(path)
+      val newFileGroups = filesAfter.keySet -- filesBefore.keySet
+      Assertions.assertEquals(Set("pnew"), newFileGroups.map(filesAfter(_)._1), name)
+      Assertions.assertEquals(1, newFileGroups.size, name)
+      val rewritten = filesBefore.keys.filter(fileId => filesAfter(fileId) != filesBefore(fileId)).map(filesBefore(_)._1).toSet
+      Assertions.assertEquals(Set("p03", "p11", "p17"), rewritten, name)
+    }
+  }
+
+  @Test
+  def testInsertsBeyondOneFileGetNewFileBucketsByTheirSize(): Unit = {
+    // 100 records of the estimated size fill a base file, and the base file of the first commit
+    // is already past that size, so no small file group takes the inserts.
+    val sizing = Map(
+      "hoodie.parquet.max.file.size" -> "10000",
+      "hoodie.copyonwrite.record.size.estimate" -> "100",
+      DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+      "hoodie.compact.inline" -> "false")
+    val initial = (0 until 20).map(i => (f"n$i%03d", "p0", 1L, "v1"))
+    val upserts = (0 until 10).map(i => (f"n$i%03d", "p0", 2L, "v2")) ++ (0 until 450).map(i => (f"m$i%03d", "p0", 2L, "v2"))
+    val expected = (initial ++ upserts).groupBy(_._1).values.map(_.maxBy(_._3)).toSeq.sorted
+    Seq("COPY_ON_WRITE" -> Map.empty[String, String],
+      "MERGE_ON_READ" -> Map("hoodie.merge.small.file.group.candidates.limit" -> "0")).foreach { case (tableType, padding) =>
+      val name = s"test_table_insert_sizing_$tableType"
+      val opts = sizing ++ padding + ("hoodie.datasource.write.table.type" -> tableType)
+      Assertions.assertEquals(expected, writeOnBothPaths(name, opts, Seq("insert" -> initial, "upsert" -> upserts)), tableType)
+
+      // The 450 inserts take ceil(450 * 100 / 10000) = 5 new-file buckets, each with a write task of its own.
+      val path = tempDir.resolve(s"${name}_true").toString
+      val newFileTasks = newFileWriteTasks(path)
+      Assertions.assertEquals(450L, newFileTasks.values.sum, tableType)
+      Assertions.assertEquals(5, newFileTasks.size, s"$tableType: inserts per write task $newFileTasks")
+
+      // The count of inserts comes from the shuffle output of the tagging, not from reading the input again.
+      val evaluated = spark.sparkContext.longAccumulator
+      val counted = functions.udf((value: String) => { evaluated.add(1); value }).asNondeterministic()
+      val more = (0 until 450).map(i => (f"q$i%03d", "p0", 3L, "v3"))
+      makeDf(more).withColumn("value", counted(functions.col("value"))).write.format("hudi")
+        .options(writeOptions("upsert", opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true")))
+        .mode(SaveMode.Append).save(path)
+      Assertions.assertEquals(450L, evaluated.sum, s"$tableType: input rows evaluated")
+      Assertions.assertEquals(5, newFileWriteTasks(path).size, tableType)
+      Assertions.assertEquals(expected.size + 450L, spark.read.format("hudi").load(path).count(), tableType)
+    }
+  }
+
+  @Test
+  def testPlainInsertsGetNewFileBucketsByTheirSize(): Unit = {
+    // 100 records of the estimated size fill a base file. A plain insert reads its input in the
+    // last stage before the routing, so its inserts are counted by a pass of their own.
+    val sizing = Map(
+      "hoodie.parquet.max.file.size" -> "10000",
+      "hoodie.copyonwrite.record.size.estimate" -> "100")
+    val nonPartitioned = Map(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
+    // (name, key generator, rows, new-file buckets: ceil(450 / 100) = 5, and 3 * ceil(250 / 100) = 9)
+    val cases = Seq(
+      ("non_partitioned", nonPartitioned, (0 until 450).map(i => (f"n$i%03d", "p0", 1L, "v1")), 5),
+      ("partitioned", Map.empty[String, String],
+        Seq("p0", "p1", "p2").flatMap(p => (0 until 250).map(i => (f"$p-$i%03d", p, 1L, "v1"))), 9))
+    val written = cases.map { case (name, keyGen, rows, _) =>
+      val tableName = s"test_table_plain_insert_sizing_$name"
+      Assertions.assertEquals(rows.sorted, writeOnBothPaths(tableName, sizing ++ keyGen, Seq("insert" -> rows)), name)
+      val newFileTasks = newFileWriteTasks(tempDir.resolve(s"${tableName}_true").toString)
+      Assertions.assertEquals(rows.size.toLong, newFileTasks.values.sum, name)
+      val baseFiles = Seq("true", "false").map(enabled => latestFileByFileGroup(tempDir.resolve(s"${tableName}_$enabled").toString).size)
+      (name, newFileTasks, baseFiles)
+    }
+    // Each new-file bucket gets a write task of its own.
+    Assertions.assertEquals(cases.map(c => c._1 -> c._4), written.map(w => w._1 -> w._2.size),
+      s"inserts per write task ${written.map(w => w._1 -> w._2)}")
+    // A base file per bucket at least, and the handles of both paths roll files over on size.
+    cases.zip(written).foreach { case ((name, _, _, buckets), (_, _, baseFiles)) =>
+      Assertions.assertTrue(baseFiles.head >= buckets && baseFiles.head <= 2 * baseFiles(1),
+        s"$name: base files on the DataFrame and the record path $baseFiles")
+    }
+  }
+
+  /** The number of records each write task (by its partition) of the last commit wrote into new file groups. */
+  private def newFileWriteTasks(path: String): Map[String, Long] = {
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    val timeline = metaClient.getActiveTimeline
+    timeline.readCommitMetadata(timeline.getCommitsTimeline.filterCompletedInstants().lastInstant().get())
+      .getWriteStats.asScala
+      .filter(_.getPrevCommit == org.apache.hudi.common.model.HoodieWriteStat.NULL_COMMIT)
+      .groupBy(stat => FSUtils.getWriteTokenFromBaseFile(new StoragePath(stat.getPath).getName).split("-")(0))
+      .map { case (task, stats) => task -> stats.map(_.getNumInserts).sum }
+  }
+
+  /** The partition and latest base file name of each file group of the table. */
+  private def latestFileByFileGroup(path: String): Map[String, (String, String)] = {
+    spark.read.format("hudi").load(path).select("_hoodie_partition_path", "_hoodie_file_name").distinct().collect()
+      .map(r => FSUtils.getFileId(r.getString(1)) -> (r.getString(0), r.getString(1))).toMap
+  }
+
+  @Test
+  def testInsertMergedByKeyAppliesDeleteMarkers(): Unit = {
+    val deleteSchema = StructType(schema.fields :+ StructField("_hoodie_is_deleted", org.apache.spark.sql.types.BooleanType, nullable = false))
+    def df(rows: Seq[(String, String, Long, String, Boolean)]) = spark.createDataFrame(
+      rows.map(r => Row(r._1, r._2, r._3, r._4, r._5)).asJava, deleteSchema)
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_insert_delete_marker_$enabled").toString
+      val options = writeOptions("insert", Map(
+        "hoodie.merge.allow.duplicate.on.inserts" -> "false",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+      df(Seq(("g1", "p1", 1L, "one", false), ("g2", "p1", 1L, "two", false)))
+        .write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+      // The insert pads the small file of p1, where g1 is; in p2 the marker row has nothing to remove.
+      df(Seq(("g1", "p1", 2L, "gone", true), ("g3", "p1", 2L, "three", false), ("g9", "p2", 2L, "ghost", true)))
+        .write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+      val keys = spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSet
+      Assertions.assertEquals(Set("g2", "g3"), keys, s"path enabled = $enabled")
+    }
+  }
+
+  @Test
+  def testUpdateOfAFileGroupUnderPendingClusteringFailsTheWrite(): Unit = {
+    val failures = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_pending_clustering_$enabled").toString
+      val options = Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(Seq(("h1", "p1", 1L, "a1"), ("h2", "p1", 1L, "a2")), "upsert", path, options)
+      val metaClient = HoodieTableMetaClient.builder()
+        .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+        .setBasePath(path)
+        .build()
+      val client = org.apache.hudi.DataSourceUtils.createHoodieClient(
+        new org.apache.spark.api.java.JavaSparkContext(spark.sparkContext),
+        new org.apache.hudi.common.table.TableSchemaResolver(metaClient).getTableSchema(false).toString,
+        path, "test_dataframe_table", Map(
+          "hoodie.embed.timeline.server" -> "false",
+          DataSourceWriteOptions.TABLE_TYPE.key -> "COPY_ON_WRITE").asJava)
+      try {
+        Assertions.assertTrue(client.scheduleClustering(org.apache.hudi.common.util.Option.empty()).isPresent,
+          "no clustering was scheduled")
+      } finally {
+        client.close()
+      }
+      val failure = Assertions.assertThrows(classOf[Exception], () =>
+        makeDf(Seq(("h1", "p1", 2L, "a2"))).write.format("hudi")
+          .options(writeOptions("upsert", options)).mode(SaveMode.Append).save(path))
+      // The write itself fails, with the clustering conflict as the cause of the upsert failure.
+      val chain = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toSeq
+      Assertions.assertTrue(chain.exists(t => t.isInstanceOf[org.apache.hudi.exception.HoodieUpsertException]
+        && t.getCause.isInstanceOf[org.apache.hudi.exception.HoodieClusteringUpdateException]),
+        s"path enabled = $enabled, unexpected failure: ${chain.map(_.getClass.getSimpleName)}")
+      val deleteFailure = Assertions.assertThrows(classOf[Exception], () =>
+        makeDf(Seq(("h2", "p1", 2L, "a2"))).write.format("hudi")
+          .options(writeOptions("delete", options)).mode(SaveMode.Append).save(path))
+
+      // A strategy that leaves the overlap to conflict resolution lets the update through, and the plan stays pending.
+      writeHudi(Seq(("h1", "p1", 2L, "a2")), "upsert", path, options + (
+        "hoodie.clustering.updates.strategy" -> "org.apache.hudi.client.clustering.update.strategy.SparkAllowUpdateStrategy"))
+      Assertions.assertEquals(1, HoodieTableMetaClient.reload(metaClient).getActiveTimeline.filterPendingClusteringTimeline().countInstants(),
+        s"path enabled = $enabled")
+      Seq(failure, deleteFailure).map(f => (f.getClass, f.getMessage.replaceAll("\\d{17}", "<instant>")))
+    }
+    // The upsert and the delete fail as the write client's own upsert and delete do.
+    Assertions.assertEquals(failures(1), failures.head)
+  }
+
+  @Test
+  def testRecordIndexConfigFallsBackToGlobalTaggingWhenNotReady(): Unit = {
+    val path = tempDir.resolve("test_table_rli_not_ready").toString
+    writeHudi(Seq(("f1", "pA", 1L, "orig")), "insert", path)
+    // The record index is configured but its metadata partition was never built; tagging keeps
+    // global semantics (default update-partition-path for the record index is false).
+    writeHudi(Seq(("f1", "pB", 5L, "updated")), "upsert", path, Map("hoodie.index.type" -> "RECORD_INDEX"))
+
+    val rows = spark.read.format("hudi").load(path)
+      .select("key", "_hoodie_partition_path", "value").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSet
+    Assertions.assertEquals(Set(("f1", "pA", "updated")), rows)
+  }
+
+  @Test
+  def testMergeOnReadInsertAndUpserts(): Unit = {
+    val path = tempDir.resolve("test_table_mor").toString
+    val mor = Map("hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
+      "hoodie.logfile.data.block.format" -> "parquet")
+
+    writeHudi(Seq(("m1", "p1", 1L, "one"), ("m2", "p1", 1L, "two"), ("m3", "p2", 1L, "three")),
+      "insert", path, mor)
+    writeHudi(Seq(("m2", "p1", 5L, "two-updated"), ("m4", "p2", 2L, "four")), "upsert", path, mor)
+    writeHudi(Seq(("m2", "p1", 9L, "two-final")), "upsert", path, mor)
+
+    val result = readAsMap(path)
+    Assertions.assertEquals(4, result.size)
+    Assertions.assertEquals((1L, "one", "m1"), result("m1"))
+    Assertions.assertEquals((9L, "two-final", "m2"), result("m2"))
+    Assertions.assertEquals((1L, "three", "m3"), result("m3"))
+    Assertions.assertEquals((2L, "four", "m4"), result("m4"))
+
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    Assertions.assertEquals("MERGE_ON_READ", metaClient.getTableConfig.getTableType.name())
+    Assertions.assertEquals(3,
+      metaClient.getActiveTimeline.getDeltaCommitTimeline.filterCompletedInstants().countInstants())
+
+    val keys = spark.read.format("hudi").load(path).select("_hoodie_record_key").collect().map(_.getString(0))
+    Assertions.assertEquals(keys.length, keys.distinct.length)
+  }
+
+  @Test
+  def testMergeOnReadInsertsPadSmallBaseFiles(): Unit = {
+    val path = tempDir.resolve("test_table_mor_padding").toString
+    val mor = Map("hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
+      "hoodie.logfile.data.block.format" -> "parquet")
+
+    writeHudi(Seq(("mp1", "p1", 1L, "a"), ("mp2", "p1", 1L, "b")), "insert", path, mor)
+    writeHudi(Seq(("mp3", "p1", 1L, "c"), ("mp4", "p1", 1L, "d")), "insert", path, mor)
+
+    val snapshot = spark.read.format("hudi").load(path)
+    Assertions.assertEquals(4, snapshot.count())
+    val fileIds = snapshot.select("_hoodie_file_name").collect()
+      .map(r => org.apache.hudi.common.fs.FSUtils.getFileId(r.getString(0))).distinct
+    Assertions.assertEquals(1, fileIds.length)
+  }
+
+  @Test
+  def testMergeOnReadWithAvroLogBlocks(): Unit = {
+    val rows = writeOnBothPaths("test_table_mor_avro_logs",
+      Map("hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
+        "hoodie.logfile.data.block.format" -> "avro",
+        "hoodie.compact.inline" -> "false"),
+      Seq(
+        "insert" -> Seq(("m1", "p1", 1L, "a1"), ("m2", "p1", 1L, "a2"), ("m3", "p2", 1L, "a3")),
+        "upsert" -> Seq(("m1", "p1", 2L, "b1"), ("m4", "p2", 2L, "b4")),
+        "upsert" -> Seq(("m1", "p1", 1L, "stale"), ("m3", "p2", 3L, "c3"))))
+    Assertions.assertEquals(
+      Seq(("m1", "p1", 2L, "b1"), ("m2", "p1", 1L, "a2"), ("m3", "p2", 3L, "c3"), ("m4", "p2", 2L, "b4")), rows)
+  }
+
+  @Test
+  def testCustomPayloadMergesThroughThePayload(): Unit = {
+    // The payload keeps the stored row when the incoming one is older, on the ordering field
+    // it reads from the record, whichever write path builds the record.
+    val rows = writeOnBothPaths("test_table_custom_payload",
+      Map("hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.EventTimeAvroPayload",
+        "hoodie.combine.before.upsert" -> "false",
+        "hoodie.combine.before.insert" -> "false"),
+      Seq(
+        "insert" -> Seq(("c1", "p1", 5L, "a1"), ("c2", "p1", 5L, "a2")),
+        "upsert" -> Seq(("c1", "p1", 9L, "newer"), ("c2", "p1", 1L, "older"), ("c3", "p1", 1L, "a3"))))
+    Assertions.assertEquals(
+      Seq(("c1", "p1", 9L, "newer"), ("c2", "p1", 5L, "a2"), ("c3", "p1", 1L, "a3")), rows)
+  }
+
+  @Test
+  def testDeleteOperation(): Unit = {
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"test_table_delete_$tableType",
+        Map("hoodie.datasource.write.table.type" -> tableType, "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> Seq(("k1", "p1", 1L, "a1"), ("k2", "p1", 1L, "a2"), ("k3", "p2", 1L, "a3")),
+          // k9 does not exist, and k3 is deleted twice in the same batch.
+          "delete" -> Seq(("k1", "p1", 2L, "x"), ("k3", "p2", 2L, "x"), ("k3", "p2", 3L, "x"), ("k9", "p1", 2L, "x")),
+          "upsert" -> Seq(("k1", "p1", 5L, "back"))))
+      Assertions.assertEquals(Seq(("k1", "p1", 5L, "back"), ("k2", "p1", 1L, "a2")), rows)
+    }
+  }
+
+  @Test
+  def testDeletePartitionDeletesThePartitionsOfTheRows(): Unit = {
+    val rows = writeOnBothPaths("test_table_delete_partition", Map.empty, Seq(
+      "insert" -> Seq(("k1", "p1", 1L, "a1"), ("k2", "p2", 1L, "a2"), ("k3", "p3", 1L, "a3")),
+      // The rows only name partitions: their keys need not be in the table.
+      "delete_partition" -> Seq(("x1", "p1", 2L, "x"), ("x2", "p3", 2L, "x"), ("x3", "p3", 2L, "x"))))
+    Assertions.assertEquals(Seq(("k2", "p2", 1L, "a2")), rows)
+  }
+
+  @Test
+  def testInsertOverwriteReplacesTouchedPartitions(): Unit = {
+    val rows = writeOnBothPaths("test_table_insert_overwrite", Map.empty,
+      Seq(
+        "insert" -> Seq(("o1", "p1", 1L, "a1"), ("o2", "p1", 1L, "a2"), ("o3", "p2", 1L, "a3")),
+        "insert_overwrite" -> Seq(("o4", "p1", 2L, "b4")),
+        "upsert" -> Seq(("o3", "p2", 3L, "c3"))))
+    Assertions.assertEquals(Seq(("o3", "p2", 3L, "c3"), ("o4", "p1", 2L, "b4")), rows)
+  }
+
+  @Test
+  def testInsertOverwriteTableReplacesEveryPartition(): Unit = {
+    val rows = writeOnBothPaths("test_table_insert_overwrite_table", Map.empty,
+      Seq(
+        "insert" -> Seq(("w1", "p1", 1L, "a1"), ("w2", "p2", 1L, "a2")),
+        "insert_overwrite_table" -> Seq(("w3", "p3", 2L, "b3"))))
+    Assertions.assertEquals(Seq(("w3", "p3", 2L, "b3")), rows)
+  }
+
+  @Test
+  def testInsertDropsKeysTheTableAlreadyHas(): Unit = {
+    val rows = writeOnBothPaths("test_table_insert_drop_dups",
+      Map(DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.DROP_INSERT_DUP_POLICY),
+      Seq(
+        "insert" -> Seq(("n1", "p1", 1L, "a1"), ("n2", "p1", 1L, "a2")),
+        // The rows of a key that repeats in the batch are all inserted.
+        "insert" -> Seq(("n1", "p1", 2L, "dropped"), ("n3", "p1", 2L, "b3"), ("n4", "p1", 2L, "c4"), ("n4", "p1", 3L, "d4"))))
+    Assertions.assertEquals(Seq(("n1", "p1", 1L, "a1"), ("n2", "p1", 1L, "a2"), ("n3", "p1", 2L, "b3"),
+      ("n4", "p1", 2L, "c4"), ("n4", "p1", 3L, "d4")), rows)
+  }
+
+  @Test
+  def testInsertFailsOnKeysTheTableAlreadyHas(): Unit = {
+    assertInsertFailsOnBothPaths("test_table_insert_fail_dups", failPolicy,
+      Seq(("f1", "p1", 1L, "a1")), Seq(("f1", "p1", 2L, "dup"), ("f2", "p1", 2L, "b2")), "f1", DuplicateExistingKey)
+  }
+
+  @Test
+  def testInsertWithTheFailPolicyFailsOnKeysRepeatedInTheBatch(): Unit = {
+    val setup = Seq(("b0", "p1", 1L, "s0"))
+    // A non-global index keys a record by its record key and partition path.
+    val simple = failPolicy + ("hoodie.index.type" -> "SIMPLE")
+    assertInsertFailsOnBothPaths("test_table_fail_batch_dups_simple", simple, setup,
+      Seq(("b1", "p1", 1L, "a1"), ("b2", "p2", 1L, "a2"), ("b1", "p1", 2L, "a3")), "b1", DuplicateIncomingKey)
+    val acrossPartitions = writeOnBothPaths("test_table_fail_batch_dups_simple_across", simple,
+      Seq("insert" -> Seq(("b1", "p1", 1L, "a1"), ("b1", "p2", 1L, "a2"))))
+    Assertions.assertEquals(Seq(("b1", "p1", 1L, "a1"), ("b1", "p2", 1L, "a2")), acrossPartitions)
+    // A global index keys it by its record key alone.
+    assertInsertFailsOnBothPaths("test_table_fail_batch_dups_global", failPolicy + ("hoodie.index.type" -> "GLOBAL_SIMPLE"), setup,
+      Seq(("b1", "p1", 1L, "a1"), ("b1", "p2", 1L, "a2")), "b1", DuplicateIncomingKey)
+  }
+
+  @Test
+  def testInsertIntoATableOfANonNativeFormatFailsOnDuplicateKeysByDefault(): Unit = {
+    val nonNative = Map("hoodie.table.format" -> NativeBackedTestTableFormat.NAME)
+    assertInsertFailsOnBothPaths("test_table_non_native_batch_dups", nonNative, Seq(("d1", "p1", 1L, "a1")),
+      Seq(("d2", "p1", 2L, "b1"), ("d3", "p1", 2L, "c1"), ("d2", "p1", 3L, "b2")), "d2", DuplicateIncomingKey)
+    // Without a built record level index the table is not looked up.
+    val existing = writeOnBothPaths("test_table_non_native_existing_key", nonNative,
+      Seq("insert" -> Seq(("d1", "p1", 1L, "a1")), "insert" -> Seq(("d1", "p1", 2L, "a2"))))
+    Assertions.assertEquals(Seq(("d1", "p1", 1L, "a1"), ("d1", "p1", 2L, "a2")), existing)
+    // With a built one it is.
+    assertInsertFailsOnBothPaths("test_table_non_native_record_index", nonNative ++ Map(
+      "hoodie.metadata.record.index.enable" -> "true", "hoodie.index.type" -> "RECORD_INDEX"),
+      Seq(("d1", "p1", 1L, "a1")), Seq(("d4", "p1", 2L, "e1"), ("d1", "p1", 2L, "a2")), "d1", DuplicateExistingKey)
+    // A native table and an explicit policy keep the rows of a key that repeats in the batch.
+    Seq("native" -> Map.empty[String, String],
+      "none_policy" -> (nonNative + (DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.NONE_INSERT_DUP_POLICY)),
+      "drop_policy" -> (nonNative + (DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.DROP_INSERT_DUP_POLICY)))
+      .foreach { case (name, opts) =>
+        val kept = writeOnBothPaths(s"test_table_batch_dups_kept_$name", opts,
+          Seq("insert" -> Seq(("d1", "p1", 1L, "a1"), ("d1", "p1", 2L, "a2"))))
+        Assertions.assertEquals(Seq(("d1", "p1", 1L, "a1"), ("d1", "p1", 2L, "a2")), kept, name)
+      }
+  }
+
+  @Test
+  def testCombiningBeforeTheInsertLiftsTheCheckOfTheBatch(): Unit = {
+    val combine = Map("hoodie.combine.before.insert" -> "true")
+    Seq("fail_policy" -> failPolicy, "non_native" -> Map("hoodie.table.format" -> NativeBackedTestTableFormat.NAME))
+      .foreach { case (name, opts) =>
+        val rows = writeOnBothPaths(s"test_table_combined_batch_dups_$name", opts ++ combine,
+          Seq("insert" -> Seq(("c1", "p1", 1L, "a1"), ("c1", "p1", 2L, "a2"), ("c2", "p1", 1L, "b1"))))
+        Assertions.assertEquals(Seq(("c1", "p1", 2L, "a2"), ("c2", "p1", 1L, "b1")), rows, name)
+      }
+    // The table is still looked up.
+    assertInsertFailsOnBothPaths("test_table_combined_existing_key", failPolicy ++ combine, Seq(("c2", "p1", 1L, "b1")),
+      Seq(("c3", "p1", 1L, "c1"), ("c3", "p1", 2L, "c2"), ("c2", "p1", 2L, "b2")), "c2", DuplicateExistingKey)
+  }
+
+  private val failPolicy = Map(DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.FAIL_INSERT_DUP_POLICY)
+
+  private val DuplicateExistingKey = "The table already has a record with this key."
+
+  private val DuplicateIncomingKey = "More than one inserted record has this key."
+
+  /**
+   * Inserts `setup` and then `rows` on both write paths, and asserts that the second insert fails the same way on
+   * both, with an insert failure caused by a duplicate key failure on `duplicateKey`, and that the table keeps `setup`.
+   */
+  private def assertInsertFailsOnBothPaths(name: String,
+                                           opts: Map[String, String],
+                                           setup: Seq[(String, String, Long, String)],
+                                           rows: Seq[(String, String, Long, String)],
+                                           duplicateKey: String,
+                                           detail: String): Unit = {
+    val failures = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"${name}_$enabled").toString
+      val pathOpts = opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(setup, "insert", path, pathOpts)
+      val expectedWrites = HoodieDataFrameWriter.writeCount(path) + (if (enabled.toBoolean) 1 else 0)
+      val failure = Assertions.assertThrows(classOf[Exception], () =>
+        makeDf(rows).write.format("hudi").options(writeOptions("insert", pathOpts)).mode(SaveMode.Append).save(path))
+      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path), "the write did not take the expected write path")
+      val root = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toSeq.last
+      Assertions.assertTrue(root.isInstanceOf[HoodieDuplicateKeyException], s"path enabled = $enabled, unexpected failure: $failure")
+      Assertions.assertTrue(root.getMessage.startsWith(s"Duplicate key found for insert statement, key is: $duplicateKey. $detail"),
+        root.getMessage)
+      Assertions.assertEquals(setup.sorted, spark.read.format("hudi").load(path).select("key", "partition", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getLong(2), r.getString(3))).sorted.toSeq)
+      failure
+    }
+    def shape(failure: Throwable): (Class[_], String) = (failure.getClass, failure.getMessage.replaceAll("\\d{17}", "<instant>"))
+    Assertions.assertTrue(failures.head.isInstanceOf[HoodieInsertException], failures.head.toString)
+    Assertions.assertEquals(shape(failures(1)), shape(failures.head))
+  }
+
+  @Test
+  def testUpsertCombinesOnStringOrderingField(): Unit = {
+    // Two rows of a new key and two of an existing key in one batch: the row with the greater
+    // ordering value wins, and it pads the small file group of the first commit.
+    val rows = writeOnBothPaths("test_table_string_ordering",
+      Map("hoodie.datasource.write.precombine.field" -> "value"),
+      Seq(
+        "insert" -> Seq(("s1", "p1", 1L, "a1")),
+        "upsert" -> Seq(("s1", "p1", 1L, "a1_1"), ("s2", "p1", 1L, "a2"), ("s2", "p1", 1L, "a2_2"), ("s1", "p1", 1L, "a0"))))
+    Assertions.assertEquals(Seq(("s1", "p1", 1L, "a1_1"), ("s2", "p1", 1L, "a2_2")), rows)
+  }
+
+  @Test
+  def testPayloadClassCombinesRecordsOfAKey(): Unit = {
+    // The payload class merges on its own terms, so the rows of a key are combined with the
+    // table's record merger, for an existing key and for a new one.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"test_table_payload_combine_$tableType",
+        Map("hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.PartialUpdateAvroPayload",
+          "hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> Seq(("q1", "p1", 5L, "a1")),
+          "upsert" -> Seq(("q1", "p1", 9L, "newer"), ("q1", "p1", 7L, "older"), ("q2", "p1", 3L, "x"), ("q2", "p1", 4L, "y"))))
+      Assertions.assertEquals(Seq(("q1", "p1", 9L, "newer"), ("q2", "p1", 4L, "y")), rows)
+    }
+  }
+
+  @Test
+  def testWriteTasksThatRunAgainUnderARecordLevelIndex(): Unit = {
+    // Without cached write statuses, each stage of the commit that reads them runs the write tasks
+    // again. The record index has to name the file group the commit keeps for g3, which the last
+    // upsert updates.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"test_table_write_tasks_run_again_$tableType",
+        Map("hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.index.type" -> "GLOBAL_RECORD_LEVEL_INDEX",
+          "hoodie.metadata.global.record.level.index.enable" -> "true",
+          "hoodie.write.status.storage.level" -> "NONE",
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> Seq(("g1", "p1", 1L, "a1"), ("g2", "p2", 1L, "a2")),
+          "upsert" -> Seq(("g1", "p1", 2L, "b1"), ("g3", "p1", 2L, "b3")),
+          "upsert" -> Seq(("g2", "p2", 3L, "c2"), ("g3", "p1", 3L, "c3"))))
+      Assertions.assertEquals(Seq(("g1", "p1", 2L, "b1"), ("g2", "p2", 3L, "c2"), ("g3", "p1", 3L, "c3")), rows)
+    }
+  }
+
+  @Test
+  def testWriteTasksThatRunAgainOpenTheSameNewFileGroups(): Unit = {
+    // Without cached write statuses the write tasks run again for each stage of the commit that
+    // reads them. The record index has to name the file groups the commit keeps for the inserts
+    // beyond one base file, which the last upsert updates.
+    val inserts = (0 until 250).map(i => (f"r$i%03d", "p0", 2L, "b"))
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val name = s"test_table_write_tasks_reopen_new_files_$tableType"
+      val rows = writeOnBothPaths(name,
+        Map("hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.index.type" -> "GLOBAL_RECORD_LEVEL_INDEX",
+          "hoodie.metadata.global.record.level.index.enable" -> "true",
+          "hoodie.write.status.storage.level" -> "NONE",
+          "hoodie.parquet.max.file.size" -> "10000",
+          "hoodie.copyonwrite.record.size.estimate" -> "100",
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> (0 until 20).map(i => (f"q$i%03d", "p0", 1L, "a")),
+          "upsert" -> ((0 until 10).map(i => (f"q$i%03d", "p0", 2L, "b")) ++ inserts),
+          "upsert" -> inserts.map { case (key, partition, _, _) => (key, partition, 3L, "c") }))
+      val expected = (0 until 10).map(i => (f"q$i%03d", "p0", 2L, "b")) ++ (10 until 20).map(i => (f"q$i%03d", "p0", 1L, "a")) ++
+        inserts.map { case (key, partition, _, _) => (key, partition, 3L, "c") }
+      Assertions.assertEquals(expected.sorted, rows, tableType)
+      // The file group of the first insert and the three the 250 inserts opened.
+      Assertions.assertEquals(4, latestFileByFileGroup(tempDir.resolve(s"${name}_true").toString).size, tableType)
+    }
+  }
+
+  @Test
+  def testPayloadClassUnderAGlobalIndexOfANonPartitionedTable(): Unit = {
+    // No key can move to another partition, so the global index only locates the stored record
+    // that the payload merges with in the write handle.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"test_table_global_index_payload_$tableType",
+        Map("hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.PartialUpdateAvroPayload",
+          "hoodie.datasource.write.table.type" -> tableType,
+          DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+          "hoodie.index.type" -> "GLOBAL_RECORD_LEVEL_INDEX",
+          "hoodie.metadata.global.record.level.index.enable" -> "true",
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> Seq(("g1", "p1", 5L, "a1"), ("g2", "p1", 5L, "a2")),
+          "upsert" -> Seq(("g1", "p2", 9L, "newer"), ("g2", "p2", 1L, "older"), ("g3", "p2", 3L, "x"), ("g3", "p2", 4L, "y"))))
+      Assertions.assertEquals(Seq(("g1", "p2", 9L, "newer"), ("g2", "p1", 5L, "a2"), ("g3", "p2", 4L, "y")), rows)
+    }
+  }
+
+  @Test
+  def testNullOrderingValueFailsTheWrite(): Unit = {
+    val nullableSchema = StructType(schema.map(_.copy(nullable = true)))
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_null_ordering_$enabled").toString
+      val df = spark.createDataFrame(Seq(Row("u1", "p1", null, "a1")).asJava, nullableSchema)
+      val failure = Assertions.assertThrows(classOf[Exception], () =>
+        df.write.format("hudi")
+          .options(writeOptions("upsert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+          .mode(SaveMode.Append).save(path))
+      var cause: Throwable = failure
+      while (cause.getCause != null) {
+        cause = cause.getCause
+      }
+      Assertions.assertTrue(cause.isInstanceOf[IllegalArgumentException], s"unexpected failure: $cause")
+      Assertions.assertTrue(cause.getMessage.contains("Ordering field 'ts' has null value for record key 'u1'"),
+        cause.getMessage)
+    }
+  }
+
+  @Test
+  def testNullOrderingValueIsWrittenWithASparkRecordMerger(): Unit = {
+    val nullableSchema = StructType(schema.map(_.copy(nullable = true)))
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_null_ordering_spark_$enabled").toString
+      val options = writeOptions("upsert", Map(
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+        "hoodie.write.record.merge.custom.implementation.classes" -> "org.apache.hudi.DefaultSparkRecordMerger",
+        "hoodie.logfile.data.block.format" -> "parquet"))
+      spark.createDataFrame(Seq(Row("n1", "p1", null, "a1"), Row("n2", "p1", 2L, "a2")).asJava, nullableSchema)
+        .write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+      val keys = spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSet
+      Assertions.assertEquals(Set("n1", "n2"), keys)
+    }
+  }
+
+  @Test
+  def testVectorOfAnotherDimensionFailsTheWrite(): Unit = {
+    val vectorSchema = StructType(Seq(
+      StructField("key", StringType, nullable = false),
+      StructField("embedding", org.apache.spark.sql.types.ArrayType(org.apache.spark.sql.types.FloatType, containsNull = false),
+        nullable = false, new org.apache.spark.sql.types.MetadataBuilder().putString("hudi_type", "VECTOR(4)").build())))
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_vector_dimension_$enabled").toString
+      val df = spark.createDataFrame(Seq(Row("x1", Seq(1.0f, 2.0f))).asJava, vectorSchema)
+      val failure = Assertions.assertThrows(classOf[Exception], () =>
+        df.write.format("hudi")
+          .option("hoodie.table.name", "test_vector_table")
+          .option(DataSourceWriteOptions.RECORDKEY_FIELD.key, "key")
+          .option("hoodie.datasource.write.precombine.field", "key")
+          .option(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key, enabled)
+          .mode(SaveMode.Append).save(path))
+      val messages = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(t => String.valueOf(t.getMessage)).toSeq
+      Assertions.assertTrue(messages.exists(_.contains("dimension mismatch")), s"unexpected failure: $messages")
+    }
+  }
+
+  @Test
+  def testNullVectorIsWritten(): Unit = {
+    val vectorSchema = StructType(Seq(
+      StructField("key", StringType, nullable = false),
+      StructField("embedding", org.apache.spark.sql.types.ArrayType(org.apache.spark.sql.types.FloatType, containsNull = false),
+        nullable = true, new org.apache.spark.sql.types.MetadataBuilder().putString("hudi_type", "VECTOR(2)").build())))
+    // The size of a null array is null, as it is by default with ANSI mode on.
+    spark.conf.set("spark.sql.legacy.sizeOfNull", "false")
+    try {
+      Seq("true", "false").foreach { enabled =>
+        val path = tempDir.resolve(s"test_table_null_vector_$enabled").toString
+        spark.createDataFrame(Seq(Row("y1", Seq(1.0f, 2.0f)), Row("y2", null)).asJava, vectorSchema)
+          .write.format("hudi")
+          .option("hoodie.table.name", "test_vector_table")
+          .option(DataSourceWriteOptions.RECORDKEY_FIELD.key, "key")
+          .option("hoodie.datasource.write.precombine.field", "key")
+          .option(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key, enabled)
+          .mode(SaveMode.Append).save(path)
+        val keys = spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSet
+        Assertions.assertEquals(Set("y1", "y2"), keys, s"path enabled = $enabled")
+      }
+    } finally {
+      spark.conf.unset("spark.sql.legacy.sizeOfNull")
+    }
+  }
+
+  @Test
+  def testDatesBeforeTheCalendarSwitchAreWritten(): Unit = {
+    val datedSchema = StructType(schema.fields ++ Seq(
+      StructField("day", org.apache.spark.sql.types.DateType, nullable = true),
+      StructField("moment", org.apache.spark.sql.types.TimestampType, nullable = true)))
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_ancient_dates_$enabled").toString
+      val rows = Seq(
+        Row("c1", "p1", 1L, "old", java.sql.Date.valueOf("1500-01-01"), java.sql.Timestamp.valueOf("1000-01-01 00:00:00")),
+        Row("c2", "p1", 1L, "new", java.sql.Date.valueOf("2020-01-01"), java.sql.Timestamp.valueOf("2020-01-01 00:00:00")))
+      val options = writeOptions("upsert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled))
+      spark.createDataFrame(rows.asJava, datedSchema).write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+      // The second write merges into the file that holds the old dates.
+      spark.createDataFrame(rows.take(1).asJava, datedSchema).write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+      val keys = spark.read.format("hudi").load(path).select("key").collect().map(_.getString(0)).toSet
+      Assertions.assertEquals(Set("c1", "c2"), keys, s"path enabled = $enabled")
+    }
+  }
+
+  @Test
+  def testInputWithoutARequiredColumnFailsAsRecordsDo(): Unit = {
+    val withoutValue = StructType(schema.fields.filterNot(_.name == "value"))
+    val failures = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_missing_required_$enabled").toString
+      val options = Map(
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+        "hoodie.datasource.write.reconcile.schema" -> "true")
+      writeHudi(Seq(("m1", "p1", 1L, "a1")), "upsert", path, options)
+      val failure = Assertions.assertThrows(classOf[Exception], () =>
+        spark.createDataFrame(Seq(Row("m1", "p1", 2L)).asJava, withoutValue)
+          .write.format("hudi").options(writeOptions("upsert", options)).mode(SaveMode.Append).save(path))
+      Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(t => String.valueOf(t.getMessage)).toSeq
+    }
+    Assertions.assertTrue(failures.head.exists(_.contains("non-nullable")), s"unexpected failure: ${failures.head}")
+    Assertions.assertTrue(failures(1).exists(_.contains("non-nullable")), s"unexpected failure of the other path: ${failures(1)}")
+  }
+
+  @Test
+  def testMissingRecordKeyFieldFailsWithTheSameError(): Unit = {
+    Seq("missing", "key,missing").foreach { recordKeyFields =>
+      val messages = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_missing_key_${recordKeyFields.hashCode}_$enabled").toString
+        val failure = Assertions.assertThrows(classOf[Exception], () =>
+          makeDf(Seq(("e1", "p1", 1L, "a1"))).write.format("hudi")
+            .options(writeOptions("insert", Map(
+              DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+              DataSourceWriteOptions.RECORDKEY_FIELD.key -> recordKeyFields)))
+            .mode(SaveMode.Append).save(path))
+        var cause: Throwable = failure
+        while (cause.getCause != null) {
+          cause = cause.getCause
+        }
+        cause.getMessage
+      }
+      Assertions.assertTrue(messages.head.contains("missing"), messages.head)
+      Assertions.assertEquals(messages(1), messages.head)
+    }
+  }
+
+  @Test
+  def testInputWithoutColumnsCommitsNothing(): Unit = {
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_no_columns_$enabled").toString
+      val opts = Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)
+      writeHudi(Seq(("g1", "p1", 1L, "a1")), "insert", path, opts)
+      // A second commit, so the table has stored keys the upsert below could be checked against.
+      writeHudi(Seq(("g1", "p1", 2L, "a1b")), "upsert", path, opts)
+      spark.emptyDataFrame.write.format("hudi")
+        .options(writeOptions("upsert", opts)).mode(SaveMode.Append).save(path)
+      Assertions.assertEquals(3, completedCommits(path))
+      Assertions.assertEquals(1L, spark.read.format("hudi").load(path).count())
+    }
+  }
+
+  @Test
+  def testGlobalIndexMovesAKeyOnlyWhenItsOrderingValueIsNotBehind(): Unit = {
+    for (tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ");
+         (indexType, moveKey) <- Seq("GLOBAL_SIMPLE" -> "hoodie.simple.index.update.partition.path",
+           "GLOBAL_BLOOM" -> "hoodie.bloom.index.update.partition.path")) {
+      val rows = writeOnBothPaths(s"test_table_global_move_ordering_${tableType}_$indexType",
+        Map("hoodie.index.type" -> indexType,
+          moveKey -> "true",
+          "hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.compact.inline" -> "false"),
+        Seq(
+          "insert" -> Seq(("v1", "p1", 5L, "a1"), ("v2", "p1", 5L, "a2"), ("v3", "p1", 5L, "a3")),
+          // v1 moves with a newer value, v2 would move with an older one, v3 moves on a tie.
+          "upsert" -> Seq(("v1", "p2", 9L, "moved"), ("v2", "p2", 1L, "behind"), ("v3", "p2", 5L, "tie"))))
+      Assertions.assertEquals(
+        Seq(("v1", "p2", 9L, "moved"), ("v2", "p1", 5L, "a2"), ("v3", "p2", 5L, "tie")), rows)
+    }
+  }
+
+  @Test
+  def testMergeOnReadUpdatesOfASmallFileGroupAppendUnlessInsertsPadIt(): Unit = {
+    Seq("true", "false").foreach { enabled =>
+      val path = tempDir.resolve(s"test_table_mor_small_file_updates_$enabled").toString
+      val opts = Map(
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+        "hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
+        "hoodie.compact.inline" -> "false")
+      def lastCommitFiles(): Seq[String] = {
+        val metaClient = HoodieTableMetaClient.builder()
+          .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+          .setBasePath(path).build()
+        val timeline = metaClient.getActiveTimeline.getCommitsTimeline.filterCompletedInstants()
+        timeline.readCommitMetadata(timeline.lastInstant().get()).getFileIdAndRelativePaths.values().asScala.toSeq
+      }
+
+      writeHudi(Seq(("y1", "p1", 1L, "a1"), ("y2", "p1", 1L, "a2")), "insert", path, opts)
+      // Updates alone go to a log file of the small file group.
+      writeHudi(Seq(("y1", "p1", 2L, "b1")), "upsert", path, opts)
+      Assertions.assertTrue(lastCommitFiles().forall(_.contains(".log")), lastCommitFiles().mkString(","))
+      // With an insert in the batch, the small file group is rewritten with both.
+      writeHudi(Seq(("y2", "p1", 3L, "c2"), ("y3", "p1", 3L, "c3")), "upsert", path, opts)
+      Assertions.assertTrue(lastCommitFiles().forall(_.endsWith(".parquet")), lastCommitFiles().mkString(","))
+      Assertions.assertEquals(
+        Seq(("y1", 2L, "b1"), ("y2", 3L, "c2"), ("y3", 3L, "c3")),
+        spark.read.format("hudi").load(path).select("key", "ts", "value").collect()
+          .map(r => (r.getString(0), r.getLong(1), r.getString(2))).sorted.toSeq)
+    }
+  }
+
+  @Test
+  def testPartialUpdatePayloadMergesFieldsAcrossTheRowsOfABatch(): Unit = {
+    val partialSchema = StructType(Seq(
+      StructField("key", StringType), StructField("partition", StringType), StructField("ts", LongType),
+      StructField("rider", StringType), StructField("driver", StringType)))
+    def frame(rows: Row*) = spark.createDataFrame(rows.asJava, partialSchema)
+    for (tableType <- Seq("COPY_ON_WRITE", "MERGE_ON_READ")) {
+      val snapshots = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_partial_fields_${tableType}_$enabled").toString
+        val opts = writeOptions("insert", Map(
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+          "hoodie.datasource.write.table.type" -> tableType,
+          "hoodie.compact.inline" -> "false"))
+        // The payload class and merge mode are given when the table is created and come from
+        // the table afterwards.
+        frame(Row("r1", "p1", 1L, "rider-0", "driver-0")).write.format("hudi")
+          .options(opts ++ Map(
+            "hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.PartialUpdateAvroPayload",
+            "hoodie.write.record.merge.mode" -> "CUSTOM"))
+          .mode(SaveMode.Append).save(path)
+        frame(Row("r1", "p1", 4L, "rider-4", null), Row("r1", "p1", 6L, null, "driver-6"), Row("r1", "p1", 3L, null, null))
+          .write.format("hudi")
+          .options(opts + (DataSourceWriteOptions.OPERATION.key -> "upsert")).mode(SaveMode.Append).save(path)
+        spark.read.format("hudi").load(path).select("key", "ts", "rider", "driver").collect()
+          .map(r => (r.getString(0), r.getLong(1), r.getString(2), r.getString(3))).toSeq
+      }
+      Assertions.assertEquals(Seq(("r1", 6L, "rider-4", "driver-6")), snapshots.head)
+      Assertions.assertEquals(snapshots(1), snapshots.head)
+    }
+  }
+
+  @Test
+  def testUpsertIntoNewTableBehavesAsInsert(): Unit = {
+    val path = tempDir.resolve("test_table_upsert_first").toString
+    writeHudi(Seq(("a1", "p1", 1L, "x1"), ("a2", "p2", 1L, "x2")), "upsert", path)
+
+    val result = readAsMap(path)
+    Assertions.assertEquals(2, result.size)
+    Assertions.assertEquals((1L, "x1", "a1"), result("a1"))
+    Assertions.assertEquals(1, completedCommits(path))
+  }
+
+  /**
+   * Records the columns each planned scan of a Parquet source under `sourceDir` reads, the way
+   * the file source strategy derives them from the projections and filters over the scan.
+   */
+  private class SourceScanRecorder(sourceDir: String) extends SparkStrategy {
+    val readColumns = new java.util.concurrent.ConcurrentLinkedQueue[Set[String]]()
+
+    override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
+      plan match {
+        case PhysicalOperation(projects, filters, relation: LogicalRelation) => relation.relation match {
+          case fs: HadoopFsRelation if fs.location.rootPaths.exists(_.toString.contains(sourceDir)) =>
+            readColumns.add((projects ++ filters).flatMap(_.references.map(_.name)).toSet)
+          case _ =>
+        }
+        case _ =>
+      }
+      Nil
+    }
+  }
+
+  /**
+   * Records, for each planned Parquet scan of the files of the table at `tablePath`, the data
+   * columns it reads and the names of the files it reads.
+   */
+  private class TableFileScanRecorder(tablePath: String) extends SparkStrategy {
+    val scans = new java.util.concurrent.ConcurrentLinkedQueue[(Set[String], Set[String])]()
+
+    override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
+      plan match {
+        case PhysicalOperation(projects, filters, relation: LogicalRelation) => relation.relation match {
+          case fs: HadoopFsRelation if fs.fileFormat.getClass == classOf[ParquetFileFormat]
+            && fs.location.rootPaths.exists(_.toString.contains(tablePath)) =>
+            val referenced = (projects ++ filters).flatMap(_.references.map(_.name)).toSet
+            scans.add((fs.dataSchema.fieldNames.toSet.intersect(referenced),
+              fs.location.inputFiles.map(new StoragePath(_).getName).toSet))
+          case _ =>
+        }
+        case _ =>
+      }
+      Nil
+    }
+  }
+
+  /** The names of the latest base files of the table, and of all its base files. */
+  private def baseFileNames(path: String): (Set[String], Set[String]) = {
+    val all = Files.walk(Paths.get(path)).iterator().asScala
+      .filter(file => file.getFileName.toString.endsWith(".parquet") && !file.toString.contains("/.hoodie"))
+      .toSeq
+    val metaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+      .setBasePath(path)
+      .build()
+    val view = HoodieTableFileSystemView.fileListingBasedFileSystemView(new HoodieLocalEngineContext(metaClient.getStorageConf),
+      metaClient, metaClient.getCommitsTimeline.filterCompletedInstants())
+    try {
+      val latest = all.map(file => Paths.get(path).relativize(file.getParent).toString).distinct
+        .flatMap(partition => view.getLatestBaseFiles(partition).iterator().asScala.map(_.getFileName))
+      (latest.toSet, all.map(_.getFileName.toString).toSet)
+    } finally {
+      view.close()
+    }
+  }
+
+  private def writeFrame(df: DataFrame, path: String, options: Map[String, String]): Unit = {
+    val expectedWrites = HoodieDataFrameWriter.writeCount(path) +
+      (if (options(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key).toBoolean) 1 else 0)
+    df.write.format("hudi").options(options).mode(SaveMode.Append).save(path)
+    Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path),
+      "the write did not take the expected write path")
+  }
+
+  @Test
+  def testKeyOnlyPassOfARecordIndexReadsOnlyTheKeyColumnsOfTheInput(): Unit = {
+    val path = tempDir.resolve("test_table_key_columns").toString
+    val extraColumns = (0 until 21).map(i => f"c$i%02d")
+    val wideSchema = StructType(schema.fields ++ extraColumns.map(StructField(_, StringType, nullable = false)))
+    def wideSource(name: String, rows: Seq[(String, String, Long, String)]): DataFrame = {
+      val sourcePath = tempDir.resolve(s"key_columns_source_$name").toString
+      spark.createDataFrame(rows.map(r => Row((Seq(r._1, r._2, r._3, r._4) ++ extraColumns.map(_ + "_" + r._1)): _*)).asJava,
+        wideSchema).write.parquet(sourcePath)
+      spark.read.parquet(sourcePath)
+    }
+    val rliOpts = Map(
+      "hoodie.metadata.record.index.enable" -> "true",
+      "hoodie.index.type" -> "RECORD_INDEX")
+    writeFrame(wideSource("insert", Seq(("w1", "p1", 1L, "a1"), ("w2", "p1", 1L, "a2"), ("w3", "p2", 1L, "a3"))),
+      path, writeOptions("insert", rliOpts))
+
+    val recorder = new SourceScanRecorder("key_columns_source_upsert")
+    spark.experimental.extraStrategies = Seq(recorder)
+    try {
+      writeFrame(wideSource("upsert", Seq(("w2", "p1", 5L, "a2-updated"), ("w4", "p2", 2L, "a4"))),
+        path, writeOptions("upsert", rliOpts))
+    } finally {
+      spark.experimental.extraStrategies = Nil
+    }
+
+    val scans = recorder.readColumns.asScala.toSet
+    // The record index lookup reads the keys, the partition path the key generator also derives,
+    // and the ordering field the upfront combine ranks by; the write reads every column.
+    Assertions.assertTrue(scans.contains(Set("key", "partition", "ts")), s"scans of the input: $scans")
+    Assertions.assertTrue(scans.contains(wideSchema.fieldNames.toSet), s"scans of the input: $scans")
+    val result = readAsMap(path)
+    Assertions.assertEquals(Map(
+      "w1" -> (1L, "a1", "w1"), "w2" -> (5L, "a2-updated", "w2"), "w3" -> (1L, "a3", "w3"), "w4" -> (2L, "a4", "w4")), result)
+  }
+
+  @Test
+  def testKeyGeneratorsReadingNestedAndSelectedColumnsWriteWhatTheOtherWritePathDoes(): Unit = {
+    val nestedSchema = StructType(schema.fields ++ Seq(
+      StructField("nested", StructType(Seq(
+        StructField("id", StringType, nullable = false),
+        StructField("region", StringType, nullable = false))), nullable = false),
+      StructField("e1", StringType, nullable = false),
+      StructField("e2", StringType, nullable = false)))
+    def rows(values: (String, String, Long, String, String, String)*): Seq[Row] =
+      values.map(v => Row(v._1, v._2, v._3, v._4, Row(v._5, v._6), "x", "y"))
+    val first = rows(("k1", "p1", 1L, "v1", "n1", "east"), ("k2", "p1", 1L, "v2", "n2", "west"), ("k3", "p2", 1L, "v3", "n3", "east"))
+    val second = rows(("k2", "p1", 5L, "v2-updated", "n2", "west"), ("k4", "p2", 2L, "v4", "n4", "west"))
+    val rliOpts = Map(
+      "hoodie.metadata.record.index.enable" -> "true",
+      "hoodie.index.type" -> "RECORD_INDEX")
+    val updated = Seq(("k1", "v1"), ("k2", "v2-updated"), ("k3", "v3"), ("k4", "v4"))
+    // (name, write options, record key and partition path of k1 to k4)
+    val cases: Seq[(String, Map[String, String], Seq[(String, String)])] = Seq(
+      ("nested", rliOpts ++ Map(
+        DataSourceWriteOptions.RECORDKEY_FIELD.key -> "nested.id",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "nested.region"),
+        Seq(("n1", "east"), ("n2", "west"), ("n3", "east"), ("n4", "west"))),
+      ("custom", rliOpts ++ Map(
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.CustomKeyGenerator",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "nested.region:simple,partition:simple"),
+        Seq(("k1", "east/p1"), ("k2", "west/p1"), ("k3", "east/p2"), ("k4", "west/p2"))),
+      ("timestamp", rliOpts ++ Map(
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+        DataSourceWriteOptions.RECORDKEY_FIELD.key -> "nested.id",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "ts",
+        "hoodie.keygen.timebased.timestamp.type" -> "UNIX_TIMESTAMP",
+        "hoodie.keygen.timebased.output.dateformat" -> "yyyyMMdd",
+        "hoodie.keygen.timebased.timezone" -> "UTC"),
+        Seq(("n1", "19700101"), ("n2", "19700101"), ("n3", "19700101"), ("n4", "19700101"))),
+      ("complex", rliOpts ++ Map(
+        DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.ComplexKeyGenerator",
+        DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key,nested.id",
+        DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition,nested.region"),
+        Seq(("key:k1,nested.id:n1", "p1/east"), ("key:k2,nested.id:n2", "p1/west"),
+          ("key:k3,nested.id:n3", "p2/east"), ("key:k4,nested.id:n4", "p2/west"))),
+      // A key generator of the user's reads a column the configuration does not name.
+      ("user", rliOpts + (DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> classOf[KeyWithColumnE1KeyGenerator].getName),
+        Seq(("k1@x", "p1"), ("k2@x", "p1"), ("k3@x", "p2"), ("k4@x", "p2"))))
+
+    cases.foreach { case (name, opts, expectedKeys) =>
+      val tables = Seq("true", "false").map { enabled =>
+        val path = tempDir.resolve(s"test_table_key_inputs_${name}_$enabled").toString
+        Seq("insert" -> first, "upsert" -> second).zipWithIndex.foreach { case ((operation, batch), i) =>
+          val sourcePath = tempDir.resolve(s"key_inputs_source_${name}_${enabled}_$i").toString
+          spark.createDataFrame(batch.asJava, nestedSchema).write.parquet(sourcePath)
+          writeFrame(spark.read.parquet(sourcePath), path,
+            writeOptions(operation, opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+        }
+        // A partition column reads back from the partition path, which for `ts` is a formatted date.
+        spark.read.format("hudi").load(path).select("_hoodie_record_key", "_hoodie_partition_path", "key", "value")
+          .collect().map(r => (r.getString(0), r.getString(1), r.getString(2), r.getString(3))).sortBy(_._3).toSeq
+      }
+      val expected = expectedKeys.zip(updated).map { case ((recordKey, partitionPath), (key, value)) =>
+        (recordKey, partitionPath, key, value)
+      }
+      Assertions.assertEquals(expected, tables.head, s"key generator case $name")
+      Assertions.assertEquals(tables(1), tables.head, s"key generator case $name")
+    }
+  }
+
+  @Test
+  def testAutoGeneratedKeysWithANestedPartitionFieldWriteWhatTheOtherWritePathDoes(): Unit = {
+    val nestedSchema = StructType(schema.fields :+
+      StructField("nested", StructType(Seq(StructField("region", StringType, nullable = false))), nullable = false))
+    val batches = Seq(
+      Seq(Row("k1", "p1", 1L, "v1", Row("east")), Row("k2", "p1", 1L, "v2", Row("west"))),
+      Seq(Row("k2", "p1", 5L, "v2-again", Row("west")), Row("k3", "p2", 2L, "v3", Row("east"))))
+    val tables = Seq("true", "false").map { enabled =>
+      val path = tempDir.resolve(s"test_table_auto_keys_nested_$enabled").toString
+      batches.zipWithIndex.foreach { case (batch, i) =>
+        val sourcePath = tempDir.resolve(s"auto_keys_source_${enabled}_$i").toString
+        spark.createDataFrame(batch.asJava, nestedSchema).write.parquet(sourcePath)
+        writeFrame(spark.read.parquet(sourcePath), path,
+          writeOptions("insert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled,
+            DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "nested.region")) - DataSourceWriteOptions.RECORDKEY_FIELD.key)
+      }
+      val written = spark.read.format("hudi").load(path).select("_hoodie_record_key", "_hoodie_partition_path", "key", "value")
+        .collect().map(r => (r.getString(0), r.getString(1), r.getString(2), r.getString(3)))
+      Assertions.assertEquals(written.length, written.map(_._1).distinct.length, "auto-generated record keys are unique")
+      written.map(r => (r._2, r._3, r._4)).sorted.toSeq
+    }
+    Assertions.assertEquals(Seq(("east", "k1", "v1"), ("east", "k3", "v3"), ("west", "k2", "v2"), ("west", "k2", "v2-again")),
+      tables.head)
+    Assertions.assertEquals(tables(1), tables.head)
+  }
+
+  @Test
+  def testWritesOfFeaturesOfTheRecordWriteAreDeclined(): Unit = {
+    val cowPath = tempDir.resolve("test_table_declined_cow").toString
+    val morPath = tempDir.resolve("test_table_declined_mor").toString
+    writeHudi(Seq(("d1", "p1", 1L, "a1")), "insert", cowPath)
+    writeHudi(Seq(("d1", "p1", 1L, "a1")), "insert", morPath, Map(DataSourceWriteOptions.TABLE_TYPE.key -> "MERGE_ON_READ"))
+    def reason(path: String,
+               operation: WriteOperationType,
+               opts: Map[String, String],
+               prepped: Boolean = false,
+               inputSchema: StructType = schema): Option[String] = {
+      val metaClient = HoodieTableMetaClient.builder()
+        .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).setBasePath(path).build()
+      val params = HoodieWriterUtils.parametersWithWriteDefaults(writeOptions(operation.value, opts))
+      new HoodieDataFrameWriter().unsupportedReason(
+        DataFrameWriteSpec(operation, params, metaClient, inputSchema, None, prepped, prepped, streaming = false))
+    }
+    def declined(what: String): Option[String] = Some(s"$what are not supported by it yet")
+    val upsert = WriteOperationType.UPSERT
+    val failOnMultipleMatches = Map(HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key -> "true")
+    val readsTarget = Map(HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY -> "true")
+    val updatesAsDeletesAndInserts = Map(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key -> "true")
+    val preppedUpdate = Map(DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_KEY -> "true")
+    val movedRecordSchema = schema.add(MergeIntoKeyGenerator.MOVED_RECORD_FIELD, schema)
+    val mergeIntoInserts = Map(HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS.key -> "true",
+      DataSourceWriteOptions.INSERT_DUP_POLICY.key -> DataSourceWriteOptions.DROP_INSERT_DUP_POLICY,
+      "hoodie.index.type" -> "RECORD_INDEX")
+    // (case, expected reason, reason)
+    val cases: Seq[(String, Option[String], Option[String])] = Seq(
+      ("plain upsert", None, reason(cowPath, upsert, Map.empty)),
+      ("cardinality check", declined("upserts that fail when more than one row matches a stored record"),
+        reason(cowPath, upsert, failOnMultipleMatches)),
+      // The partitioned record level index locates a row in every partition that has its key.
+      ("cardinality check, partitioned record level index", None,
+        reason(cowPath, upsert, failOnMultipleMatches + ("hoodie.index.type" -> "RECORD_LEVEL_INDEX"))),
+      ("cardinality check, prepped upsert", None, reason(cowPath, upsert, failOnMultipleMatches, prepped = true)),
+      ("target read, mor", declined("MERGE INTO statements that read the target records of a merge-on-read table"),
+        reason(morPath, upsert, readsTarget)),
+      ("target read, cow", None, reason(cowPath, upsert, readsTarget)),
+      ("updates as deletes and inserts, mor upsert", declined("updates written as deletes and inserts"),
+        reason(morPath, upsert, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, mor insert", declined("updates written as deletes and inserts"),
+        reason(morPath, WriteOperationType.INSERT, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, mor delete", declined("updates written as deletes and inserts"),
+        reason(morPath, WriteOperationType.DELETE, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, mor insert overwrite", None,
+        reason(morPath, WriteOperationType.INSERT_OVERWRITE, updatesAsDeletesAndInserts)),
+      ("updates as deletes and inserts, cow", None, reason(cowPath, upsert, updatesAsDeletesAndInserts)),
+      ("prepped update moving records", declined("Spark SQL updates that move records across partitions"),
+        reason(cowPath, upsert, preppedUpdate + (DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY -> "true"),
+          prepped = true)),
+      ("prepped update", None, reason(cowPath, upsert, preppedUpdate, prepped = true)),
+      ("moved record of a table without a record key",
+        declined("MERGE INTO statements that move records of a table without a record key across partitions"),
+        reason(cowPath, upsert, Map.empty, inputSchema = movedRecordSchema)),
+      ("merge into inserts, mor", declined("MERGE INTO inserts checked against the record level index of a merge-on-read table"),
+        reason(morPath, WriteOperationType.INSERT, mergeIntoInserts)),
+      ("merge into inserts, cow", None, reason(cowPath, WriteOperationType.INSERT, mergeIntoInserts)),
+      ("insert, mor", None, reason(morPath, WriteOperationType.INSERT, mergeIntoInserts - HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS.key)))
+    cases.foreach { case (name, expected, actual) => Assertions.assertEquals(expected, actual, name) }
+  }
+
+  @Test
+  def testNullAndEmptyKeyFieldsGetTheKeysAndErrorsOfTheOtherWritePath(): Unit = {
+    val nullableSchema = StructType(schema.map(_.copy(nullable = true)))
+    val nonPartitioned = Map(
+      DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "")
+    def write(name: String, enabled: String, opts: Map[String, String], rows: Seq[Row]): String = {
+      val path = tempDir.resolve(s"test_table_null_keys_${name}_$enabled").toString
+      writeFrame(spark.createDataFrame(rows.asJava, nullableSchema), path,
+        writeOptions("insert", opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+      path
+    }
+    // A key field of a composite key that is null or empty takes a placeholder.
+    val keys = Seq("true", "false").map { enabled =>
+      val path = write("composite", enabled, nonPartitioned + (DataSourceWriteOptions.RECORDKEY_FIELD.key -> "key,partition"),
+        Seq(Row("a", null, 1L, "v1"), Row("b", "", 1L, "v2")))
+      spark.read.format("hudi").load(path).select("_hoodie_record_key").collect().map(_.getString(0)).sorted.toSeq
+    }
+    Assertions.assertEquals(Seq("key:a,partition:__null__", "key:b,partition:__empty__"), keys.head)
+    Assertions.assertEquals(keys(1), keys.head)
+
+    // A single key field that is null fails the write with the error of the Avro key generator.
+    Seq("nonpartitioned" -> nonPartitioned, "simple" -> Map.empty[String, String]).foreach { case (name, opts) =>
+      val messages = Seq("true", "false").map { enabled =>
+        val failure = Assertions.assertThrows(classOf[Exception], () =>
+          write(s"single_$name", enabled, opts, Seq(Row(null, "p1", 1L, "v1"))))
+        Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toSeq.last.getMessage
+      }
+      Assertions.assertEquals("recordKey value: \"null\" for field: \"key\" cannot be null or empty.", messages.head, name)
+      Assertions.assertEquals(messages(1), messages.head, name)
+    }
+  }
+
+  @Test
+  def testStreamedRowsWithMetaColumnsGetTheirOwnMetaColumns(): Unit = {
+    val sparkSession = spark
+    import sparkSession.implicits._
+    // Rows of a streamed Hudi table bring along the meta columns of that table.
+    val rows = Seq(("other1", "q1", "s1", "p1", 1L, "a1"), ("other2", "q2", "s2", "p2", 1L, "a2"))
+    val tables = Seq("true", "false").zipWithIndex.map { case (enabled, i) =>
+      val path = tempDir.resolve(s"test_table_streamed_meta_$enabled").toString
+      val input = SparkAdapterSupport.sparkAdapter.createMemoryStream[(String, String, String, String, Long, String)](i, spark)
+      input.addData(rows)
+      val expectedWrites = HoodieDataFrameWriter.writeCount(path) + (if (enabled.toBoolean) 1 else 0)
+      val query = input.toDS().toDF("_hoodie_record_key", "_hoodie_partition_path", "key", "partition", "ts", "value")
+        .writeStream.format("hudi")
+        .options(writeOptions("upsert", Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> enabled)))
+        .option("checkpointLocation", tempDir.resolve(s"streamed_meta_checkpoint_$enabled").toString)
+        .start(path)
+      try {
+        query.processAllAvailable()
+      } finally {
+        query.stop()
+      }
+      Assertions.assertEquals(expectedWrites, HoodieDataFrameWriter.writeCount(path), "the write did not take the expected write path")
+      val written = spark.read.format("hudi").load(path)
+      Assertions.assertEquals(written.schema.fieldNames.distinct.toSeq, written.schema.fieldNames.toSeq)
+      written.select("_hoodie_record_key", "_hoodie_partition_path", "key", "ts", "value").collect()
+        .map(r => (r.getString(0), r.getString(1), r.getString(2), r.getLong(3), r.getString(4))).sorted.toSeq
+    }
+    Assertions.assertEquals(Seq(("s1", "p1", "s1", 1L, "a1"), ("s2", "p2", "s2", 1L, "a2")), tables.head)
+    Assertions.assertEquals(tables(1), tables.head)
+  }
+}
+
+/** A key generator of the user's that appends column `e1`, which no key generator option names, to the record key. */
+class KeyWithColumnE1KeyGenerator(props: TypedProperties) extends SimpleKeyGenerator(props) {
+
+  override def getRecordKey(record: GenericRecord): String = super.getRecordKey(record) + "@" + record.get("e1")
+
+  override def getRecordKey(row: Row): String = super.getRecordKey(row) + "@" + row.getAs[String]("e1")
+
+  override def getRecordKey(row: InternalRow, schema: StructType): UTF8String =
+    UTF8String.fromString(super.getRecordKey(row, schema).toString + "@" + row.getString(schema.fieldIndex("e1")))
+}

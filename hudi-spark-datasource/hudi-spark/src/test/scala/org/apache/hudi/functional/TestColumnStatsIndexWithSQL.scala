@@ -490,9 +490,12 @@ class TestColumnStatsIndexWithSQL extends ColumnStatIndexTestBase {
     // unpartitioned table - get all file slices
     val fileSlices = fileIndex.prunePartitionsAndGetFileSlices(Seq.empty, Seq())
     var files = cis.getPrunedPartitionsAndFileNames(fileIndex, fileSlices._2)._2
-    // Number of files obtained if file index has include log files as true is double of number of parquet files
+    // Two writes of four files each, then two upserts of the same rows: the first adds a file for
+    // their new keys and a log file to each of the four file groups of the first write, and the
+    // second adds a log file to those five file groups
     val numberOfParquetFiles = 9
-    assertEquals(numberOfParquetFiles * 2, files.size)
+    val numberOfLogFiles = 9
+    assertEquals(numberOfParquetFiles + numberOfLogFiles, files.size)
     assertEquals(numberOfParquetFiles, files.count(f => FSUtils.isBaseFile(f)))
 
     fileIndex = HoodieFileIndex(spark, metaClient, None, commonOpts + ("path" -> basePath), includeLogFiles = false)

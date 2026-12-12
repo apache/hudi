@@ -23,7 +23,6 @@ import org.apache.hudi.common.avro.VariantSchemaUtils;
 import org.apache.hudi.common.avro.VariantShreddingRuntime;
 import org.apache.hudi.common.avro.VariantShreddingSchemaInferrer;
 import org.apache.hudi.common.bloom.BloomFilter;
-import org.apache.hudi.common.bloom.BloomFilterFactory;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.HoodieParquetConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
@@ -46,6 +45,8 @@ import java.util.List;
 import static org.apache.hudi.common.model.HoodieFileFormat.LANCE;
 import static org.apache.hudi.common.model.HoodieFileFormat.PARQUET;
 import static org.apache.hudi.common.util.ParquetUtils.getCompressionCodecName;
+import static org.apache.hudi.core.io.storage.HoodieFileWriterFactory.createBloomFilter;
+import static org.apache.hudi.core.io.storage.HoodieFileWriterFactory.enableBloomFilter;
 
 /**
  * Factory to assist in instantiating a new {@link HoodieInternalRowFileWriter}.
@@ -69,7 +70,9 @@ public class HoodieInternalRowFileWriterFactory {
       throws IOException {
     final String extension = FSUtils.getFileExtension(path.getName());
     if (PARQUET.getFileExtension().equals(extension)) {
-      return newParquetInternalRowFileWriter(path, hoodieTable, writeConfig, schema, tryInstantiateBloomFilter(writeConfig));
+      Option<BloomFilter> bloomFilterOpt = enableBloomFilter(writeConfig.getMetaFieldsMode(), writeConfig, path)
+          ? Option.of(createBloomFilter(writeConfig)) : Option.empty();
+      return newParquetInternalRowFileWriter(path, hoodieTable, writeConfig, schema, bloomFilterOpt);
     } else if (LANCE.getFileExtension().equals(extension)) {
       long maxFileSize = writeConfig.getLongOrDefault(HoodieStorageConfig.LANCE_MAX_FILE_SIZE);
       long allocatorSize = writeConfig.getLongOrDefault(HoodieStorageConfig.LANCE_WRITE_ALLOCATOR_SIZE_BYTES);
@@ -160,20 +163,5 @@ public class HoodieInternalRowFileWriterFactory {
         .allocatorSize(allocatorSize)
         .flushByteWatermark(flushByteWatermark)
         .build();
-  }
-
-  private static Option<BloomFilter> tryInstantiateBloomFilter(HoodieWriteConfig writeConfig) {
-    // NOTE: Currently Bloom Filter is only going to be populated if meta-fields are populated
-    if (writeConfig.populateMetaFields()) {
-      BloomFilter bloomFilter = BloomFilterFactory.createBloomFilter(
-          writeConfig.getBloomFilterNumEntries(),
-          writeConfig.getBloomFilterFPP(),
-          writeConfig.getDynamicBloomFilterMaxNumEntries(),
-          writeConfig.getBloomFilterType());
-
-      return Option.of(bloomFilter);
-    }
-
-    return Option.empty();
   }
 }
