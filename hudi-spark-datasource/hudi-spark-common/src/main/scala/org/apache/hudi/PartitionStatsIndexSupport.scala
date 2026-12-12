@@ -20,20 +20,15 @@
 package org.apache.hudi
 
 import org.apache.hudi.DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT
-import org.apache.hudi.HoodieConversionUtils.toScalaOption
 import org.apache.hudi.HoodieFileIndex.collectReferencedColumns
-import org.apache.hudi.avro.model.{HoodieMetadataColumnStats, HoodieMetadataRecord}
 import org.apache.hudi.common.config.HoodieMetadataConfig
-import org.apache.hudi.common.data.{HoodieData, HoodieListData}
-import org.apache.hudi.common.model.{FileSlice, HoodieRecord}
+import org.apache.hudi.common.model.FileSlice
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.timeline.InstantComparison.{compareTimestamps, GREATER_THAN_OR_EQUALS}
-import org.apache.hudi.common.util.ValidationUtils.checkState
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
-import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieMetadataPayload, HoodieTableMetadataUtil}
+import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieTableMetadataUtil}
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.{getValidIndexedColumns, PARTITION_NAME_COLUMN_STATS}
-import org.apache.hudi.util.{JFunction}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
@@ -79,25 +74,11 @@ class PartitionStatsIndexSupport(spark: SparkSession,
     throw new UnsupportedOperationException("This method is not supported by PartitionStatsIndexSupport")
   }
 
-  override def loadColumnStatsIndexRecords(targetColumns: Seq[String], prunedPartitions: Option[Set[String]] = None, shouldReadInMemory: Boolean): HoodieData[HoodieMetadataColumnStats] = {
-    checkState(targetColumns.nonEmpty)
-    logDebug(s"Loading column stats for columns: ${targetColumns.mkString(", ")}")
-    // For partition stats, we only need column names (no partition name)
-    val rawKeys = targetColumns.map(colName => new ColumnStatsIndexPrefixRawKey(colName))
-    val metadataRecords: HoodieData[HoodieRecord[HoodieMetadataPayload]] =
-      metadataTable.getRecordsByKeyPrefixes(
-        HoodieListData.eager(rawKeys.asJava), HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS, shouldReadInMemory)
-    val columnStatsRecords: HoodieData[HoodieMetadataColumnStats] =
-      //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
-      metadataRecords.map(JFunction.toJavaSerializableFunction(record => {
-          toScalaOption(record.getData.getInsertValue(null, null))
-            .map(metadataRecord => metadataRecord.asInstanceOf[HoodieMetadataRecord].getColumnStatsMetadata)
-            .orNull
-        }))
-        .filter(JFunction.toJavaSerializableFunction(columnStatsRecord => columnStatsRecord != null))
+  override protected def statsPartition: String = HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS
 
-    columnStatsRecords
-  }
+  // The keys of partition stats are of column names alone
+  override protected def statsKeyPrefixes(targetColumns: Seq[String], prunedPartitions: Option[Set[String]]): Seq[ColumnStatsIndexPrefixRawKey] =
+    targetColumns.map(colName => new ColumnStatsIndexPrefixRawKey(colName))
 
   def prunePartitions(fileIndex: HoodieFileIndex, queryFilters: Seq[Expression]): Option[Set[String]] = {
     if (isIndexAvailable && queryFilters.nonEmpty) {

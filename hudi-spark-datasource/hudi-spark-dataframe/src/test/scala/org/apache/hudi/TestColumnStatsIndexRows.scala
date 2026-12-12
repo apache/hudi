@@ -28,7 +28,8 @@ import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
-import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup}
+import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadataUtil, MetadataKeyedLookup}
+import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata}
 
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
@@ -234,6 +235,10 @@ class TestColumnStatsIndexRows {
             readerFactory).collectAsList().asScala.map(toScala))
           assertEquals(expected, actual, s"$name read ${if (inMemory) "in this process" else "by the engine"} after $step")
         }
+        val index = if (partition == HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS) partitionStats else columnStats
+        val prunedPartitions = if (name.endsWith("of partitions")) Some(partitions.toSet) else None
+        assertLoadsTheRowsOfTheRecords(index, tableSchema, () => records().collectAsList().asScala.toSeq, prunedPartitions,
+          HoodieTableMetadataUtil.existingIndexVersionOrDefault(partition, metaClient) == HoodieIndexVersion.V2, s"$name after $step")
         HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(metadata.getMetadataMetaClient, metadata.getMetadataFileSystemView, partition)
           .asScala.foreach(slice => states += ((slice.getBaseFile.isPresent, slice.getLogFiles.count() > 0) match {
             case (true, true) => "base and logs"
@@ -245,6 +250,68 @@ class TestColumnStatsIndexRows {
     } finally {
       metadata.close()
     }
+  }
+
+  /**
+   * Asserts that the loaders of an index, in this process and by the engine, load the rows of the
+   * records of the index, and transpose them into the rows of files the records give.
+   */
+  private def assertLoadsTheRowsOfTheRecords(index: ColumnStatsIndexSupport, tableSchema: StructType,
+                                             records: () => Seq[HoodieMetadataColumnStats], prunedPartitions: Option[Set[String]],
+                                             valueTypes: Boolean, step: String): Unit = {
+    // Records are read again for each use: taking a value out of the bytes of a wrapper consumes them
+    val expected = sorted(records().map(recordRow))
+    // The transposed rows of binary columns hold buffers where the rows of a data frame hold arrays, for
+    // indexes of value types: a data frame of them is not read here
+    val transposedColumns = if (valueTypes) {
+      columns.filter(column => tableSchema(column).dataType != BinaryType)
+    } else {
+      columns
+    }
+    val expectedTransposed = sorted(transpose(records(), tableSchema, transposedColumns))
+    // A data frame of the rows holds the fields the indexes are queried by
+    val loadedFields = Seq(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME, HoodieMetadataPayload.COLUMN_STATS_FIELD_MIN_VALUE,
+      HoodieMetadataPayload.COLUMN_STATS_FIELD_MAX_VALUE, HoodieMetadataPayload.COLUMN_STATS_FIELD_NULL_COUNT,
+      HoodieMetadataPayload.COLUMN_STATS_FIELD_VALUE_COUNT, HoodieMetadataPayload.COLUMN_STATS_FIELD_COLUMN_NAME)
+      .map(ColumnStatsEntryDecoder.RowType.fieldIndex)
+    val expectedLoaded = sorted(records().map(recordRow).map(row => Row.fromSeq(loadedFields.map(row.get))))
+    for (inMemory <- Seq(true, false)) {
+      val mode = if (inMemory) "in this process" else "by the engine"
+      assertEquals(expected, sorted(index.loadColumnStatsIndexRows(columns, prunedPartitions, inMemory).collectAsList().asScala.map(toScala)),
+        s"rows of $step loaded $mode")
+      if (prunedPartitions.isEmpty) {
+        assertEquals(expectedLoaded, sorted(index.load(columns, inMemory).collect().toSeq),
+          s"rows of $step loaded into a data frame $mode")
+      }
+      index.loadTransposed(transposedColumns, inMemory, prunedPartitions) { transposed =>
+        assertEquals(expectedTransposed, sorted(transposed.collect().toSeq), s"rows of $step transposed $mode")
+      }
+    }
+  }
+
+  /**
+   * The rows of files the records transpose into: the file, its value count, and the minimum, the
+   * maximum and the null count of each column in the order of their names, from the values of the
+   * wrappers of the records.
+   */
+  private def transpose(records: Seq[HoodieMetadataColumnStats], tableSchema: StructType, targetColumns: Seq[String]): Seq[Row] = {
+    // The columns of the index: a column the index keeps no statistics of is not transposed
+    val sortedColumns = targetColumns.filter(column => records.exists(_.getColumnName == column)).sorted
+    records.filter(record => targetColumns.contains(record.getColumnName) && !HoodieColumnRangeMetadata.hasUnknownValues(record) && ((record.getMinValue == null && record.getMaxValue == null)
+        || ValueMetadata.getValueMetadata(record.getValueType).canBound(
+          SparkValueMetadataUtils.getValueMetadata(tableSchema(record.getColumnName).dataType, HoodieIndexVersion.V2))))
+      .groupBy(_.getFileName).toSeq.map { case (fileName, fileRecords) =>
+        val byColumn = fileRecords.map(record => record.getColumnName -> record).toMap
+        Row.fromSeq(Seq(fileName, fileRecords.head.getValueCount) ++ sortedColumns.flatMap(column => byColumn.get(column) match {
+          case Some(record) if record.getMinValue != null =>
+            val valueMetadata = ValueMetadata.getValueMetadata(record.getValueType)
+            val dataType = tableSchema(column).dataType
+            Seq(ColumnStatsIndexSupport.extractColStatsValue(record.getMinValue, dataType, valueMetadata, useJava8api = false),
+              ColumnStatsIndexSupport.extractColStatsValue(record.getMaxValue, dataType, valueMetadata, useJava8api = false), record.getNullCount)
+          case Some(record) => Seq(null, null, record.getNullCount)
+          case None => Seq(null, null, null)
+        }))
+      }
   }
 
   private val toRow = HoodieSchemaConversionUtils.createGenericRecordToInternalRowConverter(
