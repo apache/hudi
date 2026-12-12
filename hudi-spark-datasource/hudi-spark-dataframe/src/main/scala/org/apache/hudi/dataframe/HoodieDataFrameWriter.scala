@@ -58,14 +58,14 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, Descending, EqualTo, Expression, If, IsNotNull, IsNull, Literal, SortOrder}
-import org.apache.spark.sql.catalyst.plans.logical.Project
+import org.apache.spark.sql.catalyst.plans.logical.{Join, Project}
 import org.apache.spark.sql.execution.{SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.functions.{coalesce, col, lit, monotonically_increasing_id, size, struct, udf, when}
+import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, lit, monotonically_increasing_id, size, struct, udf, when}
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
 import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstRowOfKey, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
@@ -466,14 +466,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // The file groups a write may not update or replace; none where that is left to conflict resolution.
     val protectedFileGroups = if (allowsUpdatesOfPendingClustering(writeConfig)) Set.empty[HoodieFileGroupId] else pendingClusteringFileGroups
 
+    // Rows that carry their position in the input come with every copy of their key, which the write tasks combine.
+    val combinesCopies = tagged.columns.contains(INPUT_ORDER_COL)
     // Where the last stage of the tagging reads only exchanged rows, its rows are routed by their
     // file group in a map stage of their own, which also counts the inserts of each partition and
     // finds the file groups located rows go to. The inserts are routed once more by the plan made
-    // from those counts. Where that stage reads a source, the inserts are counted by a pass of
-    // their own over the partition paths (the shuffle-stats profiler sizes the write tasks from the
-    // shuffle instead, and a delete keeps only the rows the index locates), and every row is
-    // routed once by the plan.
-    val located = if (readsSourceInLastStage(taggedPlan)) {
+    // from those counts. Where that stage reads a source, or the rows come with the copies of a
+    // key, the inserts are counted by a pass of their own over the partition paths (the shuffle-stats
+    // profiler sizes the write tasks from the shuffle instead, and a delete keeps only the rows the
+    // index locates), and every row is routed once by the plan.
+    val located = if (readsSourceInLastStage(taggedPlan) || combinesCopies) {
       None
     } else {
       Some(routeByFileGroup(spark, taggedPlan, tagged.schema, operation, locatableFileGroups,
@@ -486,7 +488,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         Some(byFileGroup.insertsByPartition)
       case None =>
         val counted = if (profilerMode == PROFILER_METADATA && operation != WriteOperationType.DELETE) {
-          Some(countInserts(tagged, tableConfig.isTablePartitioned))
+          Some(countInserts(tagged, tableConfig.isTablePartitioned, combinesCopies))
         } else {
           None
         }
@@ -587,22 +589,28 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         (ConfigUtils.isTrackingEventTimeWatermark(writeConfig.getProps) && ConfigUtils.getEventTimeFieldName(writeConfig.getProps) != null),
       combineRecords = combinesInTask(spec, writeConfig, tableConfig),
       sqlConfOverrides = writeTaskConfOverrides(spec, writeConfig),
-      bucketIndexed = bucketIndexed)
+      bucketIndexed = bucketIndexed,
+      combinesCopies = combinesCopies)
 
     // Each row takes the bucket the plan gives it once its write task has read it. Within a
     // bucket, the inserts that pad the file group come before its tagged updates, so the write
     // task sees from the first row whether the run pads. Combining in the write task also needs
-    // the records of a key next to each other. Inserts come in key order, so that a write task
-    // Spark runs again rolls over to the next file group after the same keys.
+    // the records of a key next to each other, the copy to keep first. Inserts come in key order,
+    // so that a write task Spark runs again rolls over to the next file group after the same keys.
     val combines = combinesInTask(spec, writeConfig, tableConfig)
+    val copyOrder = if (combinesCopies) {
+      prepared.combine.toSeq.flatMap(_.ordering).map(column => SortOrder(boundTo(tagged, column), Descending))
+    } else {
+      Seq.empty
+    }
     val sortedRows = HoodieSqlExecution.withActiveSession(spark) {
       val routedRows = RoutingBucketExec(RoutedRowsExec(exchanges, writeTasks), buckets,
         AttributeReference(ROUTING_BUCKET_COL, StringType)())
       val recordKey = routedRows.output(routedSchema.fieldIndex(HoodieRecord.RECORD_KEY_METADATA_FIELD))
       val taggedFileId = routedRows.output(fileIdOrdinal)
       val sortOrder = Seq(routedRows.output(bucketOrdinal), IsNotNull(taggedFileId),
-        if (combines) recordKey else CaseWhen(Seq((IsNull(taggedFileId), recordKey))))
-      SortExec(sortOrder.map(SortOrder(_, Ascending)), global = false, routedRows).execute()
+        if (combines || combinesCopies) recordKey else CaseWhen(Seq((IsNull(taggedFileId), recordKey))))
+      SortExec(sortOrder.map(SortOrder(_, Ascending)) ++ copyOrder, global = false, routedRows).execute()
     }
     if (profilerMode == PROFILER_SHUFFLE_STATS) {
       spark.sparkContext.setJobDescription(s"hudi dataframe write: ${writeTasks.length} write tasks and commit ($operation)")
@@ -1155,7 +1163,33 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    */
   private def firstCopies(rows: Dataset[Row], order: CopyOrder): Dataset[Row] =
     FirstRowOfKey.of(rows, order.keys.map(expressionOf(rows, _)),
-      order.ordering.map(column => SortOrder(expressionOf(rows, column), Descending))).drop(INPUT_ORDER_COL)
+      order.ordering.map(column => SortOrder(expressionOf(rows, column), Descending)))
+
+  /** The rows with every copy of each key: the plan of `rows` without the copies kept by [[firstCopies]]. */
+  private def withEveryCopy(rows: Dataset[Row]): Dataset[Row] = sparkAdapter.getUnsafeUtils.createDataFrameFrom(
+    rows.sparkSession, rows.queryExecution.analyzed.transform { case first: FirstRowOfKey => first.child })
+
+  /** Whether a join of the tagged rows takes the copies kept by [[firstCopies]]. */
+  private def joinsCopiesKept(rows: Dataset[Row]): Boolean = rows.queryExecution.analyzed.exists {
+    case join: Join => join.left.exists(_.isInstanceOf[FirstRowOfKey])
+    case _ => false
+  }
+
+  /**
+   * Whether the copies of a key can be left to the write task, which the routing brings them to: the file group the
+   * key is located in, or the slot its hash takes among the inserts of its partition. A global index of a partitioned
+   * table can locate the copies of a key that come with different partitions apart, and the shuffle-stats profiler
+   * splits the rows of a slot over write tasks. A clause of a MERGE INTO, and a row that deletes by its content,
+   * decide whether a copy is written at all, which is for the copy kept to decide.
+   */
+  private def combinesCopiesInWriteTask(spec: DataFrameWriteSpec,
+                                        writeConfig: HoodieWriteConfig,
+                                        tableConfig: HoodieTableConfig,
+                                        rows: DataFrame): Boolean =
+    spec.mergeClauses.isEmpty && !spec.locationFromMetaColumns &&
+      spec.parameters.getOrElse(PROFILER, PROFILER_METADATA) == PROFILER_METADATA &&
+      !(SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && tableConfig.isTablePartitioned) &&
+      deleteMarkerOf(rows, writeConfig, tableConfig).isEmpty
 
   /** The expression of a column over the output of `rows`. */
   private def expressionOf(rows: DataFrame, column: Column): Expression = rows.select(column).queryExecution.analyzed match {
@@ -1171,7 +1205,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * that carry their location are tagged already, and inserts and overwrites never tag. The
    * join brings the `storedColumns` of the located rows along, null for a row it does not locate.
    * Where the write combines the rows of a key by `combine`, the copies of a key are combined in the
-   * stage of the tagging, and the record level index is asked for the keys of every row.
+   * stage of a join of the tagging, and the record level index is asked for the keys of every row.
+   * Where no join of the tagging takes them, every copy is tagged, with its position in the input,
+   * and the write task combines them.
    *
    * @return the tagged rows and, where the tagging bounds it, the number of file groups they can be located in.
    */
@@ -1285,7 +1321,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (resolveTagged(joined, globalIndex, updatePartitionPath, deleteMarker, rowOp, settleDeletes,
         writeConfig.getBasePath, storedOrderingFields, storedKeys), locatable)
     }
-    (withLocationDetail(tagged), locatableFileGroups)
+    val copiesInTask = combine.isDefined &&
+      combinesCopiesInWriteTask(spec, writeConfig, table.getMetaClient.getTableConfig, prepared) && !joinsCopiesKept(tagged)
+    val combinedRows = if (copiesInTask) withEveryCopy(tagged) else if (combine.isDefined) tagged.drop(INPUT_ORDER_COL) else tagged
+    (withLocationDetail(combinedRows), locatableFileGroups)
   }
 
   /**
@@ -1758,11 +1797,22 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /**
    * The number of inserts of each partition, the tagged rows without a file group, by one
-   * aggregation over their partition paths alone.
+   * aggregation over their partition paths alone. Where the rows come with the copies of a key,
+   * the inserts are the distinct keys, estimated by a sketch of each partition, which needs no
+   * exchange of the keys.
    */
-  private def countInserts(tagged: Dataset[Row], partitioned: Boolean): Map[String, Long] = {
-    val inserts = tagged.filter(col(TAGGED_FILE_ID_COL).isNull).select(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
-    if (partitioned) {
+  private def countInserts(tagged: Dataset[Row], partitioned: Boolean, copies: Boolean = false): Map[String, Long] = {
+    val untagged = tagged.filter(col(TAGGED_FILE_ID_COL).isNull)
+    val inserts = untagged.select(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
+    if (copies) {
+      val distinctKeys = approx_count_distinct(col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
+      if (partitioned) {
+        untagged.groupBy(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)).agg(distinctKeys)
+          .collect().map(row => (row.getString(0), row.getLong(1))).toMap
+      } else {
+        Map(BaseKeyGenerator.EMPTY_PARTITION -> untagged.agg(distinctKeys).head().getLong(0))
+      }
+    } else if (partitioned) {
       inserts.groupBy(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)).count()
         .collect().map(row => (row.getString(0), row.getLong(1))).toMap
     } else {

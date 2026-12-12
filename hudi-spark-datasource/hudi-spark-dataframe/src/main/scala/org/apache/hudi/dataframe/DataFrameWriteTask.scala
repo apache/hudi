@@ -42,6 +42,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -86,6 +87,9 @@ case class AvroRecordSpec(sourceSchema: String,
  * records of a key are reduced to one with the table's record merger before they reach a handle,
  * which is how the write combines records whose merging a window over the ordering fields
  * cannot express (payload classes, custom mergers).
+ *
+ * <p>With {@code combinesCopies}, the rows of a key come next to each other within a bucket, the
+ * copy the write keeps first, and only that copy is written.
  */
 class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                          table: HoodieTable[InternalRow, _, _, _],
@@ -106,7 +110,8 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
                          recordBasedInserts: Boolean,
                          combineRecords: Boolean,
                          sqlConfOverrides: Map[String, String],
-                         bucketIndexed: Boolean = false) extends Serializable {
+                         bucketIndexed: Boolean = false,
+                         combinesCopies: Boolean = false) extends Serializable {
 
   import DataFrameWriteTask.RecordFactory
 
@@ -143,7 +148,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
 
     val taskContextSupplier = table.getTaskContextSupplier
     val statuses = new ListBuffer[WriteStatus]()
-    val buffered = iter.buffered
+    val buffered = (if (combinesCopies) firstCopies(iter) else iter).buffered
 
     while (buffered.hasNext) {
       val head = buffered.head
@@ -169,6 +174,24 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
       }
     }
     statuses.iterator
+  }
+
+  /** The first row of each key of a bucket, of rows that come with the copies of a key next to each other. */
+  private def firstCopies(rows: Iterator[InternalRow]): Iterator[InternalRow] = {
+    // The rows may share one buffer, so what is compared with the next row is copied.
+    var bucket: UTF8String = null
+    var key: UTF8String = null
+    rows.filter { row =>
+      val rowBucket = row.getUTF8String(bucketOrdinal)
+      val rowKey = row.getUTF8String(HoodieRecord.RECORD_KEY_META_FIELD_ORD)
+      if (key != null && rowKey == key && rowBucket == bucket) {
+        false
+      } else {
+        bucket = rowBucket.clone()
+        key = rowKey.clone()
+        true
+      }
+    }
   }
 
   /** Writes a bucket run, failing as the write client's write of a bucket of the type fails. */

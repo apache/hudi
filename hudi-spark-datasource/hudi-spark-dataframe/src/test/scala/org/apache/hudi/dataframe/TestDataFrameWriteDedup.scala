@@ -18,6 +18,7 @@
 package org.apache.hudi.dataframe
 
 import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions}
+import org.apache.hudi.common.fs.FSUtils
 
 import org.apache.spark.ListenerBusTestUtils
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
@@ -331,5 +332,61 @@ class TestDataFrameWriteDedup {
       Assertions.assertEquals(tagging.size, nodes.count(_.isInstanceOf[FirstRowOfKeyExec]), s"$index: ${nodes.map(_.nodeName)}")
       Assertions.assertEquals(exchanges(uncombined), exchanges(nodes), s"$index: exchanges of ${nodes.map(_.nodeName)}")
     }
+  }
+
+  /** Writes `setup` and then `incoming` with `operation` on the DataFrame write path, returning the nodes of the tagged plan of the last write. */
+  private def taggedPlanOfWrite(name: String, opts: Map[String, String], setup: Seq[Rec], operation: String,
+                                incoming: Seq[Seq[Rec]]): (Seq[SparkPlan], Seq[Rec]) = {
+    val path = tempDir.resolve(name).toString
+    val enabled = opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true")
+    if (setup.nonEmpty) {
+      write(Seq(setup), "insert", path, enabled)
+    }
+    val plan = taggedPlanOf(write(incoming, operation, path, enabled))
+    (nodesOf(plan), read(path))
+  }
+
+  @Test
+  def testWriteTasksCombineTheCopiesOfAKeyWhereNoJoinOfTheTaggingTakesThem(): Unit = {
+    // An insert, an upsert into an empty table and an upsert under a bucket index locate their rows without a join,
+    // and the routing brings the copies of a key to one write task, which keeps one: the tagged plan reads the input
+    // with neither an exchange nor a choice of the copies of its own.
+    val eventTime = "EVENT_TIME_ORDERING"
+    val cases = Seq(
+      ("insert", tableOptions("COPY_ON_WRITE", "SIMPLE", eventTime, partitioned = true) + ("hoodie.combine.before.insert" -> "true"),
+        stored, "insert", inserts, false),
+      ("upsert_into_an_empty_table", tableOptions("COPY_ON_WRITE", "SIMPLE", eventTime, partitioned = true), Seq.empty[Rec], "upsert",
+        upserts, false),
+      ("upsert_into_an_empty_unpartitioned_table", tableOptions("MERGE_ON_READ", "GLOBAL_SIMPLE", "COMMIT_TIME_ORDERING", partitioned = false),
+        Seq.empty[Rec], "upsert", upserts, true),
+      ("bucket_index", tableOptions("MERGE_ON_READ", "BUCKET", eventTime, partitioned = true), stored, "upsert", upserts, false))
+    cases.foreach { case (name, opts, setup, operation, incoming, byKeyAlone) =>
+      val (nodes, rows) = taggedPlanOfWrite(s"write_task_$name", opts, setup, operation, incoming)
+      Assertions.assertEquals(expected(setup, incoming, byKeyAlone, eventTime = opts("hoodie.write.record.merge.mode") == eventTime,
+        combines = true), rows, name)
+      Assertions.assertEquals(Seq.empty, nodes.map(_.nodeName).filter(node => node == "Window" || node == "FirstRowOfKey"), name)
+      Assertions.assertEquals(0, exchanges(nodes), s"$name: exchanges of ${nodes.map(_.nodeName)}")
+    }
+  }
+
+  @Test
+  def testTheCopiesOfAKeyAreOneInsertOfTheSizingOfNewFiles(): Unit = {
+    // 100 records of the estimated size fill a base file: 450 keys with three copies each make ceil(450 / 100) = 5
+    // new-file buckets, as the distinct keys do, and not ceil(1350 / 100) = 14.
+    val keys = (0 until 450).map(i => f"k$i%03d")
+    val copies = (0 until 3).map(copy => keys.map(key => (key, "p0", copy.toLong, s"v$copy")))
+    val opts = Map(
+      "hoodie.parquet.max.file.size" -> "10000",
+      "hoodie.copyonwrite.record.size.estimate" -> "100",
+      "hoodie.combine.before.insert" -> "true",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "",
+      DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
+    val rows = writeOnBothPaths("sizing_of_copies", opts, Seq("insert" -> copies))
+    Assertions.assertEquals(keys.map(key => (key, "p0", 2L, "v2")), rows)
+    // A bucket names the file groups it opens, and rolls over to more of them on size.
+    val buckets = spark.read.format("hudi").load(tempDir.resolve("sizing_of_copies_true").toString)
+      .select("_hoodie_file_name").distinct().collect()
+      .map(row => FSUtils.getFileId(row.getString(0))).map(fileId => fileId.substring(0, fileId.lastIndexOf('-'))).distinct
+    Assertions.assertEquals(5, buckets.length, s"new-file buckets ${buckets.toSeq}")
   }
 }
