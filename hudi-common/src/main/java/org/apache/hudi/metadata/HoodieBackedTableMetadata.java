@@ -88,6 +88,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -363,6 +364,9 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
         "Record index is not initialized in MDT");
 
     return dataCleanupManager.ensureDataCleanupOnException(v -> {
+      if (readsIndexEntriesFromStoredBytes()) {
+        return lookUpRecordIndexLocations(recordKeys, dataTablePartition).mapToPair(location -> location);
+      }
       // TODO [HUDI-9544]: Metric does not work for rdd based API due to lazy evaluation.
       HoodieData<RecordIndexRawKey> rawKeys = recordKeys.map(RecordIndexRawKey::new);
       return readIndexRecordsWithKeys(rawKeys, MetadataPartitionType.RECORD_INDEX.getPartitionPath(), dataTablePartition)
@@ -444,6 +448,42 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     } catch (IOException e) {
       throw new HoodieIOException("Error reading the entries of " + fileSlice.getFileGroupId() + " for " + sortedKeyPrefixes.size() + " key prefixes", e);
     }
+  }
+
+  /**
+   * The locations of the record keys in the record index, looked up in the file slices that hold
+   * them from the stored bytes of their entries.
+   */
+  private HoodieData<Pair<String, HoodieRecordGlobalLocation>> lookUpRecordIndexLocations(HoodieData<String> recordKeys, Option<String> dataTablePartition) {
+    String partitionName = RECORD_INDEX.getPartitionPath();
+    List<FileSlice> fileSlices = partitionFileSliceMap.computeIfAbsent(partitionName,
+        k -> HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(metadataMetaClient, getMetadataFileSystemView(), partitionName));
+    checkState(!fileSlices.isEmpty(), "No file slices found for partition: " + partitionName);
+    HoodieData<String> keys = recordKeys.map(RecordIndexRawKey::new).map(RecordIndexRawKey::encode);
+    return lookupInFileSlices(keys, partitionName, fileSlices, dataTablePartition, this::lookUpRecordIndexLocations);
+  }
+
+  /** The locations of the keys, which ascend in UTF-8 byte order, that a file slice of the record index holds. */
+  private ClosableIterator<Pair<String, HoodieRecordGlobalLocation>> lookUpRecordIndexLocations(Collection<String> sortedKeys, FileSlice fileSlice) {
+    List<Pair<String, HoodieRecordGlobalLocation>> locations = new ArrayList<>();
+    if (sortedKeys.isEmpty()) {
+      return ClosableIterator.wrap(locations.iterator());
+    }
+    Map<HoodieSchema, RecordIndexValueDecoder> decoders = new IdentityHashMap<>();
+    try (MetadataKeyedLookup lookup = openIndexLookup(fileSlice)) {
+      for (String key : sortedKeys) {
+        if (lookup.seekTo(StringUtils.getUTF8Bytes(key))) {
+          decoders.computeIfAbsent(lookup.getValueSchema(), RecordIndexValueDecoder::new).decode(
+              lookup.getValueBytes(), lookup.getValueOffset(), lookup.getValueLength(),
+              (partition, fileIdEncoding, fileIdHighBits, fileIdLowBits, fileIndex, fileId, instantTime) ->
+                  locations.add(Pair.of(key, HoodieTableMetadataUtil.getLocationFromRecordIndexInfo(partition.toString(), fileIdEncoding,
+                      fileIdHighBits, fileIdLowBits, fileIndex, fileId.toString(), instantTime))));
+        }
+      }
+    } catch (IOException e) {
+      throw new HoodieIOException("Error looking " + sortedKeys.size() + " keys up in " + fileSlice.getFileGroupId(), e);
+    }
+    return ClosableIterator.wrap(locations.iterator());
   }
 
   /**
@@ -551,6 +591,9 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
         "Record index is not initialized in MDT");
 
     return dataCleanupManager.ensureDataCleanupOnException(v -> {
+      if (readsIndexEntriesFromStoredBytes()) {
+        return lookUpRecordIndexLocations(recordKeys, Option.empty()).map(Pair::getValue);
+      }
       HoodieData<RecordIndexRawKey> rawKeys = recordKeys.map(RecordIndexRawKey::new);
       return readIndexRecords(rawKeys, RECORD_INDEX.getPartitionPath(), Option.empty())
           .map(r -> r.getData().getRecordGlobalLocation());

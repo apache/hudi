@@ -30,7 +30,7 @@ import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.io.util.IOUtils
-import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType, RecordIndexValueDecoder}
+import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType, RecordIndexRawKey, RecordIndexValueDecoder}
 
 import org.apache.avro.util.Utf8
 import org.apache.spark.api.java.JavaSparkContext
@@ -261,10 +261,10 @@ class TestMetadataKeyedLookup {
       val slice = slices.get(0)
       Assertions.assertTrue(slice.getBaseFile.isPresent, s"base file of $slice")
       Assertions.assertTrue(slice.getLogFiles.count() >= 4, s"log files of $slice")
-      val expected = metadata.readRecordIndexLocationsWithKeys(HoodieListData.eager(lookedUp.asJava))
-        .collectAsList().asScala.map(pair => pair.getKey -> pair.getValue).toMap
+      val expected = readRecords(metadata, lookedUp, None)
       val actual = lookUp(metadata, slice, lookedUp)
       Assertions.assertEquals(expected, actual)
+      Assertions.assertEquals(expected, readLocations(metadata, lookedUp, None))
       Assertions.assertEquals(lookedUp.filter(live).toSet, actual.keySet)
       Assertions.assertTrue(actual.size > 5000 && actual.size < lookedUp.size - 500, s"${actual.size} of ${lookedUp.size} keys located")
     } finally {
@@ -333,12 +333,14 @@ class TestMetadataKeyedLookup {
         val expected = if (keys.isEmpty) {
           Map.empty[String, HoodieRecordGlobalLocation]
         } else {
-          metadata.readRecordIndexLocationsWithKeys(HoodieListData.eager(keys.asJava), HOption.ofNullable(dataPartition.orNull))
-            .collectAsList().asScala.map(pair => pair.getKey -> pair.getValue).toMap
+          readRecords(metadata, keys, dataPartition)
         }
         val actual = lookUp(metadata, slice, keys)
         val state = s"file slice ${slice.getFileId} with base file ${slice.getBaseFile.isPresent} and ${slice.getLogFiles.count()} log files after $step"
         Assertions.assertEquals(expected, actual, state)
+        if (keys.nonEmpty) {
+          Assertions.assertEquals(expected, readLocations(metadata, keys, dataPartition), state)
+        }
         located ++= actual.toSeq.map { case (key, location) => (location.getPartitionPath, key) }
         locatedByRecordReader ++= expected.toSeq.map { case (key, location) =>
           (key, location.getPartitionPath, location.getFileId, location.getInstantTime, true)
@@ -363,6 +365,24 @@ class TestMetadataKeyedLookup {
     } finally {
       metadata.close()
     }
+  }
+
+  /** The locations of the keys in the record index, from the records the record reader reads for them. */
+  private def readRecords(metadata: HoodieBackedTableMetadata, keys: Seq[String], dataPartition: Option[String]): Map[String, HoodieRecordGlobalLocation] =
+    metadata.readIndexRecordsWithKeys(HoodieListData.eager(keys.map(new RecordIndexRawKey(_)).asJava),
+      MetadataPartitionType.RECORD_INDEX.getPartitionPath, HOption.ofNullable(dataPartition.orNull))
+      .collectAsList().asScala.map(pair => pair.getKey -> pair.getValue.getRecordGlobalLocation).toMap
+
+  /** The locations of the keys in the record index, as the metadata table reads them. */
+  private def readLocations(metadata: HoodieBackedTableMetadata, keys: Seq[String], dataPartition: Option[String]): Map[String, HoodieRecordGlobalLocation] = {
+    val locations = metadata.readRecordIndexLocationsWithKeys(HoodieListData.eager(keys.asJava), HOption.ofNullable(dataPartition.orNull))
+      .collectAsList().asScala.map(pair => pair.getKey -> pair.getValue)
+    Assertions.assertEquals(locations.map(_._1).distinct.size, locations.size, "keys located twice")
+    if (dataPartition.isEmpty) {
+      Assertions.assertEquals(locations.map(_._2.toString).sorted,
+        metadata.readRecordIndexLocations(HoodieListData.eager(keys.asJava)).collectAsList().asScala.map(_.toString).sorted)
+    }
+    locations.toMap
   }
 
   /** The locations of the keys a file slice of the record index holds, by the keyed lookup of their stored bytes. */
