@@ -1978,9 +1978,9 @@ object HoodieDataFrameWriter {
   private val MERGE_CLAUSE_COL = "_hoodie_merge_clause"
   private val BUCKET_ID_COL = "_hoodie_bucket_id"
   private val LOOKUP_KEY_COL = "_hoodie_lookup_key"
-  val ROW_OP_COL = "_hoodie_row_op"
-  val ROW_OP_UPSERT = "U"
-  val ROW_OP_DELETE = "D"
+  private val ROW_OP_COL = "_hoodie_row_op"
+  private val ROW_OP_UPSERT = "U"
+  private[dataframe] val ROW_OP_DELETE = "D"
   private val DELETE_MARKER_COL = HoodieRecord.HOODIE_IS_DELETED_FIELD
 
   /** The columns the write adds to the rows it writes, which an input column of the same name would clash with. */
