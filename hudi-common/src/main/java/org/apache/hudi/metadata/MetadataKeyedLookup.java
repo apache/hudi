@@ -133,7 +133,7 @@ public final class MetadataKeyedLookup implements Closeable {
       if (baseFile.getPathInfo() != null) {
         reader.withFileSize(baseFile.getPathInfo().getLength());
       }
-      lookup.sources.add(new HFileSource(reader.build(), baseFile.getStoragePath(), null));
+      lookup.sources.add(new HFileSource(reader.build(), baseFile.getStoragePath(), null, true));
     }
     List<HoodieLogFile> logFiles = fileSlice.getLogFiles()
         .sorted(HoodieLogFile.getLogFileComparator()).collect(Collectors.toList());
@@ -267,6 +267,26 @@ public final class MetadataKeyedLookup implements Closeable {
     return sources.get(versions[version]).deletes;
   }
 
+  /** Whether a version of the current key of the scan, 0 for the newest, is the one of the base file. */
+  public boolean isInBaseFile(int version) {
+    return sources.get(versions[version]).baseFile;
+  }
+
+  /**
+   * Makes a version of the current key of the scan, 0 for the newest, the one the value getters
+   * return, and returns whether it has a value: a delete has none.
+   */
+  public boolean readVersion(int version) throws IOException {
+    Source source = sources.get(versions[version]);
+    if (source.deletes) {
+      return false;
+    }
+    HFileSource hfile = (HFileSource) source;
+    value = hfile.reader.getKeyValue().get();
+    valueSchema = hfile.schema(schemas);
+    return true;
+  }
+
   private static int compareKeys(Source left, Source right) {
     return IOUtils.compareTo(left.keyBytes(), left.keyOffset(), left.keyLength(),
         right.keyBytes(), right.keyOffset(), right.keyLength());
@@ -323,9 +343,11 @@ public final class MetadataKeyedLookup implements Closeable {
   private abstract static class Source implements Closeable {
     // Whether a key of the source is a delete of the key
     final boolean deletes;
+    final boolean baseFile;
 
-    Source(boolean deletes) {
+    Source(boolean deletes, boolean baseFile) {
       this.deletes = deletes;
+      this.baseFile = baseFile;
     }
 
     /** Whether the source has the key, which is not smaller than the key of the seek before. */
@@ -364,8 +386,8 @@ public final class MetadataKeyedLookup implements Closeable {
     // The entry a scan is at, null past the last one
     private KeyValue current;
 
-    HFileSource(HFileReaderFactory readerFactory, StoragePath path, String statedSchema) {
-      super(false);
+    HFileSource(HFileReaderFactory readerFactory, StoragePath path, String statedSchema, boolean baseFile) {
+      super(false, baseFile);
       this.readerFactory = readerFactory;
       this.path = path;
       this.statedSchema = statedSchema;
@@ -453,7 +475,7 @@ public final class MetadataKeyedLookup implements Closeable {
     private int position;
 
     DeleteBlockSource(HoodieDeleteBlock block) {
-      super(true);
+      super(true, false);
       this.block = block;
     }
 
@@ -533,7 +555,7 @@ public final class MetadataKeyedLookup implements Closeable {
       HoodieLogBlock.HoodieLogBlockContentLocation location = dataBlock.getBlockContentLocation().get();
       if (dataBlock instanceof HoodieHFileDataBlock) {
         sources.add(new HFileSource(((HoodieHFileDataBlock) dataBlock).hfileReaderFactory(props),
-            location.getLogFile().getPath(), dataBlock.getLogBlockHeader().get(HeaderMetadataType.SCHEMA)));
+            location.getLogFile().getPath(), dataBlock.getLogBlockHeader().get(HeaderMetadataType.SCHEMA), false));
       } else if (dataBlock instanceof HoodieNativeLogDataBlock) {
         sources.add(nativeHFileSource(location));
       } else {
@@ -553,7 +575,7 @@ public final class MetadataKeyedLookup implements Closeable {
         throw new HoodieMetadataException("Cannot look keys up in " + logFile + ", which is not an HFile");
       }
       return new HFileSource(HFileReaderFactory.builder().withStorage(location.getStorage()).withProps(props)
-          .withPath(logFile.getPath()).withFileSize(location.getBlockSize()).build(), logFile.getPath(), null);
+          .withPath(logFile.getPath()).withFileSize(location.getBlockSize()).build(), logFile.getPath(), null, false);
     }
 
     @Override

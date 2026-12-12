@@ -208,6 +208,11 @@ public enum ValueType {
 
   private static ValueType[] myEnumValues;
 
+  /** The class of the wrapper the minimum and the maximum of a value of the type are stored in. */
+  public Class<?> getPrimitiveWrapperClass() {
+    return primitiveWrapperType.getWrapperClass();
+  }
+
   public static ValueType fromOrdinal(int i) {
     if (ValueType.myEnumValues == null) {
       ValueType.myEnumValues = ValueType.values();
