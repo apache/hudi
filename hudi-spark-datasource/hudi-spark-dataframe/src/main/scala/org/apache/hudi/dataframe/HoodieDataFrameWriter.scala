@@ -26,7 +26,7 @@ import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.data.HoodieData.HoodieDataCacheKey
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieTableType, OverwriteWithLatestAvroPayload, WriteOperationType}
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieBaseFile, HoodieCommitMetadata, HoodieFileFormat, HoodieFileGroupId, HoodiePayloadProps, HoodieRecord, HoodieRecordLocation, HoodieRecordMerger, HoodieTableType, OverwriteWithLatestAvroPayload, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
@@ -231,6 +231,14 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /** The schema of the rows the write hands to the file writers: the one the clauses of a MERGE INTO give them, or that of the input. */
   private def writtenSchema(spec: DataFrameWriteSpec): StructType = spec.mergeClauses.map(_.outputSchema).getOrElse(spec.inputSchema)
+
+  /**
+   * Whether an update whose ordering value equals that of the stored row applies, as
+   * `DefaultHoodieRecordPayload` reads it from the write config.
+   */
+  private def updatesOnSameOrdering(writeConfig: HoodieWriteConfig): Boolean =
+    java.lang.Boolean.parseBoolean(writeConfig.getProps.getProperty(HoodiePayloadProps.UPDATE_ON_SAME_PAYLOAD_ORDERING_FIELD_PROP_KEY,
+      HoodiePayloadProps.DEFAULT_UPDATE_ON_SAME_PAYLOAD_ORDERING_FIELD_PROP_VALUE))
 
   /** The fields the write orders the records of a key by, none under commit-time ordering. */
   private def orderingFieldsOf(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Seq[String] =
@@ -467,7 +475,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         increment(mergeClauseWriteCounts, writeConfig.getBasePath)
         val dataColumns = clauses.targetOutput.filterNot(attr => droppedColumns.contains(attr.name))
         (requireVectorDimensions(
-          applyMergeClauses(located, clauses, dataColumns, stored, orderingFieldsOf(writeConfig, tableConfig)), spec),
+          applyMergeClauses(located, clauses, dataColumns, stored, orderingFieldsOf(writeConfig, tableConfig),
+            updatesOnSameOrdering(writeConfig)), spec),
           prepared.copy(dataSchema = StructType(dataColumns.map(attr => StructField(attr.name, attr.dataType)))))
       case None => (located, prepared)
     }
@@ -714,13 +723,14 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * the columns of the source, the `dataColumns` of the table it writes. A matched clause reads
    * the stored row from the `stored` columns the tagging brought along. Under event-time ordering
    * an update whose `orderingFields` are behind those of the stored row is dropped, and the stored
-   * row stays.
+   * row stays, as is one whose `orderingFields` equal them unless `updatesOnSameOrdering`.
    */
   private def applyMergeClauses(tagged: Dataset[Row],
                                 clauses: MergeIntoClauses,
                                 dataColumns: Seq[Attribute],
                                 stored: Seq[Attribute],
-                                orderingFields: Seq[String]): Dataset[Row] = {
+                                orderingFields: Seq[String],
+                                updatesOnSameOrdering: Boolean): Dataset[Row] = {
     val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
     val storedNames = stored.zipWithIndex.map { case (attr, index) => attr.exprId -> (STORED_VALUE_COL_PREFIX + index) }.toMap
     def column(expression: Expression): Column = sparkAdapter.createColumnFromExpression(expression)
@@ -771,10 +781,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       written
     } else {
       val updates = col(TAGGED_FILE_ID_COL).isNotNull && col(ROW_OP_COL) === ROW_OP_UPSERT
-      // An equal ordering value lets the update apply.
-      val notBehind = struct(compared.zipWithIndex.map { case (field, index) => col(quoted(field)).as(index.toString) }: _*) >=
-        struct(compared.indices.map(index => col(STORED_ORDERING_COL_PREFIX + index).as(index.toString)): _*)
-      written.filter(!updates || notBehind).drop(compared.indices.map(STORED_ORDERING_COL_PREFIX + _): _*)
+      val ordering = struct(compared.zipWithIndex.map { case (field, index) => col(quoted(field)).as(index.toString) }: _*)
+      val storedOrdering = struct(compared.indices.map(index => col(STORED_ORDERING_COL_PREFIX + index).as(index.toString)): _*)
+      val applies = if (updatesOnSameOrdering) ordering >= storedOrdering else ordering > storedOrdering
+      written.filter(!updates || applies).drop(compared.indices.map(STORED_ORDERING_COL_PREFIX + _): _*)
     }
   }
 

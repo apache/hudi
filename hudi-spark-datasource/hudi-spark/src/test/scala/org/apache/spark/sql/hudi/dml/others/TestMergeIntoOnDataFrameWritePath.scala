@@ -517,6 +517,23 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  for (updateOnSameOrdering <- Seq(true, false)) {
+    test(s"Test MergeInto applies an update whose ordering value equals the stored one as the payload class does ($updateOnSameOrdering)") {
+      // The update of key 2 comes with the stored ts.
+      val expected = if (updateOnSameOrdering) {
+        afterOrderedMerges
+      } else {
+        afterOrderedMerges.map(row => if (row.head == 2L) Seq(2L, "a2", "b2", "c2", 10L, "p1") else row)
+      }
+      withSQLConf("hoodie.payload.update.on.same.ordering.field" -> updateOnSameOrdering.toString) {
+        assertResult(expected, "the RDD write path")(mergeWithClausesInPlan(
+          "SIMPLE", partitioned = true, dataFrameWritePath = false, orderedSourceRows, orderedMerges, orderingField = true))
+        assertResult(expected, "the DataFrame write path")(mergeWithClausesInPlan(
+          "SIMPLE", partitioned = true, dataFrameWritePath = true, orderedSourceRows, orderedMerges, orderingField = true))
+      }
+    }
+  }
+
   test("Test MergeInto deletes by its clauses in the plan of the write under the merge handle that merges through the record merger") {
     withSQLConf("hoodie.write.merge.handle.class" -> "org.apache.hudi.io.HoodieWriteMergeHandle") {
       for (dataFrameWritePath <- Seq(false, true)) {
