@@ -116,15 +116,15 @@ public class BucketBulkInsertDataInternalWriterHelper extends BulkInsertDataInte
       }
       String partitionPath = String.valueOf(fileId.getLeft());
       log.info("Creating new file for partition path {}", partitionPath);
-      HoodieRowCreateHandle rowCreateHandle = new HoodieRowCreateHandle(hoodieTable, writeConfig, partitionPath, getNextBucketFileId(bucketId),
-          instantTime, taskPartitionId, taskId, taskEpochId, structType, shouldPreserveHoodieMetadata);
+      HoodieRowCreateHandle rowCreateHandle = trackHandle(new HoodieRowCreateHandle(hoodieTable, writeConfig, partitionPath, getNextBucketFileId(bucketId),
+          instantTime, taskPartitionId, taskId, taskEpochId, structType, shouldPreserveHoodieMetadata));
       handles.put(fileId, rowCreateHandle);
     }
     return handles.get(fileId);
   }
 
   @Override
-  public void close() throws IOException {
+  protected void closeOpenHandles() throws IOException {
     for (HoodieRowCreateHandle handle : handles.values()) {
       log.info("Closing bulk insert file {}", handle.getFileName());
       writeStatusList.add(handle.close());
