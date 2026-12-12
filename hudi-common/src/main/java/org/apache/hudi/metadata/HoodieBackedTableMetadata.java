@@ -38,6 +38,7 @@ import org.apache.hudi.common.expression.Predicates;
 import org.apache.hudi.common.function.SerializableBiFunction;
 import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.function.SerializableFunctionUnchecked;
+import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieAvroRecord;
 import org.apache.hudi.common.model.HoodieFileGroupId;
@@ -274,6 +275,17 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
    */
   private HoodieData<HoodieRecord<HoodieMetadataPayload>> lookupIndexRecords(HoodieData<String> keys, String partitionName, List<FileSlice> fileSlices,
                                                                              Option<String> dataTablePartition) {
+    boolean isSecondaryIndex = MetadataPartitionType.fromPartitionPath(partitionName).equals(MetadataPartitionType.SECONDARY_INDEX);
+    return lookupInFileSlices(keys, partitionName, fileSlices, dataTablePartition,
+        (sortedKeys, fileSlice) -> lookupRecordsItr(partitionName, sortedKeys, fileSlice, !isSecondaryIndex));
+  }
+
+  /**
+   * Looks the keys up in the file slices of a partition that hold them, as {@link #lookupIndexRecords}
+   * does, with the given lookup of sorted keys in one file slice.
+   */
+  private <R> HoodieData<R> lookupInFileSlices(HoodieData<String> keys, String partitionName, List<FileSlice> fileSlices, Option<String> dataTablePartition,
+                                               SerializableBiFunction<Collection<String>, FileSlice, ClosableIterator<R>> sliceLookup) {
     if (dataTablePartition.isPresent()) {
       // assume is partitioned rli if a data table partition name is provided
       // filter to only the files in the partition
@@ -283,17 +295,16 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
       // all keys will be from the same shard index so just calculate the first key and reduce partitionFileSlices to 1
       TreeSet<String> distinctSortedKeys = getDistinctSortedKeysForSingleSlice(keys);
       int fileGroupIndex = HoodieTableMetadataUtil.mapRecordKeyToFileGroupIndex(distinctSortedKeys.stream().findFirst().get(), fileSlicesForDataPartition.size());
-      return readSliceAndFilterByKeysIntoList(partitionName, distinctSortedKeys, fileSlicesForDataPartition.get(fileGroupIndex), true);
+      return HoodieListData.lazy(sliceLookup.apply(distinctSortedKeys, fileSlicesForDataPartition.get(fileGroupIndex)));
     } else if (partitionName.equals(RECORD_INDEX.getPartitionPath()) && !fileSlices.isEmpty() && HoodieTableMetadataUtil.verifyRLIFile(fileSlices.get(0).getFileId(), true)) {
       if (keys.isEmpty()) {
         return HoodieListData.lazy(Collections.emptyList());
       }
       throw new IllegalArgumentException("File pruning with partitioned rli has not yet been implemented");
     }
-    boolean isSecondaryIndex = MetadataPartitionType.fromPartitionPath(partitionName).equals(MetadataPartitionType.SECONDARY_INDEX);
     final int numFileSlices = fileSlices.size();
     if (numFileSlices == 1) {
-      return readSliceAndFilterByKeysIntoList(partitionName, getDistinctSortedKeysForSingleSlice(keys), fileSlices.get(0), !isSecondaryIndex);
+      return HoodieListData.lazy(sliceLookup.apply(getDistinctSortedKeysForSingleSlice(keys), fileSlices.get(0)));
     }
 
     // For SI v2, there are 2 cases require different implementation:
@@ -310,7 +321,7 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     dataCleanupManager.trackPersistedData(persistedInitialPairData);
 
     // Use the new processValuesOfTheSameShards API instead of explicit rangeBasedRepartitionForEachKey
-    SerializableFunction<Iterator<String>, Iterator<HoodieRecord<HoodieMetadataPayload>>> processFunction =
+    SerializableFunction<Iterator<String>, Iterator<R>> processFunction =
         sortedKeys -> {
           List<String> keysList = new ArrayList<>();
           // Decorate with sorted stream deduplication.
@@ -324,7 +335,7 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
           // does a forward-only seek in UTF-8 byte order. Re-sort so the two agree.
           keysList.sort(StringUtils.UTF8_LEXICOGRAPHIC_COMPARATOR);
           FileSlice fileSlice = fileSlices.get(mappingFunction.apply(keysList.get(0), numFileSlices));
-          return lookupRecordsItr(partitionName, keysList, fileSlice, !isSecondaryIndex);
+          return sliceLookup.apply(keysList, fileSlice);
         };
     List<Integer> keySpace = IntStream.range(0, numFileSlices).boxed().collect(Collectors.toList());
     return getEngineContext().mapGroupsByKey(persistedInitialPairData, processFunction, keySpace, true);
@@ -391,6 +402,71 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
         .explicitInstants(getValidInstantTimestamps()).build());
     return MetadataKeyedLookup.open(metadataMetaClient, fileSlice, latestMetadataInstantTime, instantRange,
         ConfigUtils.buildFileGroupReaderProperties(metadataConfig, false));
+  }
+
+  /**
+   * Whether the entries of the index partitions are read from their stored bytes, which needs the
+   * default layout of the metadata table: the record reader reads one of the LSM layout with a
+   * reader of its own.
+   */
+  public boolean readsIndexEntriesFromStoredBytes() {
+    return !LsmReaderUtils.shouldUseLsmReader(metadataMetaClient.getTableConfig(), HoodieReaderConfig.REALTIME_PAYLOAD_COMBINE);
+  }
+
+  /**
+   * Reads the entries whose keys start with the prefixes from every file slice of an index
+   * partition, from their stored bytes, where {@link #getRecordsByKeyPrefixes} reads them as
+   * records. The reader is given each key with its versions, and is created once per file slice.
+   *
+   * @param shouldLoadInMemory whether the file slices are read in this process, rather than by the engine.
+   */
+  public <R> HoodieData<R> readIndexEntriesByKeyPrefixes(HoodieData<? extends RawKey> rawKeys,
+                                                         String partitionName,
+                                                         boolean shouldLoadInMemory,
+                                                         SerializableSupplier<MetadataKeyedLookup.KeyReader<R>> readerFactory) {
+    List<String> sortedKeyPrefixes = new ArrayList<>(rawKeys.map(key -> key.encode()).collectAsList());
+    sortedKeyPrefixes.sort(StringUtils.UTF8_LEXICOGRAPHIC_COMPARATOR);
+    List<FileSlice> partitionFileSlices = partitionFileSliceMap.computeIfAbsent(partitionName,
+        k -> HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(metadataMetaClient, getMetadataFileSystemView(), partitionName));
+    checkState(!partitionFileSlices.isEmpty(), () -> "Number of file slices for partition " + partitionName + " should be > 0");
+    return (shouldLoadInMemory ? HoodieListData.lazy(partitionFileSlices) : getEngineContext().parallelize(partitionFileSlices))
+        .flatMap((SerializableFunction<FileSlice, Iterator<R>>) fileSlice ->
+            scanFileSlice(fileSlice, sortedKeyPrefixes, readerFactory.get()).iterator());
+  }
+
+  /** What the reader makes of the keys of a file slice that start with the prefixes, which ascend in UTF-8 byte order. */
+  private <R> List<R> scanFileSlice(FileSlice fileSlice, Collection<String> sortedKeyPrefixes, MetadataKeyedLookup.KeyReader<R> reader) {
+    if (sortedKeyPrefixes.isEmpty()) {
+      return Collections.emptyList();
+    }
+    try (MetadataKeyedLookup lookup = openIndexLookup(fileSlice)) {
+      return lookup.scanPrefixes(sortedKeyPrefixes, reader);
+    } catch (IOException e) {
+      throw new HoodieIOException("Error reading the entries of " + fileSlice.getFileGroupId() + " for " + sortedKeyPrefixes.size() + " key prefixes", e);
+    }
+  }
+
+  /**
+   * Reads the keys of the secondary index entries a key is held under: the newest version of a key
+   * decides, as the payload of the index merges them, and the key is held unless that version is a
+   * delete.
+   */
+  private static MetadataKeyedLookup.KeyReader<String> secondaryIndexKeyReader() {
+    return (lookup, keys) -> {
+      if (!lookup.isDelete(0)) {
+        keys.add(StringUtils.fromUTF8Bytes(lookup.getKeyBytes(), lookup.getKeyOffset(), lookup.getKeyLength()));
+      }
+    };
+  }
+
+  /** The keys of the secondary index entries of the secondary keys, read from their stored bytes in the file slices that hold them. */
+  private HoodieData<String> readSecondaryIndexKeys(HoodieData<String> secondaryKeys, String partitionName) {
+    List<FileSlice> fileSlices = partitionFileSliceMap.computeIfAbsent(partitionName,
+        k -> HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(metadataMetaClient, getMetadataFileSystemView(), partitionName));
+    checkState(!fileSlices.isEmpty(), "No file slices found for partition: " + partitionName);
+    HoodieData<String> keyPrefixes = secondaryKeys.map(SecondaryIndexPrefixRawKey::new).map(SecondaryIndexPrefixRawKey::encode);
+    return lookupInFileSlices(keyPrefixes, partitionName, fileSlices, Option.empty(),
+        (sortedKeyPrefixes, fileSlice) -> ClosableIterator.wrap(scanFileSlice(fileSlice, sortedKeyPrefixes, secondaryIndexKeyReader()).iterator()));
   }
 
   @Override
@@ -540,6 +616,9 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
 
   public HoodieData<String> readSecondaryIndexDataTableRecordKeysV2(HoodieData<String> secondaryKeys, String partitionName) {
     return dataCleanupManager.ensureDataCleanupOnException(v -> {
+      if (readsIndexEntriesFromStoredBytes()) {
+        return readSecondaryIndexKeys(secondaryKeys, partitionName).map(SecondaryIndexKeyUtils::getRecordKeyFromSecondaryIndexKey);
+      }
       HoodieData<SecondaryIndexPrefixRawKey> rawKeys = secondaryKeys.map(SecondaryIndexPrefixRawKey::new);
       return readIndexRecordsWithKeys(rawKeys, partitionName, Option.empty())
             .map(hoodieRecord -> SecondaryIndexKeyUtils.getRecordKeyFromSecondaryIndexKey(hoodieRecord.getLeft()));
@@ -692,13 +771,6 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     readerContext.setShouldMergeUseRecordPosition(false);
     readerContext.setLatestCommitTime(latestMetadataInstantTime);
     return FileGroupRecordBufferLoader.createReusable(readerContext);
-  }
-
-  private HoodieData<HoodieRecord<HoodieMetadataPayload>> readSliceAndFilterByKeysIntoList(String partitionName,
-                                                                                           Collection<String> sortedKeys,
-                                                                                           FileSlice fileSlice,
-                                                                                           boolean isFullKey) {
-    return HoodieListData.lazy(lookupRecordsItr(partitionName, sortedKeys, fileSlice, isFullKey));
   }
 
   private ClosableIterator<Pair<String, HoodieRecord<HoodieMetadataPayload>>> readSliceAndFilterByKeys(String partitionName,
@@ -957,6 +1029,10 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     }
 
     HoodieData<SecondaryIndexPrefixRawKey> rawKeys = keys.map(SecondaryIndexPrefixRawKey::new);
+    if (readsIndexEntriesFromStoredBytes()) {
+      return readIndexEntriesByKeyPrefixes(rawKeys, partitionName, false, HoodieBackedTableMetadata::secondaryIndexKeyReader)
+          .mapToPair(SecondaryIndexKeyUtils::getSecondaryKeyRecordKeyPair);
+    }
     return getRecordsByKeyPrefixes(rawKeys, partitionName, false)
         .mapToPair(hoodieRecord -> SecondaryIndexKeyUtils.getSecondaryKeyRecordKeyPair(hoodieRecord.getRecordKey()));
   }
@@ -966,6 +1042,9 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
       return HoodieListPairData.eager(Collections.emptyList());
     }
 
+    if (readsIndexEntriesFromStoredBytes()) {
+      return readSecondaryIndexKeys(secondaryKeys, partitionName).mapToPair(SecondaryIndexKeyUtils::getSecondaryKeyRecordKeyPair);
+    }
     HoodieData<SecondaryIndexPrefixRawKey> rawKeys = secondaryKeys.map(SecondaryIndexPrefixRawKey::new);
     return readIndexRecords(rawKeys, partitionName, Option.empty())
         .mapToPair(hoodieRecord -> SecondaryIndexKeyUtils.getSecondaryKeyRecordKeyPair(hoodieRecord.getRecordKey()));

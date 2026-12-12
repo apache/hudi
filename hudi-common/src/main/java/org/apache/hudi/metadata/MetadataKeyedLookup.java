@@ -62,6 +62,7 @@ import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -219,6 +220,28 @@ public final class MetadataKeyedLookup implements Closeable {
       }
     }
     return versionCount > 0;
+  }
+
+  /**
+   * Scans the keys that start with each of the prefixes, which ascend in the order of their UTF-8
+   * bytes, and returns what the reader makes of each key with its versions.
+   */
+  public <R> List<R> scanPrefixes(Collection<String> sortedPrefixes, KeyReader<R> reader) throws IOException {
+    List<R> results = new ArrayList<>();
+    for (String keyPrefix : sortedPrefixes) {
+      startPrefixScan(getUTF8Bytes(keyPrefix));
+      while (nextKey()) {
+        reader.read(this, results);
+      }
+    }
+    return results;
+  }
+
+  /** Reads what a caller makes of the key a prefix scan is at, from the versions of the key. */
+  @FunctionalInterface
+  public interface KeyReader<R> {
+    /** Adds what is read of the current key of the scan of the lookup, if anything, to the results. */
+    void read(MetadataKeyedLookup lookup, List<R> results) throws IOException;
   }
 
   /** The array that holds the UTF-8 bytes of the current key of the scan. */

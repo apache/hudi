@@ -199,6 +199,7 @@ class TestSecondaryIndexPrefixScan {
     HoodieTableConfig.VERSION.key -> tableVersion.toString,
     HoodieWriteConfig.WRITE_TABLE_VERSION.key -> tableVersion.toString,
     "hoodie.metadata.enable" -> "true",
+    "hoodie.index.type" -> "RECORD_INDEX",
     "hoodie.metadata.record.index.enable" -> "true",
     "hoodie.metadata.index.secondary.enable" -> "true",
     "hoodie.metadata.global.record.level.index.min.filegroup.count" -> "2",
@@ -282,7 +283,45 @@ class TestSecondaryIndexPrefixScan {
       assertEquals(expected, actual.toSet, s"keys scanned after $step")
       assertEquals(live.map { case (key, sec) => SecondaryIndexKeyUtils.constructSecondaryIndexKey(sec, key) }.toSet,
         actual.toSet, s"keys of the rows after $step")
+      assertReadsWhatTheRecordReaderReads(path, secondaryKeys, expected, step)
       (sliceStates.toSet, versionStates.toSet)
+    } finally {
+      metadata.close()
+    }
+  }
+
+  /**
+   * Asserts that the reads of the secondary index of the metadata table, which read the entries
+   * from their stored bytes, return what the record reader returns for the secondary keys: the
+   * keys of the entries it reads, the record keys of those, and their locations in the record index.
+   * The engine reads the file slices.
+   */
+  private def assertReadsWhatTheRecordReaderReads(path: String, secondaryKeys: Seq[String], entryKeys: Set[String], step: String): Unit = {
+    val metaClient = createMetaClient(path)
+    val metadata = new HoodieBackedTableMetadata(new HoodieSparkEngineContext(new JavaSparkContext(spark.sparkContext)),
+      metaClient.getStorage, HoodieMetadataConfig.newBuilder().enable(true).build(), path)
+    try {
+      assertTrue(metadata.readsIndexEntriesFromStoredBytes())
+      val pairs = entryKeys.toSeq.map(SecondaryIndexKeyUtils.getSecondaryKeyRecordKeyPair).map(pair => (pair.getKey, pair.getValue))
+      assertEquals(pairs.sorted, metadata.readSecondaryIndexDataTableRecordKeysWithKeys(HoodieListData.eager(secondaryKeys.asJava), indexPartition)
+        .collectAsList().asScala.map(pair => (pair.getKey, pair.getValue)).sorted, s"secondary and record keys after $step")
+      val recordKeys = pairs.map(_._2)
+      val locations = metadata.readRecordIndexLocationsWithKeys(HoodieListData.eager(recordKeys.asJava))
+        .collectAsList().asScala.map(pair => (pair.getKey, pair.getValue)).toMap
+      assertEquals(recordKeys.toSet, locations.keySet, s"located record keys after $step")
+      assertEquals(locations, metadata.readSecondaryIndexLocationsWithKeys(HoodieListData.eager(secondaryKeys.asJava), indexPartition)
+        .collectAsList().asScala.map(pair => (pair.getKey, pair.getValue)).toMap, s"locations after $step")
+      if (HoodieTableMetadataUtil.existingIndexVersionOrDefault(indexPartition, metaClient) == HoodieIndexVersion.V2) {
+        // The record reader of an index of version 2 reads the file slice each secondary key is routed to
+        val routed = metadata.readIndexRecordsWithKeys(HoodieListData.eager(secondaryKeys.map(new SecondaryIndexPrefixRawKey(_)).asJava),
+          indexPartition).collectAsList().asScala.map(pair => SecondaryIndexKeyUtils.getRecordKeyFromSecondaryIndexKey(pair.getKey))
+        assertEquals(recordKeys.sorted, routed.sorted, s"record keys of the routed read after $step")
+        assertEquals(recordKeys.sorted, metadata.readSecondaryIndexDataTableRecordKeysV2(HoodieListData.eager(secondaryKeys.asJava), indexPartition)
+          .collectAsList().asScala.sorted, s"record keys after $step")
+        assertEquals(locations.values.toSeq.map(_.toString).sorted,
+          metadata.readSecondaryIndexLocations(HoodieListData.eager(secondaryKeys.asJava), indexPartition).collectAsList().asScala.map(_.toString).sorted,
+          s"locations without keys after $step")
+      }
     } finally {
       metadata.close()
     }
