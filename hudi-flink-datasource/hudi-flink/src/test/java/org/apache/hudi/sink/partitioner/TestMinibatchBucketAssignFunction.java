@@ -22,11 +22,14 @@ import org.apache.hudi.client.model.HoodieFlinkInternalRow;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
+import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.metrics.FlinkBucketAssignMetrics;
 import org.apache.hudi.sink.partitioner.index.GlobalRecordLevelIndexBackend;
 import org.apache.hudi.sink.partitioner.index.IndexBackendFactory;
+import org.apache.hudi.util.ViewStorageProperties;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 
@@ -36,8 +39,8 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedStatic;
@@ -74,16 +77,24 @@ public class TestMinibatchBucketAssignFunction {
     conf = TestConfigurations.getDefaultConf(basePath);
     conf.setString(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key(), "true");
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    // The seed writer has stopped its timeline service. Use a local view for each harness.
+    ViewStorageProperties.createProperties(basePath,
+        FileSystemViewStorageConfig.newBuilder().withStorageType(FileSystemViewStorageType.MEMORY).build(), conf);
     conf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX.name());
   }
 
-  @BeforeEach
-  public void beforeEach() throws Exception {
-    // Create the MinibatchBucketAssignFunction
+  private void openHarness() throws Exception {
     function = new MinibatchBucketAssignFunction(conf);
-    // Set up test harness
     testHarness = new OneInputStreamOperatorTestHarness<>(new MiniBatchBucketAssignOperator(function, new OperatorID()), 1, 1, 0);
     testHarness.open();
+  }
+
+  @AfterEach
+  void closeHarness() throws Exception {
+    if (testHarness != null) {
+      testHarness.close();
+      testHarness = null;
+    }
   }
 
   @Test
@@ -97,6 +108,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testProcessElementWithBufferData() throws Exception {
+    openHarness();
     // Create test records
     HoodieFlinkInternalRow record1 = new HoodieFlinkInternalRow("id1", "par1", "I",
         insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
@@ -137,6 +149,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testProcessElementWithIndexRecords() throws Exception {
+    openHarness();
     // insert 500 index records
     for (int i = 0; i < 500; i++) {
       // Process third record - this should trigger processing of the first two buffered records
@@ -175,6 +188,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testEndInputProcessesRemainingRecords() throws Exception {
+    openHarness();
     // Create and process one record
     HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
         insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
@@ -197,6 +211,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testPrepareSnapshotPreBarrier() throws Exception {
+    openHarness();
     // Create and process one record
     HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
         insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
@@ -220,6 +235,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testGlobalIndexUpdate() throws Exception {
+    openHarness();
     // Create test records change the partition of record key 'id1'.
     HoodieFlinkInternalRow record1 = new HoodieFlinkInternalRow("id1", "par2", "I",
         insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par2")));
@@ -269,6 +285,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testDuplicateKeyCrossPartitionUpdate() throws Exception {
+    openHarness();
     HoodieFlinkInternalRow record1 = insertRecord("id1", "par2", 1);
     HoodieFlinkInternalRow record2 = insertRecord("id1", "par3", 2);
 
@@ -315,6 +332,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testDuplicateKeyInSameMinibatch() throws Exception {
+    openHarness();
     HoodieFlinkInternalRow record1 = insertRecord("new_duplicate_key", "par_insert", 1);
     HoodieFlinkInternalRow record2 = insertRecord("new_duplicate_key", "par_insert", 2);
 
@@ -347,13 +365,14 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testCloseFunction() throws Exception {
+    openHarness();
     // Test that close doesn't throw exceptions
     HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
         insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23, TimestampData.fromEpochMillis(1), StringData.fromString("par1")));
     testHarness.processElement(new StreamRecord<>(record));
 
     // Close should not throw any exceptions
-    testHarness.close();
+    closeHarness();
   }
 
   @Test
@@ -393,6 +412,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testEmptyBufferPrepareSnapshotPreBarrierEmitsNothing() throws Exception {
+    openHarness();
     // prepareSnapshotPreBarrier on an empty buffer should not throw and should emit no records.
     testHarness.prepareSnapshotPreBarrier(1L);
 
@@ -402,6 +422,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testMultipleCheckpointFlushes() throws Exception {
+    openHarness();
     // Each prepareSnapshotPreBarrier call should flush only the records buffered since the last flush.
     HoodieFlinkInternalRow record1 = new HoodieFlinkInternalRow("id1", "par1", "I",
         insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23,
@@ -439,19 +460,22 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testEndInputOnEmptyBufferDoesNotThrow() throws Exception {
+    openHarness();
     // endInput with an empty buffer must not throw and should emit no records.
     testHarness.endInput();
     assertEquals(0, testHarness.extractOutputValues().size(), "No output expected when buffer was already empty");
   }
 
   @Test
-  public void testDelegateMetricsNonNullAfterOpen() {
+  public void testDelegateMetricsNonNullAfterOpen() throws Exception {
+    openHarness();
     FlinkBucketAssignMetrics delegateMetrics = function.getDelegateMetrics();
     assertNotNull(delegateMetrics, "Delegate metrics should be initialized after open");
   }
 
   @Test
   public void testBufferingMetricIncrementedAfterFullBatchFlush() throws Exception {
+    openHarness();
     // Processing exactly miniBatchSize records triggers one automatic flush, recording one buffering sample.
     for (int i = 0; i < FlinkOptions.INDEX_RLI_LOOKUP_MINIBATCH_SIZE.defaultValue(); i++) {
       String key = "batch_key_" + i;
@@ -466,6 +490,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testBufferingMetricIncrementedAfterCheckpointFlush() throws Exception {
+    openHarness();
     // A partial buffer flushed by a checkpoint barrier records one buffering sample.
     HoodieFlinkInternalRow record = new HoodieFlinkInternalRow("id1", "par1", "I",
         insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23,
@@ -478,6 +503,7 @@ public class TestMinibatchBucketAssignFunction {
 
   @Test
   public void testNumShardsAssignedMetricIsSet() throws Exception {
+    openHarness();
     // With global RLI enabled the numShardsAssigned gauge must be a non-negative value after open().
     // The test harness runs with parallelism 1, so this single task owns all shards.
     FlinkBucketAssignMetrics metrics = function.getDelegateMetrics();
