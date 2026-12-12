@@ -227,7 +227,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   /**
    * Creates a copy-on-write table with keys 1 to 6, the first three in partition p1 and the others in p2 when it is
    * partitioned, ordered by `ts` with `orderingField` and by commit time without, and a source table holding
-   * `sourceRows`. Runs the statements on the write
+   * `sourceRows`. Runs the `before` statements, whose write path is not checked, then the statements on the write
    * path the flag selects and returns the rows of the table. On the DataFrame write path each statement has to be
    * written with its clauses evaluated in the plan: by a write that does not merge through a payload class and
    * whose tasks build no Avro record. The rows are given to `checkRows` before the paths the statements took are
@@ -242,7 +242,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      tableProperties: Seq[(String, String)] = Seq.empty,
                                      expectedPath: WritePath = ClausesInPlan,
                                      tableType: String = "cow",
-                                     checkRows: Seq[Seq[Any]] => Unit = _ => ()): Seq[Seq[Any]] = {
+                                     checkRows: Seq[Seq[Any]] => Unit = _ => (),
+                                     before: Seq[String => String] = Seq.empty): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> indexType,
@@ -264,6 +265,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         spark.sql(s"create table $sourceName (id bigint, c1 string, c2 string, c3 string, ts bigint, dt string, op string) " +
           s"using parquet location '${tmp.getCanonicalPath}/$sourceName'")
         spark.sql(s"insert into $sourceName values ${sourceRows.mkString(", ")}")
+        before.foreach(statement => spark.sql(statement(tableName)))
         // The writes, clause writes, payload writes and Avro record tasks of the table.
         def counts: Seq[Long] = Seq(HoodieDataFrameWriter.writeCount(tablePath), HoodieDataFrameWriter.mergeClauseWriteCount(tablePath),
           HoodieDataFrameWriter.payloadWriteCount(tablePath), HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
@@ -881,6 +883,227 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
             Seq(1, "a1+"), Seq(2, "a2+"), Seq(4, "a4"), Seq(5, "a5"), Seq(6, "a6"), Seq(7, "a1"), Seq(8, "a2"))
         }
       }
+    }
+  }
+
+  /** Updates key 1 assigning `c1` alone of the data columns, and `ts` with `assignsTs`, and inserts key 7. */
+  private def updateAssigningSomeColumns(assignsTs: Boolean)(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched then update set id = s.id, c1 = s.c1${if (assignsTs) ", ts = s.ts" else ""}
+       |when not matched then insert *
+     """.stripMargin
+
+  private val updateAndInsertRows = Seq("(1, 'x1', 'y1', 'z1', 20, 'p1', 'u')", "(7, 'x7', 'y7', 'z7', 20, 'p2', 'i')")
+
+  /** The rows of both write paths for [[updateAssigningSomeColumns]] on a merge-on-read table without partial log blocks. */
+  private def updatesAssigningSomeColumns(tableVersion: String, partialUpdates: String, orderingField: Boolean): Seq[Seq[Seq[Any]]] =
+    withSQLConf(DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key -> partialUpdates) {
+      Seq(false, true).map(dataFrameWritePath => mergeWithClausesInPlan("SIMPLE", partitioned = false, dataFrameWritePath,
+        updateAndInsertRows, Seq(updateAssigningSomeColumns(orderingField)), orderingField,
+        tableProperties = Seq("hoodie.write.table.version" -> tableVersion), expectedPath = ClausesInPayload, tableType = "mor"))
+    }
+
+  // Without partial log blocks, on table version 6 or with them disabled, the payload class evaluates an update of a
+  // merge-on-read table on the source row alone, and writes the columns it leaves unassigned as nulls.
+  for ((tableVersion, partialUpdates) <- Seq(("6", "true"), ("8", "false")); orderingField <- Seq(false, true)) {
+    val variant = s"table version $tableVersion, partial updates: $partialUpdates, ordering field: $orderingField"
+
+    test(s"Test MergeInto leaves an update that assigns some columns of a merge-on-read table without partial log blocks "
+      + s"to the payload class ($variant)") {
+      val Seq(rddRows, dataFrameRows) = updatesAssigningSomeColumns(tableVersion, partialUpdates, orderingField)
+      assertResult(rddRows, "the DataFrame write path against the RDD write path")(dataFrameRows)
+      assertResult(Seq(1L, "x1"))(rddRows.head.take(2))
+      assertResult(unchangedExcept(Seq(7L, "x7", "y7", "z7", 20L, "p2")).tail)(rddRows.tail)
+    }
+
+    // Ignored for a defect of the payload path: the update writes nulls to the columns it leaves unassigned, which
+    // replace the stored values of key 1 (MergeIntoHoodieTableCommand, PartialAssignmentMode.ORIGINAL_VALUE).
+    ignore(s"Test MergeInto keeps the columns an update leaves unassigned on a merge-on-read table without partial log blocks ($variant)") {
+      updatesAssigningSomeColumns(tableVersion, partialUpdates, orderingField).foreach { rows =>
+        assertResult(unchangedExcept(Seq(1L, "x1", "b1", "c1", if (orderingField) 20L else 10L, "p1"),
+          Seq(7L, "x7", "y7", "z7", 20L, "p2")))(rows)
+      }
+    }
+  }
+
+  /**
+   * Deletes the matched keys whose `op` is `delete` and updates the others, setting `ts` from a source column of
+   * another name. The delete carries the ordering value of the source column `ts`, not the one the update assigns.
+   */
+  private def deleteOrUpdateFromOtherOrderingColumn(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id, c1, c2, c3, ts, cast(c3 as bigint) as ets, dt, op from $sourceName) s
+       |on t.id = s.id
+       |when matched and s.op = 'delete' then delete
+       |when matched then update set id = s.id, c1 = s.c1, c2 = s.c2, c3 = s.c3, ts = s.ets, dt = s.dt
+     """.stripMargin
+
+  /** Against the stored `ts` of 10: by `ts`, the delete of key 1 is behind, that of key 2 ahead, that of key 4 equal. */
+  private val deletesByOrderingRows = Seq(
+    "(1, 'd1', 'd1', '50', 5, 'p1', 'delete')",
+    "(2, 'd2', 'd2', '5', 50, 'p1', 'delete')",
+    "(3, 'u3', 'u3', '60', 1, 'p1', 'set')",
+    "(4, 'd4', 'd4', '0', 10, 'p2', 'delete')")
+
+  for (logBlockFormat <- Seq("avro", "parquet")) {
+    test(s"Test MergeInto deletes from a merge-on-read table by the ordering value of the source column of the ordering field "
+      + s"($logBlockFormat log blocks)") {
+      withSQLConf("hoodie.logfile.data.block.format" -> logBlockFormat) {
+        val expected = unchangedExcept(Seq(3L, "u3", "u3", "60", 60L, "p1")).filterNot(row => Seq(2L, 4L).contains(row.head))
+        Seq(false, true).foreach { dataFrameWritePath =>
+          assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan("SIMPLE", partitioned = true,
+            dataFrameWritePath, deletesByOrderingRows, Seq(deleteOrUpdateFromOtherOrderingColumn), orderingField = true,
+            expectedPath = ClausesInPayload, tableType = "mor"))
+        }
+      }
+    }
+  }
+
+  private def updateOfEveryColumn(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched then update set *
+     """.stripMargin
+
+  private def updateOfFirstColumn(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched then update set id = s.id, c1 = s.c1, ts = s.ts
+     """.stripMargin
+
+  private val deleteKeyOne: String => String = tableName => s"delete from $tableName where id = 1"
+
+  private def updateRows(ts: Int): Seq[String] = Seq(s"(1, 'x1', 'y1', 'z1', $ts, 'p1', 'u')", s"(2, 'x2', 'y2', 'z2', $ts, 'p1', 'u')")
+
+  /** The rows of both write paths after key 1 is deleted by Spark SQL DELETE and the statement updates keys 1 and 2. */
+  private def updatesOfDeletedKey(orderingField: Boolean,
+                                  ts: Int,
+                                  merge: (String, String) => String,
+                                  expectedPath: WritePath): Seq[Seq[Seq[Any]]] =
+    Seq(false, true).map(dataFrameWritePath => mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath,
+      updateRows(ts), Seq(merge), orderingField, expectedPath = expectedPath, tableType = "mor", before = Seq(deleteKeyOne)))
+
+  // The index locates key 1 in the base file that still holds it after the delete, so the statement takes it as
+  // matched, and the update meets the delete when the table is read.
+  test("Test MergeInto updates a key deleted in a log file of a merge-on-read table") {
+    // Under commit time ordering the update wins over the delete whatever its ordering value.
+    updatesOfDeletedKey(orderingField = false, 5, updateOfEveryColumn, ClausesInPlan).foreach { rows =>
+      assertResult(unchangedExcept(Seq(1L, "x1", "y1", "z1", 5L, "p1"), Seq(2L, "x2", "y2", "z2", 5L, "p1")))(rows)
+    }
+    // Under event time ordering an update ahead of the deleted row wins; a partial update takes the columns it leaves
+    // unassigned from the deleted row.
+    updatesOfDeletedKey(orderingField = true, 20, updateOfEveryColumn, ClausesInPayload).foreach { rows =>
+      assertResult(unchangedExcept(Seq(1L, "x1", "y1", "z1", 20L, "p1"), Seq(2L, "x2", "y2", "z2", 20L, "p1")))(rows)
+    }
+    updatesOfDeletedKey(orderingField = true, 20, updateOfFirstColumn, ClausesInPayload).foreach { rows =>
+      assertResult(unchangedExcept(Seq(1L, "x1", "b1", "c1", 20L, "p1"), Seq(2L, "x2", "b2", "c2", 20L, "p1")))(rows)
+    }
+    // An update behind the deleted row: both write paths give the same rows (see the ignored test below for which).
+    val Seq(rddRows, dataFrameRows) = updatesOfDeletedKey(orderingField = true, 5, updateOfEveryColumn, ClausesInPayload)
+    assertResult(rddRows, "the DataFrame write path against the RDD write path")(dataFrameRows)
+    assertResult(unchangedExcept().tail)(rddRows.filterNot(_.head == 1L))
+  }
+
+  // Ignored for a defect of Spark SQL DELETE: on a merge-on-read table ordered by event time the delete it writes
+  // does not carry the ordering value of the row it deletes (the statement projects the record key and the columns
+  // of its condition only), so an update behind that row wins over the delete in the log files and then loses to
+  // the row in the base file, which comes back with the values it had before the delete.
+  ignore("Test MergeInto does not bring back a row Spark SQL DELETE removed from a merge-on-read table with an update behind it") {
+    updatesOfDeletedKey(orderingField = true, 5, updateOfEveryColumn, ClausesInPayload).foreach { rows =>
+      assert(!rows.contains(Seq(1L, "a1", "b1", "c1", 10L, "p1")), rows)
+    }
+  }
+
+  // Ignored for a defect of the file group reader: under commit time ordering, merging a partial update with a delete
+  // of its key in the log files fails with a NullPointerException in OverwriteWithLatestSparkRecordMerger.partialMerge.
+  ignore("Test MergeInto partially updates a key deleted in a log file of a merge-on-read table ordered by commit time") {
+    updatesOfDeletedKey(orderingField = false, 5, updateOfFirstColumn, ClausesInPayload).foreach { rows =>
+      assertResult(Seq(1L, "x1"))(rows.head.take(2))
+    }
+  }
+
+  /**
+   * Creates a merge-on-read table under the simple index holding key 1 twice in one base file, with `c1` of the
+   * copies the `statuses` in order, runs the statement and returns the rows of the table. The statement has to take
+   * the `expectedPath` on the DataFrame write path.
+   */
+  private def mergeIntoKeyHeldTwice(dataFrameWritePath: Boolean,
+                                    statuses: Seq[String],
+                                    merge: String => String,
+                                    expectedPath: WritePath,
+                                    writesPositions: Boolean = true): Seq[Seq[Any]] = {
+    var rows: Seq[Seq[Any]] = Seq.empty
+    withTempDir { tmp =>
+      withSQLConf("hoodie.index.type" -> "SIMPLE", "hoodie.write.record.positions" -> writesPositions.toString,
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(s"create table $tableName (id bigint, c1 string, c2 string, ts bigint) using hudi " +
+          s"tblproperties (type = 'mor', primaryKey = 'id') location '$tablePath'")
+        withSQLConf("hoodie.spark.sql.insert.into.operation" -> "insert") {
+          spark.sql(s"insert into $tableName values (1, '${statuses.head}', 'b', 10), (1, '${statuses(1)}', 'b', 10), (2, 'keep', 'b', 10)")
+        }
+        assertResult(1)(spark.sql(s"select distinct _hoodie_file_name from $tableName").count())
+        val before = Seq(HoodieDataFrameWriter.writeCount(tablePath), HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
+        spark.sql(merge(tableName))
+        val path = if (dataFrameWritePath) expectedPath else RddWritePath
+        assertResult(before.zip(Seq(path != RddWritePath, path == ClausesInPlan)).map { case (count, more) => count + (if (more) 1 else 0) },
+          s"the statement did not take the expected write path")(
+          Seq(HoodieDataFrameWriter.writeCount(tablePath), HoodieDataFrameWriter.mergeClauseWriteCount(tablePath)))
+        rows = spark.sql(s"select id, c1, c2, ts from $tableName order by id, c1").collect().map(_.toSeq).toSeq
+      }
+    }
+    rows
+  }
+
+  private def updateOfPurgedCopy(tableName: String): String =
+    s"merge into $tableName t using (select 1L as id) s on t.id = s.id when matched and t.c1 = 'purge' then update set c1 = 'updated'"
+
+  private def deleteOfPurgedCopy(tableName: String): String =
+    s"merge into $tableName t using (select 1L as id) s on t.id = s.id when matched and t.c1 = 'purge' then delete"
+
+  private def updateOfEveryCopy(tableName: String): String =
+    s"merge into $tableName t using (select 1L as id, 'y' as c2, 20L as ts) s on t.id = s.id " +
+      "when matched then update set id = s.id, c1 = 'updated', c2 = s.c2, ts = s.ts"
+
+  private def deleteOfEveryCopy(tableName: String): String =
+    s"merge into $tableName t using (select 1L as id) s on t.id = s.id when matched then delete"
+
+  for (statuses <- Seq(Seq("keep", "purge"), Seq("purge", "keep"))) {
+    test(s"Test MergeInto updates and deletes the copies of a key a merge-on-read base file holds twice (${statuses.mkString(", ")})") {
+      Seq(false, true).foreach { dataFrameWritePath =>
+        // A statement that reads the target pairs each copy with the stored row at its position.
+        assertResult(Seq(Seq(1L, "keep", "b", 10L), Seq(1L, "updated", "b", 10L), Seq(2L, "keep", "b", 10L)))(
+          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, updateOfPurgedCopy, RddWritePath))
+        assertResult(Seq(Seq(1L, "keep", "b", 10L), Seq(2L, "keep", "b", 10L)))(
+          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, deleteOfPurgedCopy, RddWritePath))
+        // One that does not evaluates the clauses for each copy the index locates.
+        assertResult(Seq(Seq(1L, "updated", "y", 20L), Seq(1L, "updated", "y", 20L), Seq(2L, "keep", "b", 10L)))(
+          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, updateOfEveryCopy, ClausesInPlan))
+        assertResult(Seq(Seq(2L, "keep", "b", 10L)))(
+          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, deleteOfEveryCopy, ClausesInPlan))
+      }
+    }
+
+    // Ignored for a defect of the file group reader: without record positions in the log blocks it merges a log
+    // record of a key into the first base row of the key alone, and a delete of the key into every row of it, so an
+    // update or a delete of one copy of a key held twice in a base file lands on the other copy, or on both.
+    ignore(s"Test MergeInto updates and deletes the copies of a key a merge-on-read base file holds twice without record "
+      + s"positions (${statuses.mkString(", ")})") {
+      assertResult(Seq(Seq(1L, "keep", "b", 10L), Seq(1L, "updated", "b", 10L), Seq(2L, "keep", "b", 10L)))(mergeIntoKeyHeldTwice(
+        dataFrameWritePath = false, statuses, updateOfPurgedCopy, RddWritePath, writesPositions = false))
+      assertResult(Seq(Seq(1L, "keep", "b", 10L), Seq(2L, "keep", "b", 10L)))(mergeIntoKeyHeldTwice(
+        dataFrameWritePath = false, statuses, deleteOfPurgedCopy, RddWritePath, writesPositions = false))
+      assertResult(Seq(Seq(1L, "updated", "y", 20L), Seq(1L, "updated", "y", 20L), Seq(2L, "keep", "b", 10L)))(mergeIntoKeyHeldTwice(
+        dataFrameWritePath = false, statuses, updateOfEveryCopy, RddWritePath, writesPositions = false))
     }
   }
 
