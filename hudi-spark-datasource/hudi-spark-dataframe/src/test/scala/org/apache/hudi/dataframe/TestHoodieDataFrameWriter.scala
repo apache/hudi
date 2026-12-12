@@ -1182,11 +1182,13 @@ class TestHoodieDataFrameWriter {
       Assertions.assertEquals(450L, newFileTasks.values.sum, tableType)
       Assertions.assertEquals(5, newFileTasks.size, s"$tableType: inserts per write task $newFileTasks")
 
-      // The count of inserts comes from the shuffle output of the tagging, not from reading the input again.
+      // The count of inserts comes from the shuffle output of the tagging, not from reading the input again. The input
+      // is read from an RDD, which the optimizer does not evaluate on its own as it does local rows.
       val evaluated = spark.sparkContext.longAccumulator
       val counted = functions.udf((value: String) => { evaluated.add(1); value }).asNondeterministic()
-      val more = (0 until 450).map(i => (f"q$i%03d", "p0", 3L, "v3"))
-      makeDf(more).withColumn("value", counted(functions.col("value"))).write.format("hudi")
+      val more = (0 until 450).map(i => Row(f"q$i%03d", "p0", 3L, "v3"))
+      spark.createDataFrame(spark.sparkContext.parallelize(more), schema)
+        .withColumn("value", counted(functions.col("value"))).write.format("hudi")
         .options(writeOptions("upsert", opts + (DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true")))
         .mode(SaveMode.Append).save(path)
       Assertions.assertEquals(450L, evaluated.sum, s"$tableType: input rows evaluated")

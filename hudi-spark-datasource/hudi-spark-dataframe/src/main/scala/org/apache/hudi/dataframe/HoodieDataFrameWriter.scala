@@ -472,15 +472,18 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // Where the last stage of the tagging reads only exchanged rows, its rows are routed by their
     // file group in a map stage of their own, which also counts the inserts of each partition and
     // finds the file groups located rows go to. The inserts are routed once more by the plan made
-    // from those counts. Where that stage reads a source, or the rows come with the copies of a
-    // key, the inserts are counted by a pass of their own over the partition paths (the shuffle-stats
-    // profiler sizes the write tasks from the shuffle instead, and a delete keeps only the rows the
-    // index locates), and every row is routed once by the plan.
-    val located = if (readsSourceInLastStage(taggedPlan) || combinesCopies) {
+    // from those counts. Where that stage reads a source, the inserts are counted by a pass of
+    // their own over the partition paths (the shuffle-stats profiler sizes the write tasks from the
+    // shuffle instead, and a delete keeps only the rows the index locates), and every row is
+    // routed once by the plan. Rows with the copies of a key that can be located in file groups of
+    // the table are routed by file group either way, so that the tagging runs once and only the
+    // file groups the write touches get a write task, and their inserts are the distinct keys.
+    val locatesCopies = combinesCopies && routesLocatedRows && !locatableFileGroups.contains(0)
+    val located = if (readsSourceInLastStage(taggedPlan) && !locatesCopies) {
       None
     } else {
       Some(routeByFileGroup(spark, taggedPlan, tagged.schema, operation, locatableFileGroups,
-        params.get(FILE_GROUP_REDUCERS).map(_.toInt)))
+        params.get(FILE_GROUP_REDUCERS).map(_.toInt), combinesCopies))
     }
     val insertsByPartition = located match {
       case Some(byFileGroup) =>
@@ -1730,21 +1733,23 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * Routes the tagged rows by what they carry alone, in a map stage of its own: a located row by
    * its file group, hashed over [[fileGroupReducers]] (or `reducersOverride`), and an insert by its
    * key across as many reducers as the tagging has partitions. The map tasks count the inserts of
-   * each partition and find the file groups located rows go to, which the routing plan is then
-   * made from. The tagging runs once, in this map stage.
+   * each partition, the distinct keys with `distinctInsertKeys`, and find the file groups located
+   * rows go to, which the routing plan is then made from. The tagging runs once, in this map stage.
    */
   private def routeByFileGroup(spark: org.apache.spark.sql.SparkSession,
                                taggedPlan: SparkPlan,
                                schema: StructType,
                                operation: WriteOperationType,
                                locatableFileGroups: Option[Int],
-                               reducersOverride: Option[Int]): FileGroupRouting = {
+                               reducersOverride: Option[Int],
+                               distinctInsertKeys: Boolean): FileGroupRouting = {
     val exchange = RoutingExchangeExec(taggedPlan, mapTasks => {
       val insertReducers = math.max(1, mapTasks)
       RowRouting(
         rowBuckets(schema, new BucketRouting(InsertRoutingPlan(Map.empty, insertReducers), colocateUpdatesWithPadding = false)),
         new BucketRangePartitioner(Array.empty, insertReducers, INSERT_BUCKET_PREFIX,
-          updateReducers = reducersOverride.getOrElse(fileGroupReducers(locatableFileGroups, mapTasks))))
+          updateReducers = reducersOverride.getOrElse(fileGroupReducers(locatableFileGroups, mapTasks))),
+        distinctInsertKeys = distinctInsertKeys)
     }, countsRows = true)
     val stats = withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage by file group ($operation)") {
       exchange.runMapStage()

@@ -21,7 +21,7 @@ import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions}
 import org.apache.hudi.common.fs.FSUtils
 
 import org.apache.spark.ListenerBusTestUtils
-import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
+import org.apache.spark.sql.{functions, DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
@@ -372,22 +372,35 @@ class TestDataFrameWriteDedup {
   @Test
   def testTheCopiesOfAKeyAreOneInsertOfTheSizingOfNewFiles(): Unit = {
     // 100 records of the estimated size fill a base file: 450 keys with three copies each make ceil(450 / 100) = 5
-    // new-file buckets, as the distinct keys do, and not ceil(1350 / 100) = 14.
+    // new-file buckets, as the distinct keys do, and not ceil(1350 / 100) = 14. An insert counts its inserts by a pass
+    // of their own, and an upsert, which routes its rows by file group, as it routes them. The stored base file is
+    // past the size of a small file, so no insert pads it.
     val keys = (0 until 450).map(i => f"k$i%03d")
-    val copies = (0 until 3).map(copy => keys.map(key => (key, "p0", copy.toLong, s"v$copy")))
+    val stored = (0 until 20).map(i => (f"s$i%03d", "p0", 1L, "s"))
+    // Each input partition has two thirds of the keys, so that no map task alone sees every key.
+    val copies = (0 until 3).map { slice =>
+      keys.indices.flatMap { i =>
+        (0 until 3).filter(copy => (i + (if (copy == 2) 1 else 0)) % 3 == slice).map(copy => (keys(i), "p0", 2L + copy, s"v$copy"))
+      } ++ stored.map(_.copy(_3 = 2L + slice))
+    }
     val opts = Map(
       "hoodie.parquet.max.file.size" -> "10000",
       "hoodie.copyonwrite.record.size.estimate" -> "100",
       "hoodie.combine.before.insert" -> "true",
       DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "",
       DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
-    val rows = writeOnBothPaths("sizing_of_copies", opts, Seq("insert" -> copies))
-    Assertions.assertEquals(keys.map(key => (key, "p0", 2L, "v2")), rows)
-    // A bucket names the file groups it opens, and rolls over to more of them on size.
-    val buckets = spark.read.format("hudi").load(tempDir.resolve("sizing_of_copies_true").toString)
-      .select("_hoodie_file_name").distinct().collect()
-      .map(row => FSUtils.getFileId(row.getString(0))).map(fileId => fileId.substring(0, fileId.lastIndexOf('-'))).distinct
-    Assertions.assertEquals(5, buckets.length, s"new-file buckets ${buckets.toSeq}")
+    Seq("insert", "upsert").foreach { operation =>
+      val name = s"sizing_of_copies_$operation"
+      val rows = writeOnBothPaths(name, opts, Seq("insert" -> Seq(stored), operation -> copies))
+      // The insert keeps the stored rows next to the copies it combines; the upsert updates them.
+      Assertions.assertEquals((keys.map(key => (key, "p0", 4L, "v2")) ++ stored.map(_.copy(_3 = 4L))
+        ++ (if (operation == "insert") stored else Seq.empty)).sorted, rows, operation)
+      // A bucket names the file groups it opens, and rolls over to more of them on size.
+      val buckets = spark.read.format("hudi").load(tempDir.resolve(s"${name}_true").toString)
+        .filter(functions.col("key").startsWith("k")).select("_hoodie_file_name").distinct().collect()
+        .map(row => FSUtils.getFileId(row.getString(0))).map(fileId => fileId.substring(0, fileId.lastIndexOf('-'))).distinct
+      Assertions.assertEquals(5, buckets.length, s"$operation: new-file buckets ${buckets.toSeq}")
+    }
   }
 
   @Test
