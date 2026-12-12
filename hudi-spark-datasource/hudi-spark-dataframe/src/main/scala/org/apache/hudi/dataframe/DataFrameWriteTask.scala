@@ -380,7 +380,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
         val key = new HoodieKey(
           row.getString(HoodieRecord.RECORD_KEY_META_FIELD_ORD),
           row.getString(HoodieRecord.PARTITION_PATH_META_FIELD_ORD))
-        val isDelete = row.getString(rowOpOrdinal) == HoodieDataFrameWriter.ROW_OP_DELETE
+        val isDelete = row.getUTF8String(rowOpOrdinal) == DataFrameWriteTask.ROW_OP_DELETE
         val record: HoodieRecord[_] = if (operation == WriteOperationType.DELETE) {
           // A delete carries no row, only the key of the record to remove.
           new HoodieEmptyRecord(key, recordType)
@@ -466,6 +466,8 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
 }
 
 object DataFrameWriteTask {
+
+  private val ROW_OP_DELETE = UTF8String.fromString(HoodieDataFrameWriter.ROW_OP_DELETE)
 
   /**
    * The file id prefix of the file groups an insert run opens. Spark may run a write task more
