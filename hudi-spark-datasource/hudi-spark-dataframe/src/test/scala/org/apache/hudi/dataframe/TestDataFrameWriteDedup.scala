@@ -21,7 +21,7 @@ import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions}
 
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
-import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, TestInstance}
+import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{Arguments, MethodSource}
@@ -232,5 +232,18 @@ class TestDataFrameWriteDedup {
     // The inserts of a bucket of a merge-on-read table go to its log, and a read merges the records of a key there.
     Assertions.assertEquals(expected(stored, inserts, byKeyAlone = !partitioned || globalIndexes.contains(index),
       eventTime = mergeMode == "EVENT_TIME_ORDERING", combines = combines || (tableType == "MERGE_ON_READ" && index == "BUCKET")), rows)
+  }
+
+  @Test
+  def testCopiesOfANewKeyAreCombinedInANewFileGroupUnderAPartialUpdateMode(): Unit = {
+    // A deprecated payload class whose merging is a partial update mode combines the copies of a key in the write
+    // task, also those of a new key that opens a new file group.
+    Seq("COPY_ON_WRITE", "MERGE_ON_READ").foreach { tableType =>
+      val rows = writeOnBothPaths(s"partial_update_new_file_group_$tableType",
+        Map("hoodie.datasource.write.payload.class" -> "org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload",
+          DataSourceWriteOptions.TABLE_TYPE.key -> tableType),
+        Seq("upsert" -> Seq(Seq(("q", "p1", 3L, "x")), Seq(("r", "p1", 1L, "r1"), ("q", "p1", 4L, "y")))))
+      Assertions.assertEquals(Seq(("q", "p1", 4L, "y"), ("r", "p1", 1L, "r1")), rows, tableType)
+    }
   }
 }

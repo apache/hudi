@@ -70,8 +70,8 @@ case class AvroRecordSpec(sourceSchema: String,
  * rows (sorted by the routing-bucket column) and drives one write handle per bucket run.
  *
  * <p>Each insert bucket goes through a {@link BulkInsertDataInternalWriterHelper}, which rotates
- * {@code HoodieRowCreateHandle}s on file-size limits, or with {@code recordBasedInserts} through
- * the record-based create handle. Update buckets
+ * {@code HoodieRowCreateHandle}s on file-size limits, or with {@code recordBasedInserts} or
+ * {@code combineRecords} through the record-based create handle. Update buckets
  * feed a streaming iterator of records into the merge handle resolved by
  * {@link HoodieMergeHandleFactory} ({@code FileGroupReaderBasedMergeHandle} by default), or into
  * the append handle on merge-on-read tables. Records are engine-native rows unless
@@ -160,7 +160,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
       } else {
         val bucketFileIdPrefix = DataFrameWriteTask.newFileIdPrefix(instantTime, writeTaskIndex, bucket, bucketIndexed)
         statuses ++= upserting(BucketType.INSERT, writeTaskIndex) {
-          if (recordBasedInserts || handlesTrackSecondaryIndexes) {
+          if (recordBasedInserts || recordReducer.isDefined || handlesTrackSecondaryIndexes) {
             insertBucket(buffered, bucket, bucketFileIdPrefix, recordFactory, taskContextSupplier)
           } else {
             insertRowBucket(buffered, bucketFileIdPrefix, writeSchema, writeProjection, taskContextSupplier)
