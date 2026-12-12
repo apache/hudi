@@ -521,15 +521,19 @@ class TestHoodieDataFrameWriter {
 
   @Test
   def testSimpleIndexTaggingReadsOnlyTheRecordKeysOfTheLatestBaseFiles(): Unit = {
+    // (case, options, the columns the tagging reads from the base files)
     val cases = Seq(
-      "simple_cow" -> Map("hoodie.index.type" -> "SIMPLE"),
-      "global_simple_mor" -> Map(
+      ("simple_cow", Map("hoodie.index.type" -> "SIMPLE"), Set("_hoodie_record_key")),
+      ("global_simple_mor", Map(
         "hoodie.index.type" -> "GLOBAL_SIMPLE",
         "hoodie.simple.index.update.partition.path" -> "false",
         "hoodie.datasource.write.table.type" -> "MERGE_ON_READ",
         "hoodie.compact.inline" -> "true",
-        "hoodie.compact.inline.max.delta.commits" -> "1"))
-    cases.foreach { case (name, opts) =>
+        "hoodie.compact.inline.max.delta.commits" -> "1"), Set("_hoodie_record_key")),
+      // A table without meta fields has the key generator derive the keys from the columns of its fields.
+      ("simple_cow_without_meta_fields", Map("hoodie.index.type" -> "SIMPLE", "hoodie.populate.meta.fields" -> "false"),
+        Set("key", "partition")))
+    cases.foreach { case (name, opts, keyColumns) =>
       val path = tempDir.resolve(s"test_table_tagging_scan_$name").toString
       writeHudi(Seq(("t1", "p1", 1L, "a1"), ("t2", "p1", 1L, "b1"), ("t3", "p2", 1L, "c1"), ("t5", "p3", 1L, "e1")),
         "insert", path, opts)
@@ -549,11 +553,12 @@ class TestHoodieDataFrameWriter {
       } finally {
         spark.experimental.extraStrategies = Nil
       }
-      Assertions.assertEquals((0L, Set((Set("_hoodie_record_key"), scanned))),
+      Assertions.assertEquals((0L, Set((keyColumns, scanned))),
         (HiveCatalogMetrics.METRIC_FILES_DISCOVERED.getCount, recorder.scans.asScala.toSet),
         s"$name: files listed by Spark, and the data columns and files of the scans of the table's base files")
-      Assertions.assertEquals(Map("t1" -> (2L, "a2", "t1"), "t2" -> (3L, "b3", "t2"), "t3" -> (2L, "c2", "t3"),
-        "t4" -> (3L, "d3", "t4"), "t5" -> (1L, "e1", "t5")), readAsMap(path), name)
+      Assertions.assertEquals(Map("t1" -> (2L, "a2"), "t2" -> (3L, "b3"), "t3" -> (2L, "c2"), "t4" -> (3L, "d3"), "t5" -> (1L, "e1")),
+        spark.read.format("hudi").load(path).select("key", "ts", "value").collect()
+          .map(r => r.getString(0) -> (r.getLong(1), r.getString(2))).toMap, name)
     }
   }
 

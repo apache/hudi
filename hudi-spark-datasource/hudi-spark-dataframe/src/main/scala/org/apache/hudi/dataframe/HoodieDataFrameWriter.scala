@@ -1197,6 +1197,14 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // Log blocks record the positions of the rows they update in the base file.
     val withPositions = table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
       writeConfig.shouldWriteRecordPositions
+    // A table that does not populate the record key meta field has the key generator derive the keys of its stored rows.
+    val storedKeys = if (HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig).isPresent) {
+      val props = keyGeneratorProps(writeConfig, table.getMetaClient)
+      Some((stored: DataFrame) => KeyGeneratorExpression.column(stored, props, instantTime, autoGenerateRecordKeys = false,
+        avroKeys = false, avroKeysOfRefusedRows = false))
+    } else {
+      None
+    }
     def located: (Dataset[Row], Option[Int]) = if (bucketIndexed) {
       tagViaBucketIndex(prepared, incomingPartitionPaths, table, writeConfig)
     } else if (recordIndexReady) {
@@ -1205,7 +1213,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
-      tagViaSimpleJoin(spark, prepared, incomingPartitionPaths, table, writeConfig, globalIndex, withPositions, storedColumns)
+      tagViaSimpleJoin(spark, prepared, incomingPartitionPaths, table, writeConfig, globalIndex, withPositions, storedColumns,
+        storedKeys)
     }
     val duplicates = insertDuplicateHandling(spec, writeConfig, table.getMetaClient.getTableConfig)
     // The rows are checked before the table, and both before anything is written.
@@ -1257,14 +1266,6 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val settleDeletes = operation == WriteOperationType.UPSERT &&
         table.getMetaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
         (globalIndex || indexType == HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
-      // A table that does not populate the record key meta field has the key generator derive the keys of its stored rows.
-      val storedKeys = if (HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig).isPresent) {
-        val props = keyGeneratorProps(writeConfig, table.getMetaClient)
-        Some((stored: DataFrame) => KeyGeneratorExpression.column(stored, props, instantTime, autoGenerateRecordKeys = false,
-          avroKeys = false, avroKeysOfRefusedRows = false))
-      } else {
-        None
-      }
       (resolveTagged(joined, globalIndex, updatePartitionPath, deleteMarker, rowOp, settleDeletes,
         writeConfig.getBasePath, storedOrderingFields, storedKeys), locatable)
     }
@@ -1474,7 +1475,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /**
    * Simple-index-style tagging: read only the record keys of the latest base files and left
    * join the input on (record key, partition path), producing the target file id column (null
-   * for inserts). Returns the tagged rows and the number of latest base files they are matched against.
+   * for inserts). The keys of a table that does not populate the record key meta field are the
+   * ones `storedKeys` derives from the columns of the files. Returns the tagged rows and the
+   * number of latest base files they are matched against.
    */
   private def tagViaSimpleJoin(spark: org.apache.spark.sql.SparkSession,
                                prepared: Dataset[Row],
@@ -1483,7 +1486,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                                writeConfig: HoodieWriteConfig,
                                globalIndex: Boolean,
                                withPositions: Boolean,
-                               storedColumns: Seq[StructField]): (Dataset[Row], Option[Int]) = {
+                               storedColumns: Seq[StructField],
+                               storedKeys: Option[DataFrame => Column]): (Dataset[Row], Option[Int]) = {
     // A key is only matched within its partition unless the index is global, so only the
     // partitions of the incoming rows are scanned then, as the record path's index does. A table
     // without partitions has nothing to narrow down, and its input is not read for it.
@@ -1510,13 +1514,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       log.info(s"Tagging incoming records against ${latestBaseFiles.size} latest base files"
         + s" (${if (globalIndex) "global" else "partition-local"} key matching)")
-      // A table that does not populate the record key meta field has the key generator derive the keys of its base
-      // files, which the simple index reads the way it reads them.
-      val keyGenerator = HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig)
-      val existing = if ((withPositions && !HoodieSparkUtils.gteqSpark3_5) || keyGenerator.isPresent) {
-        keyLocationsOfBaseFiles(spark, table, writeConfig, latestBaseFiles, keyGenerator)
+      // The base files of a table that does not populate the record key meta field and drops its partition columns
+      // do not hold every field its key generator reads, which the simple index reads the files with.
+      val existing = if ((withPositions && !HoodieSparkUtils.gteqSpark3_5)
+        || (storedKeys.isDefined && writeConfig.shouldDropPartitionColumns)) {
+        keyLocationsOfBaseFiles(spark, table, writeConfig, latestBaseFiles, HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig))
       } else {
-        keyLocationsFromFileSource(spark, table, latestBaseFiles, withPositions, storedColumns)
+        keyLocationsFromFileSource(spark, table, writeConfig, latestBaseFiles, withPositions, storedColumns, storedKeys)
       }
       val keyMatches = prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD) === existing(EXISTING_KEY_COL)
       val condition = if (globalIndex) {
@@ -1537,9 +1541,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    */
   private def keyLocationsFromFileSource(spark: org.apache.spark.sql.SparkSession,
                                          table: HoodieTable[_, _, _, _],
+                                         writeConfig: HoodieWriteConfig,
                                          baseFiles: Seq[(String, HoodieBaseFile)],
                                          withPositions: Boolean,
-                                         storedColumns: Seq[StructField]): Dataset[Row] = {
+                                         storedColumns: Seq[StructField],
+                                         storedKeys: Option[DataFrame => Column]): Dataset[Row] = {
     val files = baseFiles.map { case (partition, baseFile) =>
       val location: InternalRow = InternalRow(UTF8String.fromString(partition),
         UTF8String.fromString(baseFile.getFileId), UTF8String.fromString(baseFile.getCommitTime))
@@ -1550,7 +1556,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // ones the file source of every Spark version can infer.
     // Stored columns are read the way a query reads them from a base file, which follows the types
     // the files were written with.
-    val (dataSchema, fileFormat) = if (storedColumns.isEmpty) {
+    val (dataSchema, fileFormat) = if (storedKeys.isDefined) {
+      // The key generator reads the columns of its fields, which the files hold as the writer schema has them.
+      (HoodieInternalRowUtils.getCachedSchema(
+        org.apache.hudi.common.schema.HoodieSchemaUtils.removeMetadataFields(HoodieSchema.parse(writeConfig.getSchema))),
+        new ParquetFileFormat)
+    } else if (storedColumns.isEmpty) {
       (BASE_FILE_KEY_SCHEMA, new ParquetFileFormat)
     } else {
       (StructType(BASE_FILE_KEY_SCHEMA.fields ++ storedColumns.map(_.copy(nullable = true))),
@@ -1564,8 +1575,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       lit(null).cast(LongType)
     }
+    val recordKey = storedKeys.map(keysOf => keysOf(baseFileRows).getField(KeyGeneratorExpression.RECORD_KEY_FIELD))
+      .getOrElse(col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
     baseFileRows.select(
-      (Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(EXISTING_KEY_COL),
+      (Seq(recordKey.as(EXISTING_KEY_COL),
         col(LOCATED_PARTITION_COL),
         col(TAGGED_FILE_ID_COL),
         col(TAGGED_INSTANT_COL),
