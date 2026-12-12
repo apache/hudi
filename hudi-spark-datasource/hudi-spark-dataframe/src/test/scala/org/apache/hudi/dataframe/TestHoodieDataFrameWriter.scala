@@ -2837,6 +2837,10 @@ class TestHoodieDataFrameWriter {
       ("commit_time_only", "COPY_ON_WRITE", Map("hoodie.meta.fields.mode" -> "COMMIT_TIME_ONLY")),
       ("file_name_only_global_simple", "COPY_ON_WRITE",
         Map("hoodie.meta.fields.mode" -> "FILE_NAME_ONLY", "hoodie.index.type" -> "GLOBAL_SIMPLE") ++ commitTimeOrdering))
+    // The meta columns each arm populates, by its meta fields mode. A read of a table that populates none gives none.
+    val populated = Map(
+      "commit_time_only" -> Seq(HoodieRecord.COMMIT_TIME_METADATA_FIELD),
+      "file_name_only_global_simple" -> Seq(HoodieRecord.FILENAME_METADATA_FIELD)).withDefaultValue(Seq.empty)
     // New files; an update with an insert padding its file group and an insert into a new
     // partition; a key that comes with another partition, and one that comes with another
     // partition and an older ordering value; a delete; an insert.
@@ -2861,7 +2865,11 @@ class TestHoodieDataFrameWriter {
           .sortBy(_._1).toSeq)
       }
       Assertions.assertEquals(byPath(1), byPath.head, s"$arm: rows and their meta columns")
-      Assertions.assertTrue(byPath.head._1.size < 5 || byPath.head._2.exists(_._5.contains(true)), s"$arm: every meta column is populated")
+      val (metaColumns, rows) = byPath.head
+      Assertions.assertEquals(if (populated(arm).isEmpty) Seq.empty else HoodieRecord.HOODIE_META_COLUMNS.asScala.toSeq, metaColumns,
+        s"$arm: meta columns of a read")
+      Assertions.assertEquals(rows.map(_ => metaColumns.map(column => !populated(arm).contains(column))), rows.map(_._5),
+        s"$arm: the meta columns that are null")
     }
   }
 
