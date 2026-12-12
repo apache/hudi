@@ -1565,6 +1565,21 @@ class TestHoodieDataFrameWriter {
   }
 
   @Test
+  def testDeleteOperationDeletesWhateverTheOrderingValueOfTheRow(): Unit = {
+    // Ordered by event time, a delete behind the stored row by the ordering value of its row deletes all the same:
+    // the delete operation takes the keys of the rows alone.
+    Seq(("COPY_ON_WRITE", "avro"), ("MERGE_ON_READ", "avro"), ("MERGE_ON_READ", "parquet")).foreach { case (tableType, logBlocks) =>
+      val rows = writeOnBothPaths(s"test_table_delete_behind_${tableType}_$logBlocks",
+        Map("hoodie.datasource.write.table.type" -> tableType, "hoodie.compact.inline" -> "false",
+          "hoodie.logfile.data.block.format" -> logBlocks),
+        Seq(
+          "insert" -> Seq(("k1", "p1", 5L, "a1"), ("k2", "p1", 5L, "a2"), ("k3", "p1", 5L, "a3")),
+          "delete" -> Seq(("k1", "p1", 2L, "x"), ("k2", "p1", 5L, "x"))))
+      Assertions.assertEquals(Seq(("k3", "p1", 5L, "a3")), rows, s"$tableType, $logBlocks log blocks")
+    }
+  }
+
+  @Test
   def testDeletePartitionDeletesThePartitionsOfTheRows(): Unit = {
     val rows = writeOnBothPaths("test_table_delete_partition", Map.empty, Seq(
       "insert" -> Seq(("k1", "p1", 1L, "a1"), ("k2", "p2", 1L, "a2"), ("k3", "p3", 1L, "a3")),
