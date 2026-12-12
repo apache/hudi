@@ -225,14 +225,14 @@ class TestColumnStatsIndexRows {
       assertEquals(metaClient.getTableConfig.getTableVersion != HoodieTableVersion.SIX,
         indexes.contains(HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS), indexes.toString)
       for ((name, records, keys, partition) <- cases if indexes.contains(partition)) {
-        val expected = sorted(records().collectAsList().asScala.map(recordRow))
+        val expected = sorted(records().collectAsList().asScala.toSeq.map(recordRow))
         assertTrue(expected.nonEmpty, s"$name after $step")
         for (inMemory <- Seq(true, false)) {
           // The keys read in this process note their versions in the states
           val readerFactory: SerializableSupplier[MetadataKeyedLookup.KeyReader[InternalRow]] =
             if (inMemory) countingReader(states) else () => new ColumnStatsRowReader
           val actual = sorted(metadata.readIndexEntriesByKeyPrefixes(HoodieListData.eager(keys.asJava), partition, inMemory,
-            readerFactory).collectAsList().asScala.map(toScala))
+            readerFactory).collectAsList().asScala.toSeq.map(toScala))
           assertEquals(expected, actual, s"$name read ${if (inMemory) "in this process" else "by the engine"} after $step")
         }
         val index = if (partition == HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS) partitionStats else columnStats
@@ -277,7 +277,7 @@ class TestColumnStatsIndexRows {
     val expectedLoaded = sorted(records().map(recordRow).map(row => Row.fromSeq(loadedFields.map(row.get))))
     for (inMemory <- Seq(true, false)) {
       val mode = if (inMemory) "in this process" else "by the engine"
-      assertEquals(expected, sorted(index.loadColumnStatsIndexRows(columns, prunedPartitions, inMemory).collectAsList().asScala.map(toScala)),
+      assertEquals(expected, sorted(index.loadColumnStatsIndexRows(columns, prunedPartitions, inMemory).collectAsList().asScala.toSeq.map(toScala)),
         s"rows of $step loaded $mode")
       if (prunedPartitions.isEmpty) {
         assertEquals(expectedLoaded, sorted(index.load(columns, inMemory).collect().toSeq),

@@ -352,6 +352,6 @@ class TestSecondaryIndexPrefixScan {
     } finally {
       lookup.close()
     }
-    keys
+    keys.toSeq
   }
 }
