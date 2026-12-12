@@ -157,7 +157,7 @@ public class SecondaryIndexRecordGenerationUtils {
     ReaderContextFactory<T> readerContextFactory = engineContext.getReaderContextFactory(dataMetaClient);
     HoodieData<HoodieRecord> secondaryIndexRecords = engineContext.parallelize(new ArrayList<>(writeStatsByFileGroupId.entrySet()), parallelism).flatMap(
         writeStatsByFileGroupIdEntry -> convertFileGroupWriteStatsToSecondaryIndexRecords(writeStatsByFileGroupIdEntry.getKey(), writeStatsByFileGroupIdEntry.getValue(),
-            instantTime, indexDefinition, dataMetaClient, readerContextFactory, tableSchema, writeConfig).iterator());
+            instantTime, indexDefinition, dataMetaClient, readerContextFactory, tableSchema, writeConfig, getSliceView(writeConfig, dataMetaClient)).iterator());
 
     if (commitMetadata instanceof HoodieReplaceCommitMetadata && WriteOperationType.isUnknown(commitMetadata.getOperationType())
         && !dataMetaClient.getTableConfig().hasRecordKey()) {
@@ -177,38 +177,50 @@ public class SecondaryIndexRecordGenerationUtils {
   }
 
   /**
-   * Converts the write stat of one file that a write wrote to the records of the given secondary index, from the
-   * records of its file group before and after the write. The streaming metadata update uses it for a write whose
-   * handle did not track the stats of the index, for example a write that started before the index was created.
+   * Converts the write stats of file groups to the records of secondary indexes, for writes whose handles did not track
+   * the stats of an index, for example a write that started before the index was created: the streaming metadata update
+   * reads the files the write wrote. The write stats of a file group are read together, from the file slice before the
+   * commit and the one with all the files the commit wrote to the file group, so that a key that an append handle
+   * wrote to two of the log files it rolled over to gets the entry of its last write only. All the file groups are
+   * looked up in one file system view.
    *
-   * <p>The file is compared with the file slice before the commit only, not with the other files the commit wrote to
-   * the same file group: an append handle that rolls over to a new log file reports each log file in its own write
-   * stat. A key written to two log files of one commit, which needs the records of the write not to be combined by key,
-   * then gets the entry of each log file against the slice before the commit, and the delete of the entry the first log
-   * file added is missed when the second one changes its secondary key.
-   *
-   * @param writeStat            write stat of the file
-   * @param instantTime          instant time of the write
-   * @param indexDefinition      secondary index definition
-   * @param dataMetaClient       data table meta client
-   * @param writeConfig          write config of the write
-   * @param readerContextFactory reader context factory of the engine of the write, which the update without streaming
-   *                             metadata writes also reads the files with
-   * @param tableSchema          schema to read the files with, from {@link #resolveTableSchemaWithMetaFields}
-   * @return the secondary index records of the changes the write made to the file group
+   * @param writeStatsByIndexAndFileGroup write stats by secondary index partition and file group
+   * @param instantTime                   instant time of the write
+   * @param dataMetaClient                data table meta client
+   * @param writeConfig                   write config of the write
+   * @param readerContextFactory          reader context factory of the engine of the write, which the update without
+   *                                      streaming metadata writes also reads the files with
+   * @param tableSchema                   schema to read the files with, from {@link #resolveTableSchemaWithMetaFields}
+   * @return the secondary index records of the changes the write made to the file groups
    */
-  public static <T> List<HoodieRecord> convertWriteStatToSecondaryIndexRecords(HoodieWriteStat writeStat,
-                                                                               String instantTime,
-                                                                               HoodieIndexDefinition indexDefinition,
-                                                                               HoodieTableMetaClient dataMetaClient,
-                                                                               HoodieWriteConfig writeConfig,
-                                                                               ReaderContextFactory<T> readerContextFactory,
-                                                                               HoodieSchema tableSchema) {
+  public static <T> List<HoodieRecord> convertWriteStatsByFileGroupToSecondaryIndexRecords(Map<Pair<String, HoodieFileGroupId>, List<HoodieWriteStat>> writeStatsByIndexAndFileGroup,
+                                                                                         String instantTime,
+                                                                                         HoodieTableMetaClient dataMetaClient,
+                                                                                         HoodieWriteConfig writeConfig,
+                                                                                         ReaderContextFactory<T> readerContextFactory,
+                                                                                         HoodieSchema tableSchema) {
+    if (writeStatsByIndexAndFileGroup.isEmpty()) {
+      return Collections.emptyList();
+    }
+    FileSystemViewManager viewManager = createViewManager(writeConfig, dataMetaClient);
     try {
-      return convertFileGroupWriteStatsToSecondaryIndexRecords(new HoodieFileGroupId(writeStat.getPartitionPath(), writeStat.getFileId()),
-          Collections.singletonList(writeStat), instantTime, indexDefinition, dataMetaClient, readerContextFactory, tableSchema, writeConfig);
-    } catch (IOException e) {
-      throw new HoodieIOException("Failed to generate the secondary index records of " + writeStat.getPath(), e);
+      TableFileSystemView.SliceView sliceView = viewManager.getFileSystemView(dataMetaClient);
+      Map<String, HoodieIndexDefinition> indexDefinitions = new HashMap<>();
+      List<HoodieRecord> records = new ArrayList<>();
+      for (Map.Entry<Pair<String, HoodieFileGroupId>, List<HoodieWriteStat>> entry : writeStatsByIndexAndFileGroup.entrySet()) {
+        HoodieIndexDefinition indexDefinition = indexDefinitions.computeIfAbsent(entry.getKey().getLeft(),
+            indexPartition -> HoodieTableMetadataUtil.getHoodieIndexDefinition(indexPartition, dataMetaClient));
+        HoodieFileGroupId fileGroupId = entry.getKey().getRight();
+        try {
+          records.addAll(convertFileGroupWriteStatsToSecondaryIndexRecords(fileGroupId, entry.getValue(), instantTime, indexDefinition, dataMetaClient,
+              readerContextFactory, tableSchema, writeConfig, sliceView));
+        } catch (IOException e) {
+          throw new HoodieIOException("Failed to generate the secondary index records of " + entry.getKey().getLeft() + " for file group " + fileGroupId, e);
+        }
+      }
+      return records;
+    } finally {
+      viewManager.close();
     }
   }
 
@@ -223,7 +235,8 @@ public class SecondaryIndexRecordGenerationUtils {
                                                                                           HoodieTableMetaClient dataMetaClient,
                                                                                           ReaderContextFactory<T> readerContextFactory,
                                                                                           HoodieSchema tableSchema,
-                                                                                          HoodieWriteConfig writeConfig) throws IOException {
+                                                                                          HoodieWriteConfig writeConfig,
+                                                                                          TableFileSystemView.SliceView sliceView) throws IOException {
     TypedProperties props = writeConfig.getProps();
     String fileId = fileGroupId.getFileId();
     String partition = fileGroupId.getPartitionPath();
@@ -246,8 +259,6 @@ public class SecondaryIndexRecordGenerationUtils {
       // we should expect only 1 parquet file
       ValidationUtils.checkArgument(writeStats.size() == 1, "Only one new parquet file expected per file group per commit");
     }
-    // Instantiate Remote table FSV
-    TableFileSystemView.SliceView sliceView = getSliceView(writeConfig,  dataMetaClient);
     Option<FileSlice> fileSliceOption = sliceView.getLatestMergedFileSliceBeforeOrOn(partition, instantTime, fileId);
     Map<String, String> recordKeyToSecondaryKeyForPreviousFileSlice;
     Map<String, String> recordKeyToSecondaryKeyForCurrentFileSlice;
@@ -300,7 +311,7 @@ public class SecondaryIndexRecordGenerationUtils {
   }
 
   /**
-   * Resolves the schema to read the files of the table with for {@link #convertWriteStatToSecondaryIndexRecords}: the
+   * Resolves the schema to read the files of the table with for {@link #convertWriteStatsByFileGroupToSecondaryIndexRecords}: the
    * schema of the table from its completed commits, or the write schema when the table has no completed commit yet,
    * with the meta fields when the table populates the record key, so that the record key is read from the files. A table
    * that populates only some meta fields keys its records by the record key fields instead. The write schema
@@ -385,10 +396,13 @@ public class SecondaryIndexRecordGenerationUtils {
   }
 
   private static TableFileSystemView.SliceView getSliceView(HoodieWriteConfig config, HoodieTableMetaClient dataMetaClient) {
+    return createViewManager(config, dataMetaClient).getFileSystemView(dataMetaClient);
+  }
+
+  private static FileSystemViewManager createViewManager(HoodieWriteConfig config, HoodieTableMetaClient dataMetaClient) {
     HoodieEngineContext context = new HoodieLocalEngineContext(dataMetaClient.getStorageConf());
-    FileSystemViewManager viewManager = FileSystemViewManager.createViewManager(context, config.getMetadataConfig(), config.getViewStorageConfig(),
+    return FileSystemViewManager.createViewManager(context, config.getMetadataConfig(), config.getViewStorageConfig(),
         config.getCommonConfig(), unused -> getMetadataTable(config, dataMetaClient, context));
-    return viewManager.getFileSystemView(dataMetaClient);
   }
 
   private static HoodieTableMetadata getMetadataTable(HoodieWriteConfig config, HoodieTableMetaClient metaClient, HoodieEngineContext context) {

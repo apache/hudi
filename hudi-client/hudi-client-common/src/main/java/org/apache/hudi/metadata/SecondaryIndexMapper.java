@@ -25,15 +25,26 @@ import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
+import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.FlatteningIterator;
+import org.apache.hudi.common.util.collection.LazyConcatenatingIterator;
+import org.apache.hudi.common.util.collection.MappingIterator;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.reduceByKeys;
 
@@ -60,15 +71,10 @@ public class SecondaryIndexMapper extends MetadataIndexMapper {
   }
 
   /**
-   * Generates the records of the secondary indexes that the commit updates from one write status: from the stats the
-   * handle tracked, or by reading the file of the write status when the handle did not track the stats of an index.
-   * The handle may track an index that the commit does not update, e.g. one whose definition is registered while its
-   * metadata partition is still being built, which gets no records.
-   *
-   * <p>An append handle that rolls over to a new log file reports each log file in its own write status. The file of a
-   * write status read for an index the handle did not track is compared with the file slice before the commit only,
-   * see {@link SecondaryIndexRecordGenerationUtils#convertWriteStatToSecondaryIndexRecords}, which matters only when
-   * the same key is written to two log files of one commit.
+   * Generates the records of the secondary indexes that the commit updates from the stats the handle of one write status
+   * tracked. The handle may track an index that the commit does not update, e.g. one whose definition is registered
+   * while its metadata partition is still being built, which gets no records. The records of an index the handle did
+   * not track are read from the files of the write by {@link #generate}.
    */
   @Override
   protected List<HoodieRecord> generateRecords(WriteStatus writeStatus) {
@@ -84,16 +90,51 @@ public class SecondaryIndexMapper extends MetadataIndexMapper {
         secondaryIndexRecords.add(HoodieMetadataPayload.createSecondaryIndexRecord(stat.getRecordKey(), stat.getSecondaryKeyValue(), indexPartitionName, stat.isDeleted()));
       }
     }
-    // The handle did not track the stats of an index of the commit when the write started before the index was created,
-    // e.g. a concurrent writer, or when the handle tracks no secondary index stats. The changes the write made are then
-    // read from the file it wrote and the file slice before it, the same way as without streaming metadata writes.
+    return secondaryIndexRecords;
+  }
+
+  /**
+   * Generates the records of the secondary indexes that the commit updates, from the stats the handles tracked, and
+   * for a write status whose handle did not track the stats of an index, from the files the write wrote and the file
+   * slices before it, the same way as without streaming metadata writes. The handle did not track an index when the
+   * write started before the index was created, or when the handle tracks no secondary index stats.
+   *
+   * <p>The files are read once per file group: an append handle that rolls over to a new log file reports each log
+   * file in its own write status, and a key written to two of them must be compared with the file slice that has both.
+   * A handle runs in one task and its write statuses stay in the partition of the task, so each task groups the write
+   * stats it reads by file group, without a shuffle.
+   */
+  @Override
+  public HoodieData<HoodieRecord> generate(HoodieData<WriteStatus> writeStatuses) {
+    return postProcess(writeStatuses.mapPartitions(this::generateRecordsOfTask, true));
+  }
+
+  private Iterator<HoodieRecord> generateRecordsOfTask(Iterator<WriteStatus> writeStatuses) {
+    // the write stats of the writes whose handle did not track an index, by index partition and file group
+    Map<Pair<String, HoodieFileGroupId>, List<HoodieWriteStat>> uncoveredWriteStats = new LinkedHashMap<>();
+    Iterator<HoodieRecord> trackedRecords = new FlatteningIterator<HoodieRecord, Iterator<HoodieRecord>>(
+        new MappingIterator<WriteStatus, Iterator<HoodieRecord>>(writeStatuses, writeStatus -> {
+          addUncoveredWriteStats(writeStatus, uncoveredWriteStats);
+          return generateRecords(writeStatus).iterator();
+        }));
+    // the files are read once the write statuses of the task are consumed
+    return new LazyConcatenatingIterator<>(Arrays.<Supplier<ClosableIterator<HoodieRecord>>>asList(
+        () -> ClosableIterator.wrap(trackedRecords),
+        () -> ClosableIterator.wrap(SecondaryIndexRecordGenerationUtils.convertWriteStatsByFileGroupToSecondaryIndexRecords(uncoveredWriteStats,
+            instantTime, dataMetaClient, dataWriteConfig, readerContextFactory, tableSchema).iterator())));
+  }
+
+  private void addUncoveredWriteStats(WriteStatus writeStatus, Map<Pair<String, HoodieFileGroupId>, List<HoodieWriteStat>> uncoveredWriteStats) {
+    HoodieWriteStat writeStat = writeStatus.getStat();
+    if (writeStat == null || writeStat.getPath() == null) {
+      return;
+    }
     for (String indexPartitionName : secondaryIndexPartitions) {
-      if (!indexStats.coversSecondaryIndex(indexPartitionName) && writeStatus.getStat() != null && writeStatus.getStat().getPath() != null) {
-        secondaryIndexRecords.addAll(SecondaryIndexRecordGenerationUtils.convertWriteStatToSecondaryIndexRecords(writeStatus.getStat(), instantTime,
-            HoodieTableMetadataUtil.getHoodieIndexDefinition(indexPartitionName, dataMetaClient), dataMetaClient, dataWriteConfig, readerContextFactory, tableSchema));
+      if (!writeStatus.getIndexStats().coversSecondaryIndex(indexPartitionName)) {
+        uncoveredWriteStats.computeIfAbsent(Pair.of(indexPartitionName, new HoodieFileGroupId(writeStat.getPartitionPath(), writeStat.getFileId())),
+            k -> new ArrayList<>()).add(writeStat);
       }
     }
-    return secondaryIndexRecords;
   }
 
   /**

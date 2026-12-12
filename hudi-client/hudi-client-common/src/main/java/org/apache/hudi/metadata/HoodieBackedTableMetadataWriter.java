@@ -907,7 +907,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     }
 
     HoodieData<HoodieRecord> processedRecords = indexMapperMap.values().stream()
-        .map(indexMapper -> indexMapper.postProcess(writeStatus.flatMap(indexMapper)))
+        .map(indexMapper -> indexMapper.generate(writeStatus))
         .reduce(HoodieData::union)
         .get();
 

@@ -23,8 +23,8 @@ import org.apache.hudi.{AvroConversionUtils, DataSourceReadOptions, DataSourceWr
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.client.{SparkRDDWriteClient, WriteStatus}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
-import org.apache.hudi.client.transaction.SimpleConcurrentFileWritesConflictResolutionStrategy
-import org.apache.hudi.common.config.{HoodieMetadataConfig, RecordMergeMode, TypedProperties}
+import org.apache.hudi.client.transaction.{BucketIndexConcurrentFileWritesConflictResolutionStrategy, SimpleConcurrentFileWritesConflictResolutionStrategy}
+import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieStorageConfig, RecordMergeMode, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model._
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
@@ -33,6 +33,7 @@ import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.config._
 import org.apache.hudi.core.transaction.lock.InProcessLockProvider
+import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.exception.{HoodieMetadataIndexException, HoodieWriteConflictException}
 import org.apache.hudi.functional.TestSecondaryIndexPruning.{BlockingWriteStatus, SecondaryIndexStreamingWritesTestCase, SecondaryIndexTestCase}
 import org.apache.hudi.index.HoodieIndex
@@ -2077,27 +2078,24 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
   }
 
   /**
-   * Writes the rows of the concurrent index creation tests. Writer B upserts row1 and row3 in p1 and deletes row2 in p2,
-   * it builds its table before the index exists. Writer A creates the index with the given options while B is in
-   * flight, inserting row4 in p2, after the write handles of B were built, or while the data write of B runs.
+   * Writes the rows of the concurrent index creation tests. Writer B upserts the given rows, by default row1 and row3
+   * in p1, and deletes row2 in p2, it builds its table before the index exists. Writer A creates the index with the
+   * given options while B is in flight, inserting row4 in p2, after the write handles of B were built, or while the
+   * data write of B runs.
    *
    * @return the instant of writer B
    */
   private def writeConcurrentlyWithIndexCreation(hudiOpts: Map[String, String], duringDataWrite: Boolean,
-                                                 createIndexOpts: Map[String, String]): String = {
+                                                 createIndexOpts: Map[String, String],
+                                                 rowsB: Seq[(Long, String, String, String)] = Seq((3L, "row1", "xyz", "p1"), (3L, "row3", "uvw", "p1"))): String = {
     toDf(Seq((1L, "row1", "abc", "p1"), (2L, "row2", "cde", "p2")))
       .write.format("hudi").options(hudiOpts).option(OPERATION.key, INSERT_OPERATION_OPT_VAL).mode("append").save(basePath)
 
-    val dfB = toDf(Seq((3L, "row1", "xyz", "p1"), (3L, "row3", "uvw", "p1")))
-    val (structName, nameSpace) = AvroConversionUtils.getAvroRecordNameAndNamespace(hudiOpts(HoodieWriteConfig.TBL_NAME.key))
-    val schemaB = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(dfB.schema, structName, nameSpace)
-    val keyGenerator = HoodieSparkKeyGeneratorFactory.createKeyGenerator(TypedProperties.fromMap(JavaConverters.mapAsJavaMapConverter(hudiOpts).asJava))
+    val (recordsToUpsertB, schemaB) = toHoodieRecords(toDf(rowsB), hudiOpts)
     val deleteB = new HoodieAvroRecord(new HoodieKey("row2", "partition_key_col=p2"),
       new OverwriteWithLatestAvroPayload(org.apache.hudi.common.util.Option.empty[org.apache.avro.generic.GenericRecord]()))
       .asInstanceOf[HoodieRecord[OverwriteWithLatestAvroPayload]]
-    val recordsB = HoodieSparkUtils.createRdd(dfB, structName, nameSpace).map(record =>
-      new HoodieAvroRecord(keyGenerator.getKey(record), new OverwriteWithLatestAvroPayload(record, record.get("ts").asInstanceOf[Comparable[_]]))
-        .asInstanceOf[HoodieRecord[OverwriteWithLatestAvroPayload]]).union(spark.sparkContext.parallelize(Seq(deleteB), 1)).toJavaRDD()
+    val recordsB = recordsToUpsertB.union(jsc.parallelize(java.util.Collections.singletonList(deleteB), 1))
     val writeClientB = new SparkRDDWriteClient[OverwriteWithLatestAvroPayload](new HoodieSparkEngineContext(jsc),
       getWriteConfig(hudiOpts + (HoodieWriteConfig.AVRO_SCHEMA_STRING.key -> schemaB.toString)
         ++ (if (duringDataWrite) Map(HoodieWriteConfig.WRITE_STATUS_CLASS_NAME.key -> classOf[BlockingWriteStatus].getName) else Map.empty)))
@@ -2123,6 +2121,117 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
       BlockingWriteStatus.release()
       writeClientB.close()
     }
+  }
+
+  /**
+   * Converts the rows of the data frame to the records a write client upserts, with the schema of the rows.
+   */
+  private def toHoodieRecords(df: DataFrame, hudiOpts: Map[String, String])
+  : (org.apache.spark.api.java.JavaRDD[HoodieRecord[OverwriteWithLatestAvroPayload]], Schema) = {
+    val (structName, nameSpace) = AvroConversionUtils.getAvroRecordNameAndNamespace(hudiOpts(HoodieWriteConfig.TBL_NAME.key))
+    val schema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(df.schema, structName, nameSpace)
+    val keyGenerator = HoodieSparkKeyGeneratorFactory.createKeyGenerator(TypedProperties.fromMap(JavaConverters.mapAsJavaMapConverter(hudiOpts).asJava))
+    val records = HoodieSparkUtils.createRdd(df, structName, nameSpace).map(record =>
+      new HoodieAvroRecord(keyGenerator.getKey(record), new OverwriteWithLatestAvroPayload(record, record.get("ts").asInstanceOf[Comparable[_]]))
+        .asInstanceOf[HoodieRecord[OverwriteWithLatestAvroPayload]]).toJavaRDD()
+    (records, schema.toAvroSchema)
+  }
+
+  /**
+   * A bucket index writes the inserts of a merge-on-read table to log files, with non-blocking concurrency control. A
+   * writer that starts before another writer creates a secondary index through write options, and commits after it,
+   * adds the inserts of its log files to the index. When the index is created while the data write runs, the check
+   * under the commit lock builds the update of the index, otherwise the streaming update reads the files of the write.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = Array(false, true))
+  def testSecondaryIndexCreatedDuringConcurrentWriteOfLogInserts(duringDataWrite: Boolean): Unit = {
+    val hudiOpts = commonOpts ++ concurrentStreamingWriteOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> HoodieTableType.MERGE_ON_READ.name,
+      // non-blocking concurrency control checks the table type of the write config
+      HoodieTableConfig.TYPE.key -> HoodieTableType.MERGE_ON_READ.name,
+      HoodieIndexConfig.INDEX_TYPE.key -> HoodieIndex.IndexType.BUCKET.name,
+      HoodieIndexConfig.BUCKET_INDEX_NUM_BUCKETS.key -> "1",
+      HoodieWriteConfig.WRITE_CONCURRENCY_MODE.key -> WriteConcurrencyMode.NON_BLOCKING_CONCURRENCY_CONTROL.name,
+      HoodieLockConfig.WRITE_CONFLICT_RESOLUTION_STRATEGY_CLASS_NAME.key -> classOf[BucketIndexConcurrentFileWritesConflictResolutionStrategy].getName)
+    // row3 is the first record of p3, in a new bucket
+    val instantB = writeConcurrentlyWithIndexCreation(hudiOpts, duringDataWrite, Map(
+      HoodieMetadataConfig.SECONDARY_INDEX_NAME.key -> "idx_not_record_key_col",
+      HoodieMetadataConfig.SECONDARY_INDEX_COLUMN.key -> "not_record_key_col"),
+      rowsB = Seq((3L, "row1", "xyz", "p1"), (3L, "row3", "uvw", "p3")))
+    val metaClient = HoodieTableMetaClient.builder().setBasePath(basePath).setConf(HoodieTestUtils.getDefaultStorageConf).build()
+    val instant = metaClient.getActiveTimeline.getCommitsTimeline.filterCompletedInstants().getInstants.stream()
+      .filter(JavaConversions.getPredicate((i: HoodieInstant) => i.requestedTime == instantB)).findFirst().get()
+    assertTrue(JavaConverters.asScalaBufferConverter(metaClient.getActiveTimeline.readCommitMetadata(instant).getWriteStats).asScala
+      .exists(stat => FSUtils.isLogFile(new StoragePath(basePath, stat.getPath)) && stat.getPartitionPath == "partition_key_col=p3"
+        && stat.getNumInserts > 0), "the insert into the new bucket is written to a log file")
+
+    assertRecordKeysWithAndWithoutDataSkipping(hudiOpts, "not_record_key_col in ('xyz', 'uvw', 'cde')", Seq("row1", "row3"))
+    checkSecondaryIndexEntries(Seq("xyz" -> "row1", "uvw" -> "row3", "rst" -> "row4"))
+  }
+
+  /**
+   * An append handle that rolls over to a new log file reports each log file in its own write status, and each of them
+   * covers the secondary index the handle tracks. The streaming update builds the same records for the commit from the
+   * files of the write statuses, as for a handle that did not track the index, when the commit writes a key to two log
+   * files of a file group: it reads the log files of a file group together.
+   */
+  @Test
+  def testSecondaryIndexOfKeyWrittenToTwoLogFilesOfOneCommit(): Unit = {
+    val hudiOpts = commonOpts ++ concurrentStreamingWriteOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> HoodieTableType.MERGE_ON_READ.name,
+      HoodieMetadataConfig.SECONDARY_INDEX_NAME.key -> "idx_not_record_key_col",
+      HoodieMetadataConfig.SECONDARY_INDEX_COLUMN.key -> "not_record_key_col")
+    toDf(Seq((1L, "row1", "abc", "p1"), (1L, "row2", "cde", "p1")))
+      .write.format("hudi").options(hudiOpts).option(OPERATION.key, INSERT_OPERATION_OPT_VAL).mode("append").save(basePath)
+
+    // updates of row1 that are not combined before the write, and a log file that rolls over at the first size check of
+    // its writer, so that each log file of the commit has an update of row1
+    val (records, schema) = toHoodieRecords(toDf((1 to 300).map(i => (i + 1L, "row1", f"v$i%03d", "p1"))), hudiOpts)
+    val writeConfig = getWriteConfig(hudiOpts ++ Map(
+      HoodieWriteConfig.AVRO_SCHEMA_STRING.key -> schema.toString,
+      // the inline log files of a table below version 10 and the native log files
+      HoodieStorageConfig.LOGFILE_DATA_BLOCK_MAX_SIZE.key -> "1",
+      HoodieStorageConfig.LOGFILE_MAX_SIZE.key -> "1",
+      HoodieStorageConfig.PARQUET_MAX_FILE_SIZE.key -> "1",
+      HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key -> "false"))
+    val indexPartition = "secondary_index_idx_not_record_key_col"
+    val engineContext = new HoodieSparkEngineContext(jsc)
+    val writeClient = new SparkRDDWriteClient[OverwriteWithLatestAvroPayload](engineContext, writeConfig)
+    try {
+      val instant = writeClient.startCommit()
+      val writeStatuses = writeClient.upsert(records.coalesce(1), instant).collect()
+      val dataWriteStatuses = JavaConverters.asScalaBufferConverter(writeStatuses).asScala.filter(_.getPartitionPath == "partition_key_col=p1")
+      assertTrue(dataWriteStatuses.size > 1, s"the append handle rolls over to a new log file: ${dataWriteStatuses.map(_.getStat.getPath)}")
+      dataWriteStatuses.foreach(status => assertTrue(status.getIndexStats.coversSecondaryIndex(indexPartition), status.getStat.getPath))
+
+      val dataMetaClient = HoodieTableMetaClient.builder().setBasePath(basePath).setConf(HoodieTestUtils.getDefaultStorageConf).build()
+      def secondaryIndexRecords(statuses: Seq[WriteStatus]): Seq[(String, Boolean)] = {
+        val mapper = new SecondaryIndexMapper(writeConfig, dataMetaClient, java.util.Collections.singleton(indexPartition), instant, engineContext)
+        val generated = mapper.generate(HoodieJavaRDD.of(jsc.parallelize(JavaConverters.seqAsJavaListConverter(statuses).asJava, 1)))
+        JavaConverters.asScalaBufferConverter(generated.collectAsList()).asScala
+          .map(record => (record.getRecordKey, record.getData.asInstanceOf[HoodieMetadataPayload].isSecondaryIndexDeleted)).sorted
+      }
+      // the write statuses of a handle that did not track the index
+      val uncoveredWriteStatuses = dataWriteStatuses.map { status =>
+        val uncovered = new WriteStatus(false, 0.0d)
+        uncovered.setFileId(status.getFileId)
+        uncovered.setPartitionPath(status.getPartitionPath)
+        uncovered.setStat(status.getStat)
+        uncovered
+      }
+      assertFalse(uncoveredWriteStatuses.exists(_.getIndexStats.coversSecondaryIndex(indexPartition)))
+      assertEquals(secondaryIndexRecords(dataWriteStatuses), secondaryIndexRecords(uncoveredWriteStatuses))
+      assertTrue(writeClient.commit(instant, jsc.parallelize(writeStatuses)))
+    } finally {
+      writeClient.close()
+    }
+
+    // the index holds the secondary keys the table reads
+    val rows = spark.read.format("hudi").load(basePath).select("not_record_key_col", "record_key_col").collect()
+      .map(row => row.getString(0) -> row.getString(1)).toSeq
+    assertEquals(2, rows.size)
+    checkSecondaryIndexEntries(rows)
   }
 
   /**
