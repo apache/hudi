@@ -57,7 +57,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, EqualTo, Expression, If, IsNotNull, IsNull, Literal, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, Descending, EqualTo, Expression, If, IsNotNull, IsNull, Literal, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.execution.{SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
@@ -65,10 +65,9 @@ import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{coalesce, col, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
+import org.apache.spark.sql.functions.{coalesce, col, lit, monotonically_increasing_id, size, struct, udf, when}
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
-import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
+import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstRowOfKey, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -399,14 +398,14 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
     val input = executable(df)
 
-    // Stage 1 + 2: key generation, meta columns, and upfront precombine as pure projections.
+    // Stage 1 + 2: key generation and meta columns as pure projections.
     val prepared = prepareInput(input, spec, writeConfig, table.getMetaClient, instantTime)
 
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
     val stored = spec.mergeClauses.toSeq.flatMap(storedColumns(_, writeConfig, tableConfig))
     val (located, locatableFileGroups) = tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table,
-      engineContext, instantTime, stored.map(attr => StructField(attr.name, attr.dataType)))
+      engineContext, instantTime, stored.map(attr => StructField(attr.name, attr.dataType)), prepared.combine)
 
     // The clauses of a MERGE INTO turn the tagged rows of its source into the rows to write.
     val (tagged, written) = spec.mergeClauses match {
@@ -1049,8 +1048,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * The prepare stage as projections: the record key and partition path from the table's key
    * generator (or from the meta columns of prepped rows), the remaining meta columns as
    * placeholders, the data columns, and for rows that carry their location the file group they
-   * are in. Then the upfront precombine as a window dedup on the ordering fields and the input
-   * order.
+   * are in. Where the write combines the rows of a key, each row also carries its position in
+   * the input, and the order the copies of a key take, the one to keep first, comes with them.
    */
   private def prepareInput(input: DataFrame,
                            spec: DataFrameWriteSpec,
@@ -1089,8 +1088,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       Seq.empty
     }
-    val combineByWindow = shouldCombine(spec, writeConfig, tableConfig) && !combinesInTask(spec, writeConfig, tableConfig)
-    val inputOrder = if (combineByWindow) Seq(monotonically_increasing_id().as(INPUT_ORDER_COL)) else Seq.empty
+    val combinesCopies = shouldCombine(spec, writeConfig, tableConfig) && !combinesInTask(spec, writeConfig, tableConfig)
+    val inputOrder = if (combinesCopies) Seq(monotonically_increasing_id().as(INPUT_ORDER_COL)) else Seq.empty
     val keyed = input.select((keys.as(KEYS_COL) +: (dataColumns ++ location ++ inputOrder)): _*)
     val withMeta = (if (spec.mergeClauses.isDefined) keyed else requireVectorDimensions(keyed, spec)).select(
       (Seq(
@@ -1104,8 +1103,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         ++ (if (spec.locationFromMetaColumns) Seq(col(TAGGED_FILE_ID_COL), col(TAGGED_INSTANT_COL)) else Seq.empty)
         ++ inputOrder.map(_ => col(INPUT_ORDER_COL))): _*)
 
-    val rows = if (!combineByWindow) {
-      withMeta
+    val (rows, combine) = if (!combinesCopies) {
+      (withMeta, None)
     } else {
       val dedupKeys = if (SparkHoodieIndexFactory.isGlobalIndex(writeConfig)) {
         Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
@@ -1121,8 +1120,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       }
       // An ordering field the input does not have is a null ordering value on every row.
       val (presentOrderingFields, missingOrderingFields) = orderingFields.partition(f => resolves(withMeta, f))
-      val ordering = presentOrderingFields.map(f => col(f).desc) :+ col(INPUT_ORDER_COL).desc
-      val window = Window.partitionBy(dedupKeys: _*).orderBy(ordering: _*)
+      val ordering = presentOrderingFields.map(col) :+ col(INPUT_ORDER_COL)
       // An Avro record that is combined on its ordering value has to have one. The check is not
       // deterministic to the optimizer, which would otherwise infer it for the other side of
       // the tagging join.
@@ -1144,12 +1142,26 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       } else {
         withMeta.filter(requireOrderingValue(nullOrderingField, col(HoodieRecord.RECORD_KEY_METADATA_FIELD)))
       }
-      checked.withColumn(DEDUP_RANK_COL, row_number().over(window))
-        .filter(col(DEDUP_RANK_COL) === 1)
-        .drop(DEDUP_RANK_COL, INPUT_ORDER_COL)
+      (checked, Some(CopyOrder(dedupKeys, ordering)))
     }
     PreparedRows(rows, StructType(dataFields),
-      keyed.select(col(KEYS_COL).getField(KeyGeneratorExpression.PARTITION_PATH_FIELD)))
+      keyed.select(col(KEYS_COL).getField(KeyGeneratorExpression.PARTITION_PATH_FIELD)), combine)
+  }
+
+  /**
+   * The rows with one row of each key, the copy `order` puts first, chosen in the stage of the tagging: the rows of a
+   * key are brought together by the exchange and sort a join on the keys has them go through, which a sort-merge join
+   * of the tagging on the same keys reuses.
+   */
+  private def firstCopies(rows: Dataset[Row], order: CopyOrder): Dataset[Row] =
+    FirstRowOfKey.of(rows, order.keys.map(expressionOf(rows, _)),
+      order.ordering.map(column => SortOrder(expressionOf(rows, column), Descending))).drop(INPUT_ORDER_COL)
+
+  /** The expression of a column over the output of `rows`. */
+  private def expressionOf(rows: DataFrame, column: Column): Expression = rows.select(column).queryExecution.analyzed match {
+    case Project(Seq(Alias(aliased, _)), _) => aliased
+    case Project(Seq(named), _) => named
+    case plan => throw new IllegalStateException(s"A column over the rows to write is not planned as a projection: $plan")
   }
 
   /**
@@ -1158,6 +1170,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * against the latest base files' meta columns. Inserts come back with a null file id. Rows
    * that carry their location are tagged already, and inserts and overwrites never tag. The
    * join brings the `storedColumns` of the located rows along, null for a row it does not locate.
+   * Where the write combines the rows of a key by `combine`, the copies of a key are combined in the
+   * stage of the tagging, and the record level index is asked for the keys of every row.
    *
    * @return the tagged rows and, where the tagging bounds it, the number of file groups they can be located in.
    */
@@ -1169,12 +1183,14 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                          table: HoodieTable[_, _, _, _],
                          engineContext: HoodieEngineContext,
                          instantTime: String,
-                         storedColumns: Seq[StructField] = Seq.empty): (Dataset[Row], Option[Int]) = {
+                         storedColumns: Seq[StructField] = Seq.empty,
+                         combine: Option[CopyOrder] = None): (Dataset[Row], Option[Int]) = {
     val operation = spec.operation
     val indexType = writeConfig.getIndexType
     // Under a bucket index every row carries the bucket of its key, which its file group or the new one is named by.
     val bucketIndexed = isBucketIndexed(writeConfig)
-    val prepared = if (bucketIndexed) withBucketIds(preparedRows, writeConfig) else preparedRows
+    val combined = combine.map(firstCopies(preparedRows, _)).getOrElse(preparedRows)
+    val prepared = if (bucketIndexed) withBucketIds(combined, writeConfig) else combined
     val recordIndexConfigured = indexType == HoodieIndex.IndexType.RECORD_INDEX ||
       indexType == HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX
     // The record index of a table is either global or kept per data partition.
@@ -1209,7 +1225,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       tagViaBucketIndex(prepared, incomingPartitionPaths, table, writeConfig)
     } else if (recordIndexReady) {
       log.info("Tagging incoming records via the record-level index")
-      (tagViaRecordIndex(prepared, table, engineContext, writeConfig, partitionedRecordIndex), None)
+      (tagViaRecordIndex(prepared, preparedRows, table, engineContext, writeConfig, partitionedRecordIndex), None)
     } else {
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
@@ -1447,8 +1463,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * shuffles. A global index locates a key wherever it is stored and the row keeps that
    * partition (the update-partition-path semantics of the global record index with the default
    * config); an index kept per data partition locates a key in the partition the row comes with.
+   * The keys looked up are those of `keyRows`, which may repeat a key: the lookup locates each key once.
    */
   private def tagViaRecordIndex(prepared: Dataset[Row],
+                                keyRows: Dataset[Row],
                                 table: HoodieTable[_, _, _, _],
                                 engineContext: HoodieEngineContext,
                                 writeConfig: HoodieWriteConfig,
@@ -1459,7 +1477,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val shards = RecordIndexShards.of(table.getTableMetadata, partitioned, lookupMetrics)
     val keyColumns = Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD)) ++
       (if (partitioned) Seq(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)) else Seq.empty)
-    val locations = RecordIndexLookup.locate(prepared.select(keyColumns: _*), shards,
+    val locations = RecordIndexLookup.locate(keyRows.select(keyColumns: _*), shards,
       Seq("_hoodie_lookup_key", LOCATED_PARTITION_COL, TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL, TAGGED_POSITION_COL))
     val keyMatches = prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD) === locations("_hoodie_lookup_key")
     if (partitioned) {
@@ -1820,7 +1838,6 @@ object HoodieDataFrameWriter {
   private val DEFAULT_SHUFFLE_SIZE_RATIO = 3.0d
 
   private val KEYS_COL = "_hoodie_keys"
-  private val DEDUP_RANK_COL = "_hoodie_dedup_rank"
   private val INPUT_ORDER_COL = "_hoodie_input_order"
   private val DELETES_COL = "_hoodie_deletes"
   private val STORED_KEY_COL = "_hoodie_stored_key"
@@ -1897,9 +1914,17 @@ object HoodieDataFrameWriter {
 
   /**
    * The prepared rows, the schema of the data columns they carry after the meta columns, and the
-   * partition path of each input row, which reads only the columns the keys come from.
+   * partition path of each input row, which reads only the columns the keys come from, and, where
+   * the write combines the rows of a key, the order their copies take.
    */
-  private case class PreparedRows(rows: DataFrame, dataSchema: StructType, partitionPaths: DataFrame)
+  private case class PreparedRows(rows: DataFrame, dataSchema: StructType, partitionPaths: DataFrame,
+                                  combine: Option[CopyOrder] = None)
+
+  /**
+   * How the copies of a key are combined: the rows with the same `keys` are copies of a key, and
+   * the one that comes first by the `ordering` columns, each descending, is kept.
+   */
+  private case class CopyOrder(keys: Seq[Column], ordering: Seq[Column])
 
   /** The tagged rows of a write, with what routing and writing them needs. */
   private case class TaggedWrite(spec: DataFrameWriteSpec,

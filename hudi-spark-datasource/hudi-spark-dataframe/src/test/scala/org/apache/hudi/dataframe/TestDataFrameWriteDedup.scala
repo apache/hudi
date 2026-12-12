@@ -19,8 +19,16 @@ package org.apache.hudi.dataframe
 
 import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions}
 
+import org.apache.spark.ListenerBusTestUtils
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec
+import org.apache.spark.sql.hudi.execution.{FirstRowOfKeyExec, HoodieDataFrameWriteCommand}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
@@ -244,6 +252,84 @@ class TestDataFrameWriteDedup {
           DataSourceWriteOptions.TABLE_TYPE.key -> tableType),
         Seq("upsert" -> Seq(Seq(("q", "p1", 3L, "x")), Seq(("r", "p1", 1L, "r1"), ("q", "p1", 4L, "y")))))
       Assertions.assertEquals(Seq(("q", "p1", 4L, "y"), ("r", "p1", 1L, "r1")), rows, tableType)
+    }
+  }
+
+  /** The nodes of a physical plan as it ran, with those of the query stages it ran. An exchange it reuses is counted once. */
+  private def nodesOf(plan: SparkPlan): Seq[SparkPlan] = plan match {
+    case adaptive: AdaptiveSparkPlanExec => nodesOf(adaptive.executedPlan)
+    case stage: QueryStageExec => stage +: nodesOf(stage.plan)
+    case reused: ReusedExchangeExec => Seq(reused)
+    case other => other +: other.children.flatMap(nodesOf)
+  }
+
+  /** The physical plan of the tagged rows of the write `write` runs, as it ran. */
+  private def taggedPlanOf(write: => Unit): SparkPlan = {
+    val plans = new java.util.concurrent.ConcurrentLinkedQueue[SparkPlan]()
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
+        qe.executedPlan.collectFirst { case command: DataWritingCommandExec if command.cmd.isInstanceOf[HoodieDataFrameWriteCommand] =>
+          command.child
+        }.foreach(plans.add)
+
+      override def onFailure(funcName: String, qe: QueryExecution, exception: Exception): Unit = ()
+    }
+    ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
+    spark.listenerManager.register(listener)
+    try {
+      write
+      ListenerBusTestUtils.waitUntilEmpty(spark.sparkContext)
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+    Assertions.assertEquals(1, plans.size, "write commands of the write")
+    plans.peek()
+  }
+
+  /** The node names of the plan between a node and the nearest exchange or query stage below it. */
+  private def stageBelow(plan: SparkPlan): Seq[String] = plan match {
+    case _: Exchange | _: QueryStageExec | _: ReusedExchangeExec => Seq.empty
+    case other => other.nodeName +: other.children.flatMap(stageBelow)
+  }
+
+  /**
+   * Writes the stored rows and then upserts the copies on the DataFrame write path, returning the nodes of the tagged
+   * plan of the upsert. The rows of a key are combined, and the table read back is checked, unless `combines` is off,
+   * when the upsert has one copy of each key.
+   */
+  private def taggedPlanOfUpsert(name: String, opts: Map[String, String], combines: Boolean = true): Seq[SparkPlan] = {
+    val path = tempDir.resolve(name).toString
+    val enabled = opts ++ Map(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
+      "hoodie.combine.before.upsert" -> combines.toString)
+    write(Seq(stored), "insert", path, enabled)
+    val incoming = if (combines) upserts else upserts.map(_.filter(row => upserts.flatten.find(_._1 == row._1).contains(row)))
+    val plan = taggedPlanOf(write(incoming, "upsert", path, enabled))
+    if (combines) {
+      val index = opts.getOrElse("hoodie.index.type", "SIMPLE")
+      Assertions.assertEquals(expected(stored, upserts, byKeyAlone = globalIndexes.contains(index), eventTime = true, combines = true,
+        keepsStoredPartition = index == "RECORD_INDEX"), read(path), name)
+    }
+    nodesOf(plan)
+  }
+
+  private def exchanges(nodes: Seq[SparkPlan]): Int = nodes.count(_.isInstanceOf[ShuffleExchangeExec])
+
+  @Test
+  def testTheTaggingJoinCombinesTheCopiesOfAKeyInItsStage(): Unit = {
+    // A sort-merge join of the tagging brings the copies of a key together by the exchange and sort of its rows, and
+    // the copy to keep is taken right there, with neither a window nor an exchange of its own.
+    Seq("SIMPLE", "GLOBAL_SIMPLE", "RECORD_INDEX").foreach { index =>
+      val opts = tableOptions("COPY_ON_WRITE", index, "EVENT_TIME_ORDERING", partitioned = true)
+      val (nodes, uncombined) = withSessionConf(joins(broadcast = false)) {
+        (taggedPlanOfUpsert(s"tagging_stage_$index", opts), taggedPlanOfUpsert(s"tagging_stage_uncombined_$index", opts, combines = false))
+      }
+      Assertions.assertEquals(Seq.empty, nodes.map(_.nodeName).filter(_ == "Window"), index)
+      // Each join over the copies kept takes them on its left in the stage that reads its own exchange.
+      val tagging = nodes.collect { case join: SortMergeJoinExec if join.left.exists(_.isInstanceOf[FirstRowOfKeyExec]) => join }
+      Assertions.assertFalse(tagging.isEmpty, s"$index: no sort-merge join over the copies kept: ${nodes.map(_.nodeName)}")
+      tagging.foreach(join => Assertions.assertTrue(stageBelow(join.left).contains("FirstRowOfKey"), s"$index: ${stageBelow(join.left)}"))
+      Assertions.assertEquals(tagging.size, nodes.count(_.isInstanceOf[FirstRowOfKeyExec]), s"$index: ${nodes.map(_.nodeName)}")
+      Assertions.assertEquals(exchanges(uncombined), exchanges(nodes), s"$index: exchanges of ${nodes.map(_.nodeName)}")
     }
   }
 }
