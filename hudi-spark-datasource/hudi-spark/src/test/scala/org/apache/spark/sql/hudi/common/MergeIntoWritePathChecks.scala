@@ -18,6 +18,7 @@
 package org.apache.spark.sql.hudi.common
 
 import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSparkSqlWriter}
+import org.apache.hudi.exception.HoodieNotSupportedException
 
 import org.apache.spark.sql.hudi.command.payload.ExpressionPayload
 import org.scalactic.source
@@ -39,7 +40,8 @@ import scala.io.Source
  * of its statements does so for any more, so the list is exactly what does not run that way.
  *
  * With the environment variable [[MergeIntoWritePathChecks.REPORT_FILE_ENV]] naming a file, nothing is checked
- * and what each test's statements did is appended to the file, in the format of the list.
+ * and what each test's statements did is appended to the file, in the format of the list. With
+ * [[MergeIntoWritePathChecks.STRICT_ENV]] true, a statement fails where it would not be written that way.
  */
 trait MergeIntoWritePathChecks extends HoodieSparkSqlTestBase {
 
@@ -58,8 +60,10 @@ trait MergeIntoWritePathChecks extends HoodieSparkSqlTestBase {
       try DataFrameWritePath.listeningToSelections { (spec, fallbackReason) =>
         if (isMergeInto(spec)) {
           val refused = Option(clausesRefused.remove(Thread.currentThread()))
-          if (spec.mergeClauses.isDefined && fallbackReason.isDefined) {
+          if (spec.mergeClauses.isDefined && fallbackReason.isDefined && !strict) {
             clausesRefused.put(Thread.currentThread(), fallbackReason.get)
+          } else if (spec.mergeClauses.isDefined && fallbackReason.isDefined) {
+            outcomes.computeIfAbsent(CLAUSES_IN_PAYLOAD + fallbackReason.get, _ => new AtomicInteger()).incrementAndGet()
           } else {
             val outcome = fallbackReason.getOrElse {
               if (spec.mergeClauses.isDefined) {
@@ -72,13 +76,19 @@ trait MergeIntoWritePathChecks extends HoodieSparkSqlTestBase {
             }
             outcomes.computeIfAbsent(outcome, _ => new AtomicInteger()).incrementAndGet()
           }
+          // As the write would with falling back disabled, which leaves the statement to the payload class or to
+          // the RDD write path otherwise.
+          if (strict) {
+            fallbackReason.foreach(reason => throw new HoodieNotSupportedException(
+              s"${DataFrameWritePath.FALLBACK_LOG_PREFIX}$reason, and ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key} is false"))
+          }
         }
       } {
         testFun
       } finally {
         reportFile.foreach(file => report(file, suite, testName, statements))
       }
-      if (reportFile.isEmpty) {
+      if (reportFile.isEmpty && !strict) {
         check(suite, testName, statements.keySet - ON_DATAFRAME_WRITE_PATH - CLAUSES_IN_PLAN)
       }
     }
@@ -98,7 +108,16 @@ object MergeIntoWritePathChecks {
 
   private val CLAUSES_IN_PAYLOAD = "clauses left to the payload class: "
 
+  /**
+   * With this environment variable true, a MERGE INTO statement fails as it would with
+   * DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE false, at the first write that does not take it on
+   * the DataFrame write path with its clauses evaluated in the plan, and nothing is checked.
+   */
+  val STRICT_ENV = "HUDI_MERGE_INTO_WRITE_PATH_STRICT"
+
   private def reportFile: Option[String] = Option(System.getenv(REPORT_FILE_ENV)).filter(_.nonEmpty)
+
+  private def strict: Boolean = Option(System.getenv(STRICT_ENV)).exists(_.toBoolean)
 
   private lazy val expectedFallbacks: Map[(String, String), Set[String]] = {
     val source = Source.fromInputStream(getClass.getResourceAsStream(EXPECTED_FALLBACKS_RESOURCE), StandardCharsets.UTF_8.name)
