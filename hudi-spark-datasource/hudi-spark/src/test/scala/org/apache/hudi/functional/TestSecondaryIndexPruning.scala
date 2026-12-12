@@ -2201,7 +2201,8 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
     try {
       val instant = writeClient.startCommit()
       val writeStatuses = writeClient.upsert(records.coalesce(1), instant).collect()
-      val dataWriteStatuses = JavaConverters.asScalaBufferConverter(writeStatuses).asScala.filter(_.getPartitionPath == "partition_key_col=p1")
+      val dataWriteStatuses = JavaConverters.asScalaBufferConverter(writeStatuses).asScala.toList
+        .filter(_.getPartitionPath == "partition_key_col=p1")
       assertTrue(dataWriteStatuses.size > 1, s"the append handle rolls over to a new log file: ${dataWriteStatuses.map(_.getStat.getPath)}")
       dataWriteStatuses.foreach(status => assertTrue(status.getIndexStats.coversSecondaryIndex(indexPartition), status.getStat.getPath))
 
@@ -2209,7 +2210,7 @@ class TestSecondaryIndexPruning extends SparkClientFunctionalTestHarnessScala {
       def secondaryIndexRecords(statuses: Seq[WriteStatus]): Seq[(String, Boolean)] = {
         val mapper = new SecondaryIndexMapper(writeConfig, dataMetaClient, java.util.Collections.singleton(indexPartition), instant, engineContext)
         val generated = mapper.generate(HoodieJavaRDD.of(jsc.parallelize(JavaConverters.seqAsJavaListConverter(statuses).asJava, 1)))
-        JavaConverters.asScalaBufferConverter(generated.collectAsList()).asScala
+        JavaConverters.asScalaBufferConverter(generated.collectAsList()).asScala.toList
           .map(record => (record.getRecordKey, record.getData.asInstanceOf[HoodieMetadataPayload].isSecondaryIndexDeleted)).sorted
       }
       // the write statuses of a handle that did not track the index
