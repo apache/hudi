@@ -92,6 +92,9 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
       // Records matching the same existing record are only told apart after tagging, so they are combined then
       boolean failOnMultipleMatches = shouldFailOnMultipleMatches(table, operationType);
       // De-dupe/merge if needed
+      if (shouldCombine) {
+        context.setJobStatus(this.getClass().getSimpleName(), "Deduplicating records: " + table.getConfig().getTableName());
+      }
       I dedupedRecords =
           combineOnCondition(shouldCombine && !failOnMultipleMatches, inputRecords, configuredShuffleParallelism, table);
 
