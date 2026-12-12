@@ -475,6 +475,51 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     }
   }
 
+  /**
+   * Joins on a source column of another name, skips the clauses whose condition is NULL, and reads a source column
+   * it does not assign; then a source with its columns in another order and case updates and inserts all columns.
+   */
+  private val sourceShapes = Seq[(String, String) => String](
+    (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select id as sid, c1, c2, c3, ts, dt, op, nullif(op, op) as flag from $sourceName) s
+         |on t.id = s.sid
+         |when matched and s.flag = 'x' then delete
+         |when matched and not (s.flag = 'x') then update set id = s.sid, c1 = 'never'
+         |when matched and s.op = 'set' then update set id = s.sid, c1 = concat(s.c1, s.op), c2 = s.c2
+         |when matched then update set id = s.sid, c3 = s.c3
+         |when not matched and s.op = 'insert' then insert (id, c1, c2, c3, ts, dt) values (s.sid, s.c1, s.c2, s.c3, s.ts, s.dt)
+       """.stripMargin,
+    (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select dt as DT, ts as TS, c3 as C3, c2 as C2, c1 as C1, id as ID from $sourceName where id in (3, 8)) s
+         |on t.id = s.id
+         |when matched and s.ts > 15 then update set *
+         |when not matched then insert *
+       """.stripMargin)
+
+  for (partitioned <- Seq(true, false)) {
+    test(s"Test MergeInto evaluates the clauses of sources of other shapes in the plan of the write (partitioned: $partitioned)") {
+      val expected = Seq(
+        Seq(1L, "a1", "b1", "z1", 10L, "p1"),
+        Seq(2L, "x2set", "y2", "c2", 10L, "p1"),
+        Seq(3L, "x3", "y3", "z3", 20L, "p1"),
+        Seq(4L, "a4", "b4", "z4", 10L, "p2"),
+        Seq(5L, "a5", "b5", "z5", 10L, "p2"),
+        Seq(6L, "a6", "b6", "c6", 10L, "p2"),
+        Seq(7L, "x7", "y7", "z7", 20L, "p2"),
+        Seq(8L, "x8", "y8", "z8", 20L, "p2"))
+      withSQLConf("spark.sql.caseSensitive" -> "false") {
+        assertResult(expected, "the RDD write path")(
+          mergeWithClausesInPlan("SIMPLE", partitioned, dataFrameWritePath = false, clauseSourceRows, sourceShapes))
+        assertResult(expected, "the DataFrame write path")(
+          mergeWithClausesInPlan("SIMPLE", partitioned, dataFrameWritePath = true, clauseSourceRows, sourceShapes))
+      }
+    }
+  }
+
   test("Test MergeInto whose source has a column named like one the write adds is not written on the DataFrame write path") {
     val readsColumn: (String, String) => String = (tableName, sourceName) =>
       s"""
