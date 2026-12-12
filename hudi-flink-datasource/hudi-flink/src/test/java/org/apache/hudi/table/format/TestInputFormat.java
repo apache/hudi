@@ -1147,6 +1147,57 @@ public class TestInputFormat {
     testReadChangelogInternal(commits);
   }
 
+  /**
+   * Under event time ordering, a delete that carries a lower ordering value than the stored row
+   * loses the merge, so the row stays in the table. The change feed must not report it as deleted.
+   */
+  @Test
+  void testReadChangelogSkipsDeleteWithLowerOrderingValueForMor() throws Exception {
+    Map<String, String> options = new HashMap<>();
+    options.put(FlinkOptions.QUERY_TYPE.key(), FlinkOptions.QUERY_TYPE_INCREMENTAL);
+    options.put(FlinkOptions.CDC_ENABLED.key(), "true");
+    options.put(FlinkOptions.READ_CDC_FROM_CHANGELOG.key(), "false"); // infers the data changes on the fly
+    options.put(FlinkOptions.RECORD_MERGE_MODE.key(), RecordMergeMode.EVENT_TIME_ORDERING.name());
+    beforeEach(HoodieTableType.MERGE_ON_READ, options);
+
+    TestData.writeDataAsBatch(Arrays.asList(
+        insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23,
+            TimestampData.fromEpochMillis(5), StringData.fromString("par1")),
+        insertRow(StringData.fromString("id2"), StringData.fromString("Stephen"), 33,
+            TimestampData.fromEpochMillis(5), StringData.fromString("par1"))), conf);
+
+    // id1 gets a delete older than the stored row, id2 a newer one
+    RowData staleDelete = insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23,
+        TimestampData.fromEpochMillis(1), StringData.fromString("par1"));
+    staleDelete.setRowKind(RowKind.DELETE);
+    RowData delete = insertRow(StringData.fromString("id2"), StringData.fromString("Stephen"), 33,
+        TimestampData.fromEpochMillis(9), StringData.fromString("par1"));
+    delete.setRowKind(RowKind.DELETE);
+    TestData.writeDataAsBatch(Arrays.asList(staleDelete, delete), conf);
+
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(
+        new HadoopStorageConfiguration(HadoopConfigurations.getHadoopConf(conf)), tempFile.getAbsolutePath());
+    List<String> commits = metaClient.getCommitsTimeline().filterCompletedInstants().getInstantsAsStream()
+        .map(HoodieInstant::getCompletionTime).collect(Collectors.toList());
+    assertThat(commits.size(), is(2));
+
+    // the stale delete loses the merge, so id1 is still in the table
+    Configuration snapshotConf = conf.clone();
+    snapshotConf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_SNAPSHOT);
+    List<RowData> snapshot = readData(getTableSource(snapshotConf).getInputFormat());
+    assertThat(TestData.rowDataToString(snapshot),
+        is("[+I[id1, Danny, 23, 1970-01-01T00:00:00.005, par1]]"));
+
+    conf.set(FlinkOptions.READ_START_COMMIT, commits.get(1));
+    this.tableSource = getTableSource(conf);
+    InputFormat<RowData, ?> inputFormat = this.tableSource.getInputFormat();
+    assertThat(inputFormat, instanceOf(CdcInputFormat.class));
+
+    List<RowData> actual = readData(inputFormat);
+    assertThat(TestData.rowDataToString(actual),
+        is("[-D[id2, Stephen, 33, 1970-01-01T00:00:00.005, par1]]"));
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"PARQUET", "LANCE"})
   void testReadChangelogIncrementallyForMorWithCompaction(String baseFileFormat) throws Exception {
