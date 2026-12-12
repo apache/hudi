@@ -58,16 +58,17 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, Descending, EqualTo, Expression, If, IsNotNull, IsNull, Literal, SortOrder}
-import org.apache.spark.sql.catalyst.plans.logical.{Join, Project}
+import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.execution.{SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, lit, monotonically_increasing_id, size, struct, udf, when}
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
-import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstRowOfKey, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
+import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstRowOfKey, FirstRowOfKeyExec, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -1169,9 +1170,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   private def withEveryCopy(rows: Dataset[Row]): Dataset[Row] = sparkAdapter.getUnsafeUtils.createDataFrameFrom(
     rows.sparkSession, rows.queryExecution.analyzed.transform { case first: FirstRowOfKey => first.child })
 
-  /** Whether a join of the tagged rows takes the copies kept by [[firstCopies]]. */
-  private def joinsCopiesKept(rows: Dataset[Row]): Boolean = rows.queryExecution.analyzed.exists {
-    case join: Join => join.left.exists(_.isInstanceOf[FirstRowOfKey])
+  /**
+   * Whether a sort-merge join of the tagged rows takes the copies kept by [[firstCopies]], which are then kept in the
+   * stage of the join. A join that broadcasts the stored keys leaves the rows where they are.
+   */
+  private def joinsCopiesKept(rows: Dataset[Row]): Boolean = rows.queryExecution.sparkPlan.exists {
+    case join: SortMergeJoinExec => join.left.isInstanceOf[FirstRowOfKeyExec]
     case _ => false
   }
 
@@ -1206,8 +1210,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * join brings the `storedColumns` of the located rows along, null for a row it does not locate.
    * Where the write combines the rows of a key by `combine`, the copies of a key are combined in the
    * stage of a join of the tagging, and the record level index is asked for the keys of every row.
-   * Where no join of the tagging takes them, every copy is tagged, with its position in the input,
-   * and the write task combines them.
+   * Where no sort-merge join of the tagging takes them, every copy is tagged, with its position in
+   * the input, and the write task combines them.
    *
    * @return the tagged rows and, where the tagging bounds it, the number of file groups they can be located in.
    */

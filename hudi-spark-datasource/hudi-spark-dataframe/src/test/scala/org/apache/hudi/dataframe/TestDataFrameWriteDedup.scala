@@ -389,4 +389,28 @@ class TestDataFrameWriteDedup {
       .map(row => FSUtils.getFileId(row.getString(0))).map(fileId => fileId.substring(0, fileId.lastIndexOf('-'))).distinct
     Assertions.assertEquals(5, buckets.length, s"new-file buckets ${buckets.toSeq}")
   }
+
+  @Test
+  def testWriteTasksCombineTheCopiesOfAKeyWhereTheTaggingBroadcastsTheStoredKeys(): Unit = {
+    // A join that broadcasts the stored keys leaves the rows where they are, and the routing brings the copies of a
+    // key to one write task, which keeps one. A global index of a partitioned table keeps the copy in the tagging.
+    val cases = Seq(
+      ("simple", tableOptions("COPY_ON_WRITE", "SIMPLE", "EVENT_TIME_ORDERING", partitioned = true), false, true),
+      ("bloom_merge_on_read", tableOptions("MERGE_ON_READ", "BLOOM", "COMMIT_TIME_ORDERING", partitioned = true), false, true),
+      ("global_simple_unpartitioned", tableOptions("COPY_ON_WRITE", "GLOBAL_SIMPLE", "EVENT_TIME_ORDERING", partitioned = false), true, true),
+      ("global_simple_partitioned", tableOptions("COPY_ON_WRITE", "GLOBAL_SIMPLE", "EVENT_TIME_ORDERING", partitioned = true), true, false))
+    cases.foreach { case (name, opts, byKeyAlone, inTask) =>
+      val (nodes, rows) = taggedPlanOfWrite(s"broadcast_$name", opts, stored, "upsert", upserts)
+      Assertions.assertEquals(expected(stored, upserts, byKeyAlone, eventTime = opts("hoodie.write.record.merge.mode") == "EVENT_TIME_ORDERING",
+        combines = true), rows, name)
+      Assertions.assertTrue(nodes.exists(_.nodeName == "BroadcastHashJoin"), s"$name: ${nodes.map(_.nodeName)}")
+      Assertions.assertEquals(Seq.empty, nodes.map(_.nodeName).filter(_ == "Window"), name)
+      if (inTask) {
+        Assertions.assertEquals(0, nodes.count(_.isInstanceOf[FirstRowOfKeyExec]), s"$name: ${nodes.map(_.nodeName)}")
+        Assertions.assertEquals(0, exchanges(nodes), s"$name: exchanges of ${nodes.map(_.nodeName)}")
+      } else {
+        Assertions.assertTrue(nodes.exists(_.isInstanceOf[FirstRowOfKeyExec]), s"$name: ${nodes.map(_.nodeName)}")
+      }
+    }
+  }
 }
