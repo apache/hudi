@@ -24,7 +24,6 @@ import org.apache.spark.ShuffleDependency
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, GenericInternalRow, JoinedRow, Murmur3Hash, Predicate, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.catalyst.util.HyperLogLogPlusPlusHelper
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode, UnsafeRowSerializer}
 import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -65,13 +64,10 @@ private[execution] class RowBucket(buckets: RowBuckets) {
 /**
  * How a routing exchange routes rows: by the reducer the partitioner maps their routing buckets
  * to. A row `droppedFromInsertBuckets` holds for is not routed where its bucket is an insert bucket.
- * With `distinctInsertKeys`, the inserts of a partition the exchange counts are its distinct record
- * keys, which a row of a key that comes more than once is one of.
  */
 case class RowRouting(buckets: RowBuckets,
                       partitioner: BucketRangePartitioner,
-                      droppedFromInsertBuckets: Option[Expression] = None,
-                      distinctInsertKeys: Boolean = false)
+                      droppedFromInsertBuckets: Option[Expression] = None)
 
 /**
  * Shuffles the rows of its child to the reducers their routing buckets map to, the way a SQL
@@ -144,8 +140,6 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
   private val bucketOf = routing.buckets.ofRows()
   private val dropped = routing.droppedFromInsertBuckets.map(Predicate.create(_, input))
   private val inserts = new java.util.HashMap[String, Array[Long]]()
-  // The record keys of the inserts of each partition, where they are counted once each.
-  private val insertKeys = new java.util.HashMap[String, InternalRow]()
   // The file ids of the file groups located rows go to, by partition.
   private val located = new java.util.HashMap[String, java.util.HashSet[String]]()
   private var routed: (Int, InternalRow) = _
@@ -162,10 +156,7 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
       val bucket = bucketOf(row, partitionPath, fileId)
       if (!dropped.exists(marker => routing.partitioner.isInsertBucket(bucket) && marker.eval(row))) {
         if (seen.isDefined) {
-          if (fileId == null && routing.distinctInsertKeys) {
-            insertKeys.computeIfAbsent(partitionPath, _ => RoutedRowsSeen.newSketch())
-            RoutedRowsSeen.SKETCH.update(insertKeys.get(partitionPath), 0, row.getUTF8String(routing.buckets.recordKeyOrdinal), StringType)
-          } else if (fileId == null) {
+          if (fileId == null) {
             val count = inserts.get(partitionPath)
             if (count == null) inserts.put(partitionPath, Array(1L)) else count(0) += 1
           } else {
@@ -182,9 +173,7 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
         inserts.forEach((partition, count) => counted.put(partition, count(0)))
         val locatedFileGroups = scala.collection.mutable.HashSet[HoodieFileGroupId]()
         located.forEach((partition, fileIds) => fileIds.forEach(fileId => locatedFileGroups.add(new HoodieFileGroupId(partition, fileId))))
-        val keySketches = new scala.collection.mutable.HashMap[String, Array[Long]]()
-        insertKeys.forEach((partition, sketch) => keySketches.put(partition, RoutedRowsSeen.words(sketch)))
-        accumulator.add(RoutedRowsOfMapTask(mapIndex, counted.toMap, locatedFileGroups.toSet, keySketches.toMap))
+        accumulator.add(RoutedRowsOfMapTask(mapIndex, counted.toMap, locatedFileGroups.toSet))
       }
     }
     routed != null
@@ -203,21 +192,18 @@ private class RoutedRowIterator(rows: Iterator[InternalRow],
 /** What a map task of a routing exchange saw: see [[RoutedRowsSeen]]. */
 private case class RoutedRowsOfMapTask(mapIndex: Int,
                                        inserts: Map[String, Long],
-                                       locatedFileGroups: Set[HoodieFileGroupId],
-                                       insertKeys: Map[String, Array[Long]])
+                                       locatedFileGroups: Set[HoodieFileGroupId])
 
 /**
  * What the map tasks of a routing exchange saw: the inserts of each partition, kept by map task
  * so that a map task Spark runs again, or speculatively, replaces its counts instead of adding
- * to them, and the file groups located rows go to. Where the inserts are distinct keys, a sketch
- * of the keys of each partition is kept instead, which a map task that runs again adds nothing to.
+ * to them, and the file groups located rows go to.
  */
 private class RoutedRowsSeen extends AccumulatorV2[RoutedRowsOfMapTask, RoutedRowsSeen] {
   private val insertsByMapTask = scala.collection.mutable.HashMap[Int, Map[String, Long]]()
   private val located = scala.collection.mutable.HashSet[HoodieFileGroupId]()
-  private val insertKeys = scala.collection.mutable.HashMap[String, InternalRow]()
 
-  override def isZero: Boolean = insertsByMapTask.isEmpty && located.isEmpty && insertKeys.isEmpty
+  override def isZero: Boolean = insertsByMapTask.isEmpty && located.isEmpty
 
   override def copy(): RoutedRowsSeen = {
     val copied = new RoutedRowsSeen
@@ -228,46 +214,25 @@ private class RoutedRowsSeen extends AccumulatorV2[RoutedRowsOfMapTask, RoutedRo
   override def reset(): Unit = {
     insertsByMapTask.clear()
     located.clear()
-    insertKeys.clear()
   }
 
   override def add(seen: RoutedRowsOfMapTask): Unit = {
     insertsByMapTask(seen.mapIndex) = seen.inserts
     located ++= seen.locatedFileGroups
-    seen.insertKeys.foreach { case (partition, words) => mergeKeys(partition, RoutedRowsSeen.sketchOf(words)) }
   }
 
   override def merge(other: AccumulatorV2[RoutedRowsOfMapTask, RoutedRowsSeen]): Unit = {
     val seen = other.value
     insertsByMapTask ++= seen.insertsByMapTask
     located ++= seen.located
-    seen.insertKeys.foreach { case (partition, sketch) => mergeKeys(partition, sketch) }
-  }
-
-  private def mergeKeys(partition: String, sketch: InternalRow): Unit = insertKeys.get(partition) match {
-    case Some(merged) => RoutedRowsSeen.SKETCH.merge(merged, sketch, 0, 0)
-    case None => insertKeys(partition) = RoutedRowsSeen.sketchOf(RoutedRowsSeen.words(sketch))
   }
 
   override def value: RoutedRowsSeen = this
 
   def insertsByPartition: Map[String, Long] = insertsByMapTask.values.flatten.toSeq
-    .groupBy(_._1).map { case (partition, counts) => (partition, counts.map(_._2).sum) } ++
-    insertKeys.map { case (partition, sketch) => (partition, RoutedRowsSeen.SKETCH.query(sketch, 0)) }
+    .groupBy(_._1).map { case (partition, counts) => (partition, counts.map(_._2).sum) }
 
   def locatedFileGroups: Set[HoodieFileGroupId] = located.toSet
-}
-
-private object RoutedRowsSeen {
-
-  /** The sketch of the distinct keys of a partition, as Spark's approximate distinct count keeps it. */
-  val SKETCH = new HyperLogLogPlusPlusHelper(0.05)
-
-  def newSketch(): InternalRow = sketchOf(new Array[Long](SKETCH.numWords))
-
-  def sketchOf(words: Array[Long]): InternalRow = new GenericInternalRow(words.map(word => word: Any))
-
-  def words(sketch: InternalRow): Array[Long] = Array.tabulate(SKETCH.numWords)(sketch.getLong)
 }
 
 /**

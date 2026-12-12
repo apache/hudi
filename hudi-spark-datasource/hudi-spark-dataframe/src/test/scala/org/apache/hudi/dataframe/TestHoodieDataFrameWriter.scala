@@ -1264,6 +1264,25 @@ class TestHoodieDataFrameWriter {
     }
   }
 
+  @Test
+  def testInsertsWithCopiesOfAKeyTakeTheFileGroupsOfTheRecordPath(): Unit = {
+    // The record path picks the bucket of an insert by the number of inserts of its partition, which counts the copies
+    // of a key once. An insert counts its inserts by a pass of their own, and an upsert as it routes its rows by file
+    // group: 300 keys of two copies each make ceil(300 / 40) = 8 new-file buckets on both paths, with the same keys.
+    val copies = (0 until 300).flatMap(i => Seq((f"k$i%03d", "p1", 2L, "v2"), (f"k$i%03d", "p1", 3L, "v3")))
+    val split = Map("hoodie.parquet.small.file.limit" -> "0", "hoodie.copyonwrite.insert.auto.split" -> "false",
+      "hoodie.copyonwrite.insert.split.size" -> "40", "hoodie.combine.before.insert" -> "true")
+    Seq("insert", "upsert").foreach { operation =>
+      val byPath = keysByFileGroupOnBothPaths(s"copies_$operation", split) { (path, opts) =>
+        writeHudi(Seq(("s0", "p1", 1L, "v1")), "insert", path, opts)
+        writeHudi(copies, operation, path, opts)
+      }
+      val inserted = byPath.filterNot(_._2.contains("s0"))
+      Assertions.assertEquals(8, inserted.size, s"$operation: $byPath")
+      Assertions.assertEquals(300, inserted.map(_._2.size).sum, s"$operation: $byPath")
+    }
+  }
+
   /**
    * Runs `writes` on a table of the DataFrame write path and one of the RDD write path, asserts both
    * hold the same keys in each file group, and returns them by file group of the RDD path's table.

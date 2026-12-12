@@ -59,14 +59,14 @@ import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils,
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, Descending, EqualTo, Expression, If, IsNotNull, IsNull, Literal, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.Project
-import org.apache.spark.sql.execution.{SortExec, SparkPlan}
+import org.apache.spark.sql.execution.{ProjectExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, lit, monotonically_increasing_id, size, struct, udf, when}
+import org.apache.spark.sql.functions.{coalesce, col, count_distinct, lit, monotonically_increasing_id, size, struct, udf, when}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.castIfNeeded
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
 import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstRowOfKey, FirstRowOfKeyExec, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
@@ -1826,8 +1826,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * Routes the tagged rows by what they carry alone, in a map stage of its own: a located row by
    * its file group, hashed over [[fileGroupReducers]] (or `reducersOverride`), and an insert by its
    * key across as many reducers as the tagging has partitions. The map tasks count the inserts of
-   * each partition, the distinct keys with `distinctInsertKeys`, and find the file groups located
-   * rows go to, which the routing plan is then made from. The tagging runs once, in this map stage.
+   * each partition and find the file groups located rows go to, which the routing plan is then
+   * made from. With `distinctInsertKeys`, the inserts are the distinct keys, which a job of their
+   * own counts from the insert reducers. The tagging runs once, in this map stage.
    */
   private def routeByFileGroup(spark: org.apache.spark.sql.SparkSession,
                                taggedPlan: SparkPlan,
@@ -1841,13 +1842,44 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       RowRouting(
         rowBuckets(schema, new BucketRouting(InsertRoutingPlan(Map.empty, insertReducers), colocateUpdatesWithPadding = false)),
         new BucketRangePartitioner(Array.empty, insertReducers, INSERT_BUCKET_PREFIX,
-          updateReducers = reducersOverride.getOrElse(fileGroupReducers(locatableFileGroups, mapTasks))),
-        distinctInsertKeys = distinctInsertKeys)
+          updateReducers = reducersOverride.getOrElse(fileGroupReducers(locatableFileGroups, mapTasks))))
     }, countsRows = true)
     val stats = withJobDescription(spark, s"hudi dataframe write: routing shuffle map stage by file group ($operation)") {
       exchange.runMapStage()
     }
-    FileGroupRouting(exchange, stats)
+    val insertRows = exchange.insertsByPartition
+    val inserts = if (distinctInsertKeys && insertRows.values.sum > 0) {
+      withJobDescription(spark, s"hudi dataframe write: distinct keys of the inserts ($operation)") {
+        countDistinctKeys(spark, RoutedRowsExec(Seq(exchange), insertReads(exchange)))
+      }
+    } else {
+      insertRows
+    }
+    FileGroupRouting(exchange, stats, inserts)
+  }
+
+  /**
+   * The number of distinct record keys of each partition path among `rows`, whose partitions each
+   * hold every row of their keys: each partition counts its keys after a sort of its own.
+   */
+  private def countDistinctKeys(spark: org.apache.spark.sql.SparkSession, rows: SparkPlan): Map[String, Long] = {
+    val sortedKeys = HoodieSqlExecution.withActiveSession(spark) {
+      val keys = Seq(HoodieRecord.PARTITION_PATH_METADATA_FIELD, HoodieRecord.RECORD_KEY_METADATA_FIELD)
+        .map(name => rows.output.find(_.name == name).get)
+      SortExec(keys.map(SortOrder(_, Ascending)), global = false, ProjectExec(keys, rows)).execute()
+    }
+    sortedKeys.mapPartitions { keys =>
+      val counts = scala.collection.mutable.HashMap[String, Long]()
+      var previous: InternalRow = null
+      keys.foreach { key =>
+        if (previous == null || key != previous) {
+          val partitionPath = if (key.isNullAt(0)) null else key.getString(0)
+          counts(partitionPath) = counts.getOrElse(partitionPath, 0L) + 1
+          previous = key.copy()
+        }
+      }
+      Iterator.single(counts.toMap)
+    }.collect().toSeq.flatten.groupBy(_._1).map { case (partitionPath, counts) => (partitionPath, counts.map(_._2).sum) }
   }
 
   /**
@@ -1900,14 +1932,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /**
    * The number of inserts of each partition, the tagged rows without a file group, by one
    * aggregation over their partition paths alone. Where the rows come with the copies of a key,
-   * the inserts are the distinct keys, estimated by a sketch of each partition, which needs no
-   * exchange of the keys.
+   * the inserts are the distinct keys.
    */
   private def countInserts(tagged: Dataset[Row], partitioned: Boolean, copies: Boolean = false): Map[String, Long] = {
     val untagged = tagged.filter(col(TAGGED_FILE_ID_COL).isNull)
     val inserts = untagged.select(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
     if (copies) {
-      val distinctKeys = approx_count_distinct(col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
+      val distinctKeys = count_distinct(col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
       if (partitioned) {
         untagged.groupBy(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)).agg(distinctKeys)
           .collect().map(row => (row.getString(0), row.getLong(1))).toMap
@@ -2206,15 +2237,21 @@ object HoodieDataFrameWriter {
     }
   }
 
+  /** The slices of a routing by file group that hold its inserts, one per insert reducer. */
+  private def insertReads(exchange: RoutingExchangeExec): Seq[Seq[ShuffleRead]] = {
+    val partitioner = exchange.routing.partitioner
+    (partitioner.pinnedReducers until partitioner.numPartitions).map(reducer => Seq(ShuffleRead(0, reducer, 0, exchange.mapTasks)))
+  }
+
   /**
-   * The tagged rows routed by what they carry alone: the exchange, whose map tasks counted the
-   * inserts of each partition and found the file groups located rows go to, and its map output
-   * statistics.
+   * The tagged rows routed by what they carry alone: the exchange, whose map tasks found the file
+   * groups located rows go to, its map output statistics, and the inserts of each partition.
    */
-  private case class FileGroupRouting(exchange: RoutingExchangeExec, stats: Option[MapStageStats]) {
+  private case class FileGroupRouting(exchange: RoutingExchangeExec,
+                                      stats: Option[MapStageStats],
+                                      insertsByPartition: Map[String, Long]) {
     private val partitioner = exchange.routing.partitioner
     private val mapTasks = exchange.mapTasks
-    val insertsByPartition: Map[String, Long] = exchange.insertsByPartition
     val locatedFileGroups: Set[HoodieFileGroupId] = exchange.locatedFileGroups
 
     private def reducerOf(fileGroup: HoodieFileGroupId): Int =
@@ -2234,9 +2271,7 @@ object HoodieDataFrameWriter {
       if (insertsByPartition.values.sum == 0) {
         None
       } else {
-        val reads = (partitioner.pinnedReducers until partitioner.numPartitions)
-          .map(reducer => Seq(ShuffleRead(0, reducer, 0, mapTasks)))
-        Some(RoutedRowsExec(Seq(exchange), reads))
+        Some(RoutedRowsExec(Seq(exchange), insertReads(exchange)))
       }
     }
   }
