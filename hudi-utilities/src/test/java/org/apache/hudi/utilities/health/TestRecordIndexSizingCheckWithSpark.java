@@ -58,13 +58,23 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
   private static final int FILE_GROUPS_PER_DATA_PARTITION = 1;
   private static final int DATA_PARTITIONS = HoodieTestDataGenerator.DEFAULT_PARTITION_PATHS.length;
   private static final String ONE_GIB = String.valueOf(1024L * 1024 * 1024);
+  private static final int RECORDS_PER_BATCH = 100;
   /**
-   * A maximum file-group size small enough that the fixture index estimates several file groups
-   * rather than clamping to the configured minimum. With ONE_GIB the estimate is zero for any
-   * fixture-sized index, so the ideal comes from the floor and says nothing about the table --
-   * which is the bug these tests exist to catch, not a configuration to assert against.
+   * Records for the fixture whose size-derived ideal must land inside the healthy window. Each
+   * record-index log file carries a fixed overhead (block header with the metadata table schema)
+   * independent of its record count; with only {@link #RECORDS_PER_BATCH} records that overhead is
+   * most of the index's bytes, so a schema change alone would move the estimate. With this many
+   * records the record bytes dominate.
    */
-  private static final String SIXTEEN_KIB = String.valueOf(16 * 1024);
+  private static final int SIZED_FIXTURE_RECORDS = 2000;
+  /**
+   * A maximum file-group size small enough that the {@link #SIZED_FIXTURE_RECORDS} index estimates
+   * several file groups rather than clamping to the configured minimum, and large enough that the
+   * ideal sits inside the healthy window instead of on its edge. With ONE_GIB the estimate is zero
+   * for any fixture-sized index, so the ideal comes from the floor and says nothing about the table
+   * -- which is the bug these tests exist to catch, not a configuration to assert against.
+   */
+  private static final String SIZED_FIXTURE_MAX_FILE_GROUP_BYTES = String.valueOf(80 * 1024);
   /** Smaller still, so the estimate clears the 0.5 healthy ratio rather than sitting on it. */
   private static final String FOUR_KIB = String.valueOf(4 * 1024);
   /**
@@ -88,6 +98,10 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
   }
 
   private void writeGlobalRecordIndex() throws Exception {
+    writeGlobalRecordIndex(RECORDS_PER_BATCH);
+  }
+
+  private void writeGlobalRecordIndex(int records) throws Exception {
     HoodieWriteConfig writeConfig = writeConfigBuilder()
         .withMetadataConfig(HoodieMetadataConfig.newBuilder()
             .enable(true)
@@ -95,7 +109,7 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
             .withRecordIndexFileGroupCount(GLOBAL_FILE_GROUPS, GLOBAL_FILE_GROUPS)
             .build())
         .build();
-    insertBatches(writeConfig, 1);
+    insertBatches(writeConfig, 1, records);
   }
 
   private void writePartitionedRecordIndex() throws Exception {
@@ -110,7 +124,7 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
             .withDeferRliInitializationForFreshTable(true)
             .build())
         .build();
-    insertBatches(writeConfig, 2);
+    insertBatches(writeConfig, 2, RECORDS_PER_BATCH);
   }
 
   private HoodieWriteConfig.Builder writeConfigBuilder() {
@@ -121,11 +135,11 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
         .forTable("record_index_sizing");
   }
 
-  private void insertBatches(HoodieWriteConfig writeConfig, int batches) throws Exception {
+  private void insertBatches(HoodieWriteConfig writeConfig, int batches, int recordsPerBatch) throws Exception {
     try (SparkRDDWriteClient writeClient = new SparkRDDWriteClient(context(), writeConfig)) {
       for (int i = 0; i < batches; i++) {
         String instant = writeClient.startCommit();
-        List<HoodieRecord> records = DATA_GENERATOR.generateInserts(instant, 100);
+        List<HoodieRecord> records = DATA_GENERATOR.generateInserts(instant, recordsPerBatch);
         List<WriteStatus> statuses = writeClient.upsert(jsc().parallelize(records, 1), instant).collect();
         assertNoWriteErrors(statuses);
         writeClient.commit(instant, jsc().parallelize(statuses));
@@ -174,8 +188,8 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
   public void recordIndexMatchingItsConfiguredSizingIsHealthy() throws Exception {
     // given a global index sized so the estimate derives from the index's own bytes rather than
     // clamping to the floor, and lands at or below what the index already has
-    writeGlobalRecordIndex();
-    TypedProperties props = globalSizingProps(1, 64, SIXTEEN_KIB);
+    writeGlobalRecordIndex(SIZED_FIXTURE_RECORDS);
+    TypedProperties props = globalSizingProps(1, 64, SIZED_FIXTURE_MAX_FILE_GROUP_BYTES);
 
     // when the check runs
     HealthCheckResult result = runCheck(props, false);
