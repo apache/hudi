@@ -230,7 +230,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
    * `sourceRows`. Runs the statements on the write
    * path the flag selects and returns the rows of the table. On the DataFrame write path each statement has to be
    * written with its clauses evaluated in the plan: by a write that does not merge through a payload class and
-   * whose tasks build no Avro record.
+   * whose tasks build no Avro record. The rows are given to `checkRows` before the paths the statements took are
+   * checked.
    */
   private def mergeWithClausesInPlan(indexType: String,
                                      partitioned: Boolean,
@@ -240,7 +241,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      orderingField: Boolean = false,
                                      tableProperties: Seq[(String, String)] = Seq.empty,
                                      expectedPath: WritePath = ClausesInPlan,
-                                     tableType: String = "cow"): Seq[Seq[Any]] = {
+                                     tableType: String = "cow",
+                                     checkRows: Seq[Seq[Any]] => Unit = _ => ()): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
       withSQLConf("hoodie.index.type" -> indexType,
@@ -262,27 +264,30 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         spark.sql(s"create table $sourceName (id bigint, c1 string, c2 string, c3 string, ts bigint, dt string, op string) " +
           s"using parquet location '${tmp.getCanonicalPath}/$sourceName'")
         spark.sql(s"insert into $sourceName values ${sourceRows.mkString(", ")}")
-        merges.foreach { merge =>
+        // The writes, clause writes, payload writes and Avro record tasks of the table.
+        def counts: Seq[Long] = Seq(HoodieDataFrameWriter.writeCount(tablePath), HoodieDataFrameWriter.mergeClauseWriteCount(tablePath),
+          HoodieDataFrameWriter.payloadWriteCount(tablePath), HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
+        val written = merges.map { merge =>
           val statement = merge(tableName, sourceName)
-          val writes = HoodieDataFrameWriter.writeCount(tablePath)
-          val clauseWrites = HoodieDataFrameWriter.mergeClauseWriteCount(tablePath)
-          val payloadWrites = HoodieDataFrameWriter.payloadWriteCount(tablePath)
-          val avroRecordTasks = HoodieDataFrameWriter.avroRecordTaskCount(tablePath)
+          val before = counts
           spark.sql(statement)
-          val path = if (dataFrameWritePath) expectedPath else RddWritePath
-          assertResult(writes + (if (path == RddWritePath) 0 else 1), s"the statement did not take the expected write path: $statement")(
-            HoodieDataFrameWriter.writeCount(tablePath))
-          assertResult(clauseWrites + (if (path == ClausesInPlan) 1 else 0), s"the clauses were not evaluated as expected: $statement")(
-            HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
-          assertResult(payloadWrites + (if (path == ClausesInPayload) 1 else 0), s"the write merged through a payload class: $statement")(
-            HoodieDataFrameWriter.payloadWriteCount(tablePath))
-          // The log blocks of a merge-on-read table are Avro ones unless the write says otherwise.
-          if (path == ClausesInPlan && (tableType == "cow" || spark.conf.getOption("hoodie.logfile.data.block.format").contains("parquet"))) {
-            assertResult(avroRecordTasks, s"a write task built Avro records: $statement")(
-              HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
-          }
+          (statement, before, counts)
         }
         rows = spark.sql(s"select id, c1, c2, c3, ts, dt from $tableName order by id").collect().map(_.toSeq).toSeq
+        checkRows(rows)
+        val path = if (dataFrameWritePath) expectedPath else RddWritePath
+        written.foreach { case (statement, Seq(writes, clauseWrites, payloadWrites, avroRecordTasks), after) =>
+          assertResult(writes + (if (path == RddWritePath) 0 else 1), s"the statement did not take the expected write path: $statement")(
+            after.head)
+          assertResult(clauseWrites + (if (path == ClausesInPlan) 1 else 0), s"the clauses were not evaluated as expected: $statement")(
+            after(1))
+          assertResult(payloadWrites + (if (path == ClausesInPayload) 1 else 0), s"the write merged through a payload class: $statement")(
+            after(2))
+          // The log blocks of a merge-on-read table are Avro ones unless the write says otherwise.
+          if (path == ClausesInPlan && (tableType == "cow" || spark.conf.getOption("hoodie.logfile.data.block.format").contains("parquet"))) {
+            assertResult(avroRecordTasks, s"a write task built Avro records: $statement")(after(3))
+          }
+        }
       }
     }
     rows
@@ -444,6 +449,71 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         "SIMPLE", partitioned, dataFrameWritePath = false, orderedSourceRows, orderedMerges, orderingField = true))
       assertResult(afterOrderedMerges, "the DataFrame write path")(mergeWithClausesInPlan(
         "SIMPLE", partitioned, dataFrameWritePath = true, orderedSourceRows, orderedMerges, orderingField = true))
+    }
+  }
+
+  /**
+   * Under a bucket index with one bucket, keys 7 and 8 are new keys in a bucket that has a file group: the index
+   * locates them in it whether or not it holds their key, and the payload class looks the key up there.
+   */
+  private val bucketSourceRows: Seq[String] = Seq(
+    "(2, 'x2', 'y2', 'z2', 20, 'p1', 'u')",
+    "(3, 'x3', 'y3', 'z3', 20, 'p1', 'other')",
+    "(7, 'x7', 'y7', 'z7', 20, 'p2', 'i')",
+    "(8, 'x8', 'y8', 'z8', 20, 'p1', 'u')")
+
+  private def unchangedExcept(rows: Seq[Any]*): Seq[Seq[Any]] = {
+    val changed = rows.map(row => row.head -> row).toMap
+    ((1 to 6).map(i => Seq(i.toLong, s"a$i", s"b$i", s"c$i", 10L, if (i <= 3) "p1" else "p2")).map(row => changed.getOrElse(row.head, row))
+      ++ rows.filterNot(row => row.head.asInstanceOf[Long] <= 6)).sortBy(_.head.asInstanceOf[Long])
+  }
+
+  private val inserted7And8 = Seq(Seq(7L, "x7", "y7", "z7", 20L, "p2"), Seq(8L, "x8", "y8", "z8", 20L, "p1"))
+
+  // (case, event time ordering, statement, rows of a copy-on-write table)
+  private val bucketCases: Seq[(String, Boolean, (String, String) => String, Seq[Seq[Any]])] = Seq(
+    ("insert only", true, (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select * from $sourceName) s
+         |on t.id = s.id
+         |when not matched then insert *
+       """.stripMargin,
+      unchangedExcept(inserted7And8: _*)),
+    ("conditional update and insert", false, (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select * from $sourceName) s
+         |on t.id = s.id
+         |when matched and s.op = 'u' then update set id = s.id, c1 = concat(s.c1, '+'), c2 = s.c2, c3 = s.c3, ts = s.ts, dt = s.dt
+         |when not matched then insert *
+       """.stripMargin,
+      unchangedExcept(Seq(2L, "x2+", "y2", "z2", 20L, "p1") +: inserted7And8: _*)),
+    ("update and insert ordered by event time", true, (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select * from $sourceName) s
+         |on t.id = s.id
+         |when matched then update set *
+         |when not matched then insert *
+       """.stripMargin,
+      unchangedExcept(Seq(2L, "x2", "y2", "z2", 20L, "p1") +: Seq(3L, "x3", "y3", "z3", 20L, "p1") +: inserted7And8: _*)))
+
+  for (tableType <- Seq("cow", "mor")) {
+    test(s"Test MergeInto under a bucket index leaves its clauses to the payload class ($tableType)") {
+      withSQLConf("hoodie.bucket.index.num.buckets" -> "1", "hoodie.compact.inline" -> "false") {
+        bucketCases.foreach { case (name, orderingField, merge, expected) =>
+          val rddRows = mergeWithClausesInPlan("BUCKET", partitioned = true, dataFrameWritePath = false, bucketSourceRows,
+            Seq(merge), orderingField, tableType = tableType)
+          // A merge-on-read table takes a new key of an existing bucket as an update of the payload, a known limitation.
+          if (tableType == "cow") {
+            assertResult(expected, s"$name: the RDD write path")(rddRows)
+          }
+          mergeWithClausesInPlan("BUCKET", partitioned = true, dataFrameWritePath = true, bucketSourceRows, Seq(merge),
+            orderingField, expectedPath = ClausesInPayload, tableType = tableType,
+            checkRows = rows => assertResult(rddRows, s"$name: the DataFrame write path")(rows))
+        }
+      }
     }
   }
 

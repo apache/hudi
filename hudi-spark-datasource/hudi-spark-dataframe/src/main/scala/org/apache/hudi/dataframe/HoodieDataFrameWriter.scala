@@ -191,6 +191,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
       (() => SparkHoodieIndexFactory.isGlobalIndex(writeConfig),
         "MERGE INTO clauses evaluated in the plan of a write under a global index"),
+      // The bucket index locates a row in the file group of its bucket whether or not the file group holds its key,
+      // which the clauses would take as matched.
+      (() => writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET,
+        "MERGE INTO clauses evaluated in the plan of a write under a bucket index"),
       (() => !PLAN_ORDERED_MERGE_MODES.contains(writeConfig.getRecordMergeMode)
         || isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig),
         ORDERED_MERGE_REASON),
