@@ -18,7 +18,10 @@
 
 package org.apache.hudi.source.enumerator;
 
+import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
+import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSourceSplitStatus;
@@ -26,8 +29,10 @@ import org.apache.hudi.source.split.HoodieSourceSplitStatus;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -35,6 +40,8 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -248,7 +255,7 @@ public class TestHoodieEnumeratorStateSerializer {
 
   @Test
   public void testGetVersion() {
-    assertEquals(1, serializer.getVersion());
+    assertEquals(2, serializer.getVersion());
   }
 
   @Test
@@ -479,10 +486,90 @@ public class TestHoodieEnumeratorStateSerializer {
     assertEquals(Integer.MAX_VALUE, deserializedStates.get(2).getSplit().getFileOffset());
   }
 
+  @Test
+  public void testUpgradeAndRecheckpointExactMatchRanges() throws IOException {
+    // Produced by the v1 serializer at 4d598a467a2. The first and third ranges contain
+    // 01 and 03, while the second also contains 02 despite having identical boundaries.
+    byte[] v1 = Base64.getDecoder().decode(
+        "AAAAAwAAAFkAAAAAAQAEYmFzZQAABi90YWJsZQABcAAFbWVyZ2UAAjAzAANpZDAAAAAAAAAAAAAAAAABAAtFWEFDVF9NQVRD"
+            + "SAABAAIwMQEAAjAzAAAAAgACMDMAAjAxAAAKVU5BU1NJR05FRAAAAF0AAAABAQAEYmFzZQAABi90YWJsZQABcAAFbWVyZ2UA"
+            + "AjAzAANpZDEAAAAAAAAABwAAAAEBAAtFWEFDVF9NQVRDSAABAAIwMQEAAjAzAAAAAwACMDEAAjAyAAIwMwAAClVOQVNTSUdO"
+            + "RUQAAABZAAAAAgEABGJhc2UAAAYvdGFibGUAAXAABW1lcmdlAAIwMwADaWQyAAAAAAAAAA4AAAACAQALRVhBQ1RfTUFUQ0gA"
+            + "AQACMDEBAAIwMwAAAAIAAjAzAAIwMQAACEFTU0lHTkVEAQACMDMBAAZvZmZzZXQ=");
+    HoodieSplitEnumeratorState upgraded = serializer.deserialize(1, v1);
+    assertIncrementalCheckpoint(upgraded);
+
+    byte[] v2 = serializer.serialize(upgraded);
+    assertTrue(v2.length < v1.length);
+    assertIncrementalCheckpoint(serializer.deserialize(2, v2));
+  }
+
+  private void assertIncrementalCheckpoint(HoodieSplitEnumeratorState checkpoint) {
+    List<HoodieSourceSplitState> states = new ArrayList<>(checkpoint.getPendingSplitStates());
+    assertEquals(3, states.size());
+    for (int i = 0; i < states.size(); i++) {
+      HoodieSourceSplit split = states.get(i).getSplit();
+      assertEquals("id" + i, split.getFileId());
+      assertEquals(i, split.getFileOffset());
+      assertEquals(i * 7L, split.getConsumed());
+      assertEquals(i == 2 ? HoodieSourceSplitStatus.ASSIGNED : HoodieSourceSplitStatus.UNASSIGNED, states.get(i).getStatus());
+      InstantRange range = split.getInstantRange().get();
+      assertTrue(range.isInRange("01"));
+      assertEquals(i == 1, range.isInRange("02"));
+      assertTrue(range.isInRange("03"));
+    }
+    assertSame(states.get(0).getSplit().getInstantRange().get(), states.get(2).getSplit().getInstantRange().get());
+    assertEquals(Option.of("03"), checkpoint.getLastEnumeratedInstant());
+    assertEquals(Option.of("offset"), checkpoint.getLastEnumeratedInstantOffset());
+  }
+
+  @Test
+  public void testSharedRangeAcrossSplitWithoutRange() throws IOException {
+    InstantRange shared = InstantRange.builder().rangeType(InstantRange.RangeType.OPEN_CLOSED)
+        .nullableBoundary(true).endInstant("03").build();
+    List<HoodieSourceSplitState> states = Arrays.asList(
+        new HoodieSourceSplitState(createTestSplit(0, "id0", "p", Option.of(shared)), HoodieSourceSplitStatus.UNASSIGNED),
+        new HoodieSourceSplitState(createTestSplit(1, "id1", "p"), HoodieSourceSplitStatus.COMPLETED),
+        new HoodieSourceSplitState(createTestSplit(2, "id2", "p", Option.of(shared)), HoodieSourceSplitStatus.ASSIGNED));
+    HoodieSplitEnumeratorState original = new HoodieSplitEnumeratorState(states, Option.empty(), Option.empty());
+    List<HoodieSourceSplitState> restored = new ArrayList<>(
+        serializer.deserialize(2, serializer.serialize(original)).getPendingSplitStates());
+    InstantRange range = restored.get(0).getSplit().getInstantRange().get();
+    assertFalse(restored.get(1).getSplit().getInstantRange().isPresent());
+    assertSame(range, restored.get(2).getSplit().getInstantRange().get());
+    assertFalse(range.getStartInstantOpt().isPresent());
+    assertTrue(range.isInRange("02"));
+    assertTrue(range.isInRange("03"));
+    assertFalse(range.isInRange("04"));
+  }
+
+  @Test
+  public void testCheckpointWithNoRangesRejectsRollback() throws IOException {
+    HoodieCdcSourceSplit cdc = new HoodieCdcSourceSplit(1, "/table", 1024L, "id", "p",
+        new HoodieCDCFileSplit[0], "merge", "03");
+    cdc.updatePosition(1, 5L);
+    HoodieSplitEnumeratorState original = new HoodieSplitEnumeratorState(
+        Collections.singletonList(new HoodieSourceSplitState(cdc, HoodieSourceSplitStatus.UNASSIGNED)),
+        Option.of("03"), Option.of("offset"));
+    byte[] bytes = serializer.serialize(original);
+    // The old reader ignores the version and uses this first int as its ArrayList capacity.
+    assertTrue(ByteBuffer.wrap(bytes).getInt() < 0);
+    HoodieSourceSplit split = serializer.deserialize(2, bytes).getPendingSplitStates().iterator().next().getSplit();
+    assertTrue(split instanceof HoodieCdcSourceSplit);
+    assertEquals(1024L, ((HoodieCdcSourceSplit) split).getMaxCompactionMemoryInBytes());
+    assertEquals(5L, split.getConsumed());
+    assertFalse(split.getInstantRange().isPresent());
+    assertThrows(IOException.class, () -> serializer.deserialize(3, bytes));
+  }
+
   /**
    * Helper method to create a test HoodieSourceSplit.
    */
   private HoodieSourceSplit createTestSplit(int splitNum, String fileId, String partitionPath) {
+    return createTestSplit(splitNum, fileId, partitionPath, Option.empty());
+  }
+
+  private HoodieSourceSplit createTestSplit(int splitNum, String fileId, String partitionPath, Option<InstantRange> instantRange) {
     return new HoodieSourceSplit(
         splitNum,
         "base-path-" + splitNum,
@@ -492,7 +579,7 @@ public class TestHoodieEnumeratorStateSerializer {
         "read_optimized",
         "19700101000000000",
         fileId,
-        Option.empty()
+        instantRange
     );
   }
 }
