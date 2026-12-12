@@ -1771,8 +1771,10 @@ class TestHoodieDataFrameWriter {
       val expected = (0 until 10).map(i => (f"q$i%03d", "p0", 2L, "b")) ++ (10 until 20).map(i => (f"q$i%03d", "p0", 1L, "a")) ++
         inserts.map { case (key, partition, _, _) => (key, partition, 3L, "c") }
       Assertions.assertEquals(expected.sorted, rows, tableType)
-      // The file group of the first insert and the three the 250 inserts opened.
-      Assertions.assertEquals(4, latestFileByFileGroup(tempDir.resolve(s"${name}_true").toString).size, tableType)
+      // The file group of the first insert and the three the 250 inserts opened, one of which takes 109 keys for its
+      // 100 records and rolls over into one more, on both paths.
+      Assertions.assertEquals(Seq(5, 5), Seq("true", "false").map(enabled =>
+        latestFileByFileGroup(tempDir.resolve(s"${name}_$enabled").toString).size), tableType)
     }
   }
 
