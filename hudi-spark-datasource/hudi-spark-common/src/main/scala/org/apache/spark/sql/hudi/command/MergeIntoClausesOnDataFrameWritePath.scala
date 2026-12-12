@@ -19,8 +19,9 @@
 
 package org.apache.spark.sql.hudi.command
 
-import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, MergeIntoClause, MergeIntoClauses}
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, MergeIntoClause, MergeIntoClauses}
 import org.apache.hudi.DataSourceWriteOptions.{DATAFRAME_WRITE_PATH_ENABLE, OPERATION}
+import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.exception.HoodieException
@@ -108,7 +109,8 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand {
   /**
    * Writes the statement with its clauses evaluated on the rows of the write, with no payload class and no record
    * merger of its own, which the DataFrame write path does for the statements it supports that way. False when
-   * that path does not take the write, and nothing is written then.
+   * that path does not take the write, and nothing is written then. What the table alone keeps from that is
+   * known before the write is set up.
    */
   protected def writeWithClauses(sourceDF: DataFrame, payloadParameters: Map[String, String]): Boolean = {
     val pathEnabled = DataFrameWritePath.isAvailable && payloadParameters.getOrElse(
@@ -124,12 +126,17 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand {
         // value stays under event time ordering, and the last one of the source otherwise.
         (HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key -> "true") ++
         matchedRecordOptions(parameters)
-      val (structName, namespace) = HoodieSchemaConversionUtils.getRecordNameAndNamespace(hoodieCatalogTable.tableName)
-      val schema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(hoodieCatalogTable.tableSchema, structName, namespace)
-      val written = HoodieSparkSqlWriter.writeMergeIntoClauses(sparkSession.sqlContext, writeParams, sourceDF,
-        Option.apply(schema), mergeClauses)
-      written.foreach { case (success, commitInstantTime, _, _, _, _) => reportCommit(success, commitInstantTime) }
-      written.isDefined
+      val offered = DataFrameWritePath.offersMergeClauses(DataFrameWriteSpec(WriteOperationType.fromValue(writeParams(OPERATION.key)),
+        writeParams, hoodieCatalogTable.metaClient, sourceDF.schema, None, keysFromMetaColumns = false,
+        locationFromMetaColumns = false, streaming = false, Some(mergeClauses)))
+      offered && {
+        val (structName, namespace) = HoodieSchemaConversionUtils.getRecordNameAndNamespace(hoodieCatalogTable.tableName)
+        val schema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(hoodieCatalogTable.tableSchema, structName, namespace)
+        val written = HoodieSparkSqlWriter.writeMergeIntoClauses(sparkSession.sqlContext, writeParams, sourceDF,
+          Option.apply(schema), mergeClauses)
+        written.foreach { case (success, commitInstantTime, _, _, _, _) => reportCommit(success, commitInstantTime) }
+        written.isDefined
+      }
     }
   }
 

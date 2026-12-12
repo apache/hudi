@@ -150,10 +150,27 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // Only the partition paths of the rows are derived, whatever the table is.
       None
     } else {
-      (checks ++ spec.mergeClauses.toSeq.flatMap(mergeClauseChecks(spec, _, writeConfig)))
-        .collectFirst { case (applies, what) if applies() => s"$what are not supported by it yet" }
+      firstUnsupported(checks ++ spec.mergeClauses.toSeq.flatMap(mergeClauseChecks(spec, _, writeConfig)))
     }
   }
+
+  override def mergeClausesUnsupportedByTable(spec: DataFrameWriteSpec): Option[String] =
+    firstUnsupported(tableClauseChecks(spec.metaClient.getTableConfig))
+
+  private def firstUnsupported(checks: Seq[(() => Boolean, String)]): Option[String] =
+    checks.collectFirst { case (applies, what) if applies() => s"$what are not supported by it yet" }
+
+  /**
+   * What keeps a write to the table from evaluating the clauses of a MERGE INTO on its rows, by the table config
+   * alone, which the statement knows before it sets up its write.
+   */
+  private def tableClauseChecks(tableConfig: HoodieTableConfig): Seq[(() => Boolean, String)] = Seq(
+    (() => !tableConfig.getRecordKeyFields.isPresent,
+      "MERGE INTO clauses evaluated in the plan of a write to a table without a record key"),
+    (() => tableConfig.getTableType == HoodieTableType.MERGE_ON_READ,
+      "MERGE INTO clauses evaluated in the plan of a write to a merge-on-read table"),
+    (() => tableConfig.getRecordMergeMode == RecordMergeMode.CUSTOM || tableConfig.getPartialUpdateMode.isPresent,
+      ORDERED_MERGE_REASON))
 
   /**
    * What keeps the write from evaluating the clauses of a MERGE INTO on its rows: the statement is
@@ -170,16 +187,14 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val resolver = SQLConf.get.resolver
     lazy val keptInputColumns = spec.inputSchema.fieldNames.filterNot(name =>
       HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.exists(resolver(_, name)))
-    Seq(
+    tableClauseChecks(tableConfig) ++ Seq(
       (() => spec.operation != WriteOperationType.UPSERT || spec.keysFromMetaColumns || spec.locationFromMetaColumns,
         "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
-      (() => tableConfig.getTableType == HoodieTableType.MERGE_ON_READ,
-        "MERGE INTO clauses evaluated in the plan of a write to a merge-on-read table"),
       (() => SparkHoodieIndexFactory.isGlobalIndex(writeConfig),
         "MERGE INTO clauses evaluated in the plan of a write under a global index"),
       (() => !PLAN_ORDERED_MERGE_MODES.contains(writeConfig.getRecordMergeMode)
         || isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig),
-        "MERGE INTO clauses evaluated in the plan of a write that orders records by neither commit time nor event time"),
+        ORDERED_MERGE_REASON),
       // The base files the rows are tagged against hold the stored rows, and a record level index holds none.
       (() => stored.nonEmpty && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType),
         "MERGE INTO clauses that read the stored row under a record level index"),
@@ -2003,6 +2018,9 @@ object HoodieDataFrameWriter {
     WriteOperationType.INSERT,
     WriteOperationType.UPSERT,
     WriteOperationType.DELETE)
+
+  private val ORDERED_MERGE_REASON =
+    "MERGE INTO clauses evaluated in the plan of a write that orders records by neither commit time nor event time"
 
   /** The merge modes under which the plan of a MERGE INTO decides whether the row a clause gives is written. */
   private val PLAN_ORDERED_MERGE_MODES: Set[RecordMergeMode] =

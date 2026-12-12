@@ -19,7 +19,7 @@
 
 package org.apache.spark.sql.hudi.dml.others
 
-import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions}
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
@@ -30,6 +30,8 @@ import org.apache.spark.sql.execution.CommandResultExec
 import org.apache.spark.sql.hudi.command.HoodieCommandMetrics
 import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.hudi.dml.others.TestMergeIntoOnDataFrameWritePath.{ClausesInPayload, ClausesInPlan, RddWritePath, WritePath}
+
+import java.util.concurrent.CopyOnWriteArrayList
 
 import scala.collection.JavaConverters._
 
@@ -523,6 +525,39 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           failure.getMessage)
         assertResult(before)(instants)
         checkAnswer(s"select id, c1, ts from $tableName order by id")(Seq(1, "a1", 10L), Seq(2, "a2", 10L))
+      }
+    }
+  }
+
+  test("Test MergeInto into a table that keeps its clauses from the plan of the write is told so before the write is set up") {
+    withTempDir { tmp =>
+      withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true") {
+        val tableName = generateTableName
+        // A table without a record key
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, ts long) using hudi
+             | tblproperties (type = 'cow')
+             | location '${tmp.getCanonicalPath}/$tableName'
+       """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10)")
+        // Whether the write path refused the clauses, and whether it had resolved the writer schema of the write then
+        val offers = new CopyOnWriteArrayList[(Boolean, Boolean)]()
+        DataFrameWritePath.listeningToSelections { (spec, reason) =>
+          if (spec.mergeClauses.isDefined) {
+            offers.add((reason.isDefined, spec.writerSchema.isDefined))
+          }
+        } {
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (select 1 as id, 'b1' as name, 11L as ts) s
+               |on t.id = s.id
+               |when matched then update set *
+       """.stripMargin)
+        }
+        assertResult(Seq((true, false)))(offers.asScala.toSeq)
+        checkAnswer(s"select id, name, ts from $tableName order by id")(Seq(1, "b1", 11L), Seq(2, "a2", 10L))
       }
     }
   }

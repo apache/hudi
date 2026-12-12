@@ -114,6 +114,12 @@ trait DataFrameWritePath {
   /** Why the write cannot run on this path, if it cannot. */
   def unsupportedReason(spec: DataFrameWriteSpec): Option[String]
 
+  /**
+   * Why the path cannot evaluate the clauses of a MERGE INTO in the plan of a write to the table, by what the table
+   * alone says, if it cannot. [[unsupportedReason]] gives the same reason for such a write.
+   */
+  def mergeClausesUnsupportedByTable(spec: DataFrameWriteSpec): Option[String]
+
   /** Options the write client must be created with for the path to write the records. */
   def clientOptions(spec: DataFrameWriteSpec): Map[String, String]
 
@@ -168,6 +174,26 @@ object DataFrameWritePath {
   }
 
   /**
+   * Whether the clauses of the MERGE INTO of `spec` are offered to the DataFrame write path: not when what the table
+   * alone says keeps the path from evaluating them, for which the listeners are told the reason as for a write the
+   * path declines, and the statement fails when falling back is disabled.
+   */
+  def offersMergeClauses(spec: DataFrameWriteSpec): Boolean = {
+    val reason = implementation.flatMap(_.mergeClausesUnsupportedByTable(spec))
+    reason.foreach(r => selectionListeners.forEach(listener => listener(spec, Some(r))))
+    reason match {
+      case Some(r) if !fallbackEnabled(spec) => throw notSupported(r)
+      case Some(r) =>
+        log.warn(s"$FALLBACK_LOG_PREFIX$r")
+        false
+      case None => implementation.isDefined
+    }
+  }
+
+  private def notSupported(reason: String): HoodieNotSupportedException = new HoodieNotSupportedException(
+    s"$FALLBACK_LOG_PREFIX$reason, and ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key} is false")
+
+  /**
    * The DataFrame write path for the write, when it is enabled and supports the write;
    * otherwise the write stays on the RDD write path, or fails when falling back is disabled.
    */
@@ -183,9 +209,7 @@ object DataFrameWritePath {
       }
       selectionListeners.forEach(listener => listener(spec, reason))
       reason match {
-        case Some(r) if !fallbackEnabled(spec) =>
-          throw new HoodieNotSupportedException(s"$FALLBACK_LOG_PREFIX$r, and "
-            + s"${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key} is false")
+        case Some(r) if !fallbackEnabled(spec) => throw notSupported(r)
         case Some(r) =>
           log.warn(s"$FALLBACK_LOG_PREFIX$r")
           None
