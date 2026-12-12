@@ -485,9 +485,14 @@ public class TimelineArchiverV1<T extends HoodieAvroPayload, I, K, O> implements
   }
 
   private void deleteAnyLeftOverMarkers(HoodieEngineContext context, HoodieInstant instant) {
-    WriteMarkers writeMarkers = WriteMarkersFactory.get(config.getMarkersType(), table, instant.requestedTime());
-    if (writeMarkers.deleteMarkerDir(context, config.getMarkersDeleteParallelism())) {
-      log.info("Cleaned up left over marker directory for instant :{}", instant);
+    try {
+      WriteMarkers writeMarkers = WriteMarkersFactory.get(config.getMarkersType(), table, instant.requestedTime());
+      if (writeMarkers.deleteMarkerDir(context, config.getMarkersDeleteParallelism())) {
+        log.info("Cleaned up left over marker directory for instant :{}", instant);
+      }
+    } catch (Exception e) {
+      // The instant is complete, so its markers are garbage: a failed delete must not block archiving it.
+      log.error("Failed to delete left over marker directory for instant: {}", instant, e);
     }
   }
 
