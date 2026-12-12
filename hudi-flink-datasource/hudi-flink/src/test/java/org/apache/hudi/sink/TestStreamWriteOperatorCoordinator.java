@@ -81,6 +81,7 @@ import org.apache.flink.runtime.operators.coordination.CoordinationResponse;
 import org.apache.flink.runtime.operators.coordination.MockOperatorCoordinatorContext;
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
+import org.apache.flink.util.ExceptionUtils;
 import org.apache.flink.util.FileUtils;
 import org.apache.flink.util.function.ThrowingRunnable;
 import org.apache.hadoop.fs.FileSystem;
@@ -99,6 +100,7 @@ import org.slf4j.Logger;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -753,6 +755,46 @@ public class TestStreamWriteOperatorCoordinator {
     coordinator.handleEventFromOperator(0, event1);
     coordinator.handleEventFromOperator(1, event2);
     assertThat("Recommits the instant with lazy failed writes clean policy", TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()), is(instant));
+  }
+
+  /**
+   * The commit for a completed Flink checkpoint aborts because the instant heartbeat expired (e.g. the
+   * heartbeat file writes stalled on slow storage). Flink then triggers a global failover that resets the
+   * same coordinator instance to that checkpoint, whose source offsets already cover the instant's data.
+   * The recommit must succeed; otherwise the instant is later rolled back as a failed write and the data
+   * is never replayed.
+   */
+  @Test
+  void testGlobalFailoverRecommitsInstantAbortedOnExpiredHeartbeat() throws Exception {
+    coordinator.close();
+    reset();
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.setString(HoodieCleanConfig.FAILED_WRITES_CLEANER_POLICY.key(), HoodieFailedWritesCleaningPolicy.LAZY.name());
+    coordinator = startCoordinator(conf, 2);
+
+    String instant = requestInstantTime(-1);
+    // The coordinator snapshot of checkpoint 1 is taken before the writers flush their data.
+    CompletableFuture<byte[]> checkpoint1 = new CompletableFuture<>();
+    coordinator.checkpointCoordinator(1, checkpoint1);
+    coordinator.handleEventFromOperator(0, createOperatorEvent(0, instant, "par1", true, 0.1));
+    coordinator.handleEventFromOperator(1, createOperatorEvent(1, instant, "par2", true, 0.2));
+
+    // No heartbeat for the instant ever landed on storage.
+    expireHeartbeat(coordinator, instant);
+
+    coordinator.notifyCheckpointComplete(1);
+    MockOperatorCoordinatorContext context = (MockOperatorCoordinatorContext) coordinator.getContext();
+    assertNotNull(context.getJobFailureReason(), "The commit should abort on the expired heartbeat");
+    assertTrue(ExceptionUtils.findThrowableWithMessage(context.getJobFailureReason(),
+        "Heartbeat for instant " + instant + " has expired").isPresent());
+    assertFalse(StreamerUtil.createMetaClient(conf).reloadActiveTimeline()
+        .filterCompletedInstants().containsInstant(instant));
+
+    // Global failover: the same coordinator instance is reset to checkpoint 1.
+    coordinator.resetToCheckpoint(1, checkpoint1.get());
+    assertTrue(StreamerUtil.createMetaClient(conf).reloadActiveTimeline()
+        .filterCompletedInstants().containsInstant(instant), "The instant should be recommitted");
+    assertNull(coordinator.getEventBuffer(-1));
   }
 
   @Test
@@ -1617,6 +1659,23 @@ public class TestStreamWriteOperatorCoordinator {
 
   private void reset() throws Exception {
     FileUtils.cleanDirectory(tempFile);
+  }
+
+  /**
+   * Simulates a heartbeat whose writes never landed: the in-memory heartbeat has no confirmed time and the
+   * heartbeat file is absent, so the heartbeat client treats the instant as expired.
+   */
+  private static void expireHeartbeat(StreamWriteOperatorCoordinator coordinator, String instant) throws Exception {
+    HoodieHeartbeatClient heartbeatClient = coordinator.getWriteClient().getHeartbeatClient();
+    Object heartbeat = heartbeatClient.getHeartbeat(instant);
+    assertNotNull(heartbeat, "Heartbeat is missing");
+    Method setLastHeartbeatTime = heartbeat.getClass().getDeclaredMethod("setLastHeartbeatTime", Long.class);
+    setLastHeartbeatTime.setAccessible(true);
+    setLastHeartbeatTime.invoke(heartbeat, (Long) null);
+    HoodieStorage storage = coordinator.getWriteClient().getHoodieTable().getStorage();
+    String basePath = coordinator.getWriteClient().getConfig().getBasePath();
+    storage.deleteFile(new StoragePath(HoodieTableMetaClient.getHeartbeatFolderPath(basePath), instant));
+    assertTrue(heartbeatClient.isHeartbeatExpired(instant), "Heartbeat should be expired");
   }
 
   private void assertError(Runnable runnable, String message) {

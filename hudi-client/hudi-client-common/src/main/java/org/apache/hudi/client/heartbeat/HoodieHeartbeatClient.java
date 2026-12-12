@@ -153,6 +153,27 @@ public class HoodieHeartbeatClient implements AutoCloseable, Serializable {
   }
 
   /**
+   * Restarts the heartbeat for the specified instant: discards any heartbeat this client already holds
+   * for it and starts a fresh one.
+   *
+   * <p>Use this when the writer resumes an instant it already owns, e.g. a recommit after a failover.
+   * {@link #start(String)} is a NO_OP for a heartbeat that is still registered, so it would keep a
+   * heartbeat that already expired (for example, because its file writes stalled and the previous commit
+   * attempt aborted on it). The commit would then abort again on the same expired heartbeat.
+   * The heartbeat file is overwritten rather than deleted first, so it is never absent in between.
+   *
+   * @param instantTime The instant time for the heartbeat.
+   */
+  public void restart(String instantTime) {
+    Heartbeat existing = instantToHeartbeatMap.remove(instantTime);
+    if (isHeartbeatStarted(existing)) {
+      log.info("Restarting the existing heartbeat for instant {}", instantTime);
+      stopHeartbeatScheduler(existing);
+    }
+    start(instantTime);
+  }
+
+  /**
    * Stops the heartbeat and deletes the heartbeat file for the specified instant.
    *
    * @param instantTime The instant time for the heartbeat.

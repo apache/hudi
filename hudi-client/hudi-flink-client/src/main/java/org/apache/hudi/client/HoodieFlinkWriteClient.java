@@ -149,7 +149,7 @@ public class HoodieFlinkWriteClient<T>
    */
   public void restartHeartbeat(String instantTime) {
     if (getConfig().getFailedWritesCleanPolicy().isLazy()) {
-      getHeartbeatClient().start(instantTime);
+      getHeartbeatClient().restart(instantTime);
     }
     if (isStreamingWriteMetadataTable) {
       this.streamingMetadataWriteHandler.startHeartbeat(instantTime, getHoodieTable());
