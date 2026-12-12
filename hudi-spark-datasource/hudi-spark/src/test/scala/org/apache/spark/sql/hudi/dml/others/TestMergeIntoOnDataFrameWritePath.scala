@@ -765,6 +765,34 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         orderedSourceRows.filter(row => row.startsWith("(5,") || row.startsWith("(7,")), Seq(lastRowOfEachKey)))
   }
 
+  test("Test MergeInto with two source rows of a new key of a table without an ordering field") {
+    // Key 7 comes twice, the second copy later in the source. The first copy takes the insert clause, and the second
+    // one too where it is flagged so; an update clause makes the statement an upsert.
+    def statement(update: Boolean, secondFlag: String): (String, String) => String = (tableName, sourceName) =>
+      s"""
+         |merge into $tableName t
+         |using (select id, c1, c2, c3, ts, dt, 'y' as flag from $sourceName where id = 7
+         |  union all select id, concat(c1, '-2') as c1, c2, c3, ts, dt, '$secondFlag' as flag from $sourceName where id = 7) s
+         |on t.id = s.id
+         |${if (update) "when matched then update set *" else ""}
+         |when not matched and s.flag = 'y' then insert *
+       """.stripMargin
+    val sourceRows = Seq("(7, 'x7', 'y7', 'z7', 20, 'p2', 'insert')")
+    val first = Seq(7L, "x7", "y7", "z7", 20L, "p2")
+    val second = Seq(7L, "x7-2", "y7", "z7", 20L, "p2")
+    // (update clause, flag of the second copy, rows of key 7). The paths agree: an upsert keeps the last copy of a key
+    // before its clauses on both, where an insert-only statement evaluates the clauses on each copy and keeps the last
+    // copy they insert.
+    val cases = Seq((false, "n", Seq(first)), (false, "y", Seq(second)), (true, "n", Seq.empty), (true, "y", Seq(second)))
+    cases.foreach { case (update, secondFlag, expected) =>
+      Seq(false, true).foreach { dataFrameWritePath =>
+        assertResult(expected, s"update clause: $update, second copy flagged $secondFlag, DataFrame write path: $dataFrameWritePath")(
+          mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath, sourceRows, Seq(statement(update, secondFlag)))
+            .filter(_.head == 7L))
+      }
+    }
+  }
+
   test("Test MergeInto that reads the stored row of a table with schema on read leaves its clauses to the payload class") {
     withTempDir { tmp =>
       withSQLConf("hoodie.schema.on.read.enable" -> "true", DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true") {
