@@ -57,12 +57,16 @@ import scala.collection.mutable.ListBuffer
  *
  * @param attachOrderingValue whether records carry their ordering value, as they do when the
  *                            write combines records and the table has ordering fields.
+ * @param deletesCarryOrderingValue whether a row that deletes carries the ordering value its row
+ *                                  holds, as the delete of a MERGE INTO clause does on a merge-on-read
+ *                                  table ordered by event time.
  */
 case class AvroRecordSpec(sourceSchema: String,
                           writerSchema: String,
                           payloadClass: String,
                           orderingFields: java.util.List[String],
                           attachOrderingValue: Boolean,
+                          deletesCarryOrderingValue: Boolean,
                           requiresOrderingValue: Boolean,
                           consistentLogicalTimestamp: Boolean)
 
@@ -282,7 +286,11 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     val sameSchema = sourceSchema == targetSchema
     val targetAvroSchema = targetSchema.toAvroSchema
     (row, key, isDeleteOperation) => {
-      val record = if (isDeleteOperation) {
+      val record = if (isDeleteOperation && spec.deletesCarryOrderingValue) {
+        val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, toAvro(dataProjection(row)),
+          key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue)
+        new HoodieAvroRecord(key, new EmptyHoodieRecordPayload(), HoodieOperation.DELETE, orderingValue, true)
+      } else if (isDeleteOperation) {
         // A row that deletes by operation deletes the way the record path deletes a key, with an empty payload,
         // which the merging of every payload takes as a delete. The delete is also the operation of the record,
         // which a copy of the record keeps.

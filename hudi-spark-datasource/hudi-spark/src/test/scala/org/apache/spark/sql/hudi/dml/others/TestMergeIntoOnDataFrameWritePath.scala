@@ -998,7 +998,23 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
        |when matched then update set id = s.id, c1 = s.c1, c2 = s.c2, c3 = s.c3, ts = s.ets, dt = s.dt
      """.stripMargin
 
-  /** Against the stored `ts` of 10: by `ts`, the delete of key 1 is behind, that of key 2 ahead, that of key 4 equal. */
+  /**
+   * As [[deleteOrUpdateFromOtherOrderingColumn]] from a source without a column `ts`: the delete carries the value
+   * the update assigns `ts`.
+   */
+  private def deleteOrUpdateWithoutOrderingColumn(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id, c1, c2, c3, cast(c3 as bigint) as ets, dt, op from $sourceName) s
+       |on t.id = s.id
+       |when matched and s.op = 'delete' then delete
+       |when matched then update set id = s.id, c1 = s.c1, c2 = s.c2, c3 = s.c3, ts = s.ets, dt = s.dt
+     """.stripMargin
+
+  /**
+   * Against the stored `ts` of 10: by `ts`, the delete of key 1 is behind, that of key 2 ahead, that of key 4 equal;
+   * by `ets`, the delete of key 1 is ahead and those of keys 2 and 4 behind.
+   */
   private val deletesByOrderingRows = Seq(
     "(1, 'd1', 'd1', '50', 5, 'p1', 'delete')",
     "(2, 'd2', 'd2', '5', 50, 'p1', 'delete')",
@@ -1009,11 +1025,14 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     test(s"Test MergeInto deletes from a merge-on-read table by the ordering value of the source column of the ordering field "
       + s"($logBlockFormat log blocks)") {
       withSQLConf("hoodie.logfile.data.block.format" -> logBlockFormat) {
-        val expected = unchangedExcept(Seq(3L, "u3", "u3", "60", 60L, "p1")).filterNot(row => Seq(2L, 4L).contains(row.head))
-        Seq(false, true).foreach { dataFrameWritePath =>
-          assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan("SIMPLE", partitioned = true,
-            dataFrameWritePath, deletesByOrderingRows, Seq(deleteOrUpdateFromOtherOrderingColumn), orderingField = true,
-            expectedPath = ClausesInPayload, tableType = "mor"))
+        val updated = unchangedExcept(Seq(3L, "u3", "u3", "60", 60L, "p1"))
+        Seq((deleteOrUpdateFromOtherOrderingColumn _, Seq(2L, 4L)), (deleteOrUpdateWithoutOrderingColumn _, Seq(1L))).foreach {
+          case (merge, deleted) =>
+            Seq(false, true).foreach { dataFrameWritePath =>
+              assertResult(updated.filterNot(row => deleted.contains(row.head)), s"DataFrame write path: $dataFrameWritePath")(
+                mergeWithClausesInPlan("SIMPLE", partitioned = true, dataFrameWritePath, deletesByOrderingRows, Seq(merge),
+                  orderingField = true, tableType = "mor"))
+            }
         }
       }
     }

@@ -67,6 +67,7 @@ import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, lit, monotonically_increasing_id, size, struct, udf, when}
+import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.castIfNeeded
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
 import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstRowOfKey, FirstRowOfKeyExec, HoodieDataFrameWriteCommand, HoodieSqlExecution, MapStageStats, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
@@ -224,11 +225,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // unassigned is the one such a clause reads, which the payload class leaves out of a partial log block, or sets
       // to null.
       (() => mergeOnRead && stored.nonEmpty,
-        "MERGE INTO updates that leave columns of a merge-on-read table unassigned"),
-      // A delete in a log file is held against the stored row by the ordering value it comes with, which the plan
-      // does not give the delete of a clause.
-      (() => mergeOnRead && orderingFieldsOf(writeConfig, tableConfig).nonEmpty && clauses.matched.exists(_.values.isEmpty),
-        "MERGE INTO DELETE clauses on a merge-on-read table ordered by event time"))
+        "MERGE INTO updates that leave columns of a merge-on-read table unassigned"))
   }
 
   /** The schema of the rows the write hands to the file writers: the one the clauses of a MERGE INTO give them, or that of the input. */
@@ -245,6 +242,15 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /** The fields the write orders the records of a key by, none under commit-time ordering. */
   private def orderingFieldsOf(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Seq[String] =
     if (writeConfig.getRecordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING) tableConfig.getOrderingFields.asScala.toSeq else Seq.empty
+
+  /**
+   * The ordering fields whose values the delete of a MERGE INTO clause carries: those of a merge-on-read table
+   * ordered by event time, where the delete is appended to the log files with the ordering value of its source row,
+   * as the payload class appends it, and is held against the stored row by it when the file group is read. None
+   * otherwise.
+   */
+  private def clauseDeleteOrderingFields(writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Seq[String] =
+    if (tableConfig.getTableType == HoodieTableType.MERGE_ON_READ) orderingFieldsOf(writeConfig, tableConfig) else Seq.empty
 
   /**
    * The data columns of the table whose stored values the write of a MERGE INTO reads for the rows
@@ -483,7 +489,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         val dataColumns = clauses.targetOutput.filterNot(attr => droppedColumns.contains(attr.name))
         (requireVectorDimensions(
           applyMergeClauses(located, clauses, dataColumns, stored, orderingFieldsOf(writeConfig, tableConfig),
-            updatesOnSameOrdering(writeConfig)), spec),
+            updatesOnSameOrdering(writeConfig), clauseDeleteOrderingFields(writeConfig, tableConfig)), spec),
           prepared.copy(dataSchema = StructType(dataColumns.map(attr => StructField(attr.name, attr.dataType)))))
       case None => (located, prepared)
     }
@@ -732,14 +738,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * the stored row from the `stored` columns the tagging brought along. Under event-time ordering,
    * where `stored` holds the `orderingFields`, an update whose `orderingFields` are behind those of
    * the stored row is dropped, and the stored row stays, as is one whose `orderingFields` equal
-   * them unless `updatesOnSameOrdering`.
+   * them unless `updatesOnSameOrdering`. A row that a clause deletes carries the values the row holds
+   * in the columns named like the `deleteOrderingFields`, and no other value.
    */
   private def applyMergeClauses(tagged: Dataset[Row],
                                 clauses: MergeIntoClauses,
                                 dataColumns: Seq[Attribute],
                                 stored: Seq[Attribute],
                                 orderingFields: Seq[String],
-                                updatesOnSameOrdering: Boolean): Dataset[Row] = {
+                                updatesOnSameOrdering: Boolean,
+                                deleteOrderingFields: Seq[String]): Dataset[Row] = {
     val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
     val storedNames = stored.zipWithIndex.map { case (attr, index) => attr.exprId -> (STORED_VALUE_COL_PREFIX + index) }.toMap
     def column(expression: Expression): Column = sparkAdapter.createColumnFromExpression(expression)
@@ -772,8 +780,17 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val branches = indexed.collect { case (MergeIntoClause(_, Some(clauseValues)), index) =>
         (takes(index), onRows(decided)(clauseValues(ordinal)))
       }
-      // A row that a clause deletes carries no values.
-      column(if (branches.isEmpty) Literal(null, attr.dataType) else CaseWhen(branches)).as(attr.name)
+      // The rows carry each ordering field in the column of its name: the source column so named, or else the value
+      // the update clauses assign it, which the statement adds to its source rows.
+      val deleteBranches = if (deleteOrderingFields.contains(attr.name)) {
+        val ordering = castIfNeeded(attribute(decided, attr.name), attr.dataType)
+        indexed.collect { case (MergeIntoClause(_, None), index) => (takes(index), ordering) }
+      } else {
+        Seq.empty
+      }
+      // A row that a clause deletes carries no other value.
+      val allBranches = branches ++ deleteBranches
+      column(if (allBranches.isEmpty) Literal(null, attr.dataType) else CaseWhen(allBranches)).as(attr.name)
     }
     val deletes = indexed.collect { case (MergeIntoClause(_, None), index) => (takes(index), Literal(ROW_OP_DELETE): Expression) }
     val rowOp = if (deletes.isEmpty) Literal(ROW_OP_UPSERT) else CaseWhen(deletes, Literal(ROW_OP_UPSERT))
@@ -909,6 +926,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         payloadClass = payloadClass,
         orderingFields = orderingFields,
         attachOrderingValue = shouldCombine(spec, writeConfig, tableConfig) && !orderingFields.isEmpty,
+        deletesCarryOrderingValue = spec.mergeClauses.isDefined && clauseDeleteOrderingFields(writeConfig, tableConfig).nonEmpty,
         requiresOrderingValue = !(tableConfig.getRecordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING
           || classOf[OverwriteWithLatestAvroPayload].getName == payloadClass),
         consistentLogicalTimestamp = spec.parameters.getOrElse(
