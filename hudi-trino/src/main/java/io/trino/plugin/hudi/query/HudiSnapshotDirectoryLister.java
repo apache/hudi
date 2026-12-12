@@ -14,6 +14,7 @@
 package io.trino.plugin.hudi.query;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.io.Closer;
 import io.airlift.log.Logger;
 import io.trino.plugin.hudi.HudiTableHandle;
 import io.trino.plugin.hudi.partition.HudiPartitionInfo;
@@ -29,6 +30,7 @@ import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -42,7 +44,9 @@ public class HudiSnapshotDirectoryLister
     private static final Logger log = Logger.get(HudiSnapshotDirectoryLister.class);
     private final HudiTableHandle tableHandle;
     private final Lazy<HoodieTableFileSystemView> lazyFileSystemView;
+    private final Lazy<HoodieTableMetadata> lazyTableMetadata;
     private final Optional<HudiIndexSupport> indexSupportOpt;
+    private HoodieTableFileSystemView metadataFileSystemView;
 
     public HudiSnapshotDirectoryLister(
             ConnectorSession session,
@@ -51,6 +55,7 @@ public class HudiSnapshotDirectoryLister
             Lazy<HoodieTableMetadata> lazyTableMetadata)
     {
         this.tableHandle = tableHandle;
+        this.lazyTableMetadata = lazyTableMetadata;
         SchemaTableName schemaTableName = tableHandle.getSchemaTableName();
         this.lazyFileSystemView = Lazy.lazily(() -> {
             HoodieTimer timer = HoodieTimer.start();
@@ -58,6 +63,7 @@ public class HudiSnapshotDirectoryLister
             HoodieTableFileSystemView fileSystemView;
             try {
                 fileSystemView = getFileSystemView(lazyTableMetadata.get(), metaClient);
+                metadataFileSystemView = fileSystemView;
                 if (enableMetadataTable) {
                     fileSystemView.loadAllPartitions();
                 }
@@ -65,7 +71,7 @@ public class HudiSnapshotDirectoryLister
             catch (Exception e) {
                 // A failure here is a metadata-table read failure (the metastore/table itself is
                 // fine), so fall back to direct file listing instead of failing the query. The
-                // failed view is deliberately not closed: closing it would also close the shared
+                // failed view is kept until all split generators exit: closing it would close the shared
                 // HoodieTableMetadata behind lazyTableMetadata, which the split loader and the
                 // index supports still read through.
                 log.error(e, "Failed to load the file system view of table %s via the metadata table, falling back to direct file listing",
@@ -119,9 +125,27 @@ public class HudiSnapshotDirectoryLister
 
     @Override
     public void close()
+            throws IOException
     {
-        if (!lazyFileSystemView.get().isClosed()) {
-            lazyFileSystemView.get().close();
+        try (Closer closer = Closer.create()) {
+            // The metadata-backed view owns the shared metadata. When no such view was
+            // created, partition discovery or index pruning may still have initialized it.
+            if (metadataFileSystemView != null) {
+                closer.register(metadataFileSystemView::close);
+            }
+            else if (lazyTableMetadata.isInitialized()) {
+                closer.register(() -> {
+                    try {
+                        lazyTableMetadata.get().close();
+                    }
+                    catch (Exception e) {
+                        throw new IOException("Failed to close Hudi table metadata", e);
+                    }
+                });
+            }
+            if (lazyFileSystemView.isInitialized() && lazyFileSystemView.get() != metadataFileSystemView) {
+                closer.register(lazyFileSystemView.get()::close);
+            }
         }
     }
 }

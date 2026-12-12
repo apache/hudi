@@ -16,6 +16,7 @@ package io.trino.plugin.hudi.split;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.log.Logger;
 import io.trino.filesystem.Location;
@@ -24,7 +25,7 @@ import io.trino.metastore.Partition;
 import io.trino.metastore.StorageFormat;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.util.AsyncQueue;
-import io.trino.plugin.hive.util.ResumableTasks;
+import io.trino.plugin.hive.util.ResumableTask;
 import io.trino.plugin.hudi.HudiTableHandle;
 import io.trino.plugin.hudi.partition.HiveHudiPartitionInfo;
 import io.trino.plugin.hudi.partition.HudiPartitionInfoLoader;
@@ -56,7 +57,8 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -71,7 +73,7 @@ import static io.trino.plugin.hudi.partition.HiveHudiPartitionInfo.NON_PARTITION
 import static java.util.Objects.requireNonNull;
 
 public class HudiBackgroundSplitLoader
-        implements Runnable
+        implements Runnable, AutoCloseable
 {
     private static final Logger log = Logger.get(HudiBackgroundSplitLoader.class);
     public static final String DELIMITER_STR = "/";
@@ -90,13 +92,19 @@ public class HudiBackgroundSplitLoader
     private final Optional<HudiPartitionStatsIndexSupport> partitionIndexSupportOpt;
     private final boolean isMetadataPartitionListingEnabled;
     private final Lazy<HoodieTableMetaClient> lazyMetaClient;
+    private final AtomicBoolean stopped = new AtomicBoolean();
+    private final AtomicBoolean resourcesClosed = new AtomicBoolean();
+    private final AtomicReference<Throwable> failure = new AtomicReference<>();
+    private final SettableFuture<Void> completion = SettableFuture.create();
+    private volatile boolean cancelled;
+    private boolean started;
 
     public HudiBackgroundSplitLoader(
             ConnectorSession session,
             HudiTableHandle tableHandle,
             HudiDirectoryLister hudiDirectoryLister,
             AsyncQueue<ConnectorSplit> asyncQueue,
-            ExecutorService executor,
+            Executor executor,
             HudiSplitWeightProvider hudiSplitWeightProvider,
             Lazy<Map<String, Partition>> lazyPartitionMap,
             boolean enableMetadataTable,
@@ -122,72 +130,152 @@ public class HudiBackgroundSplitLoader
     @Override
     public void run()
     {
-        // Wrap entire logic so that ANY error will be thrown out and not cause program to get stuc
-        try {
-            if (enableMetadataTable) {
-                generateSplits(true);
+        synchronized (this) {
+            if (started || stopped.get()) {
                 return;
             }
-
-            // Fallback to partition pruning generator
-            generateSplits(false);
+            started = true;
         }
-        catch (Exception e) {
-            errorListener.accept(e);
+        List<ListenableFuture<Void>> futures = new ArrayList<>();
+        try {
+            if (!stopped.get()) {
+                generateSplits(enableMetadataTable, futures);
+            }
+        }
+        catch (Throwable e) {
+            fail(e);
+        }
+        finally {
+            Futures.whenAllComplete(futures).run(() -> {
+                // Record every failure before finishing: per-future callbacks are not ordered
+                // against this combiner, even when both use the direct executor.
+                for (ListenableFuture<Void> future : futures) {
+                    try {
+                        Futures.getDone(future);
+                    }
+                    catch (ExecutionException e) {
+                        fail(e.getCause());
+                    }
+                    catch (RuntimeException e) {
+                        fail(e);
+                    }
+                }
+                finish();
+            }, directExecutor());
         }
     }
 
-    private void generateSplits(boolean useIndex)
+    private void generateSplits(boolean useIndex, List<ListenableFuture<Void>> futures)
     {
-        // Attempt to apply partition pruning using partition stats index
         Deque<HiveHudiPartitionInfo> partitionQueue = getPartitionInfos(useIndex);
-        if (partitionQueue.isEmpty()) {
-            asyncQueue.finish();
+        if (stopped.get() || partitionQueue.isEmpty()) {
             return;
         }
-
-        List<HudiPartitionInfoLoader> splitGenerators = new ArrayList<>();
-        List<ListenableFuture<Void>> futures = new ArrayList<>();
-
         int splitGeneratorParallelism = Math.clamp(splitGeneratorNumThreads, 1, partitionQueue.size());
         Executor splitGeneratorExecutor = new BoundedExecutor(executor, splitGeneratorParallelism);
-
-        for (int i = 0; i < splitGeneratorParallelism; i++) {
+        for (int i = 0; i < splitGeneratorParallelism && !stopped.get(); i++) {
             Deque<Iterator<ConnectorSplit>> splitIterators = new ConcurrentLinkedDeque<>();
             HudiPartitionInfoLoader generator = new HudiPartitionInfoLoader(hudiDirectoryLister, tableHandle.getLatestCommitTime(), hudiSplitFactory,
-                    asyncQueue, partitionQueue, useIndex, splitIterators);
-            splitGenerators.add(generator);
-            ListenableFuture<Void> future = ResumableTasks.submit(splitGeneratorExecutor, generator);
-            addExceptionCallback(future, errorListener);
+                    asyncQueue, partitionQueue, useIndex, splitIterators, stopped::get);
+            ListenableFuture<Void> future = submitGenerator(splitGeneratorExecutor, generator);
             futures.add(future);
+            addExceptionCallback(future, this::fail);
         }
-
-        // Signal all generators to stop once partition queue is drained
-        splitGenerators.forEach(HudiPartitionInfoLoader::stopRunning);
-
-        Futures.whenAllComplete(futures)
-                .run(() -> {
-                    // Guava does not order the per-future exception callbacks against this
-                    // combiner, so a failure in the last future could otherwise finish the
-                    // queue before the error listener records it and HudiSplitSource.isFinished
-                    // would answer true with no pending exception. Surface failures here first;
-                    // the listener is idempotent, so double reporting is harmless.
-                    for (ListenableFuture<Void> future : futures) {
-                        try {
-                            Futures.getDone(future);
-                        }
-                        catch (ExecutionException e) {
-                            errorListener.accept(e.getCause());
-                        }
-                    }
-                    asyncQueue.finish();
-                    log.info("Partition pruning split generation finished on table %s.%s", tableHandle.getSchemaName(), tableHandle.getTableName());
-                }, directExecutor());
         log.info("Started partition pruning split generation on table %s.%s", tableHandle.getSchemaName(), tableHandle.getTableName());
+    }
+
+    private static ListenableFuture<Void> submitGenerator(Executor executor, ResumableTask generator)
+    {
+        SettableFuture<Void> completion = SettableFuture.create();
+        class Runner implements Runnable
+        {
+            void schedule()
+            {
+                try {
+                    executor.execute(this);
+                }
+                catch (RuntimeException e) {
+                    completion.setException(e);
+                }
+            }
+
+            @Override
+            public void run()
+            {
+                if (completion.isDone()) {
+                    return;
+                }
+                try {
+                    ResumableTask.TaskStatus status = generator.process();
+                    if (status.isFinished()) {
+                        completion.set(null);
+                    }
+                    else {
+                        // Catch rejection on resumption too, otherwise the loader never releases its resources.
+                        status.getContinuationFuture().addListener(this::schedule, directExecutor());
+                    }
+                }
+                catch (Throwable t) {
+                    completion.setException(t);
+                }
+            }
+        }
+        new Runner().schedule();
+        return completion;
+    }
+
+    private void fail(Throwable throwable)
+    {
+        stopped.set(true);
+        if (!cancelled && failure.compareAndSet(null, throwable)) {
+            errorListener.accept(throwable);
+        }
+        asyncQueue.finish();
+    }
+
+    private void finish()
+    {
+        if (!resourcesClosed.compareAndSet(false, true)) {
+            return;
+        }
+        // Partition discovery and all generators have exited, including any active MDT/index read.
+        try {
+            hudiDirectoryLister.close();
+        }
+        catch (Exception e) {
+            fail(e);
+        }
+        finally {
+            asyncQueue.finish();
+            completion.set(null);
+        }
+    }
+
+    @Override
+    public void close()
+    {
+        boolean finishNow;
+        synchronized (this) {
+            cancelled = true;
+            stopped.set(true);
+            finishNow = !started;
+        }
+        asyncQueue.finish();
+        if (finishNow) {
+            finish();
+        }
+    }
+
+    public boolean isFinished()
+    {
+        return completion.isDone();
     }
 
     private Deque<HiveHudiPartitionInfo> getPartitionInfos(boolean useIndex)
     {
+        if (stopped.get()) {
+            return new ConcurrentLinkedDeque<>();
+        }
         Map<String, Partition> metadataPartitions;
         if (enableMetadataTable && isMetadataPartitionListingEnabled) {
             try {
@@ -203,6 +291,9 @@ public class HudiBackgroundSplitLoader
                         .toList();
                 log.info("Listing partitions for %s.%s via metadata table using partition value extractor %s",
                         tableHandle.getSchemaName(), tableHandle.getTableName(), partitionValueExtractor.getClass().getSimpleName());
+                if (stopped.get()) {
+                    return new ConcurrentLinkedDeque<>();
+                }
                 metadataPartitions = lazyTableMetadata.get()
                         .getAllPartitionPaths().stream()
                         .map(partitionPath -> buildPartition(partitionPath, partitionColumns, tableHandle, partitionValueExtractor))
@@ -213,24 +304,30 @@ public class HudiBackgroundSplitLoader
                 if (metadataPartitions.isEmpty()) {
                     log.info("No partitions found via metadata table for %s.%s, switching to metastore-based listing.",
                             tableHandle.getSchemaName(), tableHandle.getTableName());
-                    metadataPartitions = lazyPartitionMap.get();
+                    metadataPartitions = stopped.get() ? Map.of() : lazyPartitionMap.get();
                 }
             }
             catch (Exception e) {
                 log.error(e, "Failed to get partitions from metadata table %s.%s, falling back to metastore based partition listing",
                         tableHandle.getSchemaName(), tableHandle.getTableName());
-                metadataPartitions = lazyPartitionMap.get();
+                metadataPartitions = stopped.get() ? Map.of() : lazyPartitionMap.get();
             }
         }
         else {
-            metadataPartitions = lazyPartitionMap.get();
+            metadataPartitions = stopped.get() ? Map.of() : lazyPartitionMap.get();
         }
 
+        if (stopped.get()) {
+            return new ConcurrentLinkedDeque<>();
+        }
         List<String> allPartitions = new ArrayList<>(metadataPartitions.keySet());
 
         List<String> effectivePartitions = useIndex && partitionIndexSupportOpt.isPresent()
                 ? prunePartitionsSafely(allPartitions)
                 : allPartitions;
+        if (stopped.get()) {
+            return new ConcurrentLinkedDeque<>();
+        }
 
         Map<String, Partition> finalMetadataPartitions = metadataPartitions;
         List<HiveHudiPartitionInfo> hiveHudiPartitionInfos = effectivePartitions.stream()
