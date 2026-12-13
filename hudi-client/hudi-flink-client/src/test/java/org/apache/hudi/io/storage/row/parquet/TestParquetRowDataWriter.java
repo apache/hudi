@@ -19,6 +19,9 @@
 package org.apache.hudi.io.storage.row.parquet;
 
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchema.Vector.VectorElementType;
+import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.io.storage.row.RowDataParquetWriteSupport;
 import org.apache.hudi.util.HoodieSchemaConverter;
 
 import org.apache.flink.table.api.DataTypes;
@@ -26,21 +29,47 @@ import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericMapData;
 import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
+import org.apache.parquet.column.ParquetProperties.WriterVersion;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.ParquetReader;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.api.WriteSupport;
+import org.apache.parquet.hadoop.example.GroupReadSupport;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.hadoop.util.HadoopOutputFile;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.io.api.RecordConsumer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 
+import java.io.File;
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -207,6 +236,109 @@ class TestParquetRowDataWriter {
     verify(consumer, atLeastOnce()).addFloat(1.5f);
     verify(consumer, atLeastOnce()).addDouble(3.5d);
     verify(consumer, atLeastOnce()).addBinary(any());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"PARQUET_1_0, false", "PARQUET_1_0, true", "PARQUET_2_0, false", "PARQUET_2_0, true"})
+  void testWriteConsecutiveVectors(WriterVersion version, boolean dictionary, @TempDir File dir) throws IOException {
+    VectorElementType[] types = VectorElementType.values();
+    HoodieSchema schema = HoodieSchema.createRecord("vectors", null, null, Arrays.stream(types)
+        .map(type -> HoodieSchemaField.of(type.name(), HoodieSchema.createVector(2, type)))
+        .collect(Collectors.toList()));
+    Configuration conf = new Configuration();
+    Path path = new Path(dir.getPath(), "vectors.parquet");
+    // Alternate two values per column, often enough that a PARQUET_2_0 dictionary beats plain encoding.
+    int rows = 64;
+    try (ParquetWriter<RowData> writer = new RowDataParquetWriterBuilder(path, conf, schema)
+        .withWriterVersion(version).withDictionaryEncoding(dictionary).build()) {
+      for (int i = 0; i < rows; i++) {
+        int value = 1 + i % 2;
+        writer.write(GenericRowData.of(Arrays.stream(types).map(type -> vectorData(type, value)).toArray()));
+      }
+    }
+
+    // PARQUET_1_0 never dictionary-encodes FIXED_LEN_BYTE_ARRAY, so only PARQUET_2_0 exercises the dictionary.
+    boolean dictionaryEncoded = dictionary && version == WriterVersion.PARQUET_2_0;
+    try (ParquetFileReader reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))) {
+      for (ColumnChunkMetaData column : reader.getFooter().getBlocks().get(0).getColumns()) {
+        String name = column.getPath().toDotString();
+        assertEquals(dictionaryEncoded, column.getEncodingStats().hasDictionaryEncodedPages(), name);
+        // Statistics holding the reused bytes would collapse min and max onto the last value written.
+        assertNotEquals(column.getStatistics().genericGetMin(), column.getStatistics().genericGetMax(), name);
+      }
+    }
+    try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), path).withConf(conf).build()) {
+      for (int i = 0; i < rows; i++) {
+        Group row = reader.read();
+        for (VectorElementType type : types) {
+          assertArrayEquals(vectorBytes(type, 1 + i % 2), row.getBinary(type.name(), 0).getBytes(), type.name());
+        }
+      }
+      assertNull(reader.read());
+    }
+  }
+
+  @Test
+  void testVectorWriterRejectsWrongDimension() {
+    HoodieSchema schema = HoodieSchema.createRecord("vectors", null, null,
+        Collections.singletonList(HoodieSchemaField.of("vector", HoodieSchema.createVector(2))));
+    RecordConsumer consumer = mock(RecordConsumer.class);
+    ParquetRowDataWriter writer = new ParquetRowDataWriter(consumer, true, schema);
+
+    writer.write(GenericRowData.of(new GenericArrayData(new float[] {1.0f, 2.0f})));
+    assertThrows(IllegalArgumentException.class,
+        () -> writer.write(GenericRowData.of(new GenericArrayData(new float[] {1.0f}))));
+    // A rejected vector must not resend the previous value left in the reused buffer.
+    verify(consumer, times(1)).addBinary(any());
+  }
+
+  private static GenericArrayData vectorData(VectorElementType type, int value) {
+    switch (type) {
+      case FLOAT:
+        return new GenericArrayData(new float[] {0.5f, -value});
+      case DOUBLE:
+        return new GenericArrayData(new double[] {0.5d, -value});
+      case INT8:
+        return new GenericArrayData(new byte[] {1, (byte) -value});
+      default:
+        throw new IllegalArgumentException("Unsupported VECTOR element type: " + type);
+    }
+  }
+
+  /**
+   * Builds the canonical little-endian bytes of {@link #vectorData} independently of the encoder.
+   */
+  private static byte[] vectorBytes(VectorElementType type, int value) {
+    ByteBuffer buffer = ByteBuffer.allocate(2 * type.getElementSize()).order(ByteOrder.LITTLE_ENDIAN);
+    switch (type) {
+      case FLOAT:
+        return buffer.putFloat(0.5f).putFloat(-value).array();
+      case DOUBLE:
+        return buffer.putDouble(0.5d).putDouble(-value).array();
+      case INT8:
+        return buffer.put((byte) 1).put((byte) -value).array();
+      default:
+        throw new IllegalArgumentException("Unsupported VECTOR element type: " + type);
+    }
+  }
+
+  private static class RowDataParquetWriterBuilder extends ParquetWriter.Builder<RowData, RowDataParquetWriterBuilder> {
+    private final HoodieSchema schema;
+
+    RowDataParquetWriterBuilder(Path path, Configuration conf, HoodieSchema schema) throws IOException {
+      super(HadoopOutputFile.fromPath(path, conf));
+      this.schema = schema;
+    }
+
+    @Override
+    protected RowDataParquetWriterBuilder self() {
+      return this;
+    }
+
+    @Override
+    protected WriteSupport<RowData> getWriteSupport(Configuration conf) {
+      return new RowDataParquetWriteSupport(schema, conf);
+    }
   }
 
   private static byte[] signExtend(byte[] bytes, int length) {
