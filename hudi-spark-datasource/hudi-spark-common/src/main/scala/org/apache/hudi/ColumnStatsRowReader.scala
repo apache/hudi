@@ -34,11 +34,12 @@ import java.util.IdentityHashMap
 /**
  * Reads the column stats or partition stats row of a key, as the record reader of the index returns
  * it, from the versions of the key. A key of one version is decoded from its stored bytes, and so is
- * the newest version of a key of several where it decides the merge alone: a delete, or a version
- * that is deleted or a tight bound. The versions of other keys of several are merged as the record
- * reader merges them: the versions of the log blocks from the oldest to the newest, and the base
- * file with the result, each pair by the payload of the index, which widens the minimum and the
- * maximum unless one of them is deleted or the newer one is a tight bound.
+ * the newest version of a key of several where it decides the merge alone: a tight bound that is not
+ * deleted. A key whose newest version is a delete gives no row. The versions of other keys of several
+ * are merged as the record reader merges them: the versions of the log blocks from the oldest to the
+ * newest, and the base file with the result, each pair by the payload of the index, which widens the
+ * minimum and the maximum unless one of them is deleted or the newer one is a tight bound, and drops
+ * the key when the newer one is deleted.
  *
  * A reader is not thread-safe.
  */
@@ -77,7 +78,7 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
 
   /**
    * The row of the newest version of the current key, which is not a delete, if the merge with any
-   * older version returns that version as it is: when it is deleted or a tight bound. Null if not.
+   * older version returns that version as it is: when it is a tight bound that is not deleted. Null if not.
    */
   private def newestIfItDecides(lookup: MetadataKeyedLookup): InternalRow = {
     lookup.readVersion(0)
@@ -146,12 +147,12 @@ private[hudi] object ColumnStatsRowReader {
   private val IsTightBound = ColumnStatsEntryDecoder.RowType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_IS_TIGHT_BOUND)
 
   /**
-   * Whether the merge of the entry of a row with an older version of its key returns the entry as it
-   * is, as `HoodieTableMetadataUtil.mergeColumnStatsRecords` does for an entry that is deleted or a
-   * tight bound.
+   * Whether the merge of the entry of a row with any older version of its key returns the entry as it
+   * is: a tight bound that is not deleted. The payload of the index drops an entry that is deleted when
+   * it merges it with an older entry, and keeps it after a delete.
    */
   private[hudi] def decidesAlone(row: InternalRow): Boolean =
-    row.getBoolean(IsDeleted) || (!row.isNullAt(IsTightBound) && row.getBoolean(IsTightBound))
+    !row.getBoolean(IsDeleted) && !row.isNullAt(IsTightBound) && row.getBoolean(IsTightBound)
 
   // Stands for a delete of a key among the versions merged
   private val Deleted: IndexedRecord = new org.apache.avro.generic.GenericData.Record(HoodieMetadataRecord.getClassSchema)
