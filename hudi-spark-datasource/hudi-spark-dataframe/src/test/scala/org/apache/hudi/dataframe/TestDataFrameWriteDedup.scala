@@ -27,8 +27,8 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStag
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
-import org.apache.spark.sql.hudi.execution.{FirstRowOfKeyExec, HoodieDataFrameWriteCommand}
-import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.hudi.execution.{FirstRowOfKeyExec, HoodieDataFrameWriteCommand, LiveCopiesOfKey}
+import org.apache.spark.sql.types.{BooleanType, LongType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.io.TempDir
@@ -436,5 +436,31 @@ class TestDataFrameWriteDedup {
         Assertions.assertTrue(nodes.exists(_.isInstanceOf[FirstRowOfKeyExec]), s"$name: ${nodes.map(_.nodeName)}")
       }
     }
+  }
+
+  @Test
+  def testTheLiveCopiesOfAKeyRefuseTwoInputRowsOfTheKeyAtADeletedCopy(): Unit = {
+    // Input rows of keys joined with the stored rows of the keys, none of them live: key k1 has one input row and two
+    // stored rows, key k2 two input rows and one stored row.
+    val joined = spark.createDataFrame(Seq(
+      Row("k1", "p1", "a", "f2", 3L, false),
+      Row("k1", "p1", "a", "f1", 7L, false),
+      Row("k2", "p1", "b", "f1", 1L, false),
+      Row("k2", "p1", "c", "f1", 1L, false)).asJava, StructType(Seq(
+      StructField("key", StringType), StructField("partition", StringType), StructField("input", StringType),
+      StructField("file_id", StringType), StructField("position", LongType), StructField("live", BooleanType))))
+    def liveCopies(rows: DataFrame): DataFrame = {
+      val output = rows.queryExecution.analyzed.output
+      def attr(name: String) = output.find(_.name == name).get
+      LiveCopiesOfKey.of(rows, Seq(attr("key"), attr("partition")), attr("file_id"), attr("position"), attr("live"),
+        insertsAtLocation = true)
+    }
+
+    // The input row of a key without a live copy is kept at the first stored row by file id and position.
+    Assertions.assertEquals(Seq(Row("k1", "p1", "a", "f1", 7L, false)), liveCopies(joined.filter(functions.col("key") === "k1")).collect().toSeq)
+    val failure = Assertions.assertThrows(classOf[Exception], () => liveCopies(joined).collect())
+    val messages = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(String.valueOf(_)).toSeq
+    Assertions.assertTrue(messages.exists(_.contains("IllegalStateException: 2 input rows of one key are inserted at the location of a deleted copy")),
+      messages.mkString("\n"))
   }
 }

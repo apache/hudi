@@ -155,9 +155,16 @@ case class LiveCopiesOfKeyExec(keys: Seq[Expression],
               liveCopies.iterator.map(_._1)
             } else if (insertsAtLocation) {
               // The file group is picked by its file id, and then the row by its position, so a recomputation picks it again.
-              Iterator(located.minBy { case (_, location) =>
+              val (first, location) = located.minBy { case (_, location) =>
                 (location.getUTF8String(0).toString, if (location.isNullAt(1)) Long.MaxValue else location.getLong(1))
-              }._1)
+              }
+              // Each input row of the keys meets the stored row at the location once, and one row alone is inserted there.
+              val inputRows = located.count(_._2 == location)
+              if (inputRows > 1) {
+                throw new IllegalStateException(s"$inputRows input rows of one key are inserted at the location of a deleted copy " +
+                  "of the key: the input rows of a key have to be combined before they are joined with its stored rows")
+              }
+              Iterator(first)
             } else {
               Iterator.empty
             }
