@@ -253,12 +253,11 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      tableType: String = "cow",
                                      checkRows: Seq[Seq[Any]] => Unit = _ => (),
                                      before: Seq[String => String] = Seq.empty,
-                                     sqlConf: Seq[(String, String)] = Seq.empty,
                                      selected: String = "id, c1, c2, c3, ts, dt"): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
-      withSQLConf(Seq("hoodie.index.type" -> indexType,
-        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) ++ sqlConf: _*) {
+      withSQLConf("hoodie.index.type" -> indexType,
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
         val tableName = generateTableName
         val sourceName = s"${tableName}_source"
         val tablePath = s"${tmp.getCanonicalPath}/$tableName"
@@ -1488,9 +1487,10 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         table => s"update $table set c1 = 'u1', ts = 15 where id = 1",
         table => s"delete from $table where id = 6",
         _ => s"set ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key}=$dataFrameWritePath")
-      def write(dataFrameWritePath: Boolean): Seq[Seq[Any]] = mergeWithClausesInPlan(indexType, partitioned = true, dataFrameWritePath,
-        globalIndexSourceRows, merges, orderingField, tableType = tableType, before = before(dataFrameWritePath), sqlConf = sqlConf,
-        selected = "id, c1, c2, c3, ts, dt, _hoodie_partition_path")
+      def write(dataFrameWritePath: Boolean): Seq[Seq[Any]] = withSQLConf(sqlConf: _*) {
+        mergeWithClausesInPlan(indexType, partitioned = true, dataFrameWritePath, globalIndexSourceRows, merges, orderingField,
+          tableType = tableType, before = before(dataFrameWritePath), selected = "id, c1, c2, c3, ts, dt, _hoodie_partition_path")
+      }
       val recordPath = write(dataFrameWritePath = false)
       // Key 1 moves, or stays, with the update of the source.
       assert(recordPath.exists(row => row.take(2) == Seq(1L, "x1") && row.last == (if (updatePartitionPath) "dt=p2" else "dt=p1")), recordPath)
@@ -1513,11 +1513,11 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       val sqlConf = Seq("hoodie.simple.index.update.partition.path" -> "true", "hoodie.record.index.update.partition.path" -> "true",
         DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key -> "false") ++
         (if (indexType == "GLOBAL_RECORD_LEVEL_INDEX") globalRecordLevelIndex.tail else Seq.empty)
-      val failure = intercept[HoodieNotSupportedException](mergeWithClausesInPlan(indexType, partitioned = true,
+      val failure = intercept[HoodieNotSupportedException](withSQLConf(sqlConf: _*)(mergeWithClausesInPlan(indexType, partitioned = true,
         dataFrameWritePath = true, globalIndexSourceRows.take(1), Seq[(String, String) => String]((tableName, sourceName) =>
           s"merge into $tableName t using (select * from $sourceName) s on t.id = s.id when matched then update set " +
             (if (tableType == "mor" && indexType == "GLOBAL_SIMPLE") "id = s.id, c1 = s.c1, ts = s.ts" else "*")), orderingField,
-        tableProperties, tableType = tableType, sqlConf = sqlConf))
+        tableProperties, tableType = tableType)))
       assert(failure.getMessage.contains(reason), failure.getMessage)
     }
   }
