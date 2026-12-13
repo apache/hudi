@@ -55,13 +55,13 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
-import org.apache.hudi.common.table.read.BaseFileUpdateCallback;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.table.read.BufferedRecordMerger;
 import org.apache.hudi.common.table.read.BufferedRecordMergerFactory;
 import org.apache.hudi.common.table.read.BufferedRecords;
 import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
+import org.apache.hudi.common.table.read.RowPositionCounter;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.ConfigUtils;
@@ -427,52 +427,6 @@ public class HoodieIndexUtils {
         }
       }
     };
-  }
-
-  /**
-   * Gives the records a file group reader returns the position of their row in the base file. The reader returns the
-   * rows of the base file in order, before the records only the log files hold, and drops a deleted row after telling
-   * this callback, as a delete or as a deleted duplicate of an earlier row with its key, so a returned record's row
-   * comes after every row returned or deleted before it. A record only the log files hold is reported to this callback
-   * as an insert before it is returned, and has no position.
-   */
-  private static class RowPositionCounter<R> implements BaseFileUpdateCallback<R> {
-    private final boolean hasBaseFile;
-    private long nextPosition = 0L;
-    private boolean pastBaseFile = false;
-
-    RowPositionCounter(boolean hasBaseFile) {
-      this.hasBaseFile = hasBaseFile;
-    }
-
-    long next() {
-      return hasBaseFile && !pastBaseFile ? nextPosition++ : HoodieRecordLocation.INVALID_POSITION;
-    }
-
-    @Override
-    public void onUpdate(String recordKey, BufferedRecord<R> previousRecord, BufferedRecord<R> mergedRecord) {
-    }
-
-    @Override
-    public void onInsert(String recordKey, BufferedRecord<R> newRecord) {
-      pastBaseFile = true;
-    }
-
-    @Override
-    public void onDelete(String recordKey, BufferedRecord<R> previousRecord, HoodieOperation hoodieOperation) {
-      if (previousRecord != null) {
-        next();
-      }
-    }
-
-    @Override
-    public void onDeletedDuplicate() {
-      next();
-    }
-
-    @Override
-    public void onFailure(String recordKey) {
-    }
   }
 
   /**

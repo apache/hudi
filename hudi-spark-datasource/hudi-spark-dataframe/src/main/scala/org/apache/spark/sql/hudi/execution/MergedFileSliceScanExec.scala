@@ -19,11 +19,11 @@ package org.apache.spark.sql.hudi.execution
 
 import org.apache.hudi.SparkAdapterSupport
 import org.apache.hudi.common.engine.ReaderContextFactory
-import org.apache.hudi.common.model.{FileSlice, HoodieOperation, HoodieRecord, HoodieRecordLocation}
+import org.apache.hudi.common.model.{FileSlice, HoodieRecord, HoodieRecordLocation}
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils}
 import org.apache.hudi.common.schema.internal.utils.SerDeHelper
 import org.apache.hudi.common.table.HoodieTableMetaClient
-import org.apache.hudi.common.table.read.{BaseFileUpdateCallback, BufferedRecord, HoodieFileGroupReader}
+import org.apache.hudi.common.table.read.{BaseFileUpdateCallback, HoodieFileGroupReader, RowPositionCounter}
 import org.apache.hudi.common.util.{Option => HOption}
 
 import org.apache.spark.TaskContext
@@ -159,39 +159,14 @@ case class MergedFileSlices(metaClient: HoodieTableMetaClient,
 }
 
 /**
- * Counts the positions of the rows of a base file as the file group reader returns or deletes them, as
- * `HoodieIndexUtils` counts them for the records it reads, and keeps the base rows it deletes. The reader returns
- * the rows of the base file in order, before the records only the log files hold, and tells this callback of a
- * deleted row before it returns the next one. A row deleted as a later copy of a key whose earlier row was deleted
- * comes without its key, and is counted only.
+ * Counts the positions of the rows of a base file as the file group reader returns or deletes them, and keeps the base
+ * rows it deletes. A row deleted as a later copy of a key whose earlier row was deleted comes without its key, and is
+ * counted only.
  */
-private class BaseRowPositions extends BaseFileUpdateCallback[InternalRow] {
-  private var nextPosition = 0L
-  private var pastBaseFile = false
+private class BaseRowPositions extends RowPositionCounter[InternalRow](true) {
   val deleted: scala.collection.mutable.Queue[(String, Long)] = scala.collection.mutable.Queue.empty
 
-  def next(): Long = if (pastBaseFile) {
-    HoodieRecordLocation.INVALID_POSITION
-  } else {
-    nextPosition += 1
-    nextPosition - 1
-  }
-
-  override def onUpdate(recordKey: String, previousRecord: BufferedRecord[InternalRow], mergedRecord: BufferedRecord[InternalRow]): Unit = {}
-
-  override def onInsert(recordKey: String, newRecord: BufferedRecord[InternalRow]): Unit = {
-    pastBaseFile = true
-  }
-
-  override def onDelete(recordKey: String, previousRecord: BufferedRecord[InternalRow], hoodieOperation: HoodieOperation): Unit = {
-    if (previousRecord != null) {
-      deleted.enqueue((recordKey, next()))
-    }
-  }
-
-  override def onDeletedDuplicate(): Unit = next()
-
-  override def onFailure(recordKey: String): Unit = {}
+  override protected def onDeletedRow(recordKey: String, position: Long): Unit = deleted.enqueue((recordKey, position))
 }
 
 /**
