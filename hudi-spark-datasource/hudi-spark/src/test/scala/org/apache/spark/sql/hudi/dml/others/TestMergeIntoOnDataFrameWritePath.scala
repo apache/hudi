@@ -650,7 +650,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       Seq(4L, "a4", "b4", "c4", 10L, "p2"),
       Seq(5L, "a5", "b5", "c5", 10L, "p2"),
       Seq(6L, "a6", "b6", "c6", 10L, "p2"))
-    for (column <- Seq("_hoodie_row_op", "_hoodie_live"); dataFrameWritePath <- Seq(false, true)) {
+    for (column <- Seq("_hoodie_row_op", "_hoodie_live", "_hoodie_moved_partition", "_hoodie_moved_insert");
+         dataFrameWritePath <- Seq(false, true)) {
       assertResult(expected, s"$column, DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
         "SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, Seq(readsColumn(column)), expectedPath = RddWritePath))
     }
