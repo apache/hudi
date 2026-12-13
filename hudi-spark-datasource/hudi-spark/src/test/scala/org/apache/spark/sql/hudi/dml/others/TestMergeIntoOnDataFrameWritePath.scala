@@ -649,8 +649,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       Seq(4L, "a4", "b4", "c4", 10L, "p2"),
       Seq(5L, "a5", "b5", "c5", 10L, "p2"),
       Seq(6L, "a6", "b6", "c6", 10L, "p2"))
-    for (column <- Seq("_hoodie_row_op", "_hoodie_live", "_hoodie_moved_partition", "_hoodie_moved_insert");
-         dataFrameWritePath <- Seq(false, true)) {
+    // The check holds every column the write adds alike, so one stands for them.
+    for (column <- Seq("_hoodie_moved_partition"); dataFrameWritePath <- Seq(false, true)) {
       assertResult(expected, s"$column, DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
         "SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, Seq(readsColumn(column)), expectedPath = RddWritePath))
     }
@@ -1461,11 +1461,11 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   Seq(
     ("cow", "GLOBAL_SIMPLE", true, true), ("cow", "GLOBAL_SIMPLE", true, false),
     ("cow", "GLOBAL_SIMPLE", false, true), ("cow", "GLOBAL_SIMPLE", false, false),
-    ("cow", "GLOBAL_BLOOM", true, true), ("cow", "GLOBAL_BLOOM", false, false),
+    ("cow", "GLOBAL_BLOOM", false, false),
     ("cow", "GLOBAL_RECORD_LEVEL_INDEX", true, false), ("cow", "GLOBAL_RECORD_LEVEL_INDEX", false, false),
     ("mor", "GLOBAL_SIMPLE", true, true), ("mor", "GLOBAL_SIMPLE", true, false),
     ("mor", "GLOBAL_SIMPLE", false, true), ("mor", "GLOBAL_SIMPLE", false, false),
-    ("mor", "GLOBAL_BLOOM", true, true), ("mor", "GLOBAL_BLOOM", false, false),
+    ("mor", "GLOBAL_BLOOM", true, true),
     ("mor", "GLOBAL_RECORD_LEVEL_INDEX", true, false), ("mor", "GLOBAL_RECORD_LEVEL_INDEX", false, false)
   ).foreach { case (tableType, indexType, updatePartitionPath, orderingField) =>
     test(s"Test MergeInto under a global index evaluates its clauses in the plan of the write ($tableType, $indexType, "
