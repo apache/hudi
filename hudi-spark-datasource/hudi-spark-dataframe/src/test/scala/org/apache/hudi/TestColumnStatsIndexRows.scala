@@ -17,7 +17,7 @@
 
 package org.apache.hudi
 
-import org.apache.hudi.avro.model.HoodieMetadataColumnStats
+import org.apache.hudi.avro.model.{BytesWrapper, HoodieMetadataColumnStats, HoodieValueTypeInfo}
 import org.apache.hudi.client.SparkRDDWriteClient
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.{HoodieMetadataConfig, TypedProperties}
@@ -33,20 +33,21 @@ import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.core.io.storage.HoodieIOFactory
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup, RawKey}
-import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata}
+import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata, ValueType}
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.types._
-import org.junit.jupiter.api.{AfterAll, BeforeAll, TestInstance}
+import org.junit.jupiter.api.{AfterAll, BeforeAll, Disabled, Test, TestInstance}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{Arguments, MethodSource}
 
 import java.math.{BigDecimal => JBigDecimal}
+import java.nio.ByteBuffer
 import java.nio.file.Path
 import java.sql.{Date, Timestamp}
 
@@ -165,6 +166,16 @@ class TestColumnStatsIndexRows {
         "bloom filters of cleaned files").foreach(state =>
         assertTrue(statesOfAllTables.contains(state), s"$state in $statesOfAllTables"))
     }
+  }
+
+  @Disabled("The minimum and the maximum of a binary column in statistics of value types are taken out as the ByteBuffer of their "
+    + "wrapper, where a row of BinaryType holds an array: a data frame of the transposed statistics of a binary column fails with a "
+    + "ClassCastException on collect. Both the record reader and the stored bytes paths of the loaders transpose them so")
+  @Test
+  def testTakesOutTheBinaryValuesOfStatisticsOfValueTypesAsArrays(): Unit = {
+    val value = ColumnStatsIndexSupport.extractColStatsValue(new BytesWrapper(ByteBuffer.wrap(Array[Byte](2, 1))), BinaryType,
+      ValueMetadata.getValueMetadata(new HoodieValueTypeInfo(ValueType.BYTES.ordinal(), null)), useJava8api = false)
+    assertTrue(value.isInstanceOf[Array[Byte]], value.getClass.getName)
   }
 
   private def row(key: String, part: String, n: Int): Row =
