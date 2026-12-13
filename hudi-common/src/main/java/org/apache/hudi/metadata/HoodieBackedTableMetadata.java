@@ -20,6 +20,8 @@ package org.apache.hudi.metadata;
 
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
+import org.apache.hudi.common.bloom.BloomFilter;
+import org.apache.hudi.common.bloom.BloomFilterFactory;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieReaderConfig;
@@ -59,6 +61,7 @@ import org.apache.hudi.common.table.read.lsm.LsmReaderUtils;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.ConfigUtils;
+import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
@@ -73,6 +76,7 @@ import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieMetadataException;
 import org.apache.hudi.exception.TableNotFoundException;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -84,10 +88,12 @@ import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -486,6 +492,70 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
             (partition, fileIdEncoding, fileIdHighBits, fileIdLowBits, fileIndex, fileId, instantTime) ->
                 locations.add(Pair.of(key, HoodieTableMetadataUtil.getLocationFromRecordIndexInfo(partition.toString(), fileIdEncoding,
                     fileIdHighBits, fileIdLowBits, fileIndex, fileId.toString(), instantTime))));
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Reads the bloom filters from the stored bytes of their entries, where the metadata table reads
+   * its index entries so: the newest version of a key decides, as the payload of the index merges
+   * them, and a filter that is deleted is not returned.
+   */
+  @Override
+  public Map<Pair<String, String>, BloomFilter> getBloomFilters(List<Pair<String, String>> partitionNameFileNameList, String metadataPartitionName)
+      throws HoodieMetadataException {
+    if (!readsIndexEntriesFromStoredBytes() || partitionNameFileNameList.isEmpty()
+        || !dataMetaClient.getTableConfig().getMetadataPartitions().contains(metadataPartitionName)) {
+      return super.getBloomFilters(partitionNameFileNameList, metadataPartitionName);
+    }
+    HoodieTimer timer = HoodieTimer.start();
+    Map<String, Pair<String, String>> fileToKeyMap = new HashMap<>();
+    partitionNameFileNameList.forEach(partitionNameFileName -> fileToKeyMap.put(
+        new BloomFilterIndexRawKey(partitionNameFileName.getLeft(), partitionNameFileName.getRight()).encode(), partitionNameFileName));
+    List<FileSlice> fileSlices = partitionFileSliceMap.computeIfAbsent(metadataPartitionName,
+        k -> HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(metadataMetaClient, getMetadataFileSystemView(), metadataPartitionName));
+    checkState(!fileSlices.isEmpty(), "No file slices found for partition: " + metadataPartitionName);
+    HoodieData<Pair<String, BloomFilter>> bloomFilters = dataCleanupManager.ensureDataCleanupOnException(v ->
+        lookupInFileSlices(HoodieListData.eager(new ArrayList<>(fileToKeyMap.keySet())), metadataPartitionName, fileSlices, Option.empty(),
+            this::lookUpBloomFilters));
+    Map<Pair<String, String>, BloomFilter> partitionFileToBloomFilterMap = new HashMap<>();
+    try {
+      bloomFilters.collectAsList().forEach(bloomFilter -> partitionFileToBloomFilterMap.put(fileToKeyMap.get(bloomFilter.getKey()), bloomFilter.getValue()));
+      metrics.ifPresent(m -> m.updateMetrics(HoodieMetadataMetrics.LOOKUP_BLOOM_FILTERS_METADATA_STR, timer.endTimer()));
+      metrics.ifPresent(m -> m.setMetric(HoodieMetadataMetrics.LOOKUP_BLOOM_FILTERS_FILE_COUNT_STR, fileToKeyMap.size()));
+    } finally {
+      bloomFilters.unpersistWithDependencies();
+    }
+    return partitionFileToBloomFilterMap;
+  }
+
+  /**
+   * The bloom filters of the keys, which ascend in UTF-8 byte order, that a file slice of a bloom
+   * filter index holds and has not deleted, looked up key by key as the results are consumed.
+   */
+  private ClosableIterator<Pair<String, BloomFilter>> lookUpBloomFilters(Collection<String> sortedKeys, FileSlice fileSlice) {
+    if (sortedKeys.isEmpty()) {
+      return new EmptyIterator<>();
+    }
+    MetadataKeyedLookup lookup = openIndexLookup(fileSlice);
+    Iterator<String> keys = sortedKeys.iterator();
+    Map<HoodieSchema, BloomFilterValueDecoder> decoders = new IdentityHashMap<>();
+    return lookup.results(bloomFilters -> {
+      if (!keys.hasNext()) {
+        return false;
+      }
+      String key = keys.next();
+      if (lookup.seekTo(StringUtils.getUTF8Bytes(key))
+          && !decoders.computeIfAbsent(lookup.getValueSchema(), BloomFilterValueDecoder::new).decode(
+              lookup.getValueBytes(), lookup.getValueOffset(), lookup.getValueLength(), (type, bloomFilter, isDeleted) -> {
+                if (!isDeleted) {
+                  bloomFilters.add(Pair.of(key, BloomFilterFactory.fromString(
+                      new String(bloomFilter.array(), bloomFilter.arrayOffset() + bloomFilter.position(), bloomFilter.remaining(), StandardCharsets.UTF_8),
+                      type.toString())));
+                }
+              })) {
+        log.error("Meta index bloom filter missing for key {}", key);
       }
       return true;
     });

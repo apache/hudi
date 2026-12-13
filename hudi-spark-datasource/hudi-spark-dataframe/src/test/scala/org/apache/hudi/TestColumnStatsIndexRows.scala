@@ -21,16 +21,20 @@ import org.apache.hudi.avro.model.HoodieMetadataColumnStats
 import org.apache.hudi.client.SparkRDDWriteClient
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.{HoodieMetadataConfig, TypedProperties}
-import org.apache.hudi.common.data.HoodieListData
+import org.apache.hudi.common.data.{HoodieData, HoodieListData, HoodiePairData}
 import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.function.SerializableSupplier
+import org.apache.hudi.common.model.HoodieFileFormat
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.table.timeline.HoodieTimeline
+import org.apache.hudi.common.util.collection.Pair
 import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.core.io.storage.HoodieIOFactory
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
-import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup}
+import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup, RawKey}
 import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata}
+import org.apache.hudi.storage.StoragePath
 
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
@@ -53,6 +57,7 @@ import scala.collection.mutable
  * Tests that the rows of the column stats and partition stats entries read from their stored bytes
  * are the rows the loaders of the indexes take from the records of the entries, over the states the
  * file slices of the indexes go through, for columns of each type the indexes keep statistics of.
+ * So are the bloom filters of the bloom filter index.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class TestColumnStatsIndexRows {
@@ -156,7 +161,8 @@ class TestColumnStatsIndexRows {
     if (tablesRead == tables().count()) {
       // Writers no longer append to a log file, so the newest version of a key of several decides it alone: whether a
       // version decides is tested on its own (TestColumnStatsEntryDecoder)
-      Seq("one version", "several versions", "a delete", "base and logs", "logs", "several versions read from the newest").foreach(state =>
+      Seq("one version", "several versions", "a delete", "base and logs", "logs", "several versions read from the newest",
+        "bloom filters of cleaned files").foreach(state =>
         assertTrue(statesOfAllTables.contains(state), s"$state in $statesOfAllTables"))
     }
   }
@@ -181,6 +187,7 @@ class TestColumnStatsIndexRows {
     "hoodie.metadata.enable" -> "true",
     "hoodie.metadata.index.column.stats.enable" -> "true",
     "hoodie.metadata.index.partition.stats.enable" -> "true",
+    "hoodie.metadata.index.bloom.filter.enable" -> "true",
     "hoodie.metadata.index.column.stats.column.list" -> columns.mkString(","),
     "hoodie.metadata.compact.max.delta.commits" -> "4",
     "hoodie.compact.inline" -> "false",
@@ -275,10 +282,56 @@ class TestColumnStatsIndexRows {
             case _ => "logs"
           }))
       }
+      states ++= assertReadsTheBloomFilters(path, metaClient, step)
       states.toSet
     } finally {
       metadata.close()
     }
+  }
+
+  // The base files of each table at any step so far: the bloom filters of those cleaned since are looked up too
+  private val baseFilesSeen = mutable.Map[String, mutable.Set[(String, String)]]()
+
+  /**
+   * Asserts that the bloom filters of the base files the table held at any step, read from their
+   * stored bytes, are those read as records, and those of the footers of the files. Returns the states
+   * of the files looked up.
+   */
+  private def assertReadsTheBloomFilters(path: String, metaClient: HoodieTableMetaClient, step: String): Set[String] = {
+    val onStorage = new java.io.File(path).listFiles().filter(dir => dir.isDirectory && !dir.getName.startsWith("."))
+      .flatMap(dir => dir.listFiles().filter(_.getName.endsWith(".parquet")).map(file => (dir.getName, file.getName))).toSet
+    val files = baseFilesSeen.getOrElseUpdate(path, mutable.Set()) ++= onStorage
+    val lookedUp = (files.toSeq :+ (("p0", "absent.parquet"))).map { case (partition, file) => Pair.of(partition, file) }.asJava
+    val filtersByConfig = Seq(true, false).map { fromStoredBytes =>
+      val arm = s"bloom filters read from the stored bytes: $fromStoredBytes after $step"
+      val config = HoodieMetadataConfig.newBuilder().enable(true)
+        .withProperties(TypedProperties.fromMap(Map(HoodieMetadataConfig.INDEX_READ_FROM_STORED_BYTES_ENABLE.key -> fromStoredBytes.toString).asJava))
+        .build()
+      // The partitions read as records
+      val recordReads = mutable.Buffer[String]()
+      val metadata = new HoodieBackedTableMetadata(new HoodieLocalEngineContext(metaClient.getStorageConf), metaClient.getStorage, config, path) {
+        override def readIndexRecordsWithKeys(rawKeys: HoodieData[_ <: RawKey], partitionName: String): HoodiePairData[String, HoodieMetadataPayload] = {
+          recordReads += partitionName
+          super.readIndexRecordsWithKeys(rawKeys, partitionName)
+        }
+      }
+      try {
+        val filters = metadata.getBloomFilters(lookedUp).asScala.map { case (file, filter) => (file.getLeft, file.getRight) -> filter.serializeToString() }.toMap
+        assertEquals(if (fromStoredBytes) Seq() else Seq(HoodieTableMetadataUtil.PARTITION_NAME_BLOOM_FILTERS), recordReads.distinct, arm)
+        filters
+      } finally {
+        metadata.close()
+      }
+    }
+    assertEquals(filtersByConfig(1), filtersByConfig.head, s"bloom filters after $step")
+    val formatUtils = HoodieIOFactory.getIOFactory(metaClient.getStorage).getFileFormatUtils(HoodieFileFormat.PARQUET)
+    filtersByConfig.head.foreach { case ((partition, file), filter) =>
+      assertEquals(formatUtils.readBloomFilterFromMetadata(metaClient.getStorage, new StoragePath(s"$path/$partition/$file")).serializeToString(), filter,
+        s"bloom filter of $partition/$file after $step")
+    }
+    assertTrue(filtersByConfig.head.nonEmpty, s"bloom filters after $step")
+    // A file cleaned after its filter was read has its filter deleted
+    Set("bloom filters") ++ (if (files.exists(file => !onStorage.contains(file))) Set("bloom filters of cleaned files") else Set())
   }
 
   /**
