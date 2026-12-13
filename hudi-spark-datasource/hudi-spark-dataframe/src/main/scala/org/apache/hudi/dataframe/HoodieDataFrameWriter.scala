@@ -194,10 +194,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     tableClauseChecks(tableConfig) ++ Seq(
       (() => spec.operation != WriteOperationType.UPSERT || spec.keysFromMetaColumns || spec.locationFromMetaColumns,
         "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
-      // The simple and bloom indexes locate a key of a merge-on-read table in the base files of every partition, where a
-      // log file can have deleted or updated it.
-      (() => mergeOnRead && SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && !RECORD_INDEX_TYPES.contains(writeConfig.getIndexType),
-        "MERGE INTO clauses evaluated in the plan of a write to a merge-on-read table under a global simple or bloom index"),
+      // The global simple and bloom indexes of such a write locate a key of a merge-on-read table in the base files of
+      // every partition, where a log file can have deleted or updated it, and the merged file slices are read with the
+      // row index of the file source.
+      (() => globalIndexMergesLocatedRows(spec, writeConfig) && !readsTarget,
+        "MERGE INTO clauses evaluated in the plan of a write that reads the merged file slices of a merge-on-read table under a global index"),
       // A row that moves to another partition is held against the ordering value of the stored row, which the record
       // level index does not read.
       (() => movesMatchedRows(spec, writeConfig, tableConfig) && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType)
@@ -238,20 +239,33 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // row alone, for each row the index locates, whatever the log files hold for it. The column an update leaves
       // unassigned is the one such a clause reads, which the payload class leaves out of a partial log block, or sets
       // to null.
-      (() => mergeOnRead && !readsTarget && stored.nonEmpty,
+      (() => mergeOnRead && !writeConfig.isSparkSqlMergeIntoReadingTarget
+        && storedColumns(clauses, writeConfig, tableConfig, readsTarget = false).nonEmpty,
         "MERGE INTO updates that leave columns of a merge-on-read table unassigned"))
   }
 
   /**
    * Whether the write of a MERGE INTO that reads the target records of a merge-on-read table, with its clauses
    * evaluated in its plan, reads them from the merged file slices of the table as it tags its rows: under the simple
-   * and bloom indexes, which locate a key in the base files of its partition, where the file source gives the rows of
-   * a base file their positions.
+   * and bloom indexes, which locate a key in the base files of its partition, or of every partition for a global one,
+   * where the file source gives the rows of a base file their positions. So does a write whose global index merges
+   * every located row with its stored row ([[globalIndexMergesLocatedRows]]).
    */
   private def readsMergedFileSlices(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig): Boolean =
     spec.mergeClauses.isDefined && spec.metaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
-      writeConfig.isSparkSqlMergeIntoReadingTarget && MERGED_FILE_SLICE_INDEX_TYPES.contains(writeConfig.getIndexType) &&
-      HoodieSparkUtils.gteqSpark3_5
+      (writeConfig.isSparkSqlMergeIntoReadingTarget || globalIndexMergesLocatedRows(spec, writeConfig)) &&
+      MERGED_FILE_SLICE_INDEX_TYPES.contains(writeConfig.getIndexType) && HoodieSparkUtils.gteqSpark3_5
+
+  /**
+   * Whether the global simple or bloom index of a merge-on-read table merges every row of a MERGE INTO it locates with
+   * the stored row of the merged file slice of its file group as it tags it, whatever the clauses read, as the record
+   * path does: its payload class orders the records by neither commit time nor event time, and these indexes can
+   * locate a key in more than one file group. A key it locates with no live stored row is then an insert into the
+   * partition of its source row.
+   */
+  private def globalIndexMergesLocatedRows(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig): Boolean =
+    spec.mergeClauses.isDefined && spec.metaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
+      (writeConfig.getIndexType == HoodieIndex.IndexType.GLOBAL_SIMPLE || writeConfig.getIndexType == HoodieIndex.IndexType.GLOBAL_BLOOM)
 
   /**
    * Whether a key that the index locates with no live copy takes the not-matched clauses at the location of its
@@ -331,7 +345,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   private def deleteOrderingOf(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): DeleteOrdering =
     if (spec.mergeClauses.isEmpty || clauseDeleteOrderingFields(writeConfig, tableConfig).isEmpty) {
       DeleteOrdering.NotCarried
-    } else if (readsMergedFileSlices(spec, writeConfig)) {
+    } else if (readsMergedFileSlices(spec, writeConfig) && writeConfig.isSparkSqlMergeIntoReadingTarget) {
       DeleteOrdering.CarriedWhereHeld
     } else {
       DeleteOrdering.Carried
@@ -1527,10 +1541,11 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
       val mergedSlices = if (readsTarget) {
+        val unlocatesKeysWithoutLiveCopy = globalIndexMergesLocatedRows(spec, writeConfig)
         Some(MergedSliceTagging(
           engineContext.getReaderContextFactoryForWrite(table.getMetaClient, HoodieRecordType.SPARK, table.getMetaClient.getTableConfig.getProps)
             .asInstanceOf[ReaderContextFactory[InternalRow]],
-          insertsAtDeletedCopy(writeConfig, table.getMetaClient.getTableConfig)))
+          insertsAtDeletedCopy(writeConfig, table.getMetaClient.getTableConfig) || unlocatesKeysWithoutLiveCopy, unlocatesKeysWithoutLiveCopy))
       } else {
         None
       }
@@ -1868,10 +1883,18 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val joined = mergedSlices.map { merged =>
         // The sort-merge join brings the rows of a key together, which the stored rows of the key are kept from.
         val rows = prepared.join(existing.hint("merge"), condition, "left_outer")
-        LiveCopiesOfKey.of(rows,
-          Seq(prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD), prepared(HoodieRecord.PARTITION_PATH_METADATA_FIELD)).map(expressionOf(rows, _)),
-          expressionOf(rows, existing(TAGGED_FILE_ID_COL)), expressionOf(rows, existing(TAGGED_POSITION_COL)), expressionOf(rows, existing(LIVE_COL)),
-          merged.insertsAtDeletedCopy)
+        // A global index keys a row by its record key alone.
+        val keys = if (globalIndex) Seq(prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD)) else
+          Seq(prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD), prepared(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
+        val copies = LiveCopiesOfKey.of(rows, keys.map(expressionOf(rows, _)), expressionOf(rows, existing(TAGGED_FILE_ID_COL)),
+          expressionOf(rows, existing(TAGGED_POSITION_COL)), expressionOf(rows, existing(LIVE_COL)), merged.insertsAtDeletedCopy)
+        if (merged.unlocatesKeysWithoutLiveCopy) {
+          val live = coalesce(col(LIVE_COL), lit(false))
+          Seq(TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL, TAGGED_POSITION_COL, LOCATED_PARTITION_COL)
+            .foldLeft(copies)((unlocated, name) => unlocated.withColumn(name, when(live, col(name))))
+        } else {
+          copies
+        }
       }.getOrElse(prepared.join(existing, condition, "left_outer")).drop(EXISTING_KEY_COL)
       if (globalIndex) joined else joined.drop(LOCATED_PARTITION_COL)
     }
@@ -2345,7 +2368,8 @@ object HoodieDataFrameWriter {
     Set(RecordMergeMode.COMMIT_TIME_ORDERING, RecordMergeMode.EVENT_TIME_ORDERING)
 
   /** The indexes under which a MERGE INTO that reads the target records of a merge-on-read table reads its merged file slices. */
-  private val MERGED_FILE_SLICE_INDEX_TYPES: Set[HoodieIndex.IndexType] = Set(HoodieIndex.IndexType.SIMPLE, HoodieIndex.IndexType.BLOOM)
+  private val MERGED_FILE_SLICE_INDEX_TYPES: Set[HoodieIndex.IndexType] = Set(HoodieIndex.IndexType.SIMPLE, HoodieIndex.IndexType.BLOOM,
+    HoodieIndex.IndexType.GLOBAL_SIMPLE, HoodieIndex.IndexType.GLOBAL_BLOOM)
 
   private val RECORD_INDEX_TYPES: Set[HoodieIndex.IndexType] = Set(
     HoodieIndex.IndexType.RECORD_INDEX,
@@ -2368,9 +2392,12 @@ object HoodieDataFrameWriter {
 
   /**
    * How the tagging reads the merged file slices of a MERGE INTO that reads the target records of a merge-on-read
-   * table: through readers of `readerContextFactory`, keeping a key with no live copy where `insertsAtDeletedCopy`.
+   * table: through readers of `readerContextFactory`, keeping a key with no live copy where `insertsAtDeletedCopy`, and
+   * then with no location where `unlocatesKeysWithoutLiveCopy`.
    */
-  private case class MergedSliceTagging(readerContextFactory: ReaderContextFactory[InternalRow], insertsAtDeletedCopy: Boolean)
+  private case class MergedSliceTagging(readerContextFactory: ReaderContextFactory[InternalRow],
+                                        insertsAtDeletedCopy: Boolean,
+                                        unlocatesKeysWithoutLiveCopy: Boolean)
 
   /** The tagged rows of a write, with what routing and writing them needs. */
   private case class TaggedWrite(spec: DataFrameWriteSpec,

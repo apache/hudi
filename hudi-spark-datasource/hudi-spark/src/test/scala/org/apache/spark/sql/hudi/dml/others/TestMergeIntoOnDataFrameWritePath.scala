@@ -1425,13 +1425,14 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     "(3, 'x3', 'y3', 'z3', 20, 'p2', 'delete')",
     "(4, 'x4', 'y4', 'z4', 20, 'p1', 'other')",
     "(5, 'x5', 'y5', 'z5', 10, 'p2', 'set')",
+    "(6, 'x6', 'y6', 'z6', 20, 'p1', 'set')",
     "(7, 'x7', 'y7', 'z7', 20, 'p1', 'set')",
     "(8, 'x8', 'y8', 'z8', 20, 'p1', 'delete')")
 
   /**
    * Clauses that read no stored field: key 1 moves to p2 with a higher ordering value, key 2 with a lower one, key 3 is
    * deleted by a source row of another partition, key 4 takes no clause from a source row of another partition, key 5
-   * stays in p2 with an equal ordering value, and key 7 is inserted.
+   * stays in p2 with an equal ordering value, and keys 6, deleted before, and 7 are inserted.
    */
   private def globalIndexClauses(tableName: String, sourceName: String): String =
     s"""
@@ -1443,7 +1444,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
        |when not matched and s.op != 'delete' then insert *
      """.stripMargin
 
-  /** Moves the untouched keys 4 and 6 to the other partition by their stored partition, and updates `ts` of key 1. */
+  /** Moves the untouched key 4 to the other partition by its stored partition, and updates `ts` of keys 1 and 6. */
   private def globalIndexClausesReadingStoredRow(tableName: String, sourceName: String): String =
     s"""
        |merge into $tableName t
@@ -1460,6 +1461,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     ("cow", "GLOBAL_SIMPLE", false, true), ("cow", "GLOBAL_SIMPLE", false, false),
     ("cow", "GLOBAL_BLOOM", true, true), ("cow", "GLOBAL_BLOOM", false, false),
     ("cow", "GLOBAL_RECORD_LEVEL_INDEX", true, false), ("cow", "GLOBAL_RECORD_LEVEL_INDEX", false, false),
+    ("mor", "GLOBAL_SIMPLE", true, true), ("mor", "GLOBAL_SIMPLE", true, false),
+    ("mor", "GLOBAL_SIMPLE", false, true), ("mor", "GLOBAL_SIMPLE", false, false),
+    ("mor", "GLOBAL_BLOOM", true, true), ("mor", "GLOBAL_BLOOM", false, false),
     ("mor", "GLOBAL_RECORD_LEVEL_INDEX", true, false), ("mor", "GLOBAL_RECORD_LEVEL_INDEX", false, false)
   ).foreach { case (tableType, indexType, updatePartitionPath, orderingField) =>
     test(s"Test MergeInto under a global index evaluates its clauses in the plan of the write ($tableType, $indexType, "
@@ -1470,21 +1474,26 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         case "GLOBAL_BLOOM" => "hoodie.bloom.index.update.partition.path"
         case _ => "hoodie.record.index.update.partition.path"
       }
-      val sqlConf = (updatePartitionPathKey -> updatePartitionPath.toString) +:
+      // Without small files, an update or a delete of a merge-on-read table goes to a log file on either write path.
+      val sqlConf = Seq(updatePartitionPathKey -> updatePartitionPath.toString, "hoodie.parquet.small.file.limit" -> "0") ++
         (if (recordLevelIndex) globalRecordLevelIndex.tail else Seq("hoodie.merge.small.file.group.candidates.limit" -> "0"))
       // The record level index holds no stored row, and an update may move a record by its stored partition only where
       // the index updates the partition path.
       val merges = Seq[(String, String) => String](globalIndexClauses) ++
         (if (!recordLevelIndex && updatePartitionPath) Seq[(String, String) => String](globalIndexClausesReadingStoredRow) else Seq.empty)
-      // Key 1 is updated before, in a log file of a merge-on-read table.
-      val before = Seq[String => String](table => s"update $table set c1 = 'u1', ts = 15 where id = 1")
+      // Key 1 is updated and key 6 deleted before, in log files of a merge-on-read table, on the RDD write path for both runs.
+      def before(dataFrameWritePath: Boolean): Seq[String => String] = Seq[String => String](
+        _ => s"set ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key}=false",
+        table => s"update $table set c1 = 'u1', ts = 15 where id = 1",
+        table => s"delete from $table where id = 6",
+        _ => s"set ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key}=$dataFrameWritePath")
       def write(dataFrameWritePath: Boolean): Seq[Seq[Any]] = mergeWithClausesInPlan(indexType, partitioned = true, dataFrameWritePath,
-        globalIndexSourceRows, merges, orderingField, tableType = tableType, before = before, sqlConf = sqlConf,
+        globalIndexSourceRows, merges, orderingField, tableType = tableType, before = before(dataFrameWritePath), sqlConf = sqlConf,
         selected = "id, c1, c2, c3, ts, dt, _hoodie_partition_path")
       val recordPath = write(dataFrameWritePath = false)
       // Key 1 moves, or stays, with the update of the source.
       assert(recordPath.exists(row => row.take(2) == Seq(1L, "x1") && row.last == (if (updatePartitionPath) "dt=p2" else "dt=p1")), recordPath)
-      assert(!recordPath.exists(_.head == 3L) && !recordPath.exists(_.head == 8L), recordPath)
+      assert(!recordPath.exists(_.head == 3L) && !recordPath.exists(_.head == 8L) && recordPath.count(_.head == 6L) == 1, recordPath)
       assertResult(recordPath, "the DataFrame write path")(write(dataFrameWritePath = true))
     }
   }
@@ -1494,7 +1503,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     ("mor", "GLOBAL_RECORD_LEVEL_INDEX", true, Seq.empty[(String, String)],
       "MERGE INTO clauses that can move a record across partitions under a record level index ordered by event time"),
     ("cow", "GLOBAL_SIMPLE", false, Seq("hoodie.datasource.write.drop.partition.columns" -> "true"),
-      "MERGE INTO clauses that can move a record across partitions of a table that drops its partition columns")
+      "MERGE INTO clauses that can move a record across partitions of a table that drops its partition columns"),
+    // The record path evaluates the update on the source row alone and leaves the other columns null.
+    ("mor", "GLOBAL_SIMPLE", true, Seq.empty[(String, String)], "MERGE INTO updates that leave columns of a merge-on-read table unassigned")
   ).foreach { case (tableType, indexType, orderingField, tableProperties, reason) =>
     test(s"Test MergeInto under a global index that moves records keeps its clauses from the plan of the write ($tableType, "
       + s"$indexType, ordering field $orderingField)") {
@@ -1503,7 +1514,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         (if (indexType == "GLOBAL_RECORD_LEVEL_INDEX") globalRecordLevelIndex.tail else Seq.empty)
       val failure = intercept[HoodieNotSupportedException](mergeWithClausesInPlan(indexType, partitioned = true,
         dataFrameWritePath = true, globalIndexSourceRows.take(1), Seq[(String, String) => String]((tableName, sourceName) =>
-          s"merge into $tableName t using (select * from $sourceName) s on t.id = s.id when matched then update set *"), orderingField,
+          s"merge into $tableName t using (select * from $sourceName) s on t.id = s.id when matched then update set " +
+            (if (tableType == "mor" && indexType == "GLOBAL_SIMPLE") "id = s.id, c1 = s.c1, ts = s.ts" else "*")), orderingField,
         tableProperties, tableType = tableType, sqlConf = sqlConf))
       assert(failure.getMessage.contains(reason), failure.getMessage)
     }
