@@ -1481,7 +1481,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       }
       // Without small files, an update or a delete of a merge-on-read table goes to a log file on either write path.
       val sqlConf = Seq(updatePartitionPathKey -> updatePartitionPath.toString, "hoodie.parquet.small.file.limit" -> "0") ++
-        (if (recordLevelIndex) globalRecordLevelIndex.tail else Seq("hoodie.merge.small.file.group.candidates.limit" -> "0"))
+        (if (recordLevelIndex) globalRecordLevelIndex.tail else Seq("hoodie.merge.small.file.group.candidates.limit" -> "0")) ++
+        // The merge-on-read cell of the global bloom index writes parquet log blocks, of records of the engine.
+        (if (tableType == "mor" && indexType == "GLOBAL_BLOOM") Seq("hoodie.logfile.data.block.format" -> "parquet") else Seq.empty)
       // The record level index holds no stored row, and an update may move a record by its stored partition only where
       // the index updates the partition path.
       val merges = Seq[(String, String) => String](globalIndexClauses) ++
