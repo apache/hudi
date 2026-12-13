@@ -965,17 +965,27 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val partition = col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)
     val locatedUpdate = col(TAGGED_FILE_ID_COL).isNotNull && col(ROW_OP_COL) === ROW_OP_UPSERT
     val movedTo = when(locatedUpdate, keys.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
-    // Each moved row comes twice, the second time as the insert.
-    val copies = rows.withColumn(MOVED_PARTITION_COL, when(!(movedTo <=> partition), movedTo))
-      .withColumn(MOVED_INSERT_COL, explode(when(col(MOVED_PARTITION_COL).isNull, array(lit(false))).otherwise(array(lit(false), lit(true)))))
+    splitMovedRows(rows.withColumn(MOVED_PARTITION_COL, when(!(movedTo <=> partition), movedTo)), lit(true))
+  }
+
+  /**
+   * Splits each row whose key moves from the partition of its location to the one in [[MOVED_PARTITION_COL]], null for
+   * a row that stays, into the rows the record path writes for it: a delete at its location, which carries no ordering
+   * value, and, where `inserts` holds, an insert into the partition it moves to, with no location.
+   */
+  private def splitMovedRows(rows: Dataset[Row], inserts: Column): Dataset[Row] = {
+    // Each moved row that inserts comes twice, the second time as the insert.
+    val copies = rows.withColumn(MOVED_INSERT_COL,
+      explode(when(col(MOVED_PARTITION_COL).isNull || !inserts, array(lit(false))).otherwise(array(lit(false), lit(true)))))
     val inserted = col(MOVED_INSERT_COL)
     val unlocated = (name: String, dataType: DataType) => when(!inserted, col(name)).otherwise(lit(null).cast(dataType))
-    copies
-      .withColumn(HoodieRecord.PARTITION_PATH_METADATA_FIELD, when(inserted, col(MOVED_PARTITION_COL)).otherwise(partition))
+    val split = copies
+      .withColumn(HoodieRecord.PARTITION_PATH_METADATA_FIELD,
+        when(inserted, col(MOVED_PARTITION_COL)).otherwise(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)))
       .withColumn(ROW_OP_COL, when(col(MOVED_PARTITION_COL).isNotNull && !inserted, lit(ROW_OP_MOVE_DELETE)).otherwise(col(ROW_OP_COL)))
-      .withColumn(TAGGED_FILE_ID_COL, unlocated(TAGGED_FILE_ID_COL, StringType))
-      .withColumn(TAGGED_INSTANT_COL, unlocated(TAGGED_INSTANT_COL, StringType))
-      .withColumn(TAGGED_POSITION_COL, unlocated(TAGGED_POSITION_COL, LongType))
+    Seq(TAGGED_FILE_ID_COL -> StringType, TAGGED_INSTANT_COL -> StringType, TAGGED_POSITION_COL -> LongType)
+      .filter { case (name, _) => rows.columns.contains(name) }
+      .foldLeft(split) { case (moved, (name, dataType)) => moved.withColumn(name, unlocated(name, dataType)) }
       .drop(MOVED_PARTITION_COL, MOVED_INSERT_COL)
   }
 
@@ -1731,17 +1741,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
           coalesce(col(LOCATED_PARTITION_COL), col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)))
         .drop(LOCATED_PARTITION_COL)
     } else {
+      // A located row that comes with another partition moves there, and one that deletes is deleted where it is.
       val moved = col(TAGGED_FILE_ID_COL).isNotNull && movedPartitions
-      val staying = base.filter(!moved).drop(LOCATED_PARTITION_COL)
-      val moving = base.filter(moved)
-      val oldCopyDeletes = moving
-        .withColumn(HoodieRecord.PARTITION_PATH_METADATA_FIELD, col(LOCATED_PARTITION_COL))
-        .withColumn(ROW_OP_COL, lit(ROW_OP_DELETE))
-        .drop(LOCATED_PARTITION_COL)
-      val newPartitionInserts = moving.filter(!col(DELETES_COL))
-        .withColumn(TAGGED_FILE_ID_COL, lit(null).cast(StringType))
-        .drop(LOCATED_PARTITION_COL)
-      staying.unionByName(oldCopyDeletes).unionByName(newPartitionInserts)
+      splitMovedRows(base.withColumn(MOVED_PARTITION_COL, when(moved, col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)))
+        .withColumn(HoodieRecord.PARTITION_PATH_METADATA_FIELD,
+          when(moved, col(LOCATED_PARTITION_COL)).otherwise(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)))
+        .drop(LOCATED_PARTITION_COL), !col(DELETES_COL))
     }
   }
 
