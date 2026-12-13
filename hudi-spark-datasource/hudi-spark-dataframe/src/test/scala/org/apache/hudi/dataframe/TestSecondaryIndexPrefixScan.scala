@@ -17,14 +17,15 @@
 
 package org.apache.hudi.dataframe
 
-import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.{ColumnStatsIndexSupport, DataSourceWriteOptions, HoodieSchemaConversionUtils}
 import org.apache.hudi.client.SparkRDDWriteClient
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.{HoodieMetadataConfig, TypedProperties}
 import org.apache.hudi.common.data.HoodieListData
 import org.apache.hudi.common.engine.HoodieLocalEngineContext
-import org.apache.hudi.common.model.FileSlice
-import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
+import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.model.{FileSlice, HoodieRecord}
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.index.HoodieSparkIndexClient
@@ -32,7 +33,7 @@ import org.apache.hudi.io.util.IOUtils
 import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieIndexVersion, HoodieTableMetadataUtil, MetadataKeyedLookup, SecondaryIndexKeyUtils, SecondaryIndexPrefixRawKey}
 
 import org.apache.spark.api.java.JavaSparkContext
-import org.apache.spark.sql.{Row, SaveMode, SparkSession}
+import org.apache.spark.sql.{functions, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.junit.jupiter.api.{AfterAll, BeforeAll, Test, TestInstance}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
@@ -179,6 +180,75 @@ class TestSecondaryIndexPrefixScan {
     assertScansWhatTheRecordReaderReads(path, Set("s3", "s35", "s6"), live.filter(row => Set("s3", "s6").contains(row._2)).toMap,
       "updates and deletes, for some of the secondary keys")
   }
+
+  @Test
+  def testReadsTheIndexesFromTheStoredBytesOrAsRecordsAsConfigured(): Unit = {
+    val path = tempDir.resolve("index_reads_switch").toString
+    val options = writeOptions(HoodieTableVersion.current().versionCode(), "MERGE_ON_READ") ++ Map(
+      "hoodie.metadata.index.column.stats.enable" -> "true",
+      "hoodie.metadata.index.column.stats.column.list" -> "ts")
+    val live = mutable.Map[String, String]() ++ (1 to 12).map(i => f"k$i%02d" -> s"s${i % 4}")
+    write(path, options, "insert", live.toSeq)
+    createSecondaryIndex(path, options)
+    // An insert, which goes to the small base file with the update next to it, and then an update alone, which goes to a
+    // log file
+    for (changed <- Seq(Seq("k05" -> "s1", "k13" -> "s1"), Seq("k01" -> "s9"))) {
+      write(path, options, "upsert", changed)
+      live ++= changed
+    }
+    val deleted = Seq("k02", "k07")
+    write(path, options, "delete", deleted.map(key => key -> live(key)))
+    live --= deleted
+
+    // The expectations come from the table: the file group of each row by its meta fields, and the stats of each base
+    // file from the file itself
+    val rows = spark.read.format("hudi").load(path).collect()
+    assertEquals(live.toMap, rows.map(row => row.getAs[String]("key") -> row.getAs[String]("sec")).toMap)
+    val locations = rows.map(row => row.getAs[String](HoodieRecord.RECORD_KEY_METADATA_FIELD) ->
+      (row.getAs[String](HoodieRecord.PARTITION_PATH_METADATA_FIELD), FSUtils.getFileId(row.getAs[String](HoodieRecord.FILENAME_METADATA_FIELD)))).toMap
+    val secondaryKeys = (live.values.toSeq ++ Seq("s2", "absent")).distinct
+    val baseFileStats = new java.io.File(path, "p1").listFiles().map(_.getName).filter(_.endsWith(".parquet")).map { name =>
+      name -> statsOf(spark.read.parquet(s"$path/p1/$name").agg(functions.count("ts"), functions.min("ts"), functions.max("ts")).head())
+    }.toMap
+    val metaClient = createMetaClient(path)
+    val hoodieSchema = new TableSchemaResolver(metaClient).getTableSchema
+    val tableSchema = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(hoodieSchema)
+
+    // The stored bytes are read by default, and the records when the config says so
+    val statsOfReads = Seq((None, true), (Some("false"), false)).map { case (setting, fromStoredBytes) =>
+      val arm = s"read from the stored bytes: $fromStoredBytes"
+      val props = new TypedProperties()
+      setting.foreach(props.setProperty("hoodie.metadata.index.read.from.stored.bytes.enable", _))
+      val metadataConfig = HoodieMetadataConfig.newBuilder().fromProperties(props).enable(true).build()
+      val metadata = new HoodieBackedTableMetadata(new HoodieSparkEngineContext(new JavaSparkContext(spark.sparkContext)),
+        metaClient.getStorage, metadataConfig, path)
+      try {
+        assertEquals(fromStoredBytes, metadata.readsIndexEntriesFromStoredBytes(), arm)
+        val keys = live.keys.toSeq ++ deleted :+ "absent"
+        assertEquals(locations, metadata.readRecordIndexLocationsWithKeys(HoodieListData.eager(keys.asJava)).collectAsList().asScala
+          .map(pair => pair.getKey -> (pair.getValue.getPartitionPath, pair.getValue.getFileId)).toMap, s"record index, $arm")
+        assertEquals(live.toSeq.map(_.swap).sorted, metadata.readSecondaryIndexDataTableRecordKeysWithKeys(
+          HoodieListData.eager(secondaryKeys.asJava), indexPartition).collectAsList().asScala.map(pair => (pair.getKey, pair.getValue)).sorted,
+          s"secondary index, $arm")
+        val stats = new ColumnStatsIndexSupport(spark, tableSchema, hoodieSchema, metadataConfig, metaClient)
+          .loadTransposed(Seq("ts"), shouldReadInMemory = false) { transposed =>
+            transposed.select("fileName", "valueCount", "ts_minValue", "ts_maxValue").collect()
+              .map(row => row.getString(0) -> statsOf(Row(row.get(1), row.get(2), row.get(3)))).toMap
+          }
+        assertEquals(baseFileStats, stats.filter(_._1.endsWith(".parquet")), s"column stats of the base files, $arm")
+        stats
+      } finally {
+        metadata.close()
+      }
+    }
+    // The log file the update was appended to has its stats too, which both reads return
+    assertTrue(statsOfReads.head.exists(entry => FSUtils.isLogFile(entry._1)), statsOfReads.head.toString)
+    assertEquals(statsOfReads.head, statsOfReads(1))
+  }
+
+  /** The value count, minimum and maximum of a row of them, the bounds null for a file without a value. */
+  private def statsOf(row: Row): (Long, Option[Long], Option[Long]) =
+    (row.getLong(0), Option(row.get(1)).map(_.asInstanceOf[Long]), Option(row.get(2)).map(_.asInstanceOf[Long]))
 
   private val indexPartition = "secondary_index_idx_sec"
 

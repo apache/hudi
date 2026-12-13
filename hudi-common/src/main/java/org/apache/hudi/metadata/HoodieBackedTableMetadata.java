@@ -409,12 +409,14 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
   }
 
   /**
-   * Whether the entries of the index partitions are read from their stored bytes, which needs the
-   * default layout of the metadata table: the record reader reads one of the LSM layout with a
-   * reader of its own.
+   * Whether the entries of the index partitions are read from their stored bytes, as
+   * {@link HoodieMetadataConfig#INDEX_READ_FROM_STORED_BYTES_ENABLE} asks, which needs the default
+   * layout of the metadata table: the record reader reads one of the LSM layout with a reader of
+   * its own.
    */
   public boolean readsIndexEntriesFromStoredBytes() {
-    return !LsmReaderUtils.shouldUseLsmReader(metadataMetaClient.getTableConfig(), HoodieReaderConfig.REALTIME_PAYLOAD_COMBINE);
+    return metadataConfig.isIndexReadFromStoredBytesEnabled()
+        && !LsmReaderUtils.shouldUseLsmReader(metadataMetaClient.getTableConfig(), HoodieReaderConfig.REALTIME_PAYLOAD_COMBINE);
   }
 
   /**

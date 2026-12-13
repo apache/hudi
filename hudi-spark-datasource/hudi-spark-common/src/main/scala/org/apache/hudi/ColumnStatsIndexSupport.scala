@@ -405,8 +405,8 @@ class ColumnStatsIndexSupport(spark: SparkSession,
 
   /**
    * Loads the rows of the Column Stats Index records of the target columns, of the layout of
-   * [[HoodieMetadataColumnStats]]. They are read from the stored bytes of the records unless the
-   * metadata table is of a layout whose records are read by a reader of its own.
+   * [[HoodieMetadataColumnStats]]. They are read from the stored bytes of the records where the
+   * metadata table reads its index entries so (see `HoodieBackedTableMetadata.readsIndexEntriesFromStoredBytes`).
    */
   def loadColumnStatsIndexRows(targetColumns: Seq[String], prunedPartitions: Option[Set[String]] = None, shouldReadInMemory: Boolean): HoodieData[InternalRow] = {
     checkState(targetColumns.nonEmpty)
