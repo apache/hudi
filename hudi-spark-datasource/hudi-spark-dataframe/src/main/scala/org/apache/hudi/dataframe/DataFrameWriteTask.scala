@@ -57,11 +57,7 @@ import scala.collection.mutable.ListBuffer
  *
  * @param attachOrderingValue whether records carry their ordering value, as they do when the
  *                            write combines records and the table has ordering fields.
- * @param deletesCarryOrderingValue whether a row that deletes carries the ordering value its row
- *                                  holds, as the delete of a MERGE INTO clause does on a merge-on-read
- *                                  table ordered by event time.
- * @param deletesWithoutOrderingValue whether such a row that holds no ordering value deletes with the
- *                                    default one, as the delete of a stored row without one does.
+ * @param deleteOrdering how a row that deletes takes an ordering value.
  * @param partialUpdateSchema the schema of the partial updates of a MERGE INTO, which a located row
  *                            that updates is rewritten to after its ordering value is taken.
  */
@@ -70,11 +66,31 @@ case class AvroRecordSpec(sourceSchema: String,
                           payloadClass: String,
                           orderingFields: java.util.List[String],
                           attachOrderingValue: Boolean,
-                          deletesCarryOrderingValue: Boolean,
-                          deletesWithoutOrderingValue: Boolean,
+                          deleteOrdering: DeleteOrdering,
                           partialUpdateSchema: Option[String],
                           requiresOrderingValue: Boolean,
                           consistentLogicalTimestamp: Boolean)
+
+/** How a row that deletes takes an ordering value. */
+sealed trait DeleteOrdering
+
+object DeleteOrdering {
+
+  /** It takes none, and deletes as the record path deletes a key. */
+  case object NotCarried extends DeleteOrdering
+
+  /**
+   * It carries the ordering value its row holds, as the delete of a MERGE INTO clause does on a merge-on-read table
+   * ordered by event time.
+   */
+  case object Carried extends DeleteOrdering
+
+  /**
+   * As [[Carried]], or the default one where its row holds none, as the delete of a stored row without one does in a
+   * MERGE INTO that reads the target.
+   */
+  case object CarriedWhereHeld extends DeleteOrdering
+}
 
 /**
  * Executor-side write task of the DataFrame write path: consumes one Spark partition of routed
@@ -301,9 +317,9 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     val targetAvroSchema = targetSchema.toAvroSchema
     val partialAvroSchema = spec.partialUpdateSchema.filter(_ => partial).map(HoodieSchema.parse(_).toAvroSchema)
     (row, key, isDeleteOperation) => {
-      val record = if (isDeleteOperation && spec.deletesCarryOrderingValue) {
+      val record = if (isDeleteOperation && spec.deleteOrdering != DeleteOrdering.NotCarried) {
         val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, toAvro(dataProjection(row)),
-          key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue && !spec.deletesWithoutOrderingValue)
+          key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue && spec.deleteOrdering == DeleteOrdering.Carried)
         new HoodieAvroRecord(key, new EmptyHoodieRecordPayload(), HoodieOperation.DELETE, orderingValue, true)
       } else if (isDeleteOperation) {
         // A row that deletes by operation deletes the way the record path deletes a key, with an empty payload,
