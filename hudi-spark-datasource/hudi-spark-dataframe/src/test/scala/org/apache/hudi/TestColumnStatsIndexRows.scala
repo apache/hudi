@@ -160,8 +160,8 @@ class TestColumnStatsIndexRows {
   def assertReadKeysOfEachState(): Unit = {
     // Keys of one version and of several were read, file slices with and without a base file, and deletes
     if (tablesRead == tables().count()) {
-      // Writers no longer append to a log file, so the newest version of a key of several decides it alone: whether a
-      // version decides is tested on its own (TestColumnStatsEntryDecoder)
+      // The writers give a key of several versions a newest version that is a tight bound, which decides it alone: the
+      // merge of versions as records is tested on its own (TestColumnStatsEntryDecoder)
       Seq("one version", "several versions", "a delete", "base and logs", "logs", "several versions read from the newest",
         "bloom filters of cleaned files").foreach(state =>
         assertTrue(statesOfAllTables.contains(state), s"$state in $statesOfAllTables"))

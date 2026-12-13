@@ -130,8 +130,8 @@ class TestColumnStatsEntryDecoder {
   def testReadsAKeyOfTwoVersionsAsThePayloadMergesThem(name: String, writerSchema: Schema): Unit = {
     val olderWriter = name.startsWith("older")
     val olderEntries = Seq("stored in the base file" -> true, "stored in a log file" -> false)
-    val read = for ((entryName, entry, _) <- entries if !(olderWriter && entry.getValueType != null) && !entry.getIsDeleted && !entry.getIsTightBound;
-                    newestDeleted <- Seq(true);
+    val read = for ((entryName, entry, readAsStored) <- entries if !(olderWriter && entry.getValueType != null) && !entry.getIsDeleted && !entry.getIsTightBound;
+                    newestDeleted <- Seq(false, true);
                     (older, olderInBase) <- olderEntries :+ ("a delete" -> false)) yield {
       val newest = store(writerSchema, HoodieMetadataColumnStats.newBuilder(entry).setIsDeleted(newestDeleted).build())
       // The older version counts other values, so a merge of the two gives another row than either
@@ -147,10 +147,13 @@ class TestColumnStatsEntryDecoder {
       val description = s"$entryName, newest deleted: $newestDeleted, older version $older"
       assertEquals(expected, rows.asScala.headOption.map(toScala), description)
       assertEquals(expected.size, rows.size, description)
+      // Neither version decides the key alone, so each stored one is read as a record, and the newest one also before,
+      // where its bytes do not decode as stored
+      assertEquals(1 + olderBytes.size + (if (readAsStored) 0 else 1), reader.recordsRead, description)
       expected.isDefined
     }
     // A deleted newest entry is dropped where it is merged with an older entry, and kept after a delete
-    assertEquals(read.size / 3, read.count(identity))
+    assertEquals(read.size / 2 + read.size / 6, read.count(identity))
   }
 
   /**
