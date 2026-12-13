@@ -50,8 +50,7 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
   private val decoders = new IdentityHashMap[HoodieSchema, ColumnStatsEntryDecoder]()
   private val recordReaders = new IdentityHashMap[HoodieSchema, GenericDatumReader[GenericRecord]]()
   private var bytesDecoder: BinaryDecoder = _
-  // The versions this reader decoded into records rather than rows
-  private[hudi] var recordsRead: Long = 0
+  private var readCount: Long = 0
   private lazy val toRow: GenericRecord => Option[InternalRow] = HoodieSchemaConversionUtils.createGenericRecordToInternalRowConverter(
     HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$), ColumnStatsEntryDecoder.RowType)
 
@@ -106,6 +105,9 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
     }
   }
 
+  /** The versions this reader decoded into records rather than rows. */
+  private[hudi] def recordsRead: Long = readCount
+
   /** The row of the version of the current key the lookup is at, decoded from its stored bytes where they decode as stored. */
   private def readRow(lookup: MetadataKeyedLookup): InternalRow = {
     val decoded = decoders.computeIfAbsent(lookup.getValueSchema, (schema: HoodieSchema) => new ColumnStatsEntryDecoder(schema))
@@ -118,7 +120,7 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
     if (lookup.readVersion(version)) readRecord(lookup) else Deleted
 
   private def readRecord(lookup: MetadataKeyedLookup): GenericRecord = {
-    recordsRead += 1
+    readCount += 1
     val reader = recordReaders.computeIfAbsent(lookup.getValueSchema,
       (schema: HoodieSchema) => new GenericDatumReader[GenericRecord](schema.toAvroSchema, HoodieMetadataRecord.getClassSchema))
     bytesDecoder = DecoderFactory.get().binaryDecoder(lookup.getValueBytes, lookup.getValueOffset, lookup.getValueLength, bytesDecoder)

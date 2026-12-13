@@ -48,10 +48,10 @@ import static org.apache.hudi.metadata.HoodieMetadataPayload.SCHEMA_FIELD_ID_BLO
  *
  * <p>A decoder serves one writer schema and is not thread-safe.
  */
-public final class BloomFilterValueDecoder {
+final class BloomFilterValueDecoder {
 
   /** Takes the fields of a bloom filter entry. */
-  public interface Sink {
+  interface Sink {
 
     /**
      * @param type        the type code of the filter. The decoder reuses the object for the next entry.
