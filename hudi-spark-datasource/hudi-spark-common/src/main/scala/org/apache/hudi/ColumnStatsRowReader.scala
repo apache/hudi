@@ -33,11 +33,12 @@ import java.util.IdentityHashMap
 
 /**
  * Reads the column stats or partition stats row of a key, as the record reader of the index returns
- * it, from the versions of the key. A key of one version is decoded from its stored bytes. The
- * versions of a key of several are merged as the record reader merges them: the versions of the log
- * blocks from the oldest to the newest, and the base file with the result, each pair by the payload
- * of the index, which widens the minimum and the maximum unless one of them is deleted or the newer
- * one is a tight bound.
+ * it, from the versions of the key. A key of one version is decoded from its stored bytes, and so is
+ * the newest version of a key of several where it decides the merge alone: a delete, or a version
+ * that is deleted or a tight bound. The versions of other keys of several are merged as the record
+ * reader merges them: the versions of the log blocks from the oldest to the newest, and the base
+ * file with the result, each pair by the payload of the index, which widens the minimum and the
+ * maximum unless one of them is deleted or the newer one is a tight bound.
  *
  * A reader is not thread-safe.
  */
@@ -48,6 +49,8 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
   private val decoders = new IdentityHashMap[HoodieSchema, ColumnStatsEntryDecoder]()
   private val recordReaders = new IdentityHashMap[HoodieSchema, GenericDatumReader[GenericRecord]]()
   private var bytesDecoder: BinaryDecoder = _
+  // The versions this reader decoded into records rather than rows
+  private[hudi] var recordsRead: Long = 0
   private lazy val toRow: GenericRecord => Option[InternalRow] = HoodieSchemaConversionUtils.createGenericRecordToInternalRowConverter(
     HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$), ColumnStatsEntryDecoder.RowType)
 
@@ -55,30 +58,58 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
     val versions = lookup.getVersionCount
     if (versions == 1) {
       if (lookup.readVersion(0)) {
-        val decoded = decoders.computeIfAbsent(lookup.getValueSchema, (schema: HoodieSchema) => new ColumnStatsEntryDecoder(schema))
-          .decode(lookup.getValueBytes, lookup.getValueOffset, lookup.getValueLength)
-        val row = if (decoded != null) decoded else rowOf(readRecord(lookup))
+        val row = readRow(lookup)
         if (row != null) {
           rows.add(row)
         }
       }
+    } else if (lookup.isDelete(0)) {
+      // The newest version is a delete, which the merge with any older version keeps
     } else {
-      var merged: IndexedRecord = null
-      for (version <- (versions - 1) to 0 by -1 if !lookup.isInBaseFile(version)) {
-        val entry = readEntry(lookup, version)
-        merged = if (merged == null) entry else merge(merged, entry)
-      }
-      if (lookup.isInBaseFile(versions - 1)) {
-        val base = readEntry(lookup, versions - 1)
-        merged = if (merged == null) base else merge(base, merged)
-      }
-      if (merged ne Deleted) {
-        val row = rowOf(merged)
-        if (row != null) {
-          rows.add(row)
-        }
+      val newest = newestIfItDecides(lookup)
+      if (newest != null) {
+        rows.add(newest)
+      } else {
+        mergeVersions(lookup, rows)
       }
     }
+  }
+
+  /**
+   * The row of the newest version of the current key, which is not a delete, if the merge with any
+   * older version returns that version as it is: when it is deleted or a tight bound. Null if not.
+   */
+  private def newestIfItDecides(lookup: MetadataKeyedLookup): InternalRow = {
+    lookup.readVersion(0)
+    val newest = readRow(lookup)
+    if (newest != null && decidesAlone(newest)) newest else null
+  }
+
+  /** Merges the versions of the current key as the record reader merges them, and adds the row of the result, if any. */
+  private def mergeVersions(lookup: MetadataKeyedLookup, rows: java.util.List[InternalRow]): Unit = {
+    val versions = lookup.getVersionCount
+    var merged: IndexedRecord = null
+    for (version <- (versions - 1) to 0 by -1 if !lookup.isInBaseFile(version)) {
+      val entry = readEntry(lookup, version)
+      merged = if (merged == null) entry else merge(merged, entry)
+    }
+    if (lookup.isInBaseFile(versions - 1)) {
+      val base = readEntry(lookup, versions - 1)
+      merged = if (merged == null) base else merge(base, merged)
+    }
+    if (merged ne Deleted) {
+      val row = rowOf(merged)
+      if (row != null) {
+        rows.add(row)
+      }
+    }
+  }
+
+  /** The row of the version of the current key the lookup is at, decoded from its stored bytes where they decode as stored. */
+  private def readRow(lookup: MetadataKeyedLookup): InternalRow = {
+    val decoded = decoders.computeIfAbsent(lookup.getValueSchema, (schema: HoodieSchema) => new ColumnStatsEntryDecoder(schema))
+      .decode(lookup.getValueBytes, lookup.getValueOffset, lookup.getValueLength)
+    if (decoded != null) decoded else rowOf(readRecord(lookup))
   }
 
   /** A version of the current key: its record, or [[Deleted]] for a delete. */
@@ -86,6 +117,7 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
     if (lookup.readVersion(version)) readRecord(lookup) else Deleted
 
   private def readRecord(lookup: MetadataKeyedLookup): GenericRecord = {
+    recordsRead += 1
     val reader = recordReaders.computeIfAbsent(lookup.getValueSchema,
       (schema: HoodieSchema) => new GenericDatumReader[GenericRecord](schema.toAvroSchema, HoodieMetadataRecord.getClassSchema))
     bytesDecoder = DecoderFactory.get().binaryDecoder(lookup.getValueBytes, lookup.getValueOffset, lookup.getValueLength, bytesDecoder)
@@ -109,6 +141,17 @@ private[hudi] class ColumnStatsRowReader extends MetadataKeyedLookup.KeyReader[I
 }
 
 private[hudi] object ColumnStatsRowReader {
+
+  private val IsDeleted = ColumnStatsEntryDecoder.RowType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_IS_DELETED)
+  private val IsTightBound = ColumnStatsEntryDecoder.RowType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_IS_TIGHT_BOUND)
+
+  /**
+   * Whether the merge of the entry of a row with an older version of its key returns the entry as it
+   * is, as `HoodieTableMetadataUtil.mergeColumnStatsRecords` does for an entry that is deleted or a
+   * tight bound.
+   */
+  private[hudi] def decidesAlone(row: InternalRow): Boolean =
+    row.getBoolean(IsDeleted) || (!row.isNullAt(IsTightBound) && row.getBoolean(IsTightBound))
 
   // Stands for a delete of a key among the versions merged
   private val Deleted: IndexedRecord = new org.apache.avro.generic.GenericData.Record(HoodieMetadataRecord.getClassSchema)

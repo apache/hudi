@@ -26,9 +26,10 @@ import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.function.SerializableSupplier
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
+import org.apache.hudi.common.table.timeline.HoodieTimeline
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
-import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadataUtil, MetadataKeyedLookup}
+import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup}
 import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata}
 
 import org.apache.spark.api.java.JavaSparkContext
@@ -128,6 +129,16 @@ class TestColumnStatsIndexRows {
     val timeline = createMetaClient(path).getActiveTimeline
     timeline.deleteInstantFileIfExists(timeline.getCommitsTimeline.filterCompletedInstants.lastInstant.get)
     states ++= assertReadsWhatTheRecordReaderReads(path, "a commit that did not complete")
+    // A compaction of the metadata table that is pending under a commit written after it: its slices merge with those before
+    write(null, "upsert", Seq(row("k2", "p0", 70), row("c1", "p1", 7)), options + ("hoodie.metadata.compact.max.delta.commits" -> "1"))
+    write(null, "upsert", Seq(row("k2", "p0", -70), row("c2", "p1", 8)), notCompacting)
+    val metadataTimeline = HoodieTableMetaClient.builder().setConf(createMetaClient(path).getStorageConf)
+      .setBasePath(HoodieTableMetadata.getMetadataTableBasePath(path)).build().getActiveTimeline
+    val compaction = metadataTimeline.getCommitTimeline.filterCompletedInstants.lastInstant.get
+    assertEquals(HoodieTimeline.COMMIT_ACTION, compaction.getAction)
+    assertTrue(metadataTimeline.getDeltaCommitTimeline.filterCompletedInstants.lastInstant.get.compareTo(compaction) > 0)
+    metadataTimeline.deleteInstantFileIfExists(compaction)
+    states ++= assertReadsWhatTheRecordReaderReads(path, "a pending compaction of the metadata table")
 
     assertEquals(HoodieTableVersion.fromVersionCode(tableVersion), createMetaClient(path).getTableConfig.getTableVersion)
     assertTrue(states.contains("one version") && states.contains("base and logs"), states.toString)
@@ -143,7 +154,9 @@ class TestColumnStatsIndexRows {
   def assertReadKeysOfEachState(): Unit = {
     // Keys of one version and of several were read, file slices with and without a base file, and deletes
     if (tablesRead == tables().count()) {
-      Seq("one version", "several versions", "a delete", "base and logs", "logs").foreach(state =>
+      // Writers no longer append to a log file, so the newest version of a key of several decides it alone: whether a
+      // version decides is tested on its own (TestColumnStatsEntryDecoder)
+      Seq("one version", "several versions", "a delete", "base and logs", "logs", "several versions read from the newest").foreach(state =>
         assertTrue(statesOfAllTables.contains(state), s"$state in $statesOfAllTables"))
     }
   }
@@ -229,16 +242,32 @@ class TestColumnStatsIndexRows {
         assertTrue(expected.nonEmpty, s"$name after $step")
         for (inMemory <- Seq(true, false)) {
           // The keys read in this process note their versions in the states
+          val reader = new ColumnStatsRowReader
           val readerFactory: SerializableSupplier[MetadataKeyedLookup.KeyReader[InternalRow]] =
-            if (inMemory) countingReader(states) else () => new ColumnStatsRowReader
+            if (inMemory) countingReader(states, reader) else () => new ColumnStatsRowReader
           val actual = sorted(metadata.readIndexEntriesByKeyPrefixes(HoodieListData.eager(keys.asJava), partition, inMemory,
             readerFactory).collectAsList().asScala.toSeq.map(toScala))
           assertEquals(expected, actual, s"$name read ${if (inMemory) "in this process" else "by the engine"} after $step")
+          // Partition stats are written as tight bounds: the newest version of a key is its row
+          if (inMemory && partition == HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS) {
+            assertEquals(0, reader.recordsRead, s"$name read as records after $step")
+          }
         }
-        val index = if (partition == HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS) partitionStats else columnStats
         val prunedPartitions = if (name.endsWith("of partitions")) Some(partitions.toSet) else None
-        assertLoadsTheRowsOfTheRecords(index, tableSchema, () => records().collectAsList().asScala.toSeq, prunedPartitions,
-          HoodieTableMetadataUtil.existingIndexVersionOrDefault(partition, metaClient) == HoodieIndexVersion.V2, s"$name after $step")
+        // The loaders read the stored bytes by default, and the records when the config says so
+        for (fromStoredBytes <- Seq(true, false)) {
+          val config = HoodieMetadataConfig.newBuilder().enable(true)
+            .withProperties(TypedProperties.fromMap(Map(HoodieMetadataConfig.INDEX_READ_FROM_STORED_BYTES_ENABLE.key -> fromStoredBytes.toString).asJava))
+            .build()
+          val index = if (partition == HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS) {
+            new PartitionStatsIndexSupport(spark, tableSchema, hoodieSchema, config, metaClient)
+          } else {
+            new ColumnStatsIndexSupport(spark, tableSchema, hoodieSchema, config, metaClient)
+          }
+          assertLoadsTheRowsOfTheRecords(index, tableSchema, () => records().collectAsList().asScala.toSeq, prunedPartitions,
+            HoodieTableMetadataUtil.existingIndexVersionOrDefault(partition, metaClient) == HoodieIndexVersion.V2,
+            s"$name after $step, read from the stored bytes: $fromStoredBytes")
+        }
         HoodieTableMetadataUtil.getPartitionLatestMergedFileSlices(metadata.getMetadataMetaClient, metadata.getMetadataFileSystemView, partition)
           .asScala.foreach(slice => states += ((slice.getBaseFile.isPresent, slice.getLogFiles.count() > 0) match {
             case (true, true) => "base and logs"
@@ -331,15 +360,20 @@ class TestColumnStatsIndexRows {
     case other => String.valueOf(other)
   }
 
-  /** A reader of the rows of the keys that notes the versions of each key in the states. */
-  private def countingReader(states: mutable.Set[String]): SerializableSupplier[MetadataKeyedLookup.KeyReader[InternalRow]] = () => {
-    val reader = new ColumnStatsRowReader
-    (lookup: MetadataKeyedLookup, rows: java.util.List[InternalRow]) => {
+  /**
+   * A reader of the rows of the keys that notes the versions of each key in the states, and whether a
+   * key of several versions was read from its newest version alone or by merging its versions as records.
+   */
+  private def countingReader(states: mutable.Set[String], reader: ColumnStatsRowReader): SerializableSupplier[MetadataKeyedLookup.KeyReader[InternalRow]] =
+    () => (lookup: MetadataKeyedLookup, rows: java.util.List[InternalRow]) => {
       states += (if (lookup.getVersionCount == 1) "one version" else "several versions")
       if ((0 until lookup.getVersionCount).exists(lookup.isDelete)) {
         states += "a delete"
       }
+      val recordsRead = reader.recordsRead
       reader.read(lookup, rows)
+      if (lookup.getVersionCount > 1) {
+        states += (if (reader.recordsRead == recordsRead) "several versions read from the newest" else "several versions merged as records")
+      }
     }
-  }
 }

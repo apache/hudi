@@ -21,7 +21,7 @@ import org.apache.hudi.avro.model._
 import org.apache.hudi.common.avro.HoodieAvroUtils
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils => CommonSchemaUtils}
 import org.apache.hudi.common.util.{Option => HOption}
-import org.apache.hudi.metadata.{HoodieMetadataPayload, MetadataPartitionType}
+import org.apache.hudi.metadata.{HoodieMetadataPayload, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metadata.stats.ValueType
 
 import org.apache.avro.Schema
@@ -88,6 +88,30 @@ class TestColumnStatsEntryDecoder {
     }.map(_._1)
     assertEquals(name.startsWith("older"), olderWriter)
     assertEquals(if (olderWriter) 15 else 36, decodedDirectly.size, decodedDirectly.toString)
+  }
+
+  /**
+   * Tests that the entries whose rows decide alone the merge of the versions of a key are those the
+   * payload merge returns as they are, whatever the older version.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource(Array("writerSchemas"))
+  def testDecidesAloneWhereThePayloadMergeReturnsTheNewerEntry(name: String, writerSchema: Schema): Unit = {
+    val decoder = new ColumnStatsEntryDecoder(HoodieSchema.fromAvroSchema(writerSchema))
+    val olderWriter = name.startsWith("older")
+    val decisions = for ((deleted, tightBound) <- Seq((false, false), (true, false), (false, true), (true, true));
+                         (entryName, entry, readAsStored) <- entries if readAsStored && !(olderWriter && entry.getValueType != null)) yield {
+      val bytes = store(writerSchema, HoodieMetadataColumnStats.newBuilder(entry).setIsDeleted(deleted).setIsTightBound(tightBound).build())
+      val newer = statsThePayloadGives(writerSchema, bytes)
+      val older = HoodieMetadataColumnStats.newBuilder(newer).setIsDeleted(false).setIsTightBound(false).build()
+      val returnsNewer = HoodieTableMetadataUtil.mergeColumnStatsRecords(older, newer) eq newer
+      assertEquals(returnsNewer, ColumnStatsRowReader.decidesAlone(decoder.decode(bytes, 0, bytes.length)),
+        s"$entryName, deleted: $deleted, tight bound: $tightBound")
+      returnsNewer
+    }
+    // An older writer stores no tight bound
+    assertEquals(Set(true, false), decisions.toSet)
+    assertEquals(if (olderWriter) decisions.size / 2 else decisions.size / 4 * 3, decisions.count(identity))
   }
 
   /** The entries of each kind, with whether the payload reads them as they are stored. */
@@ -180,12 +204,15 @@ class TestColumnStatsEntryDecoder {
   }
 
   /** The row the loaders of the index take for the entry: from the payload of the record a record reader reads from it. */
-  private def rowThePayloadGives(writerSchema: Schema, bytes: Array[Byte]): Row = {
+  private def rowThePayloadGives(writerSchema: Schema, bytes: Array[Byte]): Row =
+    toScala(toRow(statsThePayloadGives(writerSchema, bytes)).get).asInstanceOf[Row]
+
+  /** The statistics the payload of the record a record reader reads from the entry holds. */
+  private def statsThePayloadGives(writerSchema: Schema, bytes: Array[Byte]): HoodieMetadataColumnStats = {
     val read = new GenericDatumReader[GenericRecord](writerSchema, metadataSchema).read(null, DecoderFactory.get().binaryDecoder(bytes, null))
     read.put(HoodieMetadataPayload.KEY_FIELD_NAME, new String("key".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8))
-    val columnStats = new HoodieMetadataPayload(HOption.of(read)).getInsertValue(null, null).get
+    new HoodieMetadataPayload(HOption.of(read)).getInsertValue(null, null).get
       .asInstanceOf[HoodieMetadataRecord].getColumnStatsMetadata
-    toScala(toRow(columnStats).get).asInstanceOf[Row]
   }
 
   /** The metadata schema before the tight bound and the value type of column stats were added to it. */
