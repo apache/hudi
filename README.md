@@ -34,6 +34,50 @@ to ingest, index, store, serve, transform and manage your data across multiple c
 [![Twitter Follow](https://img.shields.io/twitter/follow/ApacheHudi)](https://twitter.com/apachehudi)
 [![Follow Linkedin](https://img.shields.io/badge/apache%E2%80%93hudi-0077B5?style=for-the-badge&logo=linkedin&logoColor=white&label=Follow)](https://www.linkedin.com/company/apache-hudi/?viewAsMember=true)
 
+## Python and Rust
+
+hudi-rs (`pip install hudi` / `cargo add hudi`) reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.
+Since hudi-rs 0.6.0 (November 2026), Python and Rust create and write Hudi tables, not only read them.
+
+```shell
+pip install hudi
+```
+
+```python
+import tempfile
+
+import pyarrow as pa
+from hudi import HudiQueryType, HudiReadOptions, HudiTable
+
+def docs(ids, version):
+    return pa.table({
+        "doc_id": ids,
+        "title": [f"{d} v{version}" for d in ids],
+        "version": pa.array([version] * len(ids), pa.int64()),
+    })
+
+table = HudiTable.create(f"{tempfile.mkdtemp()}/docs", record_key="doc_id", ordering_fields="version")
+first = table.append(docs(["doc1", "doc2", "doc3"], version=1))
+
+result = table.upsert(docs(["doc2", "doc4"], version=2))
+print(result.num_updates, result.num_inserts)  # 1 1
+
+table.delete("doc_id = 'doc3'")
+
+# Commits that completed after the first one.
+changed = table.read(
+    HudiReadOptions()
+    .with_query_type(HudiQueryType.Incremental)
+    .with_start_timestamp(first.completion_time)
+)
+print(sorted(pa.Table.from_batches(changed).column("doc_id").to_pylist()))  # ['doc2', 'doc4']
+
+snapshot = pa.Table.from_batches(table.read())
+print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
+```
+
+See the [hudi-rs repository](https://github.com/apache/hudi-rs) and the [Python/Rust quick start](https://hudi.apache.org/docs/python-rust-quick-start-guide) for the Rust API, merge-on-read tables, compaction (experimental) and SQL with DataFusion.
+
 ## Features
 
 Hudi stores all data and metadata on cloud storage in open formats, providing the following features across different aspects.
@@ -221,6 +265,7 @@ mvn -Punit-tests test -DSPARK_EVLOG_DIR=/path/for/spark/event/log
 ## Quickstart
 
 Please visit [https://hudi.apache.org/docs/quick-start-guide.html](https://hudi.apache.org/docs/quick-start-guide.html) to quickly explore Hudi's capabilities using spark-shell. 
+For Python and Rust without a JVM, see the [Python/Rust quick start](https://hudi.apache.org/docs/python-rust-quick-start-guide).
 
 ## Contributing
 
