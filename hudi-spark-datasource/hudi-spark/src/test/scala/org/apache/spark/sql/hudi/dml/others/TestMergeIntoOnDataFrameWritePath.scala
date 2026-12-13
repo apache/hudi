@@ -26,7 +26,9 @@ import org.apache.hudi.dataframe.HoodieDataFrameWriter
 import org.apache.hudi.exception.HoodieNotSupportedException
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 
-import org.apache.spark.sql.execution.CommandResultExec
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.execution.{CommandResultExec, SparkPlanInfo}
+import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
 import org.apache.spark.sql.hudi.command.HoodieCommandMetrics
 import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.hudi.dml.others.TestMergeIntoOnDataFrameWritePath.{ClausesInPayload, ClausesInPlan, RddWritePath, WritePath}
@@ -625,12 +627,12 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   }
 
   test("Test MergeInto whose source has a column named like one the write adds is not written on the DataFrame write path") {
-    val readsColumn: (String, String) => String = (tableName, sourceName) =>
+    def readsColumn(column: String): (String, String) => String = (tableName, sourceName) =>
       s"""
          |merge into $tableName t
-         |using (select id, c1, c2, c3, ts, dt, op as _hoodie_row_op from $sourceName) s
+         |using (select id, c1, c2, c3, ts, dt, op as $column from $sourceName) s
          |on t.id = s.id
-         |when matched and s._hoodie_row_op like 'set%' then update set c1 = s._hoodie_row_op
+         |when matched and s.$column like 'set%' then update set c1 = s.$column
        """.stripMargin
     val expected = Seq(
       Seq(1L, "a1", "b1", "c1", 10L, "p1"),
@@ -639,9 +641,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       Seq(4L, "a4", "b4", "c4", 10L, "p2"),
       Seq(5L, "a5", "b5", "c5", 10L, "p2"),
       Seq(6L, "a6", "b6", "c6", 10L, "p2"))
-    Seq(false, true).foreach { dataFrameWritePath =>
-      assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
-        "SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, Seq(readsColumn), expectedPath = RddWritePath))
+    for (column <- Seq("_hoodie_row_op", "_hoodie_live"); dataFrameWritePath <- Seq(false, true)) {
+      assertResult(expected, s"$column, DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(
+        "SIMPLE", partitioned = true, dataFrameWritePath, clauseSourceRows, Seq(readsColumn(column)), expectedPath = RddWritePath))
     }
   }
 
@@ -1196,9 +1198,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       Seq(false, true).foreach { dataFrameWritePath =>
         // A statement that reads the target pairs each copy with the stored row at its position.
         assertResult(Seq(Seq(1L, "keep", "b", 10L), Seq(1L, "updated", "b", 10L), Seq(2L, "keep", "b", 10L)))(
-          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, updateOfPurgedCopy, RddWritePath))
+          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, updateOfPurgedCopy, ClausesInPlan))
         assertResult(Seq(Seq(1L, "keep", "b", 10L), Seq(2L, "keep", "b", 10L)))(
-          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, deleteOfPurgedCopy, RddWritePath))
+          mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, deleteOfPurgedCopy, ClausesInPlan))
         // One that does not evaluates the clauses for each copy the index locates.
         assertResult(Seq(Seq(1L, "updated", "y", 20L), Seq(1L, "updated", "y", 20L), Seq(2L, "keep", "b", 10L)))(
           mergeIntoKeyHeldTwice(dataFrameWritePath, statuses, updateOfEveryCopy, ClausesInPlan))
@@ -1219,6 +1221,186 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       assertResult(Seq(Seq(1L, "updated", "y", 20L), Seq(1L, "updated", "y", 20L), Seq(2L, "keep", "b", 10L)))(mergeIntoKeyHeldTwice(
         dataFrameWritePath = false, statuses, updateOfEveryCopy, RddWritePath, writesPositions = false))
     }
+  }
+
+  private val updateKeyOne: String => String = tableName => s"update $tableName set c1 = 'l1', ts = 20 where id = 1"
+
+  private val deleteKeyTwo: String => String = tableName => s"delete from $tableName where id = 2"
+
+  /**
+   * Updates the keys whose stored `c1`, as the log files leave it, starts with `l`, from that `c1`, and inserts the
+   * keys it does not match: key 1, updated in a log file, is matched; key 2, deleted in a log file, has no live copy;
+   * key 3 takes no clause; key 7 is new.
+   */
+  private def updateFromMergedTarget(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched and t.c1 like 'l%' then update set c1 = concat(t.c1, s.c1), ts = s.ts
+       |when not matched then insert *
+     """.stripMargin
+
+  private val mergedTargetRows = Seq(
+    "(1, 'x1', 'y1', 'z1', 25, 'p1', 'u')", "(2, 'x2', 'y2', 'z2', 30, 'p1', 'u')", "(3, 'x3', 'y3', 'z3', 30, 'p1', 'u')",
+    "(7, 'x7', 'y7', 'z7', 30, 'p2', 'i')")
+
+  for (indexType <- Seq("SIMPLE", "BLOOM"); orderingField <- Seq(true, false)) {
+    test(s"Test MergeInto evaluates clauses that read the target of a merge-on-read table on its merged rows in the plan "
+      + s"of the write ($indexType index, ordering field: $orderingField)") {
+      // Key 2 has no live copy: under event time ordering with an ordering field its row is dropped, and otherwise
+      // it is inserted at the location of its deleted copy.
+      val keyTwo = if (orderingField) Seq.empty else Seq(Seq(2L, "x2", "y2", "z2", 30L, "p1"))
+      val expected = (unchangedExcept(Seq(1L, "l1x1", "b1", "c1", 25L, "p1"), Seq(7L, "x7", "y7", "z7", 30L, "p2"))
+        .filterNot(_.head == 2L) ++ keyTwo).sortBy(_.head.asInstanceOf[Long])
+      Seq(false, true).foreach { dataFrameWritePath =>
+        assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan(indexType, partitioned = true,
+          dataFrameWritePath, mergedTargetRows, Seq(updateFromMergedTarget), orderingField, tableType = "mor",
+          before = Seq(updateKeyOne, deleteKeyTwo)))
+      }
+    }
+  }
+
+  /** The nodes of the plan of each write command `statement` runs, each plan as a list of its nodes. */
+  private def writeCommandPlans(statement: String): Seq[Seq[SparkPlanInfo]] = {
+    val commands = new CopyOnWriteArrayList[SparkPlanInfo]()
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case start: SparkListenerSQLExecutionStart if start.sparkPlanInfo.nodeName == "Execute HoodieDataFrameWriteCommand" =>
+          commands.add(start.sparkPlanInfo)
+        case _ =>
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      spark.sql(statement)
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    def nodes(plan: SparkPlanInfo): Seq[SparkPlanInfo] = plan +: plan.children.flatMap(nodes)
+    commands.asScala.toSeq.map(nodes)
+  }
+
+  test("Test MergeInto that reads the target of a merge-on-read table adds no exchange to the join of its tagging") {
+    withTempDir { tmp =>
+      // The stored keys are not broadcast, so the tagging of a statement that reads no stored row is a sort-merge join.
+      withSQLConf("hoodie.index.type" -> "SIMPLE", DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
+        "spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+        val tableName = generateTableName
+        spark.sql(s"create table $tableName (id bigint, c1 string, ts bigint) using hudi tblproperties (type = 'mor', primaryKey = 'id') "
+          + s"location '${tmp.getCanonicalPath}/$tableName'")
+        spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10), (3, 'a3', 10)")
+        spark.sql(s"update $tableName set c1 = 'l1' where id = 1")
+        val Seq(sourceOnly) = writeCommandPlans(s"merge into $tableName t using (select 3L as id, 'z' as c1, 30L as ts) s "
+          + "on t.id = s.id when matched then update set * when not matched then insert *")
+        val Seq(readsTarget) = writeCommandPlans(s"merge into $tableName t using (select 1L as id, 'x' as c1, 20L as ts "
+          + "union all select 4L, 'y', 20L) s on t.id = s.id when matched and t.c1 = 'l1' then update set c1 = concat(t.c1, s.c1) "
+          + "when not matched then insert *")
+        checkAnswer(s"select id, c1, ts from $tableName order by id")(
+          Seq(1L, "l1x", 10L), Seq(2L, "a2", 10L), Seq(3L, "z", 30L), Seq(4L, "y", 20L))
+        assert(readsTarget.exists(_.nodeName == "MergedFileSliceScan"), readsTarget.map(_.nodeName))
+        // The stored rows of a key are kept from the rows of the sort-merge join as they come, without an exchange,
+        // a sort or a window of their own.
+        val copies = readsTarget.filter(_.nodeName == "LiveCopiesOfKey")
+        assertResult(1, readsTarget.map(_.nodeName))(copies.size)
+        def belowProjections(node: SparkPlanInfo): SparkPlanInfo =
+          if (node.nodeName == "Project") belowProjections(node.children.head) else node
+        assertResult("SortMergeJoin")(belowProjections(copies.head.children.head).nodeName)
+        assert(!readsTarget.exists(_.nodeName.contains("Window")), readsTarget.map(_.nodeName))
+        Seq("Exchange", "Sort").foreach { node =>
+          assertResult(sourceOnly.count(_.nodeName.contains(node)), s"$node nodes: ${readsTarget.map(_.nodeName)}")(
+            readsTarget.count(_.nodeName.contains(node)))
+        }
+      }
+    }
+  }
+
+  test("Test MergeInto that reads the target of a merge-on-read table writes a stored row once for source rows of one key") {
+    // Key 1 is matched by two source rows, and key 2, deleted in a log file, takes the insert clause for two source
+    // rows, at its location: each key is written once.
+    val written = Seq(false, true).map { dataFrameWritePath =>
+      var rowsAndWrites: (Seq[Seq[Any]], Long) = null
+      withTempDir { tmp =>
+        withSQLConf("hoodie.index.type" -> "SIMPLE", DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+          val tableName = generateTableName
+          val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+          spark.sql(s"create table $tableName (id bigint, c1 string, ts bigint) using hudi tblproperties (type = 'mor', primaryKey = 'id') "
+            + s"location '$tablePath'")
+          spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10), (3, 'a3', 10)")
+          spark.sql(s"delete from $tableName where id = 2")
+          val clauseWrites = HoodieDataFrameWriter.mergeClauseWriteCount(tablePath)
+          val merged = spark.sql(s"merge into $tableName t using (${Seq(1, 1, 2, 2).map(id => s"select ${id}L as id, 'x$id' as c1, 20L as ts")
+            .mkString(" union all ")}) s on t.id = s.id when matched and t.c1 = 'a1' then update set * when not matched then insert *")
+          val metrics = merged.queryExecution.executedPlan.collectFirst {
+            case result: CommandResultExec => result.commandPhysicalPlan.metrics.map { case (name, metric) => name -> metric.value }
+          }.get
+          assertResult(clauseWrites + (if (dataFrameWritePath) 1 else 0), "the clauses were not evaluated as expected")(
+            HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
+          rowsAndWrites = (spark.sql(s"select id, c1, ts from $tableName order by id").collect().map(_.toSeq).toSeq,
+            metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+        }
+      }
+      rowsAndWrites
+    }
+    assertResult(Seq.fill(2)((Seq(Seq(1L, "x1", 20L), Seq(2L, "x2", 20L), Seq(3L, "a3", 10L)), 2L)))(written)
+  }
+
+  /** Inserts the source rows whose keys the table does not hold, which reads the target of a merge-on-read table. */
+  private def insertOfNewKeys(tableName: String, sourceName: String): String =
+    s"merge into $tableName t using (select * from $sourceName) s on t.id = s.id when not matched then insert *"
+
+  test("Test MergeInto that reads the target of a merge-on-read table inserts into a partition without files in the plan of the write") {
+    val expected = unchangedExcept(Seq(9L, "x9", "y9", "z9", 20L, "p3"))
+    Seq(false, true).foreach { dataFrameWritePath =>
+      assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan("SIMPLE", partitioned = true,
+        dataFrameWritePath, Seq("(9, 'x9', 'y9', 'z9', 20, 'p3', 'i')"), Seq(insertOfNewKeys), tableType = "mor"))
+    }
+  }
+
+  test("Test MergeInto that reads the target of a merge-on-read table without its record key meta field stays on the RDD write path") {
+    val expected = unchangedExcept(Seq(9L, "x9", "y9", "z9", 20L, "p2"))
+    Seq(false, true).foreach { dataFrameWritePath =>
+      assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan("SIMPLE", partitioned = true,
+        dataFrameWritePath, Seq("(9, 'x9', 'y9', 'z9', 20, 'p2', 'i')"), Seq(insertOfNewKeys),
+        tableProperties = Seq("hoodie.populate.meta.fields" -> "false"), expectedPath = RddWritePath, tableType = "mor"))
+    }
+  }
+
+  test("Test MergeInto that reads the target of a merge-on-read table and updates every column keeps inserts out of the file "
+    + "groups it updates") {
+    // The file group of key 1 takes inserts until it takes an update, so key 5 goes to another file group, which then
+    // takes key 6.
+    val written = Seq(false, true).map { dataFrameWritePath =>
+      var rowsAndFileGroups: (Seq[Seq[Any]], Seq[Long]) = null
+      withTempDir { tmp =>
+        withSQLConf("hoodie.index.type" -> "SIMPLE", "hoodie.compact.inline" -> "false",
+          DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+          val tableName = generateTableName
+          val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+          spark.sql(s"create table $tableName (id bigint, c1 string, ts bigint) using hudi tblproperties (type = 'mor', primaryKey = 'id') "
+            + s"location '$tablePath'")
+          spark.sql(s"insert into $tableName values (1, 'a1', 10)")
+          def merge(ids: Seq[Int]): Unit = {
+            val clauseWrites = HoodieDataFrameWriter.mergeClauseWriteCount(tablePath)
+            spark.sql(s"merge into $tableName t using (${ids.map(id => s"select ${id}L as id, 'x$id' as c1, 20L as ts").mkString(" union all ")}) s "
+              + "on t.id = s.id when matched and t.ts < 15 then update set id = s.id, c1 = concat(t.c1, s.c1), ts = s.ts "
+              + "when not matched then insert *")
+            assertResult(clauseWrites + (if (dataFrameWritePath) 1 else 0), "the clauses were not evaluated as expected")(
+              HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
+          }
+          (2 to 4).foreach(id => merge(Seq(id)))
+          merge(Seq(1, 5))
+          merge(Seq(6))
+          def fileGroups(filter: String): Long = spark.sql(s"select count(distinct split(_hoodie_file_name, '_')[0]) from $tableName "
+            + s"where $filter").collect().head.getLong(0)
+          rowsAndFileGroups = (spark.sql(s"select id, c1, ts from $tableName order by id").collect().map(_.toSeq).toSeq,
+            Seq("id < 5", "id in (5, 6)", "true").map(fileGroups))
+        }
+      }
+      rowsAndFileGroups
+    }
+    assertResult(Seq.fill(2)((Seq(Seq(1L, "a1x1", 20L)) ++ (2 to 6).map(id => Seq(id.toLong, s"x$id", 20L)), Seq(1L, 1L, 2L))))(written)
   }
 
   test("Test MergeInto that can move a key across partitions under a global index stays on the RDD write path") {

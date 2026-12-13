@@ -60,6 +60,8 @@ import scala.collection.mutable.ListBuffer
  * @param deletesCarryOrderingValue whether a row that deletes carries the ordering value its row
  *                                  holds, as the delete of a MERGE INTO clause does on a merge-on-read
  *                                  table ordered by event time.
+ * @param deletesWithoutOrderingValue whether such a row that holds no ordering value deletes with the
+ *                                    default one, as the delete of a stored row without one does.
  * @param partialUpdateSchema the schema of the partial updates of a MERGE INTO, which a located row
  *                            that updates is rewritten to after its ordering value is taken.
  */
@@ -69,6 +71,7 @@ case class AvroRecordSpec(sourceSchema: String,
                           orderingFields: java.util.List[String],
                           attachOrderingValue: Boolean,
                           deletesCarryOrderingValue: Boolean,
+                          deletesWithoutOrderingValue: Boolean,
                           partialUpdateSchema: Option[String],
                           requiresOrderingValue: Boolean,
                           consistentLogicalTimestamp: Boolean)
@@ -300,7 +303,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     (row, key, isDeleteOperation) => {
       val record = if (isDeleteOperation && spec.deletesCarryOrderingValue) {
         val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, toAvro(dataProjection(row)),
-          key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue)
+          key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue && !spec.deletesWithoutOrderingValue)
         new HoodieAvroRecord(key, new EmptyHoodieRecordPayload(), HoodieOperation.DELETE, orderingValue, true)
       } else if (isDeleteOperation) {
         // A row that deletes by operation deletes the way the record path deletes a key, with an empty payload,
