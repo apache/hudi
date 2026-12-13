@@ -19,7 +19,7 @@
 
 package org.apache.spark.sql.hudi.dml.others
 
-import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions}
+import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions, HoodieSparkUtils}
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
@@ -52,6 +52,13 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     "hoodie.merge.small.file.group.candidates.limit" -> "0")
 
   private val columns = "id, c1, c2, c3, ts"
+
+  /**
+   * Cancels a test of a MERGE INTO that reads the target of a merge-on-read table in the plan of the write below Spark
+   * 3.5, where the write reads the merged file slices with the row index of the file source.
+   */
+  private def assumeMergedFileSlices(): Unit =
+    assume(HoodieSparkUtils.gteqSpark3_5, "The merged file slices are read with the row index of the file source of Spark 3.5")
 
   /**
    * Creates a non-partitioned table, inserts keys 1 to 4, then runs the MERGE INTO statements,
@@ -1195,6 +1202,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
 
   for (statuses <- Seq(Seq("keep", "purge"), Seq("purge", "keep"))) {
     test(s"Test MergeInto updates and deletes the copies of a key a merge-on-read base file holds twice (${statuses.mkString(", ")})") {
+      assumeMergedFileSlices()
       Seq(false, true).foreach { dataFrameWritePath =>
         // A statement that reads the target pairs each copy with the stored row at its position.
         assertResult(Seq(Seq(1L, "keep", "b", 10L), Seq(1L, "updated", "b", 10L), Seq(2L, "keep", "b", 10L)))(
@@ -1248,6 +1256,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   for (indexType <- Seq("SIMPLE", "BLOOM"); orderingField <- Seq(true, false)) {
     test(s"Test MergeInto evaluates clauses that read the target of a merge-on-read table on its merged rows in the plan "
       + s"of the write ($indexType index, ordering field: $orderingField)") {
+      assumeMergedFileSlices()
       // Key 2 has no live copy: under event time ordering with an ordering field its row is dropped, and otherwise
       // it is inserted at the location of its deleted copy.
       val keyTwo = if (orderingField) Seq.empty else Seq(Seq(2L, "x2", "y2", "z2", 30L, "p1"))
@@ -1283,6 +1292,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   }
 
   test("Test MergeInto that reads the target of a merge-on-read table adds no exchange to the join of its tagging") {
+    assumeMergedFileSlices()
     withTempDir { tmp =>
       // The stored keys are not broadcast, so the tagging of a statement that reads no stored row is a sort-merge join.
       withSQLConf("hoodie.index.type" -> "SIMPLE", DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
@@ -1317,6 +1327,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   }
 
   test("Test MergeInto that reads the target of a merge-on-read table writes a stored row once for source rows of one key") {
+    assumeMergedFileSlices()
     // Key 1 is matched by two source rows, and key 2, deleted in a log file, takes the insert clause for two source
     // rows, at its location: each key is written once.
     val written = Seq(false, true).map { dataFrameWritePath =>
@@ -1351,6 +1362,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     s"merge into $tableName t using (select * from $sourceName) s on t.id = s.id when not matched then insert *"
 
   test("Test MergeInto that reads the target of a merge-on-read table inserts into a partition without files in the plan of the write") {
+    assumeMergedFileSlices()
     val expected = unchangedExcept(Seq(9L, "x9", "y9", "z9", 20L, "p3"))
     Seq(false, true).foreach { dataFrameWritePath =>
       assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan("SIMPLE", partitioned = true,
@@ -1359,6 +1371,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   }
 
   test("Test MergeInto that reads the target of a merge-on-read table without its record key meta field stays on the RDD write path") {
+    assumeMergedFileSlices()
     val expected = unchangedExcept(Seq(9L, "x9", "y9", "z9", 20L, "p2"))
     Seq(false, true).foreach { dataFrameWritePath =>
       assertResult(expected, s"DataFrame write path: $dataFrameWritePath")(mergeWithClausesInPlan("SIMPLE", partitioned = true,
@@ -1369,6 +1382,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
 
   test("Test MergeInto that reads the target of a merge-on-read table and updates every column keeps inserts out of the file "
     + "groups it updates") {
+    assumeMergedFileSlices()
     // The file group of key 1 takes inserts until it takes an update, so key 5 goes to another file group, which then
     // takes key 6.
     val written = Seq(false, true).map { dataFrameWritePath =>

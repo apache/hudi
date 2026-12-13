@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.hudi.dml.others
 
-import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.{DataSourceWriteOptions, HoodieSparkUtils}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.engine.ReaderContextFactory
@@ -123,6 +123,7 @@ class TestMergedFileSliceScan extends HoodieSparkSqlTestBase {
    * runs the `statements` and returns the scanned rows.
    */
   private def scanAfter(rows: Seq[(Int, String, Int)], statements: Seq[String => String], orderingField: Boolean = false): Seq[Scanned] = {
+    assume(HoodieSparkUtils.gteqSpark3_5, "The merged file slices are scanned with the row index of the file source of Spark 3.5")
     var result: Seq[Scanned] = Seq.empty
     withTempDir { tmp =>
       val tableName = generateTableName
