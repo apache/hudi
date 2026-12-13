@@ -963,13 +963,17 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * evaluated for located updates alone.
    */
   private def moveMatchedRows(rows: Dataset[Row], keyGenProps: TypedProperties, instantTime: String): Dataset[Row] = {
-    val keys = KeyGeneratorExpression.column(rows, keyGenProps, instantTime, autoGenerateRecordKeys = false, avroKeys = false,
-      avroKeysOfRefusedRows = false)
+    val keys = plainKeys(rows, keyGenProps, instantTime)
     val partition = col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)
     val locatedUpdate = col(TAGGED_FILE_ID_COL).isNotNull && col(ROW_OP_COL) === ROW_OP_UPSERT
     val movedTo = when(locatedUpdate, keys.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
     splitMovedRows(rows.withColumn(MOVED_PARTITION_COL, when(!(movedTo <=> partition), movedTo)), lit(true))
   }
+
+  /** The keys the key generator of the table gives rows it reads as rows, none of them generated. */
+  private def plainKeys(rows: DataFrame, keyGenProps: TypedProperties, instantTime: String): Column =
+    KeyGeneratorExpression.column(rows, keyGenProps, instantTime, autoGenerateRecordKeys = false, avroKeys = false,
+      avroKeysOfRefusedRows = false)
 
   /**
    * Splits each row whose key moves from the partition of its location to the one in [[MOVED_PARTITION_COL]], null for
@@ -1158,17 +1162,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * for a global index, and by record key and partition path otherwise.
    */
   private def failOnIncomingDuplicates(rows: Dataset[Row], writeConfig: HoodieWriteConfig): Unit = {
-    val keys = col(HoodieRecord.RECORD_KEY_METADATA_FIELD) +: (if (SparkHoodieIndexFactory.isGlobalIndex(writeConfig)) {
-      Seq.empty
-    } else {
-      Seq(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
-    })
-    rows.groupBy(keys: _*).count()
+    rows.groupBy(indexKeyColumns(SparkHoodieIndexFactory.isGlobalIndex(writeConfig)).map(col): _*).count()
       .filter(col("count") > 1)
       .select(HoodieRecord.RECORD_KEY_METADATA_FIELD)
       .head(1)
       .foreach(row => throw new HoodieDuplicateKeyException(row.getString(0), DataSourceUtils.DUPLICATE_INCOMING_KEY_DETAIL))
   }
+
+  /** The columns the index of a write keys a row by: the record key alone for a global index, and the partition path too otherwise. */
+  private def indexKeyColumns(globalIndex: Boolean): Seq[String] =
+    HoodieRecord.RECORD_KEY_METADATA_FIELD +: (if (globalIndex) Seq.empty else Seq(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
 
   /** Raises a failure of the duplicate key check of an insert as HoodieSparkSqlWriter raises it. */
   private def checkingDuplicates(instantTime: String)(check: => Unit): Unit = {
@@ -1398,11 +1401,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val (rows, combine) = if (!combinesCopies) {
       (withMeta, None)
     } else {
-      val dedupKeys = if (SparkHoodieIndexFactory.isGlobalIndex(writeConfig)) {
-        Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD))
-      } else {
-        Seq(col(HoodieRecord.RECORD_KEY_METADATA_FIELD), col(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
-      }
+      val dedupKeys = indexKeyColumns(SparkHoodieIndexFactory.isGlobalIndex(writeConfig)).map(col)
       // The greatest ordering value wins under event-time ordering. Under commit-time ordering,
       // for deletes, and among equal ordering values, the row that comes later in the input wins.
       val orderingFields = if (writeConfig.getRecordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING && !isDelete) {
@@ -1541,8 +1540,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // A table that does not populate the record key meta field has the key generator derive the keys of its stored rows.
     val storedKeys = if (HoodieSparkKeyGeneratorFactory.createBaseKeyGenerator(writeConfig).isPresent) {
       val props = keyGeneratorProps(writeConfig, table.getMetaClient)
-      Some((stored: DataFrame) => KeyGeneratorExpression.column(stored, props, instantTime, autoGenerateRecordKeys = false,
-        avroKeys = false, avroKeysOfRefusedRows = false))
+      Some((stored: DataFrame) => plainKeys(stored, props, instantTime))
     } else {
       None
     }
@@ -1892,9 +1890,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       val joined = mergedSlices.map { merged =>
         // The sort-merge join brings the rows of a key together, which the stored rows of the key are kept from.
         val rows = prepared.join(existing.hint("merge"), condition, "left_outer")
-        // A global index keys a row by its record key alone.
-        val keys = if (globalIndex) Seq(prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD)) else
-          Seq(prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD), prepared(HoodieRecord.PARTITION_PATH_METADATA_FIELD))
+        val keys = indexKeyColumns(globalIndex).map(prepared(_))
         val copies = LiveCopiesOfKey.of(rows, keys.map(expressionOf(rows, _)), expressionOf(rows, existing(TAGGED_FILE_ID_COL)),
           expressionOf(rows, existing(TAGGED_POSITION_COL)), expressionOf(rows, existing(LIVE_COL)), merged.insertsAtDeletedCopy)
         if (merged.unlocatesKeysWithoutLiveCopy) {
