@@ -435,19 +435,18 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     checkState(!partitionFileSlices.isEmpty(), () -> "Number of file slices for partition " + partitionName + " should be > 0");
     return (shouldLoadInMemory ? HoodieListData.lazy(partitionFileSlices) : getEngineContext().parallelize(partitionFileSlices))
         .flatMap((SerializableFunction<FileSlice, Iterator<R>>) fileSlice ->
-            scanFileSlice(fileSlice, sortedKeyPrefixes, readerFactory.get()).iterator());
+            scanFileSlice(fileSlice, sortedKeyPrefixes, readerFactory.get()));
   }
 
-  /** What the reader makes of the keys of a file slice that start with the prefixes, which ascend in UTF-8 byte order. */
-  private <R> List<R> scanFileSlice(FileSlice fileSlice, Collection<String> sortedKeyPrefixes, MetadataKeyedLookup.KeyReader<R> reader) {
+  /**
+   * What the reader makes of the keys of a file slice that start with the prefixes, which ascend in
+   * UTF-8 byte order, read key by key as the results are consumed.
+   */
+  private <R> ClosableIterator<R> scanFileSlice(FileSlice fileSlice, Collection<String> sortedKeyPrefixes, MetadataKeyedLookup.KeyReader<R> reader) {
     if (sortedKeyPrefixes.isEmpty()) {
-      return Collections.emptyList();
+      return new EmptyIterator<>();
     }
-    try (MetadataKeyedLookup lookup = openIndexLookup(fileSlice)) {
-      return lookup.scanPrefixes(sortedKeyPrefixes, reader);
-    } catch (IOException e) {
-      throw new HoodieIOException("Error reading the entries of " + fileSlice.getFileGroupId() + " for " + sortedKeyPrefixes.size() + " key prefixes", e);
-    }
+    return openIndexLookup(fileSlice).scanPrefixes(sortedKeyPrefixes, reader);
   }
 
   /**
@@ -463,27 +462,31 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     return lookupInFileSlices(keys, partitionName, fileSlices, dataTablePartition, this::lookUpRecordIndexLocations);
   }
 
-  /** The locations of the keys, which ascend in UTF-8 byte order, that a file slice of the record index holds. */
+  /**
+   * The locations of the keys, which ascend in UTF-8 byte order, that a file slice of the record
+   * index holds, looked up key by key as the results are consumed.
+   */
   private ClosableIterator<Pair<String, HoodieRecordGlobalLocation>> lookUpRecordIndexLocations(Collection<String> sortedKeys, FileSlice fileSlice) {
-    List<Pair<String, HoodieRecordGlobalLocation>> locations = new ArrayList<>();
     if (sortedKeys.isEmpty()) {
-      return ClosableIterator.wrap(locations.iterator());
+      return new EmptyIterator<>();
     }
+    MetadataKeyedLookup lookup = openIndexLookup(fileSlice);
+    Iterator<String> keys = sortedKeys.iterator();
     Map<HoodieSchema, RecordIndexValueDecoder> decoders = new IdentityHashMap<>();
-    try (MetadataKeyedLookup lookup = openIndexLookup(fileSlice)) {
-      for (String key : sortedKeys) {
-        if (lookup.seekTo(StringUtils.getUTF8Bytes(key))) {
-          decoders.computeIfAbsent(lookup.getValueSchema(), RecordIndexValueDecoder::new).decode(
-              lookup.getValueBytes(), lookup.getValueOffset(), lookup.getValueLength(),
-              (partition, fileIdEncoding, fileIdHighBits, fileIdLowBits, fileIndex, fileId, instantTime) ->
-                  locations.add(Pair.of(key, HoodieTableMetadataUtil.getLocationFromRecordIndexInfo(partition.toString(), fileIdEncoding,
-                      fileIdHighBits, fileIdLowBits, fileIndex, fileId.toString(), instantTime))));
-        }
+    return lookup.results(locations -> {
+      if (!keys.hasNext()) {
+        return false;
       }
-    } catch (IOException e) {
-      throw new HoodieIOException("Error looking " + sortedKeys.size() + " keys up in " + fileSlice.getFileGroupId(), e);
-    }
-    return ClosableIterator.wrap(locations.iterator());
+      String key = keys.next();
+      if (lookup.seekTo(StringUtils.getUTF8Bytes(key))) {
+        decoders.computeIfAbsent(lookup.getValueSchema(), RecordIndexValueDecoder::new).decode(
+            lookup.getValueBytes(), lookup.getValueOffset(), lookup.getValueLength(),
+            (partition, fileIdEncoding, fileIdHighBits, fileIdLowBits, fileIndex, fileId, instantTime) ->
+                locations.add(Pair.of(key, HoodieTableMetadataUtil.getLocationFromRecordIndexInfo(partition.toString(), fileIdEncoding,
+                    fileIdHighBits, fileIdLowBits, fileIndex, fileId.toString(), instantTime))));
+      }
+      return true;
+    });
   }
 
   /**
@@ -506,7 +509,7 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     checkState(!fileSlices.isEmpty(), "No file slices found for partition: " + partitionName);
     HoodieData<String> keyPrefixes = secondaryKeys.map(SecondaryIndexPrefixRawKey::new).map(SecondaryIndexPrefixRawKey::encode);
     return lookupInFileSlices(keyPrefixes, partitionName, fileSlices, Option.empty(),
-        (sortedKeyPrefixes, fileSlice) -> ClosableIterator.wrap(scanFileSlice(fileSlice, sortedKeyPrefixes, secondaryIndexKeyReader()).iterator()));
+        (sortedKeyPrefixes, fileSlice) -> scanFileSlice(fileSlice, sortedKeyPrefixes, secondaryIndexKeyReader()));
   }
 
   @Override

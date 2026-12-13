@@ -29,7 +29,7 @@ import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.index.HoodieSparkIndexClient
 import org.apache.hudi.io.util.IOUtils
-import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieIndexVersion, HoodieTableMetadataUtil, SecondaryIndexKeyUtils, SecondaryIndexPrefixRawKey}
+import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieIndexVersion, HoodieTableMetadataUtil, MetadataKeyedLookup, SecondaryIndexKeyUtils, SecondaryIndexPrefixRawKey}
 
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
@@ -277,7 +277,9 @@ class TestSecondaryIndexPrefixScan {
           case (true, false) => "base"
           case _ => "logs"
         })
-        scan(metadata, slice, prefixes.map(_.encode()), versionStates)
+        val scanned = scan(metadata, slice, prefixes.map(_.encode()), versionStates)
+        assertEquals(scanned, scanKeyByKey(metadata, slice, prefixes.map(_.encode())), s"keys of the scan key by key after $step")
+        scanned
       }
       assertEquals(actual.size, actual.toSet.size, s"keys scanned twice after $step")
       assertEquals(expected, actual.toSet, s"keys scanned after $step")
@@ -353,5 +355,30 @@ class TestSecondaryIndexPrefixScan {
       lookup.close()
     }
     keys.toSeq
+  }
+
+  /**
+   * The keys of [[scan]], from the results of a scan of the prefixes, which read one key of the
+   * file slice for each result they return.
+   */
+  private def scanKeyByKey(metadata: HoodieBackedTableMetadata, slice: FileSlice, prefixes: Seq[String]): Seq[String] = {
+    var keysRead = 0
+    val reader: MetadataKeyedLookup.KeyReader[(String, Boolean)] = (lookup, results) => {
+      keysRead += 1
+      results.add((new String(lookup.getKeyBytes, lookup.getKeyOffset, lookup.getKeyLength, StandardCharsets.UTF_8), lookup.isDelete(0)))
+    }
+    val sortedPrefixes = prefixes.sortWith((left, right) =>
+      IOUtils.compareTo(left.getBytes(StandardCharsets.UTF_8), right.getBytes(StandardCharsets.UTF_8)) < 0)
+    val results = metadata.openIndexLookup(slice).scanPrefixes(sortedPrefixes.asJava, reader)
+    val keys = mutable.ArrayBuffer[(String, Boolean)]()
+    try {
+      while (results.hasNext) {
+        keys += results.next()
+        assertEquals(keys.size, keysRead, s"keys read for ${keys.size} results")
+      }
+    } finally {
+      results.close()
+    }
+    keys.filterNot(_._2).map(_._1).toSeq
   }
 }

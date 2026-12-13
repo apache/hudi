@@ -27,6 +27,7 @@ import org.apache.hudi.common.model.DeleteRecord;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -46,6 +47,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.core.io.storage.HFileReaderFactory;
 import org.apache.hudi.core.io.storage.HoodieAvroHFileReaderImplBase;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieMetadataException;
 import org.apache.hudi.io.hfile.HFileByteUtils;
 import org.apache.hudi.io.hfile.HFileReader;
@@ -65,8 +67,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.util.ConfigUtils.getIntWithAltKeys;
@@ -101,6 +105,7 @@ public final class MetadataKeyedLookup implements Closeable {
   private final List<Source> sources = new ArrayList<>();
   private final Map<String, HoodieSchema> schemas = new HashMap<>();
   private final TypedProperties props;
+  private final HoodieFileGroupId fileGroupId;
   private KeyValue value;
   private HoodieSchema valueSchema;
   // The prefix of the current scan, and the sources that hold the current key of it, the newest first
@@ -108,8 +113,9 @@ public final class MetadataKeyedLookup implements Closeable {
   private int[] versions;
   private int versionCount;
 
-  private MetadataKeyedLookup(TypedProperties props) {
+  private MetadataKeyedLookup(TypedProperties props, HoodieFileGroupId fileGroupId) {
     this.props = props;
+    this.fileGroupId = fileGroupId;
   }
 
   /**
@@ -124,7 +130,7 @@ public final class MetadataKeyedLookup implements Closeable {
                                   String latestInstantTime,
                                   Option<InstantRange> instantRange,
                                   TypedProperties props) {
-    MetadataKeyedLookup lookup = new MetadataKeyedLookup(props);
+    MetadataKeyedLookup lookup = new MetadataKeyedLookup(props, fileSlice.getFileGroupId());
     HoodieStorage storage = metadataMetaClient.getStorage();
     if (fileSlice.getBaseFile().isPresent()) {
       HoodieBaseFile baseFile = fileSlice.getBaseFile().get();
@@ -224,17 +230,43 @@ public final class MetadataKeyedLookup implements Closeable {
 
   /**
    * Scans the keys that start with each of the prefixes, which ascend in the order of their UTF-8
-   * bytes, and returns what the reader makes of each key with its versions.
+   * bytes, and returns what the reader makes of each key with its versions. A key is read when the
+   * results reach it, and the lookup is closed with the results, as {@link #results} closes it.
    */
-  public <R> List<R> scanPrefixes(Collection<String> sortedPrefixes, KeyReader<R> reader) throws IOException {
-    List<R> results = new ArrayList<>();
-    for (String keyPrefix : sortedPrefixes) {
-      startPrefixScan(getUTF8Bytes(keyPrefix));
-      while (nextKey()) {
-        reader.read(this, results);
+  public <R> ClosableIterator<R> scanPrefixes(Collection<String> sortedPrefixes, KeyReader<R> reader) {
+    Iterator<String> prefixes = sortedPrefixes.iterator();
+    return results(new Step<R>() {
+      private boolean scanning;
+
+      @Override
+      public boolean run(List<R> results) throws IOException {
+        while (!scanning || !nextKey()) {
+          if (!prefixes.hasNext()) {
+            return false;
+          }
+          startPrefixScan(getUTF8Bytes(prefixes.next()));
+          scanning = true;
+        }
+        reader.read(MetadataKeyedLookup.this, results);
+        return true;
       }
-    }
-    return results;
+    });
+  }
+
+  /**
+   * The results of the steps of a lookup, which runs a step only when the results of the steps
+   * before are consumed, and is closed once a step finds there is none left, a step fails, or the
+   * results are closed.
+   */
+  <R> ClosableIterator<R> results(Step<R> step) {
+    return new Results<>(this, fileGroupId, step);
+  }
+
+  /** A step of a lookup, such as a seek of one key or a read of one key of a scan. */
+  @FunctionalInterface
+  interface Step<R> {
+    /** Runs the next step, which adds what it finds, if anything, to the results, and returns false when there is none left. */
+    boolean run(List<R> results) throws IOException;
   }
 
   /** Reads what a caller makes of the key a prefix scan is at, from the versions of the key. */
@@ -336,6 +368,79 @@ public final class MetadataKeyedLookup implements Closeable {
       throw (IOException) failure;
     } else if (failure != null) {
       throw (RuntimeException) failure;
+    }
+  }
+
+  /** The results of a lookup, which the steps of the lookup add to as they are consumed. */
+  static final class Results<R> implements ClosableIterator<R> {
+    private final Closeable lookup;
+    private final Object source;
+    private final Step<R> step;
+    // The results of the last step, and the next of them to return
+    private final List<R> stepResults = new ArrayList<>();
+    private int position;
+    private boolean closed;
+
+    Results(Closeable lookup, Object source, Step<R> step) {
+      this.lookup = lookup;
+      this.source = source;
+      this.step = step;
+    }
+
+    @Override
+    public boolean hasNext() {
+      while (position == stepResults.size()) {
+        if (closed) {
+          return false;
+        }
+        stepResults.clear();
+        position = 0;
+        boolean ran;
+        try {
+          ran = step.run(stepResults);
+        } catch (IOException | RuntimeException e) {
+          closeLookup(e);
+          throw e instanceof IOException ? new HoodieIOException("Error looking keys up in " + source, (IOException) e) : (RuntimeException) e;
+        }
+        if (!ran) {
+          closeLookup(null);
+        }
+      }
+      return true;
+    }
+
+    @Override
+    public R next() {
+      if (!hasNext()) {
+        throw new NoSuchElementException();
+      }
+      return stepResults.get(position++);
+    }
+
+    @Override
+    public void close() {
+      stepResults.clear();
+      position = 0;
+      closeLookup(null);
+    }
+
+    /** Closes the lookup once, adding a failure to close it to the given failure, if any, rather than throwing it. */
+    private void closeLookup(Exception failure) {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      try {
+        lookup.close();
+      } catch (IOException | RuntimeException e) {
+        if (failure != null) {
+          failure.addSuppressed(e);
+        } else if (e instanceof IOException) {
+          throw new HoodieIOException("Error closing the lookup of keys in " + source, (IOException) e);
+        } else {
+          throw (RuntimeException) e;
+        }
+      }
     }
   }
 
