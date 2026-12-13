@@ -134,7 +134,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         "duplicate key checks of the rows a MERGE INTO inserts"),
       (() => writeConfig.shouldFailUpsertOnMultipleMatches && taggedUpsert && index.locatesOnlyMatchingRecords,
         "upserts that fail when more than one row matches a stored record"),
-      (() => mergeOnRead && writeConfig.isSparkSqlMergeIntoReadingTarget && taggedUpsert && !readsMergedFileSlices(spec, writeConfig),
+      (() => mergeOnRead && clausesReadTarget(writeConfig) && taggedUpsert && !tagsAgainstMergedFileSlices(spec, writeConfig),
         "MERGE INTO statements that read the target records of a merge-on-read table"),
       (() => mergeOnRead && writeConfig.shouldWriteUpdatesAsDeletesAndInserts
         && UPDATES_AS_DELETES_AND_INSERTS_OPERATIONS.contains(spec.operation),
@@ -183,10 +183,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
     val storedRow = AttributeSet(clauses.targetOutput)
     val readsSource = clauses.references.toSeq.filterNot(storedRow.contains)
-    val readsTarget = readsMergedFileSlices(spec, writeConfig)
-    lazy val stored = storedColumns(clauses, writeConfig, tableConfig, readsTarget)
+    val tagsAgainstMergedSlices = tagsAgainstMergedFileSlices(spec, writeConfig)
+    lazy val stored = storedColumns(clauses, writeConfig, tableConfig, tagsAgainstMergedSlices)
     // The stored rows of a statement that reads the target come with its tagging, whatever columns it reads.
-    lazy val readsStoredRows = stored.nonEmpty || readsTarget
+    lazy val readsStoredRows = stored.nonEmpty || tagsAgainstMergedSlices
     val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
     val resolver = SQLConf.get.resolver
     lazy val keptInputColumns = spec.inputSchema.fieldNames.filterNot(name =>
@@ -197,7 +197,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // The global simple and bloom indexes of such a write locate a key of a merge-on-read table in the base files of
       // every partition, where a log file can have deleted or updated it, and the merged file slices are read with the
       // row index of the file source.
-      (() => globalIndexMergesLocatedRows(spec, writeConfig) && !readsTarget,
+      (() => globalIndexMergesLocatedRows(spec, writeConfig) && !tagsAgainstMergedSlices,
         "MERGE INTO clauses evaluated in the plan of a write that reads the merged file slices of a merge-on-read table under a global index"),
       // A row that moves to another partition is held against the ordering value of the stored row, which the record
       // level index does not read.
@@ -239,8 +239,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // row alone, for each row the index locates, whatever the log files hold for it. The column an update leaves
       // unassigned is the one such a clause reads, which the payload class leaves out of a partial log block, or sets
       // to null.
-      (() => mergeOnRead && !writeConfig.isSparkSqlMergeIntoReadingTarget
-        && storedColumns(clauses, writeConfig, tableConfig, readsTarget = false).nonEmpty,
+      (() => mergeOnRead && !clausesReadTarget(writeConfig)
+        && storedColumns(clauses, writeConfig, tableConfig, tagsAgainstMergedSlices = false).nonEmpty,
         "MERGE INTO updates that leave columns of a merge-on-read table unassigned"))
   }
 
@@ -251,10 +251,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * where the file source gives the rows of a base file their positions. So does a write whose global index merges
    * every located row with its stored row ([[globalIndexMergesLocatedRows]]).
    */
-  private def readsMergedFileSlices(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig): Boolean =
+  private def tagsAgainstMergedFileSlices(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig): Boolean =
     spec.mergeClauses.isDefined && spec.metaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
-      (writeConfig.isSparkSqlMergeIntoReadingTarget || globalIndexMergesLocatedRows(spec, writeConfig)) &&
+      (clausesReadTarget(writeConfig) || globalIndexMergesLocatedRows(spec, writeConfig)) &&
       MERGED_FILE_SLICE_INDEX_TYPES.contains(writeConfig.getIndexType) && HoodieSparkUtils.gteqSpark3_5
+
+  /** Whether the clauses of a MERGE INTO read the target rows, as the statement says in the write config. */
+  private def clausesReadTarget(writeConfig: HoodieWriteConfig): Boolean = writeConfig.isSparkSqlMergeIntoReadingTarget
 
   /**
    * Whether the global simple or bloom index of a merge-on-read table merges every row of a MERGE INTO it locates with
@@ -345,7 +348,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   private def deleteOrderingOf(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): DeleteOrdering =
     if (spec.mergeClauses.isEmpty || clauseDeleteOrderingFields(writeConfig, tableConfig).isEmpty) {
       DeleteOrdering.NotCarried
-    } else if (readsMergedFileSlices(spec, writeConfig) && writeConfig.isSparkSqlMergeIntoReadingTarget) {
+    } else if (tagsAgainstMergedFileSlices(spec, writeConfig) && clausesReadTarget(writeConfig)) {
       DeleteOrdering.CarriedWhereHeld
     } else {
       DeleteOrdering.Carried
@@ -356,16 +359,16 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * it locates: the ones its clauses read and, for a statement that updates a copy-on-write table,
    * the ordering fields, which decide whether an update applies. An update of a merge-on-read table
    * is appended to its log files and held against the stored row when the file group is read,
-   * unless the statement `readsTarget`: then the ordering fields decide whether an update applies,
+   * unless the write `tagsAgainstMergedSlices`: then the ordering fields decide whether an update applies,
    * and whether a delete carries an ordering value.
    */
   private def storedColumns(clauses: MergeIntoClauses,
                             writeConfig: HoodieWriteConfig,
                             tableConfig: HoodieTableConfig,
-                            readsTarget: Boolean): Seq[Attribute] = {
+                            tagsAgainstMergedSlices: Boolean): Seq[Attribute] = {
     val read = clauses.references
     val ordering = if ((clauses.matched.exists(_.values.isDefined) && tableConfig.getTableType == HoodieTableType.COPY_ON_WRITE)
-      || (clauses.matched.nonEmpty && readsTarget)) {
+      || (clauses.matched.nonEmpty && tagsAgainstMergedSlices)) {
       orderingFieldsOf(writeConfig, tableConfig).toSet
     } else {
       Set.empty[String]
@@ -584,10 +587,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // Stage 3: index tagging (record-level-index point lookup or simple-index join), unless
     // the rows already carry their file group.
     val mergeClauses = spec.mergeClauses.map(clausesOfWrite(_, writeConfig, tableConfig))
-    val readsTarget = readsMergedFileSlices(spec, writeConfig)
-    val stored = mergeClauses.toSeq.flatMap(storedColumns(_, writeConfig, tableConfig, readsTarget))
+    val tagsAgainstMergedSlices = tagsAgainstMergedFileSlices(spec, writeConfig)
+    val stored = mergeClauses.toSeq.flatMap(storedColumns(_, writeConfig, tableConfig, tagsAgainstMergedSlices))
     val (located, locatableFileGroups) = tagRecords(spark, prepared.rows, prepared.partitionPaths, spec, writeConfig, table,
-      engineContext, instantTime, stored.map(attr => StructField(attr.name, attr.dataType)), prepared.combine, readsTarget)
+      engineContext, instantTime, stored.map(attr => StructField(attr.name, attr.dataType)), prepared.combine, tagsAgainstMergedSlices)
 
     // The clauses of a MERGE INTO turn the tagged rows of its source into the rows to write.
     val (tagged, written) = mergeClauses match {
@@ -596,7 +599,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         val dataColumns = clauses.targetOutput.filterNot(attr => droppedColumns.contains(attr.name))
         val clauseRows = applyMergeClauses(located, clauses, dataColumns, stored, orderingFieldsOf(writeConfig, tableConfig),
           updatesOnSameOrdering(writeConfig), clauseDeleteOrderingFields(writeConfig, tableConfig),
-          deleteOrderingOf(spec, writeConfig, tableConfig), readsTarget)
+          deleteOrderingOf(spec, writeConfig, tableConfig), tagsAgainstMergedSlices)
         (requireVectorDimensions(
           if (movesMatchedRows(spec, writeConfig, tableConfig)) {
             moveMatchedRows(clauseRows, keyGeneratorProps(writeConfig, table.getMetaClient), instantTime)
@@ -671,7 +674,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     // partial updates of the write for full records, or the clauses of a MERGE INTO evaluated on the merged stored row
     // for source rows: the file groups the write updates take no inserts, and the rows are routed by file group to
     // find them.
-    val excludesUpdatedFileGroups = mergeOnRead && (writeConfig.shouldWritePartialUpdates || readsMergedFileSlices(spec, writeConfig))
+    val excludesUpdatedFileGroups = mergeOnRead && (writeConfig.shouldWritePartialUpdates || tagsAgainstMergedFileSlices(spec, writeConfig))
     val located = if (readsSourceInLastStage(taggedPlan) && !locatesCopies && !excludesUpdatedFileGroups) {
       None
     } else {
@@ -864,7 +867,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * the stored row is dropped, and the stored row stays, as is one whose `orderingFields` equal
    * them unless `updatesOnSameOrdering`. A row that a clause deletes carries the values the row holds
    * in the columns named like the `deleteOrderingFields`, and no other value, and under the `deleteOrdering`
-   * [[DeleteOrdering.CarriedWhereHeld]] no ordering value when the stored row has none. With `readsTarget`, a
+   * [[DeleteOrdering.CarriedWhereHeld]] no ordering value when the stored row has none. With `tagsAgainstMergedSlices`, a
    * row is matched when the stored row the tagging pairs it with is live.
    */
   private def applyMergeClauses(tagged: Dataset[Row],
@@ -875,7 +878,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                                 updatesOnSameOrdering: Boolean,
                                 deleteOrderingFields: Seq[String],
                                 deleteOrdering: DeleteOrdering,
-                                readsTarget: Boolean): Dataset[Row] = {
+                                tagsAgainstMergedSlices: Boolean): Dataset[Row] = {
     val sourceColumns = clauses.sourceOutput.map(attr => attr.exprId -> attr.name).toMap
     val storedNames = stored.zipWithIndex.map { case (attr, index) => attr.exprId -> (STORED_VALUE_COL_PREFIX + index) }.toMap
     def column(expression: Expression): Column = sparkAdapter.createColumnFromExpression(expression)
@@ -895,7 +898,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         (condition.map(onRows(tagged)).getOrElse(Literal.TrueLiteral), Literal(offset + index))
       })
     }
-    val matched = if (readsTarget) {
+    val matched = if (tagsAgainstMergedSlices) {
       Coalesce(Seq(attribute(tagged, LIVE_COL), Literal.FalseLiteral))
     } else {
       IsNotNull(attribute(tagged, TAGGED_FILE_ID_COL))
@@ -1506,7 +1509,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                          instantTime: String,
                          storedColumns: Seq[StructField] = Seq.empty,
                          combine: Option[CopyOrder] = None,
-                         readsTarget: Boolean = false): (Dataset[Row], Option[Int]) = {
+                         tagsAgainstMergedSlices: Boolean = false): (Dataset[Row], Option[Int]) = {
     val operation = spec.operation
     val indexType = writeConfig.getIndexType
     // Under a bucket index every row carries the bucket of its key, which its file group or the new one is named by.
@@ -1551,7 +1554,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     } else {
       // A record index that is configured but not built yet tags through the base-file join,
       // with the semantics of the index: across the table for a global one.
-      val mergedSlices = if (readsTarget) {
+      val mergedSlices = if (tagsAgainstMergedSlices) {
         val unlocatesKeysWithoutLiveCopy = globalIndexMergesLocatedRows(spec, writeConfig)
         Some(MergedSliceTagging(
           engineContext.getReaderContextFactoryForWrite(table.getMetaClient, HoodieRecordType.SPARK, table.getMetaClient.getTableConfig.getProps)
