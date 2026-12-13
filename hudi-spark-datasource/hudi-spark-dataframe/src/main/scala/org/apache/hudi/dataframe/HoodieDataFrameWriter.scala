@@ -66,7 +66,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.functions.{coalesce, col, count_distinct, lit, monotonically_increasing_id, size, struct, udf, when}
+import org.apache.spark.sql.functions.{array, coalesce, col, count_distinct, explode, lit, monotonically_increasing_id, size, struct, udf, when}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.castIfNeeded
 import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
 import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstRowOfKey, FirstRowOfKeyExec, HoodieDataFrameWriteCommand, HoodieSqlExecution, LiveCopiesOfKey, MapStageStats, MergedFileSlices, MergedFileSliceScan, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
@@ -194,8 +194,18 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     tableClauseChecks(tableConfig) ++ Seq(
       (() => spec.operation != WriteOperationType.UPSERT || spec.keysFromMetaColumns || spec.locationFromMetaColumns,
         "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
-      (() => SparkHoodieIndexFactory.isGlobalIndex(writeConfig),
-        "MERGE INTO clauses evaluated in the plan of a write under a global index"),
+      // The simple and bloom indexes locate a key of a merge-on-read table in the base files of every partition, where a
+      // log file can have deleted or updated it.
+      (() => mergeOnRead && SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && !RECORD_INDEX_TYPES.contains(writeConfig.getIndexType),
+        "MERGE INTO clauses evaluated in the plan of a write to a merge-on-read table under a global simple or bloom index"),
+      // A row that moves to another partition is held against the ordering value of the stored row, which the record
+      // level index does not read.
+      (() => movesMatchedRows(spec, writeConfig, tableConfig) && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType)
+        && orderingFieldsOf(writeConfig, tableConfig).nonEmpty,
+        "MERGE INTO clauses that can move a record across partitions under a record level index ordered by event time"),
+      // The partition a row moves to is the one its columns give it.
+      (() => movesMatchedRows(spec, writeConfig, tableConfig) && droppedPartitionColumns(spec).nonEmpty,
+        "MERGE INTO clauses that can move a record across partitions of a table that drops its partition columns"),
       // The bucket index locates a row in the file group of its bucket whether or not the file group holds its key,
       // which the clauses would take as matched.
       (() => writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET,
@@ -570,10 +580,15 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       case Some(clauses) =>
         increment(mergeClauseWriteCounts, writeConfig.getBasePath)
         val dataColumns = clauses.targetOutput.filterNot(attr => droppedColumns.contains(attr.name))
+        val clauseRows = applyMergeClauses(located, clauses, dataColumns, stored, orderingFieldsOf(writeConfig, tableConfig),
+          updatesOnSameOrdering(writeConfig), clauseDeleteOrderingFields(writeConfig, tableConfig),
+          deleteOrderingOf(spec, writeConfig, tableConfig), readsTarget)
         (requireVectorDimensions(
-          applyMergeClauses(located, clauses, dataColumns, stored, orderingFieldsOf(writeConfig, tableConfig),
-            updatesOnSameOrdering(writeConfig), clauseDeleteOrderingFields(writeConfig, tableConfig),
-            deleteOrderingOf(spec, writeConfig, tableConfig), readsTarget), spec),
+          if (movesMatchedRows(spec, writeConfig, tableConfig)) {
+            moveMatchedRows(clauseRows, keyGeneratorProps(writeConfig, table.getMetaClient), instantTime)
+          } else {
+            clauseRows
+          }, spec),
           prepared.copy(dataSchema = StructType(dataColumns.map(attr => StructField(attr.name, attr.dataType)))))
       case None => (located, prepared)
     }
@@ -924,6 +939,32 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   }
 
   /**
+   * The rows of a MERGE INTO under a global index that moves records across partitions, where an update of a located
+   * row whose columns, as its clauses give them, name another partition than the one it is located in becomes two
+   * rows, as the merged lookup of the index makes of it: a delete at the file group it is located in, and an insert
+   * into the partition the key generator gives its columns. The key generator is evaluated for located updates alone.
+   */
+  private def moveMatchedRows(rows: Dataset[Row], keyGenProps: TypedProperties, instantTime: String): Dataset[Row] = {
+    val keys = KeyGeneratorExpression.column(rows, keyGenProps, instantTime, autoGenerateRecordKeys = false, avroKeys = false,
+      avroKeysOfRefusedRows = false)
+    val partition = col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)
+    val locatedUpdate = col(TAGGED_FILE_ID_COL).isNotNull && col(ROW_OP_COL) === ROW_OP_UPSERT
+    val movedTo = when(locatedUpdate, keys.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
+    // Each moved row comes twice, the second time as the insert.
+    val copies = rows.withColumn(MOVED_PARTITION_COL, when(!(movedTo <=> partition), movedTo))
+      .withColumn(MOVED_INSERT_COL, explode(when(col(MOVED_PARTITION_COL).isNull, array(lit(false))).otherwise(array(lit(false), lit(true)))))
+    val inserted = col(MOVED_INSERT_COL)
+    val unlocated = (name: String, dataType: DataType) => when(!inserted, col(name)).otherwise(lit(null).cast(dataType))
+    copies
+      .withColumn(HoodieRecord.PARTITION_PATH_METADATA_FIELD, when(inserted, col(MOVED_PARTITION_COL)).otherwise(partition))
+      .withColumn(ROW_OP_COL, when(col(MOVED_PARTITION_COL).isNotNull && !inserted, lit(ROW_OP_DELETE)).otherwise(col(ROW_OP_COL)))
+      .withColumn(TAGGED_FILE_ID_COL, unlocated(TAGGED_FILE_ID_COL, StringType))
+      .withColumn(TAGGED_INSTANT_COL, unlocated(TAGGED_INSTANT_COL, StringType))
+      .withColumn(TAGGED_POSITION_COL, unlocated(TAGGED_POSITION_COL, LongType))
+      .drop(MOVED_PARTITION_COL, MOVED_INSERT_COL)
+  }
+
+  /**
    * Fails the write, before anything is written, when it updates a file group that a pending
    * clustering is rewriting. The write tasks refuse such an update as well, but only once they
    * run, after files of other tasks may have been written.
@@ -1156,6 +1197,15 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     (tableConfig.isTablePartitioned && (updatesPartitionPath(writeConfig) || combinesInTask(spec, writeConfig, tableConfig))) ||
       (ordersAgainstStored && (locatesKeysInSeveralFileGroups || deletes))
   }
+
+  /**
+   * Whether the write of a MERGE INTO moves a located row whose columns, as its clauses give them, name another
+   * partition than the one the global index locates it in, which a global index that updates the partition path of a
+   * partitioned table does.
+   */
+  private def movesMatchedRows(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Boolean =
+    spec.mergeClauses.isDefined && SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && tableConfig.isTablePartitioned &&
+      updatesPartitionPath(writeConfig)
 
   /** Whether the global index of the write moves a key whose record comes with another partition. */
   private def updatesPartitionPath(writeConfig: HoodieWriteConfig): Boolean = writeConfig.getIndexType match {
@@ -1526,8 +1576,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         .withColumn(ROW_OP_COL, lit(ROW_OP_UPSERT)), Some(0))
     } else {
       val (joined, locatable) = located
-      // A delete goes to wherever the key is; only an upsert can move a key to a new partition.
-      val updatePartitionPath = globalIndex && operation == WriteOperationType.UPSERT && updatesPartitionPath(writeConfig)
+      // A delete goes to wherever the key is; only an upsert can move a key to a new partition. The partition a row of
+      // a MERGE INTO moves to is the one its clauses give it, and the row stays where it is located until then.
+      val updatePartitionPath = globalIndex && operation == WriteOperationType.UPSERT && updatesPartitionPath(writeConfig) &&
+        spec.mergeClauses.isEmpty
       val storedOrderingFields = if (writeConfig.getRecordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING) {
         table.getMetaClient.getTableConfig.getOrderingFields.asScala.toSeq
       } else {
@@ -2221,6 +2273,8 @@ object HoodieDataFrameWriter {
   private val LOOKUP_KEY_COL = "_hoodie_lookup_key"
   private val ROW_OP_COL = "_hoodie_row_op"
   private val LIVE_COL = "_hoodie_live"
+  private val MOVED_PARTITION_COL = "_hoodie_moved_partition"
+  private val MOVED_INSERT_COL = "_hoodie_moved_insert"
   private val ROW_OP_UPSERT = "U"
   private[dataframe] val ROW_OP_DELETE = "D"
   private val DELETE_MARKER_COL = HoodieRecord.HOODIE_IS_DELETED_FIELD
@@ -2228,7 +2282,7 @@ object HoodieDataFrameWriter {
   /** The columns the write adds to the rows it writes, which an input column of the same name would clash with. */
   private val INTERNAL_COLUMNS = Seq(KEYS_COL, INPUT_ORDER_COL, DELETES_COL, STORED_KEY_COL, STORED_PARTITION_COL,
     TAGGED_FILE_ID_COL, TAGGED_INSTANT_COL, TAGGED_POSITION_COL, LOCATED_PARTITION_COL, EXISTING_KEY_COL, ROUTING_BUCKET_COL,
-    MERGE_CLAUSE_COL, BUCKET_ID_COL, LOOKUP_KEY_COL, ROW_OP_COL, LIVE_COL)
+    MERGE_CLAUSE_COL, BUCKET_ID_COL, LOOKUP_KEY_COL, ROW_OP_COL, LIVE_COL, MOVED_PARTITION_COL, MOVED_INSERT_COL)
   private val INTERNAL_COLUMN_PREFIXES = Seq(STORED_ORDERING_COL_PREFIX, STORED_VALUE_COL_PREFIX)
 
   private def isInternalColumn(name: String): Boolean = {

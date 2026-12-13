@@ -252,11 +252,13 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
                                      expectedPath: WritePath = ClausesInPlan,
                                      tableType: String = "cow",
                                      checkRows: Seq[Seq[Any]] => Unit = _ => (),
-                                     before: Seq[String => String] = Seq.empty): Seq[Seq[Any]] = {
+                                     before: Seq[String => String] = Seq.empty,
+                                     sqlConf: Seq[(String, String)] = Seq.empty,
+                                     selected: String = "id, c1, c2, c3, ts, dt"): Seq[Seq[Any]] = {
     var rows: Seq[Seq[Any]] = Seq.empty
     withTempDir { tmp =>
-      withSQLConf("hoodie.index.type" -> indexType,
-        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+      withSQLConf(Seq("hoodie.index.type" -> indexType,
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) ++ sqlConf: _*) {
         val tableName = generateTableName
         val sourceName = s"${tableName}_source"
         val tablePath = s"${tmp.getCanonicalPath}/$tableName"
@@ -284,7 +286,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           spark.sql(statement)
           (statement, before, counts)
         }
-        rows = spark.sql(s"select id, c1, c2, c3, ts, dt from $tableName order by id").collect().map(_.toSeq).toSeq
+        rows = spark.sql(s"select $selected from $tableName order by id").collect().map(_.toSeq).toSeq
         checkRows(rows)
         val path = if (dataFrameWritePath) expectedPath else RddWritePath
         written.foreach { case (statement, Seq(writes, clauseWrites, payloadWrites, avroRecordTasks), after) =>
@@ -1417,32 +1419,93 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     assertResult(Seq.fill(2)((Seq(Seq(1L, "a1x1", 20L)) ++ (2 to 6).map(id => Seq(id.toLong, s"x$id", 20L)), Seq(1L, 1L, 2L))))(written)
   }
 
-  test("Test MergeInto that can move a key across partitions under a global index stays on the RDD write path") {
-    withTempDir { tmp =>
-      withSQLConf("hoodie.index.type" -> "GLOBAL_SIMPLE", "hoodie.simple.index.update.partition.path" -> "true") {
-        val tableName = generateTableName
-        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
-        spark.sql(
-          s"""
-             |create table $tableName (id bigint, c1 string, ts bigint, dt string) using hudi
-             | partitioned by (dt)
-             | tblproperties (type = 'cow', primaryKey = 'id', preCombineField = 'ts')
-             | location '$tablePath'
-       """.stripMargin)
-        spark.sql(s"insert into $tableName values (1, 'a1', 10, 'p1'), (2, 'a2', 10, 'p1')")
-        val pathWrites = HoodieDataFrameWriter.writeCount(tablePath)
-        spark.sql(
-          s"""
-             |merge into $tableName t
-             |using (select 1L as id, 'x1' as c1, 20L as ts, 'p2' as dt) s
-             |on t.id = s.id
-             |when matched then update set *
-       """.stripMargin)
-        assertResult(pathWrites)(HoodieDataFrameWriter.writeCount(tablePath))
-        checkAnswer(s"select id, c1, ts, dt from $tableName order by id")(
-          Seq(1L, "x1", 20L, "p2"),
-          Seq(2L, "a2", 10L, "p1"))
+  private val globalIndexSourceRows: Seq[String] = Seq(
+    "(1, 'x1', 'y1', 'z1', 20, 'p2', 'set')",
+    "(2, 'x2', 'y2', 'z2', 5, 'p2', 'set')",
+    "(3, 'x3', 'y3', 'z3', 20, 'p2', 'delete')",
+    "(4, 'x4', 'y4', 'z4', 20, 'p1', 'other')",
+    "(5, 'x5', 'y5', 'z5', 10, 'p2', 'set')",
+    "(7, 'x7', 'y7', 'z7', 20, 'p1', 'set')",
+    "(8, 'x8', 'y8', 'z8', 20, 'p1', 'delete')")
+
+  /**
+   * Clauses that read no stored field: key 1 moves to p2 with a higher ordering value, key 2 with a lower one, key 3 is
+   * deleted by a source row of another partition, key 4 takes no clause from a source row of another partition, key 5
+   * stays in p2 with an equal ordering value, and key 7 is inserted.
+   */
+  private def globalIndexClauses(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName) s
+       |on t.id = s.id
+       |when matched and s.op = 'delete' then delete
+       |when matched and s.op = 'set' then update set *
+       |when not matched and s.op != 'delete' then insert *
+     """.stripMargin
+
+  /** Moves the untouched keys 4 and 6 to the other partition by their stored partition, and updates `ts` of key 1. */
+  private def globalIndexClausesReadingStoredRow(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select id, c1, ts + 100 as ts, dt from $sourceName where id in (1, 4) union all select 6, 'x6', 120, 'p2') s
+       |on t.id = s.id
+       |when matched and t.c2 like 'b%' then
+       |  update set c1 = concat(t.c1, '/', s.c1), ts = s.ts, dt = case when t.dt = 'p1' then 'p2' else 'p1' end
+       |when matched then update set ts = s.ts
+     """.stripMargin
+
+  // (table type, index type, whether the index updates the partition path, ordering field)
+  Seq(
+    ("cow", "GLOBAL_SIMPLE", true, true), ("cow", "GLOBAL_SIMPLE", true, false),
+    ("cow", "GLOBAL_SIMPLE", false, true), ("cow", "GLOBAL_SIMPLE", false, false),
+    ("cow", "GLOBAL_BLOOM", true, true), ("cow", "GLOBAL_BLOOM", false, false),
+    ("cow", "GLOBAL_RECORD_LEVEL_INDEX", true, false), ("cow", "GLOBAL_RECORD_LEVEL_INDEX", false, false),
+    ("mor", "GLOBAL_RECORD_LEVEL_INDEX", true, false), ("mor", "GLOBAL_RECORD_LEVEL_INDEX", false, false)
+  ).foreach { case (tableType, indexType, updatePartitionPath, orderingField) =>
+    test(s"Test MergeInto under a global index evaluates its clauses in the plan of the write ($tableType, $indexType, "
+      + s"update partition path $updatePartitionPath, ordering field $orderingField)") {
+      val recordLevelIndex = indexType == "GLOBAL_RECORD_LEVEL_INDEX"
+      val updatePartitionPathKey = indexType match {
+        case "GLOBAL_SIMPLE" => "hoodie.simple.index.update.partition.path"
+        case "GLOBAL_BLOOM" => "hoodie.bloom.index.update.partition.path"
+        case _ => "hoodie.record.index.update.partition.path"
       }
+      val sqlConf = (updatePartitionPathKey -> updatePartitionPath.toString) +:
+        (if (recordLevelIndex) globalRecordLevelIndex.tail else Seq("hoodie.merge.small.file.group.candidates.limit" -> "0"))
+      // The record level index holds no stored row, and an update may move a record by its stored partition only where
+      // the index updates the partition path.
+      val merges = Seq[(String, String) => String](globalIndexClauses) ++
+        (if (!recordLevelIndex && updatePartitionPath) Seq[(String, String) => String](globalIndexClausesReadingStoredRow) else Seq.empty)
+      // Key 1 is updated before, in a log file of a merge-on-read table.
+      val before = Seq[String => String](table => s"update $table set c1 = 'u1', ts = 15 where id = 1")
+      def write(dataFrameWritePath: Boolean): Seq[Seq[Any]] = mergeWithClausesInPlan(indexType, partitioned = true, dataFrameWritePath,
+        globalIndexSourceRows, merges, orderingField, tableType = tableType, before = before, sqlConf = sqlConf,
+        selected = "id, c1, c2, c3, ts, dt, _hoodie_partition_path")
+      val recordPath = write(dataFrameWritePath = false)
+      // Key 1 moves, or stays, with the update of the source.
+      assert(recordPath.exists(row => row.take(2) == Seq(1L, "x1") && row.last == (if (updatePartitionPath) "dt=p2" else "dt=p1")), recordPath)
+      assert(!recordPath.exists(_.head == 3L) && !recordPath.exists(_.head == 8L), recordPath)
+      assertResult(recordPath, "the DataFrame write path")(write(dataFrameWritePath = true))
+    }
+  }
+
+  // (table type, index type, ordering field, table properties, reason)
+  Seq(
+    ("mor", "GLOBAL_RECORD_LEVEL_INDEX", true, Seq.empty[(String, String)],
+      "MERGE INTO clauses that can move a record across partitions under a record level index ordered by event time"),
+    ("cow", "GLOBAL_SIMPLE", false, Seq("hoodie.datasource.write.drop.partition.columns" -> "true"),
+      "MERGE INTO clauses that can move a record across partitions of a table that drops its partition columns")
+  ).foreach { case (tableType, indexType, orderingField, tableProperties, reason) =>
+    test(s"Test MergeInto under a global index that moves records keeps its clauses from the plan of the write ($tableType, "
+      + s"$indexType, ordering field $orderingField)") {
+      val sqlConf = Seq("hoodie.simple.index.update.partition.path" -> "true", "hoodie.record.index.update.partition.path" -> "true",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key -> "false") ++
+        (if (indexType == "GLOBAL_RECORD_LEVEL_INDEX") globalRecordLevelIndex.tail else Seq.empty)
+      val failure = intercept[HoodieNotSupportedException](mergeWithClausesInPlan(indexType, partitioned = true,
+        dataFrameWritePath = true, globalIndexSourceRows.take(1), Seq[(String, String) => String]((tableName, sourceName) =>
+          s"merge into $tableName t using (select * from $sourceName) s on t.id = s.id when matched then update set *"), orderingField,
+        tableProperties, tableType = tableType, sqlConf = sqlConf))
+      assert(failure.getMessage.contains(reason), failure.getMessage)
     }
   }
 }
