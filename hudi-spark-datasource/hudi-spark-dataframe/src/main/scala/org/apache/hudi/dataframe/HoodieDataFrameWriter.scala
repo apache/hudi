@@ -197,8 +197,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // The global simple and bloom indexes of such a write locate a key of a merge-on-read table in the base files of
       // every partition, where a log file can have deleted or updated it, and the merged file slices are read with the
       // row index of the file source.
-      (() => globalIndexMergesLocatedRows(spec, writeConfig) && !tagsAgainstMergedSlices,
-        "MERGE INTO clauses evaluated in the plan of a write that reads the merged file slices of a merge-on-read table under a global index"),
+      (() => globalIndexMergesLocatedRows(spec, writeConfig) && !HoodieSparkUtils.gteqSpark3_5,
+        "MERGE INTO clauses evaluated in the plan of a write under a global simple or bloom index of a merge-on-read table below Spark 3.5"),
       // A row that moves to another partition is held against the ordering value of the stored row, which the record
       // level index does not read.
       (() => movesMatchedRows(spec, writeConfig, tableConfig) && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType)

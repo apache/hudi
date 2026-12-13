@@ -1471,6 +1471,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     test(s"Test MergeInto under a global index evaluates its clauses in the plan of the write ($tableType, $indexType, "
       + s"update partition path $updatePartitionPath, ordering field $orderingField)") {
       val recordLevelIndex = indexType == "GLOBAL_RECORD_LEVEL_INDEX"
+      if (tableType == "mor" && !recordLevelIndex) {
+        assumeMergedFileSlices()
+      }
       val updatePartitionPathKey = indexType match {
         case "GLOBAL_SIMPLE" => "hoodie.simple.index.update.partition.path"
         case "GLOBAL_BLOOM" => "hoodie.bloom.index.update.partition.path"
@@ -1516,6 +1519,9 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
   ).foreach { case (tableType, indexType, orderingField, tableProperties, reason) =>
     test(s"Test MergeInto under a global index that moves records keeps its clauses from the plan of the write ($tableType, "
       + s"$indexType, ordering field $orderingField)") {
+      if (tableType == "mor" && indexType == "GLOBAL_SIMPLE") {
+        assumeMergedFileSlices()
+      }
       val sqlConf = Seq("hoodie.simple.index.update.partition.path" -> "true", "hoodie.record.index.update.partition.path" -> "true",
         DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key -> "false") ++
         (if (indexType == "GLOBAL_RECORD_LEVEL_INDEX") globalRecordLevelIndex.tail else Seq.empty)
