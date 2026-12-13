@@ -321,7 +321,8 @@ public class HoodieIndexUtils {
    *                         the base file
    * @return {@link HoodieRecord}s that have the current location being set.
    */
-  private static <R> HoodieData<HoodieRecord<R>> getExistingRecords(
+  @VisibleForTesting
+  public static <R> HoodieData<HoodieRecord<R>> getExistingRecords(
       HoodieData<Pair<Pair<String, String>, Option<Set<String>>>> locationsAndKeys, HoodieWriteConfig config, HoodieTable hoodieTable,
       ReaderContextFactory<R> readerContextFactory, HoodieSchema dataSchema, boolean withReplacedValues) {
     HoodieTableMetaClient metaClient = hoodieTable.getMetaClient();

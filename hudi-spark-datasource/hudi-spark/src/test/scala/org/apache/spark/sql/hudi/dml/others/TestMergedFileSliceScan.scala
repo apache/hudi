@@ -19,19 +19,18 @@ package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.{DataSourceWriteOptions, HoodieSparkUtils}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
-import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.engine.ReaderContextFactory
 import org.apache.hudi.common.function.SerializableFunction
 import org.apache.hudi.common.model.{FileSlice, HoodieRecord, HoodieRecordLocation}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
-import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils}
+import org.apache.hudi.common.schema.HoodieSchemaUtils
 import org.apache.hudi.common.table.TableSchemaResolver
 import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.index.HoodieIndexUtils
-import org.apache.hudi.table.{HoodieSparkTable, HoodieTable}
+import org.apache.hudi.table.HoodieSparkTable
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
 import org.apache.spark.api.java.JavaSparkContext
@@ -95,15 +94,11 @@ class TestMergedFileSliceScan extends HoodieSparkSqlTestBase {
     // The live rows are the records the index reads, at the same positions and with the same values.
     val keysOfSlices = slices.map(slice => HoodiePair.of(HoodiePair.of(slice.getPartitionPath, slice.getFileId),
       HOption.of(new java.util.HashSet[String](baseRows.filter(_._1 == slice.getFileId).map(_._3).asJava): java.util.Set[String])))
-    val existingRecords = classOf[HoodieIndexUtils].getDeclaredMethod("getExistingRecords", classOf[HoodieData[_]],
-      classOf[HoodieWriteConfig], classOf[HoodieTable[_, _, _, _]], classOf[ReaderContextFactory[_]], classOf[HoodieSchema],
-      java.lang.Boolean.TYPE)
-    existingRecords.setAccessible(true)
     val struct = HoodieInternalRowUtils.getCachedSchema(dataSchema)
     val (c1, ts) = (struct.fieldIndex("c1"), struct.fieldIndex("ts"))
     // The reader reuses the row of a record, so each record is read out before the next one.
-    val existing = existingRecords.invoke(null, HoodieJavaRDD.of(keysOfSlices.asJava, engineContext, 1), writeConfig, table, factory,
-      dataSchema, java.lang.Boolean.FALSE).asInstanceOf[HoodieData[HoodieRecord[InternalRow]]].map[Scanned](
+    val existing = HoodieIndexUtils.getExistingRecords[InternalRow](HoodieJavaRDD.of(keysOfSlices.asJava, engineContext, 1), writeConfig,
+      table, factory, dataSchema, false).map[Scanned](
       new SerializableFunction[HoodieRecord[InternalRow], Scanned] {
         override def apply(record: HoodieRecord[InternalRow]): Scanned = {
           val data = record.getData
