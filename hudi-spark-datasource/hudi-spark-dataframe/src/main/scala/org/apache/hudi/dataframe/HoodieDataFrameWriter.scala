@@ -955,8 +955,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   /**
    * The rows of a MERGE INTO under a global index that moves records across partitions, where an update of a located
    * row whose columns, as its clauses give them, name another partition than the one it is located in becomes two
-   * rows, as the merged lookup of the index makes of it: a delete at the file group it is located in, and an insert
-   * into the partition the key generator gives its columns. The key generator is evaluated for located updates alone.
+   * rows, as the merged lookup of the index makes of it: a delete at the file group it is located in, which carries no
+   * ordering value, and an insert into the partition the key generator gives its columns. The key generator is
+   * evaluated for located updates alone.
    */
   private def moveMatchedRows(rows: Dataset[Row], keyGenProps: TypedProperties, instantTime: String): Dataset[Row] = {
     val keys = KeyGeneratorExpression.column(rows, keyGenProps, instantTime, autoGenerateRecordKeys = false, avroKeys = false,
@@ -971,7 +972,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val unlocated = (name: String, dataType: DataType) => when(!inserted, col(name)).otherwise(lit(null).cast(dataType))
     copies
       .withColumn(HoodieRecord.PARTITION_PATH_METADATA_FIELD, when(inserted, col(MOVED_PARTITION_COL)).otherwise(partition))
-      .withColumn(ROW_OP_COL, when(col(MOVED_PARTITION_COL).isNotNull && !inserted, lit(ROW_OP_DELETE)).otherwise(col(ROW_OP_COL)))
+      .withColumn(ROW_OP_COL, when(col(MOVED_PARTITION_COL).isNotNull && !inserted, lit(ROW_OP_MOVE_DELETE)).otherwise(col(ROW_OP_COL)))
       .withColumn(TAGGED_FILE_ID_COL, unlocated(TAGGED_FILE_ID_COL, StringType))
       .withColumn(TAGGED_INSTANT_COL, unlocated(TAGGED_INSTANT_COL, StringType))
       .withColumn(TAGGED_POSITION_COL, unlocated(TAGGED_POSITION_COL, LongType))
@@ -2300,6 +2301,7 @@ object HoodieDataFrameWriter {
   private val MOVED_INSERT_COL = "_hoodie_moved_insert"
   private val ROW_OP_UPSERT = "U"
   private[dataframe] val ROW_OP_DELETE = "D"
+  private[dataframe] val ROW_OP_MOVE_DELETE = "M"
   private val DELETE_MARKER_COL = HoodieRecord.HOODIE_IS_DELETED_FIELD
 
   /** The columns the write adds to the rows it writes, which an input column of the same name would clash with. */

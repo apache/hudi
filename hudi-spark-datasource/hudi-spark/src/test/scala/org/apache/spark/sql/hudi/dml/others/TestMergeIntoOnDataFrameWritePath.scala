@@ -1427,12 +1427,14 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     "(5, 'x5', 'y5', 'z5', 10, 'p2', 'set')",
     "(6, 'x6', 'y6', 'z6', 20, 'p1', 'set')",
     "(7, 'x7', 'y7', 'z7', 20, 'p1', 'set')",
-    "(8, 'x8', 'y8', 'z8', 20, 'p1', 'delete')")
+    "(8, 'x8', 'y8', 'z8', 20, 'p1', 'delete')",
+    "(9, 'x9', 'y9', 'z9', 20, 'p2', 'set')")
 
   /**
    * Clauses that read no stored field: key 1 moves to p2 with a higher ordering value, key 2 with a lower one, key 3 is
    * deleted by a source row of another partition, key 4 takes no clause from a source row of another partition, key 5
-   * stays in p2 with an equal ordering value, and keys 6, deleted before, and 7 are inserted.
+   * stays in p2 with an equal ordering value, keys 6, deleted before, and 7 are inserted, and key 9, stored without an
+   * ordering value in a merge-on-read table that moves records, moves to p2.
    */
   private def globalIndexClauses(tableName: String, sourceName: String): String =
     s"""
@@ -1481,12 +1483,15 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       // the index updates the partition path.
       val merges = Seq[(String, String) => String](globalIndexClauses) ++
         (if (!recordLevelIndex && updatePartitionPath) Seq[(String, String) => String](globalIndexClausesReadingStoredRow) else Seq.empty)
-      // Key 1 is updated and key 6 deleted before, in log files of a merge-on-read table, on the RDD write path for both runs.
+      // Key 1 is updated and key 6 deleted before, in log files of a merge-on-read table, and key 9 is inserted into one
+      // that moves records without an ordering value, on the RDD write path for both runs.
       def before(dataFrameWritePath: Boolean): Seq[String => String] = Seq[String => String](
         _ => s"set ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key}=false",
         table => s"update $table set c1 = 'u1', ts = 15 where id = 1",
-        table => s"delete from $table where id = 6",
-        _ => s"set ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key}=$dataFrameWritePath")
+        table => s"delete from $table where id = 6") ++
+        (if (tableType == "mor" && updatePartitionPath) Seq[String => String](table => s"insert into $table values (9, 'a9', 'b9', 'c9', cast(null as bigint), 'p1')")
+        else Seq.empty) :+
+        ((_: String) => s"set ${DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key}=$dataFrameWritePath")
       def write(dataFrameWritePath: Boolean): Seq[Seq[Any]] = withSQLConf(sqlConf: _*) {
         mergeWithClausesInPlan(indexType, partitioned = true, dataFrameWritePath, globalIndexSourceRows, merges, orderingField,
           tableType = tableType, before = before(dataFrameWritePath), selected = "id, c1, c2, c3, ts, dt, _hoodie_partition_path")
@@ -1495,6 +1500,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       // Key 1 moves, or stays, with the update of the source.
       assert(recordPath.exists(row => row.take(2) == Seq(1L, "x1") && row.last == (if (updatePartitionPath) "dt=p2" else "dt=p1")), recordPath)
       assert(!recordPath.exists(_.head == 3L) && !recordPath.exists(_.head == 8L) && recordPath.count(_.head == 6L) == 1, recordPath)
+      assert(recordPath.filter(_.head == 9L).map(_.last) == Seq("dt=p2"), recordPath)
       assertResult(recordPath, "the DataFrame write path")(write(dataFrameWritePath = true))
     }
   }

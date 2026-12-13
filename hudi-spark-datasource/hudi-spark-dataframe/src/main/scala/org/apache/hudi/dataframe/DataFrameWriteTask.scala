@@ -26,7 +26,7 @@ import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaCache}
 import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.table.read.{BufferedRecordMergerFactory, DeleteContext}
-import org.apache.hudi.common.util.{HoodieRecordUtils, Option => HOption, StringUtils}
+import org.apache.hudi.common.util.{HoodieRecordUtils, Option => HOption, OrderingValues, StringUtils}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieUpsertException}
 import org.apache.hudi.execution.SparkLazyInsertIterable
@@ -284,6 +284,12 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
         .exists(_.getIndexName.startsWith(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX_PREFIX))
   }
 
+  /**
+   * Whether a routed row deletes the copy of its key a MERGE INTO moves to another partition, which is written with no
+   * ordering value, as the record path writes it.
+   */
+  private def isMoveDelete(row: InternalRow): Boolean = row.getUTF8String(rowOpOrdinal) == DataFrameWriteTask.ROW_OP_MOVE_DELETE
+
   /** Builds engine-native records of `recordSchema`, the writer schema or the partial update schema. */
   private def sparkRecordFactory(recordSchema: StructType): RecordFactory = {
     val dataProjection = DataFrameWriteTask.conformingProjection(
@@ -296,7 +302,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
         // The delete is also the operation of the record, which a copy of the record keeps: a merge handle that
         // copies its incoming records would write the record as an update otherwise.
         new HoodieSparkRecord(key, dataRow, recordSchema, false, HoodieOperation.DELETE,
-          null.asInstanceOf[Comparable[_]], true)
+          (if (isMoveDelete(row)) OrderingValues.getDefault else null).asInstanceOf[Comparable[_]], true)
       } else {
         new HoodieSparkRecord(key, dataRow, recordSchema, false)
       }
@@ -317,7 +323,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
     val targetAvroSchema = targetSchema.toAvroSchema
     val partialAvroSchema = spec.partialUpdateSchema.filter(_ => partial).map(HoodieSchema.parse(_).toAvroSchema)
     (row, key, isDeleteOperation) => {
-      val record = if (isDeleteOperation && spec.deleteOrdering != DeleteOrdering.NotCarried) {
+      val record = if (isDeleteOperation && spec.deleteOrdering != DeleteOrdering.NotCarried && !isMoveDelete(row)) {
         val orderingValue = HoodieCreateRecordUtils.getOrderingValue(spec.orderingFields, toAvro(dataProjection(row)),
           key.getRecordKey, spec.consistentLogicalTimestamp, spec.requiresOrderingValue && spec.deleteOrdering == DeleteOrdering.Carried)
         new HoodieAvroRecord(key, new EmptyHoodieRecordPayload(), HoodieOperation.DELETE, orderingValue, true)
@@ -420,7 +426,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
         val key = new HoodieKey(
           row.getString(HoodieRecord.RECORD_KEY_META_FIELD_ORD),
           row.getString(HoodieRecord.PARTITION_PATH_META_FIELD_ORD))
-        val isDelete = row.getUTF8String(rowOpOrdinal) == DataFrameWriteTask.ROW_OP_DELETE
+        val isDelete = row.getUTF8String(rowOpOrdinal) == DataFrameWriteTask.ROW_OP_DELETE || isMoveDelete(row)
         val record: HoodieRecord[_] = if (operation == WriteOperationType.DELETE) {
           // A delete carries no row, only the key of the record to remove.
           new HoodieEmptyRecord(key, recordType)
@@ -508,6 +514,7 @@ class DataFrameWriteTask(writeConfig: HoodieWriteConfig,
 object DataFrameWriteTask {
 
   private val ROW_OP_DELETE = UTF8String.fromString(HoodieDataFrameWriter.ROW_OP_DELETE)
+  private val ROW_OP_MOVE_DELETE = UTF8String.fromString(HoodieDataFrameWriter.ROW_OP_MOVE_DELETE)
 
   /**
    * The file id prefix of the file groups an insert run opens. Spark may run a write task more
