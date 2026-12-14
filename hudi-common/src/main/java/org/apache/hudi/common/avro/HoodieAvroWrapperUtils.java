@@ -52,8 +52,10 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.util.DateTimeUtils.instantToMicros;
 import static org.apache.hudi.common.util.DateTimeUtils.microsToInstant;
@@ -99,6 +101,21 @@ public class HoodieAvroWrapperUtils {
   private static final Lazy<DateWrapper.Builder> DATE_WRAPPER_BUILDER_STUB = Lazy.lazily(DateWrapper::newBuilder);
   private static final Lazy<LocalDateWrapper.Builder> LOCAL_DATE_WRAPPER_BUILDER_STUB = Lazy.lazily(LocalDateWrapper::newBuilder);
   private static final Lazy<ArrayWrapper.Builder> ARRAY_WRAPPER_BUILDER_STUB = Lazy.lazily(ArrayWrapper::newBuilder);
+
+  // The wrappers wrapValueIntoAvro gives back for the value unwrapAvroValueWrapper takes out of a generic record of them
+  private static final Set<String> WRAPPERS_KEPT_BY_REWRAP = Stream.of(BooleanWrapper.class, IntWrapper.class, LongWrapper.class,
+          FloatWrapper.class, DoubleWrapper.class, BytesWrapper.class, StringWrapper.class, DateWrapper.class, DecimalWrapper.class,
+          TimestampMicrosWrapper.class, LocalDateWrapper.class)
+      .map(Class::getSimpleName).collect(Collectors.toSet());
+
+  /**
+   * Whether {@link #wrapValueIntoAvro} wraps the value {@link #unwrapAvroValueWrapper} takes out of a
+   * generic record of the named wrapper into a wrapper of the same name and value: not for a time,
+   * whose value it takes out as a long, nor for an array.
+   */
+  public static boolean isKeptByRewrap(String wrapperName) {
+    return WRAPPERS_KEPT_BY_REWRAP.contains(wrapperName);
+  }
 
   /**
    * Wraps a value into Avro type wrapper.

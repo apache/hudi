@@ -19,11 +19,9 @@
 
 package org.apache.hudi
 
-import org.apache.hudi.avro.model.HoodieMetadataRecord
-import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils => SchemaProjection}
+import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.exception.HoodieMetadataException
-import org.apache.hudi.metadata.HoodieMetadataPayload._
-import org.apache.hudi.metadata.stats.ValueType
+import org.apache.hudi.metadata.ColumnStatsEntryLayout
 
 import org.apache.avro.{LogicalTypes, Schema}
 import org.apache.avro.Schema.Type._
@@ -35,7 +33,6 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 import java.math.BigInteger
-import java.util.Collections
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
@@ -43,13 +40,12 @@ import scala.collection.mutable.ArrayBuffer
 /**
  * Decodes the stored bytes of a column stats or partition stats entry into an [[InternalRow]] of the
  * layout [[HoodieMetadataColumnStats]] converts to, without building a record per entry. An entry is
- * read by resolving the schema it was written with against the column stats field of the metadata
- * record schema, the way a record reader given both schemas resolves them.
+ * read through the layout of [[ColumnStatsEntryLayout]].
  *
  * The record reader of the index takes the minimum and the maximum of an entry apart and wraps them
  * again by their value type. That gives the stored wrapper back for the entries writers store, which
- * this decoder returns as stored. For an entry it would not give back, [[decode]] returns null, and the
- * entry has to be read through the record reader.
+ * this decoder returns as stored. For an entry it would not give back ([[ColumnStatsEntryLayout.readsAsStored]]),
+ * [[decode]] returns null, and the entry has to be read through the record reader.
  *
  * A decoder serves one writer schema and is not thread-safe.
  */
@@ -57,7 +53,7 @@ private[hudi] class ColumnStatsEntryDecoder(writerSchema: HoodieSchema) {
 
   import ColumnStatsEntryDecoder._
 
-  private val resolver: ResolvingDecoder = DecoderFactory.get().resolvingDecoder(writerSchema.toAvroSchema, ReaderSchema, null)
+  private val resolver: ResolvingDecoder = DecoderFactory.get().resolvingDecoder(writerSchema.toAvroSchema, ColumnStatsEntryLayout.READER_SCHEMA, null)
   private var bytesDecoder: BinaryDecoder = _
 
   /**
@@ -69,7 +65,7 @@ private[hudi] class ColumnStatsEntryDecoder(writerSchema: HoodieSchema) {
     resolver.configure(bytesDecoder)
     // The column stats entry is the only field read of the metadata record
     resolver.readFieldOrder()
-    if (EntryOrNullSchema.getTypes.get(resolver.readIndex()).getType == NULL) {
+    if (ColumnStatsEntryLayout.ENTRY_OR_NULL_SCHEMA.getTypes.get(resolver.readIndex()).getType == NULL) {
       throw new HoodieMetadataException("The metadata record is not a column stats entry")
     }
     val row = EntryReader.read(resolver).asInstanceOf[InternalRow]
@@ -80,33 +76,18 @@ private[hudi] class ColumnStatsEntryDecoder(writerSchema: HoodieSchema) {
 
 private[hudi] object ColumnStatsEntryDecoder {
 
-  /** The layout the rows of column stats entries take. */
+  /**
+   * The layout the rows of column stats entries take: that of [[ColumnStatsEntryLayout.ENTRY_SCHEMA]], whose
+   * fields are at the positions of the layout, and whose struct of a minimum or a maximum has a field per wrapper.
+   */
   val RowType: StructType = ColumnStatsIndexSupport.columnStatsRecordStructType
 
-  // The metadata record with only its column stats entry
-  private val ReaderSchema: Schema = SchemaProjection.projectSchema(
-    HoodieSchema.fromAvroSchema(HoodieMetadataRecord.getClassSchema), Collections.singletonList(SCHEMA_FIELD_ID_COLUMN_STATS))
-    .toAvroSchema
-  private val EntryOrNullSchema: Schema = ReaderSchema.getField(SCHEMA_FIELD_ID_COLUMN_STATS).schema()
-  private val EntrySchema: Schema = EntryOrNullSchema.getTypes.asScala.find(_.getType != NULL).get
+  private val WrapperCount = ColumnStatsEntryLayout.wrapperCount()
+  // The type of the value of each wrapper in the struct of a minimum or a maximum
+  private val WrapperValueTypes: Array[DataType] = RowType(ColumnStatsEntryLayout.MIN_VALUE).dataType.asInstanceOf[StructType].fields
+    .map(_.dataType.asInstanceOf[StructType](0).dataType)
 
-  private val FileName = RowType.fieldIndex(COLUMN_STATS_FIELD_FILE_NAME)
-  private val ColumnName = RowType.fieldIndex(COLUMN_STATS_FIELD_COLUMN_NAME)
-  private val MinValue = RowType.fieldIndex(COLUMN_STATS_FIELD_MIN_VALUE)
-  private val MaxValue = RowType.fieldIndex(COLUMN_STATS_FIELD_MAX_VALUE)
-  private val ValueTypeField = RowType.fieldIndex(COLUMN_STATS_FIELD_VALUE_TYPE)
-  private val TypeOrdinal = RowType(ValueTypeField).dataType.asInstanceOf[StructType].fieldIndex(COLUMN_STATS_FIELD_VALUE_TYPE_ORDINAL)
-  private val AdditionalInfo = RowType(ValueTypeField).dataType.asInstanceOf[StructType].fieldIndex(COLUMN_STATS_FIELD_VALUE_TYPE_ADDITIONAL_INFO)
-
-  // The names of the wrappers of a minimum or a maximum, by the field of the row that holds each
-  private val WrapperNames: Array[String] =
-    EntrySchema.getField(COLUMN_STATS_FIELD_MIN_VALUE).schema().getTypes.asScala.filter(_.getType != NULL).map(_.getName).toArray
-  // The wrappers the record reader gives back for an entry without a value type: those it unwraps
-  // into a value of its own Java class
-  private val WrappersKeptWithoutValueType = Set("BooleanWrapper", "IntWrapper", "LongWrapper", "FloatWrapper", "DoubleWrapper",
-    "BytesWrapper", "StringWrapper", "DateWrapper", "DecimalWrapper", "TimestampMicrosWrapper", "LocalDateWrapper")
-
-  private val EntryReader: ValueReader = compile(EntrySchema, RowType)
+  private val EntryReader: ValueReader = compile(ColumnStatsEntryLayout.ENTRY_SCHEMA, RowType)
 
   /** Reads one value of a schema from a resolving decoder, as the Catalyst value of a data type. */
   private trait ValueReader {
@@ -210,32 +191,23 @@ private[hudi] object ColumnStatsEntryDecoder {
   private def unsupported(schema: Schema, dataType: DataType): HoodieMetadataException =
     new HoodieMetadataException(s"Cannot decode values of $schema into $dataType")
 
-  /**
-   * Whether the record reader reads the entry of the row as it is stored: with a file name and a
-   * column name, a value type it knows, and a minimum and a maximum it wraps again into the same
-   * wrapper with the same value.
-   */
+  /** Whether the record reader reads the entry of the row as it is stored (see [[ColumnStatsEntryLayout.readsAsStored]]). */
   private def readsAsStored(row: InternalRow): Boolean = {
-    lazy val min = wrapperField(row, MinValue)
-    lazy val max = wrapperField(row, MaxValue)
-    if (row.isNullAt(FileName) || row.isNullAt(ColumnName)) {
-      false
-    } else if (row.isNullAt(ValueTypeField)) {
-      Seq(min, max).forall(field => field < 0 || WrappersKeptWithoutValueType.contains(WrapperNames(field)))
-    } else {
-      val valueTypeInfo = row.getStruct(ValueTypeField, 2)
-      val ordinal = valueTypeInfo.getInt(TypeOrdinal)
-      // The record reader fails on a value type it does not know, and on the one of entries without a value type
-      ordinal > ValueType.V1.ordinal() && ordinal < ValueType.values().length && {
-        val valueType = ValueType.fromOrdinal(ordinal)
-        val additionalInfo = if (valueTypeInfo.isNullAt(AdditionalInfo)) null else valueTypeInfo.getUTF8String(AdditionalInfo).toString
-        val wrapper = valueType.getPrimitiveWrapperClass.getSimpleName
-        (if (valueType == ValueType.DECIMAL) isCanonicalDecimalInfo(additionalInfo) else additionalInfo == null) &&
-          Seq((min, MinValue), (max, MaxValue)).forall { case (field, ordinalOfValue) =>
-            field < 0 || (WrapperNames(field) == wrapper && isCanonical(valueType, row.getStruct(ordinalOfValue, WrapperNames.length), field))
-          }
-      }
-    }
+    val min = wrapperField(row, ColumnStatsEntryLayout.MIN_VALUE)
+    val max = wrapperField(row, ColumnStatsEntryLayout.MAX_VALUE)
+    val valueTypeSet = !row.isNullAt(ColumnStatsEntryLayout.VALUE_TYPE)
+    val valueType = if (valueTypeSet) row.getStruct(ColumnStatsEntryLayout.VALUE_TYPE, 2) else null
+    ColumnStatsEntryLayout.readsAsStored(
+      !row.isNullAt(ColumnStatsEntryLayout.FILE_NAME) && !row.isNullAt(ColumnStatsEntryLayout.COLUMN_NAME),
+      valueTypeSet,
+      if (valueTypeSet) valueType.getInt(ColumnStatsEntryLayout.VALUE_TYPE_ORDINAL) else -1,
+      if (valueTypeSet && !valueType.isNullAt(ColumnStatsEntryLayout.VALUE_TYPE_ADDITIONAL_INFO)) {
+        valueType.getUTF8String(ColumnStatsEntryLayout.VALUE_TYPE_ADDITIONAL_INFO).toString
+      } else {
+        null
+      },
+      min, wrapperValue(row, ColumnStatsEntryLayout.MIN_VALUE, min),
+      max, wrapperValue(row, ColumnStatsEntryLayout.MAX_VALUE, max))
   }
 
   /** The field of the wrapper struct that is set, or -1 for no value. */
@@ -243,28 +215,20 @@ private[hudi] object ColumnStatsEntryDecoder {
     if (row.isNullAt(ordinal)) {
       -1
     } else {
-      val wrapper = row.getStruct(ordinal, WrapperNames.length)
-      WrapperNames.indices.find(!wrapper.isNullAt(_)).getOrElse(-1)
+      val wrapper = row.getStruct(ordinal, WrapperCount)
+      (0 until WrapperCount).find(!wrapper.isNullAt(_)).getOrElse(-1)
     }
   }
 
-  private def isCanonicalDecimalInfo(additionalInfo: String): Boolean = additionalInfo != null && {
-    val parts = additionalInfo.split(",")
-    parts.length == 2 && parts.forall(part => part.nonEmpty && part.forall(Character.isDigit)) &&
-      s"${parts(0).toInt},${parts(1).toInt}" == additionalInfo
-  }
-
-  /**
-   * Whether the value a wrapper holds is the one the value type gives back for it: the unscaled
-   * bytes of a decimal in their shortest form, and a UUID in its canonical form.
-   */
-  private def isCanonical(valueType: ValueType, wrapper: InternalRow, field: Int): Boolean = valueType match {
-    case ValueType.DECIMAL =>
-      val bytes = wrapper.getStruct(field, 1).getBinary(0)
-      bytes.length > 0 && java.util.Arrays.equals(new BigInteger(bytes).toByteArray, bytes)
-    case ValueType.UUID =>
-      val value = wrapper.getStruct(field, 1).getUTF8String(0).toString
-      scala.util.Try(java.util.UUID.fromString(value).toString).toOption.contains(value)
-    case _ => true
+  /** The value of the wrapper set in the struct of a minimum or a maximum, if it holds bytes or a string. */
+  private def wrapperValue(row: InternalRow, ordinal: Int, field: Int): AnyRef = if (field < 0) {
+    null
+  } else {
+    val value = row.getStruct(ordinal, WrapperCount).getStruct(field, 1)
+    WrapperValueTypes(field) match {
+      case BinaryType => value.getBinary(0)
+      case StringType => value.getUTF8String(0)
+      case _ => null
+    }
   }
 }

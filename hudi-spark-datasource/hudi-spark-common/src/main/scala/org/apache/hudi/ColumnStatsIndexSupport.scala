@@ -38,15 +38,15 @@ import org.apache.hudi.common.util.ValidationUtils.checkState
 import org.apache.hudi.common.util.collection
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
 import org.apache.hudi.data.HoodieJavaRDD
-import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup, MetadataPartitionType}
+import org.apache.hudi.metadata.{ColumnStatsEntryLayout, ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup, MetadataPartitionType}
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.getValidIndexedColumns
 import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata, ValueType}
 import org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata
 import org.apache.hudi.util.JFunction
 
-import org.apache.avro.{LogicalTypes, Schema}
 import org.apache.avro.Conversions.DecimalConversion
+import org.apache.avro.LogicalTypes
 import org.apache.avro.generic.GenericData
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -611,21 +611,19 @@ object ColumnStatsIndexSupport {
       override def get(): MetadataKeyedLookup.KeyReader[InternalRow] = new ColumnStatsRowReader
     }
 
-  // The fields of the rows of the Column Stats Index records
-  private val StatsFileName = columnStatsRecordStructType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME)
-  private val StatsColumnName = columnStatsRecordStructType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_COLUMN_NAME)
-  private val StatsMinValue = columnStatsRecordStructType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_MIN_VALUE)
-  private val StatsMaxValue = columnStatsRecordStructType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_MAX_VALUE)
-  private val StatsValueCount = columnStatsRecordStructType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_VALUE_COUNT)
-  private val StatsNullCount = columnStatsRecordStructType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_NULL_COUNT)
-  private val StatsValueType = columnStatsRecordStructType.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_VALUE_TYPE)
+  // The fields of the rows of the Column Stats Index records, at the positions of the layout of the entries
+  private val StatsFileName = ColumnStatsEntryLayout.FILE_NAME
+  private val StatsColumnName = ColumnStatsEntryLayout.COLUMN_NAME
+  private val StatsMinValue = ColumnStatsEntryLayout.MIN_VALUE
+  private val StatsMaxValue = ColumnStatsEntryLayout.MAX_VALUE
+  private val StatsValueCount = ColumnStatsEntryLayout.VALUE_COUNT
+  private val StatsNullCount = ColumnStatsEntryLayout.NULL_COUNT
+  private val StatsValueType = ColumnStatsEntryLayout.VALUE_TYPE
   private val ValueTypeStruct = columnStatsRecordStructType(StatsValueType).dataType.asInstanceOf[StructType]
-  private val ValueTypeOrdinal = ValueTypeStruct.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_VALUE_TYPE_ORDINAL)
-  private val ValueTypeAdditionalInfo = ValueTypeStruct.fieldIndex(HoodieMetadataPayload.COLUMN_STATS_FIELD_VALUE_TYPE_ADDITIONAL_INFO)
+  private val ValueTypeOrdinal = ColumnStatsEntryLayout.VALUE_TYPE_ORDINAL
+  private val ValueTypeAdditionalInfo = ColumnStatsEntryLayout.VALUE_TYPE_ADDITIONAL_INFO
   // The names of the wrappers of a minimum or a maximum, by the field of the struct of the row that holds each
-  private val WrapperNames: Array[String] =
-    HoodieMetadataColumnStats.SCHEMA$.getField(HoodieMetadataPayload.COLUMN_STATS_FIELD_MIN_VALUE).schema().getTypes.asScala
-      .filter(_.getType != Schema.Type.NULL).map(_.getName).toArray
+  private val WrapperNames: Array[String] = (0 until ColumnStatsEntryLayout.wrapperCount()).map(ColumnStatsEntryLayout.wrapperName).toArray
 
   /** The statistics of a column of a file, with the minimum and the maximum unwrapped into values of the column. */
   private case class ColumnStatValues(columnName: String, valueCount: java.lang.Long, minValue: Any, maxValue: Any, nullCount: java.lang.Long)
