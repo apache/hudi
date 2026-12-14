@@ -97,10 +97,10 @@ public class ITTestTrinoSchemaEvolution extends ITTestBaseTestcontainers {
 
   @Test
   public void testTrinoPredicateOnEvolvedColumn() throws Exception {
-    // Regression assertion: the predicate is evaluated against the FLOAT
-    // statistics of the dt='2024-01-01' base file and the DOUBLE statistics of
-    // the dt='2024-01-02' one. id=2 (2.5f) comes from the unrewritten v1 file;
-    // a failed split or a wrongly pruned row group drops it.
+    // Regression assertion: the dt='2024-01-01' base file still stores metric
+    // as FLOAT, so its statistics cannot be used for the DOUBLE predicate and
+    // the file must be read unpruned. It must still return its matching row:
+    // id=2 (2.5f) comes from that unrewritten v1 file.
     trino.execute("SELECT id FROM schema_evolution_trino WHERE metric > 1.5 ORDER BY id")
         .expectToSucceed()
         .assertStdOutContainsLine("2")
@@ -114,11 +114,14 @@ public class ITTestTrinoSchemaEvolution extends ITTestBaseTestcontainers {
   @Test
   public void testTrinoPredicateOnUnevolvedColumn() throws Exception {
     // Positive control: a predicate on a column whose type never changed still
-    // filters, so pushdown is alive on this table.
+    // filters correctly across both base files.
     trino.execute("SELECT id FROM schema_evolution_trino WHERE id > 4 ORDER BY id")
         .expectToSucceed()
         .assertStdOutContainsLine("5")
         .assertStdOutContainsLine("6")
+        .assertStdOutContainsLine("1", 0)
+        .assertStdOutContainsLine("2", 0)
+        .assertStdOutContainsLine("3", 0)
         .assertStdOutContainsLine("4", 0);
   }
 }
