@@ -22,6 +22,7 @@ import io.trino.plugin.hudi.testing.TpchHudiTablesInitializer;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.sql.TestView;
 import io.trino.tpch.TpchTable;
 import org.junit.jupiter.api.Test;
 
@@ -165,21 +166,42 @@ final class TestHudiSharedMetastore
     @Test
     void testHudiSelectFromHiveView()
     {
-        String tableName = "hudi_from_hive_table_" + randomNameSuffix();
-        String viewName = "hudi_from_trino_hive_view_" + randomNameSuffix();
-        assertUpdate("CREATE TABLE hive.default." + tableName + " AS SELECT 1 a", 1);
-        assertUpdate("CREATE VIEW hive.default." + viewName + " AS TABLE hive.default." + tableName);
-
-        assertQueryFails("SELECT * FROM hudi.default." + viewName, "Not a Hudi table: .*");
-
-        assertUpdate("DROP VIEW hive.default." + viewName);
-        assertUpdate("DROP TABLE hive.default." + tableName);
+        try (TestView view = new TestView(getQueryRunner()::execute, "hive.default.hive_view", "SELECT * FROM hive.default.region")) {
+            String viewName = view.getName().substring("hive.default.".length());
+            assertQuery("SELECT * FROM hudi.default." + viewName, "SELECT * FROM region");
+            assertViewMetadata("hudi", viewName, "regionkey", "name", "comment");
+        }
     }
 
     @Test
     void testHiveSelectFromHudiView()
     {
-        assertQueryFails("CREATE VIEW hudi.default.a_new_view AS SELECT 1 a", "This connector does not support creating views");
-        // TODO test reading via Hive once Hudi supports CREATE VIEW
+        try (TestView view = new TestView(getQueryRunner()::execute, "hudi.default.hudi_view", "SELECT nationkey, name, regionkey, comment FROM hudi.default.nation")) {
+            String viewName = view.getName().substring("hudi.default.".length());
+            assertQuery("SELECT * FROM hive.default." + viewName, "SELECT * FROM nation");
+            assertViewMetadata("hive", viewName, "nationkey", "name", "regionkey", "comment");
+        }
+    }
+
+    @Test
+    void testSharedLiteralViews()
+    {
+        for (String catalog : List.of("hudi", "hive")) {
+            String prefix = catalog + ".default.";
+            try (TestView view = new TestView(getQueryRunner()::execute, prefix + "literal_view", "SELECT 1 a")) {
+                String viewName = view.getName().substring(prefix.length());
+                for (String reader : List.of("hudi", "hive")) {
+                    assertQuery("SELECT * FROM " + reader + ".default." + viewName, "VALUES 1");
+                    assertViewMetadata(reader, viewName, "a");
+                }
+            }
+        }
+    }
+
+    private void assertViewMetadata(String catalog, String viewName, String... columns)
+    {
+        assertQuery("SELECT table_type FROM " + catalog + ".information_schema.tables WHERE table_schema = 'default' AND table_name = '" + viewName + "'", "VALUES 'VIEW'");
+        assertThat(computeActual("SELECT column_name FROM " + catalog + ".information_schema.columns WHERE table_schema = 'default' AND table_name = '" + viewName + "'").getOnlyColumnAsSet())
+                .containsExactlyInAnyOrder((Object[]) columns);
     }
 }
