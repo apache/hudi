@@ -36,11 +36,13 @@ import org.apache.hudi.exception.HoodieNotSupportedException
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.testutils.DataSourceTestUtils
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.getMetaClientAndFileSystemView
 import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructField}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 
+import java.io.File
 import java.util.{List, Optional}
 
 import scala.collection.JavaConverters._
@@ -131,6 +133,10 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
 
   test("Test partial update incremental query merges a compaction scheduled in the window and run after it") {
     testPartialUpdateIncrementalCompactionAfterWindow("avro")
+  }
+
+  test("Test partial update incremental query through the full table scan fallback") {
+    testPartialUpdateIncrementalFullTableScanFallback("avro")
   }
 
   test("Test incremental query on a COW table is unaffected by the MOR incremental change") {
@@ -322,14 +328,22 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
 
         val metaClient = HoodieTableMetaClient.builder()
           .setConf(HoodieTestUtils.getDefaultStorageConf).setBasePath(basePath).build()
-        val relation = MergeOnReadIncrementalRelationV2(spark.sqlContext, Map(
+        val relationOptions = Map(
           "path" -> basePath,
           DataSourceReadOptions.QUERY_TYPE.key -> DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL,
-          DataSourceReadOptions.START_COMMIT.key -> secondCompletionTime), metaClient, None)
-        val slices = relation.listFileSplits(Seq.empty, Seq.empty).values.flatten.toSeq
+          DataSourceReadOptions.START_COMMIT.key -> secondCompletionTime)
+        val slices = MergeOnReadIncrementalRelationV2(spark.sqlContext, relationOptions ++ mergeFullFileSliceEnabled,
+          metaClient, None).listFileSplits(Seq.empty, Seq.empty).values.flatten.toSeq
         assertEquals(Seq(fileIdOf(1)), slices.map(_.getFileId))
         assertTrue(slices.head.getBaseFile.isPresent)
         assertEquals(1, slices.head.getLogFiles.count())
+
+        // With the config at its default, the slice holds only the files written in the window.
+        val windowOnlySlices = MergeOnReadIncrementalRelationV2(spark.sqlContext, relationOptions, metaClient, None)
+          .listFileSplits(Seq.empty, Seq.empty).values.flatten.toSeq
+        assertEquals(Seq(fileIdOf(1)), windowOnlySlices.map(_.getFileId))
+        assertFalse(windowOnlySlices.head.getBaseFile.isPresent)
+        assertEquals(1, windowOnlySlices.head.getLogFiles.count())
 
         checkAnswer(readIncremental(basePath, secondCompletionTime, "id", "name", "price", "_ts", "description"))(
           Seq(1, "a1", 12.0, 1001, "a1: desc1")
@@ -396,6 +410,18 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
         checkAnswer(readIncremental(basePath, firstCompletionTime, "id", "name", "price", "_ts"))(
           Seq(1, "a1", 99.0, 2000)
         )
+
+        // The config also applies when set in the session.
+        withSQLConf(DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.key -> "true") {
+          checkAnswer(readIncrementalWithOptions(basePath, firstCompletionTime, Map.empty, "id", "name", "price", "_ts"))(
+            Seq(1, "a1", 99.0, 2000)
+          )
+        }
+
+        // With the config at its default, only the files written in the window are merged, so the
+        // result differs from the copy-on-write one.
+        assertFalse(readIncrementalWithOptions(basePath, firstCompletionTime, Map.empty, "id", "name", "price", "_ts")
+          .toSeq == Seq(Row(1, "a1", 99.0, 2000)))
       }
     }
   }
@@ -629,10 +655,15 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
 
         // Incremental over the last commit merges the log file with the compacted base: price 11
         // (from the compacted base), description d1v2 (from the log), name retained.
-        checkAnswer(readIncrementalWithOptions(basePath, afterCompaction, readOptions,
+        checkAnswer(readIncrementalWithOptions(basePath, afterCompaction, mergeFullFileSliceEnabled ++ readOptions,
           "id", "name", "price", "_ts", "description"))(
           Seq(1, "a1", 11.0, 1002, "d1v2")
         )
+
+        // With the config at its default, the log file is read without the compacted base, so the full row
+        // is not returned.
+        assertFalse(readIncrementalWithOptions(basePath, afterCompaction, readOptions,
+          "id", "name", "price", "_ts", "description").toSeq == Seq(Row(1, "a1", 11.0, 1002, "d1v2")))
       }
     }
   }
@@ -735,6 +766,57 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
   }
 
   /**
+   * A log file the window references is removed after compaction, so the query falls back to a full table scan. A
+   * partial update in the window to a record whose base row predates the window still returns the full row.
+   */
+  def testPartialUpdateIncrementalFullTableScanFallback(logDataBlockFormat: String): Unit = {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val basePath = tmp.getCanonicalPath + "/" + tableName
+      withSQLConf(
+        HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key() -> "0",
+        DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key() -> "true",
+        HoodieStorageConfig.LOGFILE_DATA_BLOCK_FORMAT.key() -> logDataBlockFormat,
+        HoodieReaderConfig.FILE_GROUP_READER_ENABLED.key() -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT.key() -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key() -> "2") {
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, price double, _ts int, description string)
+             |using hudi
+             |tblproperties(type ='mor', primaryKey = 'id', recordMergeMode = '${RecordMergeMode.COMMIT_TIME_ORDERING.name()}')
+             |location '$basePath'
+        """.stripMargin)
+        val storage = HoodieTestUtils.getStorage(new StoragePath(basePath))
+
+        // The partial update is compacted inline; its log file is then removed, as a clean would.
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000, 'd1'), (2, 'a2', 20, 1200, 'd2')")
+        val firstCompletionTime = DataSourceTestUtils.latestCommitCompletionTime(storage, basePath)
+        spark.sql(s"merge into $tableName t0 using (select 1 as id, 11.0 as price, 1001 as ts) s0 " +
+          "on t0.id = s0.id when matched then update set price = s0.price, _ts = s0.ts")
+        val windowLogFiles = new File(basePath).listFiles().filter(f => FSUtils.isLogFile(f.getName))
+        assertEquals(1, windowLogFiles.length)
+        windowLogFiles.foreach(f => assertTrue(f.delete()))
+        spark.sql(s"merge into $tableName t0 using (select 2 as id, 'd2v2' as descr, 1201 as ts) s0 " +
+          "on t0.id = s0.id when matched then update set description = s0.descr, _ts = s0.ts")
+
+        val fallback = Map(DataSourceReadOptions.INCREMENTAL_FALLBACK_TO_FULL_TABLE_SCAN.key -> "true")
+        checkAnswer(readIncrementalWithOptions(basePath, firstCompletionTime, mergeFullFileSliceEnabled ++ fallback,
+          "id", "name", "price", "_ts", "description"))(
+          Seq(1, "a1", 11.0, 1001, "d1"),
+          Seq(2, "a2", 20.0, 1201, "d2v2")
+        )
+
+        // With the config at its default, the commit-time filter is pushed into the file reads and drops id 2's
+        // base row before the merge, so its full row is not returned.
+        val defaultRows = readIncrementalWithOptions(basePath, firstCompletionTime, fallback,
+          "id", "name", "price", "_ts", "description")
+        assertFalse(defaultRows.contains(Row(2, "a2", 20.0, 1201, "d2v2")))
+      }
+    }
+  }
+
+  /**
    * Confirms the MOR incremental change does not regress COW incremental queries (COW file groups
    * have no log files, so they keep the original read path).
    */
@@ -769,20 +851,15 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
     }
   }
 
+  private val mergeFullFileSliceEnabled = Map(DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.key -> "true")
+
   private def readIncrementalBounded(basePath: String, startCompletionTime: String, endCompletionTime: String,
-                                     cols: String*): Array[org.apache.spark.sql.Row] = {
-    spark.read.format("org.apache.hudi")
-      .option(DataSourceReadOptions.QUERY_TYPE.key, DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL)
-      .option(DataSourceReadOptions.START_COMMIT.key, startCompletionTime)
-      .option(DataSourceReadOptions.END_COMMIT.key, endCompletionTime)
-      .load(basePath)
-      .select(cols.head, cols.tail: _*)
-      .orderBy("id")
-      .collect()
-  }
+                                     cols: String*): Array[org.apache.spark.sql.Row] =
+    readIncrementalWithOptions(basePath, startCompletionTime,
+      mergeFullFileSliceEnabled + (DataSourceReadOptions.END_COMMIT.key -> endCompletionTime), cols: _*)
 
   private def readIncremental(basePath: String, startCompletionTime: String, cols: String*): Array[org.apache.spark.sql.Row] =
-    readIncrementalWithOptions(basePath, startCompletionTime, Map.empty, cols: _*)
+    readIncrementalWithOptions(basePath, startCompletionTime, mergeFullFileSliceEnabled, cols: _*)
 
   private def readIncrementalWithOptions(basePath: String, startCompletionTime: String, options: Map[String, String],
                                          cols: String*): Array[org.apache.spark.sql.Row] = {

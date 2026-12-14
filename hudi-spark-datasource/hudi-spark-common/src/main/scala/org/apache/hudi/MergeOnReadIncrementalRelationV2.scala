@@ -91,7 +91,7 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       mergeType = mergeType,
       fileSplits = fileSplits,
       includedInstantTimeSet = Option(includedCommits.map(_.requestedTime).toSet),
-      instantRangeOpt = if (fullTableScan) getInstantRange else windowEndInstantRange,
+      instantRangeOpt = if (!fullTableScan && mergeFullFileSlice) windowEndInstantRange else getInstantRange,
       optionalFilters = optionalFilters,
       metaClient = metaClient,
       options = optParams)
@@ -164,6 +164,11 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
 
   override def shouldIncludeLogFiles(): Boolean = fullTableScan
 
+  /** Whether touched file groups are merged with their full file slices, per INCREMENTAL_READ_MERGE_FULL_FILE_SLICE. */
+  private lazy val mergeFullFileSlice: Boolean = HoodieSparkConfUtils.getConfigValue(optParams,
+    sqlContext.sparkSession.sessionState.conf, DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.key,
+    DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.defaultValue.toString).toBoolean
+
   /**
    * Collects the incremental file slices for the given modified partitions.
    *
@@ -175,10 +180,10 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
    *    version already in the base/earlier-log, so the existing version wins.
    *  - Partial updates: a window log block holds only the changed columns, so the unchanged columns
    *    must be filled in from the base file.
-   * Such slices are replaced by the full slice of the same file group from a listing of their
-   * partitions (metadata-table-aware), so partitions whose touched file groups all have a base file in
-   * the window are not listed. The listing uses the table's commits and compaction timeline rather than
-   * the query timeline, which drops compaction instants under
+   * When [[mergeFullFileSlice]] is enabled, such slices are replaced by the full slice of the same file
+   * group from a listing of their partitions (metadata-table-aware), so partitions whose touched file
+   * groups all have a base file in the window are not listed. The listing uses the table's commits and
+   * compaction timeline rather than the query timeline, which drops compaction instants under
    * `hoodie.datasource.read.incr.skip_compact` and would hide a compacted base file. It is bounded to
    * `latestCommit` so files written by later commits are not visible, and log files of instants that
    * completed after the window end are dropped (see [[withoutLogsCompletedAfterWindow]]); the commit-time
@@ -195,7 +200,7 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
     val affectedSlices = latestMergedFileSlices(new HoodieTableFileSystemView(metaClient, timeline, affectedFilesInCommits),
       partitionPaths, latestCommit, _ => true)
     val slicesWithoutBaseFile = affectedSlices.filter(slice => !slice.getBaseFile.isPresent)
-    if (metaClient.getTableType == HoodieTableType.COPY_ON_WRITE || slicesWithoutBaseFile.isEmpty) {
+    if (!mergeFullFileSlice || metaClient.getTableType == HoodieTableType.COPY_ON_WRITE || slicesWithoutBaseFile.isEmpty) {
       affectedSlices
     } else {
       val fileIdsWithoutBaseFile = slicesWithoutBaseFile.map(_.getFileId).toSet

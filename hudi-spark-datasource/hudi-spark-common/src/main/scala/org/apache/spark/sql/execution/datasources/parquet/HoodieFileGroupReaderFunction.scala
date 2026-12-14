@@ -86,7 +86,7 @@ private[parquet] class HoodieFileGroupReadState(val tableState: TableState,
                                                  val projectionInputSchema: StructType,
                                                  val baseFileReadSchemas: BaseFileReadSchemas,
                                                  val evaluateRequiredFiltersPerRow: Boolean,
-                                                 val isIncremental: Boolean) extends Serializable {
+                                                 val mergeFullFileSliceForIncremental: Boolean) extends Serializable {
 
   /**
    * Parquet form of the table schema for base file reads. The conversion reads Hadoop's default resources, so it is
@@ -210,14 +210,14 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
                                 state: HoodieFileGroupReadState,
                                 conf: StorageConfiguration[Configuration]): Iterator[InternalRow] = {
     val tableConfig = state.tableState.getTableConfig
-    // For an incremental read of a MOR file group that needs merging, the commit-time filter in
-    // requiredFilters must not be pushed into the file reads: it would drop the base-file row of a
-    // record whose latest version is outside the window before the merge, which breaks partial
-    // updates (unchanged columns come from the base file) and event-time ordering. The full file
+    // For an incremental read with the full-file-slice merge enabled, on a file group that needs merging,
+    // the commit-time filter in requiredFilters must not be pushed into the file reads: it would drop the
+    // base-file row of a record whose latest version is outside the window before the merge, which breaks
+    // partial updates (unchanged columns come from the base file) and event-time ordering. The full file
     // group is merged with inputs bounded to the window end, and the merged rows are then filtered
     // by commit time.
     val windowCommitTimes =
-      if (state.isIncremental && fileSlice.getLogFiles.findAny().isPresent) {
+      if (state.mergeFullFileSliceForIncremental && fileSlice.getLogFiles.findAny().isPresent) {
         incrementalWindowCommitTimes(state.requiredFilters)
       } else {
         Set.empty[String]

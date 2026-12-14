@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import org.apache.hudi.{HoodieFileIndex, HoodieSchemaConversionUtils, HoodieSparkUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
+import org.apache.hudi.{DataSourceReadOptions, HoodieFileIndex, HoodieSchemaConversionUtils, HoodieSparkConfUtils, HoodieSparkUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.HoodieConversionUtils.toScalaOption
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.client.utils.SparkInternalSchemaConverter
@@ -461,7 +461,10 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val state = new HoodieFileGroupReadState(tableState, tableSchema, queryTimestamp, readerProps, cdcProps,
       dataSchema, requestedSchema, internalSchemaOpt, instantRangeOpt, shouldUseRecordPosition, isCount, filters,
       requiredFilters, requiredSchema, partitionSchema, remainingPartitionSchema, fixedPartitionIndexes, outputSchema,
-      projectionInputSchema, baseFileReadSchemas, evaluateRequiredFiltersPerRow, isIncremental)
+      projectionInputSchema, baseFileReadSchemas, evaluateRequiredFiltersPerRow,
+      isIncremental && HoodieSparkConfUtils.getConfigValue(options, spark.sessionState.conf,
+        DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.key,
+        DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.defaultValue.toString).toBoolean)
     new HoodieFileGroupReaderFunction(baseFileReader, fileGroupBaseFileReader, broadcastedStorageConf,
       spark.sparkContext.broadcast(JavaSerializedValue(state)))
   }
