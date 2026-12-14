@@ -150,7 +150,14 @@ public class HoodieLogFileReader implements HoodieLogFormat.Reader {
         throw e;
       }
       // A short read can also surface as EOF. Skip the block only if it really runs past the end of the file.
-      long fileLength = storage.getPathInfo(logFile.getPath()).getLength();
+      long fileLength;
+      try {
+        fileLength = storage.getPathInfo(logFile.getPath()).getLength();
+      } catch (IOException pathInfoError) {
+        // The file may have been deleted or replaced since it was opened; keep the EOF as the primary error.
+        e.addSuppressed(pathInfoError);
+        throw e;
+      }
       if (!isBlockPastEndOfFile(blockStartPos, blockSize, fileLength)) {
         throw e;
       }
