@@ -27,13 +27,17 @@ import org.apache.hudi.source.split.HoodieContinuousSplitDiscover;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSplitProvider;
+import org.apache.hudi.source.split.RestoredSplitsEvent;
 import org.apache.hudi.source.split.SplitRequestEvent;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -63,6 +67,10 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   // Read lag metrics, null when the context has no metric group
   private final FlinkStreamReadLagMetrics lagMetrics;
 
+  // A reader starts with either a restored-splits report or a request for its first split.
+  private final BitSet awaitingReaders = new BitSet();
+  private List<HoodieSourceSplit> restoredSplits = new ArrayList<>();
+
   private long nextRefresh;
   private long appliedRefresh;
 
@@ -91,6 +99,9 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     if (enumeratorContext.metricGroup() != null) {
       this.lagMetrics = new FlinkStreamReadLagMetrics(enumeratorContext.metricGroup(), tableName);
       this.lagMetrics.registerMetrics();
+      if (enumStateOpt.isPresent()) {
+        awaitingReaders.set(0, enumeratorContext.currentParallelism());
+      }
     } else {
       this.lagMetrics = null;
     }
@@ -101,7 +112,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     super.start();
     if (lagMetrics != null && splitProvider.pendingSplitCount() > 0) {
       // HoodieSource already loaded the checkpoint's pending splits into the provider.
-      trackSplits(splitProvider.state().stream().map(HoodieSourceSplitState::getSplit).collect(Collectors.toList()));
+      trackRestoredSplits(splitProvider.state().stream().map(HoodieSourceSplitState::getSplit).collect(Collectors.toList()));
     }
     enumeratorContext.callAsync(
         this::discoverSplits,
@@ -118,6 +129,31 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   @Override
   public HoodieSplitEnumeratorState snapshotState(long checkpointId) throws Exception {
     return new HoodieSplitEnumeratorState(splitProvider.state(), position.get().getIssuedInstant(), position.get().getIssuedOffset());
+  }
+
+  @Override
+  public void handleSourceEvent(int subtaskId, SourceEvent event) {
+    if (event instanceof RestoredSplitsEvent) {
+      trackRestoredSplits(((RestoredSplitsEvent) event).getSplits());
+    } else {
+      super.handleSourceEvent(subtaskId, event);
+    }
+    if (!awaitingReaders.isEmpty()) {
+      awaitingReaders.clear(subtaskId);
+      if (awaitingReaders.isEmpty()) {
+        resolveSplits(restoredSplits);
+        restoredSplits = new ArrayList<>();
+      }
+    }
+  }
+
+  private void trackRestoredSplits(Collection<HoodieSourceSplit> splits) {
+    if (awaitingReaders.isEmpty()) {
+      trackSplits(splits);
+    } else {
+      // Count immediately, but read each commit's write metadata just once across the checkpoint.
+      restoredSplits.addAll(lagMetrics.addSplits(splits));
+    }
   }
 
   @Override
@@ -138,13 +174,16 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     if (lagMetrics == null || splits.isEmpty()) {
       return;
     }
-    List<HoodieSourceSplit> added = lagMetrics.addSplits(splits);
+    resolveSplits(lagMetrics.addSplits(splits));
+  }
+
+  private void resolveSplits(List<HoodieSourceSplit> added) {
     if (!added.isEmpty()) {
-      enumeratorContext.callAsync(() -> splitDiscover.getSplitCompletionTimes(added), (times, error) -> {
+      enumeratorContext.callAsync(() -> splitDiscover.getSplitLagInfo(added), (lagInfos, error) -> {
         if (error != null) {
-          log.warn("Failed to resolve split completion times", error);
+          log.warn("Failed to resolve split lag info", error);
         } else {
-          lagMetrics.resolveCompletionTimes(times);
+          lagMetrics.resolveSplits(lagInfos);
         }
       });
     }
@@ -172,12 +211,12 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     }
     String offset = position.get().getIssuedOffset().orElse(null);
     long refresh = ++nextRefresh;
-    enumeratorContext.callAsync(() -> splitDiscover.getOldestUndiscovered(offset, paused), (time, error) -> {
+    enumeratorContext.callAsync(() -> splitDiscover.getUndiscoveredCommits(offset, paused), (undiscovered, error) -> {
       if (error != null) {
-        log.warn("Failed to get the oldest undiscovered commit after {}", offset, error);
+        log.warn("Failed to get the undiscovered commits after {}", offset, error);
       } else if (refresh > appliedRefresh) {
         appliedRefresh = refresh;
-        lagMetrics.setOldestUndiscovered(time);
+        lagMetrics.setUndiscoveredCommits(undiscovered);
       }
     });
   }
@@ -217,6 +256,11 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       // due to too many pending splits. Preserving the current position ensures the next scan
       // resumes from the correct point, which is required for READ_COMMITS_LIMIT to work correctly.
       if (!StringUtils.isNullOrEmpty(batch.getOffset())) {
+        if (lagMetrics != null && !batch.getOffset().equals(position.get().getIssuedOffset().orElse(null))) {
+          // Ignore outstanding refreshes for the old offset and remove only the commits just discovered.
+          appliedRefresh = nextRefresh;
+          lagMetrics.advanceUndiscoveredCommits(batch.getActiveCommitCount());
+        }
         position.set(HoodieEnumeratorPosition.of(batch.getEndInstant(), batch.getOffset()));
         log.info("Update enumerator position to {}", position.get());
       }

@@ -27,6 +27,7 @@ import org.apache.hudi.source.reader.function.SplitReaderFunction;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
 import org.apache.hudi.source.split.HoodieSourceSplitSerializer;
+import org.apache.hudi.source.split.RestoredSplitsEvent;
 import org.apache.hudi.source.split.SplitRequestEvent;
 import org.apache.hudi.source.split.TableStateEvent;
 import org.apache.hudi.storage.StoragePath;
@@ -213,6 +214,25 @@ public class TestHoodieSourceReader {
         .build());
     Mockito.doReturn(tableStateEvent("/table").getTableState()).when(scanContext).loadCurrentReaderTableState();
     return scanContext;
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void streamingReaderReportsRestoredSplits(boolean startBeforeRestore) throws Exception {
+    HoodieScanContext scan = createScanContext();
+    when(scan.isStreaming()).thenReturn(true);
+    try (HoodieSourceReader<String> reader = new HoodieSourceReader<>(metrics, new HoodieRecordEmitter<>(),
+        scan, context, () -> Mockito.mock(SplitReaderFunction.class), null)) {
+      List<HoodieSourceSplit> restored = Collections.singletonList(createSplit(1));
+      if (startBeforeRestore) {
+        reader.start();
+        reader.addSplits(restored);
+      } else {
+        reader.addSplits(restored);
+        reader.start();
+      }
+      verify(context).sendSourceEventToCoordinator(new RestoredSplitsEvent(restored));
+    }
   }
 
   @Test
