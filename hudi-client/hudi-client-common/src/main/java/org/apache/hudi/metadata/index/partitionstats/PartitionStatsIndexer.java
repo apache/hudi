@@ -37,6 +37,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -69,6 +70,8 @@ import static org.apache.hudi.common.util.StringUtils.isNullOrEmpty;
 import static org.apache.hudi.common.util.ValidationUtils.checkState;
 import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.getFilesToFetchColumnStats;
 import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.getMaxInstantTime;
+import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.readColumnRangesOfFiles;
+import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.readsColumnRangesFromStoredBytes;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.existingIndexVersionOrDefault;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.generateColumnStatsKeys;
@@ -203,8 +206,10 @@ public class PartitionStatsIndexer extends BaseIndexer {
         Set<String> filesToFetchColumnStats = getFilesToFetchColumnStats(partitionedWriteStat, dataMetaClient, tableMetadata, dataWriteConfig, partitionName, maxInstantTime,
             instantTime, fileGroupIdsToReplaceMap, colsToIndex, partitionStatsIndexVersion);
         // Fetch metadata table COLUMN_STATS partition records for the above files
-        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata = tableMetadata
-            .getRecordsByKeyPrefixes(
+        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata = readsColumnRangesFromStoredBytes(tableMetadata)
+            ? readColumnRangesOfFiles((HoodieBackedTableMetadata) tableMetadata, colsToIndex, partitionName, filesToFetchColumnStats,
+                MetadataPartitionType.COLUMN_STATS.getPartitionPath())
+            : tableMetadata.getRecordsByKeyPrefixes(
                 HoodieListData.lazy(generateColumnStatsKeys(colsToIndex, partitionName)),
                 MetadataPartitionType.COLUMN_STATS.getPartitionPath(), false)
             // schema and properties are ignored in getInsertValue, so simply pass as null

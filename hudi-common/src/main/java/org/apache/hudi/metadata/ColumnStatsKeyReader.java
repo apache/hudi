@@ -75,8 +75,21 @@ public abstract class ColumnStatsKeyReader<R> implements MetadataKeyedLookup.Key
   /** The entry of the column stats of a record, as the loaders of the index take them from its payload. */
   protected abstract R fromColumnStats(HoodieMetadataColumnStats columnStats);
 
+  /** Whether the current key is read at all: a reader of some files only skips the keys of others. */
+  protected boolean readsKey(MetadataKeyedLookup lookup) {
+    return true;
+  }
+
+  /** Whether an entry read is one of the results. */
+  protected boolean keeps(R entry) {
+    return true;
+  }
+
   @Override
   public void read(MetadataKeyedLookup lookup, List<R> results) throws IOException {
+    if (!readsKey(lookup)) {
+      return;
+    }
     int versions = lookup.getVersionCount();
     if (versions == 1) {
       if (lookup.readVersion(0)) {
@@ -100,7 +113,7 @@ public abstract class ColumnStatsKeyReader<R> implements MetadataKeyedLookup.Key
   }
 
   private void add(R entry, List<R> results) {
-    if (entry != null) {
+    if (entry != null && keeps(entry)) {
       results.add(entry);
     }
   }

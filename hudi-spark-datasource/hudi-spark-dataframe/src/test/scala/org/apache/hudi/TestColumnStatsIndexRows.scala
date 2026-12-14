@@ -24,15 +24,17 @@ import org.apache.hudi.common.config.{HoodieMetadataConfig, TypedProperties}
 import org.apache.hudi.common.data.{HoodieData, HoodieListData, HoodiePairData}
 import org.apache.hudi.common.engine.HoodieLocalEngineContext
 import org.apache.hudi.common.function.SerializableSupplier
-import org.apache.hudi.common.model.HoodieFileFormat
+import org.apache.hudi.common.model.{HoodieFileFormat, HoodieRecord}
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.table.timeline.HoodieTimeline
+import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.common.util.collection.Pair
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.core.io.storage.HoodieIOFactory
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
-import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup, RawKey}
+import org.apache.hudi.metadata.{ColumnRangeMetadataReader, ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieMetadataWriteUtils, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup, RawKey}
+import org.apache.hudi.metadata.index.partitionstats.PartitionStatsIndexer
 import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata, ValueType}
 import org.apache.hudi.storage.StoragePath
 
@@ -163,7 +165,7 @@ class TestColumnStatsIndexRows {
       // The writers give a key of several versions a newest version that is a tight bound, which decides it alone: the
       // merge of versions as records is tested on its own (TestColumnStatsEntryDecoder)
       Seq("one version", "several versions", "a delete", "base and logs", "logs", "several versions read from the newest",
-        "bloom filters of cleaned files").foreach(state =>
+        "bloom filters of cleaned files", "column ranges of other files skipped", "partition stats").foreach(state =>
         assertTrue(statesOfAllTables.contains(state), s"$state in $statesOfAllTables"))
     }
   }
@@ -294,6 +296,8 @@ class TestColumnStatsIndexRows {
           }))
       }
       states ++= assertReadsTheBloomFilters(path, metaClient, step)
+      states ++= assertReadsTheColumnRangesOfFiles(metadata, step)
+      states ++= assertBuildsThePartitionStatsOfTheRecords(path, metaClient, step)
       states.toSet
     } finally {
       metadata.close()
@@ -343,6 +347,123 @@ class TestColumnStatsIndexRows {
     assertTrue(filtersByConfig.head.nonEmpty, s"bloom filters after $step")
     // A file cleaned after its filter was read has its filter deleted
     Set("bloom filters") ++ (if (files.exists(file => !onStorage.contains(file))) Set("bloom filters of cleaned files") else Set())
+  }
+
+  /**
+   * Asserts that the column ranges of files of each partition, read from the stored bytes of their column stats, are the
+   * ranges the records of the column stats give for the files: for every file the index holds stats of in the partition,
+   * some of them, none, and a file it holds none of. Returns the states of the keys read.
+   */
+  private def assertReadsTheColumnRangesOfFiles(metadata: HoodieBackedTableMetadata, step: String): Set[String] = {
+    val states = mutable.Set[String]()
+    for (partition <- Seq("p0", "p1", "p2", "p3")) {
+      val keys = HoodieTableMetadataUtil.generateColumnStatsKeys(columns.asJava, partition)
+      val stats = metadata.getRecordsByKeyPrefixes(HoodieListData.eager(keys), HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS, false)
+        .collectAsList().asScala.map(_.getData.getColumnStatMetadata).filter(_.isPresent).map(_.get).toSeq
+      val sortedFiles = stats.map(_.getFileName).distinct.sorted
+      val fileSets = Seq("every file" -> sortedFiles.toSet, "some files" -> sortedFiles.indices.filter(_ % 2 == 0).map(sortedFiles).toSet,
+        "no file" -> Set[String](), "an absent file" -> Set("absent.parquet"))
+      for ((files, fileNames) <- fileSets) {
+        val description = s"column ranges of $files of $partition after $step"
+        val expected = rangeKeys(stats.filter(record => fileNames.contains(record.getFileName)).map(HoodieColumnRangeMetadata.fromColumnStats))
+        assertEquals(expected, rangeKeys(HoodieMetadataWriteUtils.readColumnRangesOfFiles(metadata, columns.asJava, partition, fileNames.asJava,
+          HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS).asScala.toSeq), s"$description read by the engine")
+        // The keys of the other files are skipped, by the hash of their file, without reading their versions. The file
+        // slices are read in parallel, each by a reader of its own
+        val readers = new java.util.concurrent.ConcurrentLinkedQueue[CountingRangeReader]()
+        val readerFactory: SerializableSupplier[MetadataKeyedLookup.KeyReader[HoodieColumnRangeMetadata[Comparable[_]]]] = () => {
+          val reader = new CountingRangeReader(fileNames.asJava)
+          readers.add(reader)
+          reader
+        }
+        val readInProcess = metadata.readIndexEntriesByKeyPrefixes(HoodieListData.eager(keys), HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS,
+          true, readerFactory).collectAsList().asScala.toSeq
+        assertEquals(expected, rangeKeys(readInProcess), s"$description read in this process")
+        val keysSkipped = readers.asScala.map(_.keysSkipped).sum
+        val statsOfOtherFiles = stats.count(record => !fileNames.contains(record.getFileName))
+        assertTrue(keysSkipped >= statsOfOtherFiles, s"$description: $keysSkipped keys skipped, $statsOfOtherFiles stats of other files")
+        if (statsOfOtherFiles > 0) {
+          states += "column ranges of other files skipped"
+        }
+      }
+    }
+    states.toSet
+  }
+
+  /**
+   * Asserts that the partition stats of the last commit, built from the column ranges of the files of each partition
+   * read from the stored bytes of their column stats, are those built from the column stats read as records, in this
+   * process and by the engine. Returns the states of the commit read.
+   */
+  private def assertBuildsThePartitionStatsOfTheRecords(path: String, metaClient: HoodieTableMetaClient, step: String): Set[String] = {
+    if (!metaClient.getTableConfig.getMetadataPartitions.contains(HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS)) {
+      Set()
+    } else {
+      val timeline = metaClient.getActiveTimeline
+      val lastCommit = timeline.getCommitsTimeline.filterCompletedInstants.lastInstant.get
+      val commitMetadata = timeline.readCommitMetadata(lastCommit)
+      val options = writeOptions(metaClient.getTableConfig.getTableVersion.versionCode(), metaClient.getTableType.name())
+      val writeConfig = HoodieWriteConfig.newBuilder().withProps(TypedProperties.fromMap(options.asJava)).withPath(path).build()
+      def build(fromStoredBytes: Boolean, inProcess: Boolean): (Seq[String], Seq[String]) = {
+        val config = HoodieMetadataConfig.newBuilder().enable(true)
+          .withProperties(TypedProperties.fromMap(Map(HoodieMetadataConfig.INDEX_READ_FROM_STORED_BYTES_ENABLE.key -> fromStoredBytes.toString).asJava))
+          .build()
+        val engineContext = if (inProcess) {
+          new HoodieLocalEngineContext(metaClient.getStorageConf)
+        } else {
+          new HoodieSparkEngineContext(new JavaSparkContext(spark.sparkContext))
+        }
+        // The partitions read as records, by a metadata table read in this process
+        val recordReads = mutable.Buffer[String]()
+        val metadata = if (inProcess) {
+          new HoodieBackedTableMetadata(engineContext, metaClient.getStorage, config, path) {
+            override def getRecordsByKeyPrefixes(rawKeys: HoodieData[_ <: RawKey], partitionName: String,
+                                                 shouldLoadInMemory: Boolean): HoodieData[HoodieRecord[HoodieMetadataPayload]] = {
+              recordReads += partitionName
+              super.getRecordsByKeyPrefixes(rawKeys, partitionName, shouldLoadInMemory)
+            }
+          }
+        } else {
+          new HoodieBackedTableMetadata(engineContext, metaClient.getStorage, config, path)
+        }
+        try {
+          val records = PartitionStatsIndexer.convertMetadataToPartitionStatsRecords(commitMetadata, lastCommit.requestedTime, engineContext,
+            writeConfig, metaClient, metadata, writeConfig.getMetadataConfig, HOption.of(writeConfig.getRecordMerger.getRecordType), false)
+            .collectAsList().asScala.toSeq
+          (records.map(record => s"${record.getRecordKey} ${record.getData.asInstanceOf[HoodieMetadataPayload].getColumnStatMetadata.get}").sorted,
+            recordReads.distinct.toSeq)
+        } finally {
+          metadata.close()
+        }
+      }
+      val (expected, recordReads) = build(fromStoredBytes = false, inProcess = true)
+      assertTrue(expected.nonEmpty, s"partition stats of $lastCommit after $step")
+      assertEquals(Seq(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS), recordReads, s"column stats read as records with the config off after $step")
+      val (fromStoredBytes, storedBytesRecordReads) = build(fromStoredBytes = true, inProcess = true)
+      assertEquals(Seq(), storedBytesRecordReads, s"column stats read as records from the stored bytes after $step")
+      assertEquals(expected, fromStoredBytes, s"partition stats of $lastCommit from the stored bytes after $step")
+      assertEquals(expected, build(fromStoredBytes = true, inProcess = false)._1, s"partition stats of $lastCommit from the stored bytes by the engine after $step")
+      Set("partition stats")
+    }
+  }
+
+  /** The fields of each range, with the class of its minimum and maximum and the bytes of a binary one, in order. */
+  private def rangeKeys(ranges: Seq[HoodieColumnRangeMetadata[_]]): Seq[String] = {
+    def value(bound: Any): String = bound match {
+      case null => "null"
+      case buffer: ByteBuffer =>
+        val bytes = new Array[Byte](buffer.remaining())
+        buffer.duplicate().get(bytes)
+        bytes.mkString("bytes(", ",", ")")
+      case other => s"$other:${other.getClass.getName}"
+    }
+    ranges.map(range => Seq(range.getFilePath, range.getColumnName, value(range.getMinValue), value(range.getMaxValue), range.getNullCount,
+      range.getValueCount, range.getTotalSize, range.getTotalUncompressedSize, range.getValueMetadata.getValueTypeInfo).mkString("|")).sorted
+  }
+
+  /** A reader of the column ranges of files that tells the keys it skipped. */
+  private class CountingRangeReader(fileNames: java.util.Set[String]) extends ColumnRangeMetadataReader(fileNames) {
+    def keysSkipped: Long = getKeysSkipped
   }
 
   /**

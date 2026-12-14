@@ -31,6 +31,7 @@ import org.apache.hudi.common.config.metrics.HoodieMetricsGraphiteConfig;
 import org.apache.hudi.common.config.metrics.HoodieMetricsJmxConfig;
 import org.apache.hudi.common.config.metrics.HoodieMetricsM3Config;
 import org.apache.hudi.common.config.metrics.HoodieMetricsPrometheusConfig;
+import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.ConsistencyGuardConfig;
@@ -78,6 +79,7 @@ import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -515,6 +517,28 @@ public class HoodieMetadataWriteUtils {
             fileSlice.getLogFiles().map(HoodieLogFile::getFileName)))
         .filter(e -> Objects.nonNull(e) && !filesWithColumnStats.contains(e))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * Whether {@link #readColumnRangesOfFiles} reads the column stats of the metadata table: where it reads
+   * its index entries from their stored bytes (see {@link HoodieBackedTableMetadata#readsIndexEntriesFromStoredBytes}).
+   */
+  public static boolean readsColumnRangesFromStoredBytes(HoodieTableMetadata tableMetadata) {
+    return tableMetadata instanceof HoodieBackedTableMetadata && ((HoodieBackedTableMetadata) tableMetadata).readsIndexEntriesFromStoredBytes();
+  }
+
+  /**
+   * The column ranges of the given files of a partition of the data table, for the columns, read from the
+   * stored bytes of the column stats entries of an index partition of the metadata table: the ranges the
+   * records of the entries give for those files (see {@link ColumnRangeMetadataReader}).
+   */
+  public static List<HoodieColumnRangeMetadata<Comparable>> readColumnRangesOfFiles(HoodieBackedTableMetadata tableMetadata,
+                                                                                   List<String> columns,
+                                                                                   String partitionName,
+                                                                                   Set<String> fileNames,
+                                                                                   String indexPartition) {
+    return tableMetadata.readIndexEntriesByKeyPrefixes(HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(columns, partitionName)),
+        indexPartition, false, () -> new ColumnRangeMetadataReader(fileNames)).collectAsList();
   }
 
   /**

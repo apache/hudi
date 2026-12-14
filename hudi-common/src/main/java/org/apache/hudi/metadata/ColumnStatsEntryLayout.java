@@ -90,6 +90,9 @@ public final class ColumnStatsEntryLayout {
   private static final List<Schema> BRANCHES = ENTRY_SCHEMA.getFields().get(MIN_VALUE).schema().getTypes();
   private static final List<Schema> WRAPPERS = BRANCHES.stream()
       .filter(type -> type.getType() != Schema.Type.NULL).collect(Collectors.toList());
+  // The wrapper of each branch, or -1 for null
+  private static final int[] WRAPPER_OF_BRANCH = BRANCHES.stream()
+      .mapToInt(type -> type.getType() == Schema.Type.NULL ? -1 : wrapperNamed(type.getName())).toArray();
   // The wrapper of each value type, by its ordinal, or -1 for a type of no wrapper
   private static final int[] WRAPPER_OF_VALUE_TYPE = Arrays.stream(ValueType.values())
       .mapToInt(valueType -> wrapperNamed(valueType.getPrimitiveWrapperClass().getSimpleName())).toArray();
@@ -102,8 +105,38 @@ public final class ColumnStatsEntryLayout {
     return WRAPPERS.size();
   }
 
+  /** The schema of a wrapper of a minimum or a maximum, a record of one field named value. */
+  public static Schema wrapperSchema(int wrapper) {
+    return WRAPPERS.get(wrapper);
+  }
+
   public static String wrapperName(int wrapper) {
     return WRAPPERS.get(wrapper).getName();
+  }
+
+  /**
+   * The wrapper of a branch of the union of a minimum or a maximum in {@link #ENTRY_SCHEMA}, or -1
+   * for null.
+   */
+  public static int wrapperOfBranch(int branch) {
+    return WRAPPER_OF_BRANCH[branch];
+  }
+
+  /**
+   * Whether a minimum or a maximum in the wrapper can be part of an entry the payload of the index
+   * gives back as it is stored: a wrapper the payload keeps for an entry without a value type, or the
+   * wrapper of a value type.
+   */
+  public static boolean mayReadAsStored(int wrapper) {
+    if (HoodieAvroWrapperUtils.isKeptByRewrap(wrapperName(wrapper))) {
+      return true;
+    }
+    for (int wrapperOfValueType : WRAPPER_OF_VALUE_TYPE) {
+      if (wrapperOfValueType == wrapper) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

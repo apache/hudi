@@ -61,6 +61,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.index.expression.HoodieSparkExpressionIndex;
 import org.apache.hudi.index.expression.HoodieSparkExpressionIndex.ExpressionIndexComputationMetadata;
+import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.HoodieMetadataWriteUtils;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -430,8 +431,9 @@ public class SparkMetadataWriterUtils {
         Set<String> fileNames = HoodieMetadataWriteUtils.getFilesToFetchColumnStats(partitionedWriteStat, dataMetaClient, tableMetadata, dataWriteConfig, partitionName, maxInstantTime, instantTime,
             fileGroupIdsToReplaceMap, validColumnsToIndex, indexVersion);
         // Fetch EI column stat records for above files
-        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata =
-            tableMetadata.getRecordsByKeyPrefixes(
+        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata = HoodieMetadataWriteUtils.readsColumnRangesFromStoredBytes(tableMetadata)
+            ? HoodieMetadataWriteUtils.readColumnRangesOfFiles((HoodieBackedTableMetadata) tableMetadata, validColumnsToIndex, partitionName, fileNames, indexPartition)
+            : tableMetadata.getRecordsByKeyPrefixes(
                     HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(validColumnsToIndex, partitionName)),
                     indexPartition, false)
                 // schema and properties are ignored in getInsertValue, so simply pass as null
