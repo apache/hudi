@@ -2,7 +2,7 @@
 title: SQL DML
 summary: "In this page, we go will cover details on how to use DML statements on Hudi tables."
 toc: true
-last_modified_at: 
+last_modified_at: 2026-12-06T00:14:43
 ---
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
@@ -212,6 +212,8 @@ There are two kinds of `INSERT` clauses:
 For a Hudi table with user configured primary keys, the join condition and the `UPDATE`/`INSERT INTO` clause in `MERGE INTO` is expected to contain the primary keys of the table. 
 
 For a table where Hudi auto generates primary keys, the join condition in `MERGE INTO` can be on any arbitrary data columns. 
+
+When using Spark’s Dataset `mergeInto` API with a source that reads the target table, give the source an alias and refer to its columns by name in the merge condition and update values. For example, with a source aliased as `src`, use `expr("src.v + 100")`. A column obtained directly from the source Dataset can share its internal identifier with a target column. Hudi rejects ambiguous updates when it cannot distinguish those columns.
 
 if the `hoodie.record.merge.mode` is set to `EVENT_TIME_ORDERING`, ordering fields (via `orderingFields`) are required to be set with value in the `UPDATE`/`INSERT` clause. 
 
