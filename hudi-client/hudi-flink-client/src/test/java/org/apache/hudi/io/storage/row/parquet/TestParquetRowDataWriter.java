@@ -69,6 +69,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -276,6 +277,21 @@ class TestParquetRowDataWriter {
       }
       assertNull(reader.read());
     }
+  }
+
+  @Test
+  void testVectorWriterReusesBinaryAcrossRows() {
+    HoodieSchema schema = HoodieSchema.createRecord("vectors", null, null,
+        Collections.singletonList(HoodieSchemaField.of("vector", HoodieSchema.createVector(2))));
+    RecordConsumer consumer = mock(RecordConsumer.class);
+    ParquetRowDataWriter writer = new ParquetRowDataWriter(consumer, true, schema);
+
+    writer.write(GenericRowData.of(vectorData(VectorElementType.FLOAT, 1)));
+    writer.write(GenericRowData.of(vectorData(VectorElementType.FLOAT, 2)));
+
+    ArgumentCaptor<Binary> binaryCaptor = ArgumentCaptor.forClass(Binary.class);
+    verify(consumer, times(2)).addBinary(binaryCaptor.capture());
+    assertSame(binaryCaptor.getAllValues().get(0), binaryCaptor.getAllValues().get(1));
   }
 
   @Test

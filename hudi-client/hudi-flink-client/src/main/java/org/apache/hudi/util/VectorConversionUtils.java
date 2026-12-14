@@ -281,8 +281,9 @@ public final class VectorConversionUtils {
    * <p>Returns a new array. To avoid allocating per value, reuse a buffer from {@link #allocateVectorBuffer}.
    */
   public static byte[] encodeVectorArrayData(ArrayData arrayData, HoodieSchema.Vector vectorSchema) {
+    validateVectorDimension(arrayData.size(), vectorSchema.getDimension());
     ByteBuffer buffer = allocateVectorBuffer(vectorSchema);
-    encodeVectorArrayData(arrayData, vectorSchema, buffer);
+    writeVectorElements(arrayData, vectorSchema, buffer);
     return buffer.array();
   }
 
@@ -300,10 +301,18 @@ public final class VectorConversionUtils {
    * @param buffer a buffer from {@link #allocateVectorBuffer} for the same {@code vectorSchema}
    */
   public static void encodeVectorArrayData(ArrayData arrayData, HoodieSchema.Vector vectorSchema, ByteBuffer buffer) {
+    validateVectorDimension(arrayData.size(), vectorSchema.getDimension());
+    writeVectorElements(arrayData, vectorSchema, buffer);
+  }
+
+  private static void validateVectorDimension(int actual, int expected) {
+    ValidationUtils.checkArgument(actual == expected,
+        () -> "Vector dimension mismatch: schema expects " + expected + " elements but got " + actual);
+  }
+
+  private static void writeVectorElements(ArrayData arrayData, HoodieSchema.Vector vectorSchema, ByteBuffer buffer) {
     int dimension = vectorSchema.getDimension();
     HoodieSchema.Vector.VectorElementType elementType = vectorSchema.getVectorElementType();
-    ValidationUtils.checkArgument(arrayData.size() == dimension,
-        () -> "Vector dimension mismatch: schema expects " + dimension + " elements but got " + arrayData.size());
     switch (elementType) {
       case FLOAT:
         for (int i = 0; i < dimension; i++) {
