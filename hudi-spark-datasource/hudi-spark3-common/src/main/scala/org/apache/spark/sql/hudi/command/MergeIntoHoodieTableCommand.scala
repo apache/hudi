@@ -410,7 +410,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
 
       val processedInputDf: DataFrame = getProcessedInputDf(props)
       // Do the upsert
-      if (!writeWithClauses(processedInputDf, props)) {
+      if (!writeWithClauses(clauseInputDf(processedInputDf, props), props)) {
         executeUpsert(processedInputDf, props)
       }
       // Refresh the table in the catalog
@@ -572,7 +572,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
    * <li>{@code ts = source.sts}</li>
    * </ul>
    */
-  private def getProcessedInputDf(props: Map[String, String]): DataFrame = {
+  private def getProcessedInputDf(props: Map[String, String], storedColumns: Seq[Attribute] = Seq.empty): DataFrame = {
     val resolver = sparkSession.sessionState.analyzer.resolver
 
     // For pkless table, we need to project the meta columns by joining with the target table;
@@ -586,7 +586,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
       val recordKeyCol = tableMetaCols.find(_.name == HoodieRecord.RECORD_KEY_METADATA_FIELD).get
       val joinData = sparkAdapter.getCatalystPlanUtils.createMITJoin(mergeInto.sourceTable, mergeInto.targetTable, LeftOuter, Some(mergeInto.mergeCondition), "NONE")
       val incomingDataCols = joinData.output.filterNot(mergeInto.targetTable.outputSet.contains)
-      val joined = splitMovedRecords(joinData, tableMetaCols, incomingDataCols)
+      val storedValues = storedColumns.map(attr => Alias(attr, storedValueColumn(attr.name))())
+      val joined = splitMovedRecords(joinData, tableMetaCols, incomingDataCols, storedValues)
       // Written as an insert, a source record that matches the table would be inserted again; with
       // no matched clause there is nothing it could do, so it is dropped here.
       if (mergeInto.matchedActions.isEmpty) {
@@ -671,9 +672,27 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
   }
 
   /**
-   * The source records of a table without a record key, each with the meta columns of the target record it
-   * matches. A matched record that takes an update clause giving a partition column another value cannot be
-   * written back to the file group it was read from, so its source record holds the updated record in
+   * The rows of the statement that the write evaluates its clauses on: those of `processedInputDf`, which on a
+   * copy-on-write table without a record key also hold the stored values of the target record each matches that the
+   * clauses and the ordering read, in the columns [[storedValueColumn]] names. The clauses of a merge-on-read table
+   * without a record key read no stored value: a matched clause reads the source record alone, and an update leaves
+   * the columns it does not assign out of a partial update, which the write takes it as.
+   */
+  private def clauseInputDf(processedInputDf: DataFrame, props: Map[String, String]): DataFrame = {
+    val resolver = sparkSession.sessionState.conf.resolver
+    val read = if (hasPrimaryKey() || evaluatesMatchedClausesOnSourceOnly) {
+      Seq.empty
+    } else {
+      mergeIntoClauses(processedInputDf).toSeq.flatMap(clauses => clauses.targetOutput.filter(attr =>
+        clauses.references.contains(attr) || hoodieCatalogTable.orderingFields.asScala.exists(resolver(_, attr.name))))
+    }
+    if (read.isEmpty) processedInputDf else getProcessedInputDf(props, read)
+  }
+
+  /**
+   * The source records of a table without a record key, each with the meta columns and the `storedValues` of the
+   * target record it matches. A matched record that takes an update clause giving a partition column another value
+   * cannot be written back to the file group it was read from, so its source record holds the updated record in
    * [[MergeIntoKeyGenerator.MOVED_RECORD_FIELD]] and is split in two: one at the location of the target record,
    * which [[movedRecordClauses]] make delete it, and one without a location, which they insert into the partition
    * of its values. The update clauses are tried in the order [[ExpressionPayload]] tries them, against the joined
@@ -686,7 +705,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
    */
   private def splitMovedRecords(joinData: LogicalPlan,
                                 tableMetaCols: Seq[Attribute],
-                                incomingDataCols: Seq[Attribute]): LogicalPlan = {
+                                incomingDataCols: Seq[Attribute],
+                                storedValues: Seq[NamedExpression]): LogicalPlan = {
     val resolver = sparkSession.sessionState.conf.resolver
     val targetDataAttrs = mergeInto.targetTable.output.filterNot(attr => isMetaField(attr.name))
     val partitionAttrs = hoodieCatalogTable.partitionFields.toSeq.flatMap { field =>
@@ -713,7 +733,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
         .reduceOption(Or).getOrElse(Literal.FalseLiteral)
     }
     if (changesPartition.forall(_ == Literal.FalseLiteral)) {
-      Project(tableMetaCols ++ incomingDataCols, joinData)
+      Project(tableMetaCols ++ storedValues ++ incomingDataCols, joinData)
     } else {
       val recordKeyCol = tableMetaCols.find(_.name == HoodieRecord.RECORD_KEY_METADATA_FIELD).get
       val partitionPathCol = tableMetaCols.find(_.name == HoodieRecord.PARTITION_PATH_METADATA_FIELD).get
@@ -753,7 +773,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
       val updatedRecord = CreateNamedStruct(targetDataAttrs.flatMap(attr => Seq(Literal(attr.name), updatedByClause(attr))))
       val movedRecord = Alias(If(moves.toAttribute, updatedRecord, Literal(null, updatedRecord.dataType)),
         MergeIntoKeyGenerator.MOVED_RECORD_FIELD)()
-      val matched = Project((tableMetaCols ++ incomingDataCols) :+ movedRecord, checked)
+      val matched = Project((tableMetaCols ++ storedValues ++ incomingDataCols) :+ movedRecord, checked)
 
       val insertsMovedRecord = AttributeReference("_inserts_moved_record", BooleanType, nullable = false)()
       val split = Filter(
@@ -761,8 +781,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
         Expand(Seq(matched.output :+ Literal.FalseLiteral, matched.output :+ Literal.TrueLiteral),
           matched.output :+ insertsMovedRecord, matched))
       Project(
-        tableMetaCols.map(attr => Alias(If(insertsMovedRecord, Literal(null, attr.dataType), attr), attr.name)()) ++
-          incomingDataCols :+ movedRecord.toAttribute,
+        (tableMetaCols ++ storedValues.map(_.toAttribute)).map(attr =>
+          Alias(If(insertsMovedRecord, Literal(null, attr.dataType), attr), attr.name)()) ++ incomingDataCols :+ movedRecord.toAttribute,
         split)
     }
   }

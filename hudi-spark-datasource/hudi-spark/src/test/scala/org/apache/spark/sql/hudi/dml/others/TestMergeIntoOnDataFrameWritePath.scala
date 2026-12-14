@@ -694,11 +694,12 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
     withTempDir { tmp =>
       withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true") {
         val tableName = generateTableName
-        // A table without a record key
+        // A table with a partial update mode, which the payload class gives it
         spark.sql(
           s"""
              |create table $tableName (id int, name string, ts long) using hudi
-             | tblproperties (type = 'cow')
+             | tblproperties (type = 'cow', primaryKey = 'id', preCombineField = 'ts',
+             |  'hoodie.datasource.write.payload.class' = 'org.apache.hudi.common.model.PartialUpdateAvroPayload')
              | location '${tmp.getCanonicalPath}/$tableName'
        """.stripMargin)
         spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10)")
@@ -729,11 +730,12 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         DataSourceWriteOptions.DATAFRAME_WRITE_PATH_FALLBACK_ENABLE.key -> "false") {
         val tableName = generateTableName
         val tablePath = s"${tmp.getCanonicalPath}/$tableName"
-        // A table without a record key
+        // A table with a partial update mode, which the payload class gives it
         spark.sql(
           s"""
              |create table $tableName (id int, name string, ts long) using hudi
-             | tblproperties (type = 'cow')
+             | tblproperties (type = 'cow', primaryKey = 'id', preCombineField = 'ts',
+             |  'hoodie.datasource.write.payload.class' = 'org.apache.hudi.common.model.PartialUpdateAvroPayload')
              | location '$tablePath'
        """.stripMargin)
         spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10)")
@@ -748,7 +750,8 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
              |on t.id = s.id
              |when matched then update set *
        """.stripMargin))
-        assert(failure.getMessage.contains("MERGE INTO clauses evaluated in the plan of a write to a table without a record key"),
+        assert(failure.getMessage.contains("MERGE INTO clauses evaluated in the plan of a write that orders records by neither "
+          + "commit time nor event time"),
           failure.getMessage)
         assertResult(before)(instants)
         checkAnswer(s"select id, name, ts from $tableName order by id")(Seq(1, "a1", 10L), Seq(2, "a2", 10L))
@@ -1694,6 +1697,127 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           if (failure.head == classOf[HoodieMultipleMatchesException].getName) failure.head else failure(2))))
       assertResult(recordPath, "the DataFrame write path")(
         checkedMerges(tableType, indexType, orderingField = false, partitioned = false, dataFrameWritePath = true, properties, statements))
+    }
+  }
+
+  /**
+   * Runs the `statements` on a table without a record key partitioned by `dt`, ordered by `ts` or by commit time, each
+   * under the SQL conf it comes with, with the index type the write of such a table does not use, on the write path the
+   * flag selects. Returns the outcome of each, the rows of the
+   * table with their partition paths or the failure with the states of the instants it left, and the nodes of the plan
+   * of its write on the DataFrame write path, where each has to evaluate its clauses in the plan, with no payload class
+   * and, on a copy-on-write table, no write task that builds Avro records.
+   */
+  private def keylessMerges(tableType: String,
+                            orderingField: Boolean,
+                            indexType: String,
+                            dataFrameWritePath: Boolean,
+                            statements: Seq[(Map[String, String], (String, String) => String)]): Seq[(Either[Seq[String], Seq[Seq[Any]]], Seq[SparkPlanInfo])] = {
+    var outcomes: Seq[(Either[Seq[String], Seq[Seq[Any]]], Seq[SparkPlanInfo])] = Seq.empty
+    withTempDir { tmp =>
+      withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString, "hoodie.index.type" -> indexType) {
+        val tableName = generateTableName
+        val sourceName = s"${tableName}_source"
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (id bigint, c1 string, ts bigint, dt string) using hudi
+             | partitioned by (dt)
+             | tblproperties (type = '$tableType',
+             |   ${if (orderingField) "preCombineField = 'ts'" else "'hoodie.record.merge.mode' = 'COMMIT_TIME_ORDERING'"})
+             | location '$tablePath'
+       """.stripMargin)
+        spark.sql(s"insert into $tableName values " + (1 to 6).map(i => s"($i, 'a$i', 10, '${if (i <= 3) "p1" else "p2"}')").mkString(", "))
+        // The source is read from a table, so that no clause condition is folded away with a literal row.
+        spark.sql(s"create table $sourceName (id bigint, c1 string, ts bigint, dt string, op string) using parquet "
+          + s"location '${tmp.getCanonicalPath}/$sourceName'")
+        spark.sql(s"insert into $sourceName values (1, 'x1', 20, 'p1', 'a'), (2, 'x2', 5, 'p1', 'a'), (3, 'x3', 20, 'p1', 'a'), "
+          + "(4, 'x4', 20, 'p2', 'a'), (7, 'x7', 20, 'p2', 'a'), (5, 'x5', 20, 'p2', 'b'), (1, 'm1', 30, 'p2', 'c'), "
+          + "(6, 'm6', 30, 'p2', 'c'), (2, 'd1', 40, 'p1', 'd'), (2, 'd2', 41, 'p1', 'd'), (4, 'e1', 50, 'p2', 'e'), "
+          + "(4, 'e2', 51, 'p2', 'e'), (5, 'f1', 60, 'p1', 'f'), (5, 'f2', 60, 'p2', 'f'), (8, 'g8', 10, 'p1', 'g'), "
+          + "(4, 'g4', 10, 'p2', 'g')")
+        def instants: Seq[HoodieInstant] = HoodieTableMetaClient.builder()
+          .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).setBasePath(tablePath).build()
+          .getActiveTimeline.getCommitsTimeline.getInstants.asScala.toSeq
+        def counts: Seq[Long] = Seq(HoodieDataFrameWriter.mergeClauseWriteCount(tablePath), HoodieDataFrameWriter.payloadWriteCount(tablePath),
+          HoodieDataFrameWriter.avroRecordTaskCount(tablePath))
+        outcomes = statements.map { case (conf, merge) =>
+          val statement = merge(tableName, sourceName)
+          val (before, beforeInstants) = (counts, instants.map(_.toString).toSet)
+          val plans = new CopyOnWriteArrayList[SparkPlanInfo]()
+          val listener = new SparkListener {
+            override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+              case start: SparkListenerSQLExecutionStart if start.sparkPlanInfo.nodeName == "Execute HoodieDataFrameWriteCommand" =>
+                plans.add(start.sparkPlanInfo)
+              case _ =>
+            }
+          }
+          spark.sparkContext.addSparkListener(listener)
+          val outcome = try {
+            withSQLConf(conf.toSeq: _*)(spark.sql(statement))
+            Right(spark.sql(s"select id, c1, ts, dt, _hoodie_partition_path from $tableName order by id, c1").collect().map(_.toSeq).toSeq)
+          } catch {
+            case e: Exception =>
+              val root = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq.last
+              // The generated record keys and the file ids of the table differ from one run to the other.
+              def shape(t: Throwable): Seq[String] = Seq(t.getClass.getName, t.getMessage.replaceAll("\\d{17}(_\\d+_\\d+)?", "<key>")
+                .replaceAll("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-\\d+)?", "<file id>"))
+              Left(shape(e) ++ shape(root) ++ instants.filterNot(instant => beforeInstants.contains(instant.toString)).map(instant =>
+                if (instant.isCompleted) "completed" else if (instant.isInflight) "inflight" else "requested"))
+          } finally {
+            spark.sparkContext.listenerBus.waitUntilEmpty()
+            spark.sparkContext.removeSparkListener(listener)
+          }
+          val after = counts
+          assertResult(before.head + (if (dataFrameWritePath) 1 else 0), s"the clauses were not evaluated as expected: $statement")(after.head)
+          assertResult(before(1), s"the write merged through a payload class: $statement")(after(1))
+          // The log blocks of a merge-on-read table are Avro ones unless the write says otherwise.
+          if (tableType == "cow") {
+            assertResult(before(2), s"a write task built Avro records: $statement")(after(2))
+          }
+          def nodes(plan: SparkPlanInfo): Seq[SparkPlanInfo] = plan +: plan.children.flatMap(nodes)
+          (outcome, plans.asScala.toSeq.flatMap(nodes))
+        }
+      }
+    }
+    outcomes
+  }
+
+  // The global simple index would move the rows of a partitioned table, and the record level index holds no stored row.
+  Seq(("cow", true, "GLOBAL_SIMPLE"), ("cow", false, "RECORD_INDEX"), ("mor", true, "SIMPLE"),
+    ("mor", false, "BLOOM")).foreach { case (tableType, orderingField, indexType) =>
+    test(s"Test MergeInto into a table without a record key evaluates its clauses in the plan of the write as the payload class "
+      + s"does ($tableType, ordering field $orderingField, $indexType index)") {
+      def merge(op: String, clauses: String)(tableName: String, sourceName: String): String =
+        s"merge into $tableName t using (select * from $sourceName where op = '$op') s on t.id = s.id $clauses"
+      val checked = Map(DataSourceWriteOptions.MERGE_INTO_CARDINALITY_CHECK.key -> "true")
+      // Key 2 of statement a is behind the stored row, b reads the stored row, d combines two source rows of key 2, e
+      // fails the cardinality check, and g inserts key 8 alone.
+      val statements: Seq[(String, Map[String, String], (String, String) => String)] = Seq(
+        ("a", Map.empty[String, String], merge("a", "when matched and s.c1 = 'x1' then update set c1 = s.c1, ts = s.ts "
+          + "when matched and s.c1 = 'x3' then delete when matched then update set c1 = s.c1, ts = s.ts when not matched then insert *") _),
+        ("d", Map.empty[String, String], merge("d", "when matched then update set c1 = s.c1, ts = s.ts") _),
+        ("e", checked, merge("e", "when matched then update set c1 = s.c1, ts = s.ts") _),
+        ("g", Map.empty[String, String], merge("g", "when not matched then insert *") _)) ++
+        // A matched clause of a merge-on-read table without a record key reads the source row alone.
+        (if (tableType == "cow") {
+          Seq(("b", Map.empty[String, String], merge("b", "when matched and t.c1 like 'a%' then update set c1 = concat(t.c1, s.c1), ts = s.ts") _))
+        } else {
+          Seq.empty
+        })
+      val recordPath = keylessMerges(tableType, orderingField, indexType, dataFrameWritePath = false, statements.map(statement => (statement._2, statement._3)))
+      assertResult(Seq("e"), recordPath)(statements.zip(recordPath).collect { case (statement, (Left(_), _)) => statement._1 })
+      val planPath = keylessMerges(tableType, orderingField, indexType, dataFrameWritePath = true, statements.map(statement => (statement._2, statement._3)))
+      assertResult(recordPath.map(_._1), "the DataFrame write path")(planPath.map(_._1))
+      // A row moves to another partition as the statement splits it, and the write splits no row of its own.
+      planPath.foreach { case (_, nodes) => assert(!nodes.exists(_.nodeName == "Generate"), nodes.map(_.nodeName)) }
+      // The cardinality check runs over the exchange that combining the source rows of a stored row takes.
+      val Seq(combined, checkedPlan) = Seq("d", "e").map(name => planPath(statements.indexWhere(_._1 == name))._2)
+      assertResult(Seq(1, 0, 0), combined.map(_.nodeName))(
+        Seq("FirstRowOfKey", "MultipleMatchesCheck", "FirstInputRowOfKey").map(name => combined.count(_.nodeName == name)))
+      assertResult(Seq(0, 1, 1), checkedPlan.map(_.nodeName))(
+        Seq("FirstRowOfKey", "MultipleMatchesCheck", "FirstInputRowOfKey").map(name => checkedPlan.count(_.nodeName == name)))
+      assertResult(combined.count(_.nodeName.contains("Exchange")), checkedPlan.map(_.nodeName))(checkedPlan.count(_.nodeName.contains("Exchange")))
     }
   }
 

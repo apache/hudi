@@ -69,7 +69,7 @@ import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{array, coalesce, col, count_distinct, explode, lit, monotonically_increasing_id, row_number, size, struct, udf, when}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.castIfNeeded
-import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator}
+import org.apache.spark.sql.hudi.command.{HoodieCommandMetrics, MergeIntoKeyGenerator, SqlKeyGenerator}
 import org.apache.spark.sql.hudi.execution.{BucketRangePartitioner, FirstInputRowOfKey, FirstRowOfKey, FirstRowOfKeyExec, HoodieDataFrameWriteCommand, HoodieSqlExecution, LiveCopiesOfKey, MapStageStats, MergedFileSlices, MergedFileSliceScan, MultipleMatchesCheck, RecordIndexLookup, RecordIndexShards, RoutedRowsExec, RoutingBucketExec, RoutingExchangeExec, RoutingShuffle, RowBuckets, RowRouting, ShuffleRead}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, IntegerType, LongType, MapType, StringType, StructField, StructType}
@@ -135,8 +135,10 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         (spec.locationFromMetaColumns && insertDuplicateHandling(spec, writeConfig, tableConfig) != NoDuplicateHandling),
         "duplicate key checks of the rows a MERGE INTO inserts"),
       // The plan that evaluates the clauses of a MERGE INTO counts the rows of a key its join with the stored keys
-      // locates, and a row the record level index locates comes from no such join.
-      (() => failsOnMultipleMatches(spec, writeConfig) && (spec.mergeClauses.isEmpty || RECORD_INDEX_TYPES.contains(writeConfig.getIndexType)),
+      // locates, and a row the record level index locates comes from no such join. The rows of a table without a record
+      // key come joined with the stored rows they match, whatever the index type.
+      (() => failsOnMultipleMatches(spec, writeConfig) && (spec.mergeClauses.isEmpty
+        || (RECORD_INDEX_TYPES.contains(writeConfig.getIndexType) && !joinsStoredRows(spec))),
         "upserts that fail when more than one row matches a stored record"),
       (() => mergeOnRead && clausesReadTarget(writeConfig) && taggedUpsert && !tagsAgainstMergedFileSlices(spec, writeConfig),
         "MERGE INTO statements that read the target records of a merge-on-read table"),
@@ -171,8 +173,6 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * alone, which the statement knows before it sets up its write.
    */
   private def tableClauseChecks(tableConfig: HoodieTableConfig): Seq[(() => Boolean, String)] = Seq(
-    (() => !tableConfig.getRecordKeyFields.isPresent,
-      "MERGE INTO clauses evaluated in the plan of a write to a table without a record key"),
     (() => tableConfig.getRecordMergeMode == RecordMergeMode.CUSTOM || tableConfig.getPartialUpdateMode.isPresent,
       ORDERED_MERGE_REASON))
 
@@ -196,8 +196,12 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     lazy val keptInputColumns = spec.inputSchema.fieldNames.filterNot(name =>
       HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION.asScala.exists(resolver(_, name)))
     tableClauseChecks(tableConfig) ++ Seq(
-      (() => spec.operation != WriteOperationType.UPSERT || spec.keysFromMetaColumns || spec.locationFromMetaColumns,
-        "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key"),
+      // The rows of a table without a record key come with their locations, and those of a statement on it that
+      // matches no row are inserted.
+      (() => spec.keysFromMetaColumns || spec.locationFromMetaColumns == tableConfig.getRecordKeyFields.isPresent
+        || !(spec.operation == WriteOperationType.UPSERT || (spec.locationFromMetaColumns && spec.operation == WriteOperationType.INSERT)),
+        "MERGE INTO clauses evaluated in the plan of a write other than the upsert of a table with a record key or the "
+          + "upsert or insert of a table without one"),
       // The global simple and bloom indexes of such a write locate a key of a merge-on-read table in the base files of
       // every partition, where a log file can have deleted or updated it, and the merged file slices are read with the
       // row index of the file source.
@@ -219,7 +223,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         || isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig),
         ORDERED_MERGE_REASON),
       // The base files the rows are tagged against hold the stored rows, and a record level index holds none.
-      (() => stored.nonEmpty && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType),
+      (() => stored.nonEmpty && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType) && !joinsStoredRows(spec),
         "MERGE INTO clauses that read the stored row under a record level index"),
       (() => orderingFieldsOf(writeConfig, tableConfig).exists(field => !clauses.targetOutput.exists(_.name == field))
         || stored.exists(attr => droppedPartitionColumns(spec).contains(attr.name)),
@@ -264,6 +268,13 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   private def clausesReadTarget(writeConfig: HoodieWriteConfig): Boolean = writeConfig.isSparkSqlMergeIntoReadingTarget
 
   /**
+   * Whether the rows of a MERGE INTO come joined with the stored rows they match, with the location of each in the meta
+   * columns, as those of a statement on a table without a record key do. The write then looks up no row, and the index
+   * type it is configured with does not decide where a row goes, as for the record write of such a statement.
+   */
+  private def joinsStoredRows(spec: DataFrameWriteSpec): Boolean = spec.mergeClauses.isDefined && spec.locationFromMetaColumns
+
+  /**
    * Whether the global simple or bloom index of a merge-on-read table merges every row of a MERGE INTO it locates with
    * the stored row of the merged file slice of its file group as it tags it, whatever the clauses read, as the record
    * path does: its payload class orders the records by neither commit time nor event time, and these indexes can
@@ -271,7 +282,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * partition of its source row.
    */
   private def globalIndexMergesLocatedRows(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig): Boolean =
-    spec.mergeClauses.isDefined && spec.metaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
+    spec.mergeClauses.isDefined && !joinsStoredRows(spec) && spec.metaClient.getTableConfig.getTableType == HoodieTableType.MERGE_ON_READ &&
       (writeConfig.getIndexType == HoodieIndex.IndexType.GLOBAL_SIMPLE || writeConfig.getIndexType == HoodieIndex.IndexType.GLOBAL_BLOOM)
 
   /**
@@ -518,7 +529,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val metaClient = spec.metaClient
     val input = executable(df)
     val keys = KeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
-      !metaClient.getTableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient),
+      !metaClient.getTableConfig.getRecordKeyFields.isPresent,
+      generatesKeysFromAvro(input, spec, writeConfig, keyGeneratorProps(writeConfig, metaClient)),
       avroRecordsWithoutThisPath(spec, writeConfig))
     val partitions = input.select(keys.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
       .distinct().collect().map(_.getString(0)).toSeq
@@ -1258,7 +1270,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * partitioned table does.
    */
   private def movesMatchedRows(spec: DataFrameWriteSpec, writeConfig: HoodieWriteConfig, tableConfig: HoodieTableConfig): Boolean =
-    spec.mergeClauses.isDefined && SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && tableConfig.isTablePartitioned &&
+    spec.mergeClauses.isDefined && !joinsStoredRows(spec) && SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && tableConfig.isTablePartitioned &&
       updatesPartitionPath(writeConfig)
 
   /**
@@ -1328,8 +1340,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   private def generatesKeysFromAvro(input: DataFrame,
                                     spec: DataFrameWriteSpec,
                                     writeConfig: HoodieWriteConfig,
-                                    metaClient: HoodieTableMetaClient): Boolean = {
-    val props = keyGeneratorProps(writeConfig, metaClient)
+                                    props: TypedProperties): Boolean = {
     val userProvided = KeyGeneratorExpression.keyGeneratorType(props) == KeyGeneratorType.USER_PROVIDED
     (userProvided && avroRecordsWithoutThisPath(spec, writeConfig)) ||
       !KeyGeneratorExpression.keyFields(props).forall(resolves(input, _))
@@ -1417,15 +1428,17 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     val dataColumns = dataFields.toSeq.map(field => col(quoted(field.name)))
 
-    val keys = if (spec.keysFromMetaColumns) {
-      struct(
+    val (keyInput, keys) = if (spec.keysFromMetaColumns) {
+      (input, struct(
         col(HoodieRecord.RECORD_KEY_METADATA_FIELD).as(KeyGeneratorExpression.RECORD_KEY_FIELD),
-        col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(KeyGeneratorExpression.PARTITION_PATH_FIELD))
+        col(HoodieRecord.PARTITION_PATH_METADATA_FIELD).as(KeyGeneratorExpression.PARTITION_PATH_FIELD)))
+    } else if (joinsStoredRows(spec)) {
+      keysOfJoinedRows(input, spec, writeConfig, metaClient, instantTime)
     } else {
       // The rows a MERGE INTO writes with its clauses evaluated on them are never Avro records.
-      KeyGeneratorExpression.column(input, keyGeneratorProps(writeConfig, metaClient), instantTime,
-        !tableConfig.getRecordKeyFields.isPresent, generatesKeysFromAvro(input, spec, writeConfig, metaClient),
-        spec.mergeClauses.isEmpty && avroRecordsWithoutThisPath(spec, writeConfig))
+      val props = keyGeneratorProps(writeConfig, metaClient)
+      (input, KeyGeneratorExpression.column(input, props, instantTime, !tableConfig.getRecordKeyFields.isPresent,
+        generatesKeysFromAvro(input, spec, writeConfig, props), spec.mergeClauses.isEmpty && avroRecordsWithoutThisPath(spec, writeConfig)))
     }
     val location = if (spec.locationFromMetaColumns) {
       val fileIdFromName = udf((fileName: String) => FSUtils.getFileId(fileName))
@@ -1437,7 +1450,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     val combinesCopies = shouldCombine(spec, writeConfig, tableConfig) && !combinesInTask(spec, writeConfig, tableConfig)
     val inputOrder = if (combinesCopies) Seq(monotonically_increasing_id().as(INPUT_ORDER_COL)) else Seq.empty
-    val keyed = input.select((keys.as(KEYS_COL) +: (dataColumns ++ location ++ inputOrder)): _*)
+    val keyed = keyInput.select((keys.as(KEYS_COL) +: (dataColumns ++ location ++ inputOrder)): _*)
     val withMeta = (if (spec.mergeClauses.isDefined) keyed else requireVectorDimensions(keyed, spec)).select(
       (Seq(
         lit(null).cast(StringType).as(HoodieRecord.COMMIT_TIME_METADATA_FIELD),
@@ -1489,6 +1502,31 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
     PreparedRows(rows, StructType(dataFields),
       keyed.select(col(KEYS_COL).getField(KeyGeneratorExpression.PARTITION_PATH_FIELD)), combine)
+  }
+
+  /**
+   * The keys of the rows of a MERGE INTO that come joined with the stored rows they match ([[joinsStoredRows]]): a row
+   * that matches one takes the record key and partition path of the stored row from the meta columns, as
+   * [[MergeIntoKeyGenerator]] does, and any other row a generated record key and the partition path the key generator
+   * of the table gives its columns. The key generator reads the rows, and only those that match no stored row, once
+   * each: its keys come in a column of their own of the returned rows, which the returned keys read.
+   */
+  private def keysOfJoinedRows(input: DataFrame,
+                               spec: DataFrameWriteSpec,
+                               writeConfig: HoodieWriteConfig,
+                               metaClient: HoodieTableMetaClient,
+                               instantTime: String): (DataFrame, Column) = {
+    val props = keyGeneratorProps(writeConfig, metaClient)
+    props.setProperty(HoodieWriteConfig.KEYGENERATOR_CLASS_NAME.key, classOf[SqlKeyGenerator].getName)
+    val unmatched = col(HoodieRecord.RECORD_KEY_METADATA_FIELD).isNull
+    val withGenerated = input.withColumn(KEYS_COL, when(unmatched, KeyGeneratorExpression.column(input, props, instantTime,
+      autoGenerateRecordKeys = true, generatesKeysFromAvro(input, spec, writeConfig, props), avroKeysOfRefusedRows = false)))
+    val generated = col(KEYS_COL)
+    (withGenerated, struct(
+      coalesce(col(HoodieRecord.RECORD_KEY_METADATA_FIELD), generated.getField(KeyGeneratorExpression.RECORD_KEY_FIELD))
+        .as(KeyGeneratorExpression.RECORD_KEY_FIELD),
+      coalesce(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD), generated.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
+        .as(KeyGeneratorExpression.PARTITION_PATH_FIELD)))
   }
 
   /**
@@ -1625,7 +1663,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     }
 
     val (tagged, locatableFileGroups) = if (spec.locationFromMetaColumns) {
-      (resolveTagged(prepared, globalIndex = false, updatePartitionPath = false, deleteMarker, rowOp), None)
+      val joined = if (joinsStoredRows(spec)) withJoinedStoredRows(prepared, spec.mergeClauses.get, storedColumns, uncombined) else prepared
+      (resolveTagged(joined, globalIndex = false, updatePartitionPath = false, deleteMarker, rowOp), None)
     } else if (duplicates.looksUpTable) {
       val candidates = located._1.filter(!deleteMarker)
       if (duplicates.failsOnExisting) {
@@ -1683,6 +1722,29 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       tagged
     }
     (withLocationDetail(combinedRows), locatableFileGroups)
+  }
+
+  /**
+   * The rows of a MERGE INTO that come joined with the stored rows they match ([[joinsStoredRows]]), with the
+   * `storedColumns` the write reads in the columns the tagging of any other write gives them, taken from the columns of
+   * the rows that hold them, and failing where more than one input row matches one stored row, as the `uncombined`
+   * rows ask for.
+   */
+  private def withJoinedStoredRows(rows: Dataset[Row],
+                                   clauses: MergeIntoClauses,
+                                   storedColumns: Seq[StructField],
+                                   uncombined: Option[UncombinedRows]): Dataset[Row] = {
+    val withStored = storedColumns.zipWithIndex.foldLeft(rows) { case (stored, (field, index)) =>
+      val holder = clauses.joinedStoredValues.getOrElse(field.name,
+        throw new IllegalStateException(s"The rows of a MERGE INTO do not carry the stored value of ${field.name}"))
+      stored.withColumn(STORED_VALUE_COL_PREFIX + index, col(quoted(holder)))
+    }
+    uncombined.filter(_.failsOnMultipleMatches).map { rows =>
+      MultipleMatchesCheck.of(withStored, rows.order.keys.map(expressionOf(withStored, _)),
+        expressionOf(withStored, col(HoodieRecord.RECORD_KEY_METADATA_FIELD)), expressionOf(withStored, col(INPUT_ORDER_COL)),
+        expressionOf(withStored, col(TAGGED_FILE_ID_COL).isNotNull), expressionOf(withStored, col(HoodieRecord.PARTITION_PATH_METADATA_FIELD)),
+        expressionOf(withStored, col(TAGGED_FILE_ID_COL)))
+    }.getOrElse(withStored)
   }
 
   /**

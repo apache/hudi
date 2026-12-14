@@ -69,11 +69,15 @@ case class DataFrameWriteSpec(operation: WriteOperationType,
  * @param targetOutput the data columns of the table. A matched clause reads the stored row through them.
  * @param matched the WHEN MATCHED clauses in the order written.
  * @param notMatched the WHEN NOT MATCHED clauses in the order written.
+ * @param joinedStoredValues where the input rows come joined with the stored rows they match, as those of a statement
+ *                           on a table without a record key do, the input column that holds the stored value of each
+ *                           data column of the table the write reads, by the name of the data column.
  */
 case class MergeIntoClauses(sourceOutput: Seq[Attribute],
                             targetOutput: Seq[Attribute],
                             matched: Seq[MergeIntoClause],
-                            notMatched: Seq[MergeIntoClause]) {
+                            notMatched: Seq[MergeIntoClause],
+                            joinedStoredValues: Map[String, String] = Map.empty) {
 
   /** The schema of the rows the clauses write. */
   def outputSchema: StructType =

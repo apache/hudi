@@ -77,9 +77,13 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand wit
    * a write that evaluates them on its rows: the matched clauses in the order written, where an update clause keeps
    * the stored value of a column it does not assign, and the not-matched clauses, where an insert clause leaves
    * such a column null. None when a clause assigns anything but a column.
+   *
+   * Rows of `sourceDF` that come joined with the stored rows they match carry the stored values in the columns
+   * [[storedValueColumn]] names.
    */
   protected def mergeIntoClauses(sourceDF: DataFrame): Option[MergeIntoClauses] = {
     val targetOutput = mergeInto.targetTable.output.filterNot(attr => isMetaField(attr.name))
+    val sourceOutput = sourceDF.queryExecution.analyzed.output
     def onSourceRows(expr: Expression): Expression = expr.transform {
       case attr: AttributeReference if rangeCheckedKeyIds.contains(attr.exprId) => attr.withExprId(rangeCheckedKeyIds(attr.exprId))
     }
@@ -92,7 +96,7 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand wit
       .forall(_.key.isInstanceOf[Attribute])
     if (assignsColumns) {
       Some(MergeIntoClauses(
-        sourceDF.queryExecution.analyzed.output,
+        sourceOutput,
         targetOutput,
         mergeInto.matchedActions.map {
           case update: UpdateAction => MergeIntoClause(update.condition.map(onSourceRows), Some(values(update.assignments, attr => attr)))
@@ -100,11 +104,15 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand wit
         },
         insertingActions.map { insert =>
           MergeIntoClause(insert.condition.map(onSourceRows), Some(values(insert.assignments, attr => Literal(null, attr.dataType))))
-        }))
+        },
+        targetOutput.map(_.name).flatMap(name => sourceOutput.find(_.name == storedValueColumn(name)).map(name -> _.name)).toMap))
     } else {
       None
     }
   }
+
+  /** The column of the rows of a statement on a table without a record key that holds the stored value of `column`. */
+  protected def storedValueColumn(column: String): String = "_hoodie_target_" + column
 
   /**
    * Writes the statement with its clauses evaluated on the rows of the write, with no payload class and no record
