@@ -59,6 +59,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -600,6 +601,23 @@ public class TestExternalSpillableMap extends HoodieCommonTestHarness {
       assertEquals(1, map.size());
       assertEquals(10L, map.getCurrentInMemoryMapSize());
       assertEquals(Collections.singletonList("v1-new"), new ArrayList<>(map.values()));
+    }
+  }
+
+  @Test
+  void testClosingShortCircuitedStreamReleasesRocksDbIterator() throws Exception {
+    try (ExternalSpillableMap<String, String> map = newFixedSizeMap(ExternalSpillableMap.DiskMapType.ROCKS_DB)) {
+      for (int i = 0; i < 6; i++) {
+        map.put("k" + i, "v" + i);
+      }
+      Object diskMap = readField(map, ExternalSpillableMap.class, "diskBasedMap");
+      Object dao = readField(diskMap, RocksDbDiskMap.class, "rocksDb");
+      Set<?> iterators = (Set<?>) readField(dao, RocksDBDAO.class, "openIterators");
+      try (Stream<String> values = map.valueStream()) {
+        assertTrue(values.skip(map.getInMemoryMapNumEntries()).findFirst().isPresent());
+        assertEquals(1, iterators.size());
+      }
+      assertTrue(iterators.isEmpty());
     }
   }
 

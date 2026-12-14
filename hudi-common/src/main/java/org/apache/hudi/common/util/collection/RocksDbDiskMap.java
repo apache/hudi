@@ -141,8 +141,8 @@ public final class RocksDbDiskMap<T extends Serializable, R> extends DiskMap<T, 
    * Custom iterator to iterate over values written to disk.
    */
   @Override
-  public Iterator<R> iterator() {
-    return new MappingIterator<Pair<T, R>, R>(getRocksDb().iterator(ROCKSDB_COL_FAMILY), Pair::getValue);
+  public ClosableIterator<R> iterator() {
+    return new CloseableMappingIterator<Pair<T, R>, R>(getRocksDb().closableIterator(ROCKSDB_COL_FAMILY), Pair::getValue);
   }
 
   /**
@@ -155,7 +155,8 @@ public final class RocksDbDiskMap<T extends Serializable, R> extends DiskMap<T, 
 
   @Override
   public Stream<R> valueStream() {
-    return StreamSupport.stream(Spliterators.spliteratorUnknownSize(iterator(), 0), false);
+    ClosableIterator<R> iterator = iterator();
+    return StreamSupport.stream(Spliterators.spliteratorUnknownSize(iterator, 0), false).onClose(iterator::close);
   }
 
   @Override
