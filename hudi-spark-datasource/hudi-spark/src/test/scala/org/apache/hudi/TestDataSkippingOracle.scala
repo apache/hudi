@@ -37,7 +37,7 @@ import org.apache.hudi.testutils.HoodieSparkClientTestBase
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
-import org.apache.spark.sql.catalyst.expressions.{And, BinaryComparison, Cast, Expression, FromUTCTimestamp, LessThan, Literal, RuntimeReplaceable, TimeZoneAwareExpression, ToUTCTimestamp}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, Cast, Expression, FromUTCTimestamp, LessThan, Literal, RuntimeReplaceable, TimeZoneAwareExpression, ToUTCTimestamp}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.hudi.DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr
@@ -88,10 +88,11 @@ object TestDataSkippingOracle {
   case class Dim(ansi: Boolean, timeZone: String)
 
   // Files are written once in UTC and queried under arbitrary session confs
-  val DIMS: Seq[Dim] = for {
+  // America/St_Johns used to fall back across midnight, so its local date ran backwards (until 2010)
+  val DIMS: Seq[Dim] = (for {
     ansi <- Seq(false, true)
     tz <- Seq("UTC", "America/New_York", "Asia/Kolkata")
-  } yield Dim(ansi, tz)
+  } yield Dim(ansi, tz)) :+ Dim(ansi = false, "America/St_Johns")
 
   // ---------------------------------------------------------------------------------------------
   // Schema and value pools
@@ -133,9 +134,13 @@ object TestDataSkippingOracle {
   def edgeValues(column: String, profile: Profile): Seq[Any] = (column, profile) match {
     case ("i", Edge) => Seq(Int.MinValue, Int.MinValue + 1, -1000, -3, -2, -1, 0, 1, 2, 3, 5, 7, 100, 1000, Int.MaxValue - 1, Int.MaxValue)
     case ("i", Clean) => Seq(-1000, -3, -2, -1, 0, 1, 2, 3, 5, 7, 100, 1000)
-    case ("l", Edge) => Seq(Long.MinValue, Long.MinValue + 1, -86400L, -1L, 0L, 1L, 2L, 3L, Int.MaxValue.toLong, Int.MaxValue + 1L,
-      1773000000L, 1793500000L, 1793502000L, 1793506000L, 253402300799L, 253402300800L, Long.MaxValue - 1, Long.MaxValue)
-    case ("l", Clean) => Seq(-86400L, -1L, 0L, 1L, 2L, 3L, 1773000000L, 1793500000L, 1793502000L, 1793506000L)
+    // as seconds since the epoch: the last offset change of Asia/Kolkata (-764145000) and the last fall-back
+    // of America/St_Johns across midnight (1289097060), next to the transitions of the timestamps below
+    case ("l", Edge) => Seq(Long.MinValue, Long.MinValue + 1, -764145001L, -764145000L, -86400L, -1L, 0L, 1L, 2L, 3L,
+      Int.MaxValue.toLong, Int.MaxValue + 1L, 1289097030L, 1289097060L, 1773000000L, 1793500000L, 1793502000L, 1793506000L,
+      253402300799L, 253402300800L, Long.MaxValue - 1, Long.MaxValue)
+    case ("l", Clean) => Seq(-764145001L, -764145000L, -86400L, -1L, 0L, 1L, 2L, 3L, 1289097030L, 1289097060L, 1773000000L,
+      1793500000L, 1793502000L, 1793506000L)
     case ("sh", Edge) => Seq(Short.MinValue, (Short.MinValue + 1).toShort, -1.toShort, 0.toShort, 1.toShort, 2.toShort, 300.toShort,
       (Short.MaxValue - 1).toShort, Short.MaxValue)
     case ("sh", Clean) => Seq(-300.toShort, -1.toShort, 0.toShort, 1.toShort, 2.toShort, 300.toShort)
@@ -153,13 +158,19 @@ object TestDataSkippingOracle {
     case ("dt", _) => Seq("1900-01-01", "1969-12-31", "1970-01-01", "2023-12-31", "2024-01-01", "2024-01-31", "2024-02-01", "2024-02-29",
       "2024-03-01", "2024-12-31", "2025-01-01", "2026-02-20", "2026-03-08", "2026-03-15", "2026-11-01", "2026-12-31").map(Date.valueOf)
     // America/New_York spring-forward (2026-03-08 07:00Z) and fall-back (2026-11-01 06:00Z), midnight UTC,
-    // Asia/Kolkata midnight (18:30Z), epoch, pre-1970
-    case ("ts", _) => Seq("1960-06-01T00:00:00Z", "1969-12-31T23:00:00Z", "1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000001Z",
+    // Asia/Kolkata midnight (18:30Z), epoch, pre-1970. Zones without DST today still changed their offset:
+    // Asia/Kolkata last on 1945-10-14 17:30Z and Asia/Shanghai on 1991-09-14 17:00Z. America/St_Johns fell
+    // back from 00:01 to 23:01 of the day before on 2010-11-07 02:31Z. The last timestamp is in year 10000
+    // east of UTC
+    case ("ts", _) => Seq("1945-10-14T16:00:00Z", "1945-10-14T17:29:59Z", "1945-10-14T17:30:00Z", "1945-10-14T18:10:00Z",
+      "1960-06-01T00:00:00Z", "1969-12-31T23:00:00Z", "1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000001Z",
+      "1991-09-14T16:30:00Z", "1991-09-14T16:59:59Z", "1991-09-14T17:00:00Z", "1991-09-14T17:20:00Z",
+      "2010-11-07T02:20:00Z", "2010-11-07T02:30:30Z", "2010-11-07T02:31:00Z", "2010-11-07T03:00:00Z", "2010-11-07T03:31:00Z",
       "2026-03-08T01:59:59Z", "2026-03-08T02:30:00Z", "2026-03-08T03:00:00Z", "2026-03-08T06:59:59Z", "2026-03-08T07:00:00Z",
       "2026-03-08T07:30:00Z", "2026-03-14T23:59:59Z", "2026-03-15T00:00:00Z", "2026-03-15T00:00:01Z", "2026-03-15T10:00:00Z",
       "2026-03-15T18:29:59Z", "2026-03-15T18:30:00Z", "2026-11-01T04:59:59Z", "2026-11-01T05:30:00Z", "2026-11-01T05:40:00Z",
       "2026-11-01T05:50:00Z", "2026-11-01T05:59:59Z", "2026-11-01T06:00:00Z", "2026-11-01T06:10:00Z", "2026-11-01T06:20:00Z",
-      "2026-11-01T06:30:00Z", "2026-11-01T07:00:00Z").map(ts)
+      "2026-11-01T06:30:00Z", "2026-11-01T07:00:00Z", "9999-12-31T20:00:00Z").map(ts)
   }
 
   private def randomValue(column: String, rnd: Random): Any = column match {
@@ -247,13 +258,14 @@ object TestDataSkippingOracle {
   // ---------------------------------------------------------------------------------------------
   // Transform templates. Every function family of the data skipping range rules (RangeRules) is
   // exercised with order-preserving and order-breaking parameters; `control` templates are not
-  // whitelisted and are left out of compound predicates.
+  // whitelisted and are left out of compound predicates. The function probe (discoverTemplates) adds
+  // templates for what the rules range in a shape that none of these has.
   // ---------------------------------------------------------------------------------------------
 
   case class Template(id: String, column: String, fn: String => String, control: Boolean = false)
 
   val DATE_FORMATS: Seq[String] = Seq("yyyy-MM-dd", "yyyy-MM-dd HH:mm", "yyyyMMdd", "dd-MM-yyyy", "MM/dd/yyyy", "EEE")
-  val ZONES: Seq[String] = Seq("America/New_York", "Asia/Kolkata", "UTC")
+  val ZONES: Seq[String] = Seq("America/New_York", "Asia/Kolkata", "Asia/Shanghai", "UTC")
   // collated strings only exist on Spark 4: UTF8_LCASE folds case, UNICODE sorts by ICU rules
   val CAST_TARGETS: Seq[String] = Seq("TINYINT", "SMALLINT", "INT", "BIGINT", "DOUBLE", "DECIMAL(10,2)", "DECIMAL(3,1)",
     "DECIMAL(20,4)", "STRING", "DATE", "TIMESTAMP") ++
@@ -338,10 +350,27 @@ object TestDataSkippingOracle {
     b.result()
   }
 
-  // Expression classes matched by RangeRules; keep in sync when a rule gains or loses an arm
-  val WHITELIST_ARMS: Seq[String] = Seq("DateFormatClass", "DateAdd", "DateSub", "DateDiff", "FromUnixTime", "FromUTCTimestamp",
-    "ToUnixTimestamp", "UnixTimestamp", "GetTimestamp", "ToUTCTimestamp", "Left", "Add", "Multiply", "Divide", "Exp", "Expm1", "Log",
-    "Log10", "Log1p", "Log2", "ShiftLeft", "ShiftRight", "Cast", "AttributeReference")
+  // Constants tried next to the column when the built-in functions are probed, see discoverTemplates
+  val PROBE_CONSTANTS: Seq[String] = Seq("1", "2", "-1", "'yyyy-MM-dd'", "'MM'", "'UTC'", "DATE'2024-01-01'")
+
+  // Ways to call a function `f` on a column `x`, by number of arguments: alone, with a constant on
+  // either side, and with two constants
+  // Floors on the calls the probe resolves and on those the rules derive a range for, so that a probe
+  // which stopped reaching the rules can not pass
+  val MIN_PROBE_RESOLVED = 5000
+  val MIN_PROBE_RANGED = 150
+
+  val PROBE_FORMS: Seq[(Int, (String, String) => String)] =
+    Seq[(Int, (String, String) => String)]((1, (f, x) => s"$f($x)")) ++
+      PROBE_CONSTANTS.flatMap(k => Seq[(Int, (String, String) => String)]((2, (f, x) => s"$f($x, $k)"), (2, (f, x) => s"$f($k, $x)"))) ++
+      Seq[(Int, (String, String) => String)]((3, (f, x) => s"$f($x, 1, 2)"))
+
+  /**
+   * @param templates templates for the built-in functions the rules derive a range through in a shape
+   *                  no hand-written template has
+   * @param resolved  probed calls that Spark resolves, and ranged those the rules derive a range for
+   */
+  case class Discovery(templates: Seq[ResolvedTemplate], functions: Int, resolved: Int, ranged: Int, seconds: Double)
 
   val COMPARISON_SHAPES: Seq[String] = Seq("eq", "eq_r", "lt", "lt_r", "le", "le_r", "gt", "gt_r", "ge", "ge_r", "ne", "in", "inset",
     "not_in", "isnull", "isnotnull")
@@ -446,9 +475,9 @@ object TestDataSkippingOracle {
   /**
    * @param matched    units (files or partitions) holding at least one row for which the predicate is TRUE
    * @param candidates units kept by data skipping, None if nothing was pruned
-   * @param failed     whether candidate computation threw
+   * @param failure    the error candidate computation threw, if any
    */
-  case class Outcome(matched: Set[Int], candidates: Option[Set[Int]], filters: Seq[Expression], failed: Boolean) {
+  case class Outcome(matched: Set[Int], candidates: Option[Set[Int]], filters: Seq[Expression], failure: Option[String]) {
     def violations: Set[Int] = candidates.map(c => matched -- c).getOrElse(Set.empty)
   }
 
@@ -466,6 +495,8 @@ object TestDataSkippingOracle {
     var pruning = 0
     val skipped: mutable.Map[String, Int] = mutable.TreeMap[String, Int]().withDefaultValue(0)
     val failures: mutable.Map[String, Int] = mutable.TreeMap[String, Int]().withDefaultValue(0)
+    // predicate and error of the first failure
+    var firstFailure: Option[(String, String)] = None
     private val violationCounts = mutable.TreeMap[String, Int]().withDefaultValue(0)
     private val smallest = mutable.HashMap[String, Counterexample]()
 
@@ -483,7 +514,7 @@ object TestDataSkippingOracle {
         s"${ds.rows.size} rows, unindexed files ${ds.unindexedFiles.toSeq.sorted.mkString("[", ",", "]")}, " +
         s"unindexed partitions ${ds.unindexedPartitions.toSeq.sorted.mkString("[", ",", "]")}"))
       println(s"$tag evaluated=$evaluated pruned_something=$pruning skipped=${skipped.mkString(", ")}")
-      println(s"$tag candidate computation failures (${if (path == CSI) "fallback to no pruning" else "query would fail"}): " +
+      println(s"$tag candidate computation failures (fallback to no pruning): " +
         s"${failures.values.sum} ${failures.toSeq.sortBy(-_._2).take(15).map { case (k, v) => s"$k=$v" }.mkString(", ")}")
       println(s"$tag ${violationCounts.size} violation signatures (${violationCounts.values.sum} violating predicate/unit pairs):")
       violationCounts.foreach { case (signature, count) =>
@@ -491,11 +522,19 @@ object TestDataSkippingOracle {
       }
     }
 
-    def sanityFailure(armProblems: Seq[String]): Option[String] = {
-      val problems = armProblems ++
+    def sanityFailure(probeProblems: Seq[String]): Option[String] = {
+      val problems = probeProblems ++
         (if (evaluated < path.minEvaluated) Seq(s"only $evaluated predicates evaluated, expected at least ${path.minEvaluated}") else Nil) ++
         (if (pruning < path.minPruning) Seq(s"only $pruning predicates pruned anything, expected at least ${path.minPruning}") else Nil)
       if (problems.isEmpty) None else Some(problems.mkString("; "))
+    }
+
+    // A failure only costs pruning (production falls back to keeping every file or partition), which is
+    // why it is reported apart from the violations
+    def computationFailure: Option[String] = firstFailure.map { case (sql, error) =>
+      val listed = failures.toSeq.sortBy(-_._2).take(8).map { case (k, v) => s"$k ($v)" }.mkString(", ")
+      s"Candidate computation failed for ${failures.values.sum} predicates, by template: $listed" +
+        s"${if (failures.size > 8) ", ..." else ""}\nFirst failure: $sql\n    $error"
     }
 
     def violationFailure(test: TestDataSkippingOracle): Option[String] = {
@@ -611,18 +650,22 @@ object TestDataSkippingOracle {
     when(metaClient.getIndexForMetadataPartition(PARTITION_NAME_COLUMN_STATS)).thenReturn(HOption.of(definition))
     when(metaClient.getTableConfig).thenReturn(tableConfig)
     when(tableConfig.getTableInitialVersion).thenReturn(HoodieTableVersion.NINE)
+    when(tableConfig.getTableVersion).thenReturn(HoodieTableVersion.current())
     metaClient
   }
 
   /**
-   * Outcome of the oracle for one index path: the failure message, if any, of the sanity test and of the
-   * violation test
+   * Outcome of the oracle for one index path: the failure message, if any, of the sanity test, of the
+   * violation test and of the test that candidate computation never fails
    */
-  case class OracleRun(sanity: Option[String], violations: Option[String])
+  case class OracleRun(sanity: Option[String], violations: Option[String], failures: Option[String])
 
   // NOTE: Surefire reruns failing tests (rerunFailingTestsCount), which re-invokes the test factories; the
   //       oracle is deterministic, so reruns within the JVM reuse its outcome instead of running it again
   private val ORACLE_RUNS = mutable.HashMap[String, OracleRun]()
+
+  // The function probe does not depend on the index path, so both paths share its outcome
+  private var DISCOVERY: Option[Discovery] = None
 
   private val METADATA_CONFIG = HoodieMetadataConfig.newBuilder().enable(true).build()
 
@@ -669,15 +712,21 @@ object TestDataSkippingOracle {
 /**
  * Property test for data skipping in which the raw data is the reference answer: for every generated
  * predicate, every file (column stats) or partition (partition stats) holding a row for which Spark
- * evaluates the predicate to TRUE must survive the production pruning path.
+ * evaluates the optimized filter to TRUE must survive the production pruning path.
  *
  * Files are real parquet files, stats are read back from their footers and turned into metadata table
  * records the way the writer does, and candidates are computed through
  * [[ColumnStatsIndexSupport.computeCandidateFileNames]] and [[PartitionStatsIndexSupport.prunePartitions]],
  * fed with the conjuncts of the optimized filter, as a query would.
  *
- * The oracle runs once per index path. Violations are reported by a signature built from the generator ids
- * of [[TestDataSkippingOracle.TEMPLATES]] (stable across Spark versions), with the smallest counterexample.
+ * Predicates are built from the hand-written [[TestDataSkippingOracle.TEMPLATES]] and from the templates
+ * that the function probe derives from the function registry of the Spark version under test, so a range
+ * rule that gains an arm is checked without a change here.
+ *
+ * The oracle runs once per index path, as three tests: a sanity check of the harness, no matching file or
+ * partition is pruned, and candidate computation never fails (a failure makes production fall back to no
+ * pruning). Violations are reported by a signature built from the generator ids of the templates (stable
+ * across Spark versions), with the smallest counterexample.
  */
 class TestDataSkippingOracle extends HoodieSparkClientTestBase {
 
@@ -707,15 +756,31 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
         override def execute(): Unit = failure.foreach(f => fail[Unit](s"[$name] $f"))
       })
     Seq(test(s"${path.id}: harness sanity", run.sanity),
-      test(s"${path.id}: no matching ${if (path == CSI) "file" else "partition"} is pruned", run.violations)).asJava.stream()
+      test(s"${path.id}: no matching ${if (path == CSI) "file" else "partition"} is pruned", run.violations),
+      test(s"${path.id}: candidate computation never fails", run.failures)).asJava.stream()
   }
 
   private def runOracle(path: IndexPath): OracleRun = {
     val startNanos = System.nanoTime()
+    rewrittenByOptimizer.clear()
     val datasets = (0 until NUM_DATASETS).map(idx => writeDataset(idx, if (idx < NUM_DATASETS - 1) Edge else Clean))
-    val templates = resolveTemplates()
+    val hand = resolveTemplates()
+    val discovery = DISCOVERY.getOrElse {
+      DISCOVERY = Some(discoverTemplates(hand, datasets.head))
+      DISCOVERY.get
+    }
+    val templates = hand ++ discovery.templates
     val results = new Results(path)
-    val armProblems = checkArmCoverage(templates, datasets.head, print = path == CSI)
+    println(s"[oracle:${path.id}] ${hand.size} hand-written templates; function probe: ${discovery.functions} functions, " +
+      s"${discovery.resolved} calls resolved, ${discovery.ranged} derive a range, ${discovery.templates.size} templates added " +
+      f"(${discovery.seconds}%.1fs): ${discovery.templates.map(rt => s"${rt.template.id} on ${rt.template.column}").mkString(", ")}")
+    val probeProblems =
+      if (discovery.resolved < MIN_PROBE_RESOLVED || discovery.ranged < MIN_PROBE_RANGED) {
+        Seq(s"the function probe resolved ${discovery.resolved} calls, of which ${discovery.ranged} derive a range, " +
+          s"expected at least $MIN_PROBE_RESOLVED and $MIN_PROBE_RANGED")
+      } else {
+        Seq.empty
+      }
 
     DIMS.zipWithIndex.foreach { case (dim, dimIdx) =>
       withDim(dim) {
@@ -732,7 +797,9 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
     }
 
     results.printSummary(datasets)
-    val run = OracleRun(results.sanityFailure(armProblems), results.violationFailure(this))
+    println(s"[oracle:${path.id}] ${rewrittenByOptimizer.size} predicates whose optimized filter matches other rows than the " +
+      s"predicate as written${rewrittenByOptimizer.headOption.map { case (dim, sql) => s", for ex under ${dim.timeZone}: $sql" }.getOrElse("")}")
+    val run = OracleRun(results.sanityFailure(probeProblems), results.violationFailure(this), results.computationFailure)
     println(f"[oracle:${path.id}] finished in ${(System.nanoTime() - startNanos) / 1e9}%.1fs")
     run
   }
@@ -742,8 +809,11 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
       case Left(reason) => results.skipped(reason) += 1
       case Right(outcome) =>
         results.evaluated += 1
-        if (outcome.failed) {
+        outcome.failure.foreach { error =>
           results.failures(pred.templateIds.mkString("+")) += 1
+          if (results.firstFailure.isEmpty) {
+            results.firstFailure = Some((pred.sql, error))
+          }
         }
         if (outcome.candidates.exists(_.size < ds.unitCount(path))) {
           results.pruning += 1
@@ -811,16 +881,16 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
       for {
         filters <- plan(dim, ds, sql)
         fids <- oracleCache.getOrElseUpdate((ds.idx, dim, sql), try {
-          Right(oracle(ds, Seq(sql)).head)
+          Right(oracle(dim, ds, Seq(sql)).head)
         } catch {
           case NonFatal(_) => Left("raw_eval_error")
         })
       } yield {
-        val (candidates, failed) = path match {
+        val (candidates, failure) = path match {
           case CSI => computeFileCandidates(ds, complete, filters)
           case PSI => computePartitionCandidates(ds, complete, filters)
         }
-        Outcome(path.unitsOf(ds, fids), candidates, filters, failed)
+        Outcome(path.unitsOf(ds, fids), candidates, filters, failure)
       }
     })
 
@@ -834,7 +904,7 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
   private def prefetchOracle(dim: Dim, ds: OracleDataset, sqls: Seq[String]): Unit = {
     def run(batch: Seq[String]): Unit = {
       try {
-        batch.zip(oracle(ds, batch)).foreach { case (sql, fids) => oracleCache((ds.idx, dim, sql)) = Right(fids) }
+        batch.zip(oracle(dim, ds, batch)).foreach { case (sql, fids) => oracleCache((ds.idx, dim, sql)) = Right(fids) }
       } catch {
         case NonFatal(_) if batch.size > 1 =>
           val (left, right) = batch.splitAt(batch.size / 2)
@@ -846,11 +916,32 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
     sqls.filter(sql => plan(dim, ds, sql).isRight && !oracleCache.contains((ds.idx, dim, sql))).grouped(ORACLE_BATCH).foreach(run)
   }
 
-  // fids holding a row for which the predicate is TRUE, with Spark three-valued semantics
-  private def oracle(ds: OracleDataset, sqls: Seq[String]): Seq[Set[Int]] = {
-    val matches = ds.rawDf.select(col("fid") +: sqls.map(expr): _*).collect()
-    sqls.indices.map(i => matches.filter(r => !r.isNullAt(i + 1) && r.getBoolean(i + 1)).map(_.getInt(0)).toSet)
+  /**
+   * fids holding a row for which the filter is TRUE, with Spark three-valued semantics. The filter is the
+   * optimized one, which is what data skipping is handed and what Spark evaluates on the rows of the files
+   * that are kept. The predicate as written is evaluated next to it: where the two differ, the optimizer
+   * changed what the query returns before data skipping saw the filter, which is counted apart (for ex,
+   * Spark turns `to_date(ts) = d` into a range of timestamps, which loses the rows of a local date that
+   * repeats when clocks fall back across midnight).
+   */
+  private def oracle(dim: Dim, ds: OracleDataset, sqls: Seq[String]): Seq[Set[Int]] = {
+    val rawAttributes = ds.rawDf.queryExecution.analyzed.output.map(a => a.name -> a).toMap
+    val optimized = sqls.map { sql =>
+      val filter = plan(dim, ds, sql).toOption.get.reduce(And).transform { case a: AttributeReference => rawAttributes(a.name) }
+      sparkAdapter.createColumnFromExpression(filter)
+    }
+    val matches = ds.rawDf.select(col("fid") +: (optimized ++ sqls.map(expr)): _*).collect()
+    def fids(i: Int): Set[Int] = matches.filter(r => !r.isNullAt(i + 1) && r.getBoolean(i + 1)).map(_.getInt(0)).toSet
+    sqls.indices.map { i =>
+      if (fids(i) != fids(sqls.size + i)) {
+        rewrittenByOptimizer += ((dim, sqls(i)))
+      }
+      fids(i)
+    }
   }
+
+  // predicates for which the optimized filter matches other rows than the predicate as written
+  private val rewrittenByOptimizer = mutable.LinkedHashSet[(Dim, String)]()
 
   private def optimizedFilters(df: DataFrame, sql: String): Either[String, Seq[Expression]] = {
     try {
@@ -864,23 +955,23 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
   }
 
   // Mirrors the Fallback mode of SparkBaseIndexSupport#computeCandidateIsStrict: a failure disables pruning
-  private def computeFileCandidates(ds: OracleDataset, complete: Boolean, filters: Seq[Expression]): (Option[Set[Int]], Boolean) = {
+  private def computeFileCandidates(ds: OracleDataset, complete: Boolean, filters: Seq[Expression]): (Option[Set[Int]], Option[String]) = {
     try {
       val referencedColumns = collectReferencedColumns(spark, filters, TABLE_SCHEMA)
       val names = ds.csi(complete).computeCandidateFileNames(ds.fileIndex, filters, referencedColumns, ds.fileSlices,
         shouldPushDownFilesFilter = false)
-      (names.map(_.map(ds.fidByFileName)), false)
+      (names.map(_.map(ds.fidByFileName)), None)
     } catch {
-      case NonFatal(_) => (None, true)
+      case NonFatal(e) => (None, Some(e.toString.linesIterator.next()))
     }
   }
 
-  // NOTE: Production calls prunePartitions outside of any fallback, so a failure here fails the query
-  private def computePartitionCandidates(ds: OracleDataset, complete: Boolean, filters: Seq[Expression]): (Option[Set[Int]], Boolean) = {
+  // Mirrors the Fallback mode as well: a failure keeps every partition
+  private def computePartitionCandidates(ds: OracleDataset, complete: Boolean, filters: Seq[Expression]): (Option[Set[Int]], Option[String]) = {
     try {
-      (ds.psi(complete).prunePartitions(ds.fileIndex, filters).map(_.map(ds.partitions.indexOf(_))), false)
+      (ds.psi(complete).prunePartitions(ds.fileIndex, filters).map(_.map(ds.partitions.indexOf(_))), None)
     } catch {
-      case NonFatal(_) => (None, true)
+      case NonFatal(e) => (None, Some(e.toString.linesIterator.next()))
     }
   }
 
@@ -1209,45 +1300,116 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
       s"null_bound=${if (nullBound.isEmpty) "none" else nullBound.mkString(",")}"
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Function probe
+  // ---------------------------------------------------------------------------------------------
+
   /**
-   * Prints, for every arm of the order-preserving whitelist (RangeRules), which templates exercise it
-   * (directly or as the replacement of a RuntimeReplaceable) and whether the optimized expression
-   * actually derives a range through the production rules ([[TermRange.derive]]) on this Spark version
-   * (RuntimeReplaceable expressions are rewritten before Hudi sees them)
+   * Templates for the built-in functions that the production rules derive a range through in a shape no
+   * hand-written template has, so that a rule which gains an arm is checked without a template of its own.
+   * Every function of the registry of this Spark version is called on a column of every type, in the
+   * [[PROBE_FORMS]]; a call is kept when [[TermRange.derive]] ranges its optimized form.
    */
-  private def checkArmCoverage(templates: Seq[ResolvedTemplate], ds: OracleDataset, print: Boolean): Seq[String] =
-    withDim(Dim(ansi = false, "UTC")) {
-      val exercised = mutable.LinkedHashMap[String, mutable.Buffer[String]]()
-      val reached = mutable.LinkedHashMap[String, mutable.Buffer[String]]()
-      templates.foreach { rt =>
-        val column = COLUMNS.find(_.name == rt.template.column).get
-        val label = rt.template.fn(column.name)
-        // some arms only appear once a RuntimeReplaceable is replaced (for ex, GetTimestamp under to_timestamp)
-        val replaced = rt.resolved.transformUp { case r: RuntimeReplaceable => r.replacement }
-        val nodes = rt.resolved.collect { case e => e } ++ replaced.collect { case e => e }
-        nodes.foreach(e => if (WHITELIST_ARMS.contains(e.getClass.getSimpleName)) {
-          exercised.getOrElseUpdate(e.getClass.getSimpleName, mutable.Buffer()) += label
-        })
-        val value = ds.values(column.name).headOption.getOrElse(ds.pools(column.name).head)
-        optimizedFilters(ds.parquetDf, s"(${rt.template.fn(column.name)}) = (${rt.template.fn(sqlLiteral(value, column.dataType))})")
-          .toOption.toSeq.flatten
-          .collect { case c: BinaryComparison => c.children.filter(_.references.nonEmpty) }
-          .flatten
-          .filter(side => TermRange.derive(side, ColumnStatsSource(side.references.map(_.name).toSeq)).isDefined)
-          .foreach(_.foreach(e => if (WHITELIST_ARMS.contains(e.getClass.getSimpleName)) {
-            reached.getOrElseUpdate(e.getClass.getSimpleName, mutable.Buffer()) += label
-          }))
-      }
-      if (print) {
-        println(s"[oracle] whitelist arm coverage (${templates.size} templates resolved):")
-        WHITELIST_ARMS.foreach { arm =>
-          val ex = exercised.get(arm).map(_.distinct).getOrElse(Seq.empty)
-          val re = reached.get(arm).map(_.distinct).getOrElse(Seq.empty)
-          val examples = (if (re.nonEmpty) re else ex).take(2).mkString("; ")
-          println(f"    $arm%-18s exercised=${ex.size}%3d reached_matcher=${re.size}%3d e.g. $examples")
+  private def discoverTemplates(hand: Seq[ResolvedTemplate], ds: OracleDataset): Discovery = withDim(Dim(ansi = false, "UTC")) {
+    val startNanos = System.nanoTime()
+    val registry = spark.sessionState.functionRegistry
+    val names = registry.listFunction().map(_.funcName).distinct.sorted
+    val covered = mutable.Set[String]() ++ hand.flatMap(rt => rangedShapes(ds, rt.template))
+    // one probe per type; a kept call becomes a template on every column of that type
+    val columnsByType = COLUMNS.groupBy(_.dataType).values.toSeq.sortBy(_.head.name)
+    val found = mutable.Buffer[ResolvedTemplate]()
+    var resolved = 0
+    var ranged = 0
+    for {
+      name <- names
+      (_, form) <- PROBE_FORMS
+      columns <- columnsByType
+    } {
+      val fn: String => String = x => form(s"`$name`", x)
+      resolve(fn(columns.head.name)).filter(isProbeable).foreach { e =>
+        resolved += 1
+        if (mayDeriveRange(e)) {
+          val shapes = rangedShapes(ds, Template("probe", columns.head.name, fn))
+          if (shapes.nonEmpty) {
+            ranged += 1
+          }
+          if (shapes.exists(!covered.contains(_))) {
+            covered ++= shapes
+            found ++= columns.flatMap(c => resolve(fn(c.name)).map(r => ResolvedTemplate(Template(s"auto:${form(name, "x")}", c.name, fn), r)))
+          }
         }
       }
-      val unexercised = WHITELIST_ARMS.filterNot(exercised.contains)
-      if (unexercised.isEmpty) Seq.empty else Seq(s"whitelist arms not exercised by any template: ${unexercised.mkString(", ")}")
     }
+    Discovery(found.toSeq, names.size, resolved, ranged, (System.nanoTime() - startNanos) / 1e9)
+  }
+
+  private def resolve(sql: String): Option[Expression] =
+    try {
+      Some(resolveExpr(spark, sql, TABLE_SCHEMA)).filter(_.resolved)
+    } catch {
+      case NonFatal(_) => None
+    }
+
+  // NOTE: Some calls resolve with arguments they do not take and then throw on `dataType`
+  private def isProbeable(e: Expression): Boolean =
+    try {
+      e.deterministic && isOrdered(e.dataType)
+    } catch {
+      case NonFatal(_) => false
+    }
+
+  private def isOrdered(dataType: DataType): Boolean = dataType match {
+    case IntegerType | LongType | ShortType | ByteType | DoubleType | FloatType | BooleanType | DateType | TimestampType => true
+    case _: DecimalType | _: StringType => true
+    case _ => false
+  }
+
+  private def derivesRange(term: Expression): Boolean =
+    try {
+      term.references.nonEmpty && !term.isInstanceOf[AttributeReference] &&
+        TermRange.derive(term, ColumnStatsSource(term.references.map(_.name).toSeq)).isDefined
+    } catch {
+      case NonFatal(_) => false
+    }
+
+  // Cheap screen ahead of the optimizer: the call as resolved, or with its RuntimeReplaceable expressions
+  // replaced and its constants folded
+  private def mayDeriveRange(e: Expression): Boolean = derivesRange(e) || {
+    val replaced = e.transformUp { case r: RuntimeReplaceable => r.replacement }
+    derivesRange(replaced.transformUp {
+      case c if c.foldable && !c.isInstanceOf[Literal] =>
+        try {
+          Literal.create(c.eval(), c.dataType)
+        } catch {
+          case NonFatal(_) => c
+        }
+    })
+  }
+
+  /**
+   * Shapes of the terms of `fn(column) = fn(literal)` that the production rules derive a range for, once
+   * the filter went through the optimizer as in a query (RuntimeReplaceable expressions are rewritten and
+   * constants folded before Hudi sees them). Empty if the rules derive none.
+   */
+  private def rangedShapes(ds: OracleDataset, template: Template): Seq[String] = {
+    val column = COLUMNS.find(_.name == template.column).get
+    // a literal the function maps to NULL folds the filter away, hence a few attempts
+    val values = (ds.values(column.name) ++ ds.pools(column.name)).distinct.take(4)
+    values.view.map { value =>
+      optimizedFilters(ds.parquetDf, s"(${template.fn(column.name)}) = (${template.fn(sqlLiteral(value, column.dataType))})")
+        .toOption.toSeq.flatten
+        .collect { case c: BinaryComparison => c.children }
+        .flatten
+        .filter(derivesRange)
+        .map(shape)
+    }.find(_.nonEmpty).getOrElse(Seq.empty)
+  }
+
+  // The expression classes of a term, with its literals and columns reduced to their types
+  private def shape(e: Expression): String = e match {
+    case l: Literal => l.dataType.simpleString
+    case a: AttributeReference => s"col:${a.dataType.simpleString}"
+    case c: Cast => s"Cast>${c.dataType.simpleString}(${shape(c.child)})"
+    case other => other.getClass.getSimpleName + other.children.map(shape).mkString("(", ",", ")")
+  }
 }
