@@ -18,6 +18,8 @@
 package org.apache.spark.sql.hudi.execution
 
 import org.apache.hudi.SparkAdapterSupport
+import org.apache.hudi.exception.HoodieDuplicateKeyException
+import org.apache.hudi.table.action.commit.HoodieWriteHelper
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -33,12 +35,21 @@ import scala.collection.mutable.ArrayBuffer
 /**
  * The rows of the input row of each key that `ordering` puts first, the others dropped, as combining the input rows
  * of a key keeps one. An input row comes as one row per stored row it is written against, or as one row where it is
- * not located, and its rows share the values `ordering` reads, which tell the input rows of a key apart.
+ * not located, and its rows share the values `ordering` reads, which tell the input rows of a key apart. With
+ * `failsOnDuplicateInserts`, a key with more than one row that is not `located` fails, as the duplicate key check of
+ * the inserts of a MERGE INTO fails.
  *
- * @param keys     the keys the input rows are combined by.
- * @param ordering the order of the input rows of a key, the one to keep first.
+ * @param keys      the keys the input rows are combined by.
+ * @param ordering  the order of the input rows of a key, the one to keep first.
+ * @param located   whether the row is located in the table.
+ * @param recordKey the record key of the row.
  */
-case class FirstInputRowOfKey(keys: Seq[Expression], ordering: Seq[SortOrder], child: LogicalPlan) extends UnaryNode {
+case class FirstInputRowOfKey(keys: Seq[Expression],
+                              ordering: Seq[SortOrder],
+                              located: Expression,
+                              recordKey: Expression,
+                              failsOnDuplicateInserts: Boolean,
+                              child: LogicalPlan) extends UnaryNode {
 
   override def output: Seq[Attribute] = child.output
 
@@ -48,9 +59,11 @@ case class FirstInputRowOfKey(keys: Seq[Expression], ordering: Seq[SortOrder], c
 object FirstInputRowOfKey extends SparkAdapterSupport {
 
   /** [[FirstInputRowOfKey]] as a plan over the plan of `rows`. */
-  def of(rows: DataFrame, keys: Seq[Expression], ordering: Seq[SortOrder]): DataFrame = {
+  def of(rows: DataFrame, keys: Seq[Expression], ordering: Seq[SortOrder], located: Expression, recordKey: Expression,
+         failsOnDuplicateInserts: Boolean): DataFrame = {
     FirstInputRowOfKeyStrategy.register(rows.sparkSession)
-    sparkAdapter.getUnsafeUtils.createDataFrameFrom(rows.sparkSession, FirstInputRowOfKey(keys, ordering, rows.queryExecution.analyzed))
+    sparkAdapter.getUnsafeUtils.createDataFrameFrom(rows.sparkSession,
+      FirstInputRowOfKey(keys, ordering, located, recordKey, failsOnDuplicateInserts, rows.queryExecution.analyzed))
   }
 }
 
@@ -58,7 +71,9 @@ object FirstInputRowOfKey extends SparkAdapterSupport {
 object FirstInputRowOfKeyStrategy extends SparkStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case first: FirstInputRowOfKey => FirstInputRowOfKeyExec(first.keys, first.ordering, planLater(first.child)) :: Nil
+    case first: FirstInputRowOfKey =>
+      FirstInputRowOfKeyExec(first.keys, first.ordering, first.located, first.recordKey, first.failsOnDuplicateInserts,
+        planLater(first.child)) :: Nil
     case _ => Nil
   }
 
@@ -78,7 +93,12 @@ object FirstInputRowOfKeyStrategy extends SparkStrategy {
  * met so far. Its child comes clustered and sorted by the keys, as a sort-merge join on the keys gives its rows, so
  * the rows of a key are one run, and the node takes the rows as they are.
  */
-case class FirstInputRowOfKeyExec(keys: Seq[Expression], ordering: Seq[SortOrder], child: SparkPlan) extends UnaryExecNode {
+case class FirstInputRowOfKeyExec(keys: Seq[Expression],
+                                  ordering: Seq[SortOrder],
+                                  located: Expression,
+                                  recordKey: Expression,
+                                  failsOnDuplicateInserts: Boolean,
+                                  child: SparkPlan) extends UnaryExecNode {
 
   override def output: Seq[Attribute] = child.output
 
@@ -92,13 +112,15 @@ case class FirstInputRowOfKeyExec(keys: Seq[Expression], ordering: Seq[SortOrder
 
   override protected def doExecute(): RDD[InternalRow] = {
     val input = child.output
-    val (keys, ordering) = (this.keys, this.ordering)
+    val (keys, ordering, located, recordKey, failsOnDuplicateInserts) =
+      (this.keys, this.ordering, this.located, this.recordKey, this.failsOnDuplicateInserts)
     child.execute().mapPartitionsInternal { rows =>
       val keyOf = UnsafeProjection.create(keys, input)
       val orderOf = UnsafeProjection.create(ordering.map(_.child), input)
       val compare = new LazilyGeneratedOrdering(ordering.zipWithIndex.map { case (order, index) =>
         order.copy(child = BoundReference(index, order.child.dataType, order.child.nullable))
       })
+      val locationOf = UnsafeProjection.create(Seq(located, recordKey), input)
       val sorted = rows.buffered
       new Iterator[InternalRow] {
         private var kept: Iterator[InternalRow] = Iterator.empty
@@ -122,8 +144,19 @@ case class FirstInputRowOfKeyExec(keys: Seq[Expression], ordering: Seq[SortOrder
           val key = keyOf(sorted.head).copy()
           var first: UnsafeRow = null
           val rowsOfFirst = ArrayBuffer.empty[InternalRow]
+          var inserts = 0
           while (sorted.hasNext && keyOf(sorted.head) == key) {
             val row = sorted.next()
+            if (failsOnDuplicateInserts) {
+              val location = locationOf(row)
+              if (!location.getBoolean(0)) {
+                inserts += 1
+                if (inserts > 1) {
+                  throw new HoodieDuplicateKeyException(location.getUTF8String(1).toString,
+                    HoodieWriteHelper.DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL)
+                }
+              }
+            }
             val order = orderOf(row)
             val comparison = if (first == null) -1 else compare.compare(order, first)
             if (comparison < 0) {

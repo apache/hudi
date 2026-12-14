@@ -57,7 +57,7 @@ import java.util.Set;
 public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<HoodieRecord<T>>,
     HoodieData<HoodieKey>, HoodieData<WriteStatus>, R> {
 
-  private static final String DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL = "More than one inserted record has this key. "
+  public static final String DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL = "More than one inserted record has this key. "
       + "Set hoodie.datasource.insert.dup.policy to none to keep the duplicates.";
 
   private HoodieWriteHelper() {

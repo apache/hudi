@@ -129,8 +129,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (() => writeConfig.getClusteringUpdatesStrategyClass != classOf[SparkRejectUpdateStrategy[_]].getName
         && (writeConfig.isRollbackPendingClustering || !allowsUpdatesOfPendingClustering(writeConfig)),
         "clustering update strategies other than rejecting the update or leaving it to conflict resolution"),
-      // The rows of a MERGE INTO that no insert clause accepts are only known to its payload in the write handles.
-      (() => writeConfig.isSparkSqlMergeIntoFailingOnDuplicateInserts ||
+      // The rows of a MERGE INTO that no insert clause accepts are only known to its payload in the write handles, and
+      // to the plan that evaluates its clauses.
+      (() => (writeConfig.isSparkSqlMergeIntoFailingOnDuplicateInserts && spec.mergeClauses.isEmpty) ||
         (spec.locationFromMetaColumns && insertDuplicateHandling(spec, writeConfig, tableConfig) != NoDuplicateHandling),
         "duplicate key checks of the rows a MERGE INTO inserts"),
       // The plan that evaluates the clauses of a MERGE INTO counts the rows of a key its join with the stored keys
@@ -606,7 +607,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         (requireVectorDimensions(
           if (movesMatchedRows(spec, writeConfig, tableConfig)) {
             moveMatchedRows(clauseRows, keyGeneratorProps(writeConfig, table.getMetaClient), instantTime,
-              uncombinedRows(spec, writeConfig, prepared.combine).isDefined)
+              uncombinedRows(spec, writeConfig, prepared.combine).exists(_.failsOnMultipleMatches))
           } else {
             clauseRows
           }, spec),
@@ -915,7 +916,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val taking = tagged.withColumn(MERGE_CLAUSE_COL, column(clause)).filter(col(MERGE_CLAUSE_COL).isNotNull)
     val decided = uncombined.map { rows =>
       FirstInputRowOfKey.of(taking, rows.order.keys.map(expressionOf(taking, _)),
-        rows.order.ordering.map(column => SortOrder(expressionOf(taking, column), Descending)))
+        rows.order.ordering.map(column => SortOrder(expressionOf(taking, column), Descending)),
+        IsNotNull(attribute(taking, TAGGED_FILE_ID_COL)), attribute(taking, HoodieRecord.RECORD_KEY_METADATA_FIELD),
+        rows.failsOnDuplicateInserts)
     }.getOrElse(taking)
 
     val taken = attribute(decided, MERGE_CLAUSE_COL)
@@ -1270,15 +1273,18 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /**
    * The rows of a key of a MERGE INTO that the write tags one by one, where it checks them as the upsert of the write
-   * client does with more than one matching a stored record. The rows are combined by `combine` once their clauses are
-   * decided. None where the write combines them before tagging, or does not combine them.
+   * client does: with more than one matching a stored record, or with more than one inserted, where the statement asks
+   * for it. The rows are combined by `combine` once their clauses are decided. None where the write combines them
+   * before tagging, or does not combine them.
    */
   private def uncombinedRows(spec: DataFrameWriteSpec,
                              writeConfig: HoodieWriteConfig,
                              combine: Option[CopyOrder]): Option[UncombinedRows] = {
-    if (spec.mergeClauses.isDefined && failsOnMultipleMatches(spec, writeConfig)) {
+    val multipleMatches = failsOnMultipleMatches(spec, writeConfig)
+    val duplicateInserts = writeConfig.isSparkSqlMergeIntoFailingOnDuplicateInserts
+    if (spec.mergeClauses.isDefined && (multipleMatches || duplicateInserts)) {
       val order = combine.getOrElse(throw new IllegalStateException("The rows of a MERGE INTO that the write checks are not combined"))
-      Some(UncombinedRows(order))
+      Some(UncombinedRows(order, multipleMatches, duplicateInserts))
     } else {
       None
     }
@@ -1967,8 +1973,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
 
   /**
    * The `joined` rows of the input rows of `prepared` with the stored rows of `existing` on `keys`, which fail the write
-   * where more than one input row of a key matches a stored row, for `uncombined` rows: a located one, and a live one
-   * with `matchesLiveOnly`.
+   * where more than one input row of a key matches a stored row, as the `uncombined` rows ask for: a located one, and
+   * a live one with `matchesLiveOnly`.
    */
   private def failingOnMultipleMatches(joined: DataFrame,
                                        prepared: DataFrame,
@@ -1976,7 +1982,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
                                        keys: Seq[Column],
                                        matchesLiveOnly: Boolean,
                                        uncombined: Option[UncombinedRows]): DataFrame = {
-    if (uncombined.isDefined) {
+    if (uncombined.exists(_.failsOnMultipleMatches)) {
       val located = existing(TAGGED_FILE_ID_COL).isNotNull
       val matches = if (matchesLiveOnly) located && coalesce(existing(LIVE_COL), lit(false)) else located
       MultipleMatchesCheck.of(joined, keys.map(expressionOf(joined, _)), expressionOf(joined, prepared(HoodieRecord.RECORD_KEY_METADATA_FIELD)),
@@ -2384,11 +2390,11 @@ object HoodieDataFrameWriter {
   private val LIVE_COL = "_hoodie_live"
   private val MOVED_PARTITION_COL = "_hoodie_moved_partition"
   private val MOVED_INSERT_COL = "_hoodie_moved_insert"
+  private val FIRST_MOVE_COL = "_hoodie_first_move"
   private val ROW_OP_UPSERT = "U"
   private[dataframe] val ROW_OP_DELETE = "D"
   private[dataframe] val ROW_OP_MOVE_DELETE = "M"
   private val DELETE_MARKER_COL = HoodieRecord.HOODIE_IS_DELETED_FIELD
-  private val FIRST_MOVE_COL = "_hoodie_first_move"
 
   /** The columns the write adds to the rows it writes, which an input column of the same name would clash with. */
   private val INTERNAL_COLUMNS = Seq(KEYS_COL, INPUT_ORDER_COL, DELETES_COL, STORED_KEY_COL, STORED_PARTITION_COL,
@@ -2480,10 +2486,11 @@ object HoodieDataFrameWriter {
   private case class CopyOrder(keys: Seq[Column], ordering: Seq[Column])
 
   /**
-   * The rows of a key of a MERGE INTO that the write tags one by one, failing on more than one of them matching a stored
-   * record, and combines by `order` once their clauses are decided.
+   * The rows of a key of a MERGE INTO that the write tags one by one and combines by `order` once their clauses are
+   * decided, failing on more than one of them matching a stored record with `failsOnMultipleMatches`, and on more than
+   * one of them inserted with `failsOnDuplicateInserts`.
    */
-  private case class UncombinedRows(order: CopyOrder)
+  private case class UncombinedRows(order: CopyOrder, failsOnMultipleMatches: Boolean, failsOnDuplicateInserts: Boolean)
 
   /**
    * How the tagging reads the merged file slices of a MERGE INTO that reads the target records of a merge-on-read
