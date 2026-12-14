@@ -24,7 +24,6 @@ import org.apache.hudi.metrics.FlinkStreamReadLagMetrics;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.split.HoodieContinuousSplitBatch;
 import org.apache.hudi.source.split.HoodieContinuousSplitDiscover;
-import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCommits;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSplitProvider;
@@ -37,6 +36,8 @@ import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -66,6 +67,10 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   // Read lag metrics, null when the context has no metric group
   private final FlinkStreamReadLagMetrics lagMetrics;
 
+  // A reader starts with either a restored-splits report or a request for its first split.
+  private final BitSet awaitingReaders = new BitSet();
+  private List<HoodieSourceSplit> restoredSplits = new ArrayList<>();
+
   private long nextRefresh;
   private long appliedRefresh;
 
@@ -94,6 +99,9 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     if (enumeratorContext.metricGroup() != null) {
       this.lagMetrics = new FlinkStreamReadLagMetrics(enumeratorContext.metricGroup(), tableName);
       this.lagMetrics.registerMetrics();
+      if (enumStateOpt.isPresent()) {
+        awaitingReaders.set(0, enumeratorContext.currentParallelism());
+      }
     } else {
       this.lagMetrics = null;
     }
@@ -104,7 +112,7 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     super.start();
     if (lagMetrics != null && splitProvider.pendingSplitCount() > 0) {
       // HoodieSource already loaded the checkpoint's pending splits into the provider.
-      trackSplits(splitProvider.state().stream().map(HoodieSourceSplitState::getSplit).collect(Collectors.toList()));
+      trackRestoredSplits(splitProvider.state().stream().map(HoodieSourceSplitState::getSplit).collect(Collectors.toList()));
     }
     enumeratorContext.callAsync(
         this::discoverSplits,
@@ -126,9 +134,25 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
   @Override
   public void handleSourceEvent(int subtaskId, SourceEvent event) {
     if (event instanceof RestoredSplitsEvent) {
-      trackSplits(((RestoredSplitsEvent) event).getSplits());
+      trackRestoredSplits(((RestoredSplitsEvent) event).getSplits());
     } else {
       super.handleSourceEvent(subtaskId, event);
+    }
+    if (!awaitingReaders.isEmpty()) {
+      awaitingReaders.clear(subtaskId);
+      if (awaitingReaders.isEmpty()) {
+        resolveSplits(restoredSplits);
+        restoredSplits = new ArrayList<>();
+      }
+    }
+  }
+
+  private void trackRestoredSplits(Collection<HoodieSourceSplit> splits) {
+    if (awaitingReaders.isEmpty()) {
+      trackSplits(splits);
+    } else {
+      // Count immediately, but read each commit's write metadata just once across the checkpoint.
+      restoredSplits.addAll(lagMetrics.addSplits(splits));
     }
   }
 
@@ -150,7 +174,10 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
     if (lagMetrics == null || splits.isEmpty()) {
       return;
     }
-    List<HoodieSourceSplit> added = lagMetrics.addSplits(splits);
+    resolveSplits(lagMetrics.addSplits(splits));
+  }
+
+  private void resolveSplits(List<HoodieSourceSplit> added) {
     if (!added.isEmpty()) {
       enumeratorContext.callAsync(() -> splitDiscover.getSplitLagInfo(added), (lagInfos, error) -> {
         if (error != null) {
@@ -230,9 +257,9 @@ public class HoodieContinuousSplitEnumerator extends AbstractHoodieSplitEnumerat
       // resumes from the correct point, which is required for READ_COMMITS_LIMIT to work correctly.
       if (!StringUtils.isNullOrEmpty(batch.getOffset())) {
         if (lagMetrics != null && !batch.getOffset().equals(position.get().getIssuedOffset().orElse(null))) {
-          // The previous count and outstanding refreshes may include commits now in flight.
+          // Ignore outstanding refreshes for the old offset and remove only the commits just discovered.
           appliedRefresh = nextRefresh;
-          lagMetrics.setUndiscoveredCommits(UndiscoveredCommits.EMPTY);
+          lagMetrics.advanceUndiscoveredCommits(batch.getActiveCommitCount());
         }
         position.set(HoodieEnumeratorPosition.of(batch.getEndInstant(), batch.getOffset()));
         log.info("Update enumerator position to {}", position.get());

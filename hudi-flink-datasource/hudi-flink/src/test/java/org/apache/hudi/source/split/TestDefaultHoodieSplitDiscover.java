@@ -377,7 +377,9 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     TestData.writeData(TestData.DATA_SET_UPDATE_INSERT, conf);
     List<HoodieInstant> commits = getCompletedCommits();
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
-    Collection<HoodieSourceSplit> splits = discover.discoverSplits(commits.get(0).getCompletionTime()).getSplits();
+    HoodieContinuousSplitBatch batch = discover.discoverSplits(commits.get(0).getCompletionTime());
+    assertEquals(2, batch.getActiveCommitCount());
+    Collection<HoodieSourceSplit> splits = batch.getSplits();
 
     Map<String, SplitLagInfo> lagInfos = discover.getSplitLagInfo(splits);
 
@@ -460,6 +462,7 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     UndiscoveredCommits undiscovered = discover.getUndiscoveredCommits(result.getOffset(), false);
 
     assertEquals(commits.get(1).getCompletionTime(), result.getOffset());
+    assertEquals(1, result.getActiveCommitCount());
     assertEquals(
         new UndiscoveredCommits(1, toInstant(commits.get(2).getCompletionTime())),
         undiscovered);

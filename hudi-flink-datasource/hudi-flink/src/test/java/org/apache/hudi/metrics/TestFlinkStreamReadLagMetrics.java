@@ -118,7 +118,11 @@ class TestFlinkStreamReadLagMetrics {
     assertEquals(2L, gauge("pendingCommits"));
     assertEquals(7200L, gauge("readLagSeconds"));
 
-    // Finish both splits that read commit 001 in one call; commit 002 stays pending via split3.
+    metrics.finishSplits(Collections.singleton(split1.trackingKey()));
+    assertEquals(2L, gauge("pendingCommits"));
+    assertEquals(7200L, gauge("readLagSeconds"));
+
+    // Duplicate completion is ignored and commit 002 stays pending via split3.
     metrics.finishSplits(Arrays.asList(split1.trackingKey(), split2.trackingKey()));
     assertEquals(1L, gauge("pendingSplits"));
     assertEquals(1L, gauge("pendingCommits"));

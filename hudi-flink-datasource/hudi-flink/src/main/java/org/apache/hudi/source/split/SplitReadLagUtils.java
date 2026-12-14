@@ -141,22 +141,19 @@ final class SplitReadLagUtils {
     ranges.forEach((split, range) -> {
       SplitLagInfo info = null;
       if (range.size() > 1 && isExactMatch(split)) {
-        // A commit with unavailable metadata might also have written this file group.
-        Set<String> fgCommits = writes.get(new HoodieFileGroupId(split.getPartitionPath(), split.getFileId()));
-        Set<String> matched = new HashSet<>();
-        if (fgCommits != null) {
-          for (String commit : fgCommits) {
-            if (range.contains(commit)) {
+        Set<String> fgCommits = writes.getOrDefault(new HoodieFileGroupId(split.getPartitionPath(), split.getFileId()), Collections.emptySet());
+        Set<String> matched = fgCommits;
+        if (!needWriteStats.isEmpty() || fgCommits.size() > range.size() || !range.containsAll(fgCommits)) {
+          // Restored batches can overlap. A commit with unavailable metadata may also have written this file group.
+          matched = new HashSet<>();
+          for (String commit : range) {
+            if (fgCommits.contains(commit) || needWriteStats.contains(commit)) {
               matched.add(commit);
             }
           }
         }
-        for (String commit : needWriteStats) {
-          if (range.contains(commit)) {
-            matched.add(commit);
-          }
-        }
-        if (!matched.isEmpty()) {
+        // Reuse the range below when every commit wrote this file group or no writes could be matched.
+        if (!matched.isEmpty() && matched.size() < range.size()) {
           Instant oldest = oldestCompletionTime(matched, times);
           if (oldest == null) {
             oldest = oldestByRange.computeIfAbsent(range, r -> oldestCompletionTime(r, times));
