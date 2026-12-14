@@ -20,7 +20,7 @@ package org.apache.spark.sql.hudi.dataskipping
 import org.apache.hudi.ColumnStatsIndexSupport.{getMaxColumnNameFor, getMinColumnNameFor, getNullCountColumnNameFor, getValueCountColumnNameFor}
 import org.apache.hudi.SparkAdapterSupport.sparkAdapter
 
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.hudi.DataSkippingUtils.getTargetIndexedColumnName
@@ -68,10 +68,20 @@ case class ColumnStatsSource(indexedCols: Seq[String]) extends RangeSource {
  * Expression index: the stats of one `f(col)`, stored under the source column's name. Only a term that is
  * that `f(col)` has a range; any other term, including the bare column of a non-identity index, has none.
  * A rule step may still reach the indexed `f(col)` as its child, for ex `CAST(hour(ts) AS BIGINT)`.
+ *
+ * NOTE: `rows` is the null count plus the value count. The value count of an expression index is the number of
+ *       non-null values of `f(col)`, while the one of a column stats index counts every row. IS NOT NULL keeps a file
+ *       whose null count is below its row count, so against the value count alone it would drop a file holding at
+ *       least as many NULLs as values, matching rows included.
  */
 case class ExpressionIndexSource(indexed: IndexedExpression) extends RangeSource {
   override def rangeOf(term: Expression): Option[TermRange] =
-    if (indexed.matches(term)) Some(TermRange.ofStatsColumns(indexed.sourceColumn)) else None
+    if (indexed.matches(term)) {
+      val range = TermRange.ofStatsColumns(indexed.sourceColumn)
+      Some(range.copy(rows = for (nulls <- range.nulls; values <- range.rows) yield Add(nulls, values)))
+    } else {
+      None
+    }
 }
 
 object TermRange {

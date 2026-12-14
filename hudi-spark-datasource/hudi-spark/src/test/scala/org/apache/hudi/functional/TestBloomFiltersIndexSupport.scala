@@ -175,9 +175,10 @@ class TestBloomFiltersIndexSupport extends HoodieSparkClientTestBase {
     assertTrue(slices.forall(_.hasLogFiles))
     assertTrue(slices.find(_.getPartitionPath == "log-only").get.getBaseFile.isEmpty)
 
-    // When only log-bearing slices remain, bloom must yield to the next index.
+    // When only log-bearing slices remain, bloom keeps each of them: an answer the lookup passes over for the next index.
     val bloomIndex = new BloomFiltersIndexSupport(spark, getWriteConfig(readOpts).getMetadataConfig, metaClient)
-    assertEquals(None, bloomIndex.computeCandidateFileNames(fileIndex, filters, Seq("_row_key"), retained, shouldPushDownFilesFilter = false))
+    assertEquals(Some(slices.map(_.getLatestLogFile.get.getFileName).toSet),
+      bloomIndex.computeCandidateFileNames(fileIndex, filters, Seq("_row_key"), retained, shouldPushDownFilesFilter = false))
 
     def query(keys: Seq[String], skipping: Boolean = true): Set[String] = {
       spark.read.format("hudi").options(readOpts)
