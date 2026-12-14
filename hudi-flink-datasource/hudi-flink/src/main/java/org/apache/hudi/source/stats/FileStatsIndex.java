@@ -28,7 +28,6 @@ import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.Pair;
-import org.apache.hudi.common.util.collection.Tuple3;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metadata.ColumnStatsIndexPrefixRawKey;
 import org.apache.hudi.metadata.HoodieIndexVersion;
@@ -58,13 +57,11 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.SortedMap;
-import java.util.TreeMap;
-import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -272,22 +269,25 @@ public class FileStatsIndex implements ColumnStatsIndex {
     Set<String> indexedColumns = colStats.stream().map(row -> row.getString(ORD_COL_NAME)
         .toString()).collect(Collectors.toSet());
 
-    // NOTE: We're sorting the columns to make sure final index schema matches layout
-    //       of the transposed table
-    TreeSet<String> sortedTargetColumns = Arrays.stream(queryColumns).sorted()
+    // Use the same sorted column positions for the output schema and every file.
+    String[] sortedTargetColumns = Arrays.stream(queryColumns)
         .filter(indexedColumns::contains)
-        .collect(Collectors.toCollection(TreeSet::new));
+        .distinct().sorted().toArray(String[]::new);
+    Map<String, Integer> columnPositions = new HashMap<>();
+    for (int i = 0; i < sortedTargetColumns.length; i++) {
+      columnPositions.put(sortedTargetColumns[i], i);
+    }
 
-    Set<String> unreliableStatsColumns = getUnreliableStatsColumns(sortedTargetColumns.stream()
+    Set<String> unreliableStatsColumns = getUnreliableStatsColumns(Arrays.stream(sortedTargetColumns)
         .filter(column -> isTypeWithUnreliableStats(column, tableFieldTypeMap.get(column)))
         .collect(Collectors.toList()));
-    unreliableStatsColumns.addAll(getMislabeledTimestampColumns(sortedTargetColumns.stream()
+    unreliableStatsColumns.addAll(getMislabeledTimestampColumns(Arrays.stream(sortedTargetColumns)
         .filter(column -> isTimestampMillis(tableFieldTypeMap.get(column)))
         .collect(Collectors.toList())));
 
     final Map<LogicalType, AvroToRowDataConverters.AvroToRowDataConverter> converters = new ConcurrentHashMap<>();
     Map<StringData, List<RowData>> fileNameToRows = colStats.stream().parallel()
-        .filter(row -> sortedTargetColumns.contains(row.getString(ORD_COL_NAME).toString()))
+        .filter(row -> columnPositions.containsKey(row.getString(ORD_COL_NAME).toString()))
         // Statistics without min / max for non-null values, whose values are unknown, and those that can be wrong are
         // left out, so the file has none for the column
         .filter(row -> !hasUnknownValues(row) && !unreliableStatsColumns.contains(row.getString(ORD_COL_NAME).toString()))
@@ -304,7 +304,7 @@ public class FileStatsIndex implements ColumnStatsIndex {
           }
         }).collect(Collectors.groupingBy(rowData -> rowData.getString(ORD_FILE_NAME)));
 
-    return Pair.of(foldRowsByFiles(sortedTargetColumns, fileNameToRows), sortedTargetColumns.toArray(new String[0]));
+    return Pair.of(foldRowsByFiles(columnPositions, fileNameToRows), sortedTargetColumns);
   }
 
   /**
@@ -387,40 +387,31 @@ public class FileStatsIndex implements ColumnStatsIndex {
   }
 
   private static List<RowData> foldRowsByFiles(
-      TreeSet<String> sortedTargetColumns,
+      Map<String, Integer> columnPositions,
       Map<StringData, List<RowData>> fileNameToRows) {
-    return fileNameToRows.values().stream().parallel().map(rows -> {
-      // Rows seq is always non-empty (otherwise it won't be grouped into)
-      StringData fileName = rows.get(0).getString(ORD_FILE_NAME);
-      long valueCount = rows.get(0).getLong(ORD_VAL_CNT);
+    int columnCount = columnPositions.size();
+    return fileNameToRows.values().parallelStream().map(rows -> {
+      RowData first = rows.get(0);
+      GenericRowData foldedRow = new GenericRowData(2 + 3 * columnCount);
+      foldedRow.setField(0, first.getString(ORD_FILE_NAME));
+      foldedRow.setField(1, first.getLong(ORD_VAL_CNT));
 
-      // To properly align individual rows (corresponding to a file) w/in the transposed projection, we need
-      // to align existing column-stats for individual file with the list of expected ones for the
-      // whole transposed projection (a superset of all files)
-      Map<String, RowData> columnRowsMap = rows.stream()
-          .collect(Collectors.toMap(row -> row.getString(ORD_COL_NAME).toString(), row -> row));
-      SortedMap<String, RowData> alignedColumnRowsMap = new TreeMap<>();
-      sortedTargetColumns.forEach(col -> alignedColumnRowsMap.put(col, columnRowsMap.get(col)));
-
-      List<Tuple3> columnStats = alignedColumnRowsMap.values().stream().map(row -> {
-        if (row == null) {
-          // Missing statistics do not imply all-null data. A null null-count marks
-          // unknown statistics so the probe can conservatively retain this candidate.
-          return Tuple3.of(null, null, null);
-        } else {
-          GenericRowData gr = (GenericRowData) row;
-          return Tuple3.of(gr.getField(ORD_MIN_VAL), gr.getField(ORD_MAX_VAL), gr.getField(ORD_NULL_CNT));
+      // Even a stats row with all three fields null counts as an entry for duplicate detection.
+      boolean[] seen = new boolean[columnCount];
+      for (RowData row : rows) {
+        String column = row.getString(ORD_COL_NAME).toString();
+        int position = columnPositions.get(column);
+        if (seen[position]) {
+          throw new IllegalStateException("Duplicate statistics for column " + column + " in " + first.getString(ORD_FILE_NAME));
         }
-      }).collect(Collectors.toList());
-      GenericRowData foldedRow = new GenericRowData(2 + 3 * columnStats.size());
-      foldedRow.setField(0, fileName);
-      foldedRow.setField(1, valueCount);
-      for (int i = 0; i < columnStats.size(); i++) {
-        Tuple3 stats = columnStats.get(i);
-        int startPos = 2 + 3 * i;
-        foldedRow.setField(startPos, stats.f0);
-        foldedRow.setField(startPos + 1, stats.f1);
-        foldedRow.setField(startPos + 2, stats.f2);
+        seen[position] = true;
+
+        // Leave missing columns unset. A known all-null column still has a null count.
+        GenericRowData stats = (GenericRowData) row;
+        int startPos = 2 + 3 * position;
+        foldedRow.setField(startPos, stats.getField(ORD_MIN_VAL));
+        foldedRow.setField(startPos + 1, stats.getField(ORD_MAX_VAL));
+        foldedRow.setField(startPos + 2, stats.getField(ORD_NULL_CNT));
       }
       return foldedRow;
     }).collect(Collectors.toList());

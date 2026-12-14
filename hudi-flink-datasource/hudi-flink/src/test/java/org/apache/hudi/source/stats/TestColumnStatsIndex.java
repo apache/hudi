@@ -41,6 +41,7 @@ import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
 import org.apache.flink.table.types.DataType;
+import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -303,11 +304,49 @@ public class TestColumnStatsIndex {
     }
   }
 
+  @Test
+  void testTransposeAlignsSparseAndOutOfOrderStats() {
+    String path = tempFile.getAbsolutePath();
+    RowType rowType = (RowType) DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT()), DataTypes.FIELD("b", DataTypes.INT())).getLogicalType();
+    List<RowData> stats = Arrays.asList(
+        statsRow("dense", "b", GenericRowData.of(10), GenericRowData.of(20), 1L, 3L),
+        statsRow("sparse", "b", GenericRowData.of(10), GenericRowData.of(20), 0L, 2L),
+        statsRow("dense", "a", GenericRowData.of(1), GenericRowData.of(5), 0L, 3L),
+        statsRow("all-null", "a", null, null, 2L, 2L),
+        statsRow("unknown", "a", null, null, null, 2L));
+    try (FileStatsIndex index = new FileStatsIndex(path, rowType, TestConfigurations.getDefaultConf(path), null)) {
+      Pair<List<RowData>, String[]> result = index.transposeColumnStatsIndex(stats, new String[] {"b", "a", "b", "unindexed"});
+      assertArrayEquals(new String[] {"a", "b"}, result.getRight());
+      assertEquals(Arrays.asList(
+          "+I(all-null,2,null,null,2,null,null,null)",
+          "+I(dense,3,1,5,0,10,20,1)",
+          "+I(sparse,2,null,null,null,10,20,0)",
+          "+I(unknown,2,null,null,null,null,null,null)"),
+          result.getLeft().stream().map(Object::toString).sorted().collect(Collectors.toList()));
+
+      ColumnStatsProbe probe = ColumnStatsProbe.newInstance(Arrays.asList(
+          equalTo("b", DataTypes.INT(), 1, 15), equalTo("a", DataTypes.INT(), 0, 8)));
+      List<String> files = new ArrayList<>(Arrays.asList("dense", "sparse", "all-null", "unknown"));
+      assertEquals(new HashSet<>(Arrays.asList("sparse", "unknown")), index.candidatesInMetadataTable(probe, stats, files));
+    }
+  }
+
+  @Test
+  void testDuplicateStatsRejectedEvenWithMissingNullCount() {
+    String path = tempFile.getAbsolutePath();
+    List<RowData> stats = Arrays.asList(
+        statsRow("file", "age", null, null, null, 2L),
+        statsRow("file", "age", GenericRowData.of(20), GenericRowData.of(25), 0L, 2L));
+    try (FileStatsIndex index = new FileStatsIndex(path, TestConfigurations.ROW_TYPE, TestConfigurations.getDefaultConf(path), null)) {
+      assertThrows(IllegalStateException.class, () -> index.transposeColumnStatsIndex(stats, new String[] {"age"}));
+    }
+  }
+
   private static RowData statsRow(String fileName, RowData min, RowData max, long nullCount, long valueCount) {
     return statsRow(fileName, "age", min, max, nullCount, valueCount);
   }
 
-  private static RowData statsRow(String fileName, String column, RowData min, RowData max, long nullCount, long valueCount) {
+  private static RowData statsRow(String fileName, String column, RowData min, RowData max, Long nullCount, long valueCount) {
     return GenericRowData.of(StringData.fromString(fileName), min, max, nullCount, valueCount, StringData.fromString(column));
   }
 
