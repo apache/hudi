@@ -508,8 +508,9 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
         "the commits after the end commit are never read");
   }
 
-  @Test
-  void testLagUsesKnownCompletionWhenMetadataIsMissing() throws Exception {
+  @ParameterizedTest
+  @CsvSource({"par1, 1", "par2, 2"})
+  void testLagUsesKnownCompletionWhenMetadataIsMissing(String partition, int firstWrite) throws Exception {
     metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
     Configuration conf = TestConfigurations.getDefaultConf(basePath);
     conf.set(FlinkOptions.READ_AS_STREAMING, true);
@@ -519,7 +520,7 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     List<HoodieInstant> commits = getCompletedCommits();
     DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
     HoodieSourceSplit discovered = discover.discoverSplits(commits.get(0).getCompletionTime()).getSplits().stream()
-        .filter(split -> split.getPartitionPath().equals("par1")).findFirst().get();
+        .filter(split -> split.getPartitionPath().equals(partition)).findFirst().get();
     String unknownCommit = "20000101000000000";
     Set<String> range = new HashSet<>(((InstantRange.ExactMatchRange) discovered.getInstantRange().get()).getInstants());
     range.add(unknownCommit);
@@ -529,8 +530,10 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
 
     SplitLagInfo lagInfo = discover.getSplitLagInfo(Collections.singletonList(split)).get(split.trackingKey());
 
-    assertEquals(toInstant(commits.get(1).getCompletionTime()), lagInfo.getOldestCompletionTime());
-    assertEquals(range, lagInfo.getCommits());
+    // Only par1 was written by the second commit. Both partitions must include the unknown commit.
+    Set<String> expected = firstWrite == 1 ? range : new HashSet<>(Arrays.asList(unknownCommit, commits.get(2).requestedTime()));
+    assertEquals(toInstant(commits.get(firstWrite).getCompletionTime()), lagInfo.getOldestCompletionTime());
+    assertEquals(expected, lagInfo.getCommits());
   }
 
   @Test

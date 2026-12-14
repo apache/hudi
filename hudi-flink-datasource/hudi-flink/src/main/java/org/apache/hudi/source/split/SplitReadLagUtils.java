@@ -143,7 +143,12 @@ final class SplitReadLagUtils {
       if (range.size() > 1 && isExactMatch(split)) {
         Set<String> fgCommits = writes.getOrDefault(new HoodieFileGroupId(split.getPartitionPath(), split.getFileId()), Collections.emptySet());
         Set<String> matched = fgCommits;
-        if (!needWriteStats.isEmpty() || fgCommits.size() > range.size() || !range.containsAll(fgCommits)) {
+        if (!needWriteStats.isEmpty() && fgCommits.size() + needWriteStats.size() < range.size()) {
+          // For sparse writes, filter the candidate commits instead of scanning the whole range per split.
+          matched = new HashSet<>(fgCommits);
+          matched.addAll(needWriteStats);
+          matched.retainAll(range);
+        } else if (!needWriteStats.isEmpty() || fgCommits.size() > range.size() || !range.containsAll(fgCommits)) {
           // Restored batches can overlap. A commit with unavailable metadata may also have written this file group.
           matched = new HashSet<>();
           for (String commit : range) {
