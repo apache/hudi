@@ -19,12 +19,12 @@
 
 package org.apache.spark.sql.hudi.command
 
-import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, MergeIntoClause, MergeIntoClauses}
-import org.apache.hudi.DataSourceWriteOptions.{DATAFRAME_WRITE_PATH_ENABLE, OPERATION}
+import org.apache.hudi.{DataFrameWritePath, DataFrameWriteSpec, DataSourceWriteOptions, HoodieSchemaConversionUtils, HoodieSparkSqlWriter, MergeIntoClause, MergeIntoClauses, SparkAdapterSupport}
+import org.apache.hudi.DataSourceWriteOptions.{DATAFRAME_WRITE_PATH_ENABLE, MERGE_INTO_CARDINALITY_CHECK, OPERATION}
 import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.config.HoodieWriteConfig
-import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.exception.{HoodieException, HoodieMultipleMatchesException}
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.HoodieCatalystExpressionUtils.attributeEquals
@@ -40,7 +40,7 @@ import org.apache.spark.sql.hudi.command.HoodieCommandMetrics.updateCommitMetric
  * The part of a MERGE INTO command that writes the statement with its clauses evaluated in the plan of the DataFrame
  * write path, and reports what the statement wrote as its metrics.
  */
-trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand {
+trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand with SparkAdapterSupport {
 
   def mergeInto: MergeIntoTable
 
@@ -133,8 +133,11 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand {
       offered && {
         val (structName, namespace) = HoodieSchemaConversionUtils.getRecordNameAndNamespace(hoodieCatalogTable.tableName)
         val schema = HoodieSchemaConversionUtils.convertStructTypeToHoodieSchema(hoodieCatalogTable.tableSchema, structName, namespace)
-        val written = HoodieSparkSqlWriter.writeMergeIntoClauses(sparkSession.sqlContext, writeParams, sourceDF,
-          Option.apply(schema), mergeClauses)
+        val written = try {
+          HoodieSparkSqlWriter.writeMergeIntoClauses(sparkSession.sqlContext, writeParams, sourceDF, Option.apply(schema), mergeClauses)
+        } catch {
+          case e: Exception => throw mergeCardinalityViolation(e)
+        }
         written.foreach { case (success, commitInstantTime, _, _, _, _) => reportCommit(success, commitInstantTime) }
         written.isDefined
       }
@@ -154,6 +157,19 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand {
       // without ordering fields leaves off. Without the check, it keeps them from becoming two rows of the key.
       (if (asksForCheck) Map(HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key -> "true") else Map.empty)
   }
+
+  /**
+   * The failure of the write of the statement as Spark fails a MERGE INTO on its own tables where more than one source
+   * row matches one target row, with a MERGE_CARDINALITY_VIOLATION error, and `e` as it is otherwise.
+   */
+  protected def mergeCardinalityViolation(e: Exception): Throwable =
+    Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).collectFirst { case m: HoodieMultipleMatchesException => m }
+      .map { multipleMatches =>
+        sparkAdapter.mergeCardinalityViolation(new HoodieMultipleMatchesException(multipleMatches.getRecordKey,
+          "MERGE statement matched a single row from the target table with multiple rows of the source table, "
+            + s"for record key ${multipleMatches.getRecordKey}. Set ${MERGE_INTO_CARDINALITY_CHECK.key} "
+            + "to false to combine those source rows into one update instead.", e))
+      }.getOrElse(e)
 
   protected def reportCommit(success: Boolean, commitInstantTime: org.apache.hudi.common.util.Option[String]): Unit = {
     if (!success) {

@@ -30,7 +30,7 @@ import org.apache.hudi.common.util.{ConfigUtils, StringUtils}
 import org.apache.hudi.common.util.ConfigUtils.getStringWithAltKeys
 import org.apache.hudi.config.{HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.config.HoodieWriteConfig.{AVRO_SCHEMA_VALIDATE_ENABLE, SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP, TBL_NAME, WRITE_PARTIAL_UPDATE_SCHEMA}
-import org.apache.hudi.exception.{HoodieException, HoodieMultipleMatchesException, HoodieNotSupportedException}
+import org.apache.hudi.exception.{HoodieException, HoodieNotSupportedException}
 import org.apache.hudi.hive.HiveSyncConfigHolder
 import org.apache.hudi.index.{HoodieIndex, SparkMetadataTableGlobalRecordLevelIndex, SparkMetadataTableRecordLevelIndex}
 import org.apache.hudi.metadata.MetadataPartitionType
@@ -974,12 +974,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
         schemaFromCatalog = Option.apply(schema))
     } catch {
       case e: Exception if movedRecordCheckFailure(e).isDefined => throw new HoodieException(movedRecordCheckFailure(e).get, e)
-      case e: Exception => throw findMultipleMatchesException(e).map { multipleMatches =>
-        sparkAdapter.mergeCardinalityViolation(new HoodieMultipleMatchesException(multipleMatches.getRecordKey,
-          "MERGE statement matched a single row from the target table with multiple rows of the source table, "
-            + s"for record key ${multipleMatches.getRecordKey}. Set ${MERGE_INTO_CARDINALITY_CHECK.key} "
-            + "to false to combine those source rows into one update instead.", e))
-      }.getOrElse(e)
+      case e: Exception => throw mergeCardinalityViolation(e)
     }
     reportCommit(success, commitInstantTime)
   }
@@ -1741,9 +1736,6 @@ object MergeIntoHoodieTableCommand {
       }
     }
   }
-
-  private def findMultipleMatchesException(e: Throwable): Option[HoodieMultipleMatchesException] =
-    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).collectFirst { case m: HoodieMultipleMatchesException => m }
 
   def stripCasting(expr: Expression): Expression = expr match {
     case EqualTo(MatchCast(leftExpr, leftTargetType, _, _), MatchCast(rightExpr, rightTargetType, _, _))

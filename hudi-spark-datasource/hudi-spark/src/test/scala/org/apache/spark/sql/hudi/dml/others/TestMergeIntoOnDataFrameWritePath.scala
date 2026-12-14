@@ -21,9 +21,10 @@ package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.{DataFrameWritePath, DataSourceWriteOptions, HoodieSparkUtils}
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.timeline.HoodieInstant
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
-import org.apache.hudi.exception.HoodieNotSupportedException
+import org.apache.hudi.exception.{HoodieMultipleMatchesException, HoodieNotSupportedException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
@@ -1533,6 +1534,152 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
             (if (tableType == "mor" && indexType == "GLOBAL_SIMPLE") "id = s.id, c1 = s.c1, ts = s.ts" else "*")), orderingField,
         tableProperties, tableType = tableType)))
       assert(failure.getMessage.contains(reason), failure.getMessage)
+    }
+  }
+
+  // Source rows by `op`: two of key 1, two of key 3, two of the new key 7 and one of key 2, and two of key 5, which is
+  // deleted before.
+  private val checkedSourceRows: Seq[String] = Seq(
+    "(1, 'x1', 20, 'p1', 'two')", "(1, 'y1', 30, 'p1', 'two')",
+    "(3, 'x3', 20, 'p1', 'read')", "(3, 'y3', 25, 'p1', 'read')",
+    "(7, 'y7', 40, 'p2', 'new')", "(2, 'x2', 20, 'p1', 'new')", "(7, 'x7', 30, 'p2', 'new')",
+    "(5, 'y5', 40, 'p2', 'deleted')", "(5, 'x5', 30, 'p2', 'deleted')")
+
+  /**
+   * Runs the statements on a table of keys 1 to 6, in p1 and p2 where `partitioned`, from which key 5 is deleted before,
+   * in a log file of a merge-on-read table, on the write path the flag selects. Returns what each statement gives: the
+   * rows of the table, or its failure as the classes and messages of the exception and of its root cause, and the
+   * states of the instants it leaves on the timeline. On the DataFrame write path each statement is written with its
+   * clauses evaluated in the plan.
+   */
+  private def checkedMerges(tableType: String,
+                            indexType: String,
+                            orderingField: Boolean,
+                            partitioned: Boolean,
+                            dataFrameWritePath: Boolean,
+                            statements: Seq[(String, String) => String]): Seq[Either[Seq[String], Seq[Seq[Any]]]] = {
+    var outcomes: Seq[Either[Seq[String], Seq[Seq[Any]]]] = Seq.empty
+    withTempDir { tmp =>
+      withSQLConf("hoodie.index.type" -> indexType, "hoodie.compact.inline" -> "false",
+        DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+        val tableName = generateTableName
+        val sourceName = s"${tableName}_source"
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (id bigint, c1 string, ts bigint, dt string) using hudi
+             | ${if (partitioned) "partitioned by (dt)" else ""}
+             | tblproperties (type = '$tableType', primaryKey = 'id',
+             |   ${if (orderingField) "preCombineField = 'ts'" else "'hoodie.record.merge.mode' = 'COMMIT_TIME_ORDERING'"})
+             | location '$tablePath'
+       """.stripMargin)
+        spark.sql(s"insert into $tableName values " +
+          (1 to 6).map(i => s"($i, 'a$i', 10, '${if (i <= 3) "p1" else "p2"}')").mkString(", "))
+        spark.sql(s"delete from $tableName where id = 5")
+        // The source is read from a table, so that no clause condition is folded away with a literal row.
+        spark.sql(s"create table $sourceName (id bigint, c1 string, ts bigint, dt string, op string) using parquet "
+          + s"location '${tmp.getCanonicalPath}/$sourceName'")
+        spark.sql(s"insert into $sourceName values ${checkedSourceRows.mkString(", ")}")
+        // The instants of the writes, without the rollback of a failed one, which the next write starts with.
+        def instants: Seq[HoodieInstant] = HoodieTableMetaClient.builder()
+          .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).setBasePath(tablePath).build()
+          .getActiveTimeline.getCommitsTimeline.getInstants.asScala.toSeq
+        def state(instant: HoodieInstant): String =
+          if (instant.isCompleted) "completed" else if (instant.isInflight) "inflight" else "requested"
+        outcomes = statements.map { merge =>
+          val statement = merge(tableName, sourceName)
+          val (clauseWrites, before) = (HoodieDataFrameWriter.mergeClauseWriteCount(tablePath), instants.map(_.toString).toSet)
+          val outcome = try {
+            spark.sql(statement)
+            Right(spark.sql(s"select id, c1, ts, dt from $tableName order by id").collect().map(_.toSeq).toSeq)
+          } catch {
+            case e: Exception =>
+              val root = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq.last
+              def shape(t: Throwable): Seq[String] = Seq(t.getClass.getName, t.getMessage.replaceAll("\\d{17}", "<instant>"))
+              Left(shape(e) ++ shape(root) ++ instants.filterNot(instant => before.contains(instant.toString)).map(state))
+          }
+          assertResult(clauseWrites + (if (dataFrameWritePath) 1 else 0), s"the clauses were not evaluated as expected: $statement")(
+            HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
+          outcome
+        }
+      }
+    }
+    outcomes
+  }
+
+  private def checkedUpdateOrInsert(op: String)(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName where op = '$op') s
+       |on t.id = s.id
+       |when matched then update set id = s.id, c1 = s.c1, ts = s.ts, dt = s.dt
+       |when not matched and s.c1 like 'x%' then insert (id, c1, ts, dt) values (s.id, s.c1, s.ts, s.dt)
+     """.stripMargin
+
+  private def checkedUpdateFromTargetOrInsert(op: String)(tableName: String, sourceName: String): String =
+    s"""
+       |merge into $tableName t
+       |using (select * from $sourceName where op = '$op') s
+       |on t.id = s.id
+       |when matched and t.c1 like 'a%' then update set id = s.id, c1 = concat(t.c1, s.c1), ts = s.ts, dt = s.dt
+       |when not matched and s.c1 like 'x%' then insert (id, c1, ts, dt) values (s.id, s.c1, s.ts, s.dt)
+     """.stripMargin
+
+  // (table type, index type, ordering field, partitioned)
+  Seq(
+    ("cow", "SIMPLE", true, false), ("cow", "BLOOM", false, true), ("cow", "GLOBAL_SIMPLE", false, true),
+    ("mor", "SIMPLE", true, true), ("mor", "SIMPLE", false, false), ("mor", "GLOBAL_SIMPLE", true, true), ("mor", "GLOBAL_BLOOM", false, false)
+  ).foreach { case (tableType, indexType, orderingField, partitioned) =>
+    test(s"Test MergeInto fails in the plan of the write on more than one source row for a target row as the payload class does "
+      + s"($tableType, $indexType index, ordering field $orderingField, partitioned: $partitioned)") {
+      if (tableType == "mor") {
+        assumeMergedFileSlices()
+      }
+      // Keys 1 and 3 are matched by two source rows each, by a statement that reads the target or not. Key 7 is new, and
+      // only the source row the insert clause takes is inserted. Key 5 is deleted in a log file of a merge-on-read
+      // table, where an index of the base files locates it and the global ones find it deleted.
+      val statements = Seq(checkedUpdateOrInsert("two") _, checkedUpdateFromTargetOrInsert("read") _, checkedUpdateOrInsert("new") _,
+        checkedUpdateOrInsert("deleted") _, checkedUpdateFromTargetOrInsert("deleted") _)
+      withSQLConf(DataSourceWriteOptions.MERGE_INTO_CARDINALITY_CHECK.key -> "true") {
+        val recordPath = checkedMerges(tableType, indexType, orderingField, partitioned, dataFrameWritePath = false, statements)
+        val multipleMatches = classOf[HoodieMultipleMatchesException].getName
+        assertResult(Seq(true, true, false), recordPath)(recordPath.take(3).map(_.swap.exists(_.head == multipleMatches)))
+        val locatesDeletedKey = tableType == "mor" && !indexType.startsWith("GLOBAL")
+        assertResult(Seq(locatesDeletedKey, true), recordPath)(recordPath.drop(3).map(_.isLeft))
+        // A failed statement leaves a requested instant, and nothing written.
+        recordPath.collect { case Left(failure) => failure.drop(4) }.foreach(states => assertResult(Seq("requested"), recordPath)(states))
+        assertResult(recordPath, "the DataFrame write path")(
+          checkedMerges(tableType, indexType, orderingField, partitioned, dataFrameWritePath = true, statements))
+      }
+    }
+  }
+
+  test("Test MergeInto with more than one source row for a target row adds no exchange to the plan of the write") {
+    assumeMergedFileSlices()
+    withTempDir { tmp =>
+      // (index type, table type, whether the stored keys are broadcast)
+      Seq(("SIMPLE", "cow", false), ("SIMPLE", "cow", true), ("GLOBAL_SIMPLE", "mor", false)).foreach { case (indexType, tableType, broadcast) =>
+        withSQLConf("hoodie.index.type" -> indexType, DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true",
+          "spark.sql.autoBroadcastJoinThreshold" -> (if (broadcast) "10485760" else "-1")) {
+          val tableName = generateTableName
+          spark.sql(s"create table $tableName (id bigint, c1 string, ts bigint) using hudi tblproperties (type = '$tableType', "
+            + s"primaryKey = 'id', preCombineField = 'ts') location '${tmp.getCanonicalPath}/$tableName'")
+          spark.sql(s"insert into $tableName values (1, 'a1', 10), (2, 'a2', 10), (3, 'a3', 10)")
+          def plan(check: Boolean, id: Int): Seq[SparkPlanInfo] = withSQLConf(DataSourceWriteOptions.MERGE_INTO_CARDINALITY_CHECK.key -> check.toString) {
+            val Seq(nodes) = writeCommandPlans(s"merge into $tableName t using (select ${id}L as id, 'x' as c1, 20L as ts union all "
+              + s"select ${id + 10}L, 'y', 20L union all select ${id + 10}L, 'z', 30L) s on t.id = s.id "
+              + "when matched then update set * when not matched then insert *")
+            nodes
+          }
+          val (unchecked, checked) = (plan(check = false, 1), plan(check = true, 2))
+          checkAnswer(s"select id, c1, ts from $tableName order by id")(Seq(1L, "x", 20L), Seq(2L, "x", 20L), Seq(3L, "a3", 10L),
+            Seq(11L, "z", 30L), Seq(12L, "z", 30L))
+          val cell = s"$indexType, $tableType, broadcast $broadcast: ${checked.map(_.nodeName)}"
+          assertResult(Seq(1, 0, 0), cell)(Seq("FirstRowOfKey", "MultipleMatchesCheck", "FirstInputRowOfKey").map(name => unchecked.count(_.nodeName == name)))
+          assertResult(Seq(0, 1, 1), cell)(Seq("FirstRowOfKey", "MultipleMatchesCheck", "FirstInputRowOfKey").map(name => checked.count(_.nodeName == name)))
+          assertResult(unchecked.count(_.nodeName.contains("Exchange")), cell)(checked.count(_.nodeName.contains("Exchange")))
+        }
+      }
     }
   }
 }
