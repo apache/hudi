@@ -41,7 +41,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Binar
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.hudi.DataSkippingUtils.translateIntoColumnStatsIndexFilterExpr
-import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, TermRange}
+import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, RangeRule, RangeRules, TermRange}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.junit.jupiter.api.{BeforeEach, DynamicTest, TestFactory}
@@ -296,11 +296,14 @@ object TestDataSkippingOracle {
     t("to_unix_timestamp", "ts")(x => s"to_unix_timestamp($x)")
     t("to_unix_timestamp", "dt")(x => s"to_unix_timestamp($x)")
     t("unix_timestamp:yyyy-M-d", "sd")(x => s"unix_timestamp($x, 'yyyy-M-d')")
+    t("unix_timestamp:yyyy-MM-dd", "sd")(x => s"unix_timestamp($x, 'yyyy-MM-dd')")
     t("to_date", "sd")(x => s"to_date($x)")
     t("to_date:yyyy-M-d", "sd")(x => s"to_date($x, 'yyyy-M-d')")
+    t("to_date:yyyy-MM-dd", "sd")(x => s"to_date($x, 'yyyy-MM-dd')")
     t("to_date", "ts")(x => s"to_date($x)")
     t("to_timestamp", "sd")(x => s"to_timestamp($x)")
     t("to_timestamp:yyyy-M-d", "sd")(x => s"to_timestamp($x, 'yyyy-M-d')")
+    t("to_timestamp:yyyy-MM-dd", "sd")(x => s"to_timestamp($x, 'yyyy-MM-dd')")
     // strings
     for (n <- Seq(1, 3); c <- Seq("s", "sd")) t(s"left:$n", c)(x => s"left($x, $n)")
     t("substring:1,2", "s")(x => s"substring($x, 1, 2)")
@@ -369,8 +372,12 @@ object TestDataSkippingOracle {
    * @param templates templates for the built-in functions the rules derive a range through in a shape
    *                  no hand-written template has
    * @param resolved  probed calls that Spark resolves, and ranged those the rules derive a range for
+   * @param arms      per expression class a rule emits a step for, the templates (hand-written and added)
+   *                  that reach it
+   * @param unreached rule families that no template reaches
    */
-  case class Discovery(templates: Seq[ResolvedTemplate], functions: Int, resolved: Int, ranged: Int, seconds: Double)
+  case class Discovery(templates: Seq[ResolvedTemplate], functions: Int, resolved: Int, ranged: Int, seconds: Double,
+                       arms: Map[String, Int], unreached: Seq[String])
 
   val COMPARISON_SHAPES: Seq[String] = Seq("eq", "eq_r", "lt", "lt_r", "le", "le_r", "gt", "gt_r", "ge", "ge_r", "ne", "in", "inset",
     "not_in", "isnull", "isnotnull")
@@ -774,6 +781,11 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
     println(s"[oracle:${path.id}] ${hand.size} hand-written templates; function probe: ${discovery.functions} functions, " +
       s"${discovery.resolved} calls resolved, ${discovery.ranged} derive a range, ${discovery.templates.size} templates added " +
       f"(${discovery.seconds}%.1fs): ${discovery.templates.map(rt => s"${rt.template.id} on ${rt.template.column}").mkString(", ")}")
+    // NOTE: A rule family can be out of reach of every query, which is why this is printed and not failed
+    //       on: the optimizer rewrites `left` into `substring` before data skipping sees it (PrefixRule)
+    println(s"[oracle:${path.id}] templates per rule arm reached: " +
+      discovery.arms.toSeq.sortBy(_._1).map { case (arm, count) => s"$arm=$count" }.mkString(", ") +
+      s"; rule families no template reaches: ${if (discovery.unreached.isEmpty) "none" else discovery.unreached.mkString(", ")}")
     val probeProblems =
       if (discovery.resolved < MIN_PROBE_RESOLVED || discovery.ranged < MIN_PROBE_RANGED) {
         Seq(s"the function probe resolved ${discovery.resolved} calls, of which ${discovery.ranged} derive a range, " +
@@ -943,9 +955,11 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
   // predicates for which the optimized filter matches other rows than the predicate as written
   private val rewrittenByOptimizer = mutable.LinkedHashSet[(Dim, String)]()
 
-  private def optimizedFilters(df: DataFrame, sql: String): Either[String, Seq[Expression]] = {
+  private def optimizedFilters(df: DataFrame, sql: String): Either[String, Seq[Expression]] = optimizedFilters(df.where(sql))
+
+  private def optimizedFilters(filtered: => DataFrame): Either[String, Seq[Expression]] = {
     try {
-      df.where(sql).queryExecution.optimizedPlan.collectFirst { case f: Filter => f.condition } match {
+      filtered.queryExecution.optimizedPlan.collectFirst { case f: Filter => f.condition } match {
         case Some(condition) => Right(splitConjuncts(condition))
         case None => Left("folded_away")
       }
@@ -1219,8 +1233,12 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
       val fileName = f"$idx%08d-0000-0000-0000-$fid%012d-0_0-0-0_20260101000000000.parquet"
       val target = baseDir.resolve(partition).resolve(fileName)
       Files.createDirectories(target.getParent)
-      val written = Files.list(Paths.get(stagingDir, s"_fdir=$fid")).iterator().asScala
-        .filter(_.getFileName.toString.endsWith(".parquet")).toList
+      val listing = Files.list(Paths.get(stagingDir, s"_fdir=$fid"))
+      val written = try {
+        listing.iterator().asScala.filter(_.getFileName.toString.endsWith(".parquet")).toList
+      } finally {
+        listing.close()
+      }
       assertTrue(written.size == 1, s"Expected exactly one parquet file for file id $fid")
       Files.move(written.head, target)
       val stats = parquetUtils.readColumnStatsFromMetadata(storage, new StoragePath(target.toString),
@@ -1340,7 +1358,8 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
         }
       }
     }
-    Discovery(found.toSeq, names.size, resolved, ranged, (System.nanoTime() - startNanos) / 1e9)
+    val (arms, unreached) = reachedArms(ds, hand ++ found)
+    Discovery(found.toSeq, names.size, resolved, ranged, (System.nanoTime() - startNanos) / 1e9, arms, unreached)
   }
 
   private def resolve(sql: String): Option[Expression] =
@@ -1387,22 +1406,46 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
   }
 
   /**
-   * Shapes of the terms of `fn(column) = fn(literal)` that the production rules derive a range for, once
-   * the filter went through the optimizer as in a query (RuntimeReplaceable expressions are rewritten and
-   * constants folded before Hudi sees them). Empty if the rules derive none.
+   * Terms of `fn(column) = literal` that the production rules derive a range for, once the filter went
+   * through the optimizer as in a query (RuntimeReplaceable expressions are rewritten and constants folded
+   * before Hudi sees them). Empty if the rules derive none.
    */
-  private def rangedShapes(ds: OracleDataset, template: Template): Seq[String] = {
+  private def rangedTerms(ds: OracleDataset, template: Template): Seq[Expression] = {
     val column = COLUMNS.find(_.name == template.column).get
-    // a literal the function maps to NULL folds the filter away, hence a few attempts
-    val values = (ds.values(column.name) ++ ds.pools(column.name)).distinct.take(4)
-    values.view.map { value =>
-      optimizedFilters(ds.parquetDf, s"(${template.fn(column.name)}) = (${template.fn(sqlLiteral(value, column.dataType))})")
-        .toOption.toSeq.flatten
-        .collect { case c: BinaryComparison => c.children }
-        .flatten
-        .filter(derivesRange)
-        .map(shape)
-    }.find(_.nonEmpty).getOrElse(Seq.empty)
+    val term = template.fn(column.name)
+    def ranged(filters: Either[String, Seq[Expression]]): Seq[Expression] =
+      filters.toOption.toSeq.flatten.collect { case c: BinaryComparison => c.children }.flatten.filter(derivesRange)
+    // A literal of the term's type first: the function maps some values to NULL (for ex, a string that
+    // does not parse), and such a literal folds the filter away. Then the function of a few values, as the
+    // generated predicates have it
+    val typed = resolve(term).filter(isProbeable).toSeq.view.map { e =>
+      ranged(optimizedFilters(ds.parquetDf.where(expr(term) === sparkAdapter.createColumnFromExpression(Literal.default(e.dataType)))))
+    }
+    val values = (ds.values(column.name) ++ ds.pools(column.name)).distinct.take(4).view.map { value =>
+      ranged(optimizedFilters(ds.parquetDf, s"($term) = (${template.fn(sqlLiteral(value, column.dataType))})"))
+    }
+    (typed ++ values).find(_.nonEmpty).getOrElse(Seq.empty)
+  }
+
+  private def rangedShapes(ds: OracleDataset, template: Template): Seq[String] = rangedTerms(ds, template).map(shape)
+
+  /**
+   * Per expression class a range rule emits a step for, the number of templates whose ranged terms hold
+   * it, and the rule families of [[RangeRules]] that no template reaches.
+   */
+  private def reachedArms(ds: OracleDataset, templates: Seq[ResolvedTemplate]): (Map[String, Int], Seq[String]) = {
+    val arms = mutable.TreeMap[String, Int]().withDefaultValue(0)
+    val rules = mutable.Set[RangeRule]()
+    templates.foreach { rt =>
+      val steps = for {
+        term <- rangedTerms(ds, rt.template)
+        node <- term.collect { case e => e }
+        rule <- RangeRules.all if rule.steps(node).nonEmpty
+      } yield (node.getClass.getSimpleName, rule)
+      steps.map(_._1).distinct.foreach(arm => arms(arm) += 1)
+      rules ++= steps.map(_._2)
+    }
+    (arms.toMap, RangeRules.all.filterNot(rules.contains).map(_.getClass.getSimpleName.stripSuffix("$")))
   }
 
   // The expression classes of a term, with its literals and columns reduced to their types
