@@ -18,6 +18,7 @@
 
 package org.apache.hudi.hadoop;
 
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -27,16 +28,21 @@ import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
+import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
+import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.hadoop.avro.HoodieTimestampAwareParquetInputFormat;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hadoop.utils.HoodieHiveUtils;
 import org.apache.hudi.hadoop.utils.HoodieRealtimeInputFormatUtils;
+import org.apache.hudi.hadoop.utils.HoodieRealtimeRecordReaderUtils;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.avro.generic.IndexedRecord;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hive.metastore.api.hive_metastoreConstants;
@@ -159,6 +165,9 @@ public class HoodieParquetInputFormat extends HoodieParquetInputFormatBase {
         }
         if (supportAvroRead && HoodieColumnProjectionUtils.supportTimestamp(job)) {
           return new HoodieFileGroupReaderBasedRecordReader((s, j, d) -> {
+            if (isOrcSplit(s)) {
+              return createOrcRecordReader(s, j, Option.of(d));
+            }
             try {
               return new ParquetRecordReaderWrapper(new HoodieTimestampAwareParquetInputFormat(Option.empty(), Option.of(d)), s, j, reporter);
             } catch (InterruptedException e) {
@@ -166,11 +175,19 @@ public class HoodieParquetInputFormat extends HoodieParquetInputFormatBase {
             }
           }, split, job);
         } else {
-          return new HoodieFileGroupReaderBasedRecordReader((s, j, d) -> super.getRecordReader(s, j, reporter), split, job);
+          return new HoodieFileGroupReaderBasedRecordReader((s, j, d) -> {
+            if (isOrcSplit(s)) {
+              return createOrcRecordReader(s, j, Option.of(d));
+            }
+            return super.getRecordReader(s, j, reporter);
+          }, split, job);
         }
       } catch (final IOException e) {
         throw new RuntimeException("Cannot create a RecordReaderWrapper", e);
       }
+    }
+    if (isOrcSplit(split)) {
+      return createOrcRecordReader(split, job, Option.empty());
     }
     // TODO enable automatic predicate pushdown after fixing issues
     // FileSplit fileSplit = (FileSplit) split;
@@ -201,6 +218,66 @@ public class HoodieParquetInputFormat extends HoodieParquetInputFormatBase {
     log.debug("EMPLOYING DEFAULT RECORD READER - {}", split);
 
     return getRecordReaderInternal(split, job, reporter, schemaEvolutionContext.internalSchemaOption);
+  }
+
+  private static boolean isOrcSplit(InputSplit split) {
+    return split instanceof FileSplit
+        && ((FileSplit) split).getPath().getName().endsWith(HoodieFileFormat.ORC.getFileExtension());
+  }
+
+  private static RecordReader<NullWritable, ArrayWritable> createOrcRecordReader(
+      InputSplit split, JobConf job, Option<HoodieSchema> dataSchemaOpt) throws IOException {
+    FileSplit fileSplit = (FileSplit) split;
+    StoragePath storagePath = HadoopFSUtils.convertToStoragePath(fileSplit.getPath());
+    HoodieStorage storage = HoodieStorageUtils.getStorage(storagePath, HadoopFSUtils.getStorageConf(job));
+    HoodieAvroFileReader orcReader = (HoodieAvroFileReader) HoodieIOFactory.getIOFactory(storage)
+        .getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
+        .getFileReader(new HoodieConfig(), storagePath, HoodieFileFormat.ORC, Option.empty());
+    HoodieSchema readerSchema = dataSchemaOpt.orElseGet(orcReader::getSchema);
+    ClosableIterator<IndexedRecord> iterator = orcReader.getIndexedRecordIterator(readerSchema, readerSchema);
+    long totalRecords = orcReader.getTotalRecords();
+    return new RecordReader<NullWritable, ArrayWritable>() {
+      private long pos = 0;
+
+      @Override
+      public boolean next(NullWritable key, ArrayWritable value) throws IOException {
+        if (!iterator.hasNext()) {
+          return false;
+        }
+        IndexedRecord record = iterator.next();
+        ArrayWritable converted = (ArrayWritable) HoodieRealtimeRecordReaderUtils.avroToArrayWritable(
+            record, readerSchema.toAvroSchema());
+        value.set(converted.get());
+        pos++;
+        return true;
+      }
+
+      @Override
+      public NullWritable createKey() {
+        return NullWritable.get();
+      }
+
+      @Override
+      public ArrayWritable createValue() {
+        return new ArrayWritable(org.apache.hadoop.io.Writable.class);
+      }
+
+      @Override
+      public long getPos() {
+        return pos;
+      }
+
+      @Override
+      public void close() {
+        iterator.close();
+        orcReader.close();
+      }
+
+      @Override
+      public float getProgress() {
+        return totalRecords == 0 ? 1.0f : Math.min(1.0f, (float) pos / totalRecords);
+      }
+    };
   }
 
   private RecordReader<NullWritable, ArrayWritable> getRecordReaderInternal(InputSplit split,

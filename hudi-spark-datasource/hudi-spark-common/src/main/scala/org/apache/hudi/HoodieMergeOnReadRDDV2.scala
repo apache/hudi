@@ -193,7 +193,8 @@ class HoodieMergeOnReadRDDV2(@transient sc: SparkContext,
     val bytesReadCallback = HoodieSparkInputMetricsUtils.getFSBytesReadOnThreadCallback()
 
     val iter: Iterator[InternalRow] = partition.split match {
-      case dataFileOnlySplit if dataFileOnlySplit.logFiles.isEmpty && !shouldRerouteVariantSplit =>
+      case dataFileOnlySplit if dataFileOnlySplit.logFiles.isEmpty && !shouldRerouteVariantSplit
+          && !tableState.getTableConfig.isMultipleBaseFileFormatsEnabled =>
         val projectedReader = projectReader(fileReaders.requiredSchemaReaderSkipMerging, requiredSchema.structTypeSchema)
         projectedReader(dataFileOnlySplit.dataFile.get)
 

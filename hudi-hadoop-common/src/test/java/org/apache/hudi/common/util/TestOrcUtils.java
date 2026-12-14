@@ -78,8 +78,7 @@ class TestOrcUtils {
         () -> utils.readFooter(storage, true, file, "missing"));
     assertEquals(HoodieSchemaUtils.getRecordKeySchema().getFields().get(0).name(),
         utils.readSchema(storage, file).getFields().get(0).name());
-    assertThrows(UnsupportedOperationException.class,
-        () -> utils.readColumnStatsFromMetadata(storage, file, Collections.emptyList(), HoodieIndexVersion.V1));
+    assertTrue(utils.readColumnStatsFromMetadata(storage, file, Collections.emptyList(), HoodieIndexVersion.V1).isEmpty());
     assertThrows(UnsupportedOperationException.class, () -> utils.serializeRecordsToLogBlock(
         storage, Collections.<HoodieRecord>emptyList(), null, null, null, Collections.emptyMap()));
     assertThrows(UnsupportedOperationException.class, () -> utils.serializeRecordsToLogBlock(
@@ -146,5 +145,42 @@ class TestOrcUtils {
     }
 
     assertEquals(schema, new OrcUtils().readSchema(storage, file));
+  }
+
+  @Test
+  void testReadColumnStatsFromMetadata(@TempDir Path tempDir) throws Exception {
+    StoragePath file = new StoragePath(tempDir.resolve("stats.orc").toUri());
+    HoodieStorage storage = HoodieTestUtils.getStorage(file);
+    HoodieSchema schema = HoodieSchemaUtils.getRecordKeySchema();
+    TypeDescription orcSchema = AvroOrcUtils.createOrcSchema(schema);
+    Configuration conf = storage.getConf().unwrapAs(Configuration.class);
+    OrcFile.WriterOptions options = OrcFile.writerOptions(conf)
+        .fileSystem((FileSystem) storage.getFileSystem()).setSchema(orcSchema);
+    try (Writer writer = OrcFile.createWriter(HadoopFSUtils.convertToHadoopPath(file), options)) {
+      VectorizedRowBatch batch = orcSchema.createRowBatch();
+      BytesColumnVector keys = (BytesColumnVector) batch.cols[0];
+      keys.setVal(batch.size++, StringUtils.getUTF8Bytes("key-b"));
+      keys.setVal(batch.size++, StringUtils.getUTF8Bytes("key-a"));
+      keys.isNull[batch.size] = true;
+      keys.noNulls = false;
+      batch.size++;
+      keys.setVal(batch.size++, StringUtils.getUTF8Bytes("key-c"));
+      writer.addRowBatch(batch);
+    }
+
+    OrcUtils utils = new OrcUtils();
+    String colName = schema.getFields().get(0).name();
+    for (HoodieIndexVersion version : Arrays.asList(HoodieIndexVersion.V1, HoodieIndexVersion.V2)) {
+      java.util.List<org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata<Comparable>> stats =
+          utils.readColumnStatsFromMetadata(storage, file, Collections.singletonList(colName), version);
+      assertEquals(1, stats.size());
+      org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata<Comparable> colStats = stats.get(0);
+      assertEquals("stats.orc", colStats.getFilePath());
+      assertEquals(colName, colStats.getColumnName());
+      assertEquals("key-a", colStats.getMinValue());
+      assertEquals("key-c", colStats.getMaxValue());
+      assertEquals(1L, colStats.getNullCount());
+      assertEquals(4L, colStats.getValueCount());
+    }
   }
 }

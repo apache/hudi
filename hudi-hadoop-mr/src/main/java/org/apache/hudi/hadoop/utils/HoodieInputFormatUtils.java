@@ -144,6 +144,16 @@ public class HoodieInputFormatUtils {
           inputFormat.setConf(conf);
           return inputFormat;
         }
+      case ORC:
+        if (realtime) {
+          HoodieParquetRealtimeInputFormat inputFormat = new HoodieParquetRealtimeInputFormat();
+          inputFormat.setConf(conf);
+          return inputFormat;
+        } else {
+          HoodieParquetInputFormat inputFormat = new HoodieParquetInputFormat();
+          inputFormat.setConf(conf);
+          return inputFormat;
+        }
       default:
         throw new HoodieIOException("Hoodie InputFormat not implemented for base file format " + baseFileFormat);
     }
@@ -227,6 +237,9 @@ public class HoodieInputFormatUtils {
     }
     if (extension.equals(HoodieFileFormat.VORTEX.getFileExtension())) {
       return getInputFormat(HoodieFileFormat.VORTEX, realtime, conf);
+    }
+    if (extension.equals(HoodieFileFormat.ORC.getFileExtension())) {
+      return getInputFormat(HoodieFileFormat.ORC, realtime, conf);
     }
     // now we support read log file, try to find log file
     if (HadoopFSUtils.isLogFile(new Path(path)) && realtime) {

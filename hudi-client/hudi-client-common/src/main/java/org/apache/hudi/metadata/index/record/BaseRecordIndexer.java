@@ -203,6 +203,7 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
     int parallelism = Math.min(baseFilePaths.size(), dataTableWriteConfig.getMetadataConfig().getRecordIndexMaxParallelism());
     StorageConfiguration<?> storageConf = metadataMetaClient.getStorageConf();
     HoodieFileFormat baseFileFormat = metadataMetaClient.getTableConfig().getBaseFileFormat();
+    boolean multipleBaseFileFormatsEnabled = metadataMetaClient.getTableConfig().isMultipleBaseFileFormatsEnabled();
 
     return engineContext.parallelize(baseFilePaths, parallelism)
         .mapPartitions(pathIterator -> {
@@ -212,9 +213,12 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
             try {
               HoodieStorage storage = HoodieStorageUtils.getStorage(path, storageConf);
               HoodieConfig readerConfig = new HoodieConfig();
+              HoodieFileFormat fileFormat = multipleBaseFileFormatsEnabled
+                  ? HoodieFileFormat.fromFileExtension(path.getFileExtension())
+                  : baseFileFormat;
               HoodieAvroFileReader reader = (HoodieAvroFileReader) HoodieIOFactory.getIOFactory(storage)
                   .getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
-                  .getFileReader(readerConfig, path, baseFileFormat, Option.empty());
+                  .getFileReader(readerConfig, path, fileFormat, Option.empty());
               try {
                 count += reader.getTotalRecords();
               } finally {
@@ -279,8 +283,11 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
                 + "position, because the table has no record key");
         StoragePath dataFilePath = fileSlice.getBaseFile().get().getStoragePath();
         HoodieStorage storage = metaClient.getStorage();
+        HoodieFileFormat dataFileFormat = metaClient.getTableConfig().isMultipleBaseFileFormatsEnabled()
+            ? HoodieFileFormat.fromFileExtension(dataFilePath.getFileExtension())
+            : metaClient.getTableConfig().getBaseFileFormat();
         ClosableIterator<String> recordKeys = HoodieIOFactory.getIOFactory(storage)
-            .getFileFormatUtils(metaClient.getTableConfig().getBaseFileFormat())
+            .getFileFormatUtils(dataFileFormat)
             .getRowKeyIterator(storage, dataFilePath, metaClient.getBasePath());
         return new CloseableMappingIterator<>(recordKeys,
             recordKey -> HoodieMetadataPayload.createRecordIndexUpdate(recordKey, partition, fileId, baseFileInstantTimeMillis, fileIdEncoding));

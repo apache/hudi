@@ -19,7 +19,7 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{DataSourceWriteOptions, DefaultSparkRecordMerger, HoodieSparkUtils, SparkDatasetMixin}
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, DefaultSparkRecordMerger, HoodieSparkUtils, SparkDatasetMixin}
 import org.apache.hudi.client.SparkRDDWriteClient
 import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieMetadataConfig, HoodieStorageConfig}
 import org.apache.hudi.common.engine.{HoodieEngineContext, HoodieLocalEngineContext}
@@ -457,5 +457,171 @@ class TestHoodieMultipleBaseFileFormat extends HoodieSparkClientTestBase with Sp
       cause = cause.getCause
     }
     assertTrue(foundNotSupported, s"Expected HoodieNotSupportedException in cause chain, got: $ex")
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[HoodieTableType])
+  def testRecordIndexSecondaryIndexAndColumnStatsOnMixedFormatTable(tableType: HoodieTableType): Unit = {
+    val tablePath = s"$basePath/mdt_mixed_${tableType.name().toLowerCase}"
+    val mdtOpts = Map(
+      DataSourceWriteOptions.RECORDKEY_FIELD.key -> "id",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition",
+      HoodieWriteConfig.PRECOMBINE_FIELD_NAME.key -> "ts",
+      HoodieWriteConfig.TBL_NAME.key -> s"mdt_mixed_${tableType.name().toLowerCase}",
+      HoodieTableConfig.MULTIPLE_BASE_FILE_FORMATS_ENABLE.key -> "true",
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name(),
+      "hoodie.metadata.enable" -> "true",
+      "hoodie.metadata.record.index.enable" -> "true",
+      "hoodie.metadata.index.column.stats.enable" -> "true",
+      "hoodie.metadata.index.column.stats.column.list" -> "name,score"
+    )
+
+    // Write 1: Parquet
+    spark.createDataFrame(Seq(
+      ("1", "alice", 10, 100L, "p_parquet"),
+      ("2", "bob", 20, 100L, "p_parquet")
+    )).toDF("id", "name", "score", "ts", "partition")
+      .write.format("hudi")
+      .options(mdtOpts)
+      .option(HoodieWriteConfig.BASE_FILE_FORMAT.key, HoodieFileFormat.PARQUET.name())
+      .mode(SaveMode.Overwrite)
+      .save(tablePath)
+
+    // Write 2: ORC
+    spark.createDataFrame(Seq(
+      ("3", "charlie", 30, 200L, "p_orc"),
+      ("4", "diana", 40, 200L, "p_orc")
+    )).toDF("id", "name", "score", "ts", "partition")
+      .write.format("hudi")
+      .options(mdtOpts)
+      .option(HoodieWriteConfig.BASE_FILE_FORMAT.key, HoodieFileFormat.ORC.name())
+      .mode(SaveMode.Append)
+      .save(tablePath)
+
+    // Write 3: Lance (no column stats exposed; must never be pruned)
+    spark.createDataFrame(Seq(
+      ("5", "eve", 30, 300L, "p_lance")
+    )).toDF("id", "name", "score", "ts", "partition")
+      .write.format("hudi")
+      .options(mdtOpts)
+      .option(HoodieWriteConfig.BASE_FILE_FORMAT.key, HoodieFileFormat.LANCE.name())
+      .option(HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key, classOf[DefaultSparkRecordMerger].getName)
+      .mode(SaveMode.Append)
+      .save(tablePath)
+
+    // Verify full read returns all 5 rows across Parquet, ORC, and Lance.
+    val allRows = spark.read.format("hudi")
+      .option("hoodie.metadata.enable", "true")
+      .option("hoodie.enable.data.skipping", "true")
+      .load(tablePath)
+      .select("id", "name", "score").collect()
+      .map(r => (r.getString(0), r.getString(1), r.getInt(2))).toSet
+    assertEquals(
+      Set(("1", "alice", 10), ("2", "bob", 20), ("3", "charlie", 30), ("4", "diana", 40), ("5", "eve", 30)),
+      allRows)
+
+    // Verify data skipping with column stats returns both the ORC row (indexed stats) and Lance row (no stats -> never pruned).
+    val score30Rows = spark.read.format("hudi")
+      .option("hoodie.metadata.enable", "true")
+      .option("hoodie.enable.data.skipping", "true")
+      .load(tablePath)
+      .filter("score = 30")
+      .select("id", "name").collect()
+      .map(r => (r.getString(0), r.getString(1))).toSet
+    assertEquals(Set(("3", "charlie"), ("5", "eve")), score30Rows)
+
+    // Verify metadata table column_stats partition contains stats for both Parquet and ORC files.
+    val metaClient = HoodieTableMetaClient.builder().setBasePath(tablePath).setStorage(storage).build()
+    val metadataConfig = org.apache.hudi.common.config.HoodieMetadataConfig.newBuilder().enable(true).build()
+    val metadataTable = metaClient.getTableFormat.getMetadataFactory.create(
+      new org.apache.hudi.client.common.HoodieSparkEngineContext(jsc),
+      metaClient.getStorage,
+      metadataConfig,
+      tablePath)
+    try {
+      // Verify record index contains keys from Parquet, ORC, and Lance.
+      val recordLocations = metadataTable.readRecordIndexLocationsWithKeys(
+        new org.apache.hudi.client.common.HoodieSparkEngineContext(jsc).parallelize(
+          java.util.Arrays.asList("1", "3", "5"), 1))
+        .collectAsList().asScala
+      assertEquals(Set("1", "3", "5"), recordLocations.map(_.getLeft).toSet)
+
+      // Verify column stats exist for both .parquet and .orc files.
+      val colStatsRecords = metadataTable.getColumnStats(
+        java.util.Arrays.asList(
+          org.apache.hudi.common.util.collection.Pair.of("p_parquet",
+            buildFsView(tablePath)._2.getLatestBaseFiles("p_parquet").findFirst().get().getFileName),
+          org.apache.hudi.common.util.collection.Pair.of("p_orc",
+            buildFsView(tablePath)._2.getLatestBaseFiles("p_orc").findFirst().get().getFileName)),
+        "score")
+      assertEquals(2, colStatsRecords.size(), s"Expected column stats for both Parquet and ORC files, got: $colStatsRecords")
+    } finally {
+      metadataTable.close()
+    }
+
+    // Build secondary index on mixed-format table via SQL and query it.
+    val tblName = s"mixed_sec_idx_${tableType.name().toLowerCase}"
+    spark.sql(s"CREATE TABLE $tblName USING hudi LOCATION '$tablePath'")
+    try {
+      spark.sql("set hoodie.write.lock.provider=org.apache.hudi.core.transaction.lock.InProcessLockProvider")
+      spark.sql(s"CREATE INDEX idx_name ON $tblName (name)")
+      val secRows = spark.sql(s"SELECT id, name FROM $tblName WHERE name IN ('alice', 'charlie')")
+        .collect().map(r => (r.getString(0), r.getString(1))).toSet
+      assertEquals(Set(("1", "alice"), ("3", "charlie")), secRows)
+    } finally {
+      spark.sql(s"DROP TABLE IF EXISTS $tblName")
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[HoodieTableType])
+  def testIncrementalReadsOnMixedFormatTable(tableType: HoodieTableType): Unit = {
+    val tablePath = s"$basePath/incr_mixed_${tableType.name().toLowerCase}"
+    val incrOpts = Map(
+      DataSourceWriteOptions.RECORDKEY_FIELD.key -> "id",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "partition",
+      HoodieWriteConfig.PRECOMBINE_FIELD_NAME.key -> "ts",
+      HoodieWriteConfig.TBL_NAME.key -> s"incr_mixed_${tableType.name().toLowerCase}",
+      HoodieTableConfig.MULTIPLE_BASE_FILE_FORMATS_ENABLE.key -> "true",
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name()
+    )
+
+    // Commit 1: Parquet
+    spark.createDataFrame(Seq(
+      ("1", "alice", 100L, "p1")
+    )).toDF("id", "name", "ts", "partition")
+      .write.format("hudi")
+      .options(incrOpts)
+      .option(HoodieWriteConfig.BASE_FILE_FORMAT.key, HoodieFileFormat.PARQUET.name())
+      .mode(SaveMode.Overwrite)
+      .save(tablePath)
+
+    // Commit 2: ORC
+    spark.createDataFrame(Seq(
+      ("2", "bob", 200L, "p2")
+    )).toDF("id", "name", "ts", "partition")
+      .write.format("hudi")
+      .options(incrOpts)
+      .option(HoodieWriteConfig.BASE_FILE_FORMAT.key, HoodieFileFormat.ORC.name())
+      .mode(SaveMode.Append)
+      .save(tablePath)
+
+    // Commit 3: Lance
+    spark.createDataFrame(Seq(
+      ("3", "charlie", 300L, "p3")
+    )).toDF("id", "name", "ts", "partition")
+      .write.format("hudi")
+      .options(incrOpts)
+      .option(HoodieWriteConfig.BASE_FILE_FORMAT.key, HoodieFileFormat.LANCE.name())
+      .option(HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key, classOf[DefaultSparkRecordMerger].getName)
+      .mode(SaveMode.Append)
+      .save(tablePath)
+
+    val incrDf = spark.read.format("hudi")
+      .option(DataSourceReadOptions.QUERY_TYPE.key, DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL)
+      .option(DataSourceReadOptions.START_COMMIT.key, "000")
+      .load(tablePath)
+    val incrRows = incrDf.select("id", "name").collect().map(r => (r.getString(0), r.getString(1))).toSet
+    assertEquals(Set(("1", "alice"), ("2", "bob"), ("3", "charlie")), incrRows)
   }
 }
