@@ -20,7 +20,8 @@ package org.apache.hudi.functional
 import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex, RecordLevelIndexSupport}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.HoodieMetadataConfig
-import org.apache.hudi.common.model.{FileSlice, HoodieTableType}
+import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.model.{FileSlice, HoodieRecord, HoodieTableType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieMetadataField.RECORD_KEY_METADATA_FIELD
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.view.{FileSystemViewManager, HoodieTableFileSystemView}
@@ -28,6 +29,7 @@ import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.core.index.record.HoodieRecordIndex
 import org.apache.hudi.metadata.MetadataPartitionType
+import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.util.JFunction
 
 import org.apache.spark.sql.{DataFrame, HoodieCatalystExpressionUtils, SaveMode}
@@ -331,6 +333,48 @@ class TestGlobalRecordLevelIndexWithSQL extends RecordLevelIndexTestBase {
     val rliIndexSupport = RecordLevelIndexSupport.create(spark, getConfig.getMetadataConfig, metaClient)
     val fileNames = rliIndexSupport.computeCandidateFileNames(fileIndex, Seq(dataFilter), null, prunedPaths, false)
     assertEquals(if (includeLogFiles) 2 else 1, fileNames.get.size)
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = Array("COPY_ON_WRITE", "MERGE_ON_READ"))
+  def testFilterFileSlicesKeepsTheSlicesOfTheCandidateFiles(tableType: String): Unit = {
+    val hudiOpts = commonOpts ++ metadataOpts ++ rliEnableOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+      "hoodie.metadata.index.column.stats.enable" -> "false",
+      DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true")
+    val df = doWriteAndValidateDataAndRecordIndex(hudiOpts,
+      operation = DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL,
+      saveMode = SaveMode.Overwrite,
+      validate = false)
+    // On a merge-on-read table, the updates give every file slice a log file.
+    doWriteAndValidateDataAndRecordIndex(hudiOpts,
+      operation = DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL,
+      saveMode = SaveMode.Append,
+      validate = false,
+      numUpdates = df.collect().length,
+      onlyUpdates = true)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val snapshot = spark.read.format("hudi").options(hudiOpts).load(basePath)
+    val recordKeys = snapshot.limit(2).collect().map(row => row.getAs[String]("_row_key")).toSeq :+ "no-such-key"
+    val dataFilter = In(attribute("_row_key"), recordKeys.map(literal).toList)
+    val fileIndex = HoodieFileIndex(spark, metaClient, None, hudiOpts + ("path" -> basePath), includeLogFiles = true)
+    val (_, allPartitionsAndSlices) = fileIndex.prunePartitionsAndGetFileSlices(Seq.empty, Seq.empty)
+    val allSlices = allPartitionsAndSlices.flatMap(_._2)
+    val candidateFileNames = RecordLevelIndexSupport.create(spark, getConfig.getMetadataConfig, metaClient)
+      .computeCandidateFileNames(fileIndex, Seq(dataFilter), null, allPartitionsAndSlices, false).get
+
+    // The file index keeps exactly the slices that have a file among the candidates, as when it compared the names of
+    // every slice, and those are the slices that hold the matching rows.
+    val expectedFileIds = allSlices
+      .filter(slice => RecordLevelIndexSupport.getFileNames(slice, fileIndex).exists(candidateFileNames.contains))
+      .map(_.getFileId).toSet
+    val keptFileIds = fileIndex.filterFileSlices(Seq(dataFilter), Seq.empty).flatMap(_._2).map(_.getFileId).toSet
+    assertEquals(expectedFileIds, keptFileIds)
+    val fileIdsOfMatchingRows = snapshot.where(dataFilter.sql).select(HoodieRecord.FILENAME_METADATA_FIELD).collect()
+      .map(row => FSUtils.getFileIdFromFilePath(new StoragePath(row.getString(0)))).toSet
+    assertEquals(fileIdsOfMatchingRows, keptFileIds)
+    assertTrue(keptFileIds.nonEmpty && keptFileIds.size < allSlices.map(_.getFileId).toSet.size)
   }
 
   @Test
