@@ -993,11 +993,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeI
       HoodieSparkSqlWriter.write(sparkSession.sqlContext, SaveMode.Append, writeParams, enrichedSourceDF,
         schemaFromCatalog = Option.apply(schema))
     } catch {
-      case e: Exception if movedRecordCheckFailure(e).isDefined => throw new HoodieException(movedRecordCheckFailure(e).get, e)
-      case e: Exception => throw mergeCardinalityViolation(e)
+      case e: Exception => throw statementFailure(e)
     }
     reportCommit(success, commitInstantTime)
   }
+
+  protected def statementFailure(e: Exception): Throwable =
+    movedRecordCheckFailure(e).map(new HoodieException(_, e)).getOrElse(mergeCardinalityViolation(e))
 
   /**
    * Whether more than one source row matching the same target row fails the statement. As in Spark, that applies

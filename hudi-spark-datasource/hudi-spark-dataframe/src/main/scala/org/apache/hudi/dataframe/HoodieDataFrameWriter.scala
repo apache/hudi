@@ -57,7 +57,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, HoodieInternalRowUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, Coalesce, Descending, EqualTo, Expression, If, IsNotNull, IsNull, Literal, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, BindReferences, CaseWhen, Coalesce, Descending, EqualTo, Expression, GetStructField, If, IsNotNull, IsNull, Literal, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.execution.{ProjectExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
@@ -148,7 +148,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       (() => spec.keysFromMetaColumns && params.getOrElse(DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_KEY, "false").toBoolean
         && params.getOrElse(DataSourceWriteOptions.SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY, "false").toBoolean,
         "Spark SQL updates that move records across partitions"),
-      (() => spec.inputSchema.fieldNames.contains(MergeIntoKeyGenerator.MOVED_RECORD_FIELD),
+      (() => spec.inputSchema.fieldNames.contains(MergeIntoKeyGenerator.MOVED_RECORD_FIELD) && spec.mergeClauses.isEmpty,
         "MERGE INTO statements that move records of a table without a record key across partitions"),
       // The start of the commit can drop the record level index, so whether the index is built is known only then.
       (() => mergeOnRead && RECORD_INDEX_TYPES.contains(writeConfig.getIndexType) && mergeIntoInsertsCheckedAgainstTable(spec),
@@ -1508,8 +1508,9 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
    * The keys of the rows of a MERGE INTO that come joined with the stored rows they match ([[joinsStoredRows]]): a row
    * that matches one takes the record key and partition path of the stored row from the meta columns, as
    * [[MergeIntoKeyGenerator]] does, and any other row a generated record key and the partition path the key generator
-   * of the table gives its columns. The key generator reads the rows, and only those that match no stored row, once
-   * each: its keys come in a column of their own of the returned rows, which the returned keys read.
+   * of the table gives its columns, or the record it inserts into another partition where it carries one in
+   * [[MergeIntoKeyGenerator.MOVED_RECORD_FIELD]]. The key generator reads the rows, and only those that match no
+   * stored row, once each: its keys come in a column of their own of the returned rows, which the returned keys read.
    */
   private def keysOfJoinedRows(input: DataFrame,
                                spec: DataFrameWriteSpec,
@@ -1522,11 +1523,21 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
     val withGenerated = input.withColumn(KEYS_COL, when(unmatched, KeyGeneratorExpression.column(input, props, instantTime,
       autoGenerateRecordKeys = true, generatesKeysFromAvro(input, spec, writeConfig, props), avroKeysOfRefusedRows = false)))
     val generated = col(KEYS_COL)
+    val movedPartition = input.schema.find(_.name == MergeIntoKeyGenerator.MOVED_RECORD_FIELD).map { field =>
+      val record = field.dataType.asInstanceOf[StructType]
+      val moved = sparkAdapter.getExpressionFromColumn(input.col(quoted(field.name)))
+      val movedKeys = KeyGeneratorExpression(record.fields.indices.map(i => GetStructField(moved, i, Some(record.fields(i).name))),
+        record, props, instantTime, autoGenerateRecordKeys = true,
+        KeyGeneratorExpression.keyGeneratorType(props) == KeyGeneratorType.USER_PROVIDED && avroRecordsWithoutThisPath(spec, writeConfig),
+        avroKeysOfRefusedRows = false)
+      when(unmatched && col(quoted(field.name)).isNotNull,
+        sparkAdapter.createColumnFromExpression(movedKeys).getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
+    }
     (withGenerated, struct(
       coalesce(col(HoodieRecord.RECORD_KEY_METADATA_FIELD), generated.getField(KeyGeneratorExpression.RECORD_KEY_FIELD))
         .as(KeyGeneratorExpression.RECORD_KEY_FIELD),
-      coalesce(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD), generated.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD))
-        .as(KeyGeneratorExpression.PARTITION_PATH_FIELD)))
+      coalesce(col(HoodieRecord.PARTITION_PATH_METADATA_FIELD) +: movedPartition.toSeq :+
+        generated.getField(KeyGeneratorExpression.PARTITION_PATH_FIELD): _*).as(KeyGeneratorExpression.PARTITION_PATH_FIELD)))
   }
 
   /**

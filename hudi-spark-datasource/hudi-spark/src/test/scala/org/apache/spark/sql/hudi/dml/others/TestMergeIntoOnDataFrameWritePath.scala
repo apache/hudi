@@ -24,7 +24,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.timeline.HoodieInstant
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.dataframe.HoodieDataFrameWriter
-import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieMultipleMatchesException, HoodieNotSupportedException}
+import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieMultipleMatchesException, HoodieNotSupportedException, HoodieUpsertException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
@@ -1791,13 +1791,16 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
       def merge(op: String, clauses: String)(tableName: String, sourceName: String): String =
         s"merge into $tableName t using (select * from $sourceName where op = '$op') s on t.id = s.id $clauses"
       val checked = Map(DataSourceWriteOptions.MERGE_INTO_CARDINALITY_CHECK.key -> "true")
-      // Key 2 of statement a is behind the stored row, b reads the stored row, d combines two source rows of key 2, e
-      // fails the cardinality check, and g inserts key 8 alone.
+      // Key 2 of statement a is behind the stored row, b reads the stored row, c moves keys 1 and 6 to p3, d combines two
+      // source rows of key 2, e fails the cardinality check, f fails as two source rows match key 5 and one moves it,
+      // and g inserts key 8 alone.
       val statements: Seq[(String, Map[String, String], (String, String) => String)] = Seq(
         ("a", Map.empty[String, String], merge("a", "when matched and s.c1 = 'x1' then update set c1 = s.c1, ts = s.ts "
           + "when matched and s.c1 = 'x3' then delete when matched then update set c1 = s.c1, ts = s.ts when not matched then insert *") _),
+        ("c", Map.empty[String, String], merge("c", "when matched then update set dt = 'p3', ts = s.ts") _),
         ("d", Map.empty[String, String], merge("d", "when matched then update set c1 = s.c1, ts = s.ts") _),
         ("e", checked, merge("e", "when matched then update set c1 = s.c1, ts = s.ts") _),
+        ("f", Map.empty[String, String], merge("f", "when matched then update set *") _),
         ("g", Map.empty[String, String], merge("g", "when not matched then insert *") _)) ++
         // A matched clause of a merge-on-read table without a record key reads the source row alone.
         (if (tableType == "cow") {
@@ -1806,7 +1809,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
           Seq.empty
         })
       val recordPath = keylessMerges(tableType, orderingField, indexType, dataFrameWritePath = false, statements.map(statement => (statement._2, statement._3)))
-      assertResult(Seq("e"), recordPath)(statements.zip(recordPath).collect { case (statement, (Left(_), _)) => statement._1 })
+      assertResult(Seq("e", "f"), recordPath)(statements.zip(recordPath).collect { case (statement, (Left(_), _)) => statement._1 })
       val planPath = keylessMerges(tableType, orderingField, indexType, dataFrameWritePath = true, statements.map(statement => (statement._2, statement._3)))
       assertResult(recordPath.map(_._1), "the DataFrame write path")(planPath.map(_._1))
       // A row moves to another partition as the statement splits it, and the write splits no row of its own.
@@ -1819,6 +1822,78 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         Seq("FirstRowOfKey", "MultipleMatchesCheck", "FirstInputRowOfKey").map(name => checkedPlan.count(_.nodeName == name)))
       assertResult(combined.count(_.nodeName.contains("Exchange")), checkedPlan.map(_.nodeName))(checkedPlan.count(_.nodeName.contains("Exchange")))
     }
+  }
+
+  // These indexes would read the merged file slices of the table. With them, a statement on a merge-on-read table writes no
+  // partial update, and an update that leaves a column unassigned stays with the payload class, which writes it null.
+  Seq("GLOBAL_SIMPLE", "GLOBAL_BLOOM").foreach { indexType =>
+    test(s"Test MergeInto into a merge-on-read table without a record key evaluates its clauses in the plan of the write as the "
+      + s"payload class does ($indexType index)") {
+      def merge(op: String, clauses: String)(tableName: String, sourceName: String): String =
+        s"merge into $tableName t using (select * from $sourceName where op = '$op') s on t.id = s.id $clauses"
+      // Statement a updates keys 1 to 4 and inserts key 7, c moves key 1 to p2, and g inserts key 8 alone.
+      val statements: Seq[(Map[String, String], (String, String) => String)] = Seq(
+        merge("a", "when matched and s.c1 = 'x3' then delete when matched then update set * when not matched then insert *") _,
+        merge("c", "when matched then update set *") _,
+        merge("g", "when not matched then insert *") _).map(Map.empty[String, String] -> _)
+      val recordPath = keylessMerges("mor", orderingField = true, indexType, dataFrameWritePath = false, statements)
+      assert(recordPath.forall(_._1.isRight), recordPath)
+      assertResult(recordPath.map(_._1), "the DataFrame write path")(
+        keylessMerges("mor", orderingField = true, indexType, dataFrameWritePath = true, statements).map(_._1))
+    }
+  }
+
+  test("Test MergeInto moves a record of a table without a record key whose source row has a partition value the key "
+    + "generator cannot parse as the payload class does") {
+    // The key generator of the payload write gives the moved record a generated record key through the key of the source
+    // row, whose partition value it parses, so the statement fails although the moved record has a partition value it
+    // can parse. The plan of the write fails the same way.
+    val outcomes = Seq(false, true).map { dataFrameWritePath =>
+      var outcome: Either[Seq[String], Seq[Seq[Any]]] = null
+      withTempDir { tmp =>
+        withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> dataFrameWritePath.toString) {
+          val tableName = generateTableName
+          val sourceName = s"${tableName}_source"
+          val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+          spark.sql(
+            s"""
+               |create table $tableName (id int, name string, dt string) using hudi
+               | partitioned by (dt)
+               | tblproperties (type = 'cow',
+               |   'hoodie.table.keygenerator.class' = 'org.apache.hudi.keygen.TimestampBasedKeyGenerator',
+               |   'hoodie.keygen.timebased.timestamp.type' = 'DATE_STRING',
+               |   'hoodie.keygen.timebased.input.dateformat' = 'yyyy-MM-dd',
+               |   'hoodie.keygen.timebased.output.dateformat' = 'yyyy/MM/dd')
+               | location '$tablePath'
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', '2026-01-01'), (2, 'a2', '2026-01-01')")
+          spark.sql(s"create table $sourceName (id int, name string, dt string) using parquet location '${tmp.getCanonicalPath}/$sourceName'")
+          spark.sql(s"insert into $sourceName values (1, 'a1m', 'bad'), (2, 'a2m', '2026-03-03')")
+          val clauseWrites = HoodieDataFrameWriter.mergeClauseWriteCount(tablePath)
+          def merge(id: Int): Unit = spark.sql(s"merge into $tableName t using (select * from $sourceName where id = $id) s "
+            + "on t.id = s.id when matched then update set id = s.id, name = s.name, dt = '2026-02-02'")
+          outcome = try {
+            merge(1)
+            Right(Seq.empty)
+          } catch {
+            case e: Exception =>
+              val root = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq.last
+              Left(Seq(e.getClass.getName, e.getMessage.replaceAll("\\d{17}", "<instant>"), root.getClass.getName, root.getMessage))
+          }
+          // A source row whose partition value parses moves its record to the partition of the update.
+          merge(2)
+          assertResult(clauseWrites + (if (dataFrameWritePath) 2 else 0), "the clauses were not evaluated as expected")(
+            HoodieDataFrameWriter.mergeClauseWriteCount(tablePath))
+          outcome = outcome.left.map(_ ++ spark.sql(s"select id, name, dt, _hoodie_partition_path from $tableName order by id")
+            .collect().map(_.mkString(",")).toSeq)
+        }
+      }
+      outcome
+    }
+    assertResult(Left(Seq(classOf[HoodieUpsertException].getName, "Failed to upsert for commit time <instant>",
+      classOf[IllegalArgumentException].getName, "Invalid format: \"bad\"", "1,a1,2026-01-01,dt=2026/01/01", "2,a2m,2026-02-02,dt=2026/02/02")),
+      "the RDD write path")(outcomes.head)
+    assertResult(outcomes.head, "the DataFrame write path")(outcomes(1))
   }
 
   test("Test MergeInto with more than one source row for a target row adds no exchange to the plan of the write") {

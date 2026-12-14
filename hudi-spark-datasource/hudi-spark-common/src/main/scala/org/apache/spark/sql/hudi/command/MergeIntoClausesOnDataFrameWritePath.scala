@@ -29,12 +29,13 @@ import org.apache.hudi.exception.{HoodieException, HoodieMultipleMatchesExceptio
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.HoodieCatalystExpressionUtils.attributeEquals
 import org.apache.spark.sql.catalyst.catalog.HoodieCatalogTable
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId, GetStructField, IsNotNull, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InsertAction, MergeIntoTable, UpdateAction}
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.{castIfNeeded, isMetaField}
 import org.apache.spark.sql.hudi.command.HoodieCommandMetrics.updateCommitMetrics
+import org.apache.spark.sql.types.StructType
 
 /**
  * The part of a MERGE INTO command that writes the statement with its clauses evaluated in the plan of the DataFrame
@@ -70,6 +71,9 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand wit
 
   protected def movesRecordsOffLookup(parameters: Map[String, String]): Boolean
 
+  /** The failure the statement fails with when its write fails with `e`. */
+  protected def statementFailure(e: Exception): Throwable
+
   override lazy val metrics: Map[String, SQLMetric] = HoodieCommandMetrics.metrics
 
   /**
@@ -79,7 +83,9 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand wit
    * such a column null. None when a clause assigns anything but a column.
    *
    * Rows of `sourceDF` that come joined with the stored rows they match carry the stored values in the columns
-   * [[storedValueColumn]] names.
+   * [[storedValueColumn]] names. A row that carries the record an update moves to another partition in
+   * [[MergeIntoKeyGenerator.MOVED_RECORD_FIELD]] takes no clause of the statement: at the location of its stored row
+   * it is deleted, and without a location the record is inserted.
    */
   protected def mergeIntoClauses(sourceDF: DataFrame): Option[MergeIntoClauses] = {
     val targetOutput = mergeInto.targetTable.output.filterNot(attr => isMetaField(attr.name))
@@ -95,14 +101,20 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand wit
     val assignsColumns = (updatingActions.flatMap(_.assignments) ++ insertingActions.flatMap(_.assignments))
       .forall(_.key.isInstanceOf[Attribute])
     if (assignsColumns) {
+      val movedRecord = sourceOutput.find(_.name == MergeIntoKeyGenerator.MOVED_RECORD_FIELD)
+      val movedRecordClauses = movedRecord.toSeq.map { moved =>
+        val record = moved.dataType.asInstanceOf[StructType]
+        (MergeIntoClause(Some(IsNotNull(moved)), None), MergeIntoClause(Some(IsNotNull(moved)), Some(record.fields.indices.map(i =>
+          castIfNeeded(GetStructField(moved, i, Some(record.fields(i).name)), targetOutput(i).dataType)))))
+      }
       Some(MergeIntoClauses(
         sourceOutput,
         targetOutput,
-        mergeInto.matchedActions.map {
+        movedRecordClauses.map(_._1) ++ mergeInto.matchedActions.map {
           case update: UpdateAction => MergeIntoClause(update.condition.map(onSourceRows), Some(values(update.assignments, attr => attr)))
           case action => MergeIntoClause(action.condition.map(onSourceRows), None)
         },
-        insertingActions.map { insert =>
+        movedRecordClauses.map(_._2) ++ insertingActions.map { insert =>
           MergeIntoClause(insert.condition.map(onSourceRows), Some(values(insert.assignments, attr => Literal(null, attr.dataType))))
         },
         targetOutput.map(_.name).flatMap(name => sourceOutput.find(_.name == storedValueColumn(name)).map(name -> _.name)).toMap))
@@ -144,7 +156,7 @@ trait MergeIntoClausesOnDataFrameWritePath extends HoodieLeafRunnableCommand wit
         val written = try {
           HoodieSparkSqlWriter.writeMergeIntoClauses(sparkSession.sqlContext, writeParams, sourceDF, Option.apply(schema), mergeClauses)
         } catch {
-          case e: Exception => throw mergeCardinalityViolation(e)
+          case e: Exception => throw statementFailure(e)
         }
         written.foreach { case (success, commitInstantTime, _, _, _, _) => reportCommit(success, commitInstantTime) }
         written.isDefined
