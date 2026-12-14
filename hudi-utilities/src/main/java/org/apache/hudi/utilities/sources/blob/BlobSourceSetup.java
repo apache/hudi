@@ -89,9 +89,12 @@ public final class BlobSourceSetup {
     return props;
   }
 
-  /** Checks the driver inline ceiling at fetch, before any source task or instant. */
-  public static void check(TypedProperties props, SparkConf sparkConf) {
-    BlobInlineCeiling.checkOnDriver(props, sparkConf);
+  /**
+   * Sizes the inline threshold to the driver's inline ceiling at fetch, before any source task or instant
+   * ({@link BlobInlineCeiling#sizeOnDriver}): a threshold above the ceiling is sized down for the round, the configured value kept.
+   */
+  public static void sizeInlineThreshold(TypedProperties props, SparkConf sparkConf) {
+    BlobInlineCeiling.sizeOnDriver(props, sparkConf);
   }
 
   /** Refuses a job's {@code hoodie.write.table.version} below the version-9 floor of both jobs' tables before any source bytes are read. */

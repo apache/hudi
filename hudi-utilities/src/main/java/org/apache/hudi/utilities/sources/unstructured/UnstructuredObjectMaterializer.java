@@ -68,14 +68,14 @@ public class UnstructuredObjectMaterializer implements CloudObjectMaterializer {
   private final TypedProperties props;
   private final transient JavaSparkContext jsc;
   private final List<String> extensions;
-  private final long inlineMaxBytes;
 
   /** Creates the byte materializer. */
   public UnstructuredObjectMaterializer(TypedProperties props, JavaSparkContext jsc) {
     this.props = props;
     this.jsc = jsc;
     this.extensions = UnstructuredSourcePolicy.fileExtensions(props);
-    this.inlineMaxBytes = BlobTableConfig.inlineMaxBytes(props);
+    // the inline threshold is validated here; the round's value is read at each round ({@link #partitionCount})
+    BlobTableConfig.inlineMaxBytes(props);
   }
 
   @Override
@@ -102,6 +102,8 @@ public class UnstructuredObjectMaterializer implements CloudObjectMaterializer {
     ValidationUtils.checkArgument(bytesPerPartition > 0, () -> "Bytes per source partition must be positive, got "
         + bytesPerPartition + "; it is " + CloudSourceConfig.SOURCE_MAX_BYTES_PER_PARTITION.key() + ", or "
         + HoodieStorageConfig.PARQUET_MAX_FILE_SIZE.key() + " when that key is unset");
+    // read at each round: the source sizes the threshold in the job's properties at fetch
+    long inlineMaxBytes = BlobTableConfig.roundInlineMaxBytes(props);
     long inlineBytes = 0;
     int outOfLineCount = 0;
     for (CloudObjectMetadata object : onePerPath(objects)) {

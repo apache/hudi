@@ -20,11 +20,10 @@ package org.apache.hudi.utilities.sources.blob;
 
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.util.ConfigUtils;
-import org.apache.hudi.exception.HoodieValidationException;
+import org.apache.hudi.io.hadoop.HoodieBaseParquetWriter;
 import org.apache.hudi.utilities.unstructured.storage.InlineCeiling;
 
 import lombok.Getter;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.spark.SparkConf;
 
 import java.util.regex.Matcher;
@@ -38,17 +37,20 @@ import java.util.regex.Pattern;
  *   ceiling = fraction x share,  share = (executor heap - reserved memory) / task slots,  slots = executor cores / spark.task.cpus
  * </pre>
  * with the fraction {@link BlobTableConfig#INLINE_MAX_HEAP_FRACTION}, the reserved memory Spark's own reserved system memory and
- * the executor heap and cores taken from the Spark conf (local masters: this JVM's heap and the master's thread count). A
- * threshold above the ceiling is refused, never clamped, unless {@link BlobTableConfig#INLINE_CEILING_ENFORCE} is off.
+ * the executor heap and cores taken from the Spark conf (local masters: this JVM's heap and the master's thread count). With
+ * {@link BlobTableConfig#INLINE_CEILING_ENFORCE} on (the default) a threshold above the ceiling is sized down to the ceiling, with
+ * one WARN per JVM naming both, so a file above the ceiling is stored out of line; off, the threshold is used as configured. The
+ * driver sizes the threshold at each round's fetch and writes the sized value into the job's properties under a runtime-only key
+ * ({@link #sizeOnDriver}), so the round's tasks read that value while the configured, pinned threshold is kept.
  *
  * <p>On a cluster the driver reads the executor heap from spark.executor.memory while a task reads its JVM's maximum heap, which can be
- * lower (by a survivor space under the parallel collector): a threshold within that margin passes the job-start check and is refused
- * by each task before its first inline read. Spark's system memory override spark.testing.memory is not honoured.
+ * lower (by a survivor space under the parallel collector): a task sizes the threshold down again by that margin before its first
+ * inline read, so the storage shape can depend on the executor's heap ({@link InlineCeiling} says why that is accepted).
+ * Spark's system memory override spark.testing.memory is not honoured.
  *
- * <p>The maths and the refusal text are the shared, key-free {@link InlineCeiling}'s; this class reads the terms from the Spark
+ * <p>The maths and the warning text are the shared, key-free {@link InlineCeiling}'s; this class reads the terms from the Spark
  * conf and names the blob table's keys.
  */
-@Slf4j
 @Getter
 public final class BlobInlineCeiling {
 
@@ -106,23 +108,43 @@ public final class BlobInlineCeiling {
   }
 
   /**
-   * Refuses a configured inline threshold above the ceiling of the job described by {@code conf} ({@link #onDriver}).
+   * Sizes the job's inline threshold to the ceiling of the job described by {@code conf} ({@link #onDriver}): for a threshold
+   * above the ceiling, {@code props} gets the ceiling under {@link BlobTableConfig#SIZED_INLINE_MAX_BYTES}, so every round reader
+   * of the job's properties after this ({@link BlobTableConfig#roundInlineMaxBytes}), the round's tasks among them, uses the
+   * sized value; the configured {@link BlobTableConfig#INLINE_MAX_BYTES}, which the table pins, is left as the job set it.
    *
-   * @throws HoodieValidationException when the threshold is above the ceiling and the ceiling is enforced
+   * @return the threshold the round uses
    * @throws BlobSourceConfigException when the fraction is not in (0, 1] (an IllegalArgumentException)
    */
-  public static void checkOnDriver(TypedProperties props, SparkConf conf) {
-    onDriver(conf, fraction(props)).check(inlineMaxBytes(props),
+  public static long sizeOnDriver(TypedProperties props, SparkConf conf) {
+    return sizeOnDriver(props, conf, HoodieBaseParquetWriter.supportsColumnStatisticsSwitch());
+  }
+
+  /** As {@link #sizeOnDriver(TypedProperties, SparkConf)}, for a Parquet with or without the per-column statistics switch. */
+  static long sizeOnDriver(TypedProperties props, SparkConf conf, boolean statisticsSwitch) {
+    long configured = inlineMaxBytes(props, statisticsSwitch);
+    long limit = onDriver(conf, fraction(props)).limit(configured,
         ConfigUtils.getBooleanWithAltKeys(props, BlobTableConfig.INLINE_CEILING_ENFORCE), "on the driver at job start");
+    if (limit < configured) {
+      props.setProperty(BlobTableConfig.SIZED_INLINE_MAX_BYTES, String.valueOf(limit));
+    } else {
+      props.remove(BlobTableConfig.SIZED_INLINE_MAX_BYTES);
+    }
+    return limit;
   }
 
   /**
    * The configured inline threshold, refusing by name a value that is not a number or not in range; the blob source runs it
-   * when it is built, so those two refusals keep their text and place while the ceiling check runs at the fetch.
+   * when it is built, so those two refusals keep their text and place while the ceiling sizing runs at the fetch.
    *
    * @throws IllegalArgumentException naming the key when the value is not a number of bytes or not in [0, 2^31-9]
    */
   static long inlineMaxBytes(TypedProperties props) {
+    return inlineMaxBytes(props, HoodieBaseParquetWriter.supportsColumnStatisticsSwitch());
+  }
+
+  /** As {@link #inlineMaxBytes(TypedProperties)}, for a Parquet with or without the per-column statistics switch. */
+  static long inlineMaxBytes(TypedProperties props, boolean statisticsSwitch) {
     String raw = ConfigUtils.getStringWithAltKeys(props, BlobTableConfig.INLINE_MAX_BYTES,
         String.valueOf(BlobTableConfig.INLINE_MAX_BYTES.defaultValue()));
     try {
@@ -131,7 +153,7 @@ public final class BlobInlineCeiling {
       throw new IllegalArgumentException(BlobTableConfig.INLINE_MAX_BYTES.key()
           + " must be a number of bytes, got '" + raw + "'", e);
     }
-    return BlobTableConfig.inlineMaxBytes(props);
+    return BlobTableConfig.inlineMaxBytes(props, statisticsSwitch);
   }
 
   /** The configured fraction, validated to lie in (0, 1]. */
@@ -172,21 +194,24 @@ public final class BlobInlineCeiling {
   }
 
   /**
-   * Refuses {@code inlineMaxBytes} above {@link #ceilingBytes()}; with {@code enforce} off it is only logged at WARN.
+   * The inline threshold to use: {@code inlineMaxBytes} sized down to {@link #ceilingBytes()} when it is above it, logged once at
+   * WARN; with {@code enforce} off, {@code inlineMaxBytes} as configured, also logged once at WARN when it is above the ceiling.
    *
-   * @param where where the check runs, for the message
-   * @throws HoodieValidationException when the threshold is above the ceiling and {@code enforce} is on
+   * @param where where the ceiling is computed, for the message
    */
-  public void check(long inlineMaxBytes, boolean enforce, String where) {
-    String message = inlineCeiling().refusal(inlineMaxBytes, where, BlobTableConfig.INLINE_MAX_BYTES.key(),
-        BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key(), BlobTableConfig.INLINE_CEILING_ENFORCE.key());
-    if (message == null) {
-      return;
-    }
+  public long limit(long inlineMaxBytes, boolean enforce, String where) {
+    InlineCeiling ceiling = inlineCeiling();
     if (enforce) {
-      throw new HoodieValidationException(message);
+      return ceiling.sizeDown(inlineMaxBytes, where, BlobTableConfig.INLINE_MAX_BYTES.key(),
+          BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key());
     }
-    log.warn("{} is false, so the threshold is used as configured: {}", BlobTableConfig.INLINE_CEILING_ENFORCE.key(), message);
+    String above = ceiling.aboveCeiling(inlineMaxBytes, where, BlobTableConfig.INLINE_MAX_BYTES.key(),
+        BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key());
+    if (above != null) {
+      InlineCeiling.warnOnce(BlobTableConfig.INLINE_CEILING_ENFORCE.key() + " is false, so the threshold is used as configured: "
+          + above);
+    }
+    return inlineMaxBytes;
   }
 
   /** How the ceiling was computed, every term with its value. */

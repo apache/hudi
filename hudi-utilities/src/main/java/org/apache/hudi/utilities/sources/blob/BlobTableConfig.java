@@ -62,7 +62,10 @@ public class BlobTableConfig extends HoodieConfig {
    * 80 KiB ({@link ParquetInlineCap}). The effective value is pinned in the table's properties when it is created
    * ({@link BlobPhysicalPins#INLINE_MAX_BYTES}): a job whose effective value differs (for example a Spark 3.5-created table,
    * 10 KiB, written by a Spark 4 job that leaves this key unset, 1 MiB) is refused before anything is written.
-   * Bounded above by {@link BlobInlineCeiling}. Read it with {@link #inlineMaxBytes(TypedProperties)}.
+   * Sized down to {@link BlobInlineCeiling} when above it, for a round only: a round's readers read
+   * {@link #roundInlineMaxBytes(TypedProperties)}, which carries that sizing; the table pins read
+   * {@link #inlineMaxBytes(TypedProperties)}, the configured value. Whether a file is stored inline can therefore depend on the
+   * executor heap of the round that stores it.
    */
   public static final ConfigProperty<Long> INLINE_MAX_BYTES = ConfigProperty
       .key(PREFIX + "inline.max.bytes")
@@ -86,10 +89,11 @@ public class BlobTableConfig extends HoodieConfig {
           + "settings before source processing; the writer checks the final caller/delegate target without letting a delegate "
           + "lower the prepared rows' threshold. This per-group configuration budget does not bound total heap across "
           + "accumulated groups or historical inline values. The legacy defaults (10 KiB inline, 120 MiB row groups) pass. "
-          + "A value above the per-task inline ceiling ("
-          + PREFIX + "inline.max.heap.fraction x the per-task heap share) is refused at the job's first round, before the round "
-          + "reads the events table's rows or starts its instant, unless "
-          + PREFIX + "inline.ceiling.enforce is false.");
+          + "A value above the per-task inline ceiling (" + PREFIX + "inline.max.heap.fraction x the per-task heap share) is sized "
+          + "down to the ceiling for each round, on the driver before the round reads the events table's rows or starts its "
+          + "instant, and again in each task by its own JVM heap (one WARN per JVM names both values): a file above the ceiling is "
+          + "then stored out of line, so placement can depend on the executor heap. The table pins the configured value, never "
+          + "the sized one. With " + PREFIX + "inline.ceiling.enforce false the value is used as configured.");
 
   /**
    * The inline threshold a blob round uses: {@link #INLINE_MAX_BYTES} as the job sets it, or its default, on a Parquet with the
@@ -115,6 +119,22 @@ public class BlobTableConfig extends HoodieConfig {
   }
 
   /**
+   * Runtime only, never a job setting: the threshold the round uses when the driver sized it down to the inline ceiling
+   * ({@link BlobInlineCeiling#sizeOnDriver}), absent otherwise. It is kept apart from {@link #INLINE_MAX_BYTES}, so the
+   * configured value, the one the table pins ({@link BlobPhysicalPins}), stays as the job set it.
+   */
+  public static final String SIZED_INLINE_MAX_BYTES = PREFIX + "inline.max.bytes.sized";
+
+  /**
+   * The threshold a round's readers use: {@link #SIZED_INLINE_MAX_BYTES} when the driver sized the threshold down, else
+   * {@link #inlineMaxBytes(TypedProperties)}.
+   */
+  public static long roundInlineMaxBytes(TypedProperties props) {
+    String sized = props.getString(SIZED_INLINE_MAX_BYTES, null);
+    return sized == null ? inlineMaxBytes(props) : Long.parseLong(sized);
+  }
+
+  /**
    * Fraction of the per-task heap share that the inline threshold may reach (see {@link BlobInlineCeiling}). The default 1/64 keeps
    * the modeled per-task memory of a blob round (about 112 MiB that does not depend on the threshold plus 50 times the threshold for
    * two open file writers) under the per-task share once that share is at least 511 MiB.
@@ -128,15 +148,16 @@ public class BlobTableConfig extends HoodieConfig {
           + "Per-task share = (executor heap - Spark's reserved system memory, 300 MiB outside tests) / task slots, task slots = "
           + "executor cores / spark.task.cpus; in local mode the executor heap is the driver JVM's maximum heap and the cores are "
           + "the master's thread count, otherwise spark.executor.memory and spark.executor.cores (default 1: set it when executors "
-          + "run more than one task). A threshold above fraction x share is refused at the job's first round and again in a task "
-          + "before its first inline read, naming both numbers. The default 1/64 keeps the modeled per-task memory of a round "
+          + "run more than one task). A threshold above fraction x share is sized down to it at each round's fetch and again in a "
+          + "task before its first inline read, with one WARN naming both numbers. The default 1/64 keeps the modeled per-task memory of a round "
           + "(about 112 MiB independent of the threshold plus 50 x the threshold) under the share for shares of 511 MiB or more. "
           + "The default 1 MiB threshold needs a share of at least 64 MiB (heap >= 300 MiB + task slots x 64 MiB): below that the "
-          + "defaults refuse each other and " + PREFIX + "inline.max.bytes must be lowered. local[*] counts every core of the "
+          + "threshold is sized down and larger files are stored out of line. local[*] counts every core of the "
           + "machine, so a small heap on a many-core host is such a case; use local[N].");
 
   /**
-   * The only way past the inline ceiling: with it off a threshold above the ceiling is logged at WARN and used as configured.
+   * The only way past the inline ceiling: with it on (the default) a threshold above the ceiling is sized down to it; off, it is
+   * logged at WARN and used as configured.
    */
   public static final ConfigProperty<Boolean> INLINE_CEILING_ENFORCE = ConfigProperty
       .key(PREFIX + "inline.ceiling.enforce")
@@ -144,8 +165,8 @@ public class BlobTableConfig extends HoodieConfig {
       .markAdvanced()
       .sinceVersion(SINCE_VERSION)
       .withDocumentation("When true (default), an " + PREFIX + "inline.max.bytes above the per-task inline ceiling ("
-          + PREFIX + "inline.max.heap.fraction x the per-task heap share) fails the job before any file is read. When false, "
-          + "it is only logged at WARN and the threshold is used as configured: the blob job's memory is then no longer "
+          + PREFIX + "inline.max.heap.fraction x the per-task heap share) is sized down to the ceiling for the round, with one "
+          + "WARN. When false, it is only logged at WARN and the threshold is used as configured: the blob job's memory is then no longer "
           + "hard capped, and a file up to the threshold can exhaust a task's heap.");
 
   /**

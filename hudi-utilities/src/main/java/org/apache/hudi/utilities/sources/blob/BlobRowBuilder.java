@@ -55,11 +55,12 @@ public class BlobRowBuilder implements Serializable {
   private final long inlineMaxBytes;
   private final double inlineMaxHeapFraction;
   private final boolean inlineCeilingEnforced;
-  private transient boolean taskCeilingChecked;
+  /** The threshold this task uses ({@link #inlineLimit}), computed on its first inline-size object; null until then. */
+  private transient Long taskInlineLimit;
 
   public BlobRowBuilder(TypedProperties props, StorageConfiguration<?> storageConf) {
     this.storageConf = storageConf;
-    this.inlineMaxBytes = BlobTableConfig.inlineMaxBytes(props);
+    this.inlineMaxBytes = BlobTableConfig.roundInlineMaxBytes(props);
     this.inlineMaxHeapFraction = BlobInlineCeiling.fraction(props);
     this.inlineCeilingEnforced = ConfigUtils.getBooleanWithAltKeys(props, BlobTableConfig.INLINE_CEILING_ENFORCE);
   }
@@ -106,8 +107,9 @@ public class BlobRowBuilder implements Serializable {
       StoragePathInfo info = HoodieStorageUtils.getStorage(path, storageConf).getPathInfo(path);
       currentSize = info.getLength();
       modificationTime = info.getModificationTime();
-      if (currentSize <= inlineMaxBytes) {
-        checkTaskCeiling();
+      // the task's limit is computed only when an object is within the round's threshold: a partition of large objects only
+      // never computes it
+      if (currentSize <= inlineMaxBytes && currentSize <= inlineLimit()) {
         byte[] bytes = readInline(path, currentSize, modificationTime);
         blob = RowFactory.create(HoodieSchema.Blob.INLINE, bytes, null);
       } else {
@@ -129,18 +131,17 @@ public class BlobRowBuilder implements Serializable {
   }
 
   /**
-   * Checks the inline threshold against this task's {@link BlobInlineCeiling} (the executor's own max heap) once per builder
-   * instance, before its first inline read. Outside a Spark task there is no task heap share to check against.
+   * The inline threshold of this task: the round's threshold (already sized to the driver's ceiling) sized down to this task's
+   * {@link BlobInlineCeiling} (the executor's own max heap), computed once per builder instance. Outside a Spark task there is no
+   * task heap share, and the round's threshold is used.
    */
-  private void checkTaskCeiling() {
-    if (taskCeilingChecked) {
-      return;
+  private long inlineLimit() {
+    if (taskInlineLimit == null) {
+      taskInlineLimit = TaskContext.get() == null ? inlineMaxBytes
+          : BlobInlineCeiling.inTask(SparkEnv.get().conf(), inlineMaxHeapFraction)
+              .limit(inlineMaxBytes, inlineCeilingEnforced, "in the task before its first inline read");
     }
-    if (TaskContext.get() != null) {
-      BlobInlineCeiling.inTask(SparkEnv.get().conf(), inlineMaxHeapFraction)
-          .check(inlineMaxBytes, inlineCeilingEnforced, "in the task before its first inline read");
-    }
-    taskCeilingChecked = true;
+    return taskInlineLimit;
   }
 
   private boolean isConfirmedMissing(StoragePath path, IOException failure) {

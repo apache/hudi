@@ -99,8 +99,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *   <li>{@code cow-inline}: the {@code mor-inline} objects on a COPY_ON_WRITE table: each update round rewrites the base files.
  *   A manual cell: CI does not run it (the heavy job leaves it out of its list to stay within its time budget); run it with
  *   {@code -Dblob.memory.cells=cow-inline};</li>
- *   <li>{@code inline-ceiling-refused}: a threshold above the inline ceiling, refused on the driver before any task
- *   ({@link #inlineCeilingRefusedCell});</li>
+ *   <li>{@code inline-ceiling-sized}: a threshold above the inline ceiling, sized down to it on the driver: the objects above
+ *   the ceiling are stored out of line ({@link #inlineCeilingSizedCell});</li>
  *   <li>{@code inline-ceiling-4-light}, {@code inline-ceiling-4} (heavy): four write tasks at once at the largest threshold the
  *   ceiling admits ({@link #inlineCeilingFourTasksCell});</li>
  *   <li>{@code events-light}, {@code events-100k} (heavy): one round over many small objects, some deleted before the round and
@@ -134,9 +134,9 @@ public class TestBlobRoundMemoryCells {
   private static final long FULL_BYTES_PER_ROUND = 512L << 20;
   /** The insert, then two re-announcements: the last snapshot merges a base file and two log layers. */
   private static final int ROUNDS = 3;
-  /** The heap fraction of {@code inline-ceiling-refused}: its ceiling at the cell heap and local[4] falls below 80 KiB. */
-  private static final double REFUSED_HEAP_FRACTION = 1.0 / 1024;
-  private static final int REFUSED_FILES = 8;
+  /** The heap fraction of {@code inline-ceiling-sized}: its ceiling at the cell heap and local[4] falls below 80 KiB. */
+  private static final double SIZED_HEAP_FRACTION = 1.0 / 1024;
+  private static final int SIZED_FILES = 8;
   private static final int CEILING4_LIGHT_FILES = 8;
   private static final int EVENTS_FILE_SIZE = 1024;
   private static final int EVENTS_LIGHT_FILES = 2000;
@@ -207,23 +207,23 @@ public class TestBlobRoundMemoryCells {
   }
 
   /**
-   * Cell {@code inline-ceiling-refused} (light, {@link #CELL_HEAP}, local[4]): a job whose inline threshold is above the inline
-   * ceiling of the child's own heap and task slots, the ceiling enforced (the default), is refused on the driver at the source's
-   * fetch, before any Spark task of the round. The child writes and announces {@value #REFUSED_FILES} objects of the threshold's
-   * size and runs one round. Asserts: the child ends normally at the cell heap; the threshold it prints is above the ceiling it
-   * computes from its own conf; the round failed with the ceiling's refusal text, which names the inline max bytes key, the
-   * threshold, the ceiling and "checked on the driver at job start"; no Spark task started from the round's start (a SparkListener
-   * counting onTaskStart); the blob table's timeline holds no instant, so nothing was committed.
+   * Cell {@code inline-ceiling-sized} (light, {@link #CELL_HEAP}, local[4]): a job whose inline threshold is above the inline
+   * ceiling of the child's own heap and task slots, the ceiling enforced (the default), has the threshold sized down to the
+   * ceiling on the driver at the source's fetch, and runs. The child writes and announces {@value #SIZED_FILES} objects of the
+   * configured threshold's size and runs one round. Asserts: the child ends normally at the cell heap; the threshold it prints is
+   * above the ceiling it computes from its own conf; the child logged the ceiling's warning, which names the inline max bytes key,
+   * the threshold, the ceiling and "computed on the driver at job start"; one completed deltacommit; the snapshot holds every
+   * object out of line, with the bytes written.
    *
    * <p>At the default heap fraction (1/64) the ceiling at the cell heap and local[4] is about 1.2 MB, far above
    * {@link ParquetInlineCap#MAX_BYTES} (80 KiB), the largest threshold a round uses on a Parquet without the per-column statistics
    * switch (the Spark 3.5 builds): there no configured threshold exceeds the ceiling at any heap Spark starts with at four slots.
-   * So the cell lowers the fraction to {@value #REFUSED_HEAP_FRACTION}: the ceiling is then about 74 KB, below the 80 KiB
+   * So the cell lowers the fraction to {@value #SIZED_HEAP_FRACTION}: the ceiling is then about 74 KB, below the 80 KiB
    * threshold the cell configures, on either Parquet.
    */
   @Test
-  public void inlineCeilingRefusedCell() throws Exception {
-    String cell = "inline-ceiling-refused";
+  public void inlineCeilingSizedCell() throws Exception {
+    String cell = "inline-ceiling-sized";
     // a report of an earlier run must not stand for this one
     Files.deleteIfExists(Paths.get("target", "memory-cells", cell + ".txt"));
     assumeTrue(selected(cell), "memory cell " + cell + " not selected (-Dblob.memory.cells)");
@@ -232,21 +232,23 @@ public class TestBlobRoundMemoryCells {
     String table = work.resolve("table").toUri().toString();
     long threshold = ParquetInlineCap.MAX_BYTES;
     TypedProperties props = cellProperties(harness, table, threshold,
-        Collections.singletonMap(BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key(), String.valueOf(REFUSED_HEAP_FRACTION)));
-    CellRun run = runCell(cell, work, props, table, REFUSED_FILES, (int) threshold, BlobRoundMemoryChild.MODE_REFUSED, 0);
+        Collections.singletonMap(BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key(), String.valueOf(SIZED_HEAP_FRACTION)));
+    CellRun run = runCell(cell, work, props, table, SIZED_FILES, (int) threshold, BlobRoundMemoryChild.MODE_SIZED, 0);
 
     assertTrue(run.output.contains("RESULT ok"), "the child failed at " + run.heap + ", see " + run.log.toAbsolutePath());
     String ceilingLine = value(run.output, "INLINE_CEILING ");
     long ceiling = Long.parseLong(field(ceilingLine, "ceiling"));
     assertEquals(String.valueOf(threshold), field(ceilingLine, "threshold"), ceilingLine);
     assertTrue(threshold > ceiling, "the threshold is above the child's own ceiling: " + ceilingLine);
-    String refusal = value(run.output, "REFUSED ");
-    assertTrue(refusal.contains(BlobTableConfig.INLINE_MAX_BYTES.key() + "=" + threshold + " is above the per-task inline ceiling "
-        + ceiling + " bytes (checked on the driver at job start)"), refusal);
-    assertEquals("TASKS started=0", value(run.output, "TASKS "), "no Spark task ran in the refused round");
-    assertEquals("TIMELINE instants=0 completed=0", value(run.output, "TIMELINE "), "the refused round left no instant");
+    String warning = BlobTableConfig.INLINE_MAX_BYTES.key() + "=" + threshold + " is above the per-task inline ceiling " + ceiling
+        + " bytes (computed on the driver at job start)";
+    assertTrue(run.output.stream().anyMatch(line -> line.contains(warning) && line.contains("sized down to the ceiling")),
+        "the child logged the sizing: " + warning);
+    assertEquals(1, completedDeltaCommits(table), "the round ran and committed");
+    assertEquals("SNAPSHOT rows=" + SIZED_FILES + " inline=0 sha_mismatches=0", value(run.output, "SNAPSHOT "),
+        "every object, above the sized threshold, is stored out of line with the bytes written");
 
-    writeReport(cell, run, "inline_max_bytes=" + threshold + " ceiling=" + ceiling + " refused=true tasks_started=0");
+    writeReport(cell, run, "inline_max_bytes=" + threshold + " ceiling=" + ceiling + " sized=true");
   }
 
   /**
@@ -503,7 +505,7 @@ public class TestBlobRoundMemoryCells {
     List<String> output = Files.readAllLines(log, StandardCharsets.UTF_8);
     output.stream().filter(line -> line.startsWith("ROUND ") || line.startsWith("SNAPSHOT ")
         || line.startsWith("HEAP_POOL_PEAKS_SUM_BYTES ") || line.startsWith("RESULT ") || line.startsWith("INLINE_CEILING ")
-        || line.startsWith("REFUSED") || line.startsWith("TASKS ") || line.startsWith("TIMELINE ") || line.startsWith("WRITE_")
+        || line.startsWith("WRITE_")
         || line.startsWith("EVENTS "))
         .forEach(line -> System.out.println("child: " + line));
     System.out.println("child exit " + child.exitValue());

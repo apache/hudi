@@ -22,12 +22,11 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
-import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
-import org.apache.hudi.io.hadoop.HoodieBaseParquetWriter;
 import org.apache.hudi.utilities.sources.helpers.CloudObjectMetadata;
 import org.apache.hudi.utilities.streamer.HoodieStreamer;
 import org.apache.hudi.utilities.testutils.UtilitiesTestBase;
+import org.apache.hudi.utilities.unstructured.storage.InlineCeiling;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.logging.log4j.Level;
@@ -36,9 +35,6 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.spark.SparkConf;
-import org.apache.spark.SparkException;
-import org.apache.spark.scheduler.SparkListener;
-import org.apache.spark.scheduler.SparkListenerTaskStart;
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -53,24 +49,23 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The per-task inline ceiling of the blob table ({@link BlobInlineCeiling}): how the slots, heap and reserve are read from the
- * Spark conf, the refusal (both numbers, never clamped), the enforce=false hatch, the job-start check of the blob source ({@link BlobSourceSetup#validate}) and
- * the re-check in the task before its first inline read.
+ * Spark conf, the sizing of a threshold above the ceiling down to it (one WARN naming both numbers), the enforce=false hatch, the
+ * job-start sizing at the blob source's fetch ({@link BlobSourceSetup#sizeInlineThreshold}), the table pinning the configured
+ * threshold, and the task's own sizing before its first inline read.
  */
 @Tag("functional")
 public class TestBlobInlineCeiling extends UtilitiesTestBase {
@@ -97,8 +92,10 @@ public class TestBlobInlineCeiling extends UtilitiesTestBase {
 
   @BeforeEach
   public void captureLogs() {
+    // each test asserts its own warning: none may be suppressed by an earlier test's, or by its own failed attempt
+    InlineCeiling.resetWarnings();
     logs = new CapturingAppender();
-    ceilingLogger = (Logger) LogManager.getLogger(BlobInlineCeiling.class);
+    ceilingLogger = (Logger) LogManager.getLogger(InlineCeiling.class);
     previousLevel = ceilingLogger.getLevel();
     // addAppender rebuilds the logger from its LoggerConfig (the root's level under -Pwarn-log), so raise the level after it
     ceilingLogger.addAppender(logs);
@@ -179,27 +176,32 @@ public class TestBlobInlineCeiling extends UtilitiesTestBase {
   }
 
   @Test
-  public void thresholdAtTheCeilingPassesAndOneByteAboveIsRefusedNamingBothNumbers() {
+  public void thresholdAtTheCeilingIsKeptAndOneByteAboveIsSizedDownWithOneWarningNamingBothNumbers() {
     BlobInlineCeiling ceiling = new BlobInlineCeiling(1.0 / 64, 4 * GIB, "spark.executor.memory", 300 * MIB, 4, 1);
     long c = ceiling.ceilingBytes();
     assertEquals(15_548_416L, c);
-    ceiling.check(c, true, "here");
-    ceiling.check(0, true, "here");
-    HoodieValidationException refused = assertThrows(HoodieValidationException.class, () -> ceiling.check(c + 1, true, "here"));
-    String message = refused.getMessage();
-    assertTrue(message.startsWith("hoodie.blob.table.inline.max.bytes=" + (c + 1) + " is above the per-task inline ceiling " + c
-        + " bytes (checked here)"), message);
+    assertEquals(c, ceiling.limit(c, true, "at the ceiling"));
+    assertEquals(0L, ceiling.limit(0, true, "at the ceiling"));
+    assertEquals("", logs.text(), "a threshold at or below the ceiling logs nothing");
+    assertEquals(c, ceiling.limit(c + 1, true, "one byte above"));
+    assertEquals(c, ceiling.limit(c + 1, true, "one byte above"));
+    assertEquals(c, ceiling.limit(GIB, true, "one byte above"));
+    String message = logs.text();
+    assertEquals(2, logs.lines.size(), "one WARN per configured threshold, not one per call: " + message);
+    assertTrue(message.startsWith("WARN hoodie.blob.table.inline.max.bytes=" + (c + 1) + " is above the per-task inline ceiling " + c
+        + " bytes (computed one byte above)"), message);
     assertTrue(message.contains("hoodie.blob.table.inline.max.heap.fraction 0.015625 x per-task heap share 995098624 bytes"),
         message);
     assertTrue(message.contains("executor heap 4294967296 bytes [spark.executor.memory] - reserved 314572800 bytes) / 4 task slots "
         + "(executor cores 4 / spark.task.cpus 1)"), message);
-    assertTrue(message.contains("hoodie.blob.table.inline.ceiling.enforce=false"), message);
+    assertTrue(message.contains("The inline threshold is sized down to the ceiling, " + c + " bytes: a file larger than that is "
+        + "stored out of line."), message);
   }
 
   @Test
   public void enforceFalseWarnsAndLetsTheThresholdThrough() {
     BlobInlineCeiling ceiling = new BlobInlineCeiling(1.0 / 64, 4 * GIB, "spark.executor.memory", 300 * MIB, 4, 1);
-    ceiling.check(GIB, false, "here");
+    assertEquals(GIB, ceiling.limit(GIB, false, "with enforce off"));
     String text = logs.text();
     assertTrue(text.startsWith("WARN hoodie.blob.table.inline.ceiling.enforce is false"), text);
     assertTrue(text.contains("hoodie.blob.table.inline.max.bytes=" + GIB + " is above the per-task inline ceiling 15548416 bytes"),
@@ -222,61 +224,82 @@ public class TestBlobInlineCeiling extends UtilitiesTestBase {
     assertEquals(1.0, BlobInlineCeiling.fraction(props));
   }
 
-  @Test
-  public void checkOnDriverReadsTheJobProperties() {
+  /** Run for both Parquets whatever this build's (the switch is present on the Spark 4 builds only). */
+  @ParameterizedTest(name = "statistics switch {0}")
+  @ValueSource(booleans = {true, false})
+  public void sizeOnDriverWritesTheSizedThresholdIntoTheJobProperties(boolean statisticsSwitch) {
     SparkConf yarn = conf("yarn", "spark.executor.memory", "1g", "spark.executor.cores", "1");
     TypedProperties props = new TypedProperties();
-    // default threshold 1 MiB under the default ceiling floor((1 GiB - 300 MiB) / 64) = 11,862,016
-    BlobInlineCeiling.checkOnDriver(props, yarn);
+    // the default threshold is under the default ceiling floor((1 GiB - 300 MiB) / 64) = 11,862,016: kept, properties left alone
+    long defaultThreshold = BlobTableConfig.inlineMaxBytes(props, statisticsSwitch);
+    assertEquals(defaultThreshold, BlobInlineCeiling.sizeOnDriver(props, yarn, statisticsSwitch));
+    assertFalse(props.containsKey(BlobTableConfig.INLINE_MAX_BYTES.key()));
+    assertFalse(props.containsKey(BlobTableConfig.SIZED_INLINE_MAX_BYTES));
     props.setProperty(BlobTableConfig.INLINE_MAX_BYTES.key(), String.valueOf(16 * MIB));
-    if (HoodieBaseParquetWriter.supportsColumnStatisticsSwitch()) {
-      HoodieValidationException refused = assertThrows(HoodieValidationException.class,
-          () -> BlobInlineCeiling.checkOnDriver(props, yarn));
-      assertTrue(refused.getMessage().contains("is above the per-task inline ceiling 11862016 bytes (checked on the driver at job "
-          + "start)"), refused.getMessage());
+    if (statisticsSwitch) {
+      assertEquals(11_862_016L, BlobInlineCeiling.sizeOnDriver(props, yarn, statisticsSwitch));
+      assertEquals("11862016", props.getString(BlobTableConfig.SIZED_INLINE_MAX_BYTES));
+      assertEquals(String.valueOf(16 * MIB), props.getString(BlobTableConfig.INLINE_MAX_BYTES.key()),
+          "the configured threshold, which the table pins, is kept");
+      assertTrue(logs.text().contains("is above the per-task inline ceiling 11862016 bytes (computed on the driver at job start)"),
+          logs.text());
     } else {
-      // without the per-column statistics switch the ceiling checks the value used: 16 MiB is capped to 81,920
-      BlobInlineCeiling.checkOnDriver(props, yarn);
+      // without the per-column statistics switch the ceiling sizes the value used: 16 MiB is capped to 81,920, below the ceiling
+      assertEquals(81_920L, BlobInlineCeiling.sizeOnDriver(props, yarn, statisticsSwitch));
+      assertEquals(String.valueOf(16 * MIB), props.getString(BlobTableConfig.INLINE_MAX_BYTES.key()));
+      assertFalse(props.containsKey(BlobTableConfig.SIZED_INLINE_MAX_BYTES));
     }
     props.setProperty(BlobTableConfig.INLINE_CEILING_ENFORCE.key(), "false");
-    BlobInlineCeiling.checkOnDriver(props, yarn);
+    assertEquals(BlobTableConfig.inlineMaxBytes(props, statisticsSwitch), BlobInlineCeiling.sizeOnDriver(props, yarn, statisticsSwitch));
+    assertEquals(String.valueOf(16 * MIB), props.getString(BlobTableConfig.INLINE_MAX_BYTES.key()));
+    assertFalse(props.containsKey(BlobTableConfig.SIZED_INLINE_MAX_BYTES), "a threshold no longer sized down drops the sized value");
   }
 
-  /** The streamer with a threshold above the ceiling fails at the source's first fetch: no task runs, nothing is written. */
+  /** The round readers read the sized threshold when the driver set one, else the configured one. */
   @Test
-  public void streamerRefusesAThresholdAboveTheCeilingBeforeAnyTask() throws Exception {
+  public void roundReadersUseTheSizedThresholdWhenThereIsOne() {
+    TypedProperties props = new TypedProperties();
+    props.setProperty(BlobTableConfig.INLINE_MAX_BYTES.key(), "4096");
+    assertEquals(BlobTableConfig.inlineMaxBytes(props), BlobTableConfig.roundInlineMaxBytes(props));
+    props.setProperty(BlobTableConfig.SIZED_INLINE_MAX_BYTES, "100");
+    assertEquals(100L, BlobTableConfig.roundInlineMaxBytes(props));
+    assertEquals(BlobTableConfig.inlineMaxBytes(props), Long.parseLong(BlobPhysicalPins.of(props).get(BlobPhysicalPins.INLINE_MAX_BYTES.key())),
+        "the table pins the configured threshold, never the sized one");
+  }
+
+  /**
+   * The streamer with a threshold above the ceiling sizes it down at each fetch and runs the round: the file above the sized
+   * threshold is stored out of line, one WARN names both values, the table pins the configured threshold, and a second round of
+   * the same job passes the pin check.
+   */
+  @Test
+  public void streamerSizesAThresholdAboveTheCeilingDownAndASecondRoundPasses() throws Exception {
     BlobJobHarness harness = BlobJobHarness.under(tempDir.resolve("src")).install(jsc.hadoopConfiguration());
     harness.announce(sparkSession, Collections.singletonList(harness.put("docs/a.pdf", randomBytes(4096, 1))));
-    String tableBasePath = tempDir.resolve("refused").toUri().toString();
+    String tableBasePath = tempDir.resolve("sized").toUri().toString();
     TypedProperties props = harness.jobProperties(4096);
-    // a ceiling of a few bytes on any test heap
+    // a ceiling of 0 bytes on any test heap
     props.setProperty(BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key(), "1e-12");
-    AtomicInteger tasks = new AtomicInteger();
-    SparkListener counter = new SparkListener() {
-      @Override
-      public void onTaskStart(SparkListenerTaskStart taskStart) {
-        tasks.incrementAndGet();
-      }
-    };
-    jsc.sc().listenerBus().waitUntilEmpty();
-    jsc.sc().addSparkListener(counter);
-    Throwable thrown;
-    try {
-      thrown = assertThrows(Throwable.class, () -> new HoodieStreamer(
-          BlobJobHarness.streamerConfig(tableBasePath), jsc, Option.of(props)).sync());
-      jsc.sc().listenerBus().waitUntilEmpty();
-    } finally {
-      // the context is shared by the class: no listener outlives its test
-      jsc.sc().removeSparkListener(counter);
-    }
 
-    String message = refusalMessage(thrown);
-    assertNotNull(message, String.valueOf(thrown));
-    assertTrue(message.startsWith("hoodie.blob.table.inline.max.bytes=4096 is above the per-task inline ceiling 0 bytes (checked "
-        + "on the driver at job start)"), message);
-    assertEquals(0, tasks.get(), "no task before the refusal");
-    assertFalse(Files.exists(tempDir.resolve("refused").resolve(".hoodie").resolve(".blob")));
-    assertTrue(completedCommits(tableBasePath).isEmpty());
+    new HoodieStreamer(BlobJobHarness.streamerConfig(tableBasePath), jsc, Option.of(props)).sync();
+
+    List<Row> rows = sqlContext.read().format("hudi").load(tableBasePath).select("blob.type", "blob.data").collectAsList();
+    assertEquals(1, rows.size());
+    assertEquals(HoodieSchema.Blob.OUT_OF_LINE, rows.get(0).getString(0));
+    assertEquals(1, completedCommits(tableBasePath).size());
+    String text = logs.text();
+    assertTrue(text.contains("WARN hoodie.blob.table.inline.max.bytes=4096 is above the per-task inline ceiling 0 bytes (computed "
+        + "on the driver at job start)"), text);
+    assertTrue(text.contains("sized down to the ceiling, 0 bytes"), text);
+    java.util.Properties table = HoodieTableMetaClient.builder().setConf(HadoopFSUtils.getStorageConf(new Configuration()))
+        .setBasePath(tableBasePath).build().getTableConfig().getProps();
+    assertEquals("4096", table.getProperty(BlobPhysicalPins.INLINE_MAX_BYTES.key()), "the table pins the configured threshold");
+    assertNull(table.getProperty(BlobTableConfig.SIZED_INLINE_MAX_BYTES), "the sized threshold is runtime only");
+
+    harness.announce(sparkSession, Collections.singletonList(harness.put("docs/b.pdf", randomBytes(4096, 6))));
+    new HoodieStreamer(BlobJobHarness.streamerConfig(tableBasePath), jsc, Option.of(props)).sync();
+    assertEquals(2, completedCommits(tableBasePath).size(), "the second round passes the table's pins");
+    assertEquals(2, sqlContext.read().format("hudi").load(tableBasePath).count());
   }
 
   /** enforce=false: the same threshold is used as configured (never clamped): the file above the ceiling is stored INLINE. */
@@ -304,38 +327,32 @@ public class TestBlobInlineCeiling extends UtilitiesTestBase {
   }
 
   /**
-   * The task's own re-check (the driver's job-start check bypassed by building the rows directly): a partition reaching an inline
-   * file is refused before reading it; a partition of out-of-line files only is not affected.
+   * The task's own sizing (the driver's job-start sizing bypassed by building the rows directly): in a task whose heap gives a lower
+   * ceiling, a file under the job's threshold but above that ceiling is stored out of line, with one WARN naming both values.
    */
   @Test
-  public void taskRefusesBeforeItsFirstInlineRead() throws Exception {
+  public void taskSizesTheThresholdDownBeforeItsFirstInlineRead() throws Exception {
     Path sourceRoot = Files.createDirectories(tempDir.resolve("src"));
     Path small = sourceRoot.resolve("docs/small.pdf");
-    Path big = sourceRoot.resolve("docs/big.pdf");
     BlobJobHarness.writeFile(small, randomBytes(100, 3));
-    BlobJobHarness.writeFile(big, randomBytes(8192, 4));
     CloudObjectMetadata smallMeta = new CloudObjectMetadata(BlobTestPaths.canonicalPath(small.toUri()), 100);
-    CloudObjectMetadata bigMeta = new CloudObjectMetadata(BlobTestPaths.canonicalPath(big.toUri()), 8192);
-    TypedProperties props = BlobJobHarness.under(sourceRoot).jobProperties(4096);
+    TypedProperties props = BlobJobHarness.under(sourceRoot).jobProperties(4097);
     props.setProperty(BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key(), "1e-12");
     BlobRowBuilder builder = new BlobRowBuilder(props, HadoopFSUtils.getStorageConf(new Configuration()));
 
-    // out of line only: no inline read, no check
-    List<Row> outOfLine = jsc.parallelize(Collections.singletonList(bigMeta), 1).mapPartitions(builder::build).collect();
-    assertEquals(HoodieSchema.Blob.OUT_OF_LINE, outOfLine.get(0).getStruct(BlobTableSchema.schema().fieldIndex(BlobTableSchema.BLOB)).getString(0));
-
-    SparkException failed = assertThrows(SparkException.class,
-        () -> jsc.parallelize(Arrays.asList(bigMeta, smallMeta), 1).mapPartitions(builder::build).collect());
-    String message = refusalMessage(failed);
-    assertNotNull(message, String.valueOf(failed));
-    assertTrue(message.startsWith("hoodie.blob.table.inline.max.bytes=4096 is above the per-task inline ceiling 0 bytes (checked in "
-        + "the task before its first inline read)"), message);
-    assertTrue(message.contains("[the executor JVM's max heap]"), message);
+    List<Row> rows = jsc.parallelize(Collections.singletonList(smallMeta), 1).mapPartitions(builder::build).collect();
+    Row blob = rows.get(0).getStruct(BlobTableSchema.schema().fieldIndex(BlobTableSchema.BLOB));
+    assertEquals(HoodieSchema.Blob.OUT_OF_LINE, blob.getString(0));
+    assertNull(blob.get(1), "no inline bytes were read");
+    String text = logs.text();
+    assertTrue(text.contains("WARN hoodie.blob.table.inline.max.bytes=4097 is above the per-task inline ceiling 0 bytes (computed "
+        + "in the task before its first inline read)"), text);
+    assertTrue(text.contains("[the executor JVM's max heap]"), text);
   }
 
-  /** Outside a Spark task (no TaskContext in the thread) a builder has no task heap to check and inlines as configured. */
+  /** Outside a Spark task (no TaskContext in the thread) a builder has no task heap to size against and inlines as configured. */
   @Test
-  public void builderOutsideATaskIsNotChecked() throws Exception {
+  public void builderOutsideATaskUsesTheJobThreshold() throws Exception {
     Path file = tempDir.resolve("src/docs/small.pdf");
     byte[] bytes = randomBytes(100, 5);
     BlobJobHarness.writeFile(file, bytes);
@@ -344,24 +361,6 @@ public class TestBlobInlineCeiling extends UtilitiesTestBase {
     BlobRowBuilder builder = new BlobRowBuilder(props, HadoopFSUtils.getStorageConf(new Configuration()));
     Row row = builder.buildRow(new CloudObjectMetadata(BlobTestPaths.canonicalPath(file.toUri()), 100));
     assertArrayEquals(bytes, (byte[]) row.getStruct(BlobTableSchema.schema().fieldIndex(BlobTableSchema.BLOB)).get(1));
-  }
-
-  static String refusalMessage(Throwable t) {
-    if (t == null) {
-      return null;
-    }
-    String message = t.getMessage();
-    if (message != null && message.contains("per-task inline ceiling")) {
-      int key = message.indexOf(BlobTableConfig.INLINE_MAX_BYTES.key() + "=");
-      return key < 0 ? message : message.substring(key);
-    }
-    for (Throwable suppressed : t.getSuppressed()) {
-      String found = refusalMessage(suppressed);
-      if (found != null) {
-        return found;
-      }
-    }
-    return t.getCause() == t ? null : refusalMessage(t.getCause());
   }
 
   private static List<String> completedCommits(String basePath) {
@@ -383,7 +382,7 @@ public class TestBlobInlineCeiling extends UtilitiesTestBase {
   }
 
   private static final class CapturingAppender extends AbstractAppender {
-    private final List<String> lines = Collections.synchronizedList(new ArrayList<>());
+    final List<String> lines = Collections.synchronizedList(new ArrayList<>());
 
     private CapturingAppender() {
       super(UUID.randomUUID().toString(), null, null, false, null);

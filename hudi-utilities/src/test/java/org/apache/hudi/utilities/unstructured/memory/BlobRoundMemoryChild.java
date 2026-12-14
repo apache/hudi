@@ -28,7 +28,6 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieErrorTableConfig;
-import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.io.hadoop.HoodieBaseParquetWriter;
 import org.apache.hudi.utilities.sources.blob.BlobInlineCeiling;
@@ -55,7 +54,6 @@ import java.io.InputStream;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
-import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Instant;
@@ -88,11 +86,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * size, the rounds, the table type, and optionally the mode and its argument:
  * <ul>
  *   <li>{@value #MODE_ROUNDS} (the default): the rounds above.</li>
- *   <li>{@value #MODE_REFUSED}: prints {@code INLINE_CEILING ceiling=<this JVM's ceiling> parquet_cap=<n|none> configured=<n>
- *   threshold=<the threshold the round uses> ...}, writes and announces the objects, then runs one round that the inline ceiling
- *   should refuse at the source's fetch. Prints {@code REFUSED <the HoodieValidationException's message>} (or {@code none} when
- *   the round was not refused; a failure of another kind fails the child), {@code TASKS started=<Spark tasks started from the
- *   round's start>} and {@code TIMELINE instants=<n> completed=<n>} of the blob table; no snapshot.</li>
+ *   <li>{@value #MODE_SIZED}: the object count, size and threshold as the caller passes them, the threshold above this JVM's
+ *   inline ceiling. Prints {@code INLINE_CEILING ceiling=<this JVM's ceiling> parquet_cap=<n|none> configured=<n>
+ *   threshold=<the configured threshold, before the source sizes it> files=<n> file_size=<n>}, then runs the rounds above. The
+ *   source sizes the threshold down to the ceiling at its fetch, so an object larger than the ceiling is stored out of line and
+ *   referenced in place; the {@code inline-ceiling-sized} cell passes objects of the configured threshold, so every object is
+ *   out of line and the snapshot reads them back through their references.</li>
  *   <li>{@value #MODE_CEILING4}: sets the inline threshold to the largest one this JVM's ceiling admits (bounded by the Parquet
  *   inline cap on a Parquet without the per-column statistics switch), the object size to {@value #NEAR_CEILING_MARGIN_BYTES}
  *   bytes below it, and, when the argument is a byte budget above 0, the object count to fill it; the count is rounded up to a
@@ -119,8 +118,8 @@ public final class BlobRoundMemoryChild {
 
   /** The default mode: the rounds of the {@code mor-inline} cells. */
   static final String MODE_ROUNDS = "rounds";
-  /** One round whose inline threshold is above the inline ceiling: refused on the driver. */
-  static final String MODE_REFUSED = "refused";
+  /** Rounds whose inline threshold is above the inline ceiling: sized down on the driver. */
+  static final String MODE_SIZED = "sized";
   /** One round at the largest threshold the inline ceiling admits, written by four tasks at once. */
   static final String MODE_CEILING4 = "ceiling4";
   /** One round over many small objects, some announced and then deleted before the round. */
@@ -183,7 +182,7 @@ public final class BlobRoundMemoryChild {
     BlobJobHarness harness = new BlobJobHarness(Paths.get(objectsRoot), eventsPath).install(spark.sparkContext().hadoopConfiguration());
     int exit = 0;
     try {
-      if (MODE_REFUSED.equals(mode) || MODE_CEILING4.equals(mode)) {
+      if (MODE_SIZED.equals(mode) || MODE_CEILING4.equals(mode)) {
         // the ceiling of this JVM's own heap and slots, as the source's driver check computes it
         long ceiling = BlobInlineCeiling.onDriver(spark.sparkContext().getConf(), BlobInlineCeiling.fraction(props)).ceilingBytes();
         boolean statisticsSwitch = HoodieBaseParquetWriter.supportsColumnStatisticsSwitch();
@@ -223,14 +222,6 @@ public final class BlobRoundMemoryChild {
           expectedSha.put(BlobJobHarness.versionKey(BlobJobHarness.sourcePath(key), MODIFICATION_TIME.toEpochMilli(), fileSize),
               BlobJobHarness.sha256Hex(bytes));
         }
-      }
-      if (MODE_REFUSED.equals(mode)) {
-        harness.announce(spark, events);
-        refuse(spark, jsc, props, table, tableType, tasks);
-        printHeapPeak(postGcHeap);
-        System.out.println("RESULT ok");
-        spark.stop();
-        System.exit(0);
       }
       long putSeconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - putStart);
       long announceSeconds = 0;
@@ -346,57 +337,11 @@ public final class BlobRoundMemoryChild {
   }
 
   /**
-   * One round expected to be refused by the inline ceiling: counts the Spark tasks started from the round's start, prints
-   * {@code REFUSED <message>} (the ceiling's refusal found in the failure's cause chain, or {@code none}), {@code TASKS started=<n>}
-   * and {@code TIMELINE instants=<n> completed=<n>} of the blob table (0 when the round left no table).
-   */
-  private static void refuse(SparkSession spark, JavaSparkContext jsc, TypedProperties props, String table, HoodieTableType tableType,
-                             TaskCounter tasks) throws Exception {
-    spark.sparkContext().listenerBus().waitUntilEmpty(LISTENER_DRAIN_MILLIS);
-    tasks.armed = true;
-    phase = "write1";
-    String refusal = "none";
-    try {
-      HoodieStreamer streamer = new HoodieStreamer(BlobJobHarness.streamerConfig(table, tableType), jsc, Option.of(props));
-      try {
-        streamer.sync();
-      } finally {
-        streamer.shutdownGracefully();
-      }
-    } catch (Throwable t) {
-      Throwable validation = t;
-      while (validation != null && !(validation instanceof HoodieValidationException)) {
-        validation = validation.getCause() == validation ? null : validation.getCause();
-      }
-      if (validation == null) {
-        throw t;
-      }
-      refusal = validation.getMessage();
-      System.out.println("REFUSED_BY " + t.getClass().getName());
-    }
-    spark.sparkContext().listenerBus().waitUntilEmpty(LISTENER_DRAIN_MILLIS);
-    tasks.armed = false;
-    System.out.println("REFUSED " + refusal);
-    System.out.println("TASKS started=" + tasks.startedWhileArmed.get());
-    long instants = 0;
-    long completed = 0;
-    if (Files.isDirectory(Paths.get(new URI(table)).resolve(".hoodie"))) {
-      HoodieTableMetaClient meta = HoodieTableMetaClient.builder().setBasePath(table)
-          .setConf(HadoopFSUtils.getStorageConf(jsc.hadoopConfiguration())).build();
-      instants = meta.getActiveTimeline().countInstants();
-      completed = meta.getActiveTimeline().filterCompletedInstants().countInstants();
-    }
-    System.out.println("TIMELINE instants=" + instants + " completed=" + completed);
-  }
-
-  /**
-   * Counts Spark tasks: every task started while {@link #armed}, and per write stage (a job's last stage named
+   * Counts Spark tasks: per write stage (a job's last stage named
    * "collect at StreamSync" during a {@code write<n>} phase, the stage that runs the write handles) its task count and
    * the most of its tasks running at once.
    */
   private static final class TaskCounter extends SparkListener {
-    private volatile boolean armed;
-    private final AtomicInteger startedWhileArmed = new AtomicInteger();
     private final Set<Integer> finalStages = ConcurrentHashMap.newKeySet();
     private final Map<Integer, String> stageNames = new ConcurrentHashMap<>();
     private final Map<Integer, String> stagePhases = new ConcurrentHashMap<>();
@@ -422,9 +367,6 @@ public final class BlobRoundMemoryChild {
 
     @Override
     public void onTaskStart(SparkListenerTaskStart start) {
-      if (armed) {
-        startedWhileArmed.incrementAndGet();
-      }
       stageTasks.computeIfAbsent(start.stageId(), id -> new AtomicInteger()).incrementAndGet();
       int running = inFlight.computeIfAbsent(start.stageId(), id -> new AtomicInteger()).incrementAndGet();
       maxInFlight.computeIfAbsent(start.stageId(), id -> new AtomicInteger()).accumulateAndGet(running, Math::max);

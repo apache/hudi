@@ -202,15 +202,15 @@ public class UnstructuredDataSource extends HoodieIncrSource {
   }
 
   /**
-   * Checks the user's target schema again, as the provider gives it now, and refuses an inline ceiling the driver cannot hold,
-   * before any data is read; then selects the round's objects from the events
+   * Checks the user's target schema again, as the provider gives it now, and sizes the inline threshold to the ceiling the
+   * driver computes, before any data is read; then selects the round's objects from the events
    * table with the cloud's key and size columns and reads them. Caught up, the round is empty and its checkpoint is the end
    * instant on both clouds.
    */
   @Override
   public Pair<Option<Dataset<Row>>, Checkpoint> fetchNextBatch(Option<Checkpoint> lastCheckpoint, long sourceLimit) {
     checkUserTargetSchema();
-    BlobSourceSetup.check(props, sparkContext.getConf());
+    BlobSourceSetup.sizeInlineThreshold(props, sparkContext.getConf());
     CloudObjectIncrCheckpoint cloudObjectIncrCheckpoint = CloudObjectIncrCheckpoint.fromString(lastCheckpoint);
     HollowCommitHandling handlingMode = getHollowCommitHandleMode(props);
     QueryInfo queryInfo =
