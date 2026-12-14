@@ -140,13 +140,19 @@ public final class AudioConfigKeys {
       .withDocumentation("Largest segment payload, bytes; default 1048576 (30 s of 16 kHz mono 16-bit = 960,000 B).");
   public static final long DEFAULT_SEGMENT_MAX_BYTES = 1024L * 1024L;
 
-  /** Longest audio track accepted, ms; a longer one fails its video before any decode; default {@link #DEFAULT_MAX_DURATION_MS}. */
+  /**
+   * Longest audio track accepted, ms; a longer one fails its video before any decode; default {@link #DEFAULT_MAX_DURATION_MS}.
+   * Pinned at its effective value: audio found past it while decoding (a container that declares no or a shorter duration) fails
+   * the video after the speech rows already kept, so a change needs a new table.
+   */
   public static final ConfigProperty<Long> MAX_DURATION_MS = ConfigProperty
       .key(STYLE_PREFIX + "max.duration.ms")
       .defaultValue(14400000L)
       .markAdvanced()
       .sinceVersion(SINCE_VERSION)
-      .withDocumentation("Longest audio track accepted, ms; a longer one fails its video before any decode; default 14400000.");
+      .withDocumentation("Longest audio track accepted, ms; a longer one fails its video before any decode; default 14400000. "
+          + "Pinned at its effective value: audio found past it while decoding fails the video after the speech rows already "
+          + "kept, so a change needs a new table.");
   public static final long DEFAULT_MAX_DURATION_MS = 4L * 60 * 60 * 1000;
 
   private AudioConfigKeys() {

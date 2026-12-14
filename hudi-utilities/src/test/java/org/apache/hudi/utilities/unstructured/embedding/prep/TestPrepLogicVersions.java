@@ -137,8 +137,8 @@ class TestPrepLogicVersions {
       assertTrue(Arrays.asList(versions.version(c[0]).split(";")).contains(c[1] + "=" + c[2]), c[0] + ": " + versions.version(c[0]));
     }
     // PDF text extraction is pinned in the PDF preprocessor's versioned name, the pdf extension's mapping
-    assertEquals(PdfFilePreprocessor.class.getName() + ";" + PdfFilePreprocessor.NAME_PREFIX + PdfFilePreprocessor.IMPLEMENTATION_VERSION
-        + ";" + PdfBoxPageSource.LOGIC_VERSION, versions.tableProperties().get(PIN + "extension.pdf"));
+    assertEquals(PdfFilePreprocessor.NAME_PREFIX + PdfFilePreprocessor.IMPLEMENTATION_VERSION + ";" + PdfBoxPageSource.LOGIC_VERSION,
+        versions.tableProperties().get(PIN + "extension.pdf"));
     assertEquals("pdf-text-extraction-v1", PdfBoxPageSource.LOGIC_VERSION);
     for (String kind : new String[] {"text", "image", "video", "audio"}) {
       String version = versions.version(kind);
@@ -157,8 +157,7 @@ class TestPrepLogicVersions {
     PrepLogicVersions current = PrepLogicVersions.from(props);
     Properties pins = tablePins(props);
     String key = PIN + "extension.pdf";
-    String prefix = PdfFilePreprocessor.class.getName() + ";" + PdfFilePreprocessor.NAME_PREFIX
-        + PdfFilePreprocessor.IMPLEMENTATION_VERSION + ";";
+    String prefix = PdfFilePreprocessor.NAME_PREFIX + PdfFilePreprocessor.IMPLEMENTATION_VERSION + ";";
     assertEquals(prefix + PdfBoxPageSource.LOGIC_VERSION, pins.getProperty(key));
     assertDoesNotThrow(() -> current.checkTable(BASE, table(pins)));
     String legacy = prefix + "pdfbox=" + org.apache.pdfbox.util.Version.getVersion();
@@ -173,31 +172,55 @@ class TestPrepLogicVersions {
     assertEquals(legacy, pins.getProperty(key));
   }
 
-  /** The tokenizer's resolved class is pinned on its own: a custom class with the default tokenizer's id is a changed pin. */
+  /**
+   * The tokenizer is pinned by its id only: a custom class with the default tokenizer's id stores the same contract and keeps the
+   * table; a tokenizer setting that changes the id still refuses it.
+   */
   @Test
-  void tokenizerClassIsPinned() {
+  void tokenizerIsPinnedByItsIdNotItsClass() {
     TypedProperties custom = new TypedProperties();
     custom.setProperty(EmbeddingTableConfig.TOKENIZER_CLASS.key(), RenamedBpeTokenizer.class.getName());
     PrepLogicVersions defaults = PrepLogicVersions.from(new TypedProperties());
     PrepLogicVersions renamed = PrepLogicVersions.from(custom);
     assertEquals(new OpenAiBpeTokenizer().id(), new RenamedBpeTokenizer().id(), "same id, another class");
-    assertEquals(OpenAiBpeTokenizer.class.getName(), defaults.tableProperties().get(PIN + "tokenizer.class"));
-    assertEquals(RenamedBpeTokenizer.class.getName(), renamed.tableProperties().get(PIN + "tokenizer.class"));
-    assertEquals(defaults.tableProperties().get(PIN + "tokenizer.id"), renamed.tableProperties().get(PIN + "tokenizer.id"));
-    String message = refusal(custom, tablePins(new TypedProperties()));
-    assertTrue(message.contains(PIN + "tokenizer.class=" + RenamedBpeTokenizer.class.getName() + " (the table stores "
-        + OpenAiBpeTokenizer.class.getName() + ")"), message);
-    // a job that prepares neither text nor video speech does not tokenize
-    assertDoesNotThrow(() -> PrepLogicVersions.from(job(EmbeddingTableConfig.TOKENIZER_CLASS.key(), RenamedBpeTokenizer.class.getName(),
-        EmbeddingTableConfig.PREP_FILE_EXTENSIONS.key(), "png")).checkTable(BASE, table(tablePins(new TypedProperties()))));
-    TypedProperties explicit = new TypedProperties();
-    explicit.setProperty(EmbeddingTableConfig.TOKENIZER_CLASS.key(), OpenAiBpeTokenizer.class.getName());
-    assertEquals(defaults.tableProperties(), PrepLogicVersions.from(explicit).tableProperties(), "the default class, named");
+    assertEquals(new OpenAiBpeTokenizer().id(), defaults.tableProperties().get(PIN + "tokenizer.id"));
+    assertFalse(defaults.tableProperties().containsKey(PIN + "tokenizer.class"), defaults.tableProperties().toString());
+    assertEquals(defaults.tableProperties(), renamed.tableProperties());
+    assertDoesNotThrow(() -> renamed.checkTable(BASE, table(tablePins(new TypedProperties()))));
+    // a tokenizer class stored by an earlier dev build is a key this build does not pin: refused, never ignored
+    Properties earlier = tablePins(new TypedProperties());
+    earlier.setProperty(PIN + "tokenizer.class", OpenAiBpeTokenizer.class.getName());
+    assertTrue(refusal(new TypedProperties(), earlier).contains(PIN + "tokenizer.class=none"));
+    // another encoding is another id: refused, naming the setting and the id
+    String message = refusal(job(EmbeddingTableConfig.TOKENIZER_ENCODING.key(), "o200k_base"), tablePins(new TypedProperties()));
+    assertTrue(message.contains(PIN + "tokenizer.id=openai-bpe:o200k_base (the table stores openai-bpe:cl100k_base)"), message);
+    assertTrue(message.contains(PIN + "chunk.tokenizer.encoding=o200k_base"), message);
   }
 
   /**
-   * The stored prep contract of a default job equals the golden file key by key: a renamed config key, class or logic version
-   * changes what existing tables accept, so the golden changes with it, on purpose.
+   * An extension is pinned by its preprocessor's versioned name only: another class with the same name keeps the table, another
+   * name refuses it.
+   */
+  @Test
+  void extensionIsPinnedByTheVersionedPreprocessorName() {
+    String key = EmbeddingTableConfig.PREPROCESSOR_CLASS_PREFIX + "png" + EmbeddingTableConfig.PREPROCESSOR_CLASS_SUFFIX;
+    Properties pins = tablePins(new TypedProperties());
+    assertEquals(ImageInputPreprocessor.NAME, pins.getProperty(PIN + "extension.png"));
+    PrepLogicVersions renamed = PrepLogicVersions.from(job(key, RenamedImagePreprocessor.class.getName()));
+    assertEquals(PrepLogicVersions.from(new TypedProperties()).tableProperties(), renamed.tableProperties());
+    assertDoesNotThrow(() -> renamed.checkTable(BASE, table(pins)));
+    String message = refusal(job(key, ReversionedImagePreprocessor.class.getName()), pins);
+    assertTrue(message.contains(PIN + "extension.png=" + ReversionedImagePreprocessor.NAME + " (the table stores "
+        + ImageInputPreprocessor.NAME + ")"), message);
+    // an extension the table does not store compares as its default mapping's name
+    Properties older = tablePins(new TypedProperties());
+    older.remove(PIN + "extension.png");
+    assertDoesNotThrow(() -> renamed.checkTable(BASE, table(older)));
+  }
+
+  /**
+   * The stored prep contract of a default job equals the golden file key by key: a renamed config key, versioned preprocessor
+   * name or logic version changes what existing tables accept, so the golden changes with it, on purpose.
    */
   @Test
   void defaultJobStoresTheGoldenPrepContract() throws IOException {
@@ -392,6 +415,42 @@ class TestPrepLogicVersions {
     }
     assertTrue(uncapped.keySet().stream().noneMatch(key -> key.endsWith(".max.input.bytes") || key.endsWith("video.max.bytes")
         || key.endsWith("image.max.bytes")), uncapped.toString());
+  }
+
+  /**
+   * The image pixel and header limits only refuse a whole file before its one row, so they are not pinned: a job that changes one
+   * keeps a table created with the defaults. The video frame pixel limit and the audio duration limit can stop a file part-way,
+   * after rows were kept, so they stay pinned and refuse, as an output setting does.
+   */
+  @Test
+  void imageLimitsAreNotPinnedAndPartWayLimitsAre() {
+    TypedProperties audio = job(AudioConfigKeys.ENABLED.key(), "true", WhisperConfig.MODEL_DIR.key(), "/models");
+    String[][] limits = {
+        {EmbeddingTableConfig.PREP_IMAGE_MAX_PIXELS.key(), "1000", "image.max.pixels"},
+        {EmbeddingTableConfig.PREP_IMAGE_HEADER_MAX_BYTES.key(), "4096", "image.header.max.bytes"}};
+    String[][] pinnedLimits = {
+        {EmbeddingTableConfig.PREP_VIDEO_MAX_PIXELS.key(), "921600", "video.max.pixels"},
+        {AudioConfigKeys.MAX_DURATION_MS.key(), "60000", "audio.max.duration.ms"}};
+    for (TypedProperties base : new TypedProperties[] {new TypedProperties(), audio}) {
+      Map<String, String> defaults = PrepLogicVersions.from(base).tableProperties();
+      Properties pins = tablePins(base);
+      for (String[] limit : limits) {
+        assertFalse(defaults.containsKey(PIN + limit[2]), limit[2] + " is not stored: " + defaults);
+        TypedProperties changed = TypedProperties.copy(base);
+        changed.setProperty(limit[0], limit[1]);
+        assertEquals(defaults, PrepLogicVersions.from(changed).tableProperties(), limit[0]);
+        assertDoesNotThrow(() -> PrepLogicVersions.from(changed).checkTable(BASE, table(pins)), limit[0]);
+      }
+      for (String[] limit : pinnedLimits) {
+        assertTrue(defaults.containsKey(PIN + limit[2]), limit[2] + " is stored: " + defaults);
+        TypedProperties changed = TypedProperties.copy(base);
+        changed.setProperty(limit[0], limit[1]);
+        assertTrue(refusal(changed, pins).contains(PIN + limit[2] + "=" + limit[1]), limit[0]);
+      }
+      TypedProperties output = TypedProperties.copy(base);
+      output.setProperty(EmbeddingTableConfig.PREP_VIDEO_KEYFRAME_INTERVAL_MS.key(), "500");
+      assertTrue(refusal(output, pins).contains(PIN + "video.keyframe.interval.ms=500"));
+    }
   }
 
   /** A setting change is a change of its own key only, and is checked only for the kinds whose output it decides. */
@@ -645,7 +704,8 @@ class TestPrepLogicVersions {
     }
     assertEquals(PIN + "chunk.max.tokens", PrepLogicVersions.settingProperty(EmbeddingTableConfig.CHUNK_MAX_TOKENS.key()));
     assertEquals(PIN + "pdf.max.pages", PrepLogicVersions.settingProperty(EmbeddingTableConfig.PDF_MAX_PAGES.key()));
-    assertEquals(PIN + "image.max.pixels", PrepLogicVersions.settingProperty(EmbeddingTableConfig.PREP_IMAGE_MAX_PIXELS.key()));
+    assertEquals(PIN + "video.keyframe.interval.ms",
+        PrepLogicVersions.settingProperty(EmbeddingTableConfig.PREP_VIDEO_KEYFRAME_INTERVAL_MS.key()));
     assertEquals(PIN + "audio.sample.rate", PrepLogicVersions.settingProperty(AudioConfigKeys.SAMPLE_RATE.key()));
     assertEquals(PIN + "audio.enabled", PrepLogicVersions.settingProperty(AudioConfigKeys.ENABLED.key()));
   }
@@ -661,8 +721,8 @@ class TestPrepLogicVersions {
     String message = refusal(new TypedProperties(), pins);
     assertTrue(message.contains(PIN + "chunk.later.setting=none (the table stores 7)"), message);
     pins.remove(PIN + "chunk.later.setting");
-    pins.setProperty(PIN + "extension.later", "com.example.LaterPreprocessor;later/1");
-    assertTrue(refusal(new TypedProperties(), pins).contains(PIN + "extension.later=none (the table stores com.example.LaterPreprocessor;later/1)"));
+    pins.setProperty(PIN + "extension.later", "later/1");
+    assertTrue(refusal(new TypedProperties(), pins).contains(PIN + "extension.later=none (the table stores later/1)"));
     PrepLogicVersions versions = PrepLogicVersions.from(new TypedProperties());
     TypedProperties execution = versions.executionProperties(new TypedProperties());
     assertDoesNotThrow(() -> versions.checkExecution(execution));
@@ -677,7 +737,7 @@ class TestPrepLogicVersions {
     Properties pins = tablePins(new TypedProperties());
     pins.setProperty(PIN + "chunk.max.tokens", "not-a-number");
     pins.setProperty(PIN + "audio.enabled", "maybe");
-    pins.remove(PIN + "video.max.pixels");
+    pins.remove(PIN + "video.keyframe.interval.ms");
     TypedProperties images = job(EmbeddingTableConfig.PREP_FILE_EXTENSIONS.key(), "png");
     assertDoesNotThrow(() -> PrepLogicVersions.from(images).checkTable(BASE, table(pins)));
   }

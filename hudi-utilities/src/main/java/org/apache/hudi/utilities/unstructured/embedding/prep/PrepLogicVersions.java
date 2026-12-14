@@ -65,19 +65,26 @@ import java.util.stream.Stream;
  *   <li>one property per output setting ({@link #OUTPUT_SETTINGS}, the effective chunk overlap and whether audio is enabled)
  *       at its effective value, defaults included, named after the setting ({@code hoodie.unstructured.chunk.max.tokens} is
  *       stored as {@code hoodie.table.embedding.prep.chunk.max.tokens});</li>
- *   <li>{@code extension.<ext>}: the preprocessor class and versioned name each file extension is prepared with;</li>
- *   <li>{@code tokenizer.id} and {@code tokenizer.class}: the resolved tokenizer.</li>
+ *   <li>{@code extension.<ext>}: the versioned name of the preprocessor each file extension is prepared with (its
+ *       {@link FilePreprocessor#name()}; the implementing class is not pinned);</li>
+ *   <li>{@code tokenizer.id}: the resolved tokenizer's id (its class is not pinned).</li>
  * </ul>
  * A setting a table does not store (one added after the table was created) compares as its default, and an extension a table
- * does not store compares as its default mapping, so a new setting at its default keeps existing tables. A logic version, the
- * tokenizer a table does not store is refused, never inferred or upgraded in place. A job is checked only
+ * does not store compares as its default mapping, so a new setting at its default keeps existing tables. A logic version or
+ * tokenizer id a table does not store is refused, never inferred or upgraded in place. A job is checked only
  * on the kinds it prepares ({@link EmbeddingTableConfig#PREP_FILE_EXTENSIONS}; all of them by default; video speech is
  * prepared with the audio contract). A mismatch refuses the job before anything is prepared, naming each key with the job's
  * and the table's value. The dependencies' jar versions are not part of the contract: a dependency upgrade that changes prep
- * output must bump its logic constant, which the golden prep tests prove. Performance and implementation-class keys are
- * excluded, and a key under the prep prefixes that no prep setting declares is refused. The JDK is not part of the contract:
- * text normalization and character classes follow the running JDK's Unicode version, so a code point assigned in a newer
- * Unicode version can prepare differently on a newer JDK.
+ * output must bump its logic constant, which the golden prep tests prove. Performance, placement and implementation-class keys,
+ * and the limits that only refuse a whole file before any of its rows ({@link #NON_OUTPUT_SETTINGS}), are excluded, and a key under the prep prefixes
+ * that no prep setting declares is refused.
+ *
+ * <p>The JDK is not part of the contract. Text normalization, character classes and sentence boundaries follow the running JDK,
+ * so the same versioned name or logic version can give slightly different output on a different JDK (a code point a newer
+ * Unicode version assigns, a changed sentence rule); still images store the source bytes, and video frames are JPEGs the
+ * running JDK encodes. Chunk boundaries and frame JPEG bytes are implementation-defined, not part of the format. Re-preparing a
+ * source version a committed round already prepared is not supported: rows of that version above the new chunk count would
+ * remain.
  */
 public final class PrepLogicVersions {
 
@@ -93,7 +100,6 @@ public final class PrepLogicVersions {
   private static final String EXTENSION_PREFIX = PREFIX + "extension.";
   private static final String LOGIC_VERSION_SUFFIX = ".logic.version";
   static final String TOKENIZER_ID = PREFIX + "tokenizer.id";
-  static final String TOKENIZER_CLASS = PREFIX + "tokenizer.class";
   /** The pinned value of an output setting that has no default and is not configured. */
   static final String UNSET = "<unset>";
   /** What a table that stores no such key, or a job that maps no such extension, is compared as when there is no default. */
@@ -103,7 +109,12 @@ public final class PrepLogicVersions {
   /** Prefixes whose keys are prep settings: a user-set key under one of them must be a recognized one. */
   private static final String[] PREP_PREFIXES = {EmbeddingTableConfig.CHUNK_PREFIX, EmbeddingTableConfig.PDF_PREFIX,
       EmbeddingTableConfig.PREP_PREFIX};
-  /** Output-changing settings, pinned at their effective values; the overlap and audio.enabled are pinned besides. */
+  /**
+   * Output-changing settings, pinned at their effective values; the overlap and audio.enabled are pinned besides. The video frame
+   * pixel limit and the audio duration limit are among them although they refuse a file: either can stop a file part-way (a
+   * later keyframe above the limit; audio found past the limit when the container declares no or a shorter duration), and a
+   * failed file keeps the rows it already emitted, so another value can leave other rows for the same file.
+   */
   static final ConfigProperty<?>[] OUTPUT_SETTINGS = {
       EmbeddingTableConfig.CHUNK_MAX_TOKENS, EmbeddingTableConfig.CHUNK_MAX_WORDS,
       EmbeddingTableConfig.CHUNK_WINDOW_MAX_CHARS, EmbeddingTableConfig.CHUNK_SENTENCE_LOCALE,
@@ -111,7 +122,6 @@ public final class PrepLogicVersions {
       EmbeddingTableConfig.TOKENIZER_ENCODING, EmbeddingTableConfig.PDF_MAX_PAGES, EmbeddingTableConfig.PDF_MAX_PAGE_CHARS,
       EmbeddingTableConfig.PDF_MAX_PAGE_GLYPHS, EmbeddingTableConfig.PDF_MAX_DECODED_STREAM_BYTES,
       EmbeddingTableConfig.PDF_MAX_PAGE_FONT_BYTES, EmbeddingTableConfig.PDF_MAX_GRAPHICS_DEPTH,
-      EmbeddingTableConfig.PREP_IMAGE_MAX_PIXELS, EmbeddingTableConfig.PREP_IMAGE_HEADER_MAX_BYTES,
       EmbeddingTableConfig.PREP_VIDEO_KEYFRAME_INTERVAL_MS, EmbeddingTableConfig.PREP_VIDEO_DEDUP_METHOD,
       EmbeddingTableConfig.PREP_VIDEO_DEDUP_MAX_DISTANCE, EmbeddingTableConfig.PREP_VIDEO_MAX_PIXELS,
       AudioConfigKeys.ENABLED, AudioConfigKeys.SAMPLE_RATE, AudioConfigKeys.VAD_THRESHOLD_DB, AudioConfigKeys.VAD_MIN_SILENCE_MS,
@@ -119,13 +129,14 @@ public final class PrepLogicVersions {
   };
   /**
    * Recognized prep settings that do not decide prep output and are not pinned: performance and placement keys,
-   * implementation-class keys whose resolved identity is pinned instead (the extension mapping, the tokenizer), and the input
-   * size caps, which only refuse a file and never change the rows of a file they accept, so a cap can
-   * be added to or changed on an existing table. Raising a cap does not re-prepare a file it already refused: prep reads a file
-   * again only when its source row changes, so the refusal stays until the source object changes.
+   * implementation-class keys whose versioned name or id is pinned instead (the extension's preprocessor name, the tokenizer
+   * id), and the limits that only refuse a whole file before any of its rows (the input size caps, the image pixel limit and the
+   * image header limit), so such a limit can be added to or changed on an existing table. Raising a limit does not re-prepare a file it already refused: prep reads a file again only when its
+   * source row changes, so the refusal stays until the source object changes.
    */
   static final ConfigProperty<?>[] NON_OUTPUT_SETTINGS = {
       EmbeddingTableConfig.PDF_MAX_INPUT_BYTES, EmbeddingTableConfig.PREP_IMAGE_MAX_BYTES, EmbeddingTableConfig.PREP_VIDEO_MAX_BYTES,
+      EmbeddingTableConfig.PREP_IMAGE_MAX_PIXELS, EmbeddingTableConfig.PREP_IMAGE_HEADER_MAX_BYTES,
       EmbeddingTableConfig.TOKENIZER_CLASS, EmbeddingTableConfig.PREP_VIDEO_PREPROCESSOR_CLASS,
       EmbeddingTableConfig.PREP_VIDEO_HEAP_FIXED_BYTES, EmbeddingTableConfig.PREP_PREFETCH_MAX_BYTES,
       EmbeddingTableConfig.BALANCE_STRATEGY_CLASS, EmbeddingTableConfig.BALANCE_NUM_PARTITIONS,
@@ -165,14 +176,11 @@ public final class PrepLogicVersions {
       Map<String, String> pins = new TreeMap<>();
       Map<String, Set<String>> kinds = new TreeMap<>();
       effectiveSettings(props).forEach((setting, value) -> put(pins, kinds, settingProperty(setting), value, kindsOf(setting)));
-      for (Map.Entry<String, String> entry : registry.classNamesByExtension().entrySet()) {
-        FilePreprocessor processor = registry.forExtension(entry.getKey()).get();
-        put(pins, kinds, EXTENSION_PREFIX + entry.getKey(), entry.getValue() + ";" + processor.name(),
-            Collections.singleton(kindOf(processor.sourceKind())));
+      for (String extension : registry.classNamesByExtension().keySet()) {
+        FilePreprocessor processor = registry.forExtension(extension).get();
+        put(pins, kinds, EXTENSION_PREFIX + extension, processor.name(), Collections.singleton(kindOf(processor.sourceKind())));
       }
-      Set<String> textAndAudio = new LinkedHashSet<>(Arrays.asList(TEXT, AUDIO));
-      put(pins, kinds, TOKENIZER_ID, tokenizer.id(), textAndAudio);
-      put(pins, kinds, TOKENIZER_CLASS, tokenizer.getClass().getName(), textAndAudio);
+      put(pins, kinds, TOKENIZER_ID, tokenizer.id(), new LinkedHashSet<>(Arrays.asList(TEXT, AUDIO)));
       for (String kind : KINDS) {
         String version = logicVersion(kind, tokenizer, props);
         versions.put(kind, version);
@@ -361,12 +369,11 @@ public final class PrepLogicVersions {
     return result;
   }
 
-  /** The default preprocessor mapping of {@code extension}, as stored, or {@value #NONE}. */
+  /** The versioned name of the default preprocessor of {@code extension}, as stored, or {@value #NONE}. */
   private static String defaultMapping(String extension) {
     PreprocessorRegistry defaults = new PreprocessorRegistry(new TypedProperties());
     try {
-      return defaults.forExtension(extension).map(processor -> defaults.classNamesByExtension().get(extension) + ";"
-          + processor.name()).orElse(NONE);
+      return defaults.forExtension(extension).map(FilePreprocessor::name).orElse(NONE);
     } finally {
       defaults.close();
     }

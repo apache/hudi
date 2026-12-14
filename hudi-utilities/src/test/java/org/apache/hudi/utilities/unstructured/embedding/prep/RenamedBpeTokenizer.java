@@ -20,6 +20,6 @@ package org.apache.hudi.utilities.unstructured.embedding.prep;
 
 import org.apache.hudi.utilities.unstructured.embedding.text.OpenAiBpeTokenizer;
 
-/** A custom tokenizer class with the default tokenizer's id: the prep logic version must still tell the two apart. */
+/** A custom tokenizer class with the default tokenizer's id: the stored contract pins the id, so the two are one tokenizer. */
 public class RenamedBpeTokenizer extends OpenAiBpeTokenizer {
 }

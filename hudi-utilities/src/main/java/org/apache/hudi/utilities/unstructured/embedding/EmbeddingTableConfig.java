@@ -417,7 +417,7 @@ public class EmbeddingTableConfig implements Serializable {
 
   /**
    * Image data prep: images whose header declares more pixels fail data prep (a quarantine entry) before any compute; default
-   * {@link #DEFAULT_PREP_IMAGE_MAX_PIXELS}. Must be positive. Part of the preprocessing style when set.
+   * {@link #DEFAULT_PREP_IMAGE_MAX_PIXELS}. Must be positive. Not pinned: it only refuses a file, so it can be changed on an existing table.
    */
   public static final ConfigProperty<Long> PREP_IMAGE_MAX_PIXELS = ConfigProperty
       .key(PREP_PREFIX + "image.max.pixels")
@@ -425,7 +425,7 @@ public class EmbeddingTableConfig implements Serializable {
       .markAdvanced()
       .sinceVersion(SINCE_1_3_0)
       .withDocumentation("Image data prep: images whose header declares more pixels fail data prep (a quarantine entry) before any "
-          + "compute; default 100000000. Must be positive. Part of the preprocessing style when set.");
+          + "compute; default 100000000. Must be positive. Not pinned: it only refuses a file, so it can be changed on an existing table.");
 
   public static final long DEFAULT_PREP_IMAGE_MAX_PIXELS = 100_000_000L;
 
@@ -433,7 +433,7 @@ public class EmbeddingTableConfig implements Serializable {
    * Image data prep: the most bytes read to find an image's header; an image whose header needs more fails data prep (a
    * quarantine entry). Over a source row (random access) it counts the distinct bytes read wherever they lie in the file (a byte
    * the reader reads again counts once); over a plain stream it is the offset the memory-cached read may reach. Default {@link #DEFAULT_PREP_IMAGE_HEADER_MAX_BYTES} (1 MiB). Must be
-   * positive. Part of the preprocessing style when set.
+   * positive. Not pinned: it only refuses a file, so it can be changed on an existing table.
    */
   public static final ConfigProperty<Long> PREP_IMAGE_HEADER_MAX_BYTES = ConfigProperty
       .key(PREP_PREFIX + "image.header.max.bytes")
@@ -443,7 +443,7 @@ public class EmbeddingTableConfig implements Serializable {
       .withDocumentation("Image data prep: the most bytes read to find an image's header; an image whose header needs more fails data "
           + "prep (a quarantine entry). Over a source row (random access) it counts the distinct bytes read wherever they lie in "
           + "the file (a byte the reader reads again counts once); over a plain stream it is the offset the memory-cached read may reach. Default 1048576 (1 MiB). Must be "
-          + "positive. Part of the preprocessing style when set.");
+          + "positive. Not pinned: it only refuses a file, so it can be changed on an existing table.");
 
   public static final long DEFAULT_PREP_IMAGE_HEADER_MAX_BYTES = 1024L * 1024;
 
@@ -563,8 +563,8 @@ public class EmbeddingTableConfig implements Serializable {
 
   /**
    * The most pixels per frame a video may declare; a larger one is its file's quarantine entry before any frame is decoded, which
-   * bounds the decoded frame and its raster per task. Default {@link #DEFAULT_PREP_VIDEO_MAX_PIXELS} (3840x2160). Preprocessing
-   * style when set.
+   * bounds the decoded frame and its raster per task. Default {@link #DEFAULT_PREP_VIDEO_MAX_PIXELS} (3840x2160). Pinned
+   * at its effective value: a later keyframe above it fails the file after the frames already kept, so a change needs a new table.
    */
   public static final ConfigProperty<Long> PREP_VIDEO_MAX_PIXELS = ConfigProperty
       .key(PREP_PREFIX + "video.max.pixels")
@@ -573,7 +573,8 @@ public class EmbeddingTableConfig implements Serializable {
       .sinceVersion(SINCE_1_3_0)
       .withDocumentation("The most pixels per frame a video may declare; a larger one is its file's quarantine entry before any frame "
           + "is decoded, which bounds the decoded frame and its raster per task. Default 8294400 (3840x2160). "
-          + "Preprocessing style when set.");
+          + "Pinned at its effective value: a later keyframe above it fails the file after the frames already kept, so a change "
+          + "needs a new table.");
 
   public static final long DEFAULT_PREP_VIDEO_MAX_PIXELS = 3840L * 2160;
 

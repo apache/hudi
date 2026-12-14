@@ -29,8 +29,10 @@ public interface Tokenizer {
 
   /**
    * Stable identity of this tokenizer; recorded in the preprocessing style text as {@code tokenizer=<id>} and pinned on the
-   * table, with the class name, as {@code hoodie.table.embedding.prep.tokenizer.id} and {@code ...tokenizer.class}. A custom tokenizer's settings live outside the prep prefixes (an undeclared key
-   * there is refused at job start), and a setting that changes its counts must change this id.
+   * table as {@code hoodie.table.embedding.prep.tokenizer.id} (the class is not pinned: another class with the same id is the same
+   * tokenizer). A custom tokenizer's settings live outside the prep prefixes (an undeclared key there is refused at job start),
+   * and a setting that changes its counts must change this id. Counts follow the running JDK's text handling, so the same id
+   * can count slightly differently on a different JDK.
    */
   String id();
 
