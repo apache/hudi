@@ -21,16 +21,9 @@ diff --git a/spark/pom.xml b/spark/pom.xml
 +    <hudi.native.license.phase>none</hudi.native.license.phase>
      <!-- The only published module: the parent pom skips deploying every module -->
      <maven.deploy.skip>false</maven.deploy.skip>
-@@ -669,4 +670,46 @@
-                     <source>${project.parent.basedir}/contrib/delta/src/test/scala</source>
-                   </sources>
-+                </configuration>
-+              </execution>
-+            </executions>
-+          </plugin>
-+        </plugins>
-+      </build>
-+    </profile>
+@@ -676,5 +677,47 @@
+       </build>
+     </profile>
 +
 +    <profile>
 +      <id>hudi-linux-native-licenses</id>
@@ -43,6 +36,7 @@ diff --git a/spark/pom.xml b/spark/pom.xml
 +        <hudi.native.license.phase>process-resources</hudi.native.license.phase>
 +      </properties>
 +    </profile>
++
 +    <profile>
 +      <id>release</id>
 +      <build>
@@ -53,7 +47,7 @@ diff --git a/spark/pom.xml b/spark/pom.xml
 +            <version>${exec-maven-plugin.version}</version>
 +            <executions>
 +              <execution>
-+                <id>collect-linked-rust-licenses</id>
++                <id>collect-rust-licenses</id>
 +                <phase>${hudi.native.license.phase}</phase>
 +                <goals><goal>exec</goal></goals>
 +                <configuration>
@@ -62,9 +56,16 @@ diff --git a/spark/pom.xml b/spark/pom.xml
 +                  <arguments>
 +                    <argument>../dev/hudi-native-licenses/collect.py</argument>
 +                    <argument>.</argument>
-+                    <argument>${jni.dir}/libcomet.link.json</argument>
 +                    <argument>${jni.dir}/libcomet.so</argument>
 +                    <argument>${project.build.outputDirectory}/META-INF/hudi-native</argument>
 +                  </arguments>
-                 </configuration>
-               </execution>
++                </configuration>
++              </execution>
++            </executions>
++          </plugin>
++        </plugins>
++      </build>
++    </profile>
+
+     <profile>
+       <id>generate-docs</id>

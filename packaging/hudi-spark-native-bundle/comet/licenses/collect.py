@@ -22,25 +22,17 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
-import tomllib
 
 from prepare import read_source
 
 HERE = Path(__file__).parent
 
 
-def package_root(archive, workspace):
-    """Cargo writes rustc's source inputs next to each release archive."""
-    deps = archive.with_name(archive.stem.removeprefix("lib") + ".d")
-    with deps.open() as f:
-        source = shlex.split(f.readline().split(": ", 1)[1])[0]
-    for parent in (workspace / source).resolve().parents:
-        if (parent / "Cargo.toml").is_file() and "package" in tomllib.loads((parent / "Cargo.toml").read_text()):
-            return parent
-    raise ValueError(f"No crate manifest for {archive} ({source})")
+def sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def about_report(workspace, target):
@@ -49,6 +41,32 @@ def about_report(workspace, target):
         tool, "generate", "--fail", "--frozen", "--format", "json", "--target", target,
         "--manifest-path", "core/Cargo.toml", "--features", "contrib-hudi", "--config", HERE / "about.toml",
     ], cwd=workspace))
+
+
+def cargo_licenses(report):
+    crates = {}
+    key_by_id = {}
+    for item in report["crates"]:
+        crate = item["package"]
+        key = f"{crate['name']}@{crate['version']}"
+        if key in crates:
+            raise ValueError(f"Ambiguous Cargo package: {key}")
+        crates[key] = crate
+        key_by_id[crate["id"]] = key
+    if not crates:
+        raise ValueError("Empty cargo-about dependency graph")
+
+    licenses = defaultdict(set)
+    for entry in report["licenses"]:
+        if not entry["used_by"]:
+            continue
+        owners = {key_by_id[usage["crate"]["id"]] for usage in entry["used_by"]}
+        if not entry["text"].strip():
+            raise ValueError(f"Missing cargo-about license text for {sorted(owners)}")
+        licenses[entry["text"].encode()].update(owners)
+    if missing := set(crates).difference(*licenses.values()):
+        raise ValueError(f"Cargo packages without license text: {sorted(missing)}")
+    return crates, licenses
 
 
 def attributions(root, repository=False):
@@ -63,18 +81,19 @@ def attributions(root, repository=False):
             yield from sorted(f for f in path.rglob("*") if f.is_file())
 
 
-def check_supplement_versions(linked, rules):
+def check_supplement_versions(packages, rules):
     reviewed = set(rules["bundled"])
     reviewed.update(key for spec in rules["upstream"] for key in spec["packages"])
     reviewed_names = {key.partition("@")[0] for key in reviewed}
-    unreviewed = [key for key in linked if key not in reviewed and key.partition("@")[0] in reviewed_names]
+    unreviewed = [key for key in packages if key not in reviewed and key.partition("@")[0] in reviewed_names]
     if unreviewed:
-        raise ValueError(f"Review linked package versions missing from supplements.json: {', '.join(unreviewed)}")
+        raise ValueError(f"Review package versions missing from supplements.json: {', '.join(unreviewed)}")
 
 
-def supplements(root, key, source, rules, cache):
+def supplements(key, crate, rules, cache):
+    root = Path(crate["manifest_path"]).parent
     paths = list(attributions(root))
-    if not (source or "").startswith("registry+"):
+    if not (crate["source"] or "").startswith("registry+"):
         # Git workspaces can keep their license and NOTICE above the crate directory.
         repo = subprocess.check_output(["git", "-C", root, "rev-parse", "--show-toplevel"], text=True).strip()
         paths.extend(attributions(Path(repo), repository=True))
@@ -93,65 +112,46 @@ def section(title, sha, groups):
     return b"".join(chunks)
 
 
-def collect(workspace, receipt, library, output):
-    workspace = workspace.resolve()
-    link = json.loads(receipt.read_text())
-    sha = hashlib.sha256(library.read_bytes()).hexdigest()
-    if link["sha256"] != sha:
-        raise ValueError("Stale libcomet.so link receipt")
-    if not link["archives"]:
-        raise ValueError("Empty libcomet link receipt")
-    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()).resolve()
-    archives = (Path(a).resolve(strict=True) for a in link["archives"])
-    roots = {package_root(a, workspace) for a in archives if not a.is_relative_to(sysroot)}
-    roots.add(workspace / "core")  # rustc links the cdylib's own object files directly
-    rustc = subprocess.check_output(["rustc", "-vV"], text=True)
-    target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
-    licenses, notices = defaultdict(set), defaultdict(set)
-    packages = {}
-    for entry in about_report(workspace, target)["licenses"]:
-        for usage in entry["used_by"]:
-            crate = usage["crate"]
-            root = Path(crate["manifest_path"]).resolve().parent
-            if root not in roots:
-                continue
-            key = f"{crate['name']}@{crate['version']}"
-            if not entry["text"].strip():
-                raise ValueError(f"Missing cargo-about license text for {key}")
-            licenses[entry["text"].encode()].add(key)
-            packages[root] = key, crate["source"]
-    if missing := roots - packages.keys():
-        raise ValueError(f"Linked crates missing from cargo-about: {sorted(missing)}")
-    linked = sorted(key for key, _ in packages.values())
-    if len(set(linked)) != len(linked):
-        raise ValueError("Ambiguous name and version among linked Cargo packages")
-
-    rules = json.loads((HERE / "supplements.json").read_text())
-    check_supplement_versions(linked, rules)
-    cache = workspace.parent / "dev/target/hudi-license-sources"
-    for root, (key, source) in packages.items():
-        for name, data in supplements(root, key, source, rules, cache):
-            (notices if name.upper().startswith("NOTICE") else licenses)[data].add(key)
-
+def write_inventory(output, info, licenses, notices):
+    sha = info["sha256"]
     output.mkdir(parents=True, exist_ok=True)
     for previous in output.iterdir():
         if re.fullmatch(r"[0-9a-f]{64}", previous.name) and previous.is_dir():
             shutil.rmtree(previous)
     out = output / sha
     out.mkdir()
-    info = dict(sha256=sha, target=target, rustc=rustc, packages=linked)
     for name, title, groups in [("LICENSE-binary", "Rust licenses", licenses), ("NOTICE", "Rust notices", notices)]:
         data = section(title, sha, groups)
         (out / (name + ".fragment")).write_bytes(data)
         info[name] = dict(sha256=hashlib.sha256(data).hexdigest(), size=len(data), texts=len(groups))
+    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
     std = out / "COPYRIGHT-library.html"
     shutil.copyfile(sysroot / "share/doc/rust" / std.name, std)
-    info["rust_std_copyright_sha256"] = hashlib.sha256(std.read_bytes()).hexdigest()
+    info["rust_std_copyright_sha256"] = sha256_file(std)
     (out / "inventory.json").write_text(json.dumps(info, indent=2, sort_keys=True) + "\n")
+
+
+def collect(workspace, library, output):
+    workspace = workspace.resolve()
+    rustc = subprocess.check_output(["rustc", "-vV"], text=True)
+    target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
+    crates, licenses = cargo_licenses(about_report(workspace, target))
+    rules = json.loads((HERE / "supplements.json").read_text())
+    check_supplement_versions(crates, rules)
+
+    notices = defaultdict(set)
+    cache = workspace.parent / "dev/target/hudi-license-sources"
+    for key, crate in crates.items():
+        for name, data in supplements(key, crate, rules, cache):
+            groups = notices if name.upper().startswith("NOTICE") else licenses
+            groups[data].add(key)
+
+    info = dict(sha256=sha256_file(library), target=target, rustc=rustc, packages=sorted(crates))
+    write_inventory(output, info, licenses, notices)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("workspace", "receipt", "library", "output"):
+    for arg in ("workspace", "library", "output"):
         parser.add_argument(arg, type=Path)
     collect(**vars(parser.parse_args()))

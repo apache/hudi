@@ -24,64 +24,50 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-/** Finalize the binary distribution's legal files after Shade has merged the JVM notices. */
 class BundleNativeLicenses {
   public static void main(String[] args) throws Exception {
     try (FileSystem jar = FileSystems.newFileSystem(Path.of(args[0]), (ClassLoader) null)) {
       Path comet = jar.getPath("/org/apache/comet");
+      if (!Files.isDirectory(comet)) {
+        return;
+      }
       List<Path> libraries;
       try (Stream<Path> entries = Files.walk(comet)) {
-        libraries = entries.filter(p -> p.getFileName().toString().equals("libcomet.so"))
-            .sorted().collect(Collectors.toList());
+        libraries = entries.filter(p -> p.endsWith("libcomet.so")).collect(Collectors.toList());
       }
       if (libraries.isEmpty()) {
-        // Non-Linux builds do not carry the Linux link inventory.
-        try (Stream<Path> entries = Files.walk(comet)) {
-          if (entries.anyMatch(p -> Files.isRegularFile(p)
-              && (p.endsWith("libcomet.dylib") || p.endsWith("comet.dll")))) {
-            return;
-          }
-        }
-        throw new IllegalStateException("No Comet native library in " + args[0]);
+        return;
+      }
+      if (libraries.size() > 1) {
+        throw new IllegalStateException("Multiple libcomet.so libraries in " + args[0]);
       }
 
-      Path meta = jar.getPath("/META-INF");
-      Set<Path> merged = new HashSet<>();
-      for (Path library : libraries) {
-        MessageDigest sha = MessageDigest.getInstance("SHA-256");
-        try (InputStream in = new DigestInputStream(Files.newInputStream(library), sha)) {
-          in.transferTo(java.io.OutputStream.nullOutputStream());
-        }
-        StringBuilder digest = new StringBuilder();
-        for (byte b : sha.digest()) {
-          digest.append(String.format("%02x", b));
-        }
-        Path evidence = meta.resolve("hudi-native").resolve(digest.toString());
-        if (!merged.add(evidence)) {
-          continue;
-        }
-        if (!Files.isRegularFile(evidence.resolve("inventory.json"))) {
-          throw new IllegalStateException("Missing Rust license inventory for " + library + " (" + digest + ")");
-        }
-        if (merged.size() == 1) {
-          Files.createFile(meta.resolve("LICENSE-binary"));
-          Files.writeString(meta.resolve("LICENSE"), "\nRust license texts are in META-INF/LICENSE-binary.\n",
-              StandardOpenOption.APPEND);
-        }
-        Files.writeString(meta.resolve("LICENSE"), "Rust standard library attributions: META-INF/hudi-native/"
-            + digest + "/COPYRIGHT-library.html\n", StandardOpenOption.APPEND);
-        for (String name : new String[]{"LICENSE-binary", "NOTICE"}) {
-          Path fragment = evidence.resolve(name + ".fragment");
-          Files.write(meta.resolve(name), Files.readAllBytes(fragment), StandardOpenOption.APPEND);
-          Files.delete(fragment);
-        }
+      Path library = libraries.get(0);
+      MessageDigest sha = MessageDigest.getInstance("SHA-256");
+      try (InputStream in = new DigestInputStream(Files.newInputStream(library), sha)) {
+        in.transferTo(java.io.OutputStream.nullOutputStream());
       }
+      StringBuilder digest = new StringBuilder();
+      for (byte b : sha.digest()) {
+        digest.append(String.format("%02x", b));
+      }
+      Path meta = jar.getPath("/META-INF");
+      Path evidence = meta.resolve("hudi-native").resolve(digest.toString());
+      if (!Files.isRegularFile(evidence.resolve("inventory.json"))) {
+        throw new IllegalStateException("Missing Rust license inventory for " + library + " (" + digest + ")");
+      }
+
+      Files.move(evidence.resolve("LICENSE-binary.fragment"), meta.resolve("LICENSE-binary"));
+      Files.writeString(meta.resolve("LICENSE"), "\nRust license texts are in META-INF/LICENSE-binary.\n"
+          + "Rust standard library attributions: META-INF/hudi-native/" + digest + "/COPYRIGHT-library.html\n",
+          StandardOpenOption.APPEND);
+      Path notice = evidence.resolve("NOTICE.fragment");
+      Files.write(meta.resolve("NOTICE"), Files.readAllBytes(notice), StandardOpenOption.APPEND);
+      Files.delete(notice);
     }
   }
 }

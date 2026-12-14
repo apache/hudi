@@ -78,7 +78,7 @@ The bundle then builds against the result with:
 
 ```bash
 mvn clean package -DskipTests -Dspark3.5 \
-  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261210 \
+  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261214 \
   -pl packaging/hudi-spark-native-bundle -am
 ```
 
@@ -90,29 +90,15 @@ exactly like one built against the published Comet.
 
 ## Native licenses
 
-For a Linux release, `build_comet.sh` caches cargo-about 0.9.0, locked Cargo
-dependencies and [supplemental license sources](licenses/supplements.json).
-Downloads of the tool and supplements are checked against pinned SHA-256 digests.
-During packaging, cargo-about runs offline with [about.toml](licenses/about.toml)
-and the `contrib-hudi` feature. The build records the final `libcomet.so` link
-command reported by rustc, preserving Cargo's configured linker. The collector
-matches the Rust archives in that command to their licenses and fails if a
-linked crate is missing or the library digest has changed.
+In the Linux bundle, `META-INF/LICENSE` points to the Rust license texts in
+`META-INF/LICENSE-binary`. `META-INF/NOTICE` includes upstream notices.
+`META-INF/hudi-native/<library-sha256>/` holds the Cargo package inventory
+and Rust standard library attributions.
 
-In the shaded JAR, `META-INF/LICENSE` points to the license texts and vendored
-attributions in `META-INF/LICENSE-binary`. Upstream notices are appended to
-`META-INF/NOTICE`. The linked package inventory and Rust standard library
-attributions are under `META-INF/hudi-native/<library-sha256>/`. When changing
-dependencies, review the supplemental sources and verify the bundle on each release architecture.
-
-From `packaging/hudi-spark-native-bundle`, run the tests with Python 3.11+ and
-JDK 17 on `PATH`, or pass a finished JAR to the standalone verifier.
-On Linux with a Rust toolchain, the tests also build an offline Cargo project
-to check custom linker selection.
+Verify the JAR from `packaging/hudi-spark-native-bundle` with Python 3.11+.
 
 ```bash
-python3 tests/test_native_licenses.py -v
-python3 tests/verify_native_licenses.py target/hudi-spark4.1-native-bundle_2.13-1.3.0-SNAPSHOT.jar
+python3 tests/verify_native_licenses.py target/hudi-spark3.5-native-bundle_2.12-1.3.0-SNAPSHOT.jar
 ```
 
 ## Changing the integration

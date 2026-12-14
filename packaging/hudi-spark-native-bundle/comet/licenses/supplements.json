@@ -69,6 +69,7 @@
         "aws-smithy-observability@0.3.0",
         "aws-smithy-query@0.62.0",
         "aws-smithy-runtime-api@1.16.0",
+        "aws-smithy-runtime-api-macros@1.1.0",
         "aws-smithy-runtime@1.14.0",
         "aws-smithy-schema@0.2.0",
         "aws-smithy-types@1.6.3",
@@ -98,9 +99,14 @@
       "url": "https://github.com/aws/aws-lc/blob/02561621ffa4cf17c0c4f70bc11a82df36b42ae9/third_party/jitterentropy/jitterentropy-library/LICENSE"
     },
     {
-      "packages": ["jni@0.22.4"],
+      "packages": ["jni@0.22.4", "jni-macros@0.22.4"],
       "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
       "url": "https://github.com/jni-rs/jni-rs/blob/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-MIT"
+    },
+    {
+      "packages": ["jni-sys-macros@0.4.1"],
+      "sha256": "1d85bd754b04ceec93e98e890edd1fa3c6a22e81bcb32135806beeccefa51cd1",
+      "url": "https://github.com/jni-rs/jni-sys/blob/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-MIT"
     },
     {
       "packages": [
@@ -108,6 +114,7 @@
         "lance-arrow@15.0.0",
         "lance-bitpacking@15.0.0",
         "lance-core@15.0.0",
+        "lance-derive@15.0.0",
         "lance-encoding@15.0.0",
         "lance-file@15.0.0",
         "lance-io@15.0.0",

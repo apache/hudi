@@ -263,7 +263,6 @@
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-jar-plugin</artifactId>
             <configuration>
-              <!-- Shade and license assembly replace this jar during package. -->
               <forceCreation>true</forceCreation>
             </configuration>
           </plugin>
@@ -281,27 +280,6 @@
                       <include>org.apache.hudi:hudi-spark-comet_${scala.binary.version}</include>
                     </includes>
                   </artifactSet>
-                </configuration>
-              </execution>
-            </executions>
-          </plugin>
-          <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-resources-plugin</artifactId>
-            <executions>
-              <execution>
-                <id>hudi-distribution-licenses</id>
-                <phase>prepare-package</phase>
-                <goals><goal>copy-resources</goal></goals>
-                <configuration>
-                  <outputDirectory>${project.build.outputDirectory}/META-INF</outputDirectory>
-                  <overwrite>true</overwrite>
-                  <resources>
-                    <resource>
-                      <directory>${project.basedir}/../..</directory>
-                      <includes><include>LICENSE</include><include>NOTICE</include></includes>
-                    </resource>
-                  </resources>
                 </configuration>
               </execution>
             </executions>
