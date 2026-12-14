@@ -459,8 +459,14 @@ public class HoodieTableSource extends FileIndexReader implements
           + FlinkOptions.MERGE_TYPE.key() + "=" + FlinkOptions.REALTIME_SKIP_MERGE);
     }
 
-    return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(this::getBatchInputFormat, conf),
-        (RowType) getProducedDataType().notNull().getLogicalType(), context.getSearchColumns()[0][0]).asRuntimeProvider();
+    return createVectorSearchFunction(context.getSearchColumns()[0][0]).asRuntimeProvider();
+  }
+
+  HoodieVectorSearchFunction createVectorSearchFunction(int searchColumnIndex) {
+    // Resolve CoW file paths or MoR splits once so all subtasks and retries search the same snapshot.
+    InputFormat<RowData, ?> snapshot = getBatchInputFormat();
+    return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(() -> snapshot, conf),
+        (RowType) getProducedDataType().notNull().getLogicalType(), searchColumnIndex);
   }
 
   private DataType getProducedDataType() {

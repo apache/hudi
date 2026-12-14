@@ -29,6 +29,7 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.binary.BinaryArrayData;
 import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.InstantiationUtil;
@@ -122,6 +123,17 @@ class TestHoodieVectorSearchFunction {
   }
 
   @Test
+  void testTopKKeepsEarlierRowsForTiedScores() throws Exception {
+    HoodieVectorSearchFunction function = function(row(1, 0.0f), row(2, 0.0f), row(3, 0.0f), row(4, 1.0f));
+    function.loadSnapshot();
+
+    List<RowData> hits = new ArrayList<>(function.search(3, query(1.0d)));
+    assertEquals(4, hits.get(0).getInt(0));
+    assertEquals(1, hits.get(1).getInt(0));
+    assertEquals(2, hits.get(2).getInt(0));
+  }
+
+  @Test
   void testTopOneKeepsEarlierRowForEqualNegativeScores() throws Exception {
     HoodieVectorSearchFunction function = function(row(1, -1.0f), row(2, -2.0f));
     function.loadSnapshot();
@@ -175,6 +187,7 @@ class TestHoodieVectorSearchFunction {
     assertEquals(1, input.openCalls);
     assertEquals(1, input.closeCalls);
     assertEquals(1, first.get(0).getInt(0));
+    assertTrue(first.get(0).getArray(1) instanceof BinaryArrayData);
     assertEquals(1.0f, first.get(0).getArray(1).getFloat(0));
     assertEquals(2, second.get(0).getInt(0));
   }

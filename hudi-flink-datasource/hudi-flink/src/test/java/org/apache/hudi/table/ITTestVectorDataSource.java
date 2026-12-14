@@ -45,9 +45,11 @@ import org.apache.hudi.sink.compact.CompactionCommitEvent;
 import org.apache.hudi.sink.compact.CompactionCommitSink;
 import org.apache.hudi.sink.compact.CompactionPlanSourceFunction;
 import org.apache.hudi.sink.compact.FlinkCompactionConfig;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.util.CompactionUtil;
 import org.apache.hudi.util.FlinkWriteClients;
 import org.apache.hudi.util.HoodieSchemaConverter;
+import org.apache.hudi.util.SerializableSchema;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.FlinkMiniCluster;
 import org.apache.hudi.utils.TestConfigurations;
@@ -65,6 +67,7 @@ import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
@@ -75,6 +78,7 @@ import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.CollectionUtil;
+import org.apache.flink.util.InstantiationUtil;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.PrimitiveType;
@@ -512,6 +516,38 @@ public class ITTestVectorDataSource {
     });
     assertTrue(containsMessage(exception, expectedMessage),
         "Expected exception chain to contain '" + expectedMessage + "', got: " + exception.getMessage());
+  }
+
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testVectorSearchPinsSnapshotAcrossSubtasks(HoodieTableType tableType) throws Exception {
+    Configuration docs = writeSnapshotDocument(tableType);
+    ResolvedSchema schema = ResolvedSchema.physical(DataType.getFieldNames(SEARCH_DOC_TYPE), SEARCH_DOC_TYPE.getChildren());
+    HoodieTableSource source = new HoodieTableSource(SerializableSchema.create(schema),
+        new StoragePath(docs.get(FlinkOptions.PATH)), Collections.singletonList("partition"),
+        docs.get(FlinkOptions.PARTITION_DEFAULT_NAME), docs);
+    int embeddingIndex = schema.getColumnNames().indexOf("embedding");
+    int idIndex = schema.getColumnNames().indexOf("id");
+    HoodieVectorSearchFunction plan = source.createVectorSearchFunction(embeddingIndex);
+    HoodieVectorSearchFunction first = InstantiationUtil.clone(plan);
+    first.loadSnapshot();
+
+    // A better match committed after planning must be invisible to a later subtask or retry.
+    TestData.writeData(Collections.singletonList(searchRow(RowKind.INSERT, "id2", 2L, 2, 0.0f, 1.0f)), docs);
+    HoodieVectorSearchFunction retry = InstantiationUtil.clone(plan);
+    retry.loadSnapshot();
+    for (HoodieVectorSearchFunction task : Arrays.asList(first, retry)) {
+      RowData best = task.search(1, new double[] {0, 1}).iterator().next();
+      assertEquals(1, best.getInt(idIndex));
+      assertEquals(0.0d, best.getDouble(schema.getColumnCount()));
+      task.close();
+    }
+
+    source.reset();
+    HoodieVectorSearchFunction latest = source.createVectorSearchFunction(embeddingIndex);
+    latest.loadSnapshot();
+    assertEquals(2, latest.search(1, new double[] {0, 1}).iterator().next().getInt(idIndex));
+    latest.close();
   }
 
   @Test

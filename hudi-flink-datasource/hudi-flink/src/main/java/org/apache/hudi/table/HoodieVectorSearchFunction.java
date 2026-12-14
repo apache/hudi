@@ -23,7 +23,6 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.table.lookup.HoodieLookupTableReader;
 
 import lombok.extern.slf4j.Slf4j;
-import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericRowData;
@@ -31,7 +30,7 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.utils.JoinedRowData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.functions.SpecializedFunction;
-import org.apache.flink.table.runtime.typeutils.InternalSerializers;
+import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
@@ -50,9 +49,9 @@ import java.util.PriorityQueue;
 /**
  * Synchronous exact vector search over a Hudi table snapshot.
  *
- * <p>The function reads the table once when it is opened and keeps the reference rows in memory.
+ * <p>Each task reads the snapshot selected during planning once on open and caches the rows in memory.
  * Every {@link #vectorSearch(int, RowData)} call scores those rows by cosine similarity and returns
- * the top-K matches. Each task keeps its snapshot until it restarts and opens the reader again.
+ * the top-K matches. Retries read the same snapshot.
  * This exhaustive search is intended for small reference tables.
  *
  * <p>The returned rows have the projected table columns in table order followed by a {@code score}
@@ -175,8 +174,7 @@ public class HoodieVectorSearchFunction extends HoodieVectorSearchFunctionAdapte
     }
 
     List<Hit> hits = new ArrayList<>(top);
-    hits.sort(
-        Comparator.comparingDouble((Hit h) -> h.score).reversed().thenComparingInt(h -> h.index));
+    hits.sort(top.comparator().reversed());
     List<RowData> results = new ArrayList<>(hits.size());
     for (Hit hit : hits) {
       results.add(resultRow(hit.index, hit.score));
@@ -212,7 +210,7 @@ public class HoodieVectorSearchFunction extends HoodieVectorSearchFunctionAdapte
     List<RowData> loadedRows = new ArrayList<>();
     List<double[]> loadedVectors = new ArrayList<>();
     List<Double> loadedNorms = new ArrayList<>();
-    TypeSerializer<RowData> serializer = InternalSerializers.create(tableRowType);
+    RowDataSerializer serializer = new RowDataSerializer(tableRowType);
     long rowCount = 0;
     try (HoodieLookupTableReader reader = tableReader) {
       reader.open();
@@ -223,7 +221,8 @@ public class HoodieVectorSearchFunction extends HoodieVectorSearchFunctionAdapte
         if (vector == null) {
           continue;
         }
-        loadedRows.add(serializer.copy(record));
+        // Keep the original embedding compact and detach the row from the serializer's reusable buffer.
+        loadedRows.add(serializer.toBinaryRow(record).copy());
         loadedNorms.add(scaleInPlaceAndGetNorm(vector));
         loadedVectors.add(vector);
       }
