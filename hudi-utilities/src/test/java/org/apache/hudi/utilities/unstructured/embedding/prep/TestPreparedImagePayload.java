@@ -35,9 +35,9 @@ import org.apache.hudi.utilities.unstructured.embedding.source.BlobBytesSource;
 import org.apache.hudi.utilities.unstructured.embedding.source.BlobBytesSupplier;
 import org.apache.hudi.utilities.unstructured.embedding.source.BlobColumns;
 import org.apache.hudi.utilities.unstructured.embedding.source.FileMeta;
-import org.apache.hudi.utilities.unstructured.embedding.source.PrepPlatformException;
 import org.apache.hudi.utilities.unstructured.embedding.text.Tokenizer;
 import org.apache.hudi.utilities.unstructured.embedding.text.WordCountTokenizer;
+import org.apache.hudi.utilities.unstructured.storage.InlineCeiling;
 import org.apache.hudi.utilities.unstructured.storage.ManagedBlobPaths;
 import org.apache.hudi.utilities.unstructured.storage.OutOfLineWriterTestExtension;
 
@@ -547,14 +547,15 @@ class TestPreparedImagePayload {
   }
 
   /**
-   * Inside a Spark task whose heap share puts the input store's ceiling below its threshold, the store refuses before the first
-   * payload: the job's configuration, so the round fails; the file is never quarantined and no payload file is written. (A
-   * writer the store cannot build is a payload write failure, a round failure too: TestPreparedInputsWriterSetup.)
+   * Inside a Spark task whose heap share puts the input store's ceiling below its threshold, the store sizes the threshold down
+   * before the first payload instead of refusing: a payload at the configured threshold is stored out of line, a managed copy;
+   * the file is never quarantined and the round goes on.
    */
   @Test
-  void inputStoreRefusalInATaskFailsTheRound() throws IOException {
+  void inputStoreSizesItsThresholdDownInATask() throws IOException {
+    InlineCeiling.resetWarnings();
     TypedProperties props = props();
-    props.setProperty(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), String.valueOf(DERIVED.length - 1));
+    props.setProperty(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), String.valueOf(DERIVED.length));
     // a fraction so small that any task heap share gives a ceiling below the threshold
     props.setProperty(EmbeddingInputConfig.INLINE_MAX_HEAP_FRACTION.key(), "0.000000001");
     byte[] declared = String.valueOf(DERIVED.length).getBytes(StandardCharsets.UTF_8);
@@ -565,12 +566,17 @@ class TestPreparedImagePayload {
     TaskContext$.MODULE$.setTaskContext(mock(TaskContext.class));
     try {
       PreprocessingIterator iterator = storingIterator(props, embeddingTable, inlineRow("sha-ceiling", "frm", declared));
-      RuntimeException failure = assertThrows(RuntimeException.class, () -> drain(iterator));
-      RuntimeException round = PrepFailures.roundFailure(failure);
-      assertTrue(round instanceof PrepPlatformException, String.valueOf(failure));
-      assertTrue(round.getMessage().contains(EmbeddingInputConfig.INLINE_MAX_BYTES.key()), round.getMessage());
+      List<Row> rows = drain(iterator);
       assertTrue(iterator.getSideOutputs().isEmpty(), "never a quarantine entry: " + iterator.getSideOutputs());
-      assertEquals(Collections.emptyList(), payloadFiles());
+      assertEquals(2, rows.size());
+      List<String> references = new ArrayList<>();
+      for (Row row : rows) {
+        Row prepared = preparedImage(row);
+        assertEquals(HoodieSchema.Blob.OUT_OF_LINE, prepared.getString(0), "sized down: a managed copy, never refused");
+        references.add(prepared.getStruct(2).getString(0));
+      }
+      references.sort(null);
+      assertEquals(references, payloadFiles(), "one payload file per row, nothing else");
     } finally {
       TaskContext$.MODULE$.unset();
       SparkEnv.set(priorEnv);

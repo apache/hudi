@@ -19,7 +19,6 @@
 package org.apache.hudi.utilities.unstructured.storage;
 
 import org.apache.hudi.common.util.VisibleForTesting;
-import org.apache.hudi.exception.HoodieValidationException;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -38,7 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * inline or out of line can depend on the executor's heap. That is a choice: refusing the threshold instead would fail a round on
  * the job's configuration whenever a task's heap is below the driver's, while an out-of-line value is a shape every reader
  * handles and no row key depends on. This class holds the terms and the maths only; it names no table's keys:
- * {@link #aboveCeiling}, {@link #sizeDown} and {@link #check} take them.
+ * {@link #aboveCeiling} and {@link #sizeDown} take them.
  */
 @Slf4j
 public final class InlineCeiling {
@@ -139,43 +138,6 @@ public final class InlineCeiling {
   public static void warnOnce(String message) {
     if (WARNED.add(message)) {
       log.warn(message);
-    }
-  }
-
-  /**
-   * The refusal of {@code inlineMaxBytes}, or null when it is at or below {@link #ceilingBytes()}.
-   *
-   * @param where          where the check runs, for the message
-   * @param maxBytesKey    the key of the inline threshold
-   * @param fractionKey    the key of the heap fraction
-   * @param enforceKey     the key that turns the refusal into a warning, named in the remedy; null when there is none
-   */
-  public String refusal(long inlineMaxBytes, String where, String maxBytesKey, String fractionKey, String enforceKey) {
-    long ceiling = ceilingBytes();
-    if (inlineMaxBytes <= ceiling) {
-      return null;
-    }
-    return maxBytesKey + "=" + inlineMaxBytes + " is above the per-task inline ceiling "
-        + ceiling + " bytes (checked " + where + "): " + derivation(fractionKey)
-        + ". An inline file is held whole in one task's heap and the writer's buffers grow with it, so this threshold can exhaust "
-        + "the heap. Lower " + maxBytesKey + ", give each task more heap (executor memory, fewer cores "
-        + "per executor or more " + SPARK_TASK_CPUS + ")"
-        + (enforceKey == null ? "." : ", or set " + enforceKey + "=false to run with it anyway: the hard memory cap then no longer "
-        + "holds.");
-  }
-
-  /**
-   * Refuses {@code inlineMaxBytes} above {@link #ceilingBytes()}; there is no switch that turns the refusal into a warning.
-   *
-   * @param where       where the check runs, for the message
-   * @param maxBytesKey the key of the inline threshold
-   * @param fractionKey the key of the heap fraction
-   * @throws HoodieValidationException when the threshold is above the ceiling
-   */
-  public void check(long inlineMaxBytes, String where, String maxBytesKey, String fractionKey) {
-    String refusal = refusal(inlineMaxBytes, where, maxBytesKey, fractionKey, null);
-    if (refusal != null) {
-      throw new HoodieValidationException(refusal);
     }
   }
 }

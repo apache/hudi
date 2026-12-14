@@ -284,8 +284,8 @@ public class EmbeddingTableTransformer implements InstantAwareTransformer {
     PreprocessorRegistry registry = new PreprocessorRegistry(config.getProps());
     try {
       if (registry.storesInputs(config)) {
-        // the input store's inline threshold against the per-task heap ceiling, before any Spark work
-        EmbeddingInputConfig.checkOnDriver(config.getProps(), spark.sparkContext().getConf());
+        // the input store's inline threshold sized to the per-task heap ceiling for this round, before any Spark work
+        EmbeddingInputConfig.sizeOnDriver(config.getProps(), spark.sparkContext().getConf());
         OutOfLineWriter.checkTimelineServerMarkers(HadoopFSUtils.getStorageConf(spark.sparkContext().hadoopConfiguration()),
             config.targetTablePath(), config.getProps());
       }

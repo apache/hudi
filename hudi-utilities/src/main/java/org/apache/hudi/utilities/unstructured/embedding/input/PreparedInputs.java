@@ -22,7 +22,6 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
-import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.utilities.sources.blob.BlobInlineCeiling;
 import org.apache.hudi.utilities.unstructured.embedding.image.ImageContentTypes;
 import org.apache.hudi.utilities.unstructured.embedding.source.BlobBytesSupplier;
@@ -63,8 +62,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * The payload is read as exactly its declared size: whole into the row when inline, whole and then written in the background
  * when out of line up to {@link OutOfLineWritePool#MAX_PENDING_BYTES}, streamed through the writer's bounded buffer when larger,
  * so a payload above that is never held in the heap. Inside a Spark task the inline
- * threshold is checked against the task's own {@link BlobInlineCeiling} before the first payload; the job-start check of the
- * same rule is {@link EmbeddingInputConfig#checkOnDriver}.
+ * threshold is sized down to the task's own {@link BlobInlineCeiling} before the first payload; the job-start sizing of the
+ * same rule is {@link EmbeddingInputConfig#sizeOnDriver}.
  */
 public final class PreparedInputs implements Serializable, Closeable {
 
@@ -81,7 +80,8 @@ public final class PreparedInputs implements Serializable, Closeable {
   private final String instant;
   /** Where payloads are written as they are prepared. */
   private final PayloadDestination destination;
-  private transient boolean taskCeilingChecked;
+  /** The threshold this task uses ({@link #inlineLimit}), computed on its first stored input in a task; null until then. */
+  private transient Long taskInlineLimit;
   /**
    * The background writes of this task's out-of-line payloads of at most {@link OutOfLineWritePool#MAX_PENDING_BYTES}; kept
    * once closed, so a write after {@link #close} is refused rather than given new threads. Volatile: the task's completion may
@@ -98,7 +98,7 @@ public final class PreparedInputs implements Serializable, Closeable {
   public PreparedInputs(TypedProperties props, String instant, PayloadDestination destination) {
     Objects.requireNonNull(instant, "instant");
     this.destination = Objects.requireNonNull(destination, "destination");
-    this.inlineMaxBytes = EmbeddingInputConfig.inlineMaxBytes(props);
+    this.inlineMaxBytes = EmbeddingInputConfig.roundInlineMaxBytes(props);
     this.inlineMaxHeapFraction = EmbeddingInputConfig.inlineMaxHeapFraction(props);
     this.instant = instant;
   }
@@ -116,16 +116,13 @@ public final class PreparedInputs implements Serializable, Closeable {
    *                                  reads back shorter or longer than {@code sizeBytes} (a content failure)
    * @throws HoodieIOException        when the payload's own stream cannot be read; the caller classifies it, as it classifies
    *                                  any other read of the payload
-   * @throws HoodieValidationException when, in a Spark task, the threshold is above the task's heap ceiling (the job's
-   *                                  configuration, never the row's content)
    * @throws EmbeddingPayloadWriteException when the payload file's writer cannot be built for the instant (its markers) or the
    *                                  file cannot be written: a storage failure of the round
    */
   public Row prepare(String row, String partitionPath, String contentType, BlobBytesSupplier payload, long sizeBytes) {
-    checkTaskCeiling();
     checkPayload(row, payload, sizeBytes);
     checkInput(partitionPath, contentType);
-    if (sizeBytes <= inlineMaxBytes) {
+    if (sizeBytes <= inlineLimit()) {
       return new GenericRowWithSchema(new Object[] {HoodieSchema.Blob.INLINE, readWhole(payload, sizeBytes, contentType), null}, BLOB_STRUCT);
     }
     PayloadWriter.Payload target = new PayloadWriter.Payload(row, partitionPath, sizeBytes);
@@ -234,7 +231,7 @@ public final class PreparedInputs implements Serializable, Closeable {
     return new GenericRowWithSchema(new Object[] {HoodieSchema.Blob.OUT_OF_LINE, null, reference}, BLOB_STRUCT);
   }
 
-  /** The inline threshold: a payload of at most this many bytes is INLINE. */
+  /** The round's inline threshold, as the driver sized it; a task sizes it down again by its own heap ({@link #inlineLimit}). */
   public long inlineMaxBytes() {
     return inlineMaxBytes;
   }
@@ -339,15 +336,19 @@ public final class PreparedInputs implements Serializable, Closeable {
         + declared;
   }
 
-  private void checkTaskCeiling() {
-    if (taskCeilingChecked) {
-      return;
+  /**
+   * The inline threshold of this task: the round's threshold sized down to this task's {@link BlobInlineCeiling} (the executor's
+   * own max heap), computed once, on the first stored input in a task. Outside a Spark task (or on a non-task thread) there is no
+   * task heap share: the round's threshold is used, and the task's limit is computed later in one.
+   */
+  private long inlineLimit() {
+    if (taskInlineLimit == null) {
+      if (TaskContext.get() == null) {
+        return inlineMaxBytes;
+      }
+      taskInlineLimit = EmbeddingInputConfig.limit(inlineMaxBytes,
+          BlobInlineCeiling.inTask(SparkEnv.get().conf(), inlineMaxHeapFraction), "in the task before its first stored input");
     }
-    if (TaskContext.get() != null) {
-      EmbeddingInputConfig.checkCeiling(inlineMaxBytes, BlobInlineCeiling.inTask(SparkEnv.get().conf(), inlineMaxHeapFraction),
-          "in the task before its first stored input");
-      // marked only once the check ran: a first use outside a task (or on a non-task thread) is checked later in one
-      taskCeilingChecked = true;
-    }
+    return taskInlineLimit;
   }
 }

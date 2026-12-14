@@ -21,12 +21,13 @@ package org.apache.hudi.utilities.unstructured.embedding.input;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.exception.HoodieIOException;
-import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.io.hadoop.HoodieBaseParquetWriter;
 import org.apache.hudi.utilities.sources.blob.BlobInlineCeiling;
+import org.apache.hudi.utilities.sources.unstructured.UnstructuredSourceContract;
 import org.apache.hudi.utilities.unstructured.embedding.image.ImageContentTypes;
 import org.apache.hudi.utilities.unstructured.embedding.source.BlobBytesSupplier;
+import org.apache.hudi.utilities.unstructured.storage.InlineCeiling;
 import org.apache.hudi.utilities.unstructured.storage.OutOfLineWritePool;
 import org.apache.hudi.utilities.unstructured.storage.OutOfLineWriterTestExtension;
 import org.apache.hudi.utilities.unstructured.storage.ParquetInlineCap;
@@ -172,32 +173,49 @@ public class TestPreparedInputs {
   }
 
   @Test
-  void ceilingAcceptsThresholdAtCeilingAndRefusesAbove() {
+  void ceilingKeepsAThresholdAtItAndSizesOneAboveItDown() {
+    InlineCeiling.resetWarnings();
     SparkConf conf = new SparkConf().set("spark.master", "local[2]").set("spark.testing.reservedMemory", "0");
     BlobInlineCeiling ceiling = BlobInlineCeiling.onDriver(conf, EmbeddingInputConfig.DEFAULT_INLINE_MAX_HEAP_FRACTION);
     long atCeiling = ceiling.ceilingBytes();
     assertTrue(atCeiling > 0, "a local[2] JVM has a positive ceiling");
-    assertDoesNotThrow(() -> EmbeddingInputConfig.checkCeiling(atCeiling, ceiling, "in the test"));
-    HoodieValidationException refused = assertThrows(HoodieValidationException.class,
-        () -> EmbeddingInputConfig.checkCeiling(atCeiling + 1, ceiling, "in the test"));
-    assertTrue(refused.getMessage().contains(EmbeddingInputConfig.INLINE_MAX_BYTES.key() + "=" + (atCeiling + 1)), refused.getMessage());
-    assertTrue(refused.getMessage().contains(String.valueOf(atCeiling)), refused.getMessage());
-    assertFalse(refused.getMessage().contains("hoodie.blob.table."), "names the embedding keys only: " + refused.getMessage());
+    assertEquals(atCeiling, EmbeddingInputConfig.limit(atCeiling, ceiling, "in the test"));
+    assertEquals(atCeiling, EmbeddingInputConfig.limit(atCeiling + 1, ceiling, "in the test"), "sized down, never refused");
 
     TypedProperties props = new TypedProperties();
     props.setProperty(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), String.valueOf(atCeiling));
-    assertDoesNotThrow(() -> EmbeddingInputConfig.checkOnDriver(props, conf));
-    props.setProperty(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), String.valueOf(atCeiling + 1));
+    // the effective threshold: the configured value, or the 81,920 cap on a Parquet without the per-column statistics switch
+    assertEquals(EmbeddingInputConfig.inlineMaxBytes(props), EmbeddingInputConfig.sizeOnDriver(props, conf));
+    assertFalse(props.containsKey(EmbeddingInputConfig.SIZED_INLINE_MAX_BYTES), "a threshold at the ceiling is not sized");
+    String configured = String.valueOf(atCeiling + 1);
+    props.setProperty(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), configured);
     if (HoodieBaseParquetWriter.supportsColumnStatisticsSwitch()) {
-      assertThrows(HoodieValidationException.class, () -> EmbeddingInputConfig.checkOnDriver(props, conf));
+      assertEquals(atCeiling, EmbeddingInputConfig.sizeOnDriver(props, conf));
+      assertEquals(String.valueOf(atCeiling), props.getString(EmbeddingInputConfig.SIZED_INLINE_MAX_BYTES));
+      assertEquals(atCeiling, EmbeddingInputConfig.roundInlineMaxBytes(props), "every later round reader gets the sized value");
     } else {
-      // without the per-column statistics switch the ceiling checks the value used, capped to 81,920
+      // without the per-column statistics switch the value used is capped to 81,920, below a local[2] JVM's ceiling
       assertTrue(atCeiling > ParquetInlineCap.MAX_BYTES, "a local[2] JVM's ceiling is above the cap: " + atCeiling);
-      assertDoesNotThrow(() -> EmbeddingInputConfig.checkOnDriver(props, conf));
+      assertEquals(ParquetInlineCap.MAX_BYTES, EmbeddingInputConfig.sizeOnDriver(props, conf));
+      assertFalse(props.containsKey(EmbeddingInputConfig.SIZED_INLINE_MAX_BYTES));
     }
-    // a larger fraction raises the ceiling: the key is read from the props, never clamped
+    assertEquals(configured, props.getString(EmbeddingInputConfig.INLINE_MAX_BYTES.key()), "the configured threshold is kept");
+    // the table pins the configured threshold, never the sized one, so the next round of the same job passes the pin check
+    String pinned = UnstructuredSourceContract.embeddingTablePins("Embedding prep", props).tableProperties()
+        .getProperty(EmbeddingInputConfig.TABLE_INLINE_MAX_BYTES.key());
+    assertEquals(String.valueOf(EmbeddingInputConfig.inlineMaxBytes(props)), pinned);
+    assertDoesNotThrow(() -> EmbeddingInputConfig.checkTable("Embedding prep", "file:/tables/embedding", tableWith(pinned),
+        String.valueOf(EmbeddingInputConfig.inlineMaxBytes(props))));
+    // a larger fraction raises the ceiling: the threshold is no longer sized, and the sized value is dropped
     props.setProperty(EmbeddingInputConfig.INLINE_MAX_HEAP_FRACTION.key(), String.valueOf(2.0 / 64));
-    assertDoesNotThrow(() -> EmbeddingInputConfig.checkOnDriver(props, conf));
+    assertEquals(EmbeddingInputConfig.inlineMaxBytes(props), EmbeddingInputConfig.sizeOnDriver(props, conf));
+    assertFalse(props.containsKey(EmbeddingInputConfig.SIZED_INLINE_MAX_BYTES));
+  }
+
+  private static java.util.Properties tableWith(String inlineMaxBytes) {
+    java.util.Properties table = new java.util.Properties();
+    table.setProperty(EmbeddingInputConfig.TABLE_INLINE_MAX_BYTES.key(), inlineMaxBytes);
+    return table;
   }
 
   @Test
@@ -217,48 +235,37 @@ public class TestPreparedInputs {
   }
 
   /**
-   * Inside a Spark task the threshold is checked against the task's own ceiling before the first payload, and refused, never
-   * clamped; the payload is not even opened. Outside a task the same threshold is not checked here (the driver checks it at job
-   * start, {@link EmbeddingInputConfig#checkOnDriver}).
+   * Inside a Spark task the threshold is sized down to the task's own ceiling before the first payload: a payload under the
+   * job's threshold but above that ceiling is stored out of line. Outside a task the job's threshold is used (the driver sizes
+   * it at each round, {@link EmbeddingInputConfig#sizeOnDriver}).
    */
   @Test
-  void prepareInATaskRefusesAThresholdAboveTheTaskCeiling() {
+  void prepareInATaskSizesAThresholdAboveTheTaskCeilingDown() {
+    InlineCeiling.resetWarnings();
     String huge = String.valueOf(Integer.MAX_VALUE - 8);
     TypedProperties props = new TypedProperties();
     props.setProperty(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), huge);
+    // a ceiling of a few bytes in any task: the 64-byte payload is above it
+    props.setProperty(EmbeddingInputConfig.INLINE_MAX_HEAP_FRACTION.key(), "1e-12");
     int[] opens = {0};
     BlobBytesSupplier payload = () -> {
       opens[0]++;
       return new ByteArrayInputStream(bytes(64, 3));
     };
-    // outside a task: no task ceiling to check, the 64 bytes are inline under the huge threshold
+    // outside a task: no task ceiling, the 64 bytes are inline under the huge threshold
     assertEquals(HoodieSchema.Blob.INLINE, own(new PreparedInputs(props, INSTANT, destination())).prepare(row(0), null, JPEG, payload, 64)
         .getAs(HoodieSchema.Blob.TYPE));
     assertEquals(1, opens[0]);
 
     SparkEnv priorEnv = SparkEnv.get();
     SparkEnv env = mock(SparkEnv.class);
-    // no reserve, so the task ceiling is a positive share of this JVM's heap whatever its size
     when(env.conf()).thenReturn(new SparkConf(false).set("spark.master", "local[4]").set("spark.testing.reservedMemory", "0"));
     SparkEnv.set(env);
     TaskContext$.MODULE$.setTaskContext(mock(TaskContext.class));
     try (PreparedInputs inTask = new PreparedInputs(props, INSTANT, destination())) {
-      if (HoodieBaseParquetWriter.supportsColumnStatisticsSwitch()) {
-        String fileId = row(0);
-        HoodieValidationException refused = assertThrows(HoodieValidationException.class,
-            () -> inTask.prepare(fileId, null, JPEG, payload, 64));
-        assertTrue(refused.getMessage().contains(EmbeddingInputConfig.INLINE_MAX_BYTES.key() + "=" + huge
-            + " is above the per-task inline ceiling"), refused.getMessage());
-        assertTrue(refused.getMessage().contains("in the task before its first stored input"), refused.getMessage());
-        assertEquals(1, opens[0], "the refused payload is never read");
-      } else {
-        // without the per-column statistics switch the huge threshold is capped to 81,920, under the task ceiling
-        assertEquals(HoodieSchema.Blob.INLINE, inTask.prepare(row(0), null, JPEG, payload, 64).getAs(HoodieSchema.Blob.TYPE));
-        assertEquals(2, opens[0]);
-      }
-      // a threshold under the task ceiling passes the same check
-      assertEquals(HoodieSchema.Blob.OUT_OF_LINE, inputs(THRESHOLD).prepare(row(0), null, JPEG, payload, 64)
-          .getAs(HoodieSchema.Blob.TYPE));
+      assertEquals(HoodieSchema.Blob.OUT_OF_LINE, inTask.prepare(row(0), null, JPEG, payload, 64).getAs(HoodieSchema.Blob.TYPE),
+          "sized down to the task's ceiling: the payload is a managed copy, never refused");
+      assertEquals(2, opens[0]);
     } finally {
       TaskContext$.MODULE$.unset();
       SparkEnv.set(priorEnv);

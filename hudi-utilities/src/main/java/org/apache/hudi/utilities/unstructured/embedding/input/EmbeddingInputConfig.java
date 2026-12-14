@@ -23,7 +23,6 @@ import org.apache.hudi.common.config.ConfigGroups;
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.util.ConfigUtils;
-import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.io.hadoop.HoodieBaseParquetWriter;
 import org.apache.hudi.utilities.sources.blob.BlobInlineCeiling;
 import org.apache.hudi.utilities.sources.blob.BlobPhysicalPins;
@@ -39,8 +38,10 @@ import java.util.Properties;
  * {@code hoodie.unstructured.embedding.input.} and are read from the job's {@link TypedProperties}.
  *
  * <p>The inline threshold is bounded by the blob table's per-task ceiling rule ({@link BlobInlineCeiling}) with this store's own
- * fraction: a threshold above {@code fraction x per-task heap share} is refused, never clamped, so inline versus out of line never
- * depends on the heap of the attempt that stores an input.
+ * fraction: a threshold above {@code fraction x per-task heap share} is sized down to it, with one WARN per JVM naming both, on
+ * the driver at each round ({@link #sizeOnDriver}, into the runtime-only {@link #SIZED_INLINE_MAX_BYTES}) and again in each task
+ * by its own JVM heap. An input above the sized threshold is a managed copy, so inline versus out of line can depend on the
+ * executor heap; the table pins the configured threshold, never the sized one.
  */
 @ConfigClassProperty(name = "Embedding Input Store Configs",
     groupName = ConfigGroups.Names.HUDI_STREAMER,
@@ -68,7 +69,17 @@ public final class EmbeddingInputConfig {
           + "the cap: a configured value above it is logged at WARN and capped at 81920. The effective value is pinned in the "
           + "table's properties when the table is created, and a job that stores inputs (images, video frames) and whose effective "
           + "value differs is refused before anything is written (for example a table created on Spark 3.5 and written by a "
-          + "Spark 4 job that leaves this key unset).");
+          + "Spark 4 job that leaves this key unset). A value above the per-task inline ceiling "
+          + "(hoodie.unstructured.embedding.input.inline.max.heap.fraction x the per-task heap share) is sized down to the ceiling "
+          + "for each round, on the driver and again in each task by its own JVM heap (one WARN per JVM names both values): an "
+          + "input above the ceiling is then a managed copy, so placement can depend on the executor heap. The table pins the "
+          + "configured value, never the sized one.");
+  /**
+   * Runtime only, never a job setting: the threshold the round uses when the driver sized it down to the inline ceiling
+   * ({@link #sizeOnDriver}), absent otherwise. It is kept apart from {@link #INLINE_MAX_BYTES}, so the configured value, the one
+   * the table pins ({@link #TABLE_INLINE_MAX_BYTES}), stays as the job set it.
+   */
+  public static final String SIZED_INLINE_MAX_BYTES = PREFIX + "inline.max.bytes.sized";
   /**
    * The input-store inline threshold in bytes the embedding table was created with ({@link #inlineMaxBytes(TypedProperties)}),
    * written by every job that creates the table and checked ({@link #checkTable}) for a job whose preprocessors store inputs.
@@ -87,7 +98,7 @@ public final class EmbeddingInputConfig {
       .markAdvanced()
       .sinceVersion("1.3.0")
       .withDocumentation("Fraction in (0, 1] of the per-task heap share up to which "
-          + "hoodie.unstructured.embedding.input.inline.max.bytes may be set.");
+          + "hoodie.unstructured.embedding.input.inline.max.bytes is used; a larger threshold is sized down to it.");
   /** 1/64, the blob table's fraction: the 1 MiB default then needs a per-task heap share of at least 64 MiB. */
   public static final double DEFAULT_INLINE_MAX_HEAP_FRACTION = 1.0 / 64;
 
@@ -169,25 +180,42 @@ public final class EmbeddingInputConfig {
   }
 
   /**
-   * Refuses the job's inline threshold when it is above the ceiling the driver computes from {@code conf} at job start
-   * ({@link BlobInlineCeiling#onDriver}).
-   *
-   * @throws HoodieValidationException when the threshold is above the ceiling
+   * The threshold a round's readers use: {@link #SIZED_INLINE_MAX_BYTES} when the driver sized the threshold down, else
+   * {@link #inlineMaxBytes(TypedProperties)}.
    */
-  public static void checkOnDriver(TypedProperties props, SparkConf conf) {
-    checkCeiling(inlineMaxBytes(props), BlobInlineCeiling.onDriver(conf, inlineMaxHeapFraction(props)), "on the driver at job start");
+  public static long roundInlineMaxBytes(TypedProperties props) {
+    String sized = props.getString(SIZED_INLINE_MAX_BYTES, null);
+    return sized == null ? inlineMaxBytes(props) : Long.parseLong(sized);
   }
 
   /**
-   * Refuses {@code inlineMaxBytes} above {@code ceiling} with the shared refusal ({@link InlineCeiling#check}) under this
-   * store's keys; there is no switch that turns the refusal into a clamp or a warning.
+   * Sizes the job's inline threshold to the ceiling the driver computes from {@code conf} ({@link BlobInlineCeiling#onDriver}):
+   * for a threshold above it, {@code props} gets the ceiling under {@link #SIZED_INLINE_MAX_BYTES}, so every round reader of the
+   * job's properties after this ({@link #roundInlineMaxBytes}), the round's tasks among them, uses the sized value; the
+   * configured {@link #INLINE_MAX_BYTES}, which the table pins, is left as the job set it.
    *
-   * @param where where the check runs, for the message
-   * @throws HoodieValidationException when the threshold is above the ceiling
+   * @return the threshold the round uses
    */
-  public static void checkCeiling(long inlineMaxBytes, BlobInlineCeiling ceiling, String where) {
-    new InlineCeiling(ceiling.getFraction(), ceiling.getExecutorHeapBytes(), ceiling.getExecutorHeapSource(),
+  public static long sizeOnDriver(TypedProperties props, SparkConf conf) {
+    long configured = inlineMaxBytes(props);
+    long limit = limit(configured, BlobInlineCeiling.onDriver(conf, inlineMaxHeapFraction(props)), "on the driver at job start");
+    if (limit < configured) {
+      props.setProperty(SIZED_INLINE_MAX_BYTES, String.valueOf(limit));
+    } else {
+      props.remove(SIZED_INLINE_MAX_BYTES);
+    }
+    return limit;
+  }
+
+  /**
+   * {@code inlineMaxBytes} sized down to {@code ceiling} when it is above it, logged once per JVM at WARN under this store's keys
+   * ({@link InlineCeiling#sizeDown}); there is no switch that keeps a threshold above the ceiling.
+   *
+   * @param where where the ceiling is computed, for the message
+   */
+  public static long limit(long inlineMaxBytes, BlobInlineCeiling ceiling, String where) {
+    return new InlineCeiling(ceiling.getFraction(), ceiling.getExecutorHeapBytes(), ceiling.getExecutorHeapSource(),
         ceiling.getReservedBytes(), ceiling.getExecutorCores(), ceiling.getTaskCpus())
-        .check(inlineMaxBytes, where, INLINE_MAX_BYTES.key(), INLINE_MAX_HEAP_FRACTION.key());
+        .sizeDown(inlineMaxBytes, where, INLINE_MAX_BYTES.key(), INLINE_MAX_HEAP_FRACTION.key());
   }
 }

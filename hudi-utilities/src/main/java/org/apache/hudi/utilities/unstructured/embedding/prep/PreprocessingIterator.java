@@ -232,7 +232,7 @@ public class PreprocessingIterator implements Iterator<Row>, AutoCloseable {
     this.modelColumnCount = config.models().size() * EmbeddingTableSchema.COLUMNS_PER_MODEL;
     this.userPartitionColumns = EmbeddingTableSchema.userPartitionColumns(config.getProps());
     this.chunkIds = new SequentialChunkIdScheme();
-    this.payloadInlineMaxBytes = EmbeddingInputConfig.inlineMaxBytes(config.getProps());
+    this.payloadInlineMaxBytes = EmbeddingInputConfig.roundInlineMaxBytes(config.getProps());
     this.preparedInputs = destination == null ? null : new PreparedInputs(config.getProps(), instant, destination);
     this.prefetcher = new SourcePrefetcher(bytesSource, prefetchMaxBytes);
     TaskContext taskContext = TaskContext.get();
@@ -514,7 +514,7 @@ public class PreprocessingIterator implements Iterator<Row>, AutoCloseable {
    *     from the declared one, or a derived payload above the inline threshold of an iterator with no payload destination
    * @throws EmbeddingPayloadWriteException when the payload file cannot be written: a round failure
    *     ({@link PrepFailures#roundFailure})
-   * @throws PrepPlatformException when the input store's per-task inline ceiling refuses its threshold: a round failure
+   * @throws PrepPlatformException when the input store refuses the payload's storage settings: a round failure
    */
   private Row preparedImage(Chunk chunk, long chunkId) {
     if (chunk.getPayload() == null) {
