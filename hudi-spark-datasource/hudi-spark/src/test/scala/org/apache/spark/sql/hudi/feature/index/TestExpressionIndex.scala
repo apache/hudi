@@ -53,7 +53,7 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.Analyzer
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, InSet, Literal, Upper}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, InSet, IsNotNull, Literal, Upper}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.execution.FileSourceScanExec
@@ -2023,14 +2023,16 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
              |LOCATION '${tmp.getCanonicalPath}/$tableName'
              |TBLPROPERTIES (primaryKey = 'uuid', preCombineField = 'ts')
              |""".stripMargin)
-        // One base file per partition. The fares of chennai hold three NULLs for one value
+        // One base file per partition. The fares of chennai hold three NULLs for one value, those of delhi only NULLs
         spark.sql(
           s"""INSERT INTO $tableName VALUES
              |('2023-09-19 01:33:19','u1','rider-A',CAST(NULL AS DOUBLE),'chennai'),
              |('2023-09-19 02:38:07','u2','rider-B',CAST(NULL AS DOUBLE),'chennai'),
              |('2023-09-19 03:40:11','u3','rider-C',CAST(NULL AS DOUBLE),'chennai'),
              |('2023-09-19 04:45:54','u4','rider-D',10.0,'chennai'),
-             |('2023-09-23 09:42:17','u5','rider-E',100.0,'sao_paulo')
+             |('2023-09-23 09:42:17','u5','rider-E',100.0,'sao_paulo'),
+             |('2023-09-24 10:15:00','u6','rider-F',CAST(NULL AS DOUBLE),'delhi'),
+             |('2023-09-24 11:20:00','u7','rider-G',CAST(NULL AS DOUBLE),'delhi')
              |""".stripMargin)
       }
       val definitions = createMetaClient(spark, s"${tmp.getCanonicalPath}/$tableName").getIndexMetadata.get.getIndexDefinitions
@@ -2039,12 +2041,19 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
 
       withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true",
         "spark.sql.adaptive.enabled" -> "false") {
-        // NOTE: Spark adds `fare IS NOT NULL` to a comparison on fare
+        // Spark adds `fare IS NOT NULL` to a comparison on fare
+        val comparison = spark.sql(s"SELECT rider FROM $tableName WHERE fare = 10")
+        assertTrue(comparison.queryExecution.optimizedPlan.find(_.expressions.exists(_.find {
+          case IsNotNull(fare: AttributeReference) => fare.name == "fare"
+          case _ => false
+        }.isDefined)).isDefined)
         assertScan(tableName, "fare = 10", Seq("rider-D"), expectedFiles = 1)
         assertScan(tableName, "fare < 50", Seq("rider-D"), expectedFiles = 1)
         assertScan(tableName, "fare IS NOT NULL", Seq("rider-D", "rider-E"), expectedFiles = 2)
         // The partition lookup is given the filter as written, so the IS NOT NULL is spelled out
         assertPrunedPartitions(tableName, "fare = 10.0D AND fare IS NOT NULL", Set("city=chennai"))
+        // The row count of the index is its null count plus its value count: only delhi, all NULLs, is dropped
+        assertPrunedPartitions(tableName, "fare IS NOT NULL", Set("city=chennai", "city=sao_paulo"))
       }
     }
   }

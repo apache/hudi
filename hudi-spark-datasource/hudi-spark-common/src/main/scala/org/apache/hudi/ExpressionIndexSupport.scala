@@ -100,24 +100,8 @@ class ExpressionIndexSupport(spark: SparkSession,
           case _ => None
         }
       }.reduceOption(_ intersect _)
-        // The lookup ends at the first index that answers. An answer that keeps every file slice prunes nothing, so
-        // give none: the indexes after this one, for ex column stats on the other conjuncts, still get to prune
-        .filterNot(keepsEveryFileSlice(_, prunedPartitionsAndFileSlices))
     }
   }
-
-  /**
-   * Whether the candidate files keep every file slice. A slice is kept when any of its files is a candidate, so a
-   * slice whose log file is dropped but whose base file is kept is not pruned.
-   */
-  private def keepsEveryFileSlice(candidateFileNames: Set[String],
-                                  prunedPartitionsAndFileSlices: Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])]): Boolean =
-    prunedPartitionsAndFileSlices.forall { case (_, fileSlices) =>
-      fileSlices.forall { fileSlice =>
-        val fileNames = toScalaOption(fileSlice.getBaseFile).map(_.getFileName).toSeq ++ fileSlice.getLogFiles.iterator().asScala.map(_.getFileName)
-        fileNames.isEmpty || fileNames.exists(candidateFileNames.contains)
-      }
-    }
 
   def prunePartitions(fileIndex: HoodieFileIndex,
                       queryFilters: Seq[Expression],
@@ -384,7 +368,7 @@ class ExpressionIndexSupport(spark: SparkSession,
    * Each expression index some query conjunct reads, with those conjuncts. A conjunct reads an index when it compiles
    * to a filter on the index's stats, that is when its term is the index's `f(col)` ([[IndexedExpression.matches]]) or
    * a rule derives a range from it: comparisons, IN, AND / OR / NOT, as for column stats. Any other conjunct cannot
-   * prune, and reading the index for it would return every file and end the lookup before the indexes after this one.
+   * prune, so the index is not read for it.
    */
   private def findIndexUses(queryFilters: Seq[Expression]): Seq[IndexUse] = {
     val conjuncts = queryFilters.flatMap(SparkBaseIndexSupport.splitConjuncts)
