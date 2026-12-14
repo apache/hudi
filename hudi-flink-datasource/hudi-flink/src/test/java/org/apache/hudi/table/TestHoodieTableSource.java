@@ -18,6 +18,7 @@
 
 package org.apache.hudi.table;
 
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.PartitionBucketIndexHashingConfig;
@@ -159,6 +160,21 @@ public class TestHoodieTableSource {
     assertDoesNotThrow(
         (ThrowingSupplier<? extends InputFormat<RowData, ?>>) tableSource::getInputFormat,
         "Query type: 'incremental' should be supported");
+  }
+
+  @Test
+  void testStreamingSchemaOnReadRequiresExistingTable() throws Exception {
+    String path = tempFile.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    conf.setString(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key(), "true");
+
+    IllegalStateException error = assertThrows(IllegalStateException.class, () -> createHoodieTableSource(conf));
+    assertTrue(error.getMessage().contains(path));
+    assertTrue(error.getMessage().contains(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key()));
+
+    StreamerUtil.initTableIfNotExists(conf);
+    assertNotNull(createHoodieTableSource(conf).getMetaClient());
   }
 
   @Test

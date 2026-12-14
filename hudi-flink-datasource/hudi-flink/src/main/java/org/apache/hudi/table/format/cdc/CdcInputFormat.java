@@ -27,12 +27,14 @@ import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCSupplementalLoggingMode;
 import org.apache.hudi.common.table.cdc.HoodieCDCUtils;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.source.ExpressionPredicates.Predicate;
+import org.apache.hudi.table.format.FlinkRowDataReaderContext;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
@@ -45,6 +47,7 @@ import org.apache.flink.table.types.DataType;
 import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
 
@@ -160,11 +163,13 @@ public class CdcInputFormat extends MergeOnReadInputFormat {
         MergeOnReadInputSplit split = CdcIterators.singleLogFile2Split(tablePath, logFilepath, maxCompactionMemoryInBytes);
         ClosableIterator<HoodieRecord<RowData>> recordIterator = getSplitRecordIterator(split);
         try {
+          FlinkRowDataReaderContext readerContext = new FlinkRowDataReaderContext(
+              storage.getConf(), () -> internalSchemaManager, Collections.emptyList(), readerTableState.getTableConfig(), Option.empty());
           return new CdcIterators.DataLogFileIterator(
               maxCompactionMemoryInBytes, imageManager, fileSplit,
               HoodieSchema.parse(tableState.getTableSchema()),
               tableState.getRequiredRowType(), tableState.getRequiredPositions(),
-              recordIterator, metaClient, imageManager.getWriteConfig());
+              recordIterator, readerTableState.getTableConfig(), readerContext, imageManager.getWriteConfig());
         } catch (IOException | RuntimeException | Error e) {
           closeSuppressing(recordIterator, e);
           throw e;

@@ -20,6 +20,9 @@ package org.apache.hudi.source;
 
 import org.apache.hudi.adapter.SourceFunctionAdapter;
 import org.apache.hudi.adapter.YieldingOperatorFactoryAdapter;
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.util.Lazy;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
@@ -44,6 +47,7 @@ import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.util.CompressedSerializedValue;
 import org.apache.flink.util.Preconditions;
 
 import java.io.IOException;
@@ -79,6 +83,8 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
   private transient ListState<MergeOnReadInputSplit> inputSplitsState;
 
   private transient Queue<MergeOnReadInputSplit> splits;
+  private transient CompressedSerializedValue<TableState> lastSerializedTableState;
+  private transient Lazy<TableState> tableState;
 
   // Splits are read by the same thread that calls #processElement. Each read task is submitted to that thread by adding
   // them to the executor. This state is used to ensure that only one read task is in that splits queue at a time, so that
@@ -114,8 +120,9 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
       int subtaskIdx = RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext());
       log.info("Restoring state for operator {} (task ID: {}).", getClass().getSimpleName(), subtaskIdx);
 
-      for (MergeOnReadInputSplit split : inputSplitsState.get()) {
-        splits.add(split);
+      inputSplitsState.get().forEach(splits::add);
+      if (!splits.isEmpty()) {
+        format.restoreTableState(splits);
       }
     }
 
@@ -139,8 +146,28 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
 
   @Override
   public void processElement(StreamRecord<MergeOnReadInputSplit> element) {
-    splits.add(element.getValue());
+    MergeOnReadInputSplit split = element.getValue();
+    if (split instanceof SplitWithTableState) {
+      SplitWithTableState planned = (SplitWithTableState) split;
+      CompressedSerializedValue<TableState> serialized = planned.getSerializedTableState();
+      if (!serialized.equals(lastSerializedTableState)) {
+        // Keep queued schema histories compressed until the first split of the discovery opens.
+        tableState = Lazy.lazily(() -> deserializeTableState(serialized));
+        lastSerializedTableState = serialized;
+      }
+      split = planned.getSplit();
+      split.setTableState(tableState);
+    }
+    splits.add(split);
     enqueueProcessSplits();
+  }
+
+  private TableState deserializeTableState(CompressedSerializedValue<TableState> serialized) {
+    try {
+      return serialized.deserializeValue(getRuntimeContext().getUserCodeClassLoader());
+    } catch (IOException | ClassNotFoundException e) {
+      throw new HoodieException("Cannot deserialize reader table state", e);
+    }
   }
 
   private void enqueueProcessSplits() {

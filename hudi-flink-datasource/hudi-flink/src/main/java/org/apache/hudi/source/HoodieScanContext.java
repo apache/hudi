@@ -91,13 +91,18 @@ public class HoodieScanContext implements Serializable {
   }
 
   public TableState captureReaderTableState(HoodieTableMetaClient metaClient) {
+    return captureReaderTableState(metaClient, cdcEnabled, resolvesSchemaVersions && OptionsResolver.isSchemaEvolutionEnabled(conf));
+  }
+
+  /** Captures the table metadata needed by the readers of a single planning round. */
+  public static TableState captureReaderTableState(HoodieTableMetaClient metaClient, boolean cdcEnabled, boolean captureSchemaHistory) {
     // A refresh can serve earlier pending or restored log splits as well as the batch just discovered.
     boolean needsCommittedInstants = metaClient.getTableConfig().getTableVersion().lesserThan(HoodieTableVersion.EIGHT)
         && (metaClient.getTableType() == HoodieTableType.MERGE_ON_READ || cdcEnabled);
     // Commit visibility is independent of the incremental range and skip filters on the splits.
     Option<CommittedInstants> committed = needsCommittedInstants
         ? Option.of(CommittedInstants.fromCommitsTimeline(metaClient.getCommitsTimeline())) : Option.empty();
-    Option<String> schemaHistory = resolvesSchemaVersions && OptionsResolver.isSchemaEvolutionEnabled(conf)
+    Option<String> schemaHistory = captureSchemaHistory
         ? Option.of(new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr()) : Option.empty();
     return TableState.of(metaClient.getBasePath(), metaClient.getTableConfig(), committed, schemaHistory);
   }

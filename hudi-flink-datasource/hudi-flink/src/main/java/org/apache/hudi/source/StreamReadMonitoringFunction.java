@@ -20,10 +20,12 @@ package org.apache.hudi.source;
 
 import org.apache.hudi.adapter.RichSourceFunctionAdapter;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.prune.PartitionPruners;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
@@ -43,14 +45,17 @@ import org.apache.flink.runtime.state.FunctionInitializationContext;
 import org.apache.flink.runtime.state.FunctionSnapshotContext;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.util.CompressedSerializedValue;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -97,6 +102,8 @@ public class StreamReadMonitoringFunction
    */
   private final boolean cdcEnabled;
 
+  private final boolean resolvesSchemaVersions;
+
   private final int splitsLimit;
 
   private transient Object checkpointLock;
@@ -114,6 +121,8 @@ public class StreamReadMonitoringFunction
   private int totalSplits = -1;
 
   private transient List<MergeOnReadInputSplit> remainingSplits = new ArrayList<>();
+  // Shared across emissions of a throttled discovery and refreshed on restore.
+  private transient CompressedSerializedValue<TableState> pendingTableState;
 
   private transient ListState<String> instantState;
 
@@ -121,7 +130,7 @@ public class StreamReadMonitoringFunction
 
   private final Configuration conf;
 
-  private HoodieTableMetaClient metaClient;
+  private transient HoodieTableMetaClient metaClient;
 
   private final IncrementalInputSplits incrementalInputSplits;
 
@@ -134,6 +143,19 @@ public class StreamReadMonitoringFunction
       RowType rowType,
       long maxCompactionMemoryInBytes,
       @Nullable PartitionPruners.PartitionPruner partitionPruner) {
+    this(tableName, conf, path, rowType, maxCompactionMemoryInBytes, partitionPruner,
+        !conf.get(FlinkOptions.CDC_ENABLED) && OptionsResolver.isSchemaEvolutionEnabled(conf));
+  }
+
+  public StreamReadMonitoringFunction(
+      String tableName,
+      Configuration conf,
+      Path path,
+      RowType rowType,
+      long maxCompactionMemoryInBytes,
+      @Nullable PartitionPruners.PartitionPruner partitionPruner,
+      boolean resolvesSchemaVersions) {
+    this.resolvesSchemaVersions = resolvesSchemaVersions;
     this.tableName = tableName;
     this.conf = conf;
     this.path = path;
@@ -229,20 +251,20 @@ public class StreamReadMonitoringFunction
 
   @Nullable
   private HoodieTableMetaClient getOrCreateMetaClient() {
-    if (this.metaClient != null) {
-      return this.metaClient;
+    if (metaClient == null) {
+      org.apache.hadoop.conf.Configuration hadoopConf = HadoopConfigurations.getHadoopConf(conf);
+      if (StreamerUtil.tableExists(path.toString(), hadoopConf)) {
+        metaClient = StreamerUtil.createMetaClient(path.toString(), hadoopConf);
+      }
+    } else if (remainingSplits.isEmpty()) {
+      // Reload before each new discovery because a table upgrade can change the timeline layout.
+      metaClient.reloadTableConfig();
     }
-    org.apache.hadoop.conf.Configuration hadoopConf = HadoopConfigurations.getHadoopConf(conf);
-    if (StreamerUtil.tableExists(this.path.toString(), hadoopConf)) {
-      this.metaClient = StreamerUtil.createMetaClient(this.path.toString(), hadoopConf);
-      return this.metaClient;
-    }
-    // fallback
-    return null;
+    return metaClient;
   }
 
   @VisibleForTesting
-  public void monitorDirAndForwardSplits(SourceContext<MergeOnReadInputSplit> context) {
+  public void monitorDirAndForwardSplits(SourceContext<MergeOnReadInputSplit> context) throws IOException {
     HoodieTableMetaClient metaClient = getOrCreateMetaClient();
     if (metaClient == null) {
       // table does not exist
@@ -260,11 +282,24 @@ public class StreamReadMonitoringFunction
     }
 
     List<MergeOnReadInputSplit> inputSplits = result.getInputSplits();
+    Predicate<MergeOnReadInputSplit> canShareTableState = MergeOnReadInputSplit.canShareTableState(metaClient);
     int endIndex = Math.min(splitsLimit, inputSplits.size());
     for (int index = 0; index < endIndex; index++) {
-      context.collect(inputSplits.get(index));
+      MergeOnReadInputSplit split = inputSplits.get(index);
+      if (!canShareTableState.test(split)) {
+        context.collect(split);
+        continue;
+      }
+      if (pendingTableState == null) {
+        pendingTableState = CompressedSerializedValue.fromObject(
+            HoodieScanContext.captureReaderTableState(metaClient, cdcEnabled, resolvesSchemaVersions));
+      }
+      context.collect(new SplitWithTableState(split, pendingTableState));
     }
     remainingSplits = inputSplits.stream().skip(endIndex).collect(Collectors.toList());
+    if (remainingSplits.isEmpty()) {
+      pendingTableState = null;
+    }
     if (totalSplits < 0 || !result.getEndInstant().equals(issuedInstant)) {
       totalSplits = inputSplits.size();
     }

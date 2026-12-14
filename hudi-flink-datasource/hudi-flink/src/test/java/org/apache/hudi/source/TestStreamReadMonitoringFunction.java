@@ -21,13 +21,18 @@ package org.apache.hudi.source;
 import org.apache.hudi.adapter.SourceFunctionAdapter;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
@@ -46,6 +51,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -58,6 +64,7 @@ import java.util.stream.Collectors;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -464,42 +471,108 @@ public class TestStreamReadMonitoringFunction {
   }
 
   @Test
+  void testReloadTableConfigOncePerDiscovery() throws Exception {
+    conf.set(FlinkOptions.PATH, new File(tempFile, "created-later").getAbsolutePath());
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode());
+    conf.set(FlinkOptions.READ_SPLITS_LIMIT, 1);
+    conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    Configuration reader = new Configuration(conf);
+    reader.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.FILE_IMPL_KEY, RecordingLocalFileSystem.class.getName());
+    reader.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.DISABLE_CACHE_KEY, "true");
+    StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(reader);
+    try {
+      assertTrue(pollSplits(monitor).isEmpty());
+      TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+      assertEquals(1, pollSplits(monitor).size());
+
+      // The same monitor must switch to the new timeline layout before discovering the next commit.
+      conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.EIGHT.versionCode());
+      TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
+      RecordingLocalFileSystem.reset();
+      List<SplitWithTableState> next = pollSplits(monitor);
+      assertEquals(1, next.size());
+      assertEquals(HoodieTableVersion.EIGHT, next.get(0).getSerializedTableState().deserializeValue(getClass().getClassLoader())
+          .getTableConfig().getTableVersion());
+      // Draining the second split uses the same discovery. The following idle poll starts a new one.
+      assertEquals(1, pollSplits(monitor).size());
+      assertEquals(1, RecordingLocalFileSystem.count(Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"))));
+      assertTrue(pollSplits(monitor).isEmpty());
+      assertEquals(2, RecordingLocalFileSystem.count(Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"))));
+    } finally {
+      RecordingLocalFileSystem.reset();
+    }
+  }
+
+  @Test
   public void testCheckpointRestoreWithLimit() throws Exception {
-    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    // Pre-v8 MOR table state includes the completed instants, so the two discoveries have different payloads.
+    conf.set(FlinkOptions.PATH, new File(tempFile, "v6").getAbsolutePath());
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, 6);
     conf.set(FlinkOptions.READ_SPLITS_LIMIT, 2);
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    HoodieInstant firstCommit = metaClient.getCommitsTimeline().filterCompletedInstants().lastInstant().get();
     StreamReadMonitoringFunction function = TestUtils.getMonitorFunc(conf);
+    List<SplitWithTableState> first;
     OperatorSubtaskState state;
     try (AbstractStreamOperatorTestHarness<MergeOnReadInputSplit> harness = createHarness(function)) {
-      harness.setup();
       harness.open();
-      CountDownLatch latch = new CountDownLatch(2);
-      CollectingSourceContext sourceContext = new CollectingSourceContext(latch);
-      runAsync(sourceContext, function);
-      assertTrue(latch.await(WAIT_TIME_MILLIS, TimeUnit.MILLISECONDS), "Should finish splits generation");
+      first = pollSplits(function);
+      assertEquals(2, first.size());
+      assertEquals(firstCommit.getCompletionTime(), function.getIssuedOffset());
       state = harness.snapshot(1, 1);
-      // Stop the stream task.
-      function.close();
-      assertThat("Should produce the expected splits", sourceContext.getPartitionPaths(), is("par1,par2"));
-      assertTrue(sourceContext.splits.stream().allMatch(split -> split.getInstantRange().isPresent()),
-          "All instants should have range limit");
+      first.addAll(pollSplits(function));
+      assertDiscovery(first, firstCommit);
+      assertEquals("par1,par2,par3,par4", partitionPaths(first));
     }
-    conf.set(FlinkOptions.READ_SPLITS_LIMIT, Integer.MAX_VALUE);
-    TestData.writeData(TestData.DATA_SET_UPDATE_INSERT, conf);
-    StreamReadMonitoringFunction function2 = TestUtils.getMonitorFunc(conf);
-    try (AbstractStreamOperatorTestHarness<MergeOnReadInputSplit> harness = createHarness(function2)) {
+
+    TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
+    HoodieInstant secondCommit = metaClient.reloadActiveTimeline().getCommitsTimeline()
+        .filterCompletedInstants().lastInstant().get();
+    StreamReadMonitoringFunction restored = TestUtils.getMonitorFunc(conf);
+    try (AbstractStreamOperatorTestHarness<MergeOnReadInputSplit> harness = createHarness(restored)) {
       harness.setup();
-      // Recover to process the remaining snapshots.
       harness.initializeState(state);
       harness.open();
-      CountDownLatch latch = new CountDownLatch(6);
-      CollectingSourceContext sourceContext = new CollectingSourceContext(latch);
-      runAsync(sourceContext, function2);
-      assertTrue(latch.await(WAIT_TIME_MILLIS, TimeUnit.MILLISECONDS), "Should finish splits generation");
-      // Stop the stream task.
-      function2.close();
-      assertThat("Should produce the expected splits", sourceContext.getPartitionPaths(), is("par1,par2,par3,par4"));
-      assertTrue(sourceContext.splits.stream().allMatch(split -> split.getInstantRange().isPresent()),
-          "All the instants should have range limit");
+      List<SplitWithTableState> pending = pollSplits(restored);
+      assertDiscovery(pending, firstCommit);
+      assertEquals(first.subList(2, 4).stream().map(SplitWithTableState::getFileId).collect(Collectors.toList()),
+          pending.stream().map(SplitWithTableState::getFileId).collect(Collectors.toList()));
+      assertNotEquals(first.get(0).getSerializedTableState(), pending.get(0).getSerializedTableState());
+      assertEquals(firstCommit.getCompletionTime(), restored.getIssuedOffset());
+
+      List<SplitWithTableState> next = pollSplits(restored);
+      assertDiscovery(next, secondCommit);
+      assertEquals("par5,par6", partitionPaths(next));
+      assertNotEquals(first.get(0).getSerializedTableState(), next.get(0).getSerializedTableState());
+      assertEquals(secondCommit.getCompletionTime(), restored.getIssuedOffset());
+      assertTrue(pollSplits(restored).isEmpty(), "The next poll must not replay either discovery");
+    }
+  }
+
+  private static List<SplitWithTableState> pollSplits(StreamReadMonitoringFunction monitor) throws IOException {
+    List<MergeOnReadInputSplit> emitted = new ArrayList<>();
+    monitor.monitorDirAndForwardSplits(new org.apache.flink.streaming.util.CollectingSourceContext<>(new Object(), emitted));
+    return emitted.stream().map(SplitWithTableState.class::cast).collect(Collectors.toList());
+  }
+
+  private static String partitionPaths(List<SplitWithTableState> splits) {
+    return splits.stream().map(SplitWithTableState::getSplit)
+        .map(TestUtils::getSplitPartitionPath).sorted().collect(Collectors.joining(","));
+  }
+
+  private static void assertDiscovery(List<SplitWithTableState> splits, HoodieInstant commit) {
+    SplitWithTableState first = splits.get(0);
+    assertNotNull(first.getSerializedTableState());
+    for (SplitWithTableState split : splits) {
+      MergeOnReadInputSplit original = split.getSplit();
+      assertEquals(first.getSerializedTableState(), split.getSerializedTableState());
+      assertEquals(commit.requestedTime(), original.getLatestCommit());
+      assertTrue(original.getInstantRange().isPresent());
+      // The shuffle sees the wrapper and uses these fields for append, bucket and keyed reads.
+      assertEquals(original.getSplitNumber(), split.getSplitNumber());
+      assertEquals(original.getPartitionPath(), split.getPartitionPath());
+      assertEquals(original.getFileId(), split.getFileId());
     }
   }
 
@@ -543,7 +616,7 @@ public class TestStreamReadMonitoringFunction {
 
     @Override
     public void collect(MergeOnReadInputSplit element) {
-      splits.add(element);
+      splits.add(element instanceof SplitWithTableState ? ((SplitWithTableState) element).getSplit() : element);
       latch.countDown();
     }
 

@@ -20,6 +20,7 @@ package org.apache.hudi.table;
 
 import org.apache.hudi.adapter.DataStreamScanProviderAdapter;
 import org.apache.hudi.adapter.InputFormatSourceFunctionAdapter;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
@@ -210,7 +211,12 @@ public class HoodieTableSource extends FileIndexReader implements
     this.hadoopConf = new HadoopStorageConfiguration(HadoopConfigurations.getHadoopConf(conf));
     this.metaClient = Option.ofNullable(metaClient).orElseGet(() -> StreamerUtil.metaClientForReader(conf, this.hadoopConf.unwrap()));
     this.maxCompactionMemoryInBytes = StreamerUtil.getMaxCompactionMemoryInBytes(conf);
-    this.internalSchemaManager = Option.ofNullable(internalSchemaManager).orElseGet(() -> InternalSchemaManager.get(this.hadoopConf, this.metaClient));
+    this.internalSchemaManager = Option.ofNullable(internalSchemaManager).orElseGet(() -> {
+      ValidationUtils.checkState(!OptionsResolver.isSchemaEvolutionEnabled(conf) || this.metaClient != null,
+          "Hudi table does not exist at " + conf.get(FlinkOptions.PATH) + ". Create the table before starting a reader with "
+              + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + "=true.");
+      return InternalSchemaManager.get(this.hadoopConf, this.metaClient);
+    });
   }
 
   @Override
@@ -269,11 +275,11 @@ public class HoodieTableSource extends FileIndexReader implements
       StreamExecutionEnvironment execEnv,
       TypeInformation<RowData> typeInfo) {
     if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      MergeOnReadInputFormat inputFormat = (MergeOnReadInputFormat) getInputFormat(true);
       StreamReadMonitoringFunction monitoringFunction = new StreamReadMonitoringFunction(
-              metaClient == null ? "" : metaClient.getTableConfig().getTableName(),
-          conf, FilePathUtils.toFlinkPath(path), tableRowType, maxCompactionMemoryInBytes, partitionPruner);
-      InputFormat<RowData, ?> inputFormat = getInputFormat(true);
-      OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData> factory = StreamReadOperator.factory((MergeOnReadInputFormat) inputFormat);
+          metaClient == null ? "" : metaClient.getTableConfig().getTableName(),
+          conf, FilePathUtils.toFlinkPath(path), tableRowType, maxCompactionMemoryInBytes, partitionPruner, inputFormat.resolvesSchemaVersions());
+      OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData> factory = StreamReadOperator.factory(inputFormat);
       SingleOutputStreamOperator<MergeOnReadInputSplit> monitorOperatorStream = execEnv.addSource(monitoringFunction, getSourceOperatorName("split_monitor"))
           .uid(Pipelines.opUID("split_monitor", conf))
           .setParallelism(1)
@@ -465,7 +471,7 @@ public class HoodieTableSource extends FileIndexReader implements
 
   HoodieVectorSearchFunction createVectorSearchFunction(int searchColumnIndex) {
     // Resolve CoW file paths or MoR splits once so all subtasks and retries search the same snapshot.
-    InputFormat<RowData, ?> snapshot = getBatchInputFormat();
+    InputFormat<RowData, ?> snapshot = getInputFormat();
     return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(() -> snapshot, conf),
         (RowType) getProducedDataType().notNull().getLogicalType(), searchColumnIndex);
   }
@@ -534,12 +540,15 @@ public class HoodieTableSource extends FileIndexReader implements
   }
 
   public InputFormat<RowData, ?> getInputFormat() {
-    return getInputFormat(false);
+    // Pin table state for bounded scans and vector search. Lookup joins call getBatchInputFormat directly on each reload.
+    InputFormat<RowData, ?> format = getBatchInputFormat();
+    return format instanceof MergeOnReadInputFormat
+        ? ((MergeOnReadInputFormat) format).withTableState(metaClient) : format;
   }
 
   @VisibleForTesting
   public InputFormat<RowData, ?> getInputFormat(boolean isStreaming) {
-    return isStreaming ? getStreamInputFormat() : getBatchInputFormat();
+    return isStreaming ? getStreamInputFormat() : getInputFormat();
   }
 
   private InputFormat<RowData, ?> getBatchInputFormat() {
