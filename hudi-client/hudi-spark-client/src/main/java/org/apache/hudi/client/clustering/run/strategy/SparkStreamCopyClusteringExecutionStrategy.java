@@ -33,7 +33,6 @@ import org.apache.spark.api.java.JavaSparkContext;
 import java.util.List;
 import java.util.Map;
 
-import static org.apache.hudi.common.model.HoodieFileFormat.PARQUET;
 import static org.apache.hudi.common.model.HoodieTableType.COPY_ON_WRITE;
 import static org.apache.hudi.config.HoodieClusteringConfig.PLAN_STRATEGY_SORT_COLUMNS;
 
@@ -71,8 +70,8 @@ public class SparkStreamCopyClusteringExecutionStrategy<T>
       return false;
     }
     
-    // Check if base file format is Parquet
-    if (!getHoodieTable().getMetaClient().getTableConfig().getBaseFileFormat().equals(PARQUET)) {
+    // Check if base file format and all input files are Parquet
+    if (!areAllParquetFiles(inputGroups)) {
       log.warn("SparkStreamCopyClusteringExecutionStrategy only supports parquet base files. Will fall back to common clustering execution strategy.");
       return false;
     }

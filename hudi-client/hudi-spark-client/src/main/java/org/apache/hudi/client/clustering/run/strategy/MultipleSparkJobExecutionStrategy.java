@@ -33,6 +33,7 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.model.ClusteringOperation;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -67,6 +68,7 @@ import org.apache.hudi.table.BulkInsertPartitioner;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.table.action.cluster.strategy.ClusteringExecutionStrategy;
+import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.spark.api.java.JavaRDD;
@@ -110,10 +112,17 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
    * schema, reader context factory, reader properties, write config, writer schema) is therefore built once per run
    * and shared by all groups: see ClusteringRunInvariants.
    */
-  private transient volatile ClusteringRunInvariants runInvariants;
+  private transient volatile ClusteringRunInvariants rowWriterRunInvariants;
+  private transient volatile ClusteringRunInvariants recordsRunInvariants;
+  private final transient ThreadLocal<Option<HoodieFileFormat>> currentGroupBaseFileFormat =
+      ThreadLocal.withInitial(Option::empty);
 
   public MultipleSparkJobExecutionStrategy(HoodieTable table, HoodieEngineContext engineContext, HoodieWriteConfig writeConfig) {
     super(table, engineContext, writeConfig);
+  }
+
+  private Option<HoodieFileFormat> getCurrentGroupBaseFileFormat() {
+    return currentGroupBaseFileFormat != null ? currentGroupBaseFileFormat.get() : Option.empty();
   }
 
   /**
@@ -127,15 +136,18 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
    * {@link HoodieWriteConfig#BULKINSERT_PARALLELISM_VALUE}.
    */
   protected HoodieWriteConfig getGroupWriteConfig(Option<Long> parquetMaxFileSize) {
-    ClusteringRunInvariants run = runInvariants;
+    Option<HoodieFileFormat> groupBaseFileFormat = getCurrentGroupBaseFileFormat();
+    ClusteringRunInvariants run = rowWriterRunInvariants != null ? rowWriterRunInvariants : recordsRunInvariants;
     return run != null
-        ? run.groupWriteConfigs.computeIfAbsent(parquetMaxFileSize, this::newGroupWriteConfig)
-        : newGroupWriteConfig(parquetMaxFileSize);
+        ? run.groupWriteConfigs.computeIfAbsent(Pair.of(parquetMaxFileSize, groupBaseFileFormat),
+            key -> newGroupWriteConfig(key.getLeft(), key.getRight()))
+        : newGroupWriteConfig(parquetMaxFileSize, groupBaseFileFormat);
   }
 
-  private HoodieWriteConfig newGroupWriteConfig(Option<Long> parquetMaxFileSize) {
+  private HoodieWriteConfig newGroupWriteConfig(Option<Long> parquetMaxFileSize, Option<HoodieFileFormat> groupBaseFileFormat) {
     HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withProps(getWriteConfig().getProps()).build();
     parquetMaxFileSize.ifPresent(bytes -> config.setValue(HoodieStorageConfig.PARQUET_MAX_FILE_SIZE, String.valueOf(bytes)));
+    groupBaseFileFormat.ifPresent(format -> config.setValue(HoodieWriteConfig.BASE_FILE_FORMAT, format.name()));
     setFormatMetaColumnsWriteSchema(config);
     return config;
   }
@@ -146,11 +158,15 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
    * {@link StructType} is immutable. Called outside {@link #performClustering}, it derives a new schema.
    */
   protected StructType getGroupWriterSchema(StructType datasetSchema, HoodieWriteConfig config) {
-    ClusteringRunInvariants run = runInvariants;
+    ClusteringRunInvariants run = rowWriterRunInvariants;
     return run != null
         ? run.groupWriterSchemas.computeIfAbsent(Pair.of(datasetSchema, config.getSchema()),
             key -> HoodieDatasetBulkInsertHelper.writerSchema(datasetSchema, config))
         : HoodieDatasetBulkInsertHelper.writerSchema(datasetSchema, config);
+  }
+
+  private boolean canUseRowWriterForFormat(HoodieFileFormat format) {
+    return format == HoodieFileFormat.PARQUET || format == HoodieFileFormat.LANCE;
   }
 
   @Override
@@ -161,19 +177,44 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
         Math.min(clusteringPlan.getInputGroups().size(), writeConfig.getClusteringMaxParallelism()),
         new CustomizedThreadFactory("clustering-job-group", true));
     try {
-      boolean canUseRowWriter = getWriteConfig().getBooleanOrDefault("hoodie.datasource.write.row.writer.enable", true);
+      boolean rowWriterEnabled = getWriteConfig().getBooleanOrDefault("hoodie.datasource.write.row.writer.enable", true);
       Map<String, String> strategyParams = clusteringPlan.getStrategy().getStrategyParams();
+      HoodieFileFormat defaultWriteFormat = CommonClientUtils.getBaseFileFormat(
+          getWriteConfig(), getHoodieTable().getMetaClient().getTableConfig());
+      List<Pair<HoodieClusteringGroup, Option<HoodieFileFormat>>> groupsWithFormats = clusteringPlan.getInputGroups().stream()
+          .map(group -> Pair.of(group, resolveGroupBaseFileFormat(group)))
+          .collect(Collectors.toList());
+      boolean anyRowWriterGroup = false;
+      boolean anyRecordsGroup = false;
+      for (Pair<HoodieClusteringGroup, Option<HoodieFileFormat>> entry : groupsWithFormats) {
+        HoodieFileFormat effectiveFormat = entry.getRight().orElse(defaultWriteFormat);
+        if (rowWriterEnabled && canUseRowWriterForFormat(effectiveFormat)) {
+          anyRowWriterGroup = true;
+        } else {
+          anyRecordsGroup = true;
+        }
+      }
       // Before any group is submitted, and after a subclass has settled the write config
       // (SparkBinaryCopyClusteringExecutionStrategy replaces it before calling this method).
-      runInvariants = canUseRowWriter ? newRowWriterRunInvariants() : newRecordsRunInvariants();
+      if (anyRowWriterGroup) {
+        rowWriterRunInvariants = newRowWriterRunInvariants();
+      }
+      if (anyRecordsGroup) {
+        recordsRunInvariants = newRecordsRunInvariants();
+      }
       // execute clustering for each group async and collect WriteStatus
       Stream<HoodieData<WriteStatus>> writeStatusesStream = FutureUtils.allOf(
-              clusteringPlan.getInputGroups().stream()
-                  .map(inputGroup -> canUseRowWriter
-                      ? runClusteringForGroupAsyncAsRow(inputGroup, strategyParams, shouldPreserveMetadata, instantTime,
-                          clusteringExecutorService)
-                      : runClusteringForGroupAsync(inputGroup, strategyParams, shouldPreserveMetadata, instantTime,
-                          clusteringExecutorService))
+              groupsWithFormats.stream()
+                  .map(entry -> {
+                    HoodieClusteringGroup inputGroup = entry.getLeft();
+                    Option<HoodieFileFormat> groupFormatOpt = entry.getRight();
+                    HoodieFileFormat effectiveFormat = groupFormatOpt.orElse(defaultWriteFormat);
+                    return (rowWriterEnabled && canUseRowWriterForFormat(effectiveFormat))
+                        ? runClusteringForGroupAsyncAsRow(inputGroup, strategyParams, shouldPreserveMetadata, instantTime,
+                            clusteringExecutorService, groupFormatOpt)
+                        : runClusteringForGroupAsync(inputGroup, strategyParams, shouldPreserveMetadata, instantTime,
+                            clusteringExecutorService, groupFormatOpt);
+                  })
                   .collect(Collectors.toList()))
           .join()
           .stream();
@@ -187,7 +228,8 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
       // On success every group has been joined, and the groups' RDDs hold what they need from the run invariants.
       // On failure join() throws first, so a group may still be running: it reads the reader state it captured when
       // submitted, and builds its own write config and writer schema from here on. The run fails either way.
-      runInvariants = null;
+      rowWriterRunInvariants = null;
+      recordsRunInvariants = null;
       clusteringExecutorService.shutdown();
     }
   }
@@ -207,7 +249,7 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
     /** Row writer only: the file group readers' properties. */
     private final TypedProperties readerProperties;
     /** Groups run concurrently, on the clustering thread pool. */
-    private final ConcurrentMap<Option<Long>, HoodieWriteConfig> groupWriteConfigs = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Pair<Option<Long>, Option<HoodieFileFormat>>, HoodieWriteConfig> groupWriteConfigs = new ConcurrentHashMap<>();
     /** Keyed by dataset schema and table schema: groups may read different schemas. */
     private final ConcurrentMap<Pair<StructType, String>, StructType> groupWriterSchemas = new ConcurrentHashMap<>();
 
@@ -230,9 +272,9 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
    * outside a run (a subclass's own performClustering calling the protected hooks), invariants built for that group
    * alone: it pays the per-group cost this class otherwise avoids, but runs as it did before the holder existed.
    */
-  private ClusteringRunInvariants currentRunInvariants(Supplier<ClusteringRunInvariants> forOneGroup) {
-    ClusteringRunInvariants run = runInvariants;
-    return run != null ? run : forOneGroup.get();
+  private ClusteringRunInvariants currentRunInvariants(ClusteringRunInvariants active,
+                                                       Supplier<ClusteringRunInvariants> forOneGroup) {
+    return active != null ? active : forOneGroup.get();
   }
 
   /** The row writer reads with the table schema resolved from the timeline: see getTableSchemaWithMetaFields. */
@@ -350,19 +392,32 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
   protected CompletableFuture<HoodieData<WriteStatus>> runClusteringForGroupAsync(HoodieClusteringGroup clusteringGroup, Map<String, String> strategyParams,
                                                                                   boolean preserveHoodieMetadata, String instantTime,
                                                                                   ExecutorService clusteringExecutorService) {
-    ClusteringRunInvariants run = currentRunInvariants(this::newRecordsRunInvariants);
+    return runClusteringForGroupAsync(clusteringGroup, strategyParams, preserveHoodieMetadata, instantTime,
+        clusteringExecutorService, resolveGroupBaseFileFormat(clusteringGroup));
+  }
+
+  private CompletableFuture<HoodieData<WriteStatus>> runClusteringForGroupAsync(HoodieClusteringGroup clusteringGroup, Map<String, String> strategyParams,
+                                                                                boolean preserveHoodieMetadata, String instantTime,
+                                                                                ExecutorService clusteringExecutorService,
+                                                                                Option<HoodieFileFormat> groupBaseFileFormat) {
+    ClusteringRunInvariants run = currentRunInvariants(recordsRunInvariants, this::newRecordsRunInvariants);
     HoodieSchema readerSchema = run.readerSchema;
     return CompletableFuture.supplyAsync(() -> {
-      JavaSparkContext jsc = HoodieSparkEngineContext.getSparkContext(getEngineContext());
-      HoodieData<HoodieRecord<T>> inputRecords = readRecordsForGroup(jsc, clusteringGroup, instantTime, run.readerContextFactory());
-      // NOTE: Record have to be cloned here to make sure if it holds low-level engine-specific
-      //       payload pointing into a shared, mutable (underlying) buffer we get a clean copy of
-      //       it since these records will be shuffled later.
-      List<HoodieFileGroupId> inputFileIds = clusteringGroup.getSlices().stream()
-          .map(info -> new HoodieFileGroupId(info.getPartitionPath(), info.getFileId()))
-          .collect(Collectors.toList());
-      return performClusteringWithRecordsRDD(inputRecords, clusteringGroup.getNumOutputFileGroups(), instantTime, strategyParams, readerSchema, inputFileIds, preserveHoodieMetadata,
-          clusteringGroup.getExtraMetadata());
+      currentGroupBaseFileFormat.set(groupBaseFileFormat);
+      try {
+        JavaSparkContext jsc = HoodieSparkEngineContext.getSparkContext(getEngineContext());
+        HoodieData<HoodieRecord<T>> inputRecords = readRecordsForGroup(jsc, clusteringGroup, instantTime, run.readerContextFactory());
+        // NOTE: Record have to be cloned here to make sure if it holds low-level engine-specific
+        //       payload pointing into a shared, mutable (underlying) buffer we get a clean copy of
+        //       it since these records will be shuffled later.
+        List<HoodieFileGroupId> inputFileIds = clusteringGroup.getSlices().stream()
+            .map(info -> new HoodieFileGroupId(info.getPartitionPath(), info.getFileId()))
+            .collect(Collectors.toList());
+        return performClusteringWithRecordsRDD(inputRecords, clusteringGroup.getNumOutputFileGroups(), instantTime, strategyParams, readerSchema, inputFileIds, preserveHoodieMetadata,
+            clusteringGroup.getExtraMetadata());
+      } finally {
+        currentGroupBaseFileFormat.remove();
+      }
     }, clusteringExecutorService);
   }
 
@@ -374,18 +429,33 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
                                                                                        boolean shouldPreserveHoodieMetadata,
                                                                                        String instantTime,
                                                                                        ExecutorService clusteringExecutorService) {
-    ClusteringRunInvariants run = currentRunInvariants(this::newRowWriterRunInvariants);
+    return runClusteringForGroupAsyncAsRow(clusteringGroup, strategyParams, shouldPreserveHoodieMetadata, instantTime,
+        clusteringExecutorService, resolveGroupBaseFileFormat(clusteringGroup));
+  }
+
+  private CompletableFuture<HoodieData<WriteStatus>> runClusteringForGroupAsyncAsRow(HoodieClusteringGroup clusteringGroup,
+                                                                                     Map<String, String> strategyParams,
+                                                                                     boolean shouldPreserveHoodieMetadata,
+                                                                                     String instantTime,
+                                                                                     ExecutorService clusteringExecutorService,
+                                                                                     Option<HoodieFileFormat> groupBaseFileFormat) {
+    ClusteringRunInvariants run = currentRunInvariants(rowWriterRunInvariants, this::newRowWriterRunInvariants);
     HoodieSchema tableSchemaWithMetaFields = run.readerSchema;
     return CompletableFuture.supplyAsync(() -> {
-      JavaSparkContext jsc = HoodieSparkEngineContext.getSparkContext(getEngineContext());
-      Dataset<Row> inputRecords = readRecordsForGroupAsRow(jsc, clusteringGroup, instantTime, tableSchemaWithMetaFields,
-          run.sparkReaderSchema, run.readerContextFactory(), run.readerProperties);
+      currentGroupBaseFileFormat.set(groupBaseFileFormat);
+      try {
+        JavaSparkContext jsc = HoodieSparkEngineContext.getSparkContext(getEngineContext());
+        Dataset<Row> inputRecords = readRecordsForGroupAsRow(jsc, clusteringGroup, instantTime, tableSchemaWithMetaFields,
+            run.sparkReaderSchema, run.readerContextFactory(), run.readerProperties);
 
-      List<HoodieFileGroupId> inputFileIds = clusteringGroup.getSlices().stream()
-          .map(info -> new HoodieFileGroupId(info.getPartitionPath(), info.getFileId()))
-          .collect(Collectors.toList());
-      return performClusteringWithRecordsAsRow(inputRecords, clusteringGroup.getNumOutputFileGroups(), instantTime, strategyParams,
-          tableSchemaWithMetaFields, inputFileIds, shouldPreserveHoodieMetadata, clusteringGroup.getExtraMetadata());
+        List<HoodieFileGroupId> inputFileIds = clusteringGroup.getSlices().stream()
+            .map(info -> new HoodieFileGroupId(info.getPartitionPath(), info.getFileId()))
+            .collect(Collectors.toList());
+        return performClusteringWithRecordsAsRow(inputRecords, clusteringGroup.getNumOutputFileGroups(), instantTime, strategyParams,
+            tableSchemaWithMetaFields, inputFileIds, shouldPreserveHoodieMetadata, clusteringGroup.getExtraMetadata());
+      } finally {
+        currentGroupBaseFileFormat.remove();
+      }
     }, clusteringExecutorService);
   }
 

@@ -59,7 +59,8 @@ public class FlinkFileGroupReaderBasedIncrementalMergeHandle<T, I, K, O>
   @Override
   protected String createNewFileName(String oldFileName) {
     int rollNumber = MergeHandleUtils.calcRollNumberForBaseFile(oldFileName, writeToken);
-    return newFileNameWithRollover(rollNumber);
+    return FSUtils.makeBaseFileName(instantTime, writeToken + "-" + rollNumber,
+        this.fileId, resolveBaseFileExtension(oldFileName));
   }
 
   /**

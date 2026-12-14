@@ -27,9 +27,11 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.ClusteringGroupInfo;
+import org.apache.hudi.common.model.ClusteringOperation;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.data.HoodieJavaRDD;
 import org.apache.hudi.io.BinaryCopyHandleFactory;
@@ -163,7 +165,7 @@ public class SparkBinaryCopyClusteringExecutionStrategy<T> extends SparkSortAndS
       return false;
     }
 
-    if (!getHoodieTable().getMetaClient().getTableConfig().getBaseFileFormat().equals(PARQUET)) {
+    if (!areAllParquetFiles(inputGroups)) {
       log.warn("SparkBinaryCopyClusteringExecutionStrategy only supports parquet base files. Will fall back to common clustering execution strategy.");
       return false;
     }
@@ -178,5 +180,16 @@ public class SparkBinaryCopyClusteringExecutionStrategy<T> extends SparkSortAndS
         })
         .collect();
     return ParquetBinaryCopyChecker.verifyFiles(fileStatus);
+  }
+
+  protected boolean areAllParquetFiles(List<ClusteringGroupInfo> inputGroups) {
+    if (!getHoodieTable().getBaseFileFormat().equals(PARQUET)) {
+      return false;
+    }
+    return inputGroups.stream()
+        .flatMap(group -> group.getOperations().stream())
+        .map(ClusteringOperation::getDataFilePath)
+        .allMatch(filePath -> !StringUtils.isNullOrEmpty(filePath)
+            && filePath.endsWith(PARQUET.getFileExtension()));
   }
 }

@@ -197,7 +197,11 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
     }
 
     return new StoragePath(path,
-        FSUtils.makeBaseFileName(instantTime, writeToken, fileId, hoodieTable.getBaseFileExtension()));
+        FSUtils.makeBaseFileName(instantTime, writeToken, fileId, getBaseFileExtension()));
+  }
+
+  protected String getBaseFileExtension() {
+    return CommonClientUtils.getBaseFileFormat(config, hoodieTable.getMetaClient().getTableConfig()).getFileExtension();
   }
 
   /**

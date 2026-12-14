@@ -23,6 +23,7 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -106,6 +107,7 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
 
       HoodieTableType tableType = table.getMetaClient().getTableType();
       String baseFileExtension = table.getBaseFileExtension();
+      boolean isMultipleBaseFileFormatsEnabled = metaClient.getTableConfig().isMultipleBaseFileFormatsEnabled();
       Option<HoodieCommitMetadata> commitMetadataOptional = getHoodieCommitMetadata(metaClient, instantToRollback);
       Boolean isCommitMetadataCompleted = checkCommitMetadataCompleted(instantToRollback, commitMetadataOptional);
       AtomicBoolean isCompaction = new AtomicBoolean(false);
@@ -123,7 +125,8 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
         Supplier<List<StoragePath>> filesToDelete = () -> {
           try {
             return fetchFilesFromInstant(instantToRollback, partitionPath, metaClient.getBasePath().toString(), baseFileExtension,
-                metaClient.getStorage(), commitMetadataOptional, isCommitMetadataCompleted, tableType, metaClient.getTableConfig().getTableVersion());
+                isMultipleBaseFileFormatsEnabled, metaClient.getStorage(), commitMetadataOptional, isCommitMetadataCompleted,
+                tableType, metaClient.getTableConfig().getTableVersion());
           } catch (IOException e) {
             throw new HoodieIOException("Fetching files to delete error", e);
           }
@@ -157,7 +160,8 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
                 // and not corresponding base commit log files created with this as baseCommit since updates would
                 // have been written to the log files.
                 hoodieRollbackRequests.addAll(getHoodieRollbackRequests(partitionPath,
-                    listBaseFilesToBeDeleted(instantToRollback.requestedTime(), baseFileExtension, partitionPath, metaClient.getStorage())));
+                    listBaseFilesToBeDeleted(instantToRollback.requestedTime(), baseFileExtension,
+                        isMultipleBaseFileFormatsEnabled, partitionPath, metaClient.getStorage())));
               } else {
                 // if this is part of a restore operation, we should rollback/delete entire file slice.
                 // For table version 6, the files can be directly fetched from the instant to rollback
@@ -294,11 +298,15 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
 
   private List<StoragePath> listBaseFilesToBeDeleted(String commit,
                                                      String basefileExtension,
+                                                     boolean isMultipleBaseFileFormatsEnabled,
                                                      String partitionPath,
                                                      HoodieStorage storage) throws IOException {
     log.info("Collecting files to be cleaned/rolledback up for path {} and commit {}", partitionPath, commit);
     StoragePathFilter filter = (path) -> {
-      if (path.toString().contains(basefileExtension)) {
+      boolean isBaseFile = isMultipleBaseFileFormatsEnabled
+          ? HoodieFileFormat.BASE_FILE_EXTENSIONS.stream().anyMatch(path.getName()::endsWith)
+          : path.toString().contains(basefileExtension);
+      if (isBaseFile) {
         String fileCommitTime = FSUtils.getCommitTime(path.getName());
         return commit.equals(fileCommitTime);
       }
@@ -309,16 +317,20 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
 
   private List<StoragePath> fetchFilesFromInstant(HoodieInstant instantToRollback,
                                                   String partitionPath, String basePath,
-                                                  String baseFileExtension, HoodieStorage storage,
+                                                  String baseFileExtension,
+                                                  boolean isMultipleBaseFileFormatsEnabled,
+                                                  HoodieStorage storage,
                                                   Option<HoodieCommitMetadata> commitMetadataOptional,
                                                   boolean isCommitMetadataCompleted,
                                                   HoodieTableType tableType,
                                                   HoodieTableVersion tableVersion) throws IOException {
     // for MOR tables with version < 8, listing is required to fetch the log files associated with base files added by this commit.
     if (isCommitMetadataCompleted && (tableType == HoodieTableType.COPY_ON_WRITE || tableVersion.greaterThanOrEquals(HoodieTableVersion.EIGHT))) {
-      return fetchFilesFromCommitMetadata(instantToRollback, partitionPath, basePath, commitMetadataOptional.get(), baseFileExtension);
+      return fetchFilesFromCommitMetadata(instantToRollback, partitionPath, basePath, commitMetadataOptional.get(),
+          baseFileExtension, isMultipleBaseFileFormatsEnabled);
     } else {
-      return fetchFilesFromListFiles(instantToRollback, partitionPath, basePath, baseFileExtension, storage);
+      return fetchFilesFromListFiles(instantToRollback, partitionPath, basePath, baseFileExtension,
+          isMultipleBaseFileFormatsEnabled, storage);
     }
   }
 
@@ -326,9 +338,10 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
                                                          String partitionPath,
                                                          String basePath,
                                                          HoodieCommitMetadata commitMetadata,
-                                                         String baseFileExtension) {
+                                                         String baseFileExtension,
+                                                         boolean isMultipleBaseFileFormatsEnabled) {
     StoragePathFilter pathFilter = getPathFilter(baseFileExtension,
-        instantToRollback.requestedTime());
+        isMultipleBaseFileFormatsEnabled, instantToRollback.requestedTime());
     return getFilesFromCommitMetadata(basePath, commitMetadata, partitionPath)
         .filter(pathFilter::accept).collect(Collectors.toList());
   }
@@ -339,6 +352,7 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
    * @param partitionPath
    * @param basePath
    * @param baseFileExtension
+   * @param isMultipleBaseFileFormatsEnabled
    * @param storage
    * @return
    * @throws IOException
@@ -347,8 +361,10 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
                                                     String partitionPath,
                                                     String basePath,
                                                     String baseFileExtension,
+                                                    boolean isMultipleBaseFileFormatsEnabled,
                                                     HoodieStorage storage) throws IOException {
-    StoragePathFilter pathFilter = getPathFilter(baseFileExtension, instantToRollback.requestedTime());
+    StoragePathFilter pathFilter = getPathFilter(baseFileExtension,
+        isMultipleBaseFileFormatsEnabled, instantToRollback.requestedTime());
     List<StoragePath> filePaths = listFilesToBeDeleted(basePath, partitionPath);
 
     return storage.listDirectEntries(filePaths, pathFilter).stream().map(StoragePathInfo::getPath).collect(Collectors.toList());
@@ -372,9 +388,14 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
   }
 
   @Nonnull
-  private static StoragePathFilter getPathFilter(String basefileExtension, String commit) {
+  private static StoragePathFilter getPathFilter(String basefileExtension,
+                                                 boolean isMultipleBaseFileFormatsEnabled,
+                                                 String commit) {
     return (path) -> {
-      if (path.toString().endsWith(basefileExtension)) {
+      boolean isBaseFile = isMultipleBaseFileFormatsEnabled
+          ? HoodieFileFormat.BASE_FILE_EXTENSIONS.stream().anyMatch(path.getName()::endsWith)
+          : path.toString().endsWith(basefileExtension);
+      if (isBaseFile) {
         String fileCommitTime = FSUtils.getCommitTime(path.getName());
         return commit.equals(fileCommitTime);
       } else if (FSUtils.isLogFile(path)) {
