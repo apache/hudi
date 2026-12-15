@@ -46,6 +46,7 @@ import org.apache.hudi.common.util.PartitionPathEncodeUtils;
 import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileReader;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
@@ -642,7 +643,7 @@ public class KeyGenUtils {
    */
   public static Option<ComplexKeyGenEncoding> resolveComplexKeyGenEncodingForWrite(HoodieTableMetaClient metaClient,
                                                                                     HoodieWriteConfig config) {
-    Option<ComplexKeyGenEncoding> deduced = deduceComplexKeyGenEncodingFromData(metaClient);
+    Option<ComplexKeyGenEncoding> deduced = deduceComplexKeyGenEncodingFromData(metaClient, true);
     if (deduced.isPresent() || config.enableComplexKeygenValidation()) {
       return deduced;
     }
@@ -665,6 +666,16 @@ public class KeyGenUtils {
    * inspected yields a record key, or when the timeline was moved by an unfinished upgrade
    */
   public static Option<ComplexKeyGenEncoding> deduceComplexKeyGenEncodingFromData(HoodieTableMetaClient metaClient) {
+    return deduceComplexKeyGenEncodingFromData(metaClient, false);
+  }
+
+  /**
+   * As {@link #deduceComplexKeyGenEncodingFromData(HoodieTableMetaClient)}; with {@code readRewrittenFiles}, when no
+   * ingesting commit yields a record key (e.g. its files were replaced by clustering or compaction and cleaned), the
+   * newest record in the files the skipped clustering and compaction commits wrote decides.
+   */
+  public static Option<ComplexKeyGenEncoding> deduceComplexKeyGenEncodingFromData(HoodieTableMetaClient metaClient,
+                                                                                  boolean readRewrittenFiles) {
     String expectedPrefix = metaClient.getTableConfig().getRecordKeyFields().get()[0] + DEFAULT_COLUMN_VALUE_SEPARATOR;
     HoodieTimeline completedTimeline = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
     if (completedTimeline.empty()) {
@@ -677,6 +688,8 @@ public class KeyGenUtils {
       return Option.of(ComplexKeyGenEncoding.FIELD_PREFIXED);
     }
     int scanned = 0;
+    String newestIngestingInstant = null;
+    List<HoodieCommitMetadata> rewritingCommits = new ArrayList<>();
     for (HoodieInstant instant : completedTimeline.getReverseOrderedInstants().collect(Collectors.toList())) {
       if (scanned >= MAX_INSTANTS_SCANNED_FOR_ENCODING) {
         break;
@@ -684,9 +697,16 @@ public class KeyGenUtils {
       HoodieCommitMetadata commitMetadata = getCommitMetadata(instant, completedTimeline);
       if (REWRITING_OPERATIONS.contains(commitMetadata.getOperationType())) {
         // clustering and compaction rewrite records other commits keyed, so they say nothing about the last writer
+        if (readRewrittenFiles && commitMetadata.getOperationType() != WriteOperationType.LOG_COMPACT
+            && rewritingCommits.size() < MAX_INSTANTS_SCANNED_FOR_ENCODING) {
+          rewritingCommits.add(commitMetadata);
+        }
         continue;
       }
       scanned++;
+      if (newestIngestingInstant == null) {
+        newestIngestingInstant = instant.requestedTime();
+      }
       for (HoodieWriteStat writeStat : inReadingOrder(commitMetadata.getWriteStats())) {
         if (StringUtils.isNullOrEmpty(writeStat.getPath())) {
           continue;
@@ -694,18 +714,58 @@ public class KeyGenUtils {
         StoragePath path = new StoragePath(metaClient.getBasePath(), writeStat.getPath());
         Option<String> recordKey = readLatestRecordKey(metaClient, path, instant.requestedTime());
         if (recordKey.isPresent()) {
-          ComplexKeyGenEncoding encoding =
-              ComplexKeyGenEncoding.fromUseNewEncoding(!recordKey.get().startsWith(expectedPrefix));
-          log.info("Deduced complex keygen record key encoding {} of table {} from {}",
-              encoding, metaClient.getBasePath(), path);
-          return Option.of(encoding);
+          return Option.of(encodingOf(metaClient, recordKey.get(), expectedPrefix, path));
         }
+      }
+    }
+    if (!rewritingCommits.isEmpty()) {
+      Option<ComplexKeyGenEncoding> encoding =
+          deduceFromRewrittenFiles(metaClient, rewritingCommits, newestIngestingInstant, expectedPrefix);
+      if (encoding.isPresent()) {
+        return encoding;
       }
     }
     log.warn("The most recent {} ingesting commit(s) of table {} yielded no data file with a readable record key, so the "
             + "complex keygen record key encoding cannot be deduced from the data.",
         scanned, metaClient.getBasePath());
     return Option.empty();
+  }
+
+  /**
+   * Deduces the encoding from the base files clustering and compaction commits wrote. Such a file holds records many
+   * commits wrote, keeping their {@code _hoodie_commit_time}, so the record with the greatest commit time across all
+   * the files decides; a record of the newest ingesting commit cannot be outdone, so the scan stops there.
+   */
+  private static Option<ComplexKeyGenEncoding> deduceFromRewrittenFiles(HoodieTableMetaClient metaClient,
+                                                                        List<HoodieCommitMetadata> rewritingCommits,
+                                                                        String newestIngestingInstant, String expectedPrefix) {
+    Pair<String, String> newest = null;
+    StoragePath newestPath = null;
+    for (HoodieCommitMetadata commitMetadata : rewritingCommits) {
+      for (HoodieWriteStat writeStat : commitMetadata.getWriteStats()) {
+        if (StringUtils.isNullOrEmpty(writeStat.getPath()) || FSUtils.isLogFile(new StoragePath(writeStat.getPath()))) {
+          continue;
+        }
+        StoragePath path = new StoragePath(metaClient.getBasePath(), writeStat.getPath());
+        Option<Pair<String, String>> record = readLatestBaseFileRecord(metaClient, path, newestIngestingInstant);
+        if (record.isPresent() && (newest == null
+            || compareTimestamps(record.get().getLeft(), GREATER_THAN, newest.getLeft()))) {
+          newest = record.get();
+          newestPath = path;
+          if (newest.getLeft().equals(newestIngestingInstant)) {
+            return Option.of(encodingOf(metaClient, newest.getRight(), expectedPrefix, newestPath));
+          }
+        }
+      }
+    }
+    return newest == null ? Option.empty() : Option.of(encodingOf(metaClient, newest.getRight(), expectedPrefix, newestPath));
+  }
+
+  private static ComplexKeyGenEncoding encodingOf(HoodieTableMetaClient metaClient, String recordKey, String expectedPrefix,
+                                                  StoragePath path) {
+    ComplexKeyGenEncoding encoding = ComplexKeyGenEncoding.fromUseNewEncoding(!recordKey.startsWith(expectedPrefix));
+    log.info("Deduced complex keygen record key encoding {} of table {} from {}", encoding, metaClient.getBasePath(), path);
+    return encoding;
   }
 
   /**
@@ -769,13 +829,28 @@ public class KeyGenUtils {
    * must not fail the deduction, which reports an undetermined encoding instead.
    */
   private static Option<String> readLatestRecordKey(HoodieTableMetaClient metaClient, StoragePath path, String instantTime) {
+    if (FSUtils.isLogFile(path)) {
+      try {
+        return metaClient.getStorage().exists(path) ? readRecordKeyFromLogFile(metaClient, path, instantTime) : Option.empty();
+      } catch (Exception e) {
+        log.warn("Could not read a record key from {} to deduce the complex keygen record key encoding", path, e);
+        return Option.empty();
+      }
+    }
+    return readLatestBaseFileRecord(metaClient, path, instantTime).map(Pair::getRight);
+  }
+
+  /**
+   * Reads the {@code _hoodie_commit_time} and {@code _hoodie_record_key} of the record with the greatest commit time in
+   * a base file, stopping early at a record of {@code instantTime}. Empty when the file is missing, holds no record, or
+   * cannot be read.
+   */
+  private static Option<Pair<String, String>> readLatestBaseFileRecord(HoodieTableMetaClient metaClient, StoragePath path,
+                                                                       String instantTime) {
     HoodieStorage storage = metaClient.getStorage();
     try {
       if (!storage.exists(path)) {
         return Option.empty();
-      }
-      if (FSUtils.isLogFile(path)) {
-        return readRecordKeyFromLogFile(metaClient, path, instantTime);
       }
       try (HoodieFileReader<IndexedRecord> reader = HoodieIOFactory.getIOFactory(storage)
           .getReaderFactory(HoodieRecordType.AVRO).getFileReader(new HoodieConfig(), path)) {
@@ -797,12 +872,12 @@ public class KeyGenUtils {
               latestRecordKey = recordKey.toString();
             }
             if (latestCommitTime.equals(instantTime)) {
-              // nothing in this commit's file is newer than a record the commit itself wrote
+              // nothing in this file is newer than a record of the given commit
               break;
             }
           }
         }
-        return Option.ofNullable(latestRecordKey);
+        return latestRecordKey == null ? Option.empty() : Option.of(Pair.of(latestCommitTime, latestRecordKey));
       }
     } catch (Exception e) {
       log.warn("Could not read a record key from {} to deduce the complex keygen record key encoding", path, e);

@@ -19,6 +19,7 @@
 package org.apache.hudi.functional
 
 import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
 import org.apache.hudi.common.table.timeline.HoodieTimeline
 import org.apache.hudi.common.testutils.HoodieTestUtils
@@ -417,6 +418,51 @@ class TestComplexKeyGenExistingTableUpgrade extends HoodieSparkClientTestBase {
     removeEncodingProperty()
     assertEquals(org.apache.hudi.common.util.Option.of(ComplexKeyGenEncoding.VALUE_ONLY),
       KeyGenUtils.deduceComplexKeyGenEncodingFromData(loadMetaClient()))
+  }
+
+  /**
+   * When clustering replaced the files of every ingesting commit and they were cleaned, a write takes the encoding from
+   * the newest record in the clustered files. The older encoding sits in the smaller file, so the first readable file
+   * would mislead. Readers do not read rewritten files and leave the encoding undetermined.
+   */
+  @Test
+  def testWriteTakesTheEncodingFromTheNewestClusteredRecordWhenIngestedFilesAreCleaned(): Unit = {
+    basePath = tempDir.resolve("clustered_cleaned_cow").toString
+    val opts = fixtureWriteOpts("clustered_cleaned_cow") + (DataSourceWriteOptions.TABLE_TYPE.key -> DataSourceWriteOptions.COW_TABLE_TYPE_OPT_VAL)
+    val rowsIn = (ids: Seq[String], ts: Long, partition: String) => sparkSession.createDataFrame(ids.map(id => (id, s"${id}_$ts", ts, partition, "a")))
+      .toDF("id", "name", "ts", "partition", "category")
+    rowsIn(Seq("id1", "id2"), 1000L, "2023-01-01").write.format("org.apache.hudi").options(opts)
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL).mode(SaveMode.Overwrite).save(basePath)
+    assertEquals(Some(ComplexKeyGenEncoding.FIELD_PREFIXED.name), persistedEncoding())
+    // a writer keying bare values inserts into another partition, and inline clustering then rewrites both
+    val props = new java.util.Properties()
+    props.setProperty(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key, ComplexKeyGenEncoding.VALUE_ONLY.name)
+    HoodieTableConfig.update(storage, loadMetaClient().getMetaPath, props)
+    rowsIn((3 to 10).map(i => s"id$i"), 2000L, "2023-01-02").write.format("org.apache.hudi").options(opts)
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL)
+      .option(HoodieClusteringConfig.INLINE_CLUSTERING.key, "true")
+      .option(HoodieClusteringConfig.INLINE_CLUSTERING_MAX_COMMITS.key, "1")
+      .mode(SaveMode.Append).save(basePath)
+    assertEquals((10L, 10L, 8L, 2L), keyStatsRaw())
+
+    // the cleaner removes the files the clustering replaced, which are all the ingesting commits wrote
+    val timeline = loadMetaClient().getActiveTimeline.getCommitsTimeline.filterCompletedInstants
+    val clustering = timeline.lastInstant.get
+    assertEquals(HoodieTimeline.REPLACE_COMMIT_ACTION, clustering.getAction, "The newest commit must be the clustering")
+    val replacedFileIds = timeline.readReplaceCommitMetadata(clustering).getPartitionToReplaceFileIds.asScala.values.flatMap(_.asScala).toSet
+    val dataFiles = storage.listFiles(new StoragePath(basePath)).asScala.map(_.getPath)
+      .filter(p => p.getName.endsWith(".parquet") && !p.toString.contains("/.hoodie/"))
+    val replacedFiles = dataFiles.filter(p => replacedFileIds.contains(FSUtils.getFileId(p.getName)))
+    assertEquals(2, replacedFiles.size, "The clustering must have replaced the file of each ingesting commit")
+    assertFalse(replacedFiles.exists(_.getName.endsWith(s"_${clustering.requestedTime}.parquet")))
+    replacedFiles.foreach(p => assertTrue(storage.deleteFile(p)))
+
+    removeEncodingProperty()
+    val metaClient = loadMetaClient()
+    val writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath).withProps(opts.asJava).build()
+    assertEquals(org.apache.hudi.common.util.Option.of(ComplexKeyGenEncoding.VALUE_ONLY),
+      KeyGenUtils.resolveComplexKeyGenEncodingForWrite(metaClient, writeConfig))
+    assertFalse(KeyGenUtils.resolveComplexKeyGenEncoding(metaClient).isPresent)
   }
 
   // Reads the table and returns (total, distinctKeys, bareKeys, prefixedKeys).
