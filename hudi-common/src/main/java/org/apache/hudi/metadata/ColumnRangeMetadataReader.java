@@ -130,6 +130,10 @@ public class ColumnRangeMetadataReader extends ColumnStatsKeyReader<HoodieColumn
    */
   private static final class EntryDecoder {
 
+    // What readBound returns for no minimum or maximum, and for one in a wrapper no entry read as stored has
+    private static final int NO_BOUND = -1;
+    private static final int NOT_AS_STORED = Integer.MIN_VALUE;
+
     private final ResolvingDecoder resolver;
     private BinaryDecoder bytesDecoder;
     // A wrapper of each branch, reused for the minimum and for the maximum
@@ -165,12 +169,7 @@ public class ColumnRangeMetadataReader extends ColumnStatsKeyReader<HoodieColumn
     /** The range of the entry stored in the bytes, or null if the payload of the index reads it back into another shape. */
     HoodieColumnRangeMetadata<Comparable> decode(byte[] bytes, int offset, int length) throws IOException {
       bytesDecoder = DecoderFactory.get().binaryDecoder(bytes, offset, length, bytesDecoder);
-      resolver.configure(bytesDecoder);
-      // The column stats entry is the only field read of the metadata record
-      resolver.readFieldOrder();
-      if (ColumnStatsEntryLayout.ENTRY_OR_NULL_SCHEMA.getTypes().get(resolver.readIndex()).getType() == Schema.Type.NULL) {
-        throw new HoodieMetadataException("The metadata record is not a column stats entry");
-      }
+      MetadataEntryDecoding.enterRequiredEntry(resolver, bytesDecoder, ColumnStatsEntryLayout.ENTRY_OR_NULL_SCHEMA, "column stats");
       valueTypeSet = false;
       additionalInfo = null;
       for (Schema.Field field : resolver.readFieldOrder()) {
@@ -181,12 +180,12 @@ public class ColumnRangeMetadataReader extends ColumnStatsKeyReader<HoodieColumn
           columnName = readNullableString(field);
         } else if (position == ColumnStatsEntryLayout.MIN_VALUE) {
           minWrapper = readBound(minWrappers);
-          if (minWrapper == Integer.MIN_VALUE) {
+          if (minWrapper == NOT_AS_STORED) {
             return null;
           }
         } else if (position == ColumnStatsEntryLayout.MAX_VALUE) {
           maxWrapper = readBound(maxWrappers);
-          if (maxWrapper == Integer.MIN_VALUE) {
+          if (maxWrapper == NOT_AS_STORED) {
             return null;
           }
         } else if (position == ColumnStatsEntryLayout.VALUE_COUNT) {
@@ -231,17 +230,18 @@ public class ColumnRangeMetadataReader extends ColumnStatsKeyReader<HoodieColumn
     }
 
     /**
-     * Reads a minimum or a maximum into the reused wrapper of its branch, and returns its wrapper, -1
-     * for none, or {@link Integer#MIN_VALUE} for a wrapper no entry the payload reads back as stored has.
+     * Reads a minimum or a maximum into the reused wrapper of its branch, and returns its wrapper,
+     * {@link #NO_BOUND} for none, or {@link #NOT_AS_STORED} for a wrapper no entry the payload reads
+     * back as stored has.
      */
     private int readBound(IndexedRecord[] wrappers) throws IOException {
       int wrapper = ColumnStatsEntryLayout.wrapperOfBranch(resolver.readIndex());
       if (wrapper < 0) {
         resolver.readNull();
-        return -1;
+        return NO_BOUND;
       }
       if (!ColumnStatsEntryLayout.mayReadAsStored(wrapper)) {
-        return Integer.MIN_VALUE;
+        return NOT_AS_STORED;
       }
       Schema wrapperSchema = ColumnStatsEntryLayout.wrapperSchema(wrapper);
       if (wrappers[wrapper] == null) {

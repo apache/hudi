@@ -41,6 +41,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -232,7 +233,7 @@ public enum ValueType {
         } else {
           bytes = (byte[]) storedValue;
         }
-        return bytes.length > 0 && java.util.Arrays.equals(new BigInteger(bytes).toByteArray(), bytes);
+        return bytes.length > 0 && Arrays.equals(new BigInteger(bytes).toByteArray(), bytes);
       case UUID:
         String value = storedValue.toString();
         try {

@@ -20,6 +20,7 @@
 package org.apache.hudi.metadata;
 
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
+import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.avro.HoodieAvroWrapperUtils;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
@@ -66,8 +67,7 @@ public final class ColumnStatsEntryLayout {
   /** The union of null and the column stats entry, the one field of {@link #READER_SCHEMA}. */
   public static final Schema ENTRY_OR_NULL_SCHEMA = READER_SCHEMA.getField(SCHEMA_FIELD_ID_COLUMN_STATS).schema();
   /** The column stats entry. */
-  public static final Schema ENTRY_SCHEMA = ENTRY_OR_NULL_SCHEMA.getTypes().stream()
-      .filter(type -> type.getType() != Schema.Type.NULL).findFirst().get();
+  public static final Schema ENTRY_SCHEMA = HoodieAvroUtils.unwrapNullable(ENTRY_OR_NULL_SCHEMA);
 
   public static final int FILE_NAME = position(COLUMN_STATS_FIELD_FILE_NAME);
   public static final int COLUMN_NAME = position(COLUMN_STATS_FIELD_COLUMN_NAME);
@@ -82,7 +82,7 @@ public final class ColumnStatsEntryLayout {
   public static final int VALUE_TYPE = position(COLUMN_STATS_FIELD_VALUE_TYPE);
 
   /** The value type of an entry, of the non-null branch of its field. */
-  public static final Schema VALUE_TYPE_SCHEMA = nonNull(ENTRY_SCHEMA.getFields().get(VALUE_TYPE).schema());
+  public static final Schema VALUE_TYPE_SCHEMA = HoodieAvroUtils.unwrapNullable(ENTRY_SCHEMA.getFields().get(VALUE_TYPE).schema());
   public static final int VALUE_TYPE_ORDINAL = VALUE_TYPE_SCHEMA.getField(COLUMN_STATS_FIELD_VALUE_TYPE_ORDINAL).pos();
   public static final int VALUE_TYPE_ADDITIONAL_INFO = VALUE_TYPE_SCHEMA.getField(COLUMN_STATS_FIELD_VALUE_TYPE_ADDITIONAL_INFO).pos();
 
@@ -96,6 +96,10 @@ public final class ColumnStatsEntryLayout {
   // The wrapper of each value type, by its ordinal, or -1 for a type of no wrapper
   private static final int[] WRAPPER_OF_VALUE_TYPE = Arrays.stream(ValueType.values())
       .mapToInt(valueType -> wrapperNamed(valueType.getPrimitiveWrapperClass().getSimpleName())).toArray();
+  // Whether the payload keeps each wrapper for an entry without a value type
+  private static final boolean[] KEPT_BY_REWRAP = keptByRewrapByWrapper();
+  // Whether a minimum or a maximum in each wrapper can be part of an entry the payload gives back as it is stored
+  private static final boolean[] MAY_READ_AS_STORED = mayReadAsStoredByWrapper();
 
   private ColumnStatsEntryLayout() {
   }
@@ -118,7 +122,7 @@ public final class ColumnStatsEntryLayout {
    * The wrapper of a branch of the union of a minimum or a maximum in {@link #ENTRY_SCHEMA}, or -1
    * for null.
    */
-  public static int wrapperOfBranch(int branch) {
+  static int wrapperOfBranch(int branch) {
     return WRAPPER_OF_BRANCH[branch];
   }
 
@@ -127,16 +131,8 @@ public final class ColumnStatsEntryLayout {
    * gives back as it is stored: a wrapper the payload keeps for an entry without a value type, or the
    * wrapper of a value type.
    */
-  public static boolean mayReadAsStored(int wrapper) {
-    if (HoodieAvroWrapperUtils.isKeptByRewrap(wrapperName(wrapper))) {
-      return true;
-    }
-    for (int wrapperOfValueType : WRAPPER_OF_VALUE_TYPE) {
-      if (wrapperOfValueType == wrapper) {
-        return true;
-      }
-    }
-    return false;
+  static boolean mayReadAsStored(int wrapper) {
+    return MAY_READ_AS_STORED[wrapper];
   }
 
   /**
@@ -145,10 +141,14 @@ public final class ColumnStatsEntryLayout {
    * minimum and its maximum, or its value type is one the payload writes back as stored and the
    * minimum and the maximum are stored in the wrapper of the type, in the form the type writes them.
    *
-   * @param hasNames     whether the entry has a file name and a column name.
-   * @param valueTypeSet whether the entry has a value type, of the given ordinal and additional info.
-   * @param minWrapper   the wrapper of the minimum, -1 for none.
-   * @param minValue     the value of the wrapper of the minimum, given as {@link ValueType#readsBackAsStored} takes it.
+   * @param hasNames       whether the entry has a file name and a column name.
+   * @param valueTypeSet   whether the entry has a value type, of the given ordinal and additional info.
+   * @param typeOrdinal    the ordinal of the value type, read only with one.
+   * @param additionalInfo the additional info of the value type, read only with one.
+   * @param minWrapper     the wrapper of the minimum, -1 for none.
+   * @param minValue       the value of the wrapper of the minimum, given as {@link ValueType#readsBackAsStored} takes it.
+   * @param maxWrapper     the wrapper of the maximum, -1 for none.
+   * @param maxValue       the value of the wrapper of the maximum, given as the minimum is.
    */
   public static boolean readsAsStored(boolean hasNames, boolean valueTypeSet, int typeOrdinal, String additionalInfo,
                                       int minWrapper, Object minValue, int maxWrapper, Object maxValue) {
@@ -166,7 +166,7 @@ public final class ColumnStatsEntryLayout {
   }
 
   private static boolean keptWithoutValueType(int wrapper) {
-    return wrapper < 0 || HoodieAvroWrapperUtils.isKeptByRewrap(wrapperName(wrapper));
+    return wrapper < 0 || KEPT_BY_REWRAP[wrapper];
   }
 
   private static boolean readsBoundAsStored(ValueType valueType, int wrapper, Object value) {
@@ -177,8 +177,22 @@ public final class ColumnStatsEntryLayout {
     return ENTRY_SCHEMA.getField(field).pos();
   }
 
-  private static Schema nonNull(Schema union) {
-    return union.getTypes().stream().filter(type -> type.getType() != Schema.Type.NULL).findFirst().get();
+  private static boolean[] keptByRewrapByWrapper() {
+    boolean[] kept = new boolean[WRAPPERS.size()];
+    for (int wrapper = 0; wrapper < kept.length; wrapper++) {
+      kept[wrapper] = HoodieAvroWrapperUtils.isKeptByRewrap(wrapperName(wrapper));
+    }
+    return kept;
+  }
+
+  private static boolean[] mayReadAsStoredByWrapper() {
+    boolean[] may = KEPT_BY_REWRAP.clone();
+    for (int wrapper : WRAPPER_OF_VALUE_TYPE) {
+      if (wrapper >= 0) {
+        may[wrapper] = true;
+      }
+    }
+    return may;
   }
 
   private static int wrapperNamed(String name) {

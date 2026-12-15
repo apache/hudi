@@ -130,7 +130,7 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
   public static HoodieColumnRangeMetadata<Comparable> fromStoredStats(String fileName, String columnName, Object minValueWrapper, Object maxValueWrapper,
                                                                       Long nullCount, Long valueCount, Long totalSize, Long totalUncompressedSize,
                                                                       ValueMetadata valueMetadata) {
-    boolean hasStats = nullCount != null && !(minValueWrapper == null && maxValueWrapper == null && hasUnknownValues(nullCount, valueCount));
+    boolean hasStats = nullCount != null && !hasUnknownValues(minValueWrapper, maxValueWrapper, nullCount, valueCount);
     return HoodieColumnRangeMetadata.<Comparable>create(
         fileName,
         columnName,
@@ -150,8 +150,14 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
    * null null count, whatever the null count says.
    */
   public static boolean hasUnknownValues(HoodieMetadataColumnStats columnStats) {
-    return columnStats.getMinValue() == null && columnStats.getMaxValue() == null
-        && hasUnknownValues(columnStats.getNullCount(), columnStats.getValueCount());
+    return hasUnknownValues(columnStats.getMinValue(), columnStats.getMaxValue(), columnStats.getNullCount(), columnStats.getValueCount());
+  }
+
+  /**
+   * Same as {@link #hasUnknownValues(HoodieMetadataColumnStats)} for the fields of a record.
+   */
+  public static boolean hasUnknownValues(@Nullable Object minValue, @Nullable Object maxValue, @Nullable Long nullCount, @Nullable Long valueCount) {
+    return minValue == null && maxValue == null && hasUnknownValues(nullCount, valueCount);
   }
 
   /**

@@ -117,12 +117,7 @@ public final class RecordIndexValueDecoder {
    */
   public void decode(byte[] bytes, int offset, int length, Sink sink) throws IOException {
     bytesDecoder = DecoderFactory.get().binaryDecoder(bytes, offset, length, bytesDecoder);
-    resolver.configure(bytesDecoder);
-    // The record index entry is the only field read of the metadata record
-    resolver.readFieldOrder();
-    if (!hasValue(ENTRY_OR_NULL_SCHEMA)) {
-      throw new HoodieMetadataException("The metadata record is not a record index entry");
-    }
+    MetadataEntryDecoding.enterRequiredEntry(resolver, bytesDecoder, ENTRY_OR_NULL_SCHEMA, "record index");
     Utf8 partitionName = null;
     long fileIdHighBits = 0;
     long fileIdLowBits = 0;

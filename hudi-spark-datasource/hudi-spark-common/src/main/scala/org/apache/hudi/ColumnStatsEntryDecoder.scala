@@ -21,7 +21,7 @@ package org.apache.hudi
 
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.exception.HoodieMetadataException
-import org.apache.hudi.metadata.ColumnStatsEntryLayout
+import org.apache.hudi.metadata.{ColumnStatsEntryLayout, MetadataEntryDecoding}
 
 import org.apache.avro.{LogicalTypes, Schema}
 import org.apache.avro.Schema.Type._
@@ -62,12 +62,7 @@ private[hudi] class ColumnStatsEntryDecoder(writerSchema: HoodieSchema) {
    */
   def decode(bytes: Array[Byte], offset: Int, length: Int): InternalRow = {
     bytesDecoder = DecoderFactory.get().binaryDecoder(bytes, offset, length, bytesDecoder)
-    resolver.configure(bytesDecoder)
-    // The column stats entry is the only field read of the metadata record
-    resolver.readFieldOrder()
-    if (ColumnStatsEntryLayout.ENTRY_OR_NULL_SCHEMA.getTypes.get(resolver.readIndex()).getType == NULL) {
-      throw new HoodieMetadataException("The metadata record is not a column stats entry")
-    }
+    MetadataEntryDecoding.enterRequiredEntry(resolver, bytesDecoder, ColumnStatsEntryLayout.ENTRY_OR_NULL_SCHEMA, "column stats")
     val row = EntryReader.read(resolver).asInstanceOf[InternalRow]
     resolver.drain()
     if (readsAsStored(row)) row else null
@@ -81,6 +76,8 @@ private[hudi] object ColumnStatsEntryDecoder {
    * fields are at the positions of the layout, and whose struct of a minimum or a maximum has a field per wrapper.
    */
   val RowType: StructType = ColumnStatsIndexSupport.columnStatsRecordStructType
+  require(RowType.fieldNames.toSeq == ColumnStatsEntryLayout.ENTRY_SCHEMA.getFields.asScala.map(_.name),
+    s"The fields of $RowType are not those of the column stats entry in their order")
 
   private val WrapperCount = ColumnStatsEntryLayout.wrapperCount()
   // The type of the value of each wrapper in the struct of a minimum or a maximum

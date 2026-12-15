@@ -98,11 +98,7 @@ final class BloomFilterValueDecoder {
    */
   public boolean decode(byte[] bytes, int offset, int length, Sink sink) throws IOException {
     bytesDecoder = DecoderFactory.get().binaryDecoder(bytes, offset, length, bytesDecoder);
-    resolver.configure(bytesDecoder);
-    // The bloom filter entry is the only field read of the metadata record
-    resolver.readFieldOrder();
-    if (ENTRY_OR_NULL_SCHEMA.getTypes().get(resolver.readIndex()).getType() == Schema.Type.NULL) {
-      resolver.readNull();
+    if (!MetadataEntryDecoding.enterEntry(resolver, bytesDecoder, ENTRY_OR_NULL_SCHEMA)) {
       resolver.drain();
       return false;
     }
