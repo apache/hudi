@@ -706,14 +706,20 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
     if (sortedKeys.isEmpty()) {
       return new EmptyIterator<>();
     }
+    boolean phaseTimingEnabled = metadataConfig.isIndexLookupPhaseTimingEnabled();
+    long predicateStartNanos = phaseTimingEnabled ? System.nanoTime() : 0L;
     try {
       Predicate predicate = buildPredicate(partitionName, sortedKeys, isFullKey);
+      long openStartNanos = phaseTimingEnabled ? System.nanoTime() : 0L;
       ClosableIterator<IndexedRecord> rawIterator = readSliceWithFilter(predicate, fileSlice);
+      long openEndNanos = phaseTimingEnabled ? System.nanoTime() : 0L;
 
-      return new CloseableMappingIterator<>(rawIterator, record -> {
+      ClosableIterator<T> lookupIterator = new CloseableMappingIterator<>(rawIterator, record -> {
         GenericRecord metadataRecord = (GenericRecord) record;
         return transformer.apply(metadataRecord);
       });
+      return IndexLookupPhaseTimingIterator.wrapIfEnabled(phaseTimingEnabled, lookupIterator, metadataBasePath,
+          partitionName, fileSlice, sortedKeys.size(), openStartNanos - predicateStartNanos, openEndNanos - openStartNanos);
     } catch (IOException e) {
       throw new HoodieIOException("Error merging records from metadata table for " + sortedKeys.size() + " keys", e);
     }

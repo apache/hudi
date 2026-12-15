@@ -737,6 +737,24 @@ public final class HoodieMetadataConfig extends HoodieConfig {
           + "file counts. Emitting these requires building a HoodieTableFileSystemView for the metadata table on "
           + "the driver, which adds memory pressure at scale; leave disabled unless you need the breakdown.");
 
+  /**
+   * Gates the per-lookup phase timing log line emitted by metadata table index lookups. Off by default
+   * because it is diagnostic output; when off, lookups take no timestamps and allocate no wrapper.
+   */
+  public static final ConfigProperty<Boolean> ENABLE_INDEX_LOOKUP_PHASE_TIMING = ConfigProperty
+      .key(METADATA_PREFIX + ".index.lookup.phase.timing.enable")
+      .defaultValue(false)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("When enabled, every metadata table index lookup against a single file slice logs one INFO "
+          + "line, on close of the lookup iterator, breaking the lookup into phases: predicate build, reader open, "
+          + "and record iteration, together with the keys requested, records returned, whether the iterator was "
+          + "fully drained, and the base/log file sizes of the slice. Intended for diagnosing why per-task index "
+          + "lookup latency changes with cluster size: a shift concentrated in the open phase points at storage-side "
+          + "contention or throttling, whereas a shift in the iterate phase points at executor CPU or memory "
+          + "pressure. One line per file slice lookup, so it is cheap enough for a benchmark run, but it is off by "
+          + "default since it is diagnostic output.");
+
   public long getMaxLogFileSize() {
     return getLong(MAX_LOG_FILE_SIZE_BYTES_PROP);
   }
@@ -1109,6 +1127,10 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
   public boolean isDetailedMetricsEnabled() {
     return getBoolean(ENABLE_DETAILED_METRICS);
+  }
+
+  public boolean isIndexLookupPhaseTimingEnabled() {
+    return getBoolean(ENABLE_INDEX_LOOKUP_PHASE_TIMING);
   }
 
   public static class Builder {
