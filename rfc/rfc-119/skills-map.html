@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements.  See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License.  You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lakehouse skills map</title>
+<meta name="claude:search" content="An interactive map of the proposed Hudi lakehouse skills hierarchy from RFC-119. It shows twelve commands, eighty-eight sub-skills and ninety-one tools in three columns. Click any item to see what it depends on and what depends on it, with connecting lines. A dependency graph explorer for agent skills.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  /* layout: sticky control bar, then three tier columns with an SVG link layer between them */
+  --bg:#f4f6f7; --panel:#ffffff; --ink:#16232b; --muted:#5d6f79; --line:#d5dde1;
+  --accent:#0b6e75; --accent-soft:#d9eef0; --reuse:#8a5a00; --dim:.22;
+  --c-metadata:#2f5d8a; --c-data:#7a4d9c; --c-maction:#0b6e75; --c-daction:#a8442f; --c-runtime:#5c6b1f; --c-list:#6b6b6b;
+  --font-body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --bg:#10181c; --panel:#18232a; --ink:#e3ecef; --muted:#93a5ae; --line:#2c3a42;
+    --accent:#5cc4cb; --accent-soft:#143a3e; --reuse:#e0b45a;
+    --c-metadata:#8fb8e0; --c-data:#c7a3e3; --c-maction:#5cc4cb; --c-daction:#f0957f; --c-runtime:#c2d273; --c-list:#b0b0b0;
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#10181c; --panel:#18232a; --ink:#e3ecef; --muted:#93a5ae; --line:#2c3a42;
+  --accent:#5cc4cb; --accent-soft:#143a3e; --reuse:#e0b45a;
+  --c-metadata:#8fb8e0; --c-data:#c7a3e3; --c-maction:#5cc4cb; --c-daction:#f0957f; --c-runtime:#c2d273; --c-list:#b0b0b0;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--font-body);font-size:14px;line-height:1.45}
+header{padding:20px 20px 8px;max-width:1280px;margin:0 auto}
+h1{font-size:22px;font-weight:600;margin:0 0 4px;text-wrap:balance}
+.lede{color:var(--muted);margin:0;max-width:65ch}
+.bar{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+.bar-in{max-width:1280px;margin:0 auto;padding:10px 20px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+.bar input[type=search]{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);min-width:200px;flex:1 1 200px;max-width:320px}
+.bar label{display:flex;gap:6px;align-items:center;color:var(--muted)}
+button{font:inherit;padding:6px 12px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sel{max-width:1280px;margin:0 auto;padding:10px 20px 0}
+.sel-card{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px;padding:10px 14px}
+.sel-card .nm{font-family:var(--font-mono);font-weight:500;font-size:15px}
+.sel-card .ds{margin:2px 0 4px}
+.sel-card .ct{color:var(--muted);font-variant-numeric:tabular-nums}
+.wrap{position:relative;max-width:1280px;margin:0 auto;padding:14px 20px 40px}
+.cols{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.1fr) minmax(0,1.1fr);gap:0 72px;align-items:start}
+.col h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600;margin:0 0 8px;font-variant-numeric:tabular-nums}
+.grp{font-size:11px;color:var(--muted);margin:10px 0 3px;font-weight:500}
+.grp:first-of-type{margin-top:0}
+.node{display:flex;align-items:center;gap:6px;width:100%;text-align:left;padding:3px 8px;margin:0 0 3px;border-radius:5px;border:1px solid var(--line);background:var(--panel);font-family:var(--font-mono);font-size:12px;line-height:1.35;overflow-wrap:anywhere;transition:opacity .12s}
+.node .t{flex:1 1 auto;min-width:0}
+.node.dim{opacity:var(--dim)}
+.node.on{border-color:var(--accent);background:var(--accent-soft)}
+.node.reused{border-style:dashed;border-color:var(--reuse)}
+.node.picked{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-soft);font-weight:500}
+.node[hidden]{display:none}
+.chip{flex:0 0 auto;font-family:var(--font-body);font-size:10px;padding:0 5px;border-radius:8px;border:1px solid currentColor;white-space:nowrap}
+.k-metadata{color:var(--c-metadata)} .k-data{color:var(--c-data)} .k-metadata-action{color:var(--c-maction)}
+.k-data-action{color:var(--c-daction)} .k-runtime{color:var(--c-runtime)} .k-list{color:var(--c-list)}
+svg.links{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+svg.links path{fill:none;stroke:var(--accent);stroke-width:1.2;opacity:.55}
+svg.links path.reused{stroke:var(--reuse);stroke-dasharray:4 3}
+.legend{max-width:1280px;margin:0 auto;padding:0 20px 28px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:12px}
+.legend .sw{display:inline-block;width:22px;height:0;border-top:2px solid var(--accent);vertical-align:middle;margin-right:4px}
+.legend .sw.r{border-top:2px dashed var(--reuse)}
+@media (max-width:760px){
+  .cols{grid-template-columns:minmax(0,1fr);gap:18px}
+  svg.links{display:none}
+}
+@media (prefers-reduced-motion:reduce){.node{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Lakehouse skills map</h1>
+  <p class="lede">The three tiers proposed in RFC-119. A command uses sub-skills, and a sub-skill calls tools. Select any item to see everything it is connected to.</p>
+</header>
+<div class="bar"><div class="bar-in">
+  <input type="search" id="q" placeholder="Filter by name, for example timeline" aria-label="Filter by name">
+  <label><input type="checkbox" id="only" checked> Show only connected items</label>
+  <button type="button" id="clear">Clear selection</button>
+</div></div>
+<div class="sel"><div class="sel-card" id="selcard" aria-live="polite"></div></div>
+<div class="wrap" id="wrap">
+  <svg class="links" id="links" aria-hidden="true"></svg>
+  <div class="cols">
+    <section class="col" id="col-c"><h2 id="h-c"></h2></section>
+    <section class="col" id="col-s"><h2 id="h-s"></h2></section>
+    <section class="col" id="col-t"><h2 id="h-t"></h2></section>
+  </div>
+</div>
+<div class="legend">
+  <span><span class="sw"></span>own sub-skill, or tool call</span>
+  <span><span class="sw r"></span>sub-skill reused from another command</span>
+  <span class="chip k-metadata">metadata</span><span>Python over hudi-rs</span>
+  <span class="chip k-data">data</span><span>Spark if a cluster is available, else Python</span>
+  <span class="chip k-metadata-action">metadata action</span>
+  <span class="chip k-data-action">data action</span><span>Spark</span>
+  <span class="chip k-runtime">runtime</span><span>shell, next to the JVM</span>
+  <span class="chip k-list">list</span><span>maintained list or schema</span>
+</div>
+<script>
+const G = {"commands":[{"id":"describe","desc":"Whole-table report on what the table is: keys, table type, index setup, schema, layout totals, catalog registration","own":["table-config","writer-config","index-inventory","schema-summary","table-layout","catalog-info"],"reuse":["table-format-detection"]},{"id":"activity","desc":"Whole-table report on what has been happening: write and table service throughput and durations, pending actions","own":["write-activity","table-service-activity","recovery-activity","pending-actions","metadata-table-activity"],"reuse":["table-format-detection"]},{"id":"inspect","desc":"Drill-down on one commit, partition, file group, instant or record","own":["commit-detail","partition-detail","file-group-detail","service-plan-detail","metadata-lookup","record-lookup"],"reuse":["table-format-detection"]},{"id":"summarize","desc":"One-page overview: configuration, activity, layout, workload shape","own":["workload-classification","storage-footprint"],"reuse":["table-config","index-inventory","write-activity","table-service-activity","table-layout","table-format-detection"]},{"id":"health-check","desc":"Whether the table is healthy now; grades findings and points to `troubleshoot`","own":["ingestion-check","table-service-check","timeline-check","metadata-table-check","index-check","file-size-check","concurrency-check","known-issues-check"],"reuse":["write-activity","recovery-activity","pending-actions","table-service-activity","writer-config","metadata-table-activity","index-inventory","table-layout","table-config","table-format-detection"]},{"id":"troubleshoot","desc":"Why something failed or is stuck","own":["failure-classification","evidence-collection","write-failure-debugger","read-failure-debugger","table-service-debugger","metadata-debugger","concurrency-debugger","schema-evolution-debugger","catalog-sync-debugger","engine-compatibility-analysis","data-correctness-debugger","heap-monitoring","heap-dump-analysis","memory-budget-check","thread-dump-analysis","cpu-profile-analysis"],"reuse":["config-review","known-issues-check","commit-detail","service-plan-detail","file-group-detail","record-lookup","metadata-lookup","pending-actions","recovery-activity","writer-config","stage-breakdown","query-plan-analysis","table-format-detection"]},{"id":"optimize","desc":"The table works but is slow or costly","own":["stage-breakdown","write-performance-analysis","query-plan-analysis","read-performance-analysis","storage-cost-analysis","index-selection","layout-tuning","table-service-tuning","feature-recommendation","capacity-sizing"],"reuse":["config-review","workload-classification","table-layout","write-activity","table-service-activity","index-inventory","table-config","writer-config","commit-detail","file-size-check","memory-budget-check","cpu-profile-analysis","storage-footprint","table-format-detection"]},{"id":"config-advisor","desc":"What a configuration does; review of a set of configurations","own":["config-lookup","config-effect-analysis","config-recommendation","config-review","config-version-diff"],"reuse":["table-config","writer-config","workload-classification","table-format-detection"]},{"id":"design","desc":"Design a new table, or review a design","own":["requirements-intake","key-design","partition-design","concurrency-design","catalog-design","design-review"],"reuse":["workload-classification","index-selection","layout-tuning","table-service-tuning","capacity-sizing","feature-recommendation","config-recommendation","config-review","engine-compatibility-analysis","table-format-detection"]},{"id":"migrate","desc":"Plan moving a table into Hudi or Iceberg; plan table version changes","own":["source-table-assessment","migration-strategy","schema-mapping","cutover-planning","migration-validation","upgrade-readiness-check","version-upgrade-planning","table-change-classification"],"reuse":["config-version-diff","engine-compatibility-analysis","known-issues-check","requirements-intake","key-design","partition-design","catalog-design","layout-tuning","index-selection","table-config","table-layout","schema-summary","catalog-info","pending-actions","workload-classification","runbook-generation","table-format-detection"]},{"id":"operate","desc":"Run a table service, rollback, restore, repair or property change, with confirmation","own":["operation-precheck","operation-preview","runbook-generation","operation-verification","table-service-execution","rollback-execution","savepoint-restore","table-repair","metadata-table-maintenance","version-change-execution","table-property-update","catalog-sync-execution"],"reuse":["pending-actions","service-plan-detail","commit-detail","table-config","upgrade-readiness-check","table-change-classification","table-service-check","metadata-table-check","timeline-check","table-format-detection"]},{"id":"help","desc":"Discovery and routing","own":["command-routing","capability-catalog","environment-check","table-format-detection"],"reuse":[]}],"subskills":[{"id":"table-config","owner":"describe","desc":"Table type, table version, record key, partition fields, ordering field, key generator, merge mode","tools":["table_desc.py"]},{"id":"writer-config","owner":"describe","desc":"Writer-side settings that are not stored in the table. The user supplies them, pasted or as a file","tools":["writer_props_read.py"]},{"id":"index-inventory","owner":"describe","desc":"Whether the metadata table is on, its partitions, record index file group count, sizes, whether data skipping is usable","tools":["metadata_stats.py","metadata_partitions.py","index_defs_read.py"]},{"id":"schema-summary","owner":"describe","desc":"Current schema, column count, nested fields, number of schema changes","tools":["schema_show.py"]},{"id":"table-layout","owner":"describe","desc":"Partition count, file groups, base and log file counts; the full size distribution for `summarize`","tools":["table_layout.py"]},{"id":"catalog-info","owner":"describe","desc":"Whether the table is registered, under what name, and whether the catalog matches storage","tools":["catalog_lookup.py"]},{"id":"write-activity","owner":"activity","desc":"Commit rate, records and bytes written, inserts against updates, partitions touched, write duration","tools":["commits_show.py","timeline_inspect.py","write_amplification.py"]},{"id":"table-service-activity","owner":"activity","desc":"For each table service: how often it runs, how long it takes, how much work it does","tools":["timeline_inspect.py","compaction_show.py","clean_show.py"]},{"id":"recovery-activity","owner":"activity","desc":"Rollbacks, restores and savepoints","tools":["rollbacks_show.py","restores_show.py","savepoints_show.py"]},{"id":"pending-actions","owner":"activity","desc":"What is requested or in flight now, and how old each is (Hudi only)","tools":["timeline_inspect.py","compaction_show.py"]},{"id":"metadata-table-activity","owner":"activity","desc":"The metadata table's own commits and compactions, and its lag behind the data table (Hudi only)","tools":["timeline_inspect.py"]},{"id":"commit-detail","owner":"inspect","desc":"One commit: action, times, write statistics, partitions and files written","tools":["timeline_inspect.py","commit_showpartitions.py","commit_showfiles.py","commit_write_stats.py"]},{"id":"partition-detail","owner":"inspect","desc":"One partition: file groups and slices, sizes, recent commits","tools":["fsview_show.py"]},{"id":"file-group-detail","owner":"inspect","desc":"One file group: every slice over time, and pending services","tools":["fsview_show.py","timeline_inspect.py","logfile_metadata.py"]},{"id":"service-plan-detail","owner":"inspect","desc":"One table service instant: its plan and what it touches","tools":["compaction_show.py","clean_show.py","clustering_plan_show.py"]},{"id":"metadata-lookup","owner":"inspect","desc":"A targeted read of the metadata table: files for a partition, column statistics","tools":["metadata_list_files.py","metadata_partitions.py","metadata_colstats.py"]},{"id":"record-lookup","owner":"inspect","desc":"Which file group holds a given record key","tools":["record_index_lookup.py","record_scan.py"]},{"id":"workload-classification","owner":"summarize","desc":"Dimension, fact or event table; append-only or update-heavy; where updates land","tools":["workload_classify.py"]},{"id":"storage-footprint","owner":"summarize","desc":"Total size, live data against retained older versions, metadata table size, growth rate","tools":["storage_footprint.py"]},{"id":"ingestion-check","owner":"health-check","desc":"Writes succeed and keep their cadence","tools":["health_check.py"]},{"id":"table-service-check","owner":"health-check","desc":"Each table service is configured and keeping up","tools":["health_check.py"]},{"id":"timeline-check","owner":"health-check","desc":"Size of the active timeline; archival keeping up or blocked","tools":["health_check.py"]},{"id":"metadata-table-check","owner":"health-check","desc":"The metadata table is in step with the data table","tools":["health_check.py","metadata_validate_files.py"]},{"id":"index-check","owner":"health-check","desc":"Index sizing and coverage","tools":["health_check.py"]},{"id":"file-size-check","owner":"health-check","desc":"Small-file share, oversized files, log-to-base ratio","tools":["health_check.py","table_layout.py"]},{"id":"concurrency-check","owner":"health-check","desc":"Multiple writers without a lock provider; conflict failures","tools":["health_check.py","writer_props_read.py"]},{"id":"known-issues-check","owner":"health-check","desc":"Known issues for the versions in use","tools":["known_issues_match.py","known-issues.json"]},{"id":"failure-classification","owner":"troubleshoot","desc":"Matches a stack trace or symptom to known failure patterns and picks the debugger","tools":["failure_classify.py","failure-patterns.json"]},{"id":"evidence-collection","owner":"troubleshoot","desc":"Says what to collect for a symptom and where to find it, and gathers it into one place","tools":["evidence_collect.py","timeline_copy.py"]},{"id":"write-failure-debugger","owner":"troubleshoot","desc":"A write that failed or is stuck","tools":["markers_list.py","heartbeats_list.py","timeline_inspect.py","event_log_analyze.py"]},{"id":"read-failure-debugger","owner":"troubleshoot","desc":"A query that fails or cannot see data","tools":["fsview_show.py","timeline_inspect.py","clean_show.py","query_plan_analyze.py"]},{"id":"table-service-debugger","owner":"troubleshoot","desc":"Compaction, clustering, clean or archival that fails, is stuck, or is never scheduled","tools":["compaction_validate.py","compaction_show.py","clustering_plan_show.py","clean_show.py","health_check.py"]},{"id":"metadata-debugger","owner":"troubleshoot","desc":"A metadata table that is out of sync, fails to initialize, or is corrupt","tools":["metadata_validate_files.py","health_check.py","metadata_list_files.py","timeline_inspect.py"]},{"id":"concurrency-debugger","owner":"troubleshoot","desc":"Write conflicts, lock timeouts, heartbeat expiry","tools":["locks_audit.py","timeline_inspect.py","heartbeats_list.py","writer_props_read.py"]},{"id":"schema-evolution-debugger","owner":"troubleshoot","desc":"Schema mismatch failures on write or read","tools":["schema_history.py","schema_diff.py","schema_show.py"]},{"id":"catalog-sync-debugger","owner":"troubleshoot","desc":"Catalog sync that fails or is stale","tools":["sync_validate.py","catalog_lookup.py"]},{"id":"engine-compatibility-analysis","owner":"troubleshoot","desc":"Version and bundle mismatches across engines and table version","tools":["compat_check.py","compat-matrix.json","table_desc.py"]},{"id":"data-correctness-debugger","owner":"troubleshoot","desc":"Duplicates, missing records, stale values, wrong results","tools":["logfile_records.py","duplicates_find.py","record_index_lookup.py","record_scan.py","fsview_show.py"]},{"id":"heap-monitoring","owner":"troubleshoot","desc":"Watches heap use on a running JVM and captures a dump near the limit","tools":["heap_monitor.sh"]},{"id":"heap-dump-analysis","owner":"troubleshoot","desc":"Establishes whether a failure is caused by memory, then attributes retained memory to code","tools":["heap_dump_take.sh","mat_report.sh","mat_query.sh"]},{"id":"memory-budget-check","owner":"troubleshoot","desc":"Compares configured memory with what the workload needs","tools":["memory_budget.py","event_log_analyze.py"]},{"id":"thread-dump-analysis","owner":"troubleshoot","desc":"Finds blocked, deadlocked or hot threads","tools":["jstack_sample.sh","thread_dump_filter.sh","busiest_threads.sh"]},{"id":"cpu-profile-analysis","owner":"troubleshoot","desc":"Reads a CPU or allocation profile and names the hot paths","tools":["asprof_run.sh","flamegraph_summarize.py"]},{"id":"stage-breakdown","owner":"optimize","desc":"Reads the Spark event log and reports time per stage mapped to Hudi write phases, with skew per stage","tools":["event_log_analyze.py"]},{"id":"write-performance-analysis","owner":"optimize","desc":"Judges where write time goes, using `stage-breakdown` and table facts","tools":["event_log_analyze.py","timeline_inspect.py","write_amplification.py","metadata_stats.py"]},{"id":"query-plan-analysis","owner":"optimize","desc":"Reads a query's plan and scan metrics: files and bytes read, partitions pruned, whether data skipping took effect","tools":["query_plan_analyze.py"]},{"id":"read-performance-analysis","owner":"optimize","desc":"Judges why a query is slow, using `query-plan-analysis` and table facts","tools":["query_plan_analyze.py","metadata_colstats.py","fsview_show.py"]},{"id":"storage-cost-analysis","owner":"optimize","desc":"Explains why storage is larger than expected","tools":["storage_footprint.py","clean_show.py","writer_props_read.py"]},{"id":"index-selection","owner":"optimize","desc":"Judges whether the index in use fits the workload","tools":["index_sizing.py","writer_props_read.py","event_log_analyze.py"]},{"id":"layout-tuning","owner":"optimize","desc":"Recommends table type, file size targets, partition granularity, clustering or sort keys","tools":["table_layout.py","write_amplification.py","workload_classify.py"]},{"id":"table-service-tuning","owner":"optimize","desc":"Recommends strategy, frequency and inline or async mode for each table service","tools":["timeline_inspect.py","compaction_show.py","health_check.py"]},{"id":"feature-recommendation","owner":"optimize","desc":"Lists capabilities the table does not use that would help this workload, each with its cost","tools":["feature-catalog.json","table_desc.py"]},{"id":"capacity-sizing","owner":"optimize","desc":"Sizes parallelism and memory from table facts","tools":["capacity_size.py"]},{"id":"config-lookup","owner":"config-advisor","desc":"What a configuration does, its effective default for the user's engine, valid values, the version it appeared in","tools":["config_lookup.py","config-catalog.json"]},{"id":"config-effect-analysis","owner":"config-advisor","desc":"Why a configuration the user set changed nothing: where it is read and what gates it","tools":["config_lookup.py","config-catalog.json"]},{"id":"config-recommendation","owner":"config-advisor","desc":"What to set for a stated goal, and what must be set with it","tools":["config_lookup.py","config-catalog.json"]},{"id":"config-review","owner":"config-advisor","desc":"Reviews a full set of configurations for unknown or deprecated keys, settings whose gate is off, and contradictions","tools":["config_review.py","config-catalog.json"]},{"id":"config-version-diff","owner":"config-advisor","desc":"Configurations renamed, removed or with changed defaults between two versions","tools":["config_catalog_diff.py","config-catalog.json"]},{"id":"requirements-intake","owner":"design","desc":"Collects workload facts by asking: volume, update pattern, freshness, query patterns, engines, retention","tools":["requirements.schema.json"]},{"id":"key-design","owner":"design","desc":"Record key, ordering field, merge behavior, key generator","tools":["key_profile.py"]},{"id":"partition-design","owner":"design","desc":"Partition scheme and granularity","tools":["partition_estimate.py"]},{"id":"concurrency-design","owner":"design","desc":"Single or multiple writers, lock provider, where table services run","tools":["config_lookup.py"]},{"id":"catalog-design","owner":"design","desc":"Which catalogs the table is registered in, how sync runs, what gets registered","tools":["catalog_lookup.py","config_lookup.py"]},{"id":"design-review","owner":"design","desc":"Judges a design against the stated requirements","tools":["config_review.py","table_desc.py","design_render.py"]},{"id":"source-table-assessment","owner":"migrate","desc":"Reads the source table and lists what blocks migration","tools":["source_table_assess.py","table_detect.py","catalog_lookup.py"]},{"id":"migration-strategy","owner":"migrate","desc":"Chooses between migrating in place over existing files, a full rewrite, and metadata translation","tools":["runbook_render.py"]},{"id":"schema-mapping","owner":"migrate","desc":"Maps types, keys and partition columns from source to target","tools":["schema_map.py","schema_diff.py"]},{"id":"cutover-planning","owner":"migrate","desc":"Backfill and catch-up, switching writers and readers, and the way back","tools":["catalog_lookup.py","requirements.schema.json"]},{"id":"migration-validation","owner":"migrate","desc":"Checks the migrated table against the source","tools":["migration_validate.py","bootstrap_mapping_show.py"]},{"id":"upgrade-readiness-check","owner":"migrate","desc":"What must be true before a table version change","tools":["health_check.py","known_issues_match.py"]},{"id":"version-upgrade-planning","owner":"migrate","desc":"Order for upgrading readers, writers and the table; the downgrade path","tools":["config_catalog_diff.py","compat_check.py"]},{"id":"table-change-classification","owner":"migrate","desc":"Classifies a requested change to an existing table and routes it","tools":["table_change_classify.py","table-change-rules.json"]},{"id":"operation-precheck","owner":"operate","desc":"Conflicting pending actions, live writers, table version, whether the action is allowed in this state","tools":["operation_precheck.py","timeline_inspect.py","heartbeats_list.py","locks_audit.py"]},{"id":"operation-preview","owner":"operate","desc":"Shows what the action will change before it runs","tools":["operation_preview.py"]},{"id":"runbook-generation","owner":"operate","desc":"Produces the exact commands for the user to run, in order, with a check between steps","tools":["runbook_render.py"]},{"id":"operation-verification","owner":"operate","desc":"Confirms that the table reached the expected state","tools":["health_check.py","timeline_inspect.py"]},{"id":"table-service-execution","owner":"operate","desc":"Schedule and run compaction, clustering, clean and archival; clear a stuck plan","tools":["Spark procedures: table services"]},{"id":"rollback-execution","owner":"operate","desc":"Roll back a failed or unwanted commit","tools":["Spark procedures: rollback"]},{"id":"savepoint-restore","owner":"operate","desc":"Create and delete savepoints; restore to one","tools":["Spark procedures: savepoint and restore"]},{"id":"table-repair","owner":"operate","desc":"Repairs. Plan only: the skill proposes the plan and the user runs it","tools":["Spark procedures: repair"]},{"id":"metadata-table-maintenance","owner":"operate","desc":"Initialize, rebuild or drop the metadata table or one index","tools":["Spark procedures: metadata table","HoodieIndexer (spark-submit)"]},{"id":"version-change-execution","owner":"operate","desc":"Run a table version upgrade or downgrade","tools":["Spark procedures: upgrade and downgrade"]},{"id":"table-property-update","owner":"operate","desc":"Update a table property","tools":["table_props_update.py"]},{"id":"catalog-sync-execution","owner":"operate","desc":"Run a catalog sync on demand","tools":["Spark procedures: catalog sync"]},{"id":"command-routing","owner":"help","desc":"Maps a free-text question to the right command or sequence of commands","tools":[]},{"id":"capability-catalog","owner":"help","desc":"Lists the commands and what each covers","tools":["capability_catalog.py"]},{"id":"environment-check","owner":"help","desc":"Establishes what the session can reach","tools":["environment_check.py"]},{"id":"table-format-detection","owner":"help","desc":"Says whether the table is Hudi or Iceberg, its version, and whether the pack supports it. Called first by every command","tools":["table_detect.py"]}],"tools":[{"id":"bootstrap_mapping_show.py","cls":"metadata","status":"port","note":""},{"id":"capability_catalog.py","cls":"metadata","status":"new","note":""},{"id":"capacity_size.py","cls":"metadata","status":"new","note":""},{"id":"catalog_lookup.py","cls":"metadata","status":"new","note":""},{"id":"clean_show.py","cls":"metadata","status":"port","note":""},{"id":"clustering_plan_show.py","cls":"metadata","status":"new","note":""},{"id":"commit_showfiles.py","cls":"metadata","status":"port","note":""},{"id":"commit_showpartitions.py","cls":"metadata","status":"exists","note":""},{"id":"commit_write_stats.py","cls":"metadata","status":"port","note":""},{"id":"commits_show.py","cls":"metadata","status":"exists","note":""},{"id":"compaction_show.py","cls":"metadata","status":"port","note":""},{"id":"compaction_validate.py","cls":"metadata","status":"port","note":""},{"id":"compat_check.py","cls":"metadata","status":"new","note":""},{"id":"config_catalog_diff.py","cls":"metadata","status":"new","note":""},{"id":"config_lookup.py","cls":"metadata","status":"new","note":""},{"id":"config_review.py","cls":"metadata","status":"new","note":""},{"id":"design_render.py","cls":"metadata","status":"new","note":""},{"id":"environment_check.py","cls":"metadata","status":"new","note":""},{"id":"event_log_analyze.py","cls":"metadata","status":"port","note":""},{"id":"evidence_collect.py","cls":"metadata","status":"new","note":""},{"id":"failure_classify.py","cls":"metadata","status":"new","note":""},{"id":"flamegraph_summarize.py","cls":"metadata","status":"new","note":""},{"id":"health_check.py","cls":"metadata","status":"port","note":""},{"id":"heartbeats_list.py","cls":"metadata","status":"new","note":""},{"id":"index_defs_read.py","cls":"metadata","status":"new","note":""},{"id":"index_sizing.py","cls":"metadata","status":"new","note":""},{"id":"known_issues_match.py","cls":"metadata","status":"new","note":""},{"id":"locks_audit.py","cls":"metadata","status":"port","note":""},{"id":"logfile_metadata.py","cls":"metadata","status":"port","note":""},{"id":"markers_list.py","cls":"metadata","status":"new","note":""},{"id":"memory_budget.py","cls":"metadata","status":"new","note":""},{"id":"metadata_colstats.py","cls":"metadata","status":"new","note":""},{"id":"metadata_list_files.py","cls":"metadata","status":"port","note":""},{"id":"metadata_partitions.py","cls":"metadata","status":"port","note":""},{"id":"metadata_stats.py","cls":"metadata","status":"port","note":""},{"id":"operation_precheck.py","cls":"metadata","status":"new","note":""},{"id":"operation_preview.py","cls":"metadata","status":"new","note":""},{"id":"partition_estimate.py","cls":"metadata","status":"new","note":""},{"id":"query_plan_analyze.py","cls":"metadata","status":"new","note":""},{"id":"record_index_lookup.py","cls":"metadata","status":"port","note":""},{"id":"restores_show.py","cls":"metadata","status":"port","note":""},{"id":"rollbacks_show.py","cls":"metadata","status":"port","note":""},{"id":"runbook_render.py","cls":"metadata","status":"new","note":""},{"id":"savepoints_show.py","cls":"metadata","status":"port","note":""},{"id":"schema_diff.py","cls":"metadata","status":"new","note":""},{"id":"schema_history.py","cls":"metadata","status":"new","note":""},{"id":"schema_map.py","cls":"metadata","status":"new","note":""},{"id":"schema_show.py","cls":"metadata","status":"port","note":""},{"id":"sync_validate.py","cls":"metadata","status":"port","note":""},{"id":"table_change_classify.py","cls":"metadata","status":"new","note":""},{"id":"table_desc.py","cls":"metadata","status":"port","note":""},{"id":"table_detect.py","cls":"metadata","status":"new","note":""},{"id":"timeline_copy.py","cls":"metadata","status":"new","note":""},{"id":"timeline_inspect.py","cls":"metadata","status":"port","note":""},{"id":"workload_classify.py","cls":"metadata","status":"new","note":""},{"id":"write_amplification.py","cls":"metadata","status":"port","note":""},{"id":"writer_props_read.py","cls":"metadata","status":"new","note":""},{"id":"duplicates_find.py","cls":"data","status":"new","note":""},{"id":"fsview_show.py","cls":"data","status":"port","note":""},{"id":"key_profile.py","cls":"data","status":"new","note":""},{"id":"logfile_records.py","cls":"data","status":"port","note":""},{"id":"metadata_validate_files.py","cls":"data","status":"port","note":""},{"id":"migration_validate.py","cls":"data","status":"new","note":""},{"id":"record_scan.py","cls":"data","status":"new","note":""},{"id":"source_table_assess.py","cls":"data","status":"new","note":""},{"id":"storage_footprint.py","cls":"data","status":"new","note":""},{"id":"table_layout.py","cls":"data","status":"port","note":""},{"id":"table_props_update.py","cls":"metadata-action","status":"new","note":"Needs a properties-file write path in hudi-rs"},{"id":"HoodieIndexer (spark-submit)","cls":"data-action","status":"exists","note":"Index build and drop"},{"id":"Spark procedures: catalog sync","cls":"data-action","status":"exists","note":"hive_sync"},{"id":"Spark procedures: metadata table","cls":"data-action","status":"exists","note":"create_metadata_table, init_metadata_table, delete_metadata_table"},{"id":"Spark procedures: repair","cls":"data-action","status":"exists","note":"repair_deduplicate, repair_add_partition_meta, repair_migrate_partition_meta, repair_corrupted_clean_files, repair_orphan_files, repair_overwrite_hoodie_props (plan only)"},{"id":"Spark procedures: rollback","cls":"data-action","status":"exists","note":"rollback_to_instant, cleanup_stale_inflight_commits, delete_marker"},{"id":"Spark procedures: savepoint and restore","cls":"data-action","status":"exists","note":"create_savepoint, delete_savepoint, rollback_to_savepoint, restore_to_instant"},{"id":"Spark procedures: table services","cls":"data-action","status":"exists","note":"run_compaction, run_clustering, run_clean, archive_commits, run_timeline_compaction, run_ttl, run_rollback_inflight_tableservice, repair_clustering_plan"},{"id":"Spark procedures: upgrade and downgrade","cls":"data-action","status":"exists","note":"upgrade_table, downgrade_table"},{"id":"asprof_run.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"busiest_threads.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"heap_dump_take.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"heap_monitor.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"jstack_sample.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"mat_query.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"mat_report.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"thread_dump_filter.sh","cls":"runtime","status":"new","note":"Shell script run next to the JVM"},{"id":"compat-matrix.json","cls":"list","status":"new","note":"Maintained list or schema"},{"id":"config-catalog.json","cls":"list","status":"exists","note":"Maintained list or schema"},{"id":"failure-patterns.json","cls":"list","status":"new","note":"Maintained list or schema"},{"id":"feature-catalog.json","cls":"list","status":"new","note":"Maintained list or schema"},{"id":"known-issues.json","cls":"list","status":"new","note":"Maintained list or schema"},{"id":"requirements.schema.json","cls":"list","status":"new","note":"Maintained list or schema"},{"id":"table-change-rules.json","cls":"list","status":"new","note":"Maintained list or schema"}]};
+const CLS = {'metadata':'metadata','data':'data','metadata-action':'metadata action','data-action':'data action','runtime':'runtime','list':'list'};
+const cmdById = Object.fromEntries(G.commands.map(c=>[c.id,c]));
+const subById = Object.fromEntries(G.subskills.map(s=>[s.id,s]));
+const toolById = Object.fromEntries(G.tools.map(t=>[t.id,t]));
+const subToCmds = {}; // sub -> [{cmd, reused}]
+G.commands.forEach(c=>{ c.own.forEach(s=>(subToCmds[s]??=[]).push({cmd:c.id,reused:false})); c.reuse.forEach(s=>(subToCmds[s]??=[]).push({cmd:c.id,reused:true})); });
+const toolToSubs = {};
+G.subskills.forEach(s=>s.tools.forEach(t=>(toolToSubs[t]??=[]).push(s.id)));
+const el = {}; // key -> element
+const key = (k,id)=>k+'|'+id;
+let picked = {k:'c', id:'health-check'};
+
+function mk(k,id,label,chip){
+  const b=document.createElement('button'); b.type='button'; b.className='node'; b.dataset.k=k; b.dataset.id=id;
+  const t=document.createElement('span'); t.className='t'; t.textContent=label; b.appendChild(t);
+  if(chip){const c=document.createElement('span'); c.className='chip k-'+chip; c.textContent=CLS[chip]; b.appendChild(c);}
+  b.addEventListener('click',()=>{ picked=(picked&&picked.k===k&&picked.id===id)?null:{k,id}; render(); });
+  el[key(k,id)]=b; return b;
+}
+function grp(txt){const d=document.createElement('div'); d.className='grp'; d.textContent=txt; return d;}
+function build(){
+  const cc=document.getElementById('col-c'), cs=document.getElementById('col-s'), ct=document.getElementById('col-t');
+  document.getElementById('h-c').textContent='Commands · '+G.commands.length;
+  document.getElementById('h-s').textContent='Sub-skills · '+G.subskills.length;
+  document.getElementById('h-t').textContent='Tools · '+G.tools.length;
+  G.commands.forEach(c=>cc.appendChild(mk('c',c.id,'/lakehouse:'+c.id)));
+  G.commands.forEach(c=>{ const g=grp('introduced by '+c.id); g.dataset.grp='s'; g.dataset.owner=c.id; cs.appendChild(g); c.own.forEach(s=>cs.appendChild(mk('s',s,s))); });
+  let last=null;
+  G.tools.forEach(t=>{ if(t.cls!==last){ const g=grp(CLS[t.cls]+' tools'); g.dataset.grp='t'; g.dataset.cls=t.cls; ct.appendChild(g); last=t.cls; } ct.appendChild(mk('t',t.id,t.id,t.cls)); });
+}
+// returns {nodes:Map(key->'own'|'reused'), edges:[[fromKey,toKey,reused]]}
+function connected(p){
+  const nodes=new Map(), edges=[];
+  const add=(k,v)=>{ if(nodes.get(k)!=='own') nodes.set(k,v||'own'); };
+  if(!p) return {nodes,edges};
+  if(p.k==='c'){
+    const c=cmdById[p.id];
+    const subs=[...c.own.map(s=>[s,false]),...c.reuse.map(s=>[s,true])];
+    subs.forEach(([s,r])=>{ add(key('s',s),r?'reused':'own'); edges.push([key('c',c.id),key('s',s),r]);
+      subById[s].tools.forEach(t=>{ add(key('t',t)); edges.push([key('s',s),key('t',t),false]); }); });
+  } else if(p.k==='s'){
+    const s=subById[p.id];
+    (subToCmds[s.id]||[]).forEach(x=>{ add(key('c',x.cmd)); edges.push([key('c',x.cmd),key('s',s.id),x.reused]); });
+    s.tools.forEach(t=>{ add(key('t',t)); edges.push([key('s',s.id),key('t',t),false]); });
+  } else {
+    (toolToSubs[p.id]||[]).forEach(s=>{ add(key('s',s)); edges.push([key('s',s),key('t',p.id),false]);
+      (subToCmds[s]||[]).forEach(x=>{ add(key('c',x.cmd)); edges.push([key('c',x.cmd),key('s',s),x.reused]); }); });
+  }
+  return {nodes,edges};
+}
+function card(p,con){
+  const box=document.getElementById('selcard'); box.textContent='';
+  const nm=document.createElement('div'); nm.className='nm';
+  const ds=document.createElement('div'); ds.className='ds';
+  const ct=document.createElement('div'); ct.className='ct';
+  if(!p){ nm.textContent='Nothing selected'; ds.textContent='Select a command, a sub-skill or a tool to see its connections.'; box.append(nm,ds); return; }
+  const n=k=>[...con.nodes.keys()].filter(x=>x.startsWith(k+'|')).length;
+  if(p.k==='c'){ const c=cmdById[p.id]; nm.textContent='/lakehouse:'+c.id; ds.textContent=c.desc;
+    ct.textContent=c.own.length+' own sub-skills, '+c.reuse.length+' reused from other commands, '+n('t')+' tools'; }
+  else if(p.k==='s'){ const s=subById[p.id]; nm.textContent=s.id; ds.textContent=s.desc;
+    ct.textContent='Introduced by '+s.owner+'. Used by '+n('c')+' command'+(n('c')===1?'':'s')+'. Calls '+s.tools.length+' tool'+(s.tools.length===1?'':'s')+'.'; }
+  else { const t=toolById[p.id]; nm.textContent=t.id;
+    const st={exists:'Exists today',port:'Port of a hudi-cli command or Java utility',new:'New'}[t.status];
+    ds.textContent=CLS[t.cls][0].toUpperCase()+CLS[t.cls].slice(1)+' tool. '+st+'.'+(t.note?' '+t.note+'.':'');
+    ct.textContent='Called by '+n('s')+' sub-skill'+(n('s')===1?'':'s')+', reached from '+n('c')+' command'+(n('c')===1?'':'s')+'.'; }
+  box.append(nm,ds,ct);
+}
+function render(){
+  const q=document.getElementById('q').value.trim().toLowerCase();
+  const only=document.getElementById('only').checked;
+  const con=connected(picked);
+  const pk=picked?key(picked.k,picked.id):null;
+  Object.entries(el).forEach(([k,b])=>{
+    const isOn=con.nodes.has(k), isP=k===pk;
+    const match=!q||b.dataset.id.toLowerCase().includes(q);
+    b.classList.toggle('picked',isP);
+    b.classList.toggle('on',isOn&&!isP);
+    b.classList.toggle('reused',isOn&&con.nodes.get(k)==='reused');
+    b.classList.toggle('dim',!!picked&&!isOn&&!isP);
+    b.setAttribute('aria-pressed',isP?'true':'false');
+    b.hidden = !match || (only && !!picked && !isOn && !isP);
+  });
+  document.querySelectorAll('.grp').forEach(g=>{ let n=g.nextElementSibling, any=false;
+    while(n&&n.classList.contains('node')){ if(!n.hidden) any=true; n=n.nextElementSibling; } g.hidden=!any; });
+  card(picked,con);
+  requestAnimationFrame(()=>draw(con));
+}
+function draw(con){
+  const svg=document.getElementById('links'), wrap=document.getElementById('wrap');
+  svg.textContent='';
+  if(getComputedStyle(svg).display==='none') return;
+  const wr=wrap.getBoundingClientRect();
+  svg.setAttribute('viewBox','0 0 '+wr.width+' '+wr.height);
+  const seen=new Set();
+  con.edges.forEach(([a,b,r])=>{
+    const id=a+'>'+b; if(seen.has(id)) return; seen.add(id);
+    const ea=el[a], eb=el[b]; if(!ea||!eb||ea.hidden||eb.hidden) return;
+    const ra=ea.getBoundingClientRect(), rb=eb.getBoundingClientRect();
+    const x1=ra.right-wr.left, y1=ra.top+ra.height/2-wr.top, x2=rb.left-wr.left, y2=rb.top+rb.height/2-wr.top, dx=(x2-x1)/2;
+    const p=document.createElementNS('http://www.w3.org/2000/svg','path');
+    p.setAttribute('d','M'+x1+' '+y1+' C'+(x1+dx)+' '+y1+' '+(x2-dx)+' '+y2+' '+x2+' '+y2);
+    if(r) p.setAttribute('class','reused');
+    svg.appendChild(p);
+  });
+}
+build();
+document.getElementById('q').addEventListener('input',render);
+document.getElementById('only').addEventListener('change',render);
+document.getElementById('clear').addEventListener('click',()=>{picked=null;render();});
+let rt; window.addEventListener('resize',()=>{clearTimeout(rt); rt=setTimeout(render,80);});
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(render);
+render();
+</script>
+</body>
+</html>
