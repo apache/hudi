@@ -28,7 +28,7 @@ import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils}
 import org.apache.hudi.common.table.{HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.table.log.HoodieLogFormat
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType
-import org.apache.hudi.common.table.timeline.HoodieTimeline
+import org.apache.hudi.common.table.timeline.{HoodieInstantTimeGenerator, HoodieTimeline}
 import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.common.util.CompactionUtils
 import org.apache.hudi.config.{HoodieClusteringConfig, HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
@@ -137,6 +137,10 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
 
   test("Test partial update incremental query through the full table scan fallback") {
     testPartialUpdateIncrementalFullTableScanFallback("avro")
+  }
+
+  test("Test partial update incremental query through the full table scan fallback excludes a late completion") {
+    testPartialUpdateIncrementalFallbackExcludesLateCompletion("avro")
   }
 
   test("Test incremental query on a COW table is unaffected by the MOR incremental change") {
@@ -705,7 +709,7 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
         // before the description update and finished after it.
         val timelinePath = new StoragePath(basePath, ".hoodie/timeline")
         val completedFileName = s"${lateInstant.requestedTime}_${lateInstant.getCompletionTime}.deltacommit"
-        val lateCompletionTime = (windowEndCompletionTime.toLong + 1000).toString
+        val lateCompletionTime = HoodieInstantTimeGenerator.instantTimePlusMillis(windowEndCompletionTime, 1000)
         assertTrue(storage.rename(new StoragePath(timelinePath, completedFileName),
           new StoragePath(timelinePath, s"${lateInstant.requestedTime}_$lateCompletionTime.deltacommit")))
 
@@ -812,6 +816,67 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
         val defaultRows = readIncrementalWithOptions(basePath, firstCompletionTime, fallback,
           "id", "name", "price", "_ts", "description")
         assertFalse(defaultRows.contains(Row(2, "a2", 20.0, 1201, "d2v2")))
+      }
+    }
+  }
+
+  /**
+   * On the full table scan fallback, a delta commit requested before the window end but completed after it
+   * must not take part in the merge either.
+   */
+  def testPartialUpdateIncrementalFallbackExcludesLateCompletion(logDataBlockFormat: String): Unit = {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val basePath = tmp.getCanonicalPath + "/" + tableName
+      withSQLConf(
+        HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key() -> "0",
+        DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key() -> "true",
+        HoodieStorageConfig.LOGFILE_DATA_BLOCK_FORMAT.key() -> logDataBlockFormat,
+        HoodieReaderConfig.FILE_GROUP_READER_ENABLED.key() -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT.key() -> "false",
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key() -> "1") {
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, price double, _ts int, description string)
+             |using hudi
+             |tblproperties(type ='mor', primaryKey = 'id', recordMergeMode = '${RecordMergeMode.COMMIT_TIME_ORDERING.name()}')
+             |location '$basePath'
+        """.stripMargin)
+        val storage = HoodieTestUtils.getStorage(new StoragePath(basePath))
+
+        // The first partial update is compacted and its log file removed, which forces the fallback.
+        spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000, 'd1'), (2, 'a2', 20, 1200, 'd2')")
+        val firstCompletionTime = DataSourceTestUtils.latestCommitCompletionTime(storage, basePath)
+        spark.sql(s"merge into $tableName t0 using (select 1 as id, 11.0 as price, 1001 as ts) s0 " +
+          "on t0.id = s0.id when matched then update set price = s0.price, _ts = s0.ts")
+        spark.sql(s"schedule compaction on $tableName")
+        spark.sql(s"run compaction on $tableName")
+        val compactedLogFiles = new File(basePath).listFiles().filter(f => FSUtils.isLogFile(f.getName))
+        assertEquals(1, compactedLogFiles.length)
+        compactedLogFiles.foreach(f => assertTrue(f.delete()))
+
+        spark.sql(s"merge into $tableName t0 using (select 2 as id, 21.0 as price, 1201 as ts) s0 " +
+          "on t0.id = s0.id when matched then update set price = s0.price, _ts = s0.ts")
+        val lateInstant = HoodieTableMetaClient.builder().setConf(HoodieTestUtils.getDefaultStorageConf)
+          .setBasePath(basePath).build().getActiveTimeline.getDeltaCommitTimeline.filterCompletedInstants.lastInstant.get
+        spark.sql(s"merge into $tableName t0 using (select 2 as id, 'd2v2' as descr, 1202 as ts) s0 " +
+          "on t0.id = s0.id when matched then update set description = s0.descr, _ts = s0.ts")
+        val windowEndCompletionTime = DataSourceTestUtils.latestCommitCompletionTime(storage, basePath)
+
+        val timelinePath = new StoragePath(basePath, ".hoodie/timeline")
+        val completedFileName = s"${lateInstant.requestedTime}_${lateInstant.getCompletionTime}.deltacommit"
+        val lateCompletionTime = HoodieInstantTimeGenerator.instantTimePlusMillis(windowEndCompletionTime, 1000)
+        assertTrue(storage.rename(new StoragePath(timelinePath, completedFileName),
+          new StoragePath(timelinePath, s"${lateInstant.requestedTime}_$lateCompletionTime.deltacommit")))
+
+        val options = mergeFullFileSliceEnabled ++ Map(
+          DataSourceReadOptions.INCREMENTAL_FALLBACK_TO_FULL_TABLE_SCAN.key -> "true",
+          DataSourceReadOptions.END_COMMIT.key -> windowEndCompletionTime)
+        checkAnswer(readIncrementalWithOptions(basePath, firstCompletionTime, options,
+          "id", "name", "price", "_ts", "description"))(
+          Seq(1, "a1", 11.0, 1001, "d1"),
+          Seq(2, "a2", 20.0, 1202, "d2v2")
+        )
       }
     }
   }

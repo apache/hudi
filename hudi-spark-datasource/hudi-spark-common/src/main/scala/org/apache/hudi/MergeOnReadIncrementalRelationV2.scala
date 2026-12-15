@@ -102,7 +102,7 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       List()
     } else {
       val fileSlices = if (fullTableScan) {
-        listLatestFileSlices(partitionFilters, dataFilters)
+        fullTableScanFileSlices(partitionFilters, dataFilters)
       } else {
         val latestCommit = includedCommits.last.requestedTime
         val modifiedPartitions = getWritePartitionPaths(commitsMetadata).asScala.toSeq
@@ -118,7 +118,7 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       List()
     } else {
       val fileSlices = if (fullTableScan) {
-        listLatestFileSlices(partitionFilters, dataFilters)
+        fullTableScanFileSlices(partitionFilters, dataFilters)
       } else {
         val latestCommit = includedCommits.last.requestedTime
         val modifiedPartitions = getWritePartitionPaths(commitsMetadata)
@@ -216,6 +216,21 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
           .filter(fullSlice => holdsWindowLogFiles(fullSlice, slice))
           .getOrElse(slice)
       }
+    }
+  }
+
+  /**
+   * Lists the latest file slices for the full-table-scan fallback. With [[mergeFullFileSlice]] enabled the
+   * merge is bounded by requested time only, so log files of instants completed after the window end are
+   * dropped here, as on the incremental listing. A late instant already folded into a base file by a later
+   * compaction or clustering cannot be separated from a latest-slice listing.
+   */
+  private def fullTableScanFileSlices(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Seq[FileSlice] = {
+    val slices = listLatestFileSlices(partitionFilters, dataFilters)
+    if (mergeFullFileSlice) {
+      slices.map(withoutLogsCompletedAfterWindow).filter(slice => slice.getBaseFile.isPresent || slice.getLogFiles.findAny().isPresent)
+    } else {
+      slices
     }
   }
 
