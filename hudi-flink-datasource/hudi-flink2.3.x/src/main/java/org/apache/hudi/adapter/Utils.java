@@ -21,7 +21,9 @@ package org.apache.hudi.adapter;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.schema.internal.Type;
 import org.apache.hudi.common.schema.internal.action.InternalSchemaChangeApplier;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 
 import org.apache.flink.configuration.Configuration;
@@ -45,9 +47,12 @@ import org.apache.flink.table.runtime.typeutils.AbstractRowDataSerializer;
 import org.apache.flink.table.runtime.typeutils.BinaryRowDataSerializer;
 import org.apache.flink.table.types.logical.LogicalType;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.apache.hudi.common.schema.internal.action.TableChange.ColumnPositionChange.ColumnPositionType.AFTER;
 import static org.apache.hudi.common.schema.internal.action.TableChange.ColumnPositionChange.ColumnPositionType.FIRST;
@@ -57,6 +62,11 @@ import static org.apache.hudi.common.schema.internal.action.TableChange.ColumnPo
  * Adapter utils.
  */
 public class Utils {
+  /**
+   * Position of the comparator among the constructor parameters of {@code BinaryExternalSorter}.
+   */
+  private static final int SORTER_COMPARATOR_INDEX = 7;
+
   public static FactoryUtil.DefaultDynamicTableContext getTableContext(
       ObjectIdentifier tablePath,
       ResolvedCatalogTable catalogTable,
@@ -65,6 +75,13 @@ public class Utils {
         Collections.emptyMap(), conf, Thread.currentThread().getContextClassLoader(), false);
   }
 
+  /**
+   * Creates a {@link BinaryExternalSorter}.
+   *
+   * <p>The sorter constructor takes a {@code RecordComparator} in Flink 2.3.0 and a
+   * {@code Supplier<RecordComparator>} since Flink 2.3.1 (FLINK-40959). The constructor is looked up
+   * by reflection, so that the same jar works with both.
+   */
   public static BinaryExternalSorter getBinaryExternalSorter(
       final Object owner,
       MemoryManager memoryManager,
@@ -75,13 +92,69 @@ public class Utils {
       NormalizedKeyComputer normalizedKeyComputer,
       RecordComparator comparator,
       Configuration conf) {
-    return new BinaryExternalSorter(owner, memoryManager, reservedMemorySize,
+    return newSorter(BinaryExternalSorter.class, owner, memoryManager, reservedMemorySize,
         ioManager, inputSerializer, serializer, normalizedKeyComputer, comparator,
         conf.get(ExecutionConfigOptions.TABLE_EXEC_SORT_MAX_NUM_FILE_HANDLES),
         conf.get(ExecutionConfigOptions.TABLE_EXEC_SPILL_COMPRESSION_ENABLED),
         (int) conf.get(
              ExecutionConfigOptions.TABLE_EXEC_SPILL_COMPRESSION_BLOCK_SIZE).getBytes(),
         conf.get(ExecutionConfigOptions.TABLE_EXEC_SORT_ASYNC_MERGE_ENABLED));
+  }
+
+  /**
+   * Instantiates {@code sorterClass} through the constructor form it has. The form with a
+   * {@code Supplier<RecordComparator>} gets a supplier that returns the given comparator, the form
+   * with a {@code RecordComparator} gets the comparator itself. An exception of the constructor is
+   * rethrown as it is.
+   */
+  @VisibleForTesting
+  static <T> T newSorter(
+      Class<T> sorterClass,
+      Object owner,
+      MemoryManager memoryManager,
+      long reservedMemorySize,
+      IOManager ioManager,
+      AbstractRowDataSerializer<RowData> inputSerializer,
+      BinaryRowDataSerializer serializer,
+      NormalizedKeyComputer normalizedKeyComputer,
+      RecordComparator comparator,
+      int maxNumFileHandles,
+      boolean compressionEnabled,
+      int compressionBlockSize,
+      boolean asyncMergeEnabled) {
+    Class<?>[] parameterTypes = {Object.class, MemoryManager.class, long.class, IOManager.class,
+        AbstractRowDataSerializer.class, BinaryRowDataSerializer.class, NormalizedKeyComputer.class,
+        Supplier.class, int.class, boolean.class, int.class, boolean.class};
+    Object comparatorArgument = (Supplier<RecordComparator>) () -> comparator;
+    Constructor<T> constructor;
+    try {
+      constructor = sorterClass.getConstructor(parameterTypes);
+    } catch (NoSuchMethodException noSupplierForm) {
+      parameterTypes[SORTER_COMPARATOR_INDEX] = RecordComparator.class;
+      comparatorArgument = comparator;
+      try {
+        constructor = sorterClass.getConstructor(parameterTypes);
+      } catch (NoSuchMethodException e) {
+        throw new HoodieNotSupportedException(sorterClass.getName() + " has no constructor that takes a"
+            + " RecordComparator or a Supplier<RecordComparator>, this Flink version is not supported.");
+      }
+    }
+    try {
+      return constructor.newInstance(owner, memoryManager, reservedMemorySize, ioManager, inputSerializer,
+          serializer, normalizedKeyComputer, comparatorArgument, maxNumFileHandles, compressionEnabled,
+          compressionBlockSize, asyncMergeEnabled);
+    } catch (InvocationTargetException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof RuntimeException) {
+        throw (RuntimeException) cause;
+      }
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
+      throw new HoodieException("Failed to create " + sorterClass.getName(), cause);
+    } catch (ReflectiveOperationException e) {
+      throw new HoodieException("Failed to create " + sorterClass.getName(), e);
+    }
   }
 
   public static InternalSchema applyTableChange(InternalSchema oldSchema, List changes, Function<LogicalType, Type> convertFunc) {
