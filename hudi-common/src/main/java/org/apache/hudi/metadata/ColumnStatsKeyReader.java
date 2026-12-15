@@ -69,8 +69,11 @@ public abstract class ColumnStatsKeyReader<R> implements MetadataKeyedLookup.Key
    */
   protected abstract R decode(MetadataKeyedLookup lookup) throws IOException;
 
-  /** Whether the merge of a decoded entry with any older version of its key returns the entry as it is. */
-  protected abstract boolean decidesAlone(R entry);
+  /**
+   * Whether the entry {@link #decode} last returned decides the merge with the older versions of its key alone,
+   * as the column stats it was decoded from do (see {@link HoodieTableMetadataUtil#newerColumnStatsDecideAlone}).
+   */
+  protected abstract boolean decodedDecidesAlone(R decoded);
 
   /** The entry of the column stats of a record, as the loaders of the index take them from its payload. */
   protected abstract R fromColumnStats(HoodieMetadataColumnStats columnStats);
@@ -124,8 +127,13 @@ public abstract class ColumnStatsKeyReader<R> implements MetadataKeyedLookup.Key
    */
   private R newestIfItDecides(MetadataKeyedLookup lookup) throws IOException {
     lookup.readVersion(0);
-    R newest = readEntry(lookup);
-    return newest != null && decidesAlone(newest) ? newest : null;
+    R decoded = decode(lookup);
+    if (decoded != null) {
+      return decodedDecidesAlone(decoded) ? decoded : null;
+    }
+    HoodieMetadataColumnStats columnStats = columnStatsOf(readRecord(lookup));
+    return columnStats != null && HoodieTableMetadataUtil.newerColumnStatsDecideAlone(columnStats.getIsDeleted(), columnStats.getIsTightBound())
+        ? fromColumnStats(columnStats) : null;
   }
 
   /** Merges the versions of the current key as the record reader merges them, and adds the entry of the result, if any. */
@@ -171,12 +179,14 @@ public abstract class ColumnStatsKeyReader<R> implements MetadataKeyedLookup.Key
 
   /** The entry of the column stats of a record, as the loaders of the index take them from its payload. */
   private R entryOf(IndexedRecord record) throws IOException {
-    Option<IndexedRecord> value = new HoodieMetadataPayload(Option.of((GenericRecord) record)).getInsertValue(null, null);
-    if (!value.isPresent()) {
-      return null;
-    }
-    HoodieMetadataColumnStats columnStats = ((HoodieMetadataRecord) value.get()).getColumnStatsMetadata();
+    HoodieMetadataColumnStats columnStats = columnStatsOf(record);
     return columnStats == null ? null : fromColumnStats(columnStats);
+  }
+
+  /** The column stats of a record, as the loaders of the index take them from its payload, or null for none. */
+  private static HoodieMetadataColumnStats columnStatsOf(IndexedRecord record) throws IOException {
+    Option<IndexedRecord> value = new HoodieMetadataPayload(Option.of((GenericRecord) record)).getInsertValue(null, null);
+    return value.isPresent() ? ((HoodieMetadataRecord) value.get()).getColumnStatsMetadata() : null;
   }
 
   /**

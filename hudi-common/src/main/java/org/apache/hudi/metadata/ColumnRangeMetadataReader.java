@@ -61,8 +61,7 @@ public class ColumnRangeMetadataReader extends ColumnStatsKeyReader<HoodieColumn
   private final Set<ByteBuffer> fileKeySuffixes;
   private final int fileKeySuffixLength;
   private final Map<HoodieSchema, EntryDecoder> decoders = new IdentityHashMap<>();
-  // The range last decoded from stored bytes, and whether its entry decides the merge with older versions alone
-  private HoodieColumnRangeMetadata<Comparable> lastDecoded;
+  // Whether the entry last decoded from stored bytes decides the merge with older versions alone
   private boolean lastDecidesAlone;
   private long keysSkipped;
 
@@ -108,15 +107,15 @@ public class ColumnRangeMetadataReader extends ColumnStatsKeyReader<HoodieColumn
   @Override
   protected HoodieColumnRangeMetadata<Comparable> decode(MetadataKeyedLookup lookup) throws IOException {
     EntryDecoder decoder = decoders.computeIfAbsent(lookup.getValueSchema(), EntryDecoder::new);
-    lastDecoded = decoder.decode(lookup.getValueBytes(), lookup.getValueOffset(), lookup.getValueLength());
-    lastDecidesAlone = lastDecoded != null && HoodieTableMetadataUtil.newerColumnStatsDecideAlone(decoder.isDeleted, decoder.isTightBound);
-    return lastDecoded;
+    HoodieColumnRangeMetadata<Comparable> range = decoder.decode(lookup.getValueBytes(), lookup.getValueOffset(), lookup.getValueLength());
+    lastDecidesAlone = range != null && HoodieTableMetadataUtil.newerColumnStatsDecideAlone(decoder.isDeleted, decoder.isTightBound);
+    return range;
   }
 
   @Override
-  protected boolean decidesAlone(HoodieColumnRangeMetadata<Comparable> range) {
-    // A range has no flags of its own: those of the entry it was last decoded from. A range of a record merges with the older versions
-    return range == lastDecoded && lastDecidesAlone;
+  protected boolean decodedDecidesAlone(HoodieColumnRangeMetadata<Comparable> decoded) {
+    // A range has no flags of its own: those of the entry it was decoded from
+    return lastDecidesAlone;
   }
 
   @Override

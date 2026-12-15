@@ -44,7 +44,7 @@ private[hudi] class ColumnStatsRowReader extends ColumnStatsKeyReader[InternalRo
     decoders.computeIfAbsent(lookup.getValueSchema, (schema: HoodieSchema) => new ColumnStatsEntryDecoder(schema))
       .decode(lookup.getValueBytes, lookup.getValueOffset, lookup.getValueLength)
 
-  override protected def decidesAlone(row: InternalRow): Boolean = ColumnStatsRowReader.decidesAlone(row)
+  override protected def decodedDecidesAlone(row: InternalRow): Boolean = ColumnStatsRowReader.decidesAlone(row)
 
   // The converter reuses the row it returns
   override protected def fromColumnStats(columnStats: HoodieMetadataColumnStats): InternalRow = toRow(columnStats).map(_.copy()).orNull
