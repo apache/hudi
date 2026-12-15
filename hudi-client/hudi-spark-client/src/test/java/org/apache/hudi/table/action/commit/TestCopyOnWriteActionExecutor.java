@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.commit;
 
 import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.client.common.HoodieSparkEngineContext;
 import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
@@ -27,6 +28,7 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -34,6 +36,7 @@ import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
+import org.apache.hudi.common.table.view.TableFileSystemView.BaseFileOnlyView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.testutils.Transformations;
@@ -50,6 +53,7 @@ import org.apache.hudi.hadoop.HoodieParquetInputFormat;
 import org.apache.hudi.hadoop.utils.HoodieHiveUtils;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.io.HoodieCreateHandle;
+import org.apache.hudi.io.HoodieMergeHandle;
 import org.apache.hudi.io.HoodieWriteMergeHandle;
 import org.apache.hudi.io.MergeContext;
 import org.apache.hudi.keygen.BaseKeyGenerator;
@@ -77,6 +81,7 @@ import org.apache.spark.api.java.JavaSparkContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -104,7 +109,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @Slf4j
@@ -712,6 +722,94 @@ public class TestCopyOnWriteActionExecutor extends HoodieClientTestBase implemen
     @Override
     public List<String> getRecordKeyFieldNames() {
       return Collections.singletonList("_row_key");
+    }
+  }
+
+  /**
+   * For any index other than BUCKET, handleUpdate must route straight to the merge handle without looking up the
+   * latest base file: on executors that lookup is a remote file-system-view call, and only the bucket-index
+   * fallback to insert consults it.
+   */
+  @ParameterizedTest
+  @EnumSource(value = HoodieIndex.IndexType.class, names = {"BLOOM", "SIMPLE"})
+  public void testHandleUpdateSkipsBaseFileLookupForNonBucketIndex(HoodieIndex.IndexType indexType) {
+    HoodieWriteConfig config = makeHoodieClientConfigBuilder().withProps(makeIndexConfig(indexType)).build();
+    HoodieSparkCopyOnWriteTable table = spy((HoodieSparkCopyOnWriteTable) HoodieSparkTable.create(config, context, metaClient));
+    UpdateRoutingRecordingExecutor executor = new UpdateRoutingRecordingExecutor(context, config, table, makeNewCommitTime());
+    clearInvocations(table);
+
+    String fileId = UUID.randomUUID().toString();
+    HoodieRecord record = createSimpleRecord("key-0", "2016-01-31T03:16:41.415Z", 0);
+    assertThrows(MergeHandleRequestedException.class,
+        () -> executor.handleUpdate(record.getPartitionPath(), fileId, 1, Collections.singletonList(record).iterator()));
+
+    assertEquals(Collections.singletonList(fileId), executor.mergedFileIds);
+    assertEquals(Collections.emptyList(), executor.insertedFileIdPrefixes);
+    verify(table, never()).getBaseFileOnlyView();
+  }
+
+  /**
+   * With the bucket index, handleUpdate must still fall back to insert when the file group has no base file yet,
+   * and merge when it has one.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testHandleUpdateWithBucketIndexChecksBaseFile(boolean baseFileExists) throws Exception {
+    HoodieWriteConfig config = makeHoodieClientConfigBuilder().withProps(makeIndexConfig(HoodieIndex.IndexType.BUCKET)).build();
+    HoodieSparkCopyOnWriteTable table = spy((HoodieSparkCopyOnWriteTable) HoodieSparkTable.create(config, context, metaClient));
+    String fileId = UUID.randomUUID().toString();
+    HoodieRecord record = createSimpleRecord("key-0", "2016-01-31T03:16:41.415Z", 0);
+    String partitionPath = record.getPartitionPath();
+    if (baseFileExists) {
+      BaseFileOnlyView baseFileOnlyView = mock(BaseFileOnlyView.class);
+      when(baseFileOnlyView.getLatestBaseFile(partitionPath, fileId)).thenReturn(Option.of(mock(HoodieBaseFile.class)));
+      doReturn(baseFileOnlyView).when(table).getBaseFileOnlyView();
+    }
+    UpdateRoutingRecordingExecutor executor = new UpdateRoutingRecordingExecutor(context, config, table, makeNewCommitTime());
+    clearInvocations(table);
+
+    if (baseFileExists) {
+      assertThrows(MergeHandleRequestedException.class,
+          () -> executor.handleUpdate(partitionPath, fileId, 1, Collections.singletonList(record).iterator()));
+      assertEquals(Collections.singletonList(fileId), executor.mergedFileIds);
+      assertEquals(Collections.emptyList(), executor.insertedFileIdPrefixes);
+    } else {
+      executor.handleUpdate(partitionPath, fileId, 1, Collections.singletonList(record).iterator());
+      assertEquals(Collections.emptyList(), executor.mergedFileIds);
+      assertEquals(Collections.singletonList(fileId), executor.insertedFileIdPrefixes);
+    }
+    verify(table).getBaseFileOnlyView();
+  }
+
+  /**
+   * Thrown by {@link UpdateRoutingRecordingExecutor} in place of creating a merge handle, so a test can observe that
+   * handleUpdate chose the merge path without writing any file.
+   */
+  private static class MergeHandleRequestedException extends RuntimeException {
+  }
+
+  /**
+   * Upsert executor that records whether handleUpdate routed a file group to the merge handle or fell back to
+   * insert, instead of performing the write.
+   */
+  private static class UpdateRoutingRecordingExecutor extends SparkUpsertCommitActionExecutor {
+    private final List<String> mergedFileIds = new ArrayList<>();
+    private final List<String> insertedFileIdPrefixes = new ArrayList<>();
+
+    UpdateRoutingRecordingExecutor(HoodieSparkEngineContext context, HoodieWriteConfig config, HoodieTable table, String instantTime) {
+      super(context, config, table, instantTime, context.emptyHoodieData());
+    }
+
+    @Override
+    protected HoodieMergeHandle getUpdateHandle(String partitionPath, String fileId, long numUpdates, Iterator recordItr) {
+      mergedFileIds.add(fileId);
+      throw new MergeHandleRequestedException();
+    }
+
+    @Override
+    public Iterator<List<WriteStatus>> handleInsert(String idPfx, Iterator recordItr) {
+      insertedFileIdPrefixes.add(idPfx);
+      return Collections.emptyIterator();
     }
   }
 

@@ -455,9 +455,11 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
       return Collections.emptyIterator();
     }
 
-    // Pre-check: if the old file does not exist (which may happen in bucket index case), fallback to insert
-    if (!table.getBaseFileOnlyView().getLatestBaseFile(partitionPath, fileId).isPresent()
-        && HoodieIndex.IndexType.BUCKET.equals(config.getIndexType())) {
+    // Pre-check: if the old file does not exist (which may happen in bucket index case), fallback to insert.
+    // Test the index type first: the base-file lookup is a remote file-system-view call to the driver's
+    // timeline server on every update task, and its result is only consulted for the bucket index.
+    if (HoodieIndex.IndexType.BUCKET.equals(config.getIndexType())
+        && !table.getBaseFileOnlyView().getLatestBaseFile(partitionPath, fileId).isPresent()) {
       return handleInsert(fileId, recordItr);
     }
 
