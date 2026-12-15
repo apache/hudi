@@ -18,6 +18,7 @@
 
 package org.apache.hudi.io;
 
+import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.table.HoodieTable;
@@ -27,6 +28,8 @@ import java.io.Serializable;
 public class CreateHandleFactory<T, I, K, O> extends WriteHandleFactory<T, I, K, O> implements Serializable {
 
   private boolean preserveMetadata = false;
+  // Gives the handles the record context of the records they write, if set
+  private ReaderContextFactory<T> readerContextFactory;
 
   public CreateHandleFactory() {
     this(false);
@@ -36,12 +39,21 @@ public class CreateHandleFactory<T, I, K, O> extends WriteHandleFactory<T, I, K,
     this.preserveMetadata = preserveMetadata;
   }
 
+  public CreateHandleFactory(ReaderContextFactory<T> readerContextFactory) {
+    this(false);
+    this.readerContextFactory = readerContextFactory;
+  }
+
   @Override
   public HoodieWriteHandle<T, I, K, O> create(final HoodieWriteConfig hoodieConfig, final String commitTime,
                                               final HoodieTable<T, I, K, O> hoodieTable, final String partitionPath,
                                               final String fileIdPrefix, TaskContextSupplier taskContextSupplier) {
 
-    return new HoodieCreateHandle(hoodieConfig, commitTime, hoodieTable, partitionPath,
+    HoodieCreateHandle<T, I, K, O> handle = new HoodieCreateHandle<>(hoodieConfig, commitTime, hoodieTable, partitionPath,
         getNextFileId(fileIdPrefix), taskContextSupplier, preserveMetadata);
+    if (readerContextFactory != null) {
+      handle.setRecordContext(readerContextFactory.getContext().getRecordContext());
+    }
+    return handle;
   }
 }

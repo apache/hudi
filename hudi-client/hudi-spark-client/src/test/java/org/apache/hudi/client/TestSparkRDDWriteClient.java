@@ -248,7 +248,8 @@ class TestSparkRDDWriteClient extends SparkClientFunctionalTestHarness {
   }
 
   /**
-   * Test that initializeMetadataTable invokes reloadTableConfig when hasPartitionsStateChanged returns true.
+   * Test that initializeMetadataTable invokes reloadTableConfig and reloadIndexMetadata when hasPartitionsStateChanged
+   * returns true.
    */
   @Test
   public void testInitializeMetadataTableReloadsConfigWhenPartitionsStateChanged() throws Exception {
@@ -283,10 +284,10 @@ class TestSparkRDDWriteClient extends SparkClientFunctionalTestHarness {
       HoodieTableMetaClient reloadedMetaClient = HoodieTableMetaClient.reload(metaClient);
       int finalPartitionCount = reloadedMetaClient.getTableConfig().getMetadataPartitions().size();
 
-      // If partitions were bootstrapped (count increased), verify reloadTableConfig was called
-      if (finalPartitionCount > initialPartitionCount) {
-        org.mockito.Mockito.verify(spyMetaClient, org.mockito.Mockito.atLeastOnce()).reloadTableConfig();
-      }
+      // the partitions were bootstrapped (count increased), so reloadTableConfig and reloadIndexMetadata were called
+      assertTrue(finalPartitionCount > initialPartitionCount, "metadata partitions should be bootstrapped");
+      org.mockito.Mockito.verify(spyMetaClient, org.mockito.Mockito.atLeastOnce()).reloadTableConfig();
+      org.mockito.Mockito.verify(spyMetaClient, org.mockito.Mockito.atLeastOnce()).reloadIndexMetadata();
     }
   }
 

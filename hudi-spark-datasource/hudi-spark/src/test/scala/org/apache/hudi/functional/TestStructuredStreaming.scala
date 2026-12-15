@@ -258,6 +258,7 @@ class TestStructuredStreaming extends HoodieSparkClientTestBase {
       HoodieIndexConfig.INDEX_TYPE.key -> (if (partitioned) "RECORD_LEVEL_INDEX" else "GLOBAL_RECORD_LEVEL_INDEX"),
       HoodieMetadataConfig.DEFER_RLI_INIT_FOR_FRESH_TABLE.key -> "true",
       HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key -> "9600",
+      HoodieMetadataConfig.INDEX_ENTRY_SIZE_BYTES.key -> "48",
       minFileGroupProp -> "1",
       maxFileGroupProp -> "1000")
     val toDf = (records: java.util.List[HoodieRecord[_]]) =>

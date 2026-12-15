@@ -23,15 +23,19 @@ import org.apache.hudi.exception.HoodieIOException;
 import org.apache.flink.api.common.io.RichInputFormat;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.InputSplit;
+import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import java.io.IOException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -41,6 +45,38 @@ import static org.mockito.Mockito.when;
  * Tests for {@link HoodieLookupTableReader}.
  */
 class TestHoodieLookupTableReader {
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testReadsSplitsInOrderAcrossReloads() throws Exception {
+    RichInputFormat<RowData, InputSplit> inputFormat = mock(RichInputFormat.class);
+    InputSplit first = mock(InputSplit.class);
+    InputSplit empty = mock(InputSplit.class);
+    InputSplit last = mock(InputSplit.class);
+    when(inputFormat.createInputSplits(1)).thenReturn(new InputSplit[] {first, empty, last});
+    RowData firstRow = GenericRowData.of(1);
+    RowData lastRow = GenericRowData.of(2);
+    HoodieLookupTableReader reader = new HoodieLookupTableReader(() -> inputFormat, new Configuration());
+    InOrder order = inOrder(inputFormat);
+
+    for (int reload = 0; reload < 2; reload++) {
+      when(inputFormat.reachedEnd()).thenReturn(false, true, true, false, true);
+      when(inputFormat.nextRecord(null)).thenReturn(firstRow, lastRow);
+      try (HoodieLookupTableReader ignored = reader) {
+        reader.open();
+        assertSame(firstRow, reader.read(null));
+        assertSame(lastRow, reader.read(null));
+        assertNull(reader.read(null));
+      }
+      order.verify(inputFormat).open(first);
+      order.verify(inputFormat).close();
+      order.verify(inputFormat).open(empty);
+      order.verify(inputFormat).close();
+      order.verify(inputFormat).open(last);
+      order.verify(inputFormat).close();
+      order.verify(inputFormat).closeInputFormat();
+    }
+  }
 
   @Test
   @SuppressWarnings("unchecked")

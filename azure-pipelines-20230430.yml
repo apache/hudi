@@ -81,6 +81,7 @@ parameters:
       - 'org.apache.spark.sql.hudi.ddl'
       - 'org.apache.spark.sql.hudi.dml.schema'
       - 'org.apache.spark.sql.hudi.procedure'
+      - 'org.apache.spark.sql.hudi.streaming'
   - name: jacocoModules
     type: object
     default:
@@ -106,7 +107,8 @@ variables:
   # The aether.* properties drive maven-resolver's native HTTP transport (Maven 3.9+); the
   # maven.wagon.* ones are kept because this image's Maven version is not pinned and Maven 3.8
   # resolves through wagon, which reads only the latter. Each set is ignored by the other transport.
-  MVN_OPTS_INSTALL: '-T 3 -Phudi-platform-service -DskipTests $(BUILD_PROFILES) $(PLUGIN_OPTS) -Dmaven.wagon.httpconnectionManager.ttlSeconds=25 -Dmaven.wagon.http.retryHandler.count=5 -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=3000 -Daether.connector.http.retryHandler.intervalMax=30000 -Daether.connector.http.retryHandler.serviceUnavailable=429,500,502,503,504 -Daether.connector.http.connectionMaxTtl=25 -Dorg.eclipse.jetty.LEVEL=WARN'
+  # aether.connector.http.* is read by Maven 3.9, aether.transport.http.* by Maven 3.10+.
+  MVN_OPTS_INSTALL: '-T 3 -Phudi-platform-service -DskipTests $(BUILD_PROFILES) $(PLUGIN_OPTS) -Dmaven.wagon.httpconnectionManager.ttlSeconds=25 -Dmaven.wagon.http.retryHandler.count=5 -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=3000 -Daether.connector.http.retryHandler.intervalMax=30000 -Daether.connector.http.retryHandler.serviceUnavailable=429,500,502,503,504 -Daether.connector.http.connectionMaxTtl=25 -Daether.transport.http.retryHandler.count=5 -Daether.transport.http.retryHandler.interval=3000 -Daether.transport.http.retryHandler.intervalMax=30000 -Daether.transport.http.retryHandler.serviceUnavailable=429,500,502,503,504 -Daether.transport.http.connectionMaxTtl=25 -Dorg.eclipse.jetty.LEVEL=WARN'
   MVN_OPTS_TEST: '-fae -Pwarn-log $(BUILD_PROFILES) $(PLUGIN_OPTS)'
   JAVA_MVN_TEST_FILTER: '-DwildcardSuites=skipScalaTests -Dsurefire.failIfNoSpecifiedTests=false'
   SCALA_MVN_TEST_FILTER: '-Dtest=skipJavaTests -Dsurefire.failIfNoSpecifiedTests=false'

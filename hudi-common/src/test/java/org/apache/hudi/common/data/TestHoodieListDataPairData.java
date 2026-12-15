@@ -310,6 +310,19 @@ public class TestHoodieListDataPairData {
   }
 
   @Test
+  void testJoinOfEagerDataKeepsEveryPair() {
+    // The stream of eager data is parallel
+    List<Pair<Integer, Integer>> leftData = IntStream.range(0, 10000).mapToObj(i -> Pair.of(i % 3, i)).collect(Collectors.toList());
+    List<Pair<Integer, Pair<Integer, String>>> expected = leftData.stream().filter(pair -> pair.getKey() == 0)
+        .map(pair -> Pair.of(0, Pair.of(pair.getValue(), "matched"))).collect(Collectors.toList());
+    for (int i = 0; i < 10; i++) {
+      HoodiePairData<Integer, Pair<Integer, String>> joined = HoodieListPairData.eager(leftData)
+          .join(HoodieListPairData.eager(Collections.singletonList(Pair.of(0, "matched"))));
+      assertEquals(expected, joined.collectAsList());
+    }
+  }
+
+  @Test
   public void testForEachOnUnion() {
     HoodiePairData<Integer, Integer> left = HoodieListPairData.lazy(
         IntStream.range(0, 1000).mapToObj(i -> Pair.of(i, i)).collect(Collectors.toList()));

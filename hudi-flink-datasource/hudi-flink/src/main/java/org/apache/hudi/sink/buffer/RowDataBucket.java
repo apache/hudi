@@ -22,7 +22,6 @@ import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.table.action.commit.BucketInfo;
 
 import lombok.Getter;
-import org.apache.flink.runtime.operators.sort.QuickSort;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
 import org.apache.flink.util.MutableObjectIterator;
@@ -34,7 +33,7 @@ import java.io.IOException;
  * to minimize GC costs.
  */
 public class RowDataBucket {
-  private final StableSortBuffer dataBuffer;
+  private final RowDataBinaryBuffer dataBuffer;
   @Getter
   private final BucketInfo bucketInfo;
   private final BufferSizeDetector detector;
@@ -45,7 +44,7 @@ public class RowDataBucket {
 
   public RowDataBucket(
       String bucketId,
-      StableSortBuffer dataBuffer,
+      RowDataBinaryBuffer dataBuffer,
       BucketInfo bucketInfo,
       Double batchSize) {
     this.bucketId = bucketId;
@@ -59,12 +58,10 @@ public class RowDataBucket {
   }
 
   /**
-   * Sorts by record key, retaining arrival order for equal keys.
+   * Prepares the buffer for iteration, sorting by record key for layouts that require it.
    */
-  public void sort() throws IOException {
-    if (dataBuffer.size() > 1) {
-      new QuickSort().sort(dataBuffer);
-    }
+  public void sort() {
+    dataBuffer.sortIfNeeded();
   }
 
   public boolean writeRow(RowData rowData) throws IOException {

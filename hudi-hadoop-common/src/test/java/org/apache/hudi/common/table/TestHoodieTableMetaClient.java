@@ -339,6 +339,8 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     configs.put("hoodie.table.version", String.valueOf(version.versionCode()));
     configs.put("hoodie.table.recordkey.fields", "key");
     configs.put("hoodie.table.partition.fields", "partition");
+    configs.put("hoodie.datasource.write.partitionpath.timestamp.fractional.seconds",
+        String.valueOf(version.greaterThanOrEquals(HoodieTableVersion.TEN)));
     configs.put("hoodie.table.ordering.fields", "ts");
     configs.put("hoodie.table.keygenerator.type", "SIMPLE");
     configs.put("hoodie.meta.fields.mode", "ALL");
@@ -432,6 +434,8 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     props.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "timestamp");
     props.setProperty(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
         HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
+    String formatConfigKey = HoodieTableConfig.TABLE_FORMAT.key() + ".example.catalog";
+    props.setProperty(formatConfigKey, "value1");
 
     HoodieTableMetaClient metaClient1 = HoodieTableMetaClient.newTableBuilder()
         .fromProperties(props)
@@ -447,6 +451,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     assertEquals(metaClient1.getTableConfig().getTableType(), metaClient2.getTableConfig().getTableType());
     assertEquals(metaClient1.getTableConfig().getOrderingFields(), metaClient2.getTableConfig().getOrderingFields());
     assertEquals(HoodieTableConfig.TableStorageLayout.LSM_TREE, metaClient2.getTableConfig().getTableStorageLayout());
+    assertEquals("value1", metaClient2.getTableConfig().getProps().getProperty(formatConfigKey));
     // default table version should be current version
     assertEquals(HoodieTableVersion.current(), metaClient2.getTableConfig().getTableVersion());
   }
@@ -701,6 +706,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .withSourceFields(Collections.singletonList("c1"))
         .build());
     // the second meta client did not load the secondary index definition, and must not drop it
+    assertFalse(secondMetaClient.getIndexForMetadataPartition(secondaryIndexName).isPresent());
     secondMetaClient.buildIndexDefinition(HoodieIndexDefinition.newBuilder()
         .withIndexName(columnStatsIndexName)
         .withIndexType(columnStatsIndexName)
@@ -708,6 +714,10 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .withVersion(HoodieIndexVersion.getCurrentVersion(HoodieTableVersion.current(), columnStatsIndexName))
         .withSourceFields(Arrays.asList("c1", "c2"))
         .build());
+    // the first meta client sees the definition the second one wrote once it reloads the index definitions
+    assertFalse(firstMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());
+    firstMetaClient.reloadIndexMetadata();
+    assertTrue(firstMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());
     HoodieTableMetaClient reloadedMetaClient = HoodieTableMetaClient.reload(firstMetaClient);
     assertTrue(reloadedMetaClient.getIndexForMetadataPartition(secondaryIndexName).isPresent());
     assertTrue(reloadedMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());

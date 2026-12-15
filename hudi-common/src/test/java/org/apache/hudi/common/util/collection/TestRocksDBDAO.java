@@ -558,6 +558,36 @@ public class TestRocksDBDAO {
   }
 
   @Test
+  void testBinaryPrefixSearchValues() {
+    String family = "binary";
+    dbManager.addColumnFamily(family);
+    dbManager.writeBatch(batch -> {
+      dbManager.putRawKeyInBatch(batch, family, new byte[] {0, -1, 0}, "second");
+      dbManager.putRawKeyInBatch(batch, family, new byte[] {0, -1}, "first");
+      dbManager.putRawKeyInBatch(batch, family, new byte[] {1}, "next prefix");
+      dbManager.putRawKeyInBatch(batch, family, new byte[] {-1, 0}, "last");
+    });
+
+    // The upper bound for 00 ff is 01, which is itself a stored key.
+    assertEquals(Arrays.asList("first", "second"), scanValues(family, new byte[] {0, -1}));
+    assertTrue(scanValues(family, new byte[] {0, -2}).isEmpty());
+    assertEquals(Collections.singletonList("last"), scanValues(family, new byte[] {-1}));
+    assertEquals(Arrays.asList("first", "second", "next prefix", "last"), scanValues(family, new byte[0]));
+
+    IOException failure = new IOException("handler failed");
+    assertSame(failure, assertThrows(IOException.class, () ->
+        dbManager.prefixSearchValues(family, new byte[0], value -> {
+          throw failure;
+        })));
+  }
+
+  private List<String> scanValues(String family, byte[] prefix) {
+    List<String> values = new ArrayList<>();
+    dbManager.<String, RuntimeException>prefixSearchValues(family, prefix, values::add);
+    return values;
+  }
+
+  @Test
   public void testWithSerializableKey() {
     String prefix1 = "prefix1_";
     String prefix2 = "prefix2_";

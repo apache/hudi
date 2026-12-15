@@ -35,6 +35,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.util.CommonClientUtils;
 
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
@@ -80,7 +81,7 @@ public class HoodieAvroNativeCDCLogger implements HoodieCDCLogWriter<IndexedReco
         commitTime,
         partitionPath,
         storage,
-        config,
+        CommonClientUtils.getFileWriterConfig(config, tableConfig),
         cdcSchema,
         tableConfig.getBaseFileFormat(),
         parentPath,

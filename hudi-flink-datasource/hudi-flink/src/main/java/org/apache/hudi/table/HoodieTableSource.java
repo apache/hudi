@@ -100,6 +100,7 @@ import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
@@ -146,6 +147,7 @@ public class HoodieTableSource extends FileIndexReader implements
     SupportsFilterPushDown,
     LookupTableSource,
     SupportsReadingMetadata,
+    HoodieVectorSearchSupport,
     Serializable {
   private static final long serialVersionUID = 1L;
   private static final long NO_LIMIT_CONSTANT = -1;
@@ -243,6 +245,13 @@ public class HoodieTableSource extends FileIndexReader implements
    * @return the configured DataStream
    */
   private DataStream<RowData> produceNewSourceDataStream(StreamExecutionEnvironment execEnv) {
+    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      String queryType = conf.get(FlinkOptions.QUERY_TYPE);
+      if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(queryType) && !FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(queryType)) {
+        throw new HoodieException(String.format("Invalid query type : '%s', options ['%s', '%s'] are supported now", queryType,
+            FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_INCREMENTAL));
+      }
+    }
     HoodieSource<RowData> hoodieSource = createHoodieSource();
     DataStreamSource<RowData> source = execEnv.fromSource(
         hoodieSource, WatermarkStrategy.noWatermarks(), "hudi_source");
@@ -337,6 +346,7 @@ public class HoodieTableSource extends FileIndexReader implements
         .conf(conf)
         .path(path)
         .cdcEnabled(conf.get(FlinkOptions.CDC_ENABLED))
+        .resolvesSchemaVersions(!internalSchemaManager.getQuerySchema().isEmptySchema())
         .rowType(rowType)
         .startInstant(conf.get(FlinkOptions.READ_START_COMMIT))
         .endInstant(conf.get(FlinkOptions.READ_END_COMMIT))
@@ -435,6 +445,29 @@ public class HoodieTableSource extends FileIndexReader implements
             duration,
             conf
         ), asyncEnabled);
+  }
+
+  @Override
+  public VectorSearchRuntimeProvider getSearchRuntimeProvider(VectorSearchContext context) {
+    if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table requires query.type=snapshot");
+    }
+    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table does not support read.streaming.enabled=true");
+    }
+    if (OptionsResolver.isMorTable(conf) && FlinkOptions.REALTIME_SKIP_MERGE.equals(conf.get(FlinkOptions.MERGE_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a MERGE_ON_READ table does not support "
+          + FlinkOptions.MERGE_TYPE.key() + "=" + FlinkOptions.REALTIME_SKIP_MERGE);
+    }
+
+    return createVectorSearchFunction(context.getSearchColumns()[0][0]).asRuntimeProvider();
+  }
+
+  HoodieVectorSearchFunction createVectorSearchFunction(int searchColumnIndex) {
+    // Resolve CoW file paths or MoR splits once so all subtasks and retries search the same snapshot.
+    InputFormat<RowData, ?> snapshot = getBatchInputFormat();
+    return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(() -> snapshot, conf),
+        (RowType) getProducedDataType().notNull().getLogicalType(), searchColumnIndex);
   }
 
   private DataType getProducedDataType() {

@@ -17,9 +17,9 @@
 
 package org.apache.spark.sql.hudi.ddl
 
-import org.apache.hudi.{DataSourceWriteOptions, DefaultSparkRecordMerger, HoodieSparkUtils, QuickstartUtils}
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, DefaultSparkRecordMerger, HoodieFileIndex, HoodieSparkUtils, QuickstartUtils}
 import org.apache.hudi.common.config.HoodieStorageConfig
-import org.apache.hudi.common.model.{HoodieRecord, HoodieTableType}
+import org.apache.hudi.common.model.{HoodieRecord, HoodieTableType, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.table.{HoodieTableConfig, TableSchemaResolver}
 import org.apache.hudi.common.table.timeline.HoodieInstant
@@ -30,13 +30,16 @@ import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{Row, SaveMode, SparkSession}
+import org.apache.spark.sql.{HoodieCatalystExpressionUtils, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.functions.{arrays_zip, col, expr, lit}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.apache.spark.sql.types.{DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 import org.junit.jupiter.api.Assertions.assertEquals
+
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 
 import scala.collection.JavaConverters._
 
@@ -531,7 +534,6 @@ class TestSpark3DDL extends HoodieSparkSqlTestBase {
       Seq("cow", "mor").foreach { tableType =>
         withSparkSqlSessionConfig(
           "hoodie.schema.on.read.enable" -> "true",
-          "hoodie.datasource.write.schema.allow.auto.evolution.column.drop" -> "true",
           DataSourceWriteOptions.SPARK_SQL_INSERT_INTO_OPERATION.key -> "upsert") {
           val tableName = generateTableName
           val tablePath = s"${new Path(tmp.getCanonicalPath, tableName).toUri.toString}"
@@ -589,9 +591,7 @@ class TestSpark3DDL extends HoodieSparkSqlTestBase {
   test("Test alter column by add rename and drop") {
     withTempDir { tmp =>
       Seq("cow", "mor").foreach { tableType =>
-        withSparkSqlSessionConfig(
-          "hoodie.schema.on.read.enable" -> "true",
-          "hoodie.datasource.write.schema.allow.auto.evolution.column.drop" -> "true") {
+        withSparkSqlSessionConfig("hoodie.schema.on.read.enable" -> "true") {
           val tableName = generateTableName
           val tablePath = s"${new Path(tmp.getCanonicalPath, tableName).toUri.toString}"
           spark.sql(
@@ -668,6 +668,114 @@ class TestSpark3DDL extends HoodieSparkSqlTestBase {
     new TableSchemaResolver(metaClient).getTableInternalSchemaFromCommitMetadata.get.getMaxColumnId
   }
 
+  test("Test rename and drop column under default write configs") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        // A rename or a drop is an explicit schema change, so it must not need the column drop config of the write path
+        assert(!spark.sessionState.conf.contains(HoodieWriteConfig.SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP.key))
+        withSparkSqlSessionConfig("hoodie.schema.on.read.enable" -> "true") {
+          val tableName = generateTableName
+          val tablePath = s"${new Path(tmp.getCanonicalPath, tableName).toUri.toString}"
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  name string,
+               |  price double,
+               |  ts long
+               |) using hudi
+               | location '$tablePath'
+               | options (
+               |  type = '$tableType',
+               |  primaryKey = 'id',
+               |  orderingFields = 'ts'
+               | )
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 1000)")
+
+          spark.sql(s"alter table $tableName rename column price to newprice")
+          spark.sql(s"alter table $tableName drop column name")
+          assertResult(Seq("id", "newprice", "ts"))(
+            spark.table(tableName).schema.fieldNames.toSeq.filterNot(f => HoodieRecord.HOODIE_META_COLUMNS.contains(f)))
+          checkAnswer(createTestResult(tableName))(Seq(1, 10.0, 1000))
+
+          // Each DDL is its own ALTER_SCHEMA commit, and nothing is left pending on the timeline
+          val timeline = createMetaClient(spark, tablePath).getActiveTimeline
+          assertEquals(0, timeline.filterInflightsAndRequested().countInstants())
+          val operations = timeline.getCommitsTimeline.filterCompletedInstants().getInstants.asScala
+            .map(instant => timeline.readCommitMetadata(instant).getOperationType)
+          assertEquals(Seq(WriteOperationType.ALTER_SCHEMA, WriteOperationType.ALTER_SCHEMA), operations.drop(1))
+        }
+      }
+    }
+  }
+
+  test("Test data skipping ignores stale column stats after a column name is reused") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        Seq("drop", "rename").foreach { freeName =>
+          val tableName = generateTableName
+          val tablePath = s"${new Path(tmp.getCanonicalPath, tableName).toUri.toString}"
+          withSQLConf("hoodie.schema.on.read.enable" -> "true",
+            HoodieWriteConfig.SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP.key -> "true",
+            "hoodie.parquet.small.file.limit" -> "0",
+            "hoodie.metadata.enable" -> "true",
+            "hoodie.metadata.index.column.stats.enable" -> "true",
+            DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true") {
+            spark.sql(
+              s"""
+                 |create table $tableName (id int, value string) using hudi
+                 | location '$tablePath'
+                 | options (type = '$tableType', primaryKey = 'id')
+               """.stripMargin)
+            spark.sql(s"insert into $tableName values (1, 'old')")
+            // Free the name "value", then reuse it for a new column: the first file holds stats of the old column
+            // under that name, while the new column reads as null in it
+            if (freeName == "drop") {
+              spark.sql(s"alter table $tableName drop column value")
+            } else {
+              spark.sql(s"alter table $tableName rename column value to old_value")
+            }
+            spark.sql(s"alter table $tableName add columns (value string)")
+            if (freeName == "drop") {
+              spark.sql(s"insert into $tableName values (2, 'new')")
+            } else {
+              spark.sql(s"insert into $tableName values (2, null, 'new')")
+            }
+
+            checkAnswer(s"select id, value from $tableName order by id")(Seq(1, null), Seq(2, "new"))
+            checkAnswer(s"select id, value from $tableName where value is null")(Seq(1, null))
+            checkAnswer(s"select id from $tableName where value is null or value = 'zzz'")(Seq(1))
+            if (freeName == "rename") {
+              checkAnswer(s"select id, old_value from $tableName where old_value = 'old'")(Seq(1, "old"))
+            }
+
+            // The stats of the file written after the new column was added are still used
+            val fileIndex = HoodieFileIndex(spark, createMetaClient(spark, tablePath), None,
+              Map("path" -> tablePath, DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true",
+                "hoodie.schema.on.read.enable" -> "true", "hoodie.metadata.enable" -> "true"),
+              includeLogFiles = true)
+            def candidateFileSliceCount(predicate: String): Int = {
+              val filter = HoodieCatalystExpressionUtils.resolveExpr(spark, predicate, fileIndex.schema)
+              fileIndex.filterFileSlices(Seq(filter), Seq.empty).map(_._2.size).sum
+            }
+            assertEquals(2, candidateFileSliceCount("id > 0"))
+            assertEquals(1, candidateFileSliceCount("value is null"))
+            assertEquals(1, candidateFileSliceCount("value = 'zzz'"))
+
+            // A time-travel instant in seconds is ordered among the schema version ids in milliseconds the way
+            // the timeline orders it, so the query reading with the latest schema still leaves out the stale stats
+            val secondsFormat = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+            val lastInstant = createMetaClient(spark, tablePath).getActiveTimeline.getCommitsTimeline
+              .filterCompletedInstants.lastInstant.get.requestedTime
+            val instantInSeconds = LocalDateTime.parse(lastInstant.take(14), secondsFormat).plusSeconds(1).format(secondsFormat)
+            checkAnswer(s"select id from $tableName timestamp as of '$instantInSeconds' where value is null")(Seq(1))
+          }
+        }
+      }
+    }
+  }
+
   test("Test alter column nullability") {
     withTempDir { tmp =>
       Seq("cow", "mor").foreach { tableType =>
@@ -699,9 +807,7 @@ class TestSpark3DDL extends HoodieSparkSqlTestBase {
   test("Test alter column multiple times") {
     withTempDir { tmp =>
       Seq("cow", "mor").foreach { tableType =>
-        withSparkSqlSessionConfig(
-          "hoodie.schema.on.read.enable" -> "true",
-          "hoodie.datasource.write.schema.allow.auto.evolution.column.drop" -> "true") {
+        withSparkSqlSessionConfig("hoodie.schema.on.read.enable" -> "true") {
           val tableName = generateTableName
           val tablePath = s"${new Path(tmp.getCanonicalPath, tableName).toUri.toString}"
           spark.sql(
@@ -738,7 +844,6 @@ class TestSpark3DDL extends HoodieSparkSqlTestBase {
   test("Test alter column with complex schema") {
     withTempDir { tmp =>
       withSQLConf(DataSourceWriteOptions.SPARK_SQL_INSERT_INTO_OPERATION.key -> "upsert",
-        "hoodie.datasource.write.schema.allow.auto.evolution.column.drop" -> "true",
         "hoodie.schema.on.read.enable" -> "true",
         "spark.sql.parquet.enableNestedColumnVectorizedReader" -> "false") {
         val tableName = generateTableName

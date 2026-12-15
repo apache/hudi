@@ -238,6 +238,11 @@ public class SparkRDDWriteClient<T> extends
   }
 
   @Override
+  protected boolean writesPreppedRecordsAsDeletesAndInserts(WriteOperationType writeOperationType) {
+    return writeOperationType == WriteOperationType.UPSERT_PREPPED || writeOperationType == WriteOperationType.DELETE_PREPPED;
+  }
+
+  @Override
   public JavaRDD<WriteStatus> insert(JavaRDD<HoodieRecord<T>> records, String instantTime) {
     HoodieTable<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> table =
         initTable(WriteOperationType.INSERT, Option.ofNullable(instantTime));
@@ -394,6 +399,9 @@ public class SparkRDDWriteClient<T> extends
       if (writer.isInitialized()) {
         if (writer.hasPartitionsStateChanged()) {
           metaClient.reloadTableConfig();
+          // the writer may have registered the definition of an index created through write options: the table of
+          // this write must see it, for the write handles to collect the secondary index stats of streaming writes
+          metaClient.reloadIndexMetadata();
         }
         if (config.getMetadataConfig().isInlineTableServicesEnabled()) {
           writer.performTableServices(inFlightInstantTimestamp);

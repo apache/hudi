@@ -19,7 +19,7 @@ package org.apache.hudi
 
 import org.apache.hudi.DataSourceReadOptions._
 import org.apache.hudi.HoodieConversionUtils.toJavaOption
-import org.apache.hudi.SparkHoodieTableFileIndex.{deduceQueryType, extractEqualityPredicatesLiteralValues, generateFieldMap, haveProperPartitionValues, shouldListLazily, shouldUsePartitionPathPrefixAnalysis, shouldValidatePartitionColumns}
+import org.apache.hudi.SparkHoodieTableFileIndex.{deduceQueryType, extractEqualityPredicatesLiteralValues, generateFieldMap, haveProperPartitionValues, isEqualityWithDefaultPartitionValue, shouldListLazily, shouldUsePartitionPathPrefixAnalysis, shouldValidatePartitionColumns}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.{HoodieCommonConfig, TypedProperties}
 import org.apache.hudi.common.engine.HoodieEngineContext
@@ -30,7 +30,7 @@ import org.apache.hudi.common.schema.internal.Types.RecordType
 import org.apache.hudi.common.schema.internal.utils.Conversions
 import org.apache.hudi.common.table.{HoodieTableMetaClient, TableSchemaResolver}
 import org.apache.hudi.common.table.timeline.HoodieTimeline
-import org.apache.hudi.common.util.ReflectionUtils
+import org.apache.hudi.common.util.{PartitionPathEncodeUtils, ReflectionUtils, StringUtils}
 import org.apache.hudi.common.util.ValidationUtils.checkState
 import org.apache.hudi.config.HoodieBootstrapConfig.DATA_QUERIES_ONLY
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
@@ -129,6 +129,13 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
   protected lazy val usePartitionValueExtractorOnRead = configProperties.getBoolean(
     DataSourceReadOptions.USE_PARTITION_VALUE_EXTRACTOR_ON_READ.key(),
     DataSourceReadOptions.USE_PARTITION_VALUE_EXTRACTOR_ON_READ.defaultValue().toBoolean)
+
+  /**
+   * Whether the partition values are parsed by the table's partition value extractor, which may read the default
+   * partition back as a value other than null.
+   */
+  lazy val parsesPartitionValuesWithExtractor: Boolean = usePartitionValueExtractorOnRead &&
+    !StringUtils.isNullOrEmpty(metaClient.getTableConfig.getPartitionExtractorClass.orElse(""))
 
   lazy val isPartitionListingViaCatalogEnabled: Boolean = {
     configProperties.getBoolean(FILE_INDEX_PARTITION_LISTING_VIA_CATALOG.key,
@@ -289,7 +296,14 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
         logInfo("Partition path prefix analysis is disabled; falling back to fetching all partitions")
         getAllQueryPartitionPaths.asScala
       } else {
-        tryPushDownPartitionPredicates(partitionColumnNames, partitionPruningPredicates)
+        // NOTE: Partition paths are matched by their bytes, so a predicate over a string of a non-binary collation
+        //       can not narrow the listing. The pruning below still applies it, under its collation
+        val pushablePredicates = partitionPruningPredicates.filterNot(hasNonBinaryCollation)
+        if (pushablePredicates.isEmpty) {
+          getAllQueryPartitionPaths.asScala
+        } else {
+          tryPushDownPartitionPredicates(partitionColumnNames, pushablePredicates)
+        }
       }
 
       // NOTE: In some cases, like for ex, when non-encoded slash '/' is used w/in the partition column's value,
@@ -331,6 +345,14 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
   //   nested_record.level = 'INFO'   → GetStructField path "nested_record.level" → true
   //   nested_record.nested_int = 10  → GetStructField path "nested_record.nested_int" → false
   //   IsNotNull(nested_record)       → AttributeReference "nested_record" not in partitionColumnNames → false
+  /**
+   * Whether the expression holds a string whose collation does not compare or order by its UTF-8 bytes (Spark 4,
+   * for ex "a" = "A" under UTF8_LCASE). Partition paths, index stats and index keys are byte-ordered, so such a
+   * predicate can not be matched against them
+   */
+  protected def hasNonBinaryCollation(expr: Expression): Boolean =
+    expr.find(e => sparkAdapter.hasNonBinaryCollation(e.dataType)).isDefined
+
   private def referencesOnlyPartitionColumns(expr: Expression): Boolean = {
     val resolve = spark.sessionState.analyzer.resolver
     val partitionColumnNames = getPartitionColumns
@@ -434,6 +456,16 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
   // We can deduce full partition-path w/o doing a single listing: `us/2022-01-01`, and then push down
   // these filters when listing `us/2022-01-01` to get the directory 'us/2022-01-01/06'
   private def tryPushDownPartitionPredicates(partitionColumnNames: Seq[String], partitionColumnPredicates: Seq[Expression]): Seq[PartitionPath] = {
+    // An empty value is written to the default partition, whose value reads back as null, so an equality with an
+    // empty or default partition literal matches no partition
+    if (!parsesPartitionValuesWithExtractor && partitionColumnPredicates.exists(isEqualityWithDefaultPartitionValue)) {
+      Seq.empty
+    } else {
+      pushDownPartitionPredicates(partitionColumnNames, partitionColumnPredicates)
+    }
+  }
+
+  private def pushDownPartitionPredicates(partitionColumnNames: Seq[String], partitionColumnPredicates: Seq[Expression]): Seq[PartitionPath] = {
     // Static partition-path prefix is defined as a prefix of the full partition-path where only
     // first N partition columns (in-order) have proper (static) values bound in equality predicates,
     // allowing in turn to build such prefix to be used in subsequent filtering
@@ -646,6 +678,16 @@ object SparkHoodieTableFileIndex extends SparkAdapterSupport {
       }
 
       toStructType(root)
+    }
+  }
+
+  private def isEqualityWithDefaultPartitionValue(predicate: Expression): Boolean = {
+    def isDefaultPartitionValue(value: Any): Boolean = value != null &&
+      (value.toString.isEmpty || value.toString == PartitionPathEncodeUtils.DEFAULT_PARTITION_PATH)
+    predicate match {
+      case EqualTo(_: AttributeReference, Literal(value, StringType)) => isDefaultPartitionValue(value)
+      case EqualTo(Literal(value, StringType), _: AttributeReference) => isDefaultPartitionValue(value)
+      case _ => false
     }
   }
 

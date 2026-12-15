@@ -19,6 +19,7 @@
 package org.apache.hudi.io.cdc;
 
 import org.apache.hudi.common.avro.AvroRecordContext;
+import org.apache.hudi.common.engine.LocalTaskContextSupplier;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -29,20 +30,34 @@ import org.apache.hudi.common.table.cdc.HoodieCDCOperation;
 import org.apache.hudi.common.table.cdc.HoodieCDCSupplementalLoggingMode;
 import org.apache.hudi.common.table.log.LogFileCreationCallback;
 import org.apache.hudi.common.table.read.BufferedRecord;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
 import org.apache.avro.Schema;
+import org.apache.avro.SchemaBuilder;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
+import org.apache.parquet.avro.AvroParquetReader;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.ParquetReader;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.schema.MessageType;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -152,6 +167,66 @@ public class TestHoodieNativeCDCLoggers {
       assertCDCRecord((GenericRecord) cdcRecords.get(2), mode, HoodieCDCOperation.DELETE, "id-3",
           oldRecord, null);
       verify(writer).close();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testLoggersWriteThreeLevelListsForTableFormatOfTable(boolean engineNative, @TempDir java.nio.file.Path tmpDir)
+      throws Exception {
+    HoodieSchema dataSchema = HoodieSchema.fromAvroSchema(SchemaBuilder.record("rec").fields()
+        .requiredString("id")
+        .name("values").type().array().items().nullable().intType().noDefault()
+        .endRecord());
+    HoodieSchema schemaWithMetadata = HoodieSchemaUtils.addMetadataFields(dataSchema);
+    // The write config does not name the table format, the table config does
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withPath(tmpDir.toString()).build();
+    assertFalse(config.contains(HoodieTableConfig.TABLE_FORMAT));
+    HoodieTableConfig tableConfig = tableConfig(HoodieCDCSupplementalLoggingMode.DATA_BEFORE_AFTER);
+    when(tableConfig.contains(HoodieTableConfig.TABLE_FORMAT)).thenReturn(true);
+    when(tableConfig.getString(HoodieTableConfig.TABLE_FORMAT)).thenReturn("test-format");
+    HoodieStorage storage = HoodieTestUtils.getStorage(tmpDir.toString());
+    StoragePath partitionPath = new StoragePath(tmpDir.toString(), "partition");
+    GenericRecord oldRecord = new GenericData.Record(schemaWithMetadata.toAvroSchema());
+    oldRecord.put(HoodieRecord.RECORD_KEY_METADATA_FIELD, "id-1");
+    oldRecord.put("id", "id-1");
+    oldRecord.put("values", Arrays.asList(1, null, 3));
+    GenericRecord newRecord = new GenericData.Record(schemaWithMetadata.toAvroSchema());
+    newRecord.put(HoodieRecord.RECORD_KEY_METADATA_FIELD, "id-1");
+    newRecord.put("id", "id-1");
+    newRecord.put("values", Arrays.asList(null, 7));
+
+    if (engineNative) {
+      HoodieNativeCDCLogger<IndexedRecord> logger = new HoodieNativeCDCLogger<>(
+          COMMIT_TIME, config, tableConfig, "partition", storage, schemaWithMetadata, partitionPath,
+          "file-1", "1-0-1", new LogFileCreationCallback() {
+          }, new LocalTaskContextSupplier(), new AvroRecordContext(), HoodieRecord.HoodieRecordType.AVRO);
+      logger.put("id-1", bufferedRecord(oldRecord), Option.of(bufferedRecord(newRecord)));
+      logger.close();
+    } else {
+      HoodieAvroNativeCDCLogger logger = new HoodieAvroNativeCDCLogger(
+          COMMIT_TIME, config, tableConfig, "partition", storage, schemaWithMetadata, partitionPath,
+          "file-1", "1-0-1", new LogFileCreationCallback() {
+          }, new LocalTaskContextSupplier());
+      logger.put("id-1", oldRecord, Option.of(newRecord));
+      logger.close();
+    }
+
+    List<StoragePathInfo> cdcFiles = storage.listDirectEntries(partitionPath);
+    assertEquals(1, cdcFiles.size());
+    Path cdcFile = new Path(cdcFiles.get(0).getPath().toUri());
+    Configuration conf = new Configuration();
+    try (ParquetFileReader reader = ParquetFileReader.open(HadoopInputFile.fromPath(cdcFile, conf))) {
+      MessageType schema = reader.getFooter().getFileMetaData().getSchema();
+      // "list" is the repeated field of the three-level layout, "array" the one of the legacy two-level layout
+      assertEquals("list", schema.getType(CDC_BEFORE_IMAGE).asGroupType().getType("values").asGroupType().getType(0).getName());
+      assertEquals("list", schema.getType(CDC_AFTER_IMAGE).asGroupType().getType("values").asGroupType().getType(0).getName());
+    }
+    try (ParquetReader<GenericRecord> reader = AvroParquetReader.<GenericRecord>builder(HadoopInputFile.fromPath(cdcFile, conf)).build()) {
+      GenericRecord cdcRecord = reader.read();
+      assertEquals(Arrays.asList(1, null, 3), new ArrayList<>((List<?>) ((GenericRecord) cdcRecord.get(CDC_BEFORE_IMAGE)).get("values")));
+      assertEquals(Arrays.asList(null, 7), new ArrayList<>((List<?>) ((GenericRecord) cdcRecord.get(CDC_AFTER_IMAGE)).get("values")));
+      assertNull(reader.read());
     }
   }
 

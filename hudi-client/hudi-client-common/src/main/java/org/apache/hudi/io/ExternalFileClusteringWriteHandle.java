@@ -80,7 +80,11 @@ public class ExternalFileClusteringWriteHandle<T extends HoodieRecordPayload, I,
       executionConfigs.put(PREV_COMMIT, prevCommit);
       executionConfigs.put(TIME_TAKEN, timer.endTimer());
 
-      this.writeStatus = generateWriteStatus(path.toString(), partitionPath, executionConfigs);
+      WriteStatus generatedWriteStatus = generateWriteStatus(path.toString(), partitionPath, executionConfigs);
+      // the handle preserves the metadata of the rows it copies, so the streaming metadata update reads no secondary
+      // keys from the file it wrote
+      generatedWriteStatus.getIndexStats().setSecondaryKeysPreserved(writeStatus.getIndexStats().isSecondaryKeysPreserved());
+      this.writeStatus = generatedWriteStatus;
       log.info(String.format("ExternalFileClusteringWriteHandle for partitionPath %s fileID %s, took %d ms.",
           writeStatus.getStat().getPartitionPath(), writeStatus.getStat().getFileId(),
           writeStatus.getStat().getRuntimeStats().getTotalCreateTime()));

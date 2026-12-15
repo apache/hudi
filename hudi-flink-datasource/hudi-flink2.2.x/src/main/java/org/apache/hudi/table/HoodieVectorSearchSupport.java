@@ -16,18 +16,10 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.sink.utils;
+package org.apache.hudi.table;
 
-import org.apache.flink.table.data.RowData;
-import org.apache.flink.table.runtime.generated.RecordComparator;
+import org.apache.flink.table.connector.source.VectorSearchTableSource;
 
-/**
- * An implementation of @{code RecordComparator} for {@code StableSortBuffer} in case sort is not needed,
- * and the returned iterator follows natural order as inserted.
- */
-public class NaturalOrderRecordComparator implements RecordComparator {
-  @Override
-  public int compare(RowData rowData, RowData rowData1) {
-    return 0;
-  }
+/** Exposes the native Flink vector search source contract. */
+public interface HoodieVectorSearchSupport extends VectorSearchTableSource {
 }

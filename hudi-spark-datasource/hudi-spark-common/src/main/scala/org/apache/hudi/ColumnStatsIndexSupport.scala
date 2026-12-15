@@ -18,16 +18,22 @@
 package org.apache.hudi
 
 import org.apache.hudi.ColumnStatsIndexSupport._
-import org.apache.hudi.HoodieCatalystUtils.{withPersistedData, withPersistedDataset}
+import org.apache.hudi.HoodieCatalystUtils.withPersistedData
 import org.apache.hudi.HoodieConversionUtils.toScalaOption
 import org.apache.hudi.avro.model._
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.data.{HoodieData, HoodieListData}
+import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.function.SerializableFunction
 import org.apache.hudi.common.model.{FileSlice, HoodieIndexDefinition, HoodieRecord}
 import org.apache.hudi.common.schema.HoodieSchema
+import org.apache.hudi.common.schema.internal.InternalSchema
+import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager
+import org.apache.hudi.common.schema.internal.utils.SerDeHelper
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.table.timeline.InstantComparison.{compareTimestamps, GREATER_THAN_OR_EQUALS, LESSER_THAN_OR_EQUALS}
 import org.apache.hudi.common.util.BinaryUtil.toBytes
+import org.apache.hudi.common.util.StringUtils
 import org.apache.hudi.common.util.ValidationUtils.checkState
 import org.apache.hudi.common.util.collection
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
@@ -35,7 +41,7 @@ import org.apache.hudi.data.HoodieJavaRDD
 import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType}
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.getValidIndexedColumns
-import org.apache.hudi.metadata.stats.{SparkValueMetadataUtils, ValueMetadata, ValueType}
+import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata, ValueType}
 import org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata
 import org.apache.hudi.util.JFunction
 
@@ -48,6 +54,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.StorageLevel
+import org.slf4j.LoggerFactory
 
 import java.nio.ByteBuffer
 
@@ -55,16 +62,25 @@ import scala.collection.JavaConverters._
 import scala.collection.immutable.TreeSet
 import scala.collection.mutable.ListBuffer
 import scala.collection.parallel.mutable.ParHashMap
+import scala.util.Try
 
 class ColumnStatsIndexSupport(spark: SparkSession,
                               tableSchema: StructType,
                               schema: HoodieSchema,
                               @transient metadataConfig: HoodieMetadataConfig,
                               @transient metaClient: HoodieTableMetaClient,
-                              allowCaching: Boolean = false)
+                              allowCaching: Boolean = false,
+                              resolveColumnsById: Boolean = false,
+                              queryInstant: Option[String] = None)
   extends SparkBaseIndexSupport(spark, metadataConfig, metaClient) {
 
   @transient private lazy val cachedColumnStatsIndexViews: ParHashMap[Seq[String], DataFrame] = ParHashMap()
+
+  // Computed on first use and dropped by [[invalidateCaches]], since a later schema change can reuse a column name
+  private var cachedStatsValidFromInstants: Option[Map[String, String]] = None
+
+  // Columns whose statistics are left out below table version 10 that a warning named already
+  private var loggedUnreliableStatsColumns: Set[String] = Set.empty
 
   // NOTE: Since [[metadataConfig]] is transient this has to be eagerly persisted, before this will be passed
   //       on to the executor
@@ -96,7 +112,7 @@ class ColumnStatsIndexSupport(spark: SparkSession,
       //       when loading the Column Statistics Index
       val prunedFileNamesOpt = if (shouldPushDownFilesFilter) Some(prunedFileNames) else None
       val getValidIndexedColumnsFunc: HoodieIndexDefinition => Seq[String] = { indexDefinition =>
-        getValidIndexedColumns(indexDefinition, schema, metaClient.getTableConfig).asScala.toSeq
+        withoutUnreliableStatsColumns(getValidIndexedColumns(indexDefinition, schema, metaClient.getTableConfig).asScala.toSeq)
       }
       loadTransposed(queryReferencedColumns, readInMemory, Some(prunedPartitions), prunedFileNamesOpt) { transposedColStatsDF =>
         Some(getCandidateFiles(transposedColStatsDF, queryFilters, prunedFileNames, getValidIndexedColumnsFunc))
@@ -109,6 +125,54 @@ class ColumnStatsIndexSupport(spark: SparkSession,
   override def invalidateCaches(): Unit = {
     cachedColumnStatsIndexViews.foreach { case (_, df) => df.unpersist() }
     cachedColumnStatsIndexViews.clear()
+    cachedStatsValidFromInstants = None
+  }
+
+  /**
+   * Returns, for the columns of the query schema whose name belonged to another column in an earlier schema
+   * version, the instant from which files hold statistics of the query's column under that name. Empty
+   * unless the query matches file columns to its own by field id (schema-on-read), as only then can the statistics
+   * a file holds under a column name describe a different column. See [[getStatsValidFromInstants]].
+   */
+  private def statsValidFromInstants: Map[String, String] = {
+    if (cachedStatsValidFromInstants.isEmpty) {
+      cachedStatsValidFromInstants = Some(if (resolveColumnsById) {
+        val historyStr = new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr
+        if (StringUtils.isNullOrEmpty(historyStr)) {
+          Map.empty
+        } else {
+          getStatsValidFromInstants(SerDeHelper.parseSchemas(historyStr), queryInstant)
+        }
+      } else {
+        Map.empty
+      })
+    }
+    cachedStatsValidFromInstants.get
+  }
+
+  /**
+   * Returns the given indexed columns without those writers below table version 10 can have stored wrong statistics
+   * for, if the table is below version 10, see [[HoodieColumnRangeMetadata.hasReliableStatsOfAllTypes]]. Data skipping
+   * takes the columns left out as not indexed, so it keeps every file and partition for predicates on them.
+   */
+  protected def withoutUnreliableStatsColumns(indexedColumns: Seq[String]): Seq[String] = {
+    val tableVersion = metaClient.getTableConfig.getTableVersion
+    if (HoodieColumnRangeMetadata.hasReliableStatsOfAllTypes(tableVersion)) {
+      indexedColumns
+    } else {
+      // A column that cannot be found in the table schema is left out as well
+      val unreliableStatsColumns = indexedColumns.filter(c => !HoodieColumnRangeMetadata.isMetaColumnWithReliableStats(c)
+        && Try(HoodieSchemaUtils.getSchemaForField(tableSchema, c).getValue.dataType).toOption.forall(isTypeWithUnreliableStats(c, _)))
+      val newColumns = unreliableStatsColumns.filterNot(loggedUnreliableStatsColumns.contains)
+      if (newColumns.nonEmpty) {
+        log.warn("Ignoring {} of columns {} of {}: the table is at version {}, whose writers may have stored wrong statistics for "
+          + "FLOAT, DOUBLE, string and binary columns. Upgrading the table to version 10 rebuilds column_stats and partition_stats "
+          + "and restores data skipping on these columns.",
+          getIndexName.toLowerCase(java.util.Locale.ROOT), newColumns.mkString(", "), metaClient.getBasePath, Integer.valueOf(tableVersion.versionCode))
+        loggedUnreliableStatsColumns ++= newColumns
+      }
+      indexedColumns.filterNot(unreliableStatsColumns.contains)
+    }
   }
 
   /**
@@ -159,19 +223,16 @@ class ColumnStatsIndexSupport(spark: SparkSession,
             spark.createDataFrame(rdd, indexSchema)
           }
 
+          // NOTE: Each lookup runs a single action over the view, so only a cached view is persisted. A view read
+          //       in memory is a [[LocalRelation]] that Spark filters and projects on the driver; persisting it
+          //       would turn every action over it into a Spark job.
           if (allowCaching) {
             cachedColumnStatsIndexViews.put(targetColumns, df)
-            // NOTE: Instead of collecting the rows from the index and hold them in memory, we instead rely
-            //       on Spark as (potentially distributed) cache managing data lifecycle, while we simply keep
-            //       the referenced to persisted [[DataFrame]] instance
-            df.persist(StorageLevel.MEMORY_ONLY)
-
-            block(df)
-          } else {
-            withPersistedDataset(df) {
-              block(df)
+            if (!shouldReadInMemory) {
+              df.persist(StorageLevel.MEMORY_ONLY)
             }
           }
+          block(df)
         }
     }
   }
@@ -240,6 +301,7 @@ class ColumnStatsIndexSupport(spark: SparkSession,
     // NOTE: This is a trick to avoid pulling all of [[ColumnStatsIndexSupport]] object into the lambdas'
     //       closures below
     val indexedColumns = this.indexedColumns
+    val statsValidFromInstants = this.statsValidFromInstants
 
     // NOTE: It's crucial to maintain appropriate ordering of the columns
     //       matching table layout: hence, we cherry-pick individual columns
@@ -253,7 +315,14 @@ class ColumnStatsIndexSupport(spark: SparkSession,
     val useJava8api = spark.sessionState.conf.datetimeJava8ApiEnabled
     val transposedRows: HoodieData[Row] = colStatsRecords
       //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
-      .filter(JFunction.toJavaSerializableFunction(r => sortedTargetColumnsSet.contains(r.getColumnName)))
+      // Statistics a file holds under a name that then belonged to another column are left out, so the file
+      // has none for the query's column, the same as a file written before the column existed. So are statistics
+      // without min / max for non-null values: those values are unknown. And so are those of a type the column has
+      // been changed from, if its min / max do not bound the values of the new type
+      .filter(JFunction.toJavaSerializableFunction(r => sortedTargetColumnsSet.contains(r.getColumnName)
+        && statsValidFromInstants.get(r.getColumnName).forall(isWrittenSince(r.getFileName, _))
+        && !HoodieColumnRangeMetadata.hasUnknownValues(r)
+        && canBoundColumn(r, sortedTargetColDataTypeMap(r.getColumnName).dataType)))
       .mapToPair(JFunction.toJavaSerializableFunctionPairOut(r => {
         if (r.getMinValue == null && r.getMaxValue == null) {
           // Corresponding row could be null in either of the 2 cases
@@ -393,7 +462,75 @@ class ColumnStatsIndexSupport(spark: SparkSession,
 }
 
 object ColumnStatsIndexSupport {
+  private val log = LoggerFactory.getLogger(classOf[ColumnStatsIndexSupport])
+
   val INDEX_NAME = "COLUMN_STATS"
+
+  /**
+   * Returns, for each column of the query schema whose name belonged to another column in an earlier schema
+   * version, the first version since which the name has belonged to the query's column. A name that was only
+   * absent before, as for a column added or renamed under a new name, needs no cutoff: no earlier file holds
+   * statistics under it.
+   *
+   * Under schema-on-read a file is read with the schema version its commit wrote it with, the latest version at or
+   * before the commit's instant, and its columns are matched to the query's by field id. The column stats index keys
+   * a file's statistics by the column names of that version. Once a column is dropped or renamed and a new column
+   * takes its name, files written before the new column hold statistics of the earlier column under the name,
+   * although the new column reads as null in them. Statistics under such a name only describe the query's column
+   * for files committed at or after the returned version.
+   *
+   * Instants are compared as strings, the way the timeline orders them, so that a query instant in seconds
+   * (yyyyMMddHHmmss) is placed correctly among version ids in milliseconds (yyyyMMddHHmmssSSS).
+   *
+   * @param historySchemas schema versions keyed by version id, the instant of the commit that wrote each version
+   * @param queryInstant   instant the query reads the table as of, if not the latest
+   */
+  private[hudi] def getStatsValidFromInstants(historySchemas: java.util.TreeMap[java.lang.Long, InternalSchema],
+                                              queryInstant: Option[String]): Map[String, String] = {
+    // Newest version first, from the one the query reads with
+    val versions = historySchemas.descendingMap().entrySet().asScala.toSeq
+      .map(e => (e.getKey.toString, e.getValue))
+      .dropWhile { case (versionId, _) =>
+        queryInstant.exists(instant => !compareTimestamps(versionId, LESSER_THAN_OR_EQUALS, instant))
+      }
+    versions.headOption.map(_._2) match {
+      case None => Map.empty
+      case Some(querySchema) =>
+        querySchema.getAllColsFullName.asScala.flatMap { name =>
+          val id = querySchema.findIdByName(name)
+          val (sameColumn, earlier) = versions.span(_._2.findIdByName(name) == id)
+          val reusedName = earlier.exists { case (_, schema) =>
+            val earlierId = schema.findIdByName(name)
+            earlierId != -1 && earlierId != id
+          }
+          if (reusedName) {
+            Some(name -> sameColumn.last._1)
+          } else {
+            None
+          }
+        }.toMap
+    }
+  }
+
+  /**
+   * Whether writers below table version 10 can have stored wrong statistics for the column, of the given type: FLOAT,
+   * DOUBLE, string and binary columns other than those [[HoodieColumnRangeMetadata.isMetaColumnWithReliableStats]] names.
+   */
+  private[hudi] def isTypeWithUnreliableStats(column: String, dataType: DataType): Boolean =
+    !HoodieColumnRangeMetadata.isMetaColumnWithReliableStats(column) && (dataType match {
+      case FloatType | DoubleType | StringType | BinaryType => true
+      case _: CharType | _: VarcharType => true
+      case _ => false
+    })
+
+  /**
+   * Whether the commit that wrote `fileName` is at or after `instant`. A file whose commit cannot be told from its
+   * name is taken to be earlier, so its statistics are not used.
+   */
+  private def isWrittenSince(fileName: String, instant: String): Boolean =
+    Try(FSUtils.getCommitTime(fileName)).toOption
+      .filter(commitTime => commitTime.nonEmpty && commitTime.forall(Character.isDigit))
+      .exists(compareTimestamps(_, GREATER_THAN_OR_EQUALS, instant))
 
   private val expectedAvroSchemaValues = Set("BooleanWrapper", "IntWrapper", "LongWrapper", "FloatWrapper", "DoubleWrapper",
     "BytesWrapper", "StringWrapper", "DateWrapper", "DecimalWrapper", "TimeMicrosWrapper", "TimestampMicrosWrapper")
@@ -452,6 +589,10 @@ object ColumnStatsIndexSupport {
 
   @inline def composeColumnStatStructType(col: String, statName: String, dataType: DataType) =
     StructField(formatColName(col, statName), dataType, nullable = true, Metadata.empty)
+
+  private def canBoundColumn(stats: HoodieMetadataColumnStats, dataType: DataType): Boolean =
+    (stats.getMinValue == null && stats.getMaxValue == null) ||
+      getValueMetadata(stats.getValueType).canBound(SparkValueMetadataUtils.getValueMetadata(dataType, HoodieIndexVersion.V2))
 
   def extractColStatsValue(valueWrapper: AnyRef, dataType: DataType, valueMetadata: ValueMetadata, useJava8api: Boolean): Any = {
     valueMetadata.getValueType match {

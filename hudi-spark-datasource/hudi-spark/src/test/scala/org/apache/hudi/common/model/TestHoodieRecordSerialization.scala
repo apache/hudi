@@ -80,8 +80,8 @@ class TestHoodieRecordSerialization extends SparkClientFunctionalTestHarness {
     val hoodieInternalRow = SparkAdapterSupport.sparkAdapter.createInternalRow(new Array[UTF8String](5), unsafeRow, false)
 
     Seq(
-      (unsafeRow, rowSchema, 92),
-      (hoodieInternalRow, addMetaFields(rowSchema), 132)
+      (unsafeRow, rowSchema, 93),
+      (hoodieInternalRow, addMetaFields(rowSchema), 133)
     ) foreach { case (row, schema, expectedSize) => routine(row, schema, expectedSize) }
   }
 
@@ -115,8 +115,8 @@ class TestHoodieRecordSerialization extends SparkClientFunctionalTestHarness {
     val avroIndexedRecord = new HoodieAvroIndexedRecord(key, avroRecord)
     avroIndexedRecord.setIgnoreIndexUpdate(true)
 
-    val expectedLegacyRecordSize = if (HoodieSparkUtils.gteqSpark3_4) 169 else 166
-    val expectedAvroIndexedRecordSize = if (HoodieSparkUtils.gteqSpark3_4) 58 else 55
+    val expectedLegacyRecordSize = if (HoodieSparkUtils.gteqSpark3_4) 170 else 167
+    val expectedAvroIndexedRecordSize = if (HoodieSparkUtils.gteqSpark3_4) 59 else 56
 
     Seq(
       (legacyRecord, null, expectedLegacyRecordSize),
@@ -139,7 +139,7 @@ class TestHoodieRecordSerialization extends SparkClientFunctionalTestHarness {
     }
 
     val key = new HoodieKey("rec-key", "part-path")
-    val expectedEmptyRecordSize = if (HoodieSparkUtils.gteqSpark3_4) 35 else 32
+    val expectedEmptyRecordSize = if (HoodieSparkUtils.gteqSpark3_4) 36 else 33
     Seq(
       (new HoodieEmptyRecord[GenericRecord](key, HoodieOperation.INSERT, 1, HoodieRecordType.AVRO),
         expectedEmptyRecordSize),
@@ -148,6 +148,19 @@ class TestHoodieRecordSerialization extends SparkClientFunctionalTestHarness {
     ) foreach { case (record, expectedSize) => routine(record, expectedSize) }
   }
 
+
+  @Test
+  def testReplacedFormatMetaColumnValues(): Unit = {
+    val row = new GenericRowWithSchema(Array(1, "test", Date.valueOf(LocalDate.of(2022, 10, 1)),
+      Timestamp.from(Instant.parse("2022-10-01T23:59:59.00Z")), Row(Decimal.apply(123, 3, 2))), rowSchema)
+    val sparkRecord = new HoodieSparkRecord(toUnsafeRow(row, rowSchema))
+    val avroRecord = new HoodieAvroIndexedRecord(new HoodieKey("rec-key", "part-path"), convertToAvroRecord(row))
+    Seq(sparkRecord, avroRecord) foreach { record =>
+      record.setReplacedFormatMetaColumnValues(Array[AnyRef](java.lang.Long.valueOf(7L), null))
+      val (cloned, _) = cloneUsingKryo(record)
+      assertEquals(Seq(java.lang.Long.valueOf(7L), null), cloned.getReplacedFormatMetaColumnValues.toSeq)
+    }
+  }
 
   private def toLegacyAvroRecord(avroRecord: GenericRecord, key: HoodieKey): HoodieAvroRecord[OverwriteWithLatestAvroPayload] = {
     val avroRecordPayload = new OverwriteWithLatestAvroPayloadWithEquality(avroRecord, 0)
