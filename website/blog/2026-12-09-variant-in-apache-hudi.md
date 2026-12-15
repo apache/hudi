@@ -1,7 +1,7 @@
 ---
 title: "Variant in Apache Hudi: semi-structured data on a mutable lakehouse"
-excerpt: "Hudi now reads and writes the open Variant type, shreds hot fields into typed Parquet columns automatically on Spark 4.1, and keeps them shredded through upserts, compaction and clustering."
-description: "Hudi now reads and writes the open Variant type, shreds hot fields into typed Parquet columns automatically on Spark 4.1, and keeps them shredded through upserts, compaction and clustering."
+excerpt: "Hudi 2.0.0 shreds hot fields of the open Variant type into typed Parquet columns automatically on Spark 4.1, and keeps them shredded through upserts, compaction and clustering."
+description: "Hudi 2.0.0 shreds hot fields of the open Variant type into typed Parquet columns automatically on Spark 4.1, and keeps them shredded through upserts, compaction and clustering."
 author: voonhous and Naga Surya Prathik Vunnava
 category: deep-dive
 image: /assets/images/blog/2026-12-09-variant-in-apache-hudi/1-cover.png
@@ -14,9 +14,12 @@ tags:
 ---
 
 <!--
-DRAFT. Written against apache/hudi master at 449cf13 (2026-12-09), not a release.
-Before publishing: re-check master HEAD, the epic counts in "What's next", and run the
-"Try it" SQL on a master build.
+DRAFT. Describes Hudi 2.0.0, the next release.
+Publish after "Variant in hudi-rs" (apache/hudi#21131). Before publishing:
+- check the /blog/2026/12/15/variant-in-hudi-rs links against that post's final date;
+- run the "Try it" SQL on the release candidate;
+- re-check the engine table against /docs/sql_ddl#engine-support-for-variant for the release;
+- re-check the issue states in "What's next", and set the post date.
 -->
 
 Event payloads, API responses, IoT readings, feature vectors with a long tail of
@@ -40,8 +43,15 @@ schema change. It still keeps enough structure for the engine to read one field
 quickly. With **shredding**, the fields that show up often are stored as ordinary
 typed Parquet columns, so a query on one of them reads that column and nothing else.
 
-This post covers what Variant is, how Hudi stores and shreds it, how it behaves on
-a table that takes upserts and runs compaction and clustering, and how to try it.
+Hudi 1.2 added Variant as a column type and stores it unshredded. Hudi 2.0.0 adds
+shredding on write: on Spark 4.1 and later, Hudi picks the fields to shred on its
+own, and keeps them shredded through every write path and table service.
+
+This post covers what Variant is, how Hudi 2.0.0 stores and shreds it, how it
+behaves on a table that takes upserts and runs compaction and clustering, and how
+to try it. If you want to read and write Variant without a JVM, see
+[Variant in hudi-rs](/blog/2026/12/15/variant-in-hudi-rs), which also walks through
+the encoding byte by byte and shows how shredded columns speed up scans.
 
 ## What Variant is
 
@@ -51,14 +61,11 @@ that implements the spec reads and writes the same bytes. Hudi did not invent a
 format here. It adopts the open one, so a Variant column in a Hudi table is the
 same thing as a Variant column anywhere else in the lakehouse.
 
-A Variant value has two binary parts:
-
-- **metadata**: a dictionary of the field names used in the value.
-- **value**: the data itself. Every element carries a type tag (int, string,
-  decimal, timestamp, object, array, ...), and object keys are stored as ids into
-  the metadata dictionary.
-
-![A JSON object encoded as Variant metadata and value](/assets/images/blog/2026-12-09-variant-in-apache-hudi/variant-encoding.svg)
+Each Variant value is stored as two binary parts: a **metadata** dictionary of
+field names, and a **value** holding the typed data. For a byte-by-byte walkthrough
+of the encoding, see
+[How Variant Stores Data](/blog/2026/12/15/variant-in-hudi-rs#how-variant-stores-data)
+in the hudi-rs post.
 
 In Spark SQL you work with it through a handful of functions: `parse_json` turns
 JSON text into a Variant, `variant_get(v, '$.path', 'type')` extracts a field as a
@@ -83,7 +90,7 @@ as if `user_id` had been a plain column from the start.
 
 ### Shredding is automatic on Spark 4.1
 
-You do not declare which fields to shred. On Spark 4.1 and later, Hudi infers a
+You do not declare which fields to shred. In Hudi 2.0.0 on Spark 4.1 and later, Hudi infers a
 shredding schema for each Parquet file it writes, from a sample of the records
 going into that file (up to 4,096 records or 64 MB). It does not have its own
 inference logic: it calls Spark's, so a Hudi file and a file written by Spark
@@ -115,7 +122,8 @@ Hudi's Variant support went.
 Variant columns take part in INSERT, UPDATE, DELETE and MERGE INTO, on both
 copy-on-write (COW) and merge-on-read (MOR) tables. Each Parquet file the writer
 produces infers its own shredding schema, whether it is a base file or, on table
-version 10, a native Parquet log file of a MOR table.
+version 10 (new in Hudi 2.0.0 and the default for its writers), a native Parquet log
+file of a MOR table.
 
 On table version 9, MOR updates land in Avro log blocks, where the Variant stays
 unshredded. Compaction merges those logs into the next base file and shreds it
@@ -132,8 +140,8 @@ with fields `user_id` and `event`, and a later one where the producer added
 
 That has two practical effects:
 
-- You can turn shredding on for an existing table without rewriting it. New files
-  are shredded, old files keep working.
+- A table written by Hudi 1.2.x does not need a rewrite. After the upgrade to
+  2.0.0, new files are shredded and the old unshredded files keep working.
 - Schema drift in the data does not need any action. A new field is shredded in
   the files written after it appears.
 
@@ -146,8 +154,12 @@ back out of shredding on a table.
 
 ## Engine support
 
-Spark 4.1 and later is the supported path for Variant in Hudi. Spark 4.0 support
-is **experimental**.
+In Hudi 2.0.0, Spark 4.1 and later is the supported path for Variant. Spark 4.0
+support is **experimental**.
+
+<!-- Keep this table in line with /docs/sql_ddl#engine-support-for-variant for the
+release. hudi-rs row: hudi-rs validates table versions 6, 8 and 9 only
+(crates/core/src/table/validation.rs). -->
 
 | Engine | Unshredded Variant | Shredded Variant |
 |---|---|---|
@@ -155,8 +167,10 @@ is **experimental**.
 | Spark 4.0 (experimental) | Read and write | Not written. Reading shredded files fails with an error |
 | Spark 3.5 | Readable as `struct<metadata: binary, value: binary>`, following the backward-compatibility guide in the Hudi docs; values are not decoded | Read fails with an error |
 | Hive | Table sync maps VARIANT to a struct of the two binaries | Read fails with an error naming the column |
-| Flink | Type support in progress; write **coming next** | **Coming** |
+| Flink 2.1+ | Read as a native `VARIANT`; write in progress | Read fails with an error |
+| Flink before 2.1 | Not supported; fails with an error | Not supported |
 | Trino | Returns the raw bytes | **Coming**; see the note below |
+| [hudi-rs](/blog/2026/12/15/variant-in-hudi-rs) 0.7.0+ | Read and write, on table version 9 | Read and write on table version 9; the writer names the fields to shred |
 
 On Spark 4.0, Hudi writes Variant unshredded even with shredding enabled, because
 Spark 4.0 has no shredding of its own. Use Spark 4.1 for anything beyond
@@ -173,12 +187,17 @@ follow.
 <!-- Trino: apache/hudi#18349. On shredded files it returns null for every
 shredded value, with no error. Keep this note unless a Trino fix lands first. -->
 
-> **Until then, for tables read by other engines.** Today, shredded files can only
-> be read back by Spark 4.1 and later. If Spark 4.0, Spark 3.5, Hive, Flink or
-> Trino also reads the table, write it with
+> **Until then, for tables read by other engines.** Today, shredded files are read
+> back by Spark 4.1 and later and by hudi-rs. If Spark 4.0, Spark 3.5, Hive, Flink
+> or Trino also reads the table, write it with
 > `hoodie.parquet.variant.write.shredding.enabled=false` for now. Trino in
 > particular does not fail on a shredded file: it returns null for the shredded
 > values.
+>
+> **Sharing a table with hudi-rs.** Hudi 2.0.0 writers create table version 10 and
+> upgrade older tables to it on write, while hudi-rs 0.7.0 reads and writes table
+> versions up to 9. For a table that hudi-rs also uses, set
+> `hoodie.write.table.version=9` on every Hudi writer.
 
 ## Performance
 
@@ -190,7 +209,7 @@ infers a schema and writes more, narrower columns. We measured what that costs o
 write, comparing the same data written with shredding on and off.
 
 **Setup.** TODO: one paragraph.
-- Spark 4.1.1, Hudi master at commit TODO, data generated and written with
+- Spark 4.1.1, Hudi 2.0.0 release candidate TODO, data generated and written with
   lake-loader.
 - EKS, a driver plus 10 m8g.4xlarge executors.
 - Base case: COW, 1M records, then 4 upsert rounds of 200K records (50% updates),
@@ -220,7 +239,8 @@ data volume.
   with repeated values compresses better once shredded, so table size and write
   I/O here likely understate what shredding saves.
 - This measures write cost only. The read side is where shredding pays off; it
-  was not part of this run.
+  was not part of this run. For read numbers on shredded and unshredded tables,
+  see the benchmark in [Variant in hudi-rs](/blog/2026/12/15/variant-in-hudi-rs).
 
 The harness and the raw reports are at TODO, so you can rerun any of it.
 
@@ -249,7 +269,7 @@ progress or planned:
 
 ## Try it
 
-You need Spark 4.1 or later. The same SQL runs on Spark 4.0 as an experimental,
+You need Hudi 2.0.0 on Spark 4.1 or later. The same SQL runs on Spark 4.0 as an experimental,
 unshredded setup.
 
 ```sql
