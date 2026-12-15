@@ -1,7 +1,7 @@
 ---
 title: "Python/Rust Quick Start"
 toc: true
-last_modified_at: 2026-11-03T00:00:00-08:00
+last_modified_at: 2026-12-14T00:00:00-08:00
 ---
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
@@ -219,44 +219,53 @@ rewrite (or, on a Merge-on-Read table, to append a log block to). The rest of th
 
 ## Use cases and numbers
 
-The [`benchmark/upsert`](https://github.com/apache/hudi-rs/tree/543642771a1440f8470053831463052e190b3923/benchmark/upsert) harness in the hudi-rs
+The [`benchmark/upsert`](https://github.com/apache/hudi-rs/tree/release-0.7.0/benchmark/upsert) harness in the hudi-rs
 repository runs five single-node workloads against hudi-rs, each a bulk load followed by five upsert commits and five
 delete commits; the numbers below also include delta-rs and PyIceberg run through the same commits on the same
-machine. Every end state is checked against a plain Parquet copy of the expected table, and the machine's load, memory,
+machine, an Amazon EC2 r8gd.4xlarge (Graviton, 16 vCPU), once on its local NVMe disk and once against Amazon S3 in the
+same region. Every end state is checked against a plain Parquet copy of the expected table, and the machine's load, memory,
 and disk are recorded next to every timing. Each scenario below links to its definition so the numbers can be
 reproduced on your own machine.
 
 | Scenario | Models | Table | Each commit |
 |---|---|---|---|
-| [`rag-chunks`](https://github.com/apache/hudi-rs/blob/543642771a1440f8470053831463052e190b3923/benchmark/upsert/README.md#rag-chunks) | Re-syncing a [RAG](https://en.wikipedia.org/wiki/Retrieval-augmented_generation) knowledge base as its sources change | 1M synthetic chunks with 384-float embeddings from 100,000 documents, keyed by `chunk_id` | re-ingest 1,000 changed documents (10,000 chunks), delete 100 removed documents |
-| [`training-set`](https://github.com/apache/hudi-rs/blob/543642771a1440f8470053831463052e190b3923/benchmark/upsert/README.md#training-set) | Curating a fine-tuning set between training runs | 1M synthetic examples keyed by `example_id` | upsert 10,000 corrected examples, delete 1,000 rejected ones, then an incremental read of the changes and a time-travel read of the first version |
-| [`uuid`](https://github.com/apache/hudi-rs/blob/543642771a1440f8470053831463052e190b3923/benchmark/upsert/README.md#uuid) | Random updates to a dimension table, with changed keys spread across every file | 10M synthetic rows with random UUID keys | upsert 10,000 existing keys plus 1,000 new, delete 1,000 |
-| [`nyc-taxi`](https://github.com/apache/hudi-rs/blob/543642771a1440f8470053831463052e190b3923/benchmark/upsert/README.md#nyc-taxi) | Correcting a public dataset in place | [NYC TLC yellow taxi trips](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page), January 2022, 2.5M rows | upsert 1% of trips with corrected fares, delete 0.1% |
-| [`tpcds-web-returns`](https://github.com/apache/hudi-rs/blob/543642771a1440f8470053831463052e190b3923/benchmark/upsert/README.md#tpcds-web-returns) | A standard warehouse fact table | [TPC-DS](https://www.tpc.org/tpcds/) `web_returns` at scale factor 10, 0.7M rows, composite key | upsert 1% matched plus 10% new rows, delete 5% |
+| [`rag-chunks`](https://github.com/apache/hudi-rs/blob/release-0.7.0/benchmark/upsert/README.md#rag-chunks) | Re-syncing a [RAG](https://en.wikipedia.org/wiki/Retrieval-augmented_generation) knowledge base as its sources change | 1M synthetic chunks with 384-float embeddings from 100,000 documents, keyed by `chunk_id` | re-ingest 1,000 changed documents (10,000 chunks), delete 100 removed documents |
+| [`training-set`](https://github.com/apache/hudi-rs/blob/release-0.7.0/benchmark/upsert/README.md#training-set) | Curating a fine-tuning set between training runs | 1M synthetic examples keyed by `example_id` | upsert 10,000 corrected examples, delete 1,000 rejected ones, then an incremental read of the changes and a time-travel read of the first version |
+| [`uuid`](https://github.com/apache/hudi-rs/blob/release-0.7.0/benchmark/upsert/README.md#uuid) | Random updates to a dimension table, with changed keys spread across every file | 10M synthetic rows with random UUID keys | upsert 10,000 existing keys plus 1,000 new, delete 1,000 |
+| [`nyc-taxi`](https://github.com/apache/hudi-rs/blob/release-0.7.0/benchmark/upsert/README.md#nyc-taxi) | Correcting a public dataset in place | [NYC TLC yellow taxi trips](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page), January 2022, 2.5M rows | upsert 1% of trips with corrected fares, delete 0.1% |
+| [`tpcds-web-returns`](https://github.com/apache/hudi-rs/blob/release-0.7.0/benchmark/upsert/README.md#tpcds-web-returns) | A standard warehouse fact table | [TPC-DS](https://www.tpc.org/tpcds/) `web_returns` at scale factor 10, 0.7M rows, composite key | upsert 1% matched plus 10% new rows, delete 5% |
 
 {/* BENCHMARK_TABLE_START */}
+With hudi-rs 0.7.0, a Merge-on-Read upsert or delete commit is 1.7 to 130 times faster than the faster of delta-rs and
+PyIceberg in every workload, on local NVMe and on S3, and stays under a second on S3. PyIceberg did not complete
+`tpcds-web-returns`, so that workload compares hudi-rs with delta-rs only.
+
 **Why hudi-rs is faster on upserts and deletes.** Low write amplification and the record-level index: a Merge-on-Read
 commit appends only the changed records to log files, and the record-level index points each key at its file group, so
-nothing else in the table is read or rewritten. Neither delta-rs nor PyIceberg writes deletion vectors in their latest
-releases ([delta-rs 1.6.6](https://github.com/delta-io/delta-rs/releases/tag/python-v1.6.6),
-[PyIceberg 0.12.0](https://github.com/apache/iceberg-python/releases/tag/pyiceberg-0.12.0)), and neither keeps a
-record-level index, so every update or delete rewrites each data file it touches. The changed keys here are spread
-across the table, so each Copy-on-Write commit rewrites nearly all of it: per upsert commit, hudi-rs wrote 19 MiB on
-`rag-chunks` where delta-rs rewrote 1,689 MiB and PyIceberg 1,432 MiB, and 2 MiB on `uuid` against 671 MiB and 388 MiB.
+nothing else in the table is read or rewritten. With their default settings,
+[delta-rs 1.7.0](https://github.com/delta-io/delta-rs/releases/tag/python-v1.7.0) and
+[PyIceberg 0.12.0](https://github.com/apache/iceberg-python/releases/tag/pyiceberg-0.12.0) keep no record-level index and
+rewrite each data file an update or delete touches. The changed keys here are spread across the table, so each of
+their commits rewrites nearly all of it: per upsert commit, hudi-rs wrote 19 MiB on `rag-chunks` where delta-rs
+rewrote 1,686 MiB and PyIceberg 1,432 MiB, and 1.5 MiB on `uuid` against 670 MiB and 388 MiB.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/docs/python-rust-quick-start/write-latency.png" alt="Seconds per upsert and delete commit on five workloads: hudi-rs 0.6.0 Merge-on-Read with the record-level index against delta-rs and PyIceberg" width="1000"/>
+  <img src="/assets/images/docs/python-rust-quick-start/write-latency-0.7.0-local.png" alt="Seconds per upsert and delete commit on five workloads on local NVMe: hudi-rs 0.7.0 Merge-on-Read with the record-level index is 1.7 to 130 times faster than the faster of delta-rs 1.7.0 and PyIceberg 0.12.0" width="1000"/>
 </div>
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/docs/python-rust-quick-start/write-bytes.png" alt="MiB written per upsert and delete commit on the same five workloads" width="1000"/>
+  <img src="/assets/images/docs/python-rust-quick-start/write-latency-0.7.0-s3.png" alt="Seconds per upsert and delete commit on five workloads on Amazon S3: hudi-rs 0.7.0 Merge-on-Read with the record-level index is 2.3 to 11 times faster than the faster of delta-rs 1.7.0 and PyIceberg 0.12.0" width="1000"/>
 </div>
 
-The trade-off shows up in the bulk load. Loading the 10M-row `uuid` table takes 5.7 s in Hudi against 2.8 s for
-delta-rs and 1.3 s for PyIceberg, because about 2.4 s of it builds the metadata table and its record-level index up
-front, an investment that pays off in the latency of every later upsert and delete. The initial load is likewise
-slower on `nyc-taxi` and `tpcds-web-returns`, and on par or faster on the two 1M-row workloads, `rag-chunks` and
-`training-set`.
+<div style={{ textAlign: 'center' }}>
+  <img src="/assets/images/docs/python-rust-quick-start/write-bytes-0.7.0.png" alt="MiB written per upsert and delete commit on the same five workloads: hudi-rs writes 7.3 to 250 times fewer bytes per upsert commit than the smaller of delta-rs and PyIceberg" width="1000"/>
+</div>
+
+The trade-off shows up in the bulk load. On local NVMe, loading the 10M-row `uuid` table takes 2.3 s in Hudi against
+1.6 s for delta-rs and 1.7 s for PyIceberg; on S3, 4.2 s, 2.6 s and 3.6 s. Part of Hudi's load builds the metadata
+table and its record-level index up front, which pays off in the latency of every later upsert and delete. The initial load is likewise slower than delta-rs on `nyc-taxi` and `tpcds-web-returns`. On the two 1M-row
+workloads, `rag-chunks` and `training-set`, it is the fastest of the three on local NVMe and within 1.2 times of
+delta-rs on S3.
 {/* BENCHMARK_TABLE_END */}
 
 **Reproduce it.** [This guide](https://gist.github.com/yihua/66ad80224f8e50020025dc76d138dd0a) pins the hudi-rs
