@@ -20,12 +20,11 @@ package org.apache.spark.sql.hudi.execution
 import org.apache.hudi.SparkAdapterSupport
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode}
+import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 import scala.collection.mutable.ArrayBuffer
@@ -64,22 +63,12 @@ object LiveCopiesOfKey extends SparkAdapterSupport {
 }
 
 /** Plans a [[LiveCopiesOfKey]] as a [[LiveCopiesOfKeyExec]]. */
-object LiveCopiesOfKeyStrategy extends SparkStrategy {
+object LiveCopiesOfKeyStrategy extends ExtraStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case copies: LiveCopiesOfKey =>
       LiveCopiesOfKeyExec(copies.keys, copies.fileId, copies.position, copies.live, copies.insertsAtLocation, planLater(copies.child)) :: Nil
     case _ => Nil
-  }
-
-  /** Makes the planner of the session plan [[LiveCopiesOfKey]]. */
-  def register(spark: SparkSession): Unit = {
-    val experimental = spark.experimental
-    experimental.synchronized {
-      if (!experimental.extraStrategies.contains(this)) {
-        experimental.extraStrategies = experimental.extraStrategies :+ this
-      }
-    }
   }
 }
 
@@ -93,20 +82,10 @@ case class LiveCopiesOfKeyExec(keys: Seq[Expression],
                                position: Expression,
                                live: Expression,
                                insertsAtLocation: Boolean,
-                               child: SparkPlan) extends UnaryExecNode {
+                               child: SparkPlan) extends KeyRunExec {
 
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
-
-  override def output: Seq[Attribute] = child.output
-
-  override def requiredChildDistribution: Seq[Distribution] = ClusteredDistribution(keys) :: Nil
-
-  override def requiredChildOrdering: Seq[Seq[SortOrder]] = keys.map(SortOrder(_, Ascending)) :: Nil
-
-  override def outputPartitioning: Partitioning = child.outputPartitioning
-
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
 
   override protected def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")

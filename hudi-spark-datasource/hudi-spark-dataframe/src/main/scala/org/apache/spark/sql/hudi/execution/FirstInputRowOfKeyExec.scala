@@ -22,13 +22,12 @@ import org.apache.hudi.exception.HoodieDuplicateKeyException
 import org.apache.hudi.table.action.commit.HoodieWriteHelper
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BoundReference, Expression, SortOrder, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.LazilyGeneratedOrdering
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode}
+import org.apache.spark.sql.execution.SparkPlan
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -68,23 +67,13 @@ object FirstInputRowOfKey extends SparkAdapterSupport {
 }
 
 /** Plans a [[FirstInputRowOfKey]] as a [[FirstInputRowOfKeyExec]]. */
-object FirstInputRowOfKeyStrategy extends SparkStrategy {
+object FirstInputRowOfKeyStrategy extends ExtraStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case first: FirstInputRowOfKey =>
       FirstInputRowOfKeyExec(first.keys, first.ordering, first.located, first.recordKey, first.failsOnDuplicateInserts,
         planLater(first.child)) :: Nil
     case _ => Nil
-  }
-
-  /** Makes the planner of the session plan [[FirstInputRowOfKey]]. */
-  def register(spark: SparkSession): Unit = {
-    val experimental = spark.experimental
-    experimental.synchronized {
-      if (!experimental.extraStrategies.contains(this)) {
-        experimental.extraStrategies = experimental.extraStrategies :+ this
-      }
-    }
   }
 }
 
@@ -98,17 +87,7 @@ case class FirstInputRowOfKeyExec(keys: Seq[Expression],
                                   located: Expression,
                                   recordKey: Expression,
                                   failsOnDuplicateInserts: Boolean,
-                                  child: SparkPlan) extends UnaryExecNode {
-
-  override def output: Seq[Attribute] = child.output
-
-  override def requiredChildDistribution: Seq[Distribution] = ClusteredDistribution(keys) :: Nil
-
-  override def requiredChildOrdering: Seq[Seq[SortOrder]] = keys.map(SortOrder(_, Ascending)) :: Nil
-
-  override def outputPartitioning: Partitioning = child.outputPartitioning
-
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+                                  child: SparkPlan) extends KeyRunExec {
 
   override protected def doExecute(): RDD[InternalRow] = {
     val input = child.output

@@ -21,12 +21,11 @@ import org.apache.hudi.SparkAdapterSupport
 import org.apache.hudi.table.action.commit.BaseWriteHelper
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode}
+import org.apache.spark.sql.execution.SparkPlan
 
 /**
  * The rows of a join of input rows with the stored rows of their keys, failing on a key that more than one input row
@@ -66,23 +65,13 @@ object MultipleMatchesCheck extends SparkAdapterSupport {
 }
 
 /** Plans a [[MultipleMatchesCheck]] as a [[MultipleMatchesCheckExec]]. */
-object MultipleMatchesCheckStrategy extends SparkStrategy {
+object MultipleMatchesCheckStrategy extends ExtraStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case check: MultipleMatchesCheck =>
       MultipleMatchesCheckExec(check.keys, check.recordKey, check.inputRow, check.matches, check.partition, check.fileId,
         planLater(check.child)) :: Nil
     case _ => Nil
-  }
-
-  /** Makes the planner of the session plan [[MultipleMatchesCheck]]. */
-  def register(spark: SparkSession): Unit = {
-    val experimental = spark.experimental
-    experimental.synchronized {
-      if (!experimental.extraStrategies.contains(this)) {
-        experimental.extraStrategies = experimental.extraStrategies :+ this
-      }
-    }
   }
 }
 
@@ -97,17 +86,7 @@ case class MultipleMatchesCheckExec(keys: Seq[Expression],
                                     matches: Expression,
                                     partition: Expression,
                                     fileId: Expression,
-                                    child: SparkPlan) extends UnaryExecNode {
-
-  override def output: Seq[Attribute] = child.output
-
-  override def requiredChildDistribution: Seq[Distribution] = ClusteredDistribution(keys) :: Nil
-
-  override def requiredChildOrdering: Seq[Seq[SortOrder]] = keys.map(SortOrder(_, Ascending)) :: Nil
-
-  override def outputPartitioning: Partitioning = child.outputPartitioning
-
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+                                    child: SparkPlan) extends KeyRunExec {
 
   override protected def doExecute(): RDD[InternalRow] = {
     val input = child.output

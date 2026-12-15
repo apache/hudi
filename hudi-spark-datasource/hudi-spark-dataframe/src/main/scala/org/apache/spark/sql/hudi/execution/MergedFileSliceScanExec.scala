@@ -32,7 +32,7 @@ import org.apache.spark.sql.{DataFrame, HoodieInternalRowUtils, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, LogicalPlan, Statistics}
-import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan, SparkStrategy}
+import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{BooleanType, DataType, LongType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -203,21 +203,11 @@ object MergedFileSliceScan extends SparkAdapterSupport {
 }
 
 /** Plans a [[MergedFileSliceScan]] as a [[MergedFileSliceScanExec]]. */
-object MergedFileSliceScanStrategy extends SparkStrategy {
+object MergedFileSliceScanStrategy extends ExtraStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case scan: MergedFileSliceScan => MergedFileSliceScanExec(scan.output, scan.slices) :: Nil
     case _ => Nil
-  }
-
-  /** Makes the planner of the session plan merged file slice scans. */
-  def register(spark: SparkSession): Unit = {
-    val experimental = spark.experimental
-    experimental.synchronized {
-      if (!experimental.extraStrategies.contains(this)) {
-        experimental.extraStrategies = experimental.extraStrategies :+ this
-      }
-    }
   }
 }
 

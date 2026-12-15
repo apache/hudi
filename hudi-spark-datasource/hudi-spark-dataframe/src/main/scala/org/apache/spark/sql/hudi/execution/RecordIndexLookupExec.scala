@@ -34,12 +34,12 @@ import org.apache.hudi.metrics.RecordIndexLookupMetrics
 import org.apache.avro.util.Utf8
 import org.apache.spark.{ShuffleDependency, TaskContext}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, BoundReference, Expression, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
-import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode, UnsafeRowSerializer}
+import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode, UnsafeRowSerializer}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{LongType, StringType}
 import org.apache.spark.unsafe.Platform
@@ -328,22 +328,12 @@ object RecordIndexLookup extends SparkAdapterSupport {
 }
 
 /** Plans a [[RecordIndexLookup]] as a [[RecordIndexLookupExec]]. */
-object RecordIndexLookupStrategy extends SparkStrategy {
+object RecordIndexLookupStrategy extends ExtraStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case lookup: RecordIndexLookup =>
       RecordIndexLookupExec(lookup.recordKey, lookup.partitionPath, planLater(lookup.child), lookup.output, lookup.shards) :: Nil
     case _ => Nil
-  }
-
-  /** Makes the planner of the session plan record index lookups. */
-  def register(spark: SparkSession): Unit = {
-    val experimental = spark.experimental
-    experimental.synchronized {
-      if (!experimental.extraStrategies.contains(this)) {
-        experimental.extraStrategies = experimental.extraStrategies :+ this
-      }
-    }
   }
 }
 

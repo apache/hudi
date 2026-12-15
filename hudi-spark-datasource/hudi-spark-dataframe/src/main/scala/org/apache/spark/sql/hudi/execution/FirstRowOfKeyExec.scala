@@ -20,12 +20,11 @@ package org.apache.spark.sql.hudi.execution
 import org.apache.hudi.SparkAdapterSupport
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode}
+import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 /**
@@ -49,21 +48,11 @@ object FirstRowOfKey extends SparkAdapterSupport {
 }
 
 /** Plans a [[FirstRowOfKey]] as a [[FirstRowOfKeyExec]]. */
-object FirstRowOfKeyStrategy extends SparkStrategy {
+object FirstRowOfKeyStrategy extends ExtraStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case first: FirstRowOfKey => FirstRowOfKeyExec(first.keys, first.ordering, planLater(first.child)) :: Nil
     case _ => Nil
-  }
-
-  /** Makes the planner of the session plan [[FirstRowOfKey]]. */
-  def register(spark: SparkSession): Unit = {
-    val experimental = spark.experimental
-    experimental.synchronized {
-      if (!experimental.extraStrategies.contains(this)) {
-        experimental.extraStrategies = experimental.extraStrategies :+ this
-      }
-    }
   }
 }
 
@@ -73,20 +62,12 @@ object FirstRowOfKeyStrategy extends SparkStrategy {
  * `ordering` puts first leads it. A join on the keys over it takes that clustering and order as
  * they are, so the rows of a key are brought together by the exchange and sort of the join.
  */
-case class FirstRowOfKeyExec(keys: Seq[Expression], ordering: Seq[SortOrder], child: SparkPlan) extends UnaryExecNode {
+case class FirstRowOfKeyExec(keys: Seq[Expression], ordering: Seq[SortOrder], child: SparkPlan) extends KeyRunExec {
 
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
 
-  override def output: Seq[Attribute] = child.output
-
-  override def requiredChildDistribution: Seq[Distribution] = ClusteredDistribution(keys) :: Nil
-
   override def requiredChildOrdering: Seq[Seq[SortOrder]] = (keys.map(SortOrder(_, Ascending)) ++ ordering) :: Nil
-
-  override def outputPartitioning: Partitioning = child.outputPartitioning
-
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
 
   override protected def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
