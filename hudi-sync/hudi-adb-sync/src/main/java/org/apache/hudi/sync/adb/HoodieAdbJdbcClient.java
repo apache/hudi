@@ -45,6 +45,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 import java.util.function.Function;
 
 import static org.apache.hudi.sync.adb.AdbSyncConfig.ADB_SYNC_JDBC_URL;
@@ -353,15 +354,11 @@ public class HoodieAdbJdbcClient extends HoodieSyncClient {
   }
 
   private String constructAddPartitionsSql(String tableName, List<String> partitions) {
-    StringBuilder sqlBuilder = new StringBuilder("alter table `");
-    sqlBuilder.append(databaseName).append("`").append(".`")
-        .append(tableName).append("`").append(" add if not exists ");
+    StringBuilder sqlBuilder = new StringBuilder("alter table `")
+        .append(databaseName).append("`.`")
+        .append(tableName).append("` add if not exists");
     for (String partition : partitions) {
-      String partitionClause = getPartitionClause(partition);
-      Path partitionPath = HadoopFSUtils.constructAbsolutePathInHadoopPath(config.getString(META_SYNC_BASE_PATH), partition);
-      String fullPartitionPathStr = config.generateAbsolutePathStr(partitionPath);
-      sqlBuilder.append("  partition (").append(partitionClause).append(") location '")
-          .append(fullPartitionPathStr).append("' ");
+      sqlBuilder.append(' ').append(getPartitionClause(partition));
     }
 
     return sqlBuilder.toString();
@@ -372,36 +369,29 @@ public class HoodieAdbJdbcClient extends HoodieSyncClient {
     String useDatabase = "use `" + databaseName + "`";
     changePartitions.add(useDatabase);
 
-    String alterTable = "alter table `" + tableName + "`";
+    String alterTable = "alter table `" + tableName + "` add if not exists ";
     for (String partition : partitions) {
-      String partitionClause = getPartitionClause(partition);
-      Path partitionPath = HadoopFSUtils.constructAbsolutePathInHadoopPath(config.getString(META_SYNC_BASE_PATH), partition);
-      String fullPartitionPathStr = config.generateAbsolutePathStr(partitionPath);
-      String changePartition = alterTable + " add if not exists partition (" + partitionClause
-          + ") location '" + fullPartitionPathStr + "'";
-      changePartitions.add(changePartition);
+      changePartitions.add(alterTable + getPartitionClause(partition));
     }
 
     return changePartitions;
   }
 
-  /**
-   * Generate Hive Partition from partition values.
-   *
-   * @param partition Partition path
-   * @return partition clause
-   */
   private String getPartitionClause(String partition) {
+    List<String> partitionFields = config.getSplitStrings(META_SYNC_PARTITION_FIELDS);
     List<String> partitionValues = partitionValueExtractor.extractPartitionValuesInPath(partition);
-    ValidationUtils.checkArgument(config.getSplitStrings(META_SYNC_PARTITION_FIELDS).size() == partitionValues.size(),
-        "Partition key parts " + config.getSplitStrings(META_SYNC_PARTITION_FIELDS)
+    ValidationUtils.checkArgument(partitionFields.size() == partitionValues.size(),
+        "Partition key parts " + partitionFields
             + " does not match with partition values " + partitionValues + ". Check partition strategy. ");
-    List<String> partBuilder = new ArrayList<>();
-    for (int i = 0; i < config.getSplitStrings(META_SYNC_PARTITION_FIELDS).size(); i++) {
-      partBuilder.add(config.getSplitStrings(META_SYNC_PARTITION_FIELDS).get(i) + "='" + partitionValues.get(i) + "'");
+    StringJoiner partitionSpec = new StringJoiner(",");
+    for (int i = 0; i < partitionFields.size(); i++) {
+      String field = partitionFields.get(i).replace("`", "``");
+      partitionSpec.add("`" + field + "`='" + HiveSchemaUtil.escapeSqlString(partitionValues.get(i)) + "'");
     }
 
-    return String.join(",", partBuilder);
+    Path partitionPath = HadoopFSUtils.constructAbsolutePathInHadoopPath(config.getString(META_SYNC_BASE_PATH), partition);
+    String location = config.generateAbsolutePathStr(partitionPath);
+    return "partition (" + partitionSpec + ") location '" + HiveSchemaUtil.escapeSqlString(location) + "'";
   }
 
   private String constructShowPartitionSql(String tableName) {
