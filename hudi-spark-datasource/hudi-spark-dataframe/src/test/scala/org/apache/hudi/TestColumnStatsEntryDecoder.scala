@@ -21,8 +21,8 @@ import org.apache.hudi.avro.model._
 import org.apache.hudi.common.avro.HoodieAvroUtils
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils => CommonSchemaUtils}
 import org.apache.hudi.common.util.{Option => HOption}
-import org.apache.hudi.metadata.{ColumnRangeMetadataReader, ColumnStatsIndexRawKey, HoodieMetadataPayload, MetadataKeyedLookup, MetadataPartitionType}
-import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, ValueType}
+import org.apache.hudi.metadata.{HoodieMetadataPayload, MetadataKeyedLookup, MetadataPartitionType}
+import org.apache.hudi.metadata.stats.ValueType
 
 import org.apache.avro.Schema
 import org.apache.avro.generic.{GenericDatumReader, GenericDatumWriter, GenericRecord}
@@ -34,7 +34,7 @@ import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{Arguments, MethodSource}
 import org.mockito.ArgumentMatchers.anyInt
-import org.mockito.Mockito.{mock, never, times, verify, when}
+import org.mockito.Mockito.{mock, when}
 import org.mockito.invocation.InvocationOnMock
 
 import java.io.ByteArrayOutputStream
@@ -48,7 +48,7 @@ import scala.collection.JavaConverters._
  * Tests that [[ColumnStatsEntryDecoder]] decodes the stored bytes of each kind of column stats entry
  * into the row the loaders of the index take from the payload of the same bytes, for every wrapper
  * of a minimum and a maximum, and gives the entries the payload reads into another shape back to it.
- * So does [[ColumnRangeMetadataReader]], into the column range the payload gives.
+ * The column ranges of the same entries are tested in hudi-common (TestColumnRangeMetadataReader).
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class TestColumnStatsEntryDecoder {
@@ -87,11 +87,6 @@ class TestColumnStatsEntryDecoder {
         } else {
           assertNull(decoded, s"$entryName read into another shape")
         }
-        // The column range of the entry, decoded from the bytes where it reads as stored, read as a record where not
-        val rangeReader = new RangeReader(null)
-        assertEquals(Seq(rangeOf(HoodieColumnRangeMetadata.fromColumnStats(statsThePayloadGives(writerSchema, bytes)))),
-          readRanges(rangeReader, lookupOf(writerSchema, Seq(Some(bytes)), oldestInBaseFile = false)), s"range of $entryName")
-        assertEquals(if (readAsStored) 0 else 1, rangeReader.recordsRead, s"records read for the range of $entryName")
         readAsStored
       }
     }.map(_._1)
@@ -121,14 +116,6 @@ class TestColumnStatsEntryDecoder {
       }
       assertEquals(returnsNewer, ColumnStatsRowReader.decidesAlone(decoder.decode(bytes, 0, bytes.length)),
         s"$entryName, deleted: $deleted, tight bound: $tightBound")
-      // The reader of column ranges reads the newest of two versions alone where it decides, and merges the two as records where not
-      val rangeReader = new RangeReader(null)
-      val olderBytes = store(writerSchema, HoodieMetadataColumnStats.newBuilder(entry).setValueCount(1L).build())
-      val ranges = readRanges(rangeReader, lookupOf(writerSchema, Seq(Some(bytes), Some(olderBytes)), oldestInBaseFile = true))
-      assertEquals(if (returnsNewer) 0 else 2, rangeReader.recordsRead, s"records read for the range of $entryName, deleted: $deleted, tight bound: $tightBound")
-      if (returnsNewer) {
-        assertEquals(Seq(rangeOf(HoodieColumnRangeMetadata.fromColumnStats(newerStats))), ranges, s"range of $entryName")
-      }
       returnsNewer
     }
     // An older writer stores no tight bound, and an entry that is deleted is dropped by the merge
@@ -164,11 +151,6 @@ class TestColumnStatsEntryDecoder {
       // Neither version decides the key alone, so each stored one is read as a record, and the newest one also before,
       // where its bytes do not decode as stored
       assertEquals(1 + olderBytes.size + (if (readAsStored) 0 else 1), reader.recordsRead, description)
-      // So does the reader of column ranges, into the range of the merged statistics
-      val rangeReader = new RangeReader(null)
-      assertEquals(if (merged.isPresent) Seq(rangeOf(HoodieColumnRangeMetadata.fromColumnStats(merged.get.asInstanceOf[HoodieMetadataRecord].getColumnStatsMetadata))) else Seq(),
-        readRanges(rangeReader, lookupOf(writerSchema, Seq(Some(newest), olderBytes), olderInBase)), s"range of $description")
-      assertEquals(1 + olderBytes.size + (if (readAsStored) 0 else 1), rangeReader.recordsRead, s"records read for the range of $description")
       expected.isDefined
     }
     // A deleted newest entry is dropped where it is merged with an older entry, and kept after a delete
@@ -176,70 +158,11 @@ class TestColumnStatsEntryDecoder {
   }
 
   /**
-   * Tests that the reader of the column ranges of some files reads a key of one of them, skips the key of
-   * another file by the hash of its file name without reading a version of it, and leaves out an entry
-   * whose file name is not one of them although its key ends with the hash of one of them.
-   */
-  @ParameterizedTest(name = "{0}")
-  @MethodSource(Array("writerSchemas"))
-  def testReadsTheRangesOfTheFilesOnly(name: String, writerSchema: Schema): Unit = {
-    val entry = stats(new IntWrapper(1), new IntWrapper(2), null)
-    val bytes = store(writerSchema, entry)
-    val expected = Seq(rangeOf(HoodieColumnRangeMetadata.fromColumnStats(statsThePayloadGives(writerSchema, bytes))))
-    val otherFile = "2024/01/01/other_1-0-1_20240101000000000.parquet"
-    def keyOf(fileName: String): Array[Byte] =
-      new ColumnStatsIndexRawKey("2024/01/01", fileName, entry.getColumnName).encode().getBytes(StandardCharsets.UTF_8)
-    for ((files, keyFile, read) <- Seq(
-      (Set(entry.getFileName), entry.getFileName, true),
-      (Set(entry.getFileName, otherFile), entry.getFileName, true),
-      (Set(otherFile), entry.getFileName, false),
-      (Set[String](), entry.getFileName, false),
-      // The key of the other file holding the entry of the file: the key is read, the entry left out
-      (Set(otherFile), otherFile, false))) {
-      val description = s"the entry of a key of $keyFile, read for $files"
-      val lookup = lookupOf(writerSchema, Seq(Some(bytes)), oldestInBaseFile = false, keyOf(keyFile))
-      val reader = new RangeReader(files.asJava)
-      assertEquals(if (read) expected else Seq(), readRanges(reader, lookup), description)
-      val skipped = !files.contains(keyFile)
-      assertEquals(if (skipped) 1 else 0, reader.keysSkipped, description)
-      verify(lookup, if (skipped) never() else times(1)).readVersion(anyInt())
-    }
-    // Without file names, every key is read
-    assertEquals(expected, readRanges(new RangeReader(null), lookupOf(writerSchema, Seq(Some(bytes)), oldestInBaseFile = false, keyOf(otherFile))))
-  }
-
-  /** A reader of column ranges that tells the keys it skipped and the versions it read as records. */
-  private class RangeReader(fileNames: java.util.Set[String]) extends ColumnRangeMetadataReader(fileNames) {
-    def keysSkipped: Long = getKeysSkipped
-    def recordsRead: Long = getRecordsRead
-  }
-
-  private def readRanges(reader: ColumnRangeMetadataReader, lookup: MetadataKeyedLookup): Seq[String] = {
-    val ranges = new java.util.ArrayList[HoodieColumnRangeMetadata[Comparable[_]]]()
-    reader.read(lookup, ranges)
-    ranges.asScala.map(rangeOf).toSeq
-  }
-
-  /** The fields of a range, with the class of its minimum and maximum, and the content of bytes. */
-  private def rangeOf(range: HoodieColumnRangeMetadata[_]): String = {
-    def value(bound: Any): String = bound match {
-      case null => "null"
-      case buffer: ByteBuffer =>
-        val bytes = new Array[Byte](buffer.remaining())
-        buffer.duplicate().get(bytes)
-        bytes.mkString("bytes(", ",", ")")
-      case other => s"$other:${other.getClass.getName}"
-    }
-    Seq(range.getFilePath, range.getColumnName, value(range.getMinValue), value(range.getMaxValue), range.getNullCount, range.getValueCount,
-      range.getTotalSize, range.getTotalUncompressedSize, range.getValueMetadata.getValueType, range.getValueMetadata.getValueTypeInfo).mkString("|")
-  }
-
-  /**
    * A lookup at a key whose versions, from the newest, hold the given entries, None for a delete, the
    * oldest in the base file with `oldestInBaseFile`.
    */
-  private def lookupOf(writerSchema: Schema, versions: Seq[Option[Array[Byte]]], oldestInBaseFile: Boolean,
-                       key: Array[Byte] = "key".getBytes(StandardCharsets.UTF_8)): MetadataKeyedLookup = {
+  private def lookupOf(writerSchema: Schema, versions: Seq[Option[Array[Byte]]], oldestInBaseFile: Boolean): MetadataKeyedLookup = {
+    val key = "key".getBytes(StandardCharsets.UTF_8)
     val lookup = mock(classOf[MetadataKeyedLookup])
     val valueSchema = HoodieSchema.fromAvroSchema(writerSchema)
     var current = 0
