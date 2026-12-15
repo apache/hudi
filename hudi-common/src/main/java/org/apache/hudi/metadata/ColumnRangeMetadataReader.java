@@ -22,7 +22,6 @@ package org.apache.hudi.metadata;
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.avro.model.HoodieValueTypeInfo;
 import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.util.hash.FileIndexID;
 import org.apache.hudi.exception.HoodieMetadataException;
 import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.metadata.stats.ValueMetadata;
@@ -73,12 +72,10 @@ public class ColumnRangeMetadataReader extends ColumnStatsKeyReader<HoodieColumn
   public ColumnRangeMetadataReader(Set<String> fileNames) {
     this.fileNames = fileNames;
     this.fileKeySuffixes = new HashSet<>();
-    // A key of column stats ends with the file index ID of the file name the entry holds (see HoodieMetadataPayload#getColumnStatsIndexKey),
-    // whose encoding has the same length for every file name
-    this.fileKeySuffixLength = getUTF8Bytes(new FileIndexID("").asBase64EncodedString()).length;
+    this.fileKeySuffixLength = getUTF8Bytes(HoodieMetadataPayload.getColumnStatsIndexKeyFileSuffix("")).length;
     if (fileNames != null) {
       for (String fileName : fileNames) {
-        fileKeySuffixes.add(ByteBuffer.wrap(getUTF8Bytes(new FileIndexID(fileName).asBase64EncodedString())));
+        fileKeySuffixes.add(ByteBuffer.wrap(getUTF8Bytes(HoodieMetadataPayload.getColumnStatsIndexKeyFileSuffix(fileName))));
       }
     }
   }
