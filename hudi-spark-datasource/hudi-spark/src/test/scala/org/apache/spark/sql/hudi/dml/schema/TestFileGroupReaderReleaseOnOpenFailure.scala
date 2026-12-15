@@ -19,13 +19,15 @@
 
 package org.apache.spark.sql.hudi.dml.schema
 
+import org.apache.hudi.HoodieSparkUtils
 import org.apache.hudi.common.config.HoodieReaderConfig
 
 import org.apache.hadoop.fs.{FSDataInputStream, FSInputStream, LocalFileSystem, Path}
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{ExclusiveSuite, HoodieSparkSqlTestBase}
 import org.junit.jupiter.api.Tag
 
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 
 /**
@@ -35,9 +37,11 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
  * The row-based read opens the base file before it loads the log files, so the failure finds the base file open. The
  * vectorized read loads the log files first and may open the base file on another thread meanwhile, closing it once
  * that open completes, so whether it is opened at all depends on timing and its close can follow the failed query.
+ *
+ * Exclusive: it replaces the local file system of the shared Hadoop conf, which every concurrently running suite reads.
  */
 @Tag("functional")
-class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase {
+class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase with ExclusiveSuite {
   private val functional = new org.scalatest.Tag("functional")
 
   test("A failed log file read releases the opened base file", functional) {
@@ -60,17 +64,25 @@ class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase {
   }
 
   test("A failed log file read of a vectorized merge-on-read scan closes any base file it opened", functional) {
+    // The base file is opened ahead of the log scan only when the log records are merged by position
+    assume(HoodieSparkUtils.gteqSpark3_5, "position-based merging requires Spark 3.5+")
     withLogFileTable { tableName =>
-      withSQLConf(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key -> "true") {
+      withSQLConf(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key -> "true",
+        HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key -> "true") {
         // An open ahead of the log scan that is still running when the log file fails: it completes after the failure
         OpenTrackingLocalFileSystem.reset(failLogs = true, earlyOpenDelayMs = 2000)
         assertFailsOnInjectedLogFailure(tableName)
-        // A base file opened ahead of the log scan is closed once its open completes, which here follows the failure
-        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30)
-        while ((OpenTrackingLocalFileSystem.baseOpensInFlight.get() != 0 || OpenTrackingLocalFileSystem.openBaseFiles.get() != 0)
+        // A base file opened ahead of the log scan is closed once its open completes, which here follows the failure.
+        // The open runs on a pool thread that may not have started when the query fails, so wait for it to happen.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while ((OpenTrackingLocalFileSystem.earlyBaseOpens.get() == 0
+          || OpenTrackingLocalFileSystem.baseOpensInFlight.get() != 0
+          || OpenTrackingLocalFileSystem.openBaseFiles.get() != 0)
           && System.nanoTime() < deadline) {
           Thread.sleep(50)
         }
+        assert(OpenTrackingLocalFileSystem.earlyBaseOpens.get() > 0,
+          "the vectorized read must open the base file ahead of the log scan")
         assert(OpenTrackingLocalFileSystem.baseOpensInFlight.get() == 0, "the open ahead of the log scan must complete")
         assert(OpenTrackingLocalFileSystem.openBaseFiles.get() == 0,
           s"base file streams left open after the failed read: ${OpenTrackingLocalFileSystem.openBaseFiles.get()}")
@@ -131,11 +143,15 @@ class OpenTrackingLocalFileSystem extends LocalFileSystem {
     if (dataTableFile && name.endsWith(".parquet") && !name.contains(".log.")) {
       OpenTrackingLocalFileSystem.baseOpensInFlight.incrementAndGet()
       try {
+        val early = Thread.currentThread().getName.startsWith(OpenTrackingLocalFileSystem.EarlyOpenThreadPrefix)
         val delayMs = OpenTrackingLocalFileSystem.earlyOpenDelayMs.get()
-        if (delayMs > 0 && Thread.currentThread().getName.startsWith(OpenTrackingLocalFileSystem.EarlyOpenThreadPrefix)) {
+        if (early && delayMs > 0) {
           Thread.sleep(delayMs)
         }
         val stream = super.open(path, bufferSize)
+        if (early) {
+          OpenTrackingLocalFileSystem.earlyBaseOpens.incrementAndGet()
+        }
         OpenTrackingLocalFileSystem.baseFileOpens.incrementAndGet()
         OpenTrackingLocalFileSystem.openBaseFiles.incrementAndGet()
         new FSDataInputStream(new CloseCountingInputStream(stream.getWrappedStream.asInstanceOf[FSInputStream],
@@ -188,11 +204,14 @@ object OpenTrackingLocalFileSystem {
   val failLogOpens = new AtomicBoolean(false)
   val earlyOpenDelayMs = new AtomicLong()
   val baseFileOpens = new AtomicInteger()
+  /** Base file opens on the threads that open a base file ahead of the log scan. */
+  val earlyBaseOpens = new AtomicInteger()
   val openBaseFiles = new AtomicInteger()
   val baseOpensInFlight = new AtomicInteger()
 
   def reset(failLogs: Boolean, earlyOpenDelayMs: Long = 0): Unit = {
     baseFileOpens.set(0)
+    earlyBaseOpens.set(0)
     openBaseFiles.set(0)
     failLogOpens.set(failLogs)
     this.earlyOpenDelayMs.set(earlyOpenDelayMs)
