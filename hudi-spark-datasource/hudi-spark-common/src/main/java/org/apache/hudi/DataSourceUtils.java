@@ -85,10 +85,10 @@ public class DataSourceUtils {
 
   private static final String UPSERT_HINT = "or write with the upsert operation (hoodie.spark.sql.insert.into.operation=upsert "
       + "for a Spark SQL INSERT INTO)";
-  public static final String DUPLICATE_EXISTING_KEY_DETAIL = "The table already has a record with this key. "
+  private static final String DUPLICATE_EXISTING_KEY_DETAIL = "The table already has a record with this key. "
       + "Set hoodie.datasource.insert.dup.policy to drop to skip such records or to none to keep the duplicates, " + UPSERT_HINT
       + " to update them.";
-  public static final String DUPLICATE_INCOMING_KEY_DETAIL = "More than one inserted record has this key. "
+  private static final String DUPLICATE_INCOMING_KEY_DETAIL = "More than one inserted record has this key. "
       + "Set hoodie.combine.before.insert to true to combine them or hoodie.datasource.insert.dup.policy to none to keep "
       + "the duplicates, " + UPSERT_HINT + ".";
 
@@ -403,9 +403,19 @@ public class DataSourceUtils {
         .mapToPair(record -> new Tuple2<Object, String>(
             isIndexingGlobal ? record.getRecordKey() : record.getKey(), record.getRecordKey()))
         .reduceByKey((first, second) -> {
-          throw new HoodieDuplicateKeyException(first, DUPLICATE_INCOMING_KEY_DETAIL);
+          throw duplicateIncomingKeyException(first);
         }, records.getNumPartitions())
         .count();
+  }
+
+  /** The exception for an inserted record with the given key that the table already holds, where the insert checks them. */
+  public static HoodieDuplicateKeyException duplicateExistingKeyException(String recordKey) {
+    return new HoodieDuplicateKeyException(recordKey, DUPLICATE_EXISTING_KEY_DETAIL);
+  }
+
+  /** The exception for more than one inserted record with the given key, where the insert checks them. */
+  public static HoodieDuplicateKeyException duplicateIncomingKeyException(String recordKey) {
+    return new HoodieDuplicateKeyException(recordKey, DUPLICATE_INCOMING_KEY_DETAIL);
   }
 
   /**
@@ -431,7 +441,7 @@ public class DataSourceUtils {
     }
     if (failOnDuplicates) {
       // Fail if duplicates are found and the flag is set
-      throw new HoodieDuplicateKeyException(record.getRecordKey(), DUPLICATE_EXISTING_KEY_DETAIL);
+      throw duplicateExistingKeyException(record.getRecordKey());
     }
     return false;
   }

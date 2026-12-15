@@ -36,7 +36,7 @@ import org.apache.hudi.common.util.{CommitUtils, ConfigUtils, HoodieRecordUtils,
 import org.apache.hudi.common.util.collection.{Pair => HoodiePair}
 import org.apache.hudi.config.{HoodieInternalConfig, HoodieWriteConfig}
 import org.apache.hudi.data.HoodieJavaRDD
-import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieDuplicateKeyException, HoodieInsertException, HoodieUpsertException}
+import org.apache.hudi.exception.{HoodieClusteringUpdateException, HoodieInsertException, HoodieUpsertException}
 import org.apache.hudi.index.{HoodieIndex, SparkHoodieIndexFactory}
 import org.apache.hudi.index.bucket.{BucketIdentifier, HoodieSimpleBucketIndex}
 import org.apache.hudi.index.bucket.partition.{NumBucketsFunction, PartitionBucketIndexUtils}
@@ -1200,7 +1200,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       .filter(col("count") > 1)
       .select(HoodieRecord.RECORD_KEY_METADATA_FIELD)
       .head(1)
-      .foreach(row => throw new HoodieDuplicateKeyException(row.getString(0), DataSourceUtils.DUPLICATE_INCOMING_KEY_DETAIL))
+      .foreach(row => throw DataSourceUtils.duplicateIncomingKeyException(row.getString(0)))
   }
 
   /** The columns the index of a write keys a row by: the record key alone for a global index, and the partition path too otherwise. */
@@ -1686,7 +1686,7 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         // optimizer, which would otherwise move it across the join.
         val failOnDuplicate = udf((recordKey: String) => {
           if (recordKey != null) {
-            throw new HoodieDuplicateKeyException(recordKey, DataSourceUtils.DUPLICATE_EXISTING_KEY_DETAIL)
+            throw DataSourceUtils.duplicateExistingKeyException(recordKey)
           }
           true
         }).asNondeterministic()

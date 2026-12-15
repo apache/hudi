@@ -18,7 +18,6 @@
 package org.apache.spark.sql.hudi.execution
 
 import org.apache.hudi.SparkAdapterSupport
-import org.apache.hudi.exception.HoodieDuplicateKeyException
 import org.apache.hudi.table.action.commit.HoodieWriteHelper
 
 import org.apache.spark.rdd.RDD
@@ -131,8 +130,7 @@ case class FirstInputRowOfKeyExec(keys: Seq[Expression],
               if (!location.getBoolean(0)) {
                 inserts += 1
                 if (inserts > 1) {
-                  throw new HoodieDuplicateKeyException(location.getUTF8String(1).toString,
-                    HoodieWriteHelper.DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL)
+                  throw HoodieWriteHelper.duplicateSqlMergeIntoInsertException(location.getUTF8String(1).toString)
                 }
               }
             }
