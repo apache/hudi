@@ -520,25 +520,30 @@ public class HoodieMetadataWriteUtils {
   }
 
   /**
-   * Whether {@link #readColumnRangesOfFiles} reads the column stats of the metadata table: where it reads
-   * its index entries from their stored bytes (see {@link HoodieBackedTableMetadata#readsIndexEntriesFromStoredBytes}).
+   * The column ranges of the given files of a partition of the data table, for the columns, from the column
+   * stats entries of an index partition of the metadata table. Where the metadata table reads its index
+   * entries from their stored bytes (see {@link HoodieBackedTableMetadata#readsIndexEntriesFromStoredBytes}),
+   * they are read from those bytes (see {@link ColumnRangeMetadataReader}), and from the records of the
+   * entries where not.
    */
-  public static boolean readsColumnRangesFromStoredBytes(HoodieTableMetadata tableMetadata) {
-    return tableMetadata instanceof HoodieBackedTableMetadata && ((HoodieBackedTableMetadata) tableMetadata).readsIndexEntriesFromStoredBytes();
-  }
-
-  /**
-   * The column ranges of the given files of a partition of the data table, for the columns, read from the
-   * stored bytes of the column stats entries of an index partition of the metadata table: the ranges the
-   * records of the entries give for those files (see {@link ColumnRangeMetadataReader}).
-   */
-  public static List<HoodieColumnRangeMetadata<Comparable>> readColumnRangesOfFiles(HoodieBackedTableMetadata tableMetadata,
+  public static List<HoodieColumnRangeMetadata<Comparable>> readColumnRangesOfFiles(HoodieTableMetadata tableMetadata,
                                                                                    List<String> columns,
                                                                                    String partitionName,
                                                                                    Set<String> fileNames,
                                                                                    String indexPartition) {
-    return tableMetadata.readIndexEntriesByKeyPrefixes(HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(columns, partitionName)),
-        indexPartition, false, () -> new ColumnRangeMetadataReader(fileNames)).collectAsList();
+    if (tableMetadata instanceof HoodieBackedTableMetadata && ((HoodieBackedTableMetadata) tableMetadata).readsIndexEntriesFromStoredBytes()) {
+      return ((HoodieBackedTableMetadata) tableMetadata).readIndexEntriesByKeyPrefixes(
+          HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(columns, partitionName)), indexPartition, false,
+          () -> new ColumnRangeMetadataReader(fileNames)).collectAsList();
+    }
+    return tableMetadata.getRecordsByKeyPrefixes(HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(columns, partitionName)),
+            indexPartition, false)
+        .map(record -> record.getData().getColumnStatMetadata())
+        .filter(Option::isPresent)
+        .map(Option::get)
+        .filter(stats -> fileNames.contains(stats.getFileName()))
+        .map(HoodieColumnRangeMetadata::fromColumnStats)
+        .collectAsList();
   }
 
   /**

@@ -74,8 +74,8 @@ import static org.mockito.Mockito.when;
 class TestPartitionStatsIndexer {
 
   static Stream<Arguments> missingStatsAndReads() {
-    return Stream.of("old", "current", "all", "complete").flatMap(missingStats ->
-        Stream.of(Arguments.of(missingStats, false), Arguments.of(missingStats, true)));
+    return Stream.of("old", "current", "all", "complete").flatMap(missingStats -> Stream.of(
+        Arguments.of(missingStats, false, false), Arguments.of(missingStats, true, false), Arguments.of(missingStats, true, true)));
   }
 
   /**
@@ -85,11 +85,11 @@ class TestPartitionStatsIndexer {
   @ParameterizedTest
   @MethodSource("missingStatsAndReads")
   @SuppressWarnings("unchecked")
-  void testPartitionStatsRequireEveryFileForEachColumn(String missingStats, boolean fromStoredBytes) {
+  void testPartitionStatsRequireEveryFileForEachColumn(String missingStats, boolean backedByTheMetadataTable, boolean fromStoredBytes) {
     HoodieEngineContext engineContext = new HoodieLocalEngineContext(getDefaultStorageConf());
     HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
     HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
-    HoodieTableMetadata tableMetadata = fromStoredBytes ? mock(HoodieBackedTableMetadata.class) : mock(HoodieTableMetadata.class);
+    HoodieTableMetadata tableMetadata = backedByTheMetadataTable ? mock(HoodieBackedTableMetadata.class) : mock(HoodieTableMetadata.class);
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().enable(true)
         .withMetadataIndexColumnStats(true).withColumnStatsIndexForColumns("age,name").build();
@@ -124,6 +124,12 @@ class TestPartitionStatsIndexer {
         .collect(Collectors.toList());
     when(tableMetadata.getRecordsByKeyPrefixes(any(), any(), anyBoolean()))
         .thenReturn((HoodieData) HoodieListData.eager(storedStats));
+    if (backedByTheMetadataTable) {
+      HoodieBackedTableMetadata backedMetadata = (HoodieBackedTableMetadata) tableMetadata;
+      when(backedMetadata.readsIndexEntriesFromStoredBytes()).thenReturn(fromStoredBytes);
+      when(backedMetadata.readIndexEntriesByKeyPrefixes(any(), eq(MetadataPartitionType.COLUMN_STATS.getPartitionPath()), eq(false), any()))
+          .thenReturn((HoodieData) HoodieListData.eager(oldStats));
+    }
 
     try (MockedStatic<HoodieTableMetadataUtil> util = mockStatic(HoodieTableMetadataUtil.class, CALLS_REAL_METHODS);
          MockedStatic<HoodieMetadataWriteUtils> writeUtils = mockStatic(HoodieMetadataWriteUtils.class)) {
@@ -133,13 +139,14 @@ class TestPartitionStatsIndexer {
       writeUtils.when(() -> HoodieMetadataWriteUtils.getMaxInstantTime(metaClient, "002")).thenReturn("002");
       writeUtils.when(() -> HoodieMetadataWriteUtils.getFilesToFetchColumnStats(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
           .thenReturn(Collections.singleton("old.parquet"));
-      writeUtils.when(() -> HoodieMetadataWriteUtils.readsColumnRangesFromStoredBytes(tableMetadata)).thenReturn(fromStoredBytes);
-      writeUtils.when(() -> HoodieMetadataWriteUtils.readColumnRangesOfFiles(any(), eq(new ArrayList<>(columns.keySet())), eq("p1"),
-          eq(Collections.singleton("old.parquet")), eq(MetadataPartitionType.COLUMN_STATS.getPartitionPath()))).thenReturn(oldStats);
+      writeUtils.when(() -> HoodieMetadataWriteUtils.readColumnRangesOfFiles(any(), any(), any(), any(), any())).thenCallRealMethod();
 
       List<HoodieRecord> records = PartitionStatsIndexer.convertMetadataToPartitionStatsRecords(
           commit, "002", engineContext, writeConfig, metaClient, tableMetadata, metadataConfig, Option.empty(), false).collectAsList();
       verify(tableMetadata, times(fromStoredBytes ? 0 : 1)).getRecordsByKeyPrefixes(any(), any(), anyBoolean());
+      if (backedByTheMetadataTable) {
+        verify((HoodieBackedTableMetadata) tableMetadata, times(fromStoredBytes ? 1 : 0)).readIndexEntriesByKeyPrefixes(any(), any(), anyBoolean(), any());
+      }
       Map<String, HoodieMetadataColumnStats> result = records.stream()
           .map(record -> ((HoodieMetadataPayload) record.getData()).getColumnStatMetadata().get())
           .collect(Collectors.toMap(HoodieMetadataColumnStats::getColumnName, stats -> stats));

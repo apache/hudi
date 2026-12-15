@@ -22,13 +22,11 @@ package org.apache.hudi.client.utils;
 import org.apache.hudi.HoodieSchemaConversionUtils;
 import org.apache.hudi.HoodieSparkUtils;
 import org.apache.hudi.SparkRowSerDe;
-import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
 import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.data.HoodieData;
-import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -61,7 +59,6 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.index.expression.HoodieSparkExpressionIndex;
 import org.apache.hudi.index.expression.HoodieSparkExpressionIndex.ExpressionIndexComputationMetadata;
-import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.HoodieMetadataWriteUtils;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -431,18 +428,8 @@ public class SparkMetadataWriterUtils {
         Set<String> fileNames = HoodieMetadataWriteUtils.getFilesToFetchColumnStats(partitionedWriteStat, dataMetaClient, tableMetadata, dataWriteConfig, partitionName, maxInstantTime, instantTime,
             fileGroupIdsToReplaceMap, validColumnsToIndex, indexVersion);
         // Fetch EI column stat records for above files
-        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata = HoodieMetadataWriteUtils.readsColumnRangesFromStoredBytes(tableMetadata)
-            ? HoodieMetadataWriteUtils.readColumnRangesOfFiles((HoodieBackedTableMetadata) tableMetadata, validColumnsToIndex, partitionName, fileNames, indexPartition)
-            : tableMetadata.getRecordsByKeyPrefixes(
-                    HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(validColumnsToIndex, partitionName)),
-                    indexPartition, false)
-                // schema and properties are ignored in getInsertValue, so simply pass as null
-                .map(record -> record.getData().getInsertValue(null, null))
-                .filter(Option::isPresent)
-                .map(data -> ((HoodieMetadataRecord) data.get()).getColumnStatsMetadata())
-                .filter(stats -> fileNames.contains(stats.getFileName()))
-                .map(HoodieColumnRangeMetadata::fromColumnStats)
-                .collectAsList();
+        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata = HoodieMetadataWriteUtils.readColumnRangesOfFiles(tableMetadata,
+            validColumnsToIndex, partitionName, fileNames, indexPartition);
         return Pair.of(partitionName, partitionColumnMetadata);
       });
     } catch (Exception e) {
