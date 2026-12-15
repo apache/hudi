@@ -26,7 +26,10 @@ import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Either;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.hash.MurmurHash;
+import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.io.ByteArraySeekableDataInputStream;
 import org.apache.hudi.io.ByteBufferBackedInputStream;
 import org.apache.hudi.io.SeekableDataInputStream;
@@ -36,13 +39,38 @@ import org.apache.hudi.io.hfile.HFileReaderImpl;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 
+import lombok.extern.slf4j.Slf4j;
+
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Factory class to provide the implementation for
  * the HFile Reader for {@link HoodieNativeAvroHFileReader}.
  */
+@Slf4j
 public class HFileReaderFactory {
+
+  /**
+   * Files at or below this size are always downloaded with a single sequential read, whatever
+   * {@link HoodieMetadataConfig#METADATA_FILE_CACHE_DOWNLOAD_PARALLELISM} says. For small files
+   * the cost of opening extra object store connections outweighs what the concurrency saves.
+   */
+  static final long MIN_PARALLEL_DOWNLOAD_BYTES = 8L * 1024L * 1024L;
+
+  /**
+   * Largest file that can be downloaded whole into a single byte array. Some JVMs reserve a few
+   * header words in an array, so allocations close to {@link Integer#MAX_VALUE} can fail even when
+   * there is enough heap. Larger files are read through a seekable stream instead.
+   */
+  static final long MAX_DOWNLOAD_BYTES = Integer.MAX_VALUE - 8;
 
   private final HoodieStorage storage;
   private final HoodieMetadataConfig metadataConfig;
@@ -102,19 +130,124 @@ public class HFileReaderFactory {
 
   private SeekableDataInputStream createInputStream(long fileSize) throws IOException {
     if (fileSource.isLeft()) {
+      StoragePath path = fileSource.asLeft();
       if (fileSize <= (long) metadataConfig.getFileCacheMaxSizeMB() * 1024L * 1024L) {
-        // Download the whole file if the file size is below a configured threshold
-        StoragePath path = fileSource.asLeft();
-        byte[] buffer;
-        try (SeekableDataInputStream stream = storage.openSeekable(path, false)) {
-          buffer = new byte[(int) fileSize];
-          stream.readFully(buffer);
+        if (fileSize <= MAX_DOWNLOAD_BYTES) {
+          // Download the whole file if the file size is below a configured threshold
+          byte[] buffer = downloadWholeFile(path, (int) fileSize);
+          return new ByteArraySeekableDataInputStream(new ByteBufferBackedInputStream(buffer));
         }
-        return new ByteArraySeekableDataInputStream(new ByteBufferBackedInputStream(buffer));
+        log.warn("Metadata file {} is {} bytes, which is below {} but too large to hold in a single "
+                + "byte array; reading it through a stream instead.",
+            path, fileSize, HoodieMetadataConfig.METADATA_FILE_CACHE_MAX_SIZE_MB.key());
       }
-      return storage.openSeekable(fileSource.asLeft(), false);
+      return storage.openSeekable(path, false);
     }
     return new ByteArraySeekableDataInputStream(new ByteBufferBackedInputStream(fileSource.asRight()));
+  }
+
+  /**
+   * Downloads the whole file into memory, splitting it into concurrently fetched byte ranges when
+   * {@link HoodieMetadataConfig#METADATA_FILE_CACHE_DOWNLOAD_PARALLELISM} is above 1 and the file
+   * is larger than {@link #MIN_PARALLEL_DOWNLOAD_BYTES}; otherwise reads it sequentially.
+   *
+   * @param path   file to download
+   * @param length length of the file in bytes
+   * @return the full file contents
+   */
+  @VisibleForTesting
+  byte[] downloadWholeFile(StoragePath path, int length) throws IOException {
+    int parallelism = metadataConfig.getFileCacheDownloadParallelism();
+    boolean isParallel = parallelism > 1 && length > MIN_PARALLEL_DOWNLOAD_BYTES;
+    long startNanos = System.nanoTime();
+    byte[] buffer = isParallel
+        ? readInParallel(path, length, parallelism)
+        : readSequentially(path, length);
+    long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+    // Once per metadata file opened, not per record. On a large table these files are hundreds of
+    // MB and the fetch dominates lookup latency, so size, mode and duration are worth having.
+    log.info("Downloaded metadata file upfront: path={}, bytes={}, mode={}, parallelism={}, "
+            + "millis={}, throughputMBps={}",
+        path, length, isParallel ? "parallel" : "sequential", isParallel ? parallelism : 1,
+        elapsedMillis, formatThroughputMBps(length, elapsedMillis));
+    return buffer;
+  }
+
+  private byte[] readSequentially(StoragePath path, int length) throws IOException {
+    byte[] buffer = new byte[length];
+    try (SeekableDataInputStream stream = storage.openSeekable(path, false)) {
+      stream.readFully(buffer);
+    }
+    return buffer;
+  }
+
+  /**
+   * Fetches the file as up to {@code parallelism} contiguous byte ranges read concurrently.
+   *
+   * <p>A single sequential read of a large object is bounded by per-stream object store
+   * throughput, which is well below what the network can sustain; splitting the read across
+   * several connections recovers most of that headroom. Each worker opens its own stream, seeks
+   * to its own offset and fills its own disjoint slice of the shared buffer, so no synchronization
+   * on the data is needed. The pool is created for this download only and is always shut down.
+   * If any range fails, the remaining ranges are cancelled, the partially filled buffer is
+   * discarded and the failure is rethrown with its original cause.
+   */
+  private byte[] readInParallel(StoragePath path, int length, int parallelism) throws IOException {
+    byte[] buffer = new byte[length];
+    long chunkSize = (length + (long) parallelism - 1) / parallelism;
+    int numRanges = (int) ((length + chunkSize - 1) / chunkSize);
+    AtomicInteger threadIndex = new AtomicInteger();
+    ExecutorService pool = Executors.newFixedThreadPool(numRanges, runnable -> {
+      Thread thread = new Thread(runnable, "hfile-download-" + threadIndex.getAndIncrement());
+      thread.setDaemon(true);
+      return thread;
+    });
+    List<Future<Void>> futures = new ArrayList<>(numRanges);
+    int rangeIndex = 0;
+    try {
+      for (int i = 0; i < numRanges; i++) {
+        int offset = (int) (i * chunkSize);
+        int size = (int) Math.min(chunkSize, length - (long) offset);
+        futures.add(pool.submit(() -> {
+          readRange(path, buffer, offset, size);
+          return null;
+        }));
+      }
+      for (; rangeIndex < futures.size(); rangeIndex++) {
+        futures.get(rangeIndex).get();
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      InterruptedIOException interrupted =
+          new InterruptedIOException("Interrupted while downloading " + path);
+      interrupted.initCause(e);
+      throw interrupted;
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      String message = String.format("Failed to download byte range %d (of %d ranges) of %s",
+          rangeIndex, numRanges, path);
+      if (cause instanceof IOException) {
+        throw new HoodieIOException(message, (IOException) cause);
+      }
+      throw new HoodieException(message, cause);
+    } finally {
+      pool.shutdownNow();
+    }
+    return buffer;
+  }
+
+  private void readRange(StoragePath path, byte[] buffer, int offset, int size) throws IOException {
+    try (SeekableDataInputStream stream = storage.openSeekable(path, false)) {
+      stream.seek(offset);
+      stream.readFully(buffer, offset, size);
+    }
+  }
+
+  private static String formatThroughputMBps(long bytes, long millis) {
+    if (millis <= 0) {
+      return "n/a";
+    }
+    return String.format("%.1f", (bytes / (1024.0 * 1024.0)) / (millis / 1000.0));
   }
 
   public static Builder builder() {
