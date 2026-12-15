@@ -66,6 +66,7 @@ import static org.apache.hudi.common.util.ConfigUtils.stripPrefix;
 public class JdbcSource extends RowSource {
 
   private static final List<String> DB_LIMIT_CLAUSE = Arrays.asList("mysql", "postgresql", "h2");
+  private static final List<String> LITERAL_BACKSLASH_SCHEMES = Arrays.asList("h2", "oracle", "sqlserver", "db2", "derby", "sqlite");
 
   public JdbcSource(TypedProperties props, JavaSparkContext sparkContext, SparkSession sparkSession,
                     SchemaProvider schemaProvider) {
@@ -207,7 +208,7 @@ public class JdbcSource extends RowSource {
     if (key.indexOf('\0') >= 0) {
       throw new HoodieReadFromSourceException("JDBC checkpoint cannot contain NUL");
     }
-    if (key.indexOf('\\') < 0 || "h2".equals(scheme)) {
+    if (key.indexOf('\\') < 0 || LITERAL_BACKSLASH_SCHEMES.contains(scheme)) {
       return "'" + key.replace("'", "''") + "'";
     }
 

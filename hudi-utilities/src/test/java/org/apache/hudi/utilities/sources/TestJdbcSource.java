@@ -43,6 +43,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.sql.Connection;
@@ -226,6 +228,12 @@ public class TestJdbcSource extends UtilitiesTestBase {
     InputBatch<Dataset<Row>> batch = runSource(Option.of(checkpoint), 1);
     assertEquals(nextKey, batch.getCheckpointForNextBatch().getCheckpointKey());
     assertEquals(nextKey, batch.getBatch().get().select("commit_time").first().getString(0));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"h2", "oracle", "sqlserver", "db2", "derby", "sqlite"})
+  public void testCheckpointPreservesLiteralBackslashes(String scheme) {
+    assertEquals("'O''Brien\\01'", JdbcSource.checkpointLiteral("O'Brien\\01", scheme));
   }
 
   @Test
