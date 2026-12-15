@@ -50,7 +50,6 @@ import org.apache.hudi.utilities.unstructured.storage.ParquetInlineCap;
 
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
-import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -166,28 +165,39 @@ class TestVideoInputStoreRound extends EmbeddingRoundTestBase {
     return path;
   }
 
-  /** A text-only allow-list excludes input-storing preprocessors from the driver's heap-ceiling check. */
+  /** A text-only allow-list excludes input-storing preprocessors from the driver's sizing of the input store's threshold. */
   @Test
-  void inputStoreDriverCheckHonorsPrepAllowList() {
+  void inputStoreDriverSizingHonorsPrepAllowList() {
     TypedProperties props = videoProps(EmbeddingTableConfig.MODE_PREP_ONLY);
     props.setProperty(EmbeddingTableConfig.PREP_FILE_EXTENSIONS.key(), "pdf");
     props.setProperty(EmbeddingInputConfig.INLINE_MAX_HEAP_FRACTION.key(), "0.000000000001");
 
-    assertDoesNotThrow(() -> EmbeddingTableTransformer.checkRound(EmbeddingTableConfig.from(props), spark(), Option.empty()));
+    EmbeddingTableConfig config = EmbeddingTableConfig.from(props);
+    assertDoesNotThrow(() -> EmbeddingTableTransformer.checkRound(config, spark(), Option.empty()));
+    assertFalse(config.getProps().containsKey(EmbeddingInputConfig.SIZED_INLINE_MAX_BYTES),
+        "no input-storing preprocessor runs, so the threshold is not sized");
   }
 
-  /** Including a video extension still enforces the input store's heap ceiling before any round. */
+  /**
+   * Including a video extension sizes the input store's threshold to the driver's heap ceiling before any round, with no
+   * refusal: the sized value is runtime-only, and the configured threshold, the one the table pins, is unchanged.
+   */
   @Test
-  void inputStoreDriverCheckStillRefusesPreparedVideo() {
+  void inputStoreDriverSizesTheThresholdForPreparedVideo() {
     TypedProperties props = videoProps(EmbeddingTableConfig.MODE_PREP_ONLY);
     props.setProperty(EmbeddingTableConfig.PREP_FILE_EXTENSIONS.key(), "pdf,mp4");
     props.setProperty(EmbeddingInputConfig.INLINE_MAX_HEAP_FRACTION.key(), "0.000000000001");
+    long configured = EmbeddingInputConfig.inlineMaxBytes(props);
+    String configuredKey = props.getString(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), null);
 
     EmbeddingTableConfig config = EmbeddingTableConfig.from(props);
-    SparkSession spark = spark();
-    Option<StructType> noTable = Option.empty();
-    HoodieValidationException refused = assertThrows(HoodieValidationException.class, () -> EmbeddingTableTransformer.checkRound(config, spark, noTable));
-    assertTrue(refused.getMessage().contains(EmbeddingInputConfig.INLINE_MAX_HEAP_FRACTION.key()), refused.getMessage());
+    assertDoesNotThrow(() -> EmbeddingTableTransformer.checkRound(config, spark(), Option.empty()));
+    TypedProperties checked = config.getProps();
+    assertTrue(checked.containsKey(EmbeddingInputConfig.SIZED_INLINE_MAX_BYTES), "the threshold is sized: " + checked);
+    long sized = EmbeddingInputConfig.roundInlineMaxBytes(checked);
+    assertTrue(sized < configured, "sized " + sized + " is below the configured " + configured);
+    assertEquals(configuredKey, checked.getString(EmbeddingInputConfig.INLINE_MAX_BYTES.key(), null));
+    assertEquals(configured, EmbeddingInputConfig.inlineMaxBytes(checked));
   }
 
   @Test
