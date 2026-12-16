@@ -110,6 +110,16 @@ public class TestAdapterUtils {
   }
 
   @Test
+  void testSorterConstructorIsLookedUpOnce() {
+    Utils.SorterConstructor supplierForm = Utils.sorterConstructor(SupplierSorter.class);
+    assertSame(supplierForm, Utils.sorterConstructor(SupplierSorter.class));
+    assertNotSame(supplierForm, Utils.sorterConstructor(ComparatorSorter.class));
+    // a class without a supported constructor is not remembered, it fails every time
+    assertThrows(HoodieNotSupportedException.class, () -> Utils.sorterConstructor(UnsupportedSorter.class));
+    assertThrows(HoodieNotSupportedException.class, () -> Utils.sorterConstructor(UnsupportedSorter.class));
+  }
+
+  @Test
   void testNewSorterRethrowsConstructorFailure() {
     IllegalStateException exception = assertThrows(IllegalStateException.class, () -> newSorter(FailingSorter.class));
     assertEquals("fails on purpose", exception.getMessage());

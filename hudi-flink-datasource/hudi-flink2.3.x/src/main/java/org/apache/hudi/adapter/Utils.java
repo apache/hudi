@@ -69,6 +69,11 @@ public class Utils {
    */
   private static final int SORTER_COMPARATOR_INDEX = 7;
 
+  /**
+   * The constructor of every sorter class that was asked for, so that it is looked up once per class.
+   */
+  private static final Map<Class<?>, SorterConstructor> SORTER_CONSTRUCTORS = new ConcurrentHashMap<>();
+
   public static FactoryUtil.DefaultDynamicTableContext getTableContext(
       ObjectIdentifier tablePath,
       ResolvedCatalogTable catalogTable,
@@ -82,7 +87,7 @@ public class Utils {
    *
    * <p>The sorter constructor takes a {@code RecordComparator} in Flink 2.3.0 and a
    * {@code Supplier<RecordComparator>} since Flink 2.3.1 (FLINK-40959). The constructor is looked up
-   * by reflection, so that the same jar works with both.
+   * by reflection, once, so that the same jar works with both.
    *
    * <p>{@code comparatorFactory} has to return a new comparator on every call. A generated comparator
    * can keep the state of a call in instance fields, so the sort thread and the merge thread of the
@@ -130,27 +135,13 @@ public class Utils {
       boolean compressionEnabled,
       int compressionBlockSize,
       boolean asyncMergeEnabled) {
-    Class<?>[] parameterTypes = {Object.class, MemoryManager.class, long.class, IOManager.class,
-        AbstractRowDataSerializer.class, BinaryRowDataSerializer.class, NormalizedKeyComputer.class,
-        Supplier.class, int.class, boolean.class, int.class, boolean.class};
-    Object comparatorArgument = comparatorFactory;
-    Constructor<T> constructor;
+    SorterConstructor sorterConstructor = sorterConstructor(sorterClass);
+    Object comparatorArgument = sorterConstructor.takesComparatorFactory
+        ? comparatorFactory : new PerThreadComparator(comparatorFactory);
     try {
-      constructor = sorterClass.getConstructor(parameterTypes);
-    } catch (NoSuchMethodException noSupplierForm) {
-      parameterTypes[SORTER_COMPARATOR_INDEX] = RecordComparator.class;
-      try {
-        constructor = sorterClass.getConstructor(parameterTypes);
-      } catch (NoSuchMethodException e) {
-        throw new HoodieNotSupportedException(sorterClass.getName() + " has no constructor that takes a"
-            + " RecordComparator or a Supplier<RecordComparator>, this Flink version is not supported.");
-      }
-      comparatorArgument = new PerThreadComparator(comparatorFactory);
-    }
-    try {
-      return constructor.newInstance(owner, memoryManager, reservedMemorySize, ioManager, inputSerializer,
-          serializer, normalizedKeyComputer, comparatorArgument, maxNumFileHandles, compressionEnabled,
-          compressionBlockSize, asyncMergeEnabled);
+      return sorterClass.cast(sorterConstructor.constructor.newInstance(owner, memoryManager,
+          reservedMemorySize, ioManager, inputSerializer, serializer, normalizedKeyComputer,
+          comparatorArgument, maxNumFileHandles, compressionEnabled, compressionBlockSize, asyncMergeEnabled));
     } catch (InvocationTargetException e) {
       Throwable cause = e.getCause();
       if (cause instanceof RuntimeException) {
@@ -162,6 +153,47 @@ public class Utils {
       throw new HoodieException("Failed to create " + sorterClass.getName(), cause);
     } catch (ReflectiveOperationException e) {
       throw new HoodieException("Failed to create " + sorterClass.getName(), e);
+    }
+  }
+
+  /**
+   * Returns the constructor of {@code sorterClass} and its form. Only the first call for a class
+   * looks them up.
+   */
+  @VisibleForTesting
+  static SorterConstructor sorterConstructor(Class<?> sorterClass) {
+    return SORTER_CONSTRUCTORS.computeIfAbsent(sorterClass, Utils::findSorterConstructor);
+  }
+
+  private static SorterConstructor findSorterConstructor(Class<?> sorterClass) {
+    Class<?>[] parameterTypes = {Object.class, MemoryManager.class, long.class, IOManager.class,
+        AbstractRowDataSerializer.class, BinaryRowDataSerializer.class, NormalizedKeyComputer.class,
+        Supplier.class, int.class, boolean.class, int.class, boolean.class};
+    try {
+      return new SorterConstructor(sorterClass.getConstructor(parameterTypes), true);
+    } catch (NoSuchMethodException noSupplierForm) {
+      parameterTypes[SORTER_COMPARATOR_INDEX] = RecordComparator.class;
+      try {
+        return new SorterConstructor(sorterClass.getConstructor(parameterTypes), false);
+      } catch (NoSuchMethodException e) {
+        throw new HoodieNotSupportedException(sorterClass.getName() + " has no constructor that takes a"
+            + " RecordComparator or a Supplier<RecordComparator>, this Flink version is not supported.");
+      }
+    }
+  }
+
+  /**
+   * A sorter constructor and the form of its comparator parameter: a
+   * {@code Supplier<RecordComparator>} (Flink 2.3.1) or a {@code RecordComparator} (Flink 2.3.0).
+   */
+  @VisibleForTesting
+  static final class SorterConstructor {
+    private final Constructor<?> constructor;
+    private final boolean takesComparatorFactory;
+
+    private SorterConstructor(Constructor<?> constructor, boolean takesComparatorFactory) {
+      this.constructor = constructor;
+      this.takesComparatorFactory = takesComparatorFactory;
     }
   }
 
