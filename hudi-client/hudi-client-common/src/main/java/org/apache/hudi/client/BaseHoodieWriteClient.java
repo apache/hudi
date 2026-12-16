@@ -1347,10 +1347,9 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
 
   /**
    * A write that keys records needs {@link HoodieTableConfig#COMPLEX_KEYGEN_ENCODING} recorded, and must key them
-   * the way it says. Engines that key records outside the client (Spark, the streamer) record it when ingestion is
-   * set up, before this client exists; a client whose callers key records with the client's config records it here
-   * ({@link #recordsComplexKeyGenEncodingFromData}). A table without any commit records the encoding this
-   * client's config keys with, since no stored key can contradict it.
+   * the way it says. Engines that key records outside the client (Spark datasource, the streamer) record it when
+   * ingestion is set up, before this client exists; for a client used directly, whose callers key records with
+   * the client's config, it is recorded here from the table's data, and a config that keys differently is refused.
    */
   protected void ensureComplexKeyGenEncodingRecorded(HoodieTableMetaClient metaClient) {
     if (!KeyGenUtils.requireComplexKeyGenEncodingTracked(metaClient.getTableConfig())) {
@@ -1360,23 +1359,11 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
       // an upgrade run by this initialization writes hoodie.properties without refreshing this meta client
       metaClient.reloadTableConfig();
     }
-    if (!metaClient.getTableConfig().getComplexKeyGenEncoding().isPresent()
-        && (recordsComplexKeyGenEncodingFromData() || !KeyGenUtils.hasCompletedCommits(metaClient))) {
-      KeyGenUtils.recordComplexKeygenEncodingIfMissing(metaClient, config);
-    }
-    ComplexKeyGenEncoding recorded = metaClient.getTableConfig().getComplexKeyGenEncoding()
-        .orElseThrow(() -> new HoodieException(KeyGenUtils.getComplexKeygenEncodingMissingMessage()));
+    KeyGenUtils.recordComplexKeygenEncodingIfMissing(metaClient, config);
+    ComplexKeyGenEncoding recorded = metaClient.getTableConfig().getComplexKeyGenEncoding().get();
     if (KeyGenUtils.encodeSingleKeyFieldNameForComplexKeyGen(config.getProps()) != recorded.encodesFieldName()) {
       throw new HoodieException(KeyGenUtils.getComplexKeygenEncodingMismatchMessage(recorded));
     }
-  }
-
-  /**
-   * Whether this client records a missing complex key generator encoding from the table's data itself, for callers
-   * that key records with this client's config and have no ingestion setup that records it first.
-   */
-  protected boolean recordsComplexKeyGenEncodingFromData() {
-    return false;
   }
 
   /**

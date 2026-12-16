@@ -324,19 +324,6 @@ public class KeyGenUtils {
   }
 
   /**
-   * Guidance for a write that keys records on a tracked table whose encoding has not been recorded yet.
-   */
-  public static String getComplexKeygenEncodingMissingMessage() {
-    return "This table uses the complex key generator with a single record key field, but "
-        + HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key() + " is not recorded in hoodie.properties, so the "
-        + "writer cannot tell whether the stored _hoodie_record_key values carry the `<field>:` prefix (HUDI-7001). "
-        + "The Spark datasource, Spark SQL, Hudi Streamer and the Java write client record it from the table's data "
-        + "when ingestion is set up, and so does any table upgrade or downgrade: run one of those first, or set the "
-        + "property to FIELD_PREFIXED or VALUE_ONLY to match the stored keys. See "
-        + "https://hudi.apache.org/docs/deployment#complex-key-generator.";
-  }
-
-  /**
    * Guidance for a write whose config would key records differently from the encoding the table records.
    */
   public static String getComplexKeygenEncodingMismatchMessage(ComplexKeyGenEncoding recorded) {
@@ -436,7 +423,8 @@ public class KeyGenUtils {
 
   /**
    * Records a missing complex key generator encoding before ingestion starts. Engine entry points call this
-   * once during setup, before creating record keys. Existing data determines the encoding under the table lock.
+   * once during setup, before creating record keys, and write clients before a write that keys records.
+   * Existing data determines the encoding under the table lock.
    */
   public static void recordComplexKeygenEncodingIfMissing(HoodieTableMetaClient metaClient, HoodieWriteConfig config) {
     if (!requireComplexKeyGenEncodingTracked(metaClient.getTableConfig())

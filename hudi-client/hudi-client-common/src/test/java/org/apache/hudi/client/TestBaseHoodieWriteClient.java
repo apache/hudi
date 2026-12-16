@@ -59,6 +59,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.getDefaultStorageConf;
+import static org.apache.hudi.testutils.Assertions.assertComplexKeyGeneratorValidationThrows;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -203,46 +204,53 @@ class TestBaseHoodieWriteClient extends HoodieCommonTestHarness {
   }
 
   /**
-   * A write that keys records on a written table without the property is refused, operations that key none are not,
-   * and a writer whose config keys records differently from the recorded encoding is refused too.
+   * On a written table without the property whose data does not reveal the encoding, a write that keys records is
+   * refused while the validation is on and records the configured encoding when it is off; operations that key no
+   * records do not need it, and a writer whose config keys records differently from the recorded encoding is refused.
    */
   @Test
-  void testInitTableRequiresRecordedAndMatchingComplexKeygenEncoding() throws Exception {
+  void testInitTableRecordsComplexKeygenEncodingAndRefusesMismatch() throws Exception {
     initPath();
     Properties tableProperties = new Properties();
     tableProperties.put(HoodieTableConfig.KEY_GENERATOR_CLASS_NAME.key(), ComplexAvroKeyGenerator.class.getName());
     tableProperties.put(HoodieTableConfig.RECORDKEY_FIELDS.key(), "r1");
     tableProperties.put(HoodieTableConfig.PARTITION_FIELDS.key(), "p1");
-    // a table written before the property existed
+    // a table written before the property existed, with a commit that wrote no data file to read a key from
     metaClient = HoodieTestUtils.init(HoodieTestUtils.getDefaultStorageConf(), basePath, getTableType(), tableProperties);
     HoodieTestTable.of(metaClient).addCommit("001");
     assertEquals(Option.empty(), metaClient.getTableConfig().getComplexKeyGenEncoding());
 
-    TestWriteClient writeClient = complexKeyGenWriteClient(false);
+    TestWriteClient writeClient = complexKeyGenWriteClient(false, true);
     for (WriteOperationType keyingOperation : Arrays.asList(WriteOperationType.INSERT, WriteOperationType.UPSERT,
         WriteOperationType.BULK_INSERT)) {
-      HoodieException exception = assertThrows(HoodieException.class, () -> writeClient.initTable(keyingOperation, Option.empty()));
-      assertEquals(KeyGenUtils.getComplexKeygenEncodingMissingMessage(), exception.getMessage());
+      assertComplexKeyGeneratorValidationThrows(() -> writeClient.initTable(keyingOperation, Option.empty()), "ingestion");
     }
     // operations that key no records do not need the encoding
     writeClient.initTable(WriteOperationType.DELETE_PARTITION, Option.empty());
     writeClient.initTable(WriteOperationType.COMPACT, Option.empty());
+    assertEquals(Option.empty(), HoodieTableMetaClient.reload(metaClient).getTableConfig().getComplexKeyGenEncoding());
 
-    // once the table records bare keys, a writer keying `<field>:<value>` is refused and a matching one proceeds
-    Properties encoding = new Properties();
-    encoding.setProperty(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), ComplexKeyGenEncoding.VALUE_ONLY.name());
-    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), encoding);
-    HoodieException mismatch = assertThrows(HoodieException.class, () -> writeClient.initTable(WriteOperationType.UPSERT, Option.empty()));
-    assertEquals(KeyGenUtils.getComplexKeygenEncodingMismatchMessage(ComplexKeyGenEncoding.VALUE_ONLY), mismatch.getMessage());
-    complexKeyGenWriteClient(true).initTable(WriteOperationType.UPSERT, Option.empty());
+    // with the validation off, the write proceeds and records the encoding its config keys with
+    complexKeyGenWriteClient(true, false).initTable(WriteOperationType.UPSERT, Option.empty());
+    assertEquals(Option.of(ComplexKeyGenEncoding.VALUE_ONLY),
+        HoodieTableMetaClient.reload(metaClient).getTableConfig().getComplexKeyGenEncoding());
+
+    // once the table records bare keys, a writer keying `<field>:<value>` is refused whatever the validation setting
+    for (boolean validation : Arrays.asList(true, false)) {
+      HoodieException mismatch = assertThrows(HoodieException.class,
+          () -> complexKeyGenWriteClient(false, validation).initTable(WriteOperationType.UPSERT, Option.empty()));
+      assertEquals(KeyGenUtils.getComplexKeygenEncodingMismatchMessage(ComplexKeyGenEncoding.VALUE_ONLY), mismatch.getMessage());
+    }
+    complexKeyGenWriteClient(true, true).initTable(WriteOperationType.UPSERT, Option.empty());
   }
 
-  private TestWriteClient complexKeyGenWriteClient(boolean bareKeys) {
+  private TestWriteClient complexKeyGenWriteClient(boolean bareKeys, boolean validation) {
     Properties writeProperties = new Properties();
     writeProperties.put(HoodieWriteConfig.KEYGENERATOR_CLASS_NAME.key(), ComplexAvroKeyGenerator.class.getName());
     writeProperties.put(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "r1");
     writeProperties.put(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), "p1");
     writeProperties.put(HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING.key(), String.valueOf(bareKeys));
+    writeProperties.put(HoodieWriteConfig.ENABLE_COMPLEX_KEYGEN_VALIDATION.key(), String.valueOf(validation));
     HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath).withProperties(writeProperties).build();
     return new TestWriteClient(writeConfig, mock(HoodieTable.class), Option.empty(), mock(BaseHoodieTableServiceClient.class));
   }

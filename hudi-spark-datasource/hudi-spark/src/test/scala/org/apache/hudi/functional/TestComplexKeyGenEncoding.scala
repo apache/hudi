@@ -18,13 +18,17 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{DataSourceUtils, DataSourceWriteOptions, HoodieWriterUtils, ScalaAssertionSupport}
+import org.apache.hudi.{AvroConversionUtils, DataSourceUtils, DataSourceWriteOptions, HoodieSparkUtils, HoodieWriterUtils, ScalaAssertionSupport}
+import org.apache.hudi.client.SparkRDDWriteClient
+import org.apache.hudi.common.config.TypedProperties
+import org.apache.hudi.common.model.{HoodieAvroRecord, HoodieRecord, OverwriteWithLatestAvroPayload}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
 import org.apache.hudi.common.table.timeline.HoodieTimeline
 import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.config.{HoodieClusteringConfig, HoodieWriteConfig}
+import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.functional.ComplexKeyGenFixtures._
-import org.apache.hudi.keygen.KeyGenUtils
+import org.apache.hudi.keygen.{ComplexKeyGenerator, KeyGenUtils}
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.table.upgrade.{SparkUpgradeDowngradeHelper, UpgradeDowngrade}
@@ -285,6 +289,54 @@ class TestComplexKeyGenEncoding extends HoodieSparkClientTestBase with ScalaAsse
 
     assertEquals(HoodieTableVersion.FIVE, loadMetaClient().getTableConfig.getTableVersion)
     assertEquals(Some(ComplexKeyGenEncoding.VALUE_ONLY.name), persistedEncoding())
+  }
+
+  /**
+   * A write client used directly (as HDFSParquetImporter or an application on the client API uses it) records the
+   * encoding from the data even with the validation off: a client keying records the other way is refused, and one
+   * keying them the way the data does updates them in place.
+   */
+  @Test
+  def testWriteClientUsedDirectlyRecordsEncodingFromData(): Unit = {
+    val opts = HoodieWriterUtils.parametersWithWriteDefaults(loadBareFixture() ++ Map(
+      HoodieWriteConfig.ENABLE_COMPLEX_KEYGEN_VALIDATION.key -> "false",
+      HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING.key -> "false"))
+
+    val thrown = assertThrows(classOf[HoodieException]) {
+      upsertWithWriteClient(opts, 10000L)
+    }
+    assertEquals(KeyGenUtils.getComplexKeygenEncodingMismatchMessage(ComplexKeyGenEncoding.VALUE_ONLY), thrown.getMessage)
+    assertEquals(Some(ComplexKeyGenEncoding.VALUE_ONLY.name), persistedEncoding(), "The data's bare keys, not the config, decide")
+    assertEquals((8L, 8L, 8L, 0L), keyStatsRaw())
+
+    upsertWithWriteClient(opts + (HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING.key -> "true"), 20000L)
+
+    assertEquals((8L, 8L, 8L, 0L), keyStatsRaw(), "The upsert must update in place with bare keys, no duplicates")
+    assertEquals(Set(20000L), readTable().select("ts").collect().map(_.getLong(0)).toSet)
+  }
+
+  /** Upserts the fixture records through a write client that is not set up by the datasource, keyed with its config. */
+  private def upsertWithWriteClient(opts: Map[String, String], ts: Long): Unit = {
+    val tblName = opts(HoodieWriteConfig.TBL_NAME.key)
+    val df = rows(FIXTURE_IDS, ts)
+    val (structName, namespace) = AvroConversionUtils.getAvroRecordNameAndNamespace(tblName)
+    val schema = AvroConversionUtils.convertStructTypeToAvroSchema(df.schema, structName, namespace)
+    val props = new TypedProperties()
+    opts.foreach { case (k, v) => props.setProperty(k, v) }
+    val keyGenerator = new ComplexKeyGenerator(props)
+    val orderingValue = java.lang.Long.valueOf(ts)
+    val records = HoodieSparkUtils.createRdd(df, structName, namespace)
+      .map(record => new HoodieAvroRecord(keyGenerator.getKey(record), new OverwriteWithLatestAvroPayload(record, orderingValue))
+        .asInstanceOf[HoodieRecord[OverwriteWithLatestAvroPayload]])
+      .toJavaRDD()
+    val client = DataSourceUtils.createHoodieClient(jsc, schema.toString, basePath, tblName, opts.asJava)
+      .asInstanceOf[SparkRDDWriteClient[OverwriteWithLatestAvroPayload]]
+    try {
+      val instantTime = client.startCommit()
+      assertTrue(client.commit(instantTime, client.upsert(records, instantTime)))
+    } finally {
+      client.close()
+    }
   }
 
   /**
