@@ -86,12 +86,14 @@ public class RddBackedErrorTableWriter extends BaseErrorTableWriter<ErrorEvent<?
         .withBulkInsertParallelism(2)
         .withFinalizeWriteParallelism(2)
         .withDeleteParallelism(2)
-        // Both are defaults, pinned because the tests depend on them. Releasing resources on
-        // commit is what drops the write-status cache and makes the recompute observable, and the
-        // snapshot read has to list the table directly: served from the metadata table it would
-        // only ever see the first write's files, hiding the duplicates as orphans.
+        // Releasing resources on commit is the default, pinned because it is what drops the
+        // write-status cache and makes the recompute observable. The metadata table is off so the
+        // snapshot read lists the table directly: served from the metadata table it would only see
+        // the committed files, hiding a recompute's files as orphans.
         .withReleaseResourceEnabled(true)
         .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        // StreamSync never closes its error-table writer, so keep this client from starting a server.
+        .withEmbeddedTimelineServerEnabled(false)
         .forTable(tableName)
         .build();
     this.writeClient = new SparkRDDWriteClient(context, writeConfig);
@@ -169,7 +171,11 @@ public class RddBackedErrorTableWriter extends BaseErrorTableWriter<ErrorEvent<?
     }
   }
 
-  /** Hands back write statuses that are not persisted, as a writer with no cache of its own would. */
+  /**
+   * Hands back write statuses that are not persisted, as a writer with no cache of its own would.
+   * Counting before the commit then runs the write twice; the commit's marker reconciliation
+   * deletes the first run's files, so the table still holds each record once.
+   */
   public static class Unpersisted extends RddBackedErrorTableWriter {
 
     public Unpersisted(HoodieStreamer.Config cfg,
