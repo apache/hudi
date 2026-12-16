@@ -259,7 +259,7 @@ slower on `nyc-taxi` and `tpcds-web-returns`, and on par or faster on the two 1M
 `training-set`.
 {/* BENCHMARK_TABLE_END */}
 
-**Reproduce it.** [This guide](https://gist.github.com/yihua/66ad80224f8e50020025dc76d138dd0a) pins the hudi-rs
+**Reproduce it.** [This guide](https://gist.github.com/yihua/66ad80224f8e50020025dc76d138dd0a/58199212970475db7c2d00e51cbe04397cbf0509) pins the hudi-rs
 commit, every package version and the delta-rs and PyIceberg cases, and gives the exact commands.
 
 ## Read a table

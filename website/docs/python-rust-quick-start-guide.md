@@ -269,7 +269,7 @@ delta-rs on S3.
 {/* BENCHMARK_TABLE_END */}
 
 **Reproduce it.** [This guide](https://gist.github.com/yihua/66ad80224f8e50020025dc76d138dd0a) pins the hudi-rs
-commit, every package version and the delta-rs and PyIceberg cases, and gives the exact commands.
+release, every package version and the delta-rs and PyIceberg cases, and gives the exact commands.
 
 ## Read a table
 
