@@ -81,6 +81,11 @@ public class RocksDBLookupCache implements LookupCache {
   }
 
   @Override
+  public boolean supportsRowReuse() {
+    return true;
+  }
+
+  @Override
   public void addRow(RowData key, RowData row) throws IOException {
     serializeKeyPrefix(key);
     int counterLength = NumberOutput.outputLong(rowCounter++, counterBuffer, 0);
