@@ -236,6 +236,34 @@ class TestAvroRecordContext {
     }
   }
 
+  /**
+   * A delete written with consistent logical timestamps holds a timestamp-micros value cut to the millisecond,
+   * and still applies to every record whose micros map to that millisecond or an earlier one.
+   */
+  @Test
+  void testLegacyMillisecondDeleteOrderingOnMicrosField() throws IOException {
+    Schema schema = new Schema.Parser().parse("{\"type\":\"record\",\"name\":\"legacy_micros\",\"fields\":["
+        + "{\"name\":\"ts\",\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-micros\"}}]}");
+    HoodieSchema hoodieSchema = HoodieSchema.fromAvroSchema(schema);
+    AvroRecordContext context = new AvroRecordContext(new HoodieTableConfig(), null);
+    List<String> fields = Collections.singletonList("ts");
+    context.initOrderingValueConverter(hoodieSchema, fields);
+    GenericRecord record = new GenericData.Record(schema);
+    for (long deleteMicros : new long[] {1790812800123800L, 1790812800123000L, 999L, 0L, -1L, -1500L}) {
+      Timestamp legacyValue = (Timestamp) HoodieAvroUtils.convertValueForAvroLogicalTypes(schema.getField("ts").schema(), deleteMicros, true);
+      Comparable kryoDelete = context.getOrderingValue(DeleteRecord.create("key", "", legacyValue));
+      Comparable avroDelete = context.getOrderingValue(roundTripDelete(legacyValue));
+      for (long recordMicros = deleteMicros - 2500; recordMicros <= deleteMicros + 2500; recordMicros++) {
+        record.put("ts", recordMicros);
+        Comparable recordOrdering = context.getOrderingValue(record, hoodieSchema, fields);
+        boolean deleteApplies = recordMicros / 1000 <= deleteMicros / 1000;
+        String message = "delete " + deleteMicros + ", record " + recordMicros;
+        assertEquals(deleteApplies, kryoDelete.compareTo(recordOrdering) >= 0, message);
+        assertEquals(deleteApplies, avroDelete.compareTo(recordOrdering) >= 0, message);
+      }
+    }
+  }
+
   @Test
   void testMultiFieldDeleteOrderingWithEpochDate() throws IOException {
     HoodieSchema schema = HoodieSchema.fromAvroSchema(new Schema.Parser().parse(

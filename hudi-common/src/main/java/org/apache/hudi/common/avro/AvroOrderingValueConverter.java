@@ -36,6 +36,7 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.sql.Date;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.function.Function;
@@ -128,6 +129,10 @@ public class AvroOrderingValueConverter {
   }
 
   private static long toEpochMicros(Comparable value) {
-    return extractEpochMicros(value instanceof Timestamp ? ((Timestamp) value).toInstant() : value);
+    long micros = extractEpochMicros(value instanceof Timestamp ? ((Timestamp) value).toInstant() : value);
+    // A Timestamp or Instant was written with consistent logical timestamps as micros / 1000 millis; the last micros
+    // value of that millisecond keeps the delete applying to records in the same millisecond, as it did in millis.
+    boolean legacyMillis = (value instanceof Timestamp || value instanceof Instant) && micros >= 0 && micros % 1000 == 0;
+    return legacyMillis ? micros + 999 : micros;
   }
 }
