@@ -431,25 +431,25 @@ logs to merge, an update can also change the count, so the reader filters the wi
 
 ## Benchmark Results
 
-We compared hudi-rs and Hudi Spark on local disk using 524,288 rows in eight base files per
+We compared hudi-rs and Hudi Spark on Amazon S3 using 524,288 rows in eight base files per
 table. We tested both COW and MOR, with and without shredding. Each query counted and summed
 one integer field in a Variant column. The full scan included every row. The selective scan
 matched about 5%. Both engines returned the same results in every run.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-15-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 142.23 and 69.58, shredded 93.39 and 20.97. MOR unshredded 249.97 and 88.77, shredded 215.65 and 39.06." width="1000"/>
+  <img src="/assets/images/blog/2026-12-15-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.69 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
 </div>
 
-On these full scans, Spark took **2.0 to 5.5 times** as long as the native Rust reader and
-consumer. For shredded MOR, the median fell from 215.65 ms in Spark to 39.06 ms in Rust.
+On these full scans, Spark took **1.4 to 1.9 times** as long as the native Rust reader and
+consumer. For shredded MOR, the median fell from 4,265.79 ms in Spark to 2,322.68 ms in Rust.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-15-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 145.27 and 69.64, shredded 96.68 and 2.39. MOR unshredded 250.29 and 88.44, shredded 214.88 and 38.90." width="1000"/>
+  <img src="/assets/images/blog/2026-12-15-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 3,938.58 and 2,281.44, shredded 3,630.34 and 612.39. MOR unshredded 4,984.06 and 2,383.64, shredded 4,870.65 and 2,347.47." width="1000"/>
 </div>
 
 The biggest difference came from **shredded COW data sorted by quantity**. Only 24,288 rows
-qualified, and the reader could skip most groups. The Rust query took **2.39 ms** versus
-**96.68 ms** in Spark.
+qualified, and the reader could skip most groups. The Rust query took **612.39 ms** versus
+**3,630.34 ms** in Spark.
 
 Order matters here. If large and small quantities were scattered across the file, more groups
 would straddle the threshold. In the MOR test every file group had a log update, so the reader
@@ -472,15 +472,16 @@ the results. The native Rust streaming reader handled projection and filtering, 
 Rust consumer computed the aggregates. The runtime used two Tokio workers with up to
 two batch transforms in flight per stage on the blocking pool.
 
-**Timing.** We ran on local disk on a 10-core Apple M5 with 24 GB of memory. We varied
-the run order and started a fresh JVM or Rust process for each run. After two warmup
+**Timing.** Both engines ran on the same two-vCPU EC2 instance in the same AWS Region as
+the S3 bucket. We repeated Spark → hudi-rs → hudi-rs → Spark three times, starting a
+fresh JVM or Rust process for each run. After two warmup
 rounds across all workloads, each workload ran once to warm up and once for timing.
 The charts show the median of six timed runs per engine and workload.
 
 At this scale Spark's query planning and scheduling can account for a substantial share
-of elapsed time. Performance on larger tables or object storage may differ.
+of elapsed time. Performance on larger tables may differ.
 
-[See the benchmark queries and per-run results](https://github.com/apache/hudi-rs/pull/1140).
+[See the benchmark queries and per-run results](https://github.com/apache/hudi-rs/issues/630#issuecomment-7760080912).
 
 </details>
 
