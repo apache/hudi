@@ -373,6 +373,7 @@ class TestCOWDataSourceStorage extends SparkClientFunctionalTestHarness {
         .save(basePath)
       assertEquals(3, HoodieDataSourceHelpers.listCommitsSince(storage, basePath, "000").size())
     } else {
+      val recordsBefore = spark.read.format("hudi").load(basePath).count()
       assertThrowsWithPreCommitValidator(new Executable() {
         override def execute(): Unit = {
           inputDF3.write.format("hudi")
@@ -381,6 +382,20 @@ class TestCOWDataSourceStorage extends SparkClientFunctionalTestHarness {
             .save(basePath)
         }
       })
+      // the rejected write stays pending and adds no records, and the next write rolls it back
+      val timeline = createMetaClient(spark, basePath).getActiveTimeline
+      assertEquals((2, 1), (timeline.getCommitsTimeline.filterCompletedInstants.countInstants,
+        timeline.getCommitsTimeline.filterPendingExcludingCompaction.countInstants))
+      assertRecordCount(basePath, recordsBefore)
+      inputDF3.write.format("hudi")
+        .options(options - HoodiePreCommitValidatorConfig.VALIDATOR_CLASS_NAMES.key)
+        .mode(SaveMode.Append)
+        .save(basePath)
+      val timelineAfter = createMetaClient(spark, basePath).getActiveTimeline
+      assertEquals((3, 0, 1), (timelineAfter.getCommitsTimeline.filterCompletedInstants.countInstants,
+        timelineAfter.getCommitsTimeline.filterPendingExcludingCompaction.countInstants,
+        timelineAfter.getRollbackTimeline.filterCompletedInstants.countInstants))
+      assertRecordCount(basePath, recordsBefore + inputDF3.count())
     }
   }
 
