@@ -20,7 +20,7 @@
 package org.apache.spark.sql.hudi.blob
 
 import org.apache.hudi.{HoodieBaseRelation, HoodieFileIndex}
-import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
+import org.apache.hudi.common.table.HoodieTableMetaClient
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExprId}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
@@ -28,58 +28,17 @@ import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 
 /**
- * Finds the base path of the Hudi table that produces a blob column, so that scheme-less blob
- * references of a blob layout version 1 table can be resolved by [[BatchedBlobReader]].
- *
- * Walks the (optimized) logical plan from the attribute's `exprId` down to the leaf producing it:
- *  - a [[LogicalRelation]] over a `HadoopFsRelation` whose location is a [[HoodieFileIndex]], or over a
- *    [[HoodieBaseRelation]], whose output holds the exprId yields that table's base path;
- *  - a node (e.g. `Project`, `Aggregate`) that defines the exprId as `Alias(attr: Attribute, _)` is followed through `attr`;
- *  - a `LogicalQueryStage` (adaptive execution re-plans the remaining query with each materialized stage
- *    as such a leaf) is followed into the logical plan it stands for;
- *  - a `Union` yields a base path only if every child yields the same one for the column at the same position;
- *  - any other node is followed into the single child whose output holds the exprId (none or several: unknown);
- *  - any other leaf (a local relation, a non-Hudi file source) is unknown.
- *
- * Attributes are matched by `exprId`, never by name. Runs on the driver during physical planning only.
+ * The base path of the Hudi table that produces a blob column, found by following the column's exprId through
+ * aliases, adaptive query stages and unions (whose branches must agree) to a Hudi relation.
  */
 object BlobTableBasePath {
 
-  /**
-   * @param plan Logical plan producing `attr`
-   * @param attr The blob column attribute
-   * @return The base path of the Hudi table the column comes from, or None if unknown or ambiguous
-   */
+  /** @return the base path of the Hudi table `attr` comes from, or None if unknown or ambiguous */
   def resolve(plan: LogicalPlan, attr: Attribute): Option[String] =
     resolveTables(plan, attr.exprId).flatMap { tables =>
       val paths = tables.flatten.map(_.getBasePath.toString).distinct
       if (tables.forall(_.isDefined) && paths.size == 1) paths.headOption else None
     }
-
-  /**
-   * The blob layout version (`hoodie.table.blob.layout.version`) of the Hudi tables that produce `attr`, which decides
-   * how [[BatchedBlobReader.resolveReferencePath]] opens a scheme-less reference.
-   *
-   * @return None when every producing table is a Hudi table without the key (such references open as written);
-   *         Some(version) when every producing table stores that version; Some("unknown") when a producing table is
-   *         not known (such references also open as written); Some("mixed") when the producing tables disagree, or a
-   *         table storing a version is combined with an unknown one (such references are refused)
-   */
-  def resolveLayoutVersion(plan: LogicalPlan, attr: Attribute): Option[String] =
-    resolveTables(plan, attr.exprId).map { tables =>
-      val versions = tables.flatten.map(t => Option(t.getTableConfig.getProps.getProperty(HoodieTableConfig.BLOB_LAYOUT_VERSION.key()))).distinct
-      if (versions.exists(_.isDefined) && tables.exists(_.isEmpty)) {
-        Some("mixed")
-      } else if (tables.exists(_.isEmpty)) {
-        Some("unknown")
-      } else if (versions.size == 1) {
-        versions.head
-      } else if (versions.isEmpty) {
-        Some("unknown")
-      } else {
-        Some("mixed")
-      }
-    }.getOrElse(Some("unknown"))
 
   private def resolveTables(plan: LogicalPlan, exprId: ExprId): Option[Seq[Option[HoodieTableMetaClient]]] = plan match {
     case lr: LogicalRelation =>
@@ -113,7 +72,6 @@ object BlobTableBasePath {
       }
   }
 
-  /** The attribute that `node` renames to `exprId` through `Alias(attr: Attribute, _)`, if any. */
   private def aliasedAttribute(node: LogicalPlan, exprId: ExprId): Option[Attribute] =
     node.expressions.collectFirst {
       case a @ Alias(source: Attribute, _) if a.exprId == exprId => source

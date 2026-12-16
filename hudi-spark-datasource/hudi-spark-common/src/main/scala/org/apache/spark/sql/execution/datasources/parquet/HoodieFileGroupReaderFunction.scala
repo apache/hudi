@@ -179,7 +179,6 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
       case _ =>
         readBaseFile(file, state, conf)
     }
-    // Release each exhausted file reader before opening another file in the task's split.
     CloseableIteratorListener.addListenerReleasedOnExhaustion(iter)
   }
 
@@ -441,7 +440,6 @@ private[parquet] object HoodieFileGroupReaderFunction {
 
   private def makeCloseableFileGroupMappingRecordIterator(closeableFileGroupRecordIterator: ClosableIterator[InternalRow],
                                                           mappingFunction: Function[InternalRow, InternalRow]): Iterator[InternalRow] = {
-    // Closed through this mapping iterator by the per-file releasing listener.
     new Iterator[InternalRow] with Closeable {
       override def hasNext: Boolean = closeableFileGroupRecordIterator.hasNext
 

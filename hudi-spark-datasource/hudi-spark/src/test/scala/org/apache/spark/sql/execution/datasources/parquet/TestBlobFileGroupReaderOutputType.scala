@@ -31,18 +31,13 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
 
-/**
- * The upstream nested-pruning projection keeps the distinct values and nulls of BLOBs nested in arrays and maps.
- */
 class TestBlobFileGroupReaderOutputType {
 
   private val wholeBlob: StructType =
     HoodieSchemaConversionUtils.convertHoodieSchemaToDataType(HoodieSchema.createBlob()).asInstanceOf[StructType]
 
-  /** The BLOB struct with its reference alone, as Spark's nested schema pruning requests it. */
   private val referenceOnly: StructType = StructType(Seq(wholeBlob(HoodieSchema.Blob.EXTERNAL_REFERENCE)))
 
-  /** A whole OUT_OF_LINE BLOB value whose reference names `path`. */
   private def blobValue(path: String): InternalRow = {
     val referenceType = wholeBlob(HoodieSchema.Blob.EXTERNAL_REFERENCE).dataType.asInstanceOf[StructType]
     val reference = new GenericInternalRow(referenceType.fields.map(_.name match {
@@ -58,7 +53,6 @@ class TestBlobFileGroupReaderOutputType {
     }.asInstanceOf[Array[Any]])
   }
 
-  /** The external paths `aligned` holds in the order of its elements, read from its unsafe projection as the scan does. */
   private def paths(aligned: InternalRow, to: StructType, isMap: Boolean): Seq[String] = {
     val unsafe = UnsafeProjection.create(to)(aligned)
     val elements = if (isMap) unsafe.getMap(0).valueArray() else unsafe.getArray(0)

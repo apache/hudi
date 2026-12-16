@@ -31,13 +31,7 @@ import org.junit.jupiter.api.Test
 
 import scala.reflect.ClassTag
 
-/**
- * Out-of-line blob reads on executors whose broadcast storage configuration went through Kryo.
- *
- * Local mode hands broadcasts to tasks without serializing them, so the test performs the Kryo
- * round trip itself, with a serializer that has no Hudi registrator (the case for engines that
- * enable Kryo without registering Hudi's classes).
- */
+/** Local mode does not serialize broadcasts, so the test runs the Kryo round trip itself, without Hudi's registrator. */
 class TestBatchedBlobReaderKryo extends HoodieClientTestBase {
 
   @Test
@@ -51,8 +45,8 @@ class TestBatchedBlobReaderKryo extends HoodieClientTestBase {
 
     val shipped = kryoRoundTrip(BatchedBlobReader.broadcastStorageConf(sparkSession.sparkContext, storageConf).value)
     val dataIdx = df.schema.length
-    val result = BatchedBlobReader.processRDD(
-        df.queryExecution.toRdd, df.schema, sparkSession.sparkContext.broadcast(shipped), columnName = "file_info")
+    val result = BatchedBlobReader.processRDDAtOrdinal(df.queryExecution.toRdd, df.schema,
+        sparkSession.sparkContext.broadcast(shipped), structColIdx = df.schema.fieldIndex("file_info"))
       .map(row => (row.getInt(0), row.getBinary(dataIdx)))
       .collect()
       .sortBy(_._1)

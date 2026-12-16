@@ -34,7 +34,6 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-/** A Spark file scan closes the reader of a file it skips before it opens the next file. */
 @Tag("functional")
 class TestFileScanReaderRelease extends HoodieSparkSqlTestBase {
   private val functional = new org.scalatest.Tag("functional")
@@ -53,7 +52,6 @@ class TestFileScanReaderRelease extends HoodieSparkSqlTestBase {
               InternalRow.empty, new StoragePath(s"file:/reader-release/$id/$name"), 0, 1)
           }
           val readFile = (file: PartitionedFile) => FileScanReaderReleaseState.open(file, id, releasing, ioFailure)
-          // Use the version adapter for Spark 3.3 through 4.x constructor compatibility.
           val scan = sparkAdapter.createHoodieFileScanRDD(spark, readFile, Seq(FilePartition(0, files)),
             StructType(Seq(StructField("value", IntegerType, nullable = false))))
           val rows = scan.map(_.getInt(0)).collect().toSeq

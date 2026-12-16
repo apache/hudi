@@ -97,21 +97,16 @@ import scala.collection.mutable.ArrayBuffer
  *                       known once its row arrives, so this is called per read rather than once.
  * @param maxGapBytes    Maximum gap between ranges to consider for batching (default: 4KB)
  * @param lookaheadRows  Number of rows to buffer for batch detection (default: 50)
- * @param tableBasePath  Base path of the Hudi table the blob column was read from, if known. A table of
- *                       blob layout version 1 resolves scheme-less references against it; see
- *                       [[BatchedBlobReader.resolveReferencePath]].
- * @param tableLayoutVersion Blob layout version of that table; None or "unknown" opens scheme-less references as written.
+ * @param tableBasePath  Base path of the Hudi table the blob column was read from, if known
  */
 class BatchedBlobReader(
                          resolveStorage: StoragePath => HoodieStorage,
                          maxGapBytes: Int = 4096,
                          lookaheadRows: Int = 50,
-                         tableBasePath: Option[String] = None,
-                         tableLayoutVersion: Option[String] = None) {
+                         tableBasePath: Option[String] = None) {
 
-  /** The constructor without a table: every reference opens as written, or as its URI says. */
   def this(resolveStorage: StoragePath => HoodieStorage, maxGapBytes: Int, lookaheadRows: Int) =
-    this(resolveStorage, maxGapBytes, lookaheadRows, None, None)
+    this(resolveStorage, maxGapBytes, lookaheadRows, None)
 
   private val logger = LoggerFactory.getLogger(classOf[BatchedBlobReader])
 
@@ -255,9 +250,7 @@ class BatchedBlobReader(
               val referenceStruct = accessor.getStruct(blobStruct, 2, HoodieSchema.Blob.getReferenceFieldCount)
               val externalPath = accessor.getString(referenceStruct, 0)
               require(externalPath != null && externalPath.nonEmpty, s"Blob reference must have non-empty external_path at row $rowIndex")
-              // Resolve before grouping so rows of one object merge on the same (resolved) path
-              val managed = !accessor.isNullAt(referenceStruct, 3) && accessor.getBoolean(referenceStruct, 3)
-              val filePath = BatchedBlobReader.resolveReferencePath(externalPath, managed, tableBasePath, tableLayoutVersion)
+              val filePath = BatchedBlobReader.resolveReferencePath(externalPath, tableBasePath)
               val offsetIsNull = accessor.isNullAt(referenceStruct, 1)
               val lengthIsNull = accessor.isNullAt(referenceStruct, 2)
               if (offsetIsNull && lengthIsNull) {
@@ -547,7 +540,6 @@ private[blob] trait RowAccessor[R] {
   def getStruct(row: R, structColIdx: Int, numFields: Int): R
   def getString(struct: R, fieldIdx: Int): String
   def getLong(struct: R, fieldIdx: Int): Long
-  def getBoolean(struct: R, fieldIdx: Int): Boolean
   def getBytes(row: R, fieldIdx: Int): Array[Byte]
   def isNullAt(row: R, fieldIdx: Int): Boolean
   // Return a deep copy safe to retain across iterator advances. Spark's child
@@ -574,7 +566,6 @@ private[blob] object RowAccessor {
     override def getStruct(row: Row, structColIdx: Int, numFields: Int): Row = row.getStruct(structColIdx)
     override def getString(struct: Row, fieldIdx: Int): String = struct.getString(fieldIdx)
     override def getLong(struct: Row, fieldIdx: Int): Long = struct.getLong(fieldIdx)
-    override def getBoolean(struct: Row, fieldIdx: Int): Boolean = struct.getBoolean(fieldIdx)
     override def getBytes(row: Row, fieldIdx: Int): Array[Byte] = row.getAs[Array[Byte]](fieldIdx)
     override def isNullAt(row: Row, fieldIdx: Int): Boolean = row.isNullAt(fieldIdx)
     override def copy(row: Row): Row = row
@@ -587,7 +578,6 @@ private[blob] object RowAccessor {
       if (utf8String == null) null else utf8String.toString
     }
     override def getLong(struct: InternalRow, fieldIdx: Int): Long = struct.getLong(fieldIdx)
-    override def getBoolean(struct: InternalRow, fieldIdx: Int): Boolean = struct.getBoolean(fieldIdx)
     override def getBytes(row: InternalRow, fieldIdx: Int): Array[Byte] = row.getBinary(fieldIdx)
     override def isNullAt(row: InternalRow, fieldIdx: Int): Boolean = row.isNullAt(fieldIdx)
     override def copy(row: InternalRow): InternalRow = row.copy()
@@ -694,70 +684,38 @@ object BatchedBlobReader {
   val DATA_COL = "__temp__data"
 
   /**
-   * Broadcasts the Hadoop configuration behind `storageConf` wrapped in Spark's
-   * [[SerializableConfiguration]], which survives any `spark.serializer`. A broadcast
-   * [[HadoopStorageConfiguration]] arrives on executors with a null configuration under Kryo
-   * unless Hudi's Kryo registrator is configured, because its configuration is transient.
+   * A broadcast [[HadoopStorageConfiguration]] reaches executors with a null configuration under Kryo
+   * without Hudi's registrator, since its configuration is transient.
    */
   def broadcastStorageConf(sc: SparkContext,
                            storageConf: StorageConfiguration[_]): Broadcast[SerializableConfiguration] =
     sc.broadcast(new SerializableConfiguration(storageConf.unwrapAs(classOf[Configuration])))
 
-  /** Rebuilds the storage configuration on an executor from [[broadcastStorageConf]]'s value. */
   def storageConfFrom(broadcastConf: Broadcast[SerializableConfiguration]): StorageConfiguration[_] =
     new HadoopStorageConfiguration(broadcastConf.value.value)
 
   /**
-   * Resolves a blob reference's external_path to the path that is opened.
+   * Resolves a reference's external_path: a path with a URI scheme or a leading slash is opened as given, and
+   * any other path is relative to the table base path.
    *
-   * A path with a URI scheme is opened as given. A scheme-less path depends on the blob layout version of
-   * the table the reference belongs to:
-   *  - None (a Hudi table without `hoodie.table.blob.layout.version`) or "unknown" (the table is not known
-   *    here: a DataFrame not read from a Hudi table, a temporary view, a cached or checkpointed DataFrame, a
-   *    stream): opened as written, as before blob layout versions existed;
-   *  - "1": resolved against the table base path regardless of managed (cleaner ownership only). A leading
-   *    slash is table-relative; use file:/... for a local absolute path. The base must be known and the
-   *    resolved path must stay within it;
-   *  - anything else ("mixed" tables, or an unsupported version): refused.
-   *
-   * @param externalPath  The reference's external_path
-   * @param managed       Cleaner ownership; does not affect path resolution
-   * @param tableBasePath Base path of the Hudi table the reference belongs to, if known
-   * @param tableLayoutVersion Blob layout version of that table, "unknown", or "mixed"
-   * @return The path to open
-   * @throws IllegalArgumentException for a scheme-less path of a mixed or unsupported layout version, or of
-   *                                  layout version 1 when it escapes the base or the base is unknown
+   * @throws IllegalArgumentException for a relative path when the base path is unknown or the path escapes it
    */
-  def resolveReferencePath(externalPath: String, managed: Boolean, tableBasePath: Option[String],
-                           tableLayoutVersion: Option[String]): String = {
-    val uri = new StoragePath(externalPath).toUri
-    if (uri.getScheme != null || tableLayoutVersion.isEmpty || tableLayoutVersion.contains("unknown")) {
+  def resolveReferencePath(externalPath: String, tableBasePath: Option[String]): String = {
+    if (externalPath.startsWith(StoragePath.SEPARATOR) || new StoragePath(externalPath).toUri.getScheme != null) {
       externalPath
     } else {
-      require(tableLayoutVersion.contains("1"), s"Unsupported or ambiguous blob layout version: $tableLayoutVersion")
-      tableBasePath match {
-        case Some(base) =>
-          val basePath = new StoragePath(base)
-          val resolved = new StoragePath(basePath, externalPath.stripPrefix(StoragePath.SEPARATOR)).toString
-          val baseString = basePath.toString
-          val basePrefix = if (baseString.endsWith(StoragePath.SEPARATOR)) baseString else baseString + StoragePath.SEPARATOR
-          if (!resolved.startsWith(basePrefix)) {
-            throw new IllegalArgumentException(
-              s"Blob reference '$externalPath' resolves to '$resolved', outside the table base path '$base'")
-          }
-          resolved
-        case None =>
-          throw new IllegalArgumentException(
-            s"Blob reference '$externalPath' is relative to its table's base path, which is unknown here. read_blob() resolves it " +
-              s"only when the blob column is read directly from a Hudi table (not from a cached or checkpointed DataFrame); " +
-              s"BatchedBlobReader.readBatched takes the table base path as tableBasePath")
-      }
+      val base = tableBasePath.getOrElse(throw new IllegalArgumentException(
+        s"Blob reference '$externalPath' is relative to its table's base path, which is unknown here; read the blob column "
+          + "directly from the Hudi table, or pass tableBasePath to BatchedBlobReader.readBatched"))
+      val basePath = new StoragePath(base)
+      val resolved = new StoragePath(basePath, externalPath).toString
+      val baseString = basePath.toString
+      val basePrefix = if (baseString.endsWith(StoragePath.SEPARATOR)) baseString else baseString + StoragePath.SEPARATOR
+      require(resolved.startsWith(basePrefix),
+        s"Blob reference '$externalPath' resolves to '$resolved', outside the table base path '$base'")
+      resolved
     }
   }
-
-  /** Legacy entry point retained for Java as well as Scala callers. */
-  def resolveReferencePath(externalPath: String, managed: Boolean, tableBasePath: Option[String]): String =
-    resolveReferencePath(externalPath, managed, tableBasePath, None)
 
   /**
    * Read byte ranges from a DataFrame with a Blob column.
@@ -771,16 +729,8 @@ object BatchedBlobReader {
    * For best performance, sort the input DataFrame by the struct fields (file_path, offset)
    * before calling this method.
    *
-   * With neither `tableBasePath` nor `tableLayoutVersion` given, both are derived from a batch `df`'s plan as
-   * SQL `read_blob()` derives them: a column read directly from a Hudi table of blob layout version 1 resolves
-   * scheme-less references against that table's base path, and a column read from a Hudi table without a layout
-   * version, or whose table is unknown (a DataFrame not read from a Hudi table, a temporary view, a cached or
-   * checkpointed DataFrame), opens them as written. A streaming `df` is resolved once, before any micro-batch
-   * exists, so its table is always unknown here, even when it streams from a Hudi table (SQL `read_blob()`
-   * resolves each micro-batch); for such a stream from a layout version 1 table pass `tableBasePath` and
-   * `tableLayoutVersion = Some("1")`. A column produced by tables of different layout versions refuses
-   * scheme-less references. References with a URI scheme are read as given in every case. A caller that passes
-   * either argument states the resolution itself (see [[resolveReferencePath]]).
+   * Without `tableBasePath`, a batch `df` takes the base path of the Hudi table its blob column is read from, as SQL
+   * `read_blob()` does; a streaming `df` needs `tableBasePath` for relative references.
    *
    * @param df             Input DataFrame with struct column
    * @param storageConf    Storage configuration for file access
@@ -788,9 +738,7 @@ object BatchedBlobReader {
    * @param lookaheadSize  Rows to buffer for batching (default: 50)
    * @param columnName     Optional column name to resolve. If not provided, searches for column with hudi_blob=true metadata
    * @param keepTempColumn If true, keeps __temp__data column; if false (default), renames it to original column name
-   * @param tableBasePath  Base path of the Hudi table `df` was read from, used to resolve scheme-less
-   *                       references (see [[resolveReferencePath]])
-   * @param tableLayoutVersion Blob layout version of that table; None opens scheme-less references as written
+   * @param tableBasePath  Base path relative references resolve against (see [[resolveReferencePath]])
    * @return DataFrame with struct column + data column
    * @throws IllegalArgumentException if struct column is missing or has wrong schema
    */
@@ -801,8 +749,7 @@ object BatchedBlobReader {
       lookaheadSize: Int = DEFAULT_LOOKAHEAD_SIZE,
       columnName: Option[String] = None,
       keepTempColumn: Boolean = false,
-      tableBasePath: Option[String] = None,
-      tableLayoutVersion: Option[String] = None): Dataset[Row] = {
+      tableBasePath: Option[String] = None): Dataset[Row] = {
 
     require(maxGapBytes >= 0, "maxGapBytes must be non-negative")
     require(lookaheadSize > 0, "lookaheadSize must be positive")
@@ -824,16 +771,12 @@ object BatchedBlobReader {
     require(isCompatibleBlobType(structField.dataType),
       s"Blob column '$structColName' must be compatible with BlobType (type, data, reference struct), found: ${structField.dataType}")
 
-    // Without either argument, resolve as SQL read_blob() does, from the table that produces the column.
-    val (resolvedBasePath, resolvedLayoutVersion) = if (tableBasePath.isEmpty && tableLayoutVersion.isEmpty && df.isStreaming) {
-      // A streamed column's table is unknown here, and optimizing a streaming plan outside a running query fails.
-      (None, Some("unknown"))
-    } else if (tableBasePath.isEmpty && tableLayoutVersion.isEmpty) {
-      val plan = df.queryExecution.optimizedPlan
-      val blobAttr = plan.output(structColIdx)
-      (BlobTableBasePath.resolve(plan, blobAttr), BlobTableBasePath.resolveLayoutVersion(plan, blobAttr))
+    // Optimizing a streaming plan outside a running query fails.
+    val resolvedBasePath = if (tableBasePath.isDefined || df.isStreaming) {
+      tableBasePath
     } else {
-      (tableBasePath, tableLayoutVersion)
+      val plan = df.queryExecution.optimizedPlan
+      BlobTableBasePath.resolve(plan, plan.output(structColIdx))
     }
 
     // Create output schema (input + data column)
@@ -846,7 +789,7 @@ object BatchedBlobReader {
       // Create reader for this partition
       val partitionConf = storageConfFrom(broadcastConf)
       val reader = new BatchedBlobReader(
-        HoodieStorageUtils.getStorage(_, partitionConf), maxGapBytes, lookaheadSize, resolvedBasePath, resolvedLayoutVersion)
+        HoodieStorageUtils.getStorage(_, partitionConf), maxGapBytes, lookaheadSize, resolvedBasePath)
 
       // Import implicit instances for Row
       import RowAccessor.rowAccessor
@@ -866,7 +809,6 @@ object BatchedBlobReader {
     }
   }
 
-  /** [[readBatched]] without table arguments, with every argument given: the signature before table arguments existed. */
   def readBatched(
       df: Dataset[Row],
       storageConf: StorageConfiguration[_],
@@ -874,7 +816,7 @@ object BatchedBlobReader {
       lookaheadSize: Int,
       columnName: Option[String],
       keepTempColumn: Boolean): Dataset[Row] =
-    readBatched(df, storageConf, maxGapBytes, lookaheadSize, columnName, keepTempColumn, None, None)
+    readBatched(df, storageConf, maxGapBytes, lookaheadSize, columnName, keepTempColumn, None)
 
   /**
    * Process RDD[InternalRow] directly without DataFrame conversion.
@@ -887,58 +829,23 @@ object BatchedBlobReader {
    * @param storageConf   Storage configuration for file access
    * @param maxGapBytes   Max gap to consider consecutive (default: 4096)
    * @param lookaheadSize Rows to buffer for batching (default: 50)
-   * @param columnName    Name of the blob column to read. A name shared by several columns is ambiguous (the
-   *                      lookup picks one of them); callers that know the column's position use [[processRDDAtOrdinal]].
-   * @param tableBasePath Base path of the Hudi table the rows were read from, used to resolve scheme-less
-   *                      references (see [[resolveReferencePath]]); the rows carry no plan, so nothing is derived
-   * @param tableLayoutVersion Blob layout version of that table; None opens scheme-less references as written
+   * @param columnName    Optional column name to resolve. If not provided, searches for column with hudi_blob=true metadata
    * @return RDD with struct column + data column
    * @throws IllegalArgumentException if struct column is missing or has wrong schema
    */
   def processRDD(
       rdd: RDD[InternalRow],
       schema: StructType,
-      broadcastConf: Broadcast[SerializableConfiguration],
+      broadcastConf: Broadcast[StorageConfiguration[_]],
       maxGapBytes: Int = DEFAULT_MAX_GAP_BYTES,
       lookaheadSize: Int = DEFAULT_LOOKAHEAD_SIZE,
-      columnName: String,
-      tableBasePath: Option[String] = None,
-      tableLayoutVersion: Option[String] = None): RDD[InternalRow] = {
-
-    processRDDAtOrdinal(rdd, schema, broadcastConf, maxGapBytes, lookaheadSize, schema.fieldIndex(columnName), tableBasePath, tableLayoutVersion)
-  }
-
-  /**
-   * [[processRDD]] with a broadcast [[StorageConfiguration]] and every argument given: the signature before the
-   * broadcast became a [[SerializableConfiguration]] ([[broadcastStorageConf]]). Every reference opens as written, or
-   * as its URI says. Under Kryo the broadcast configuration reaches executors only with Hudi's Kryo registrator.
-   */
-  def processRDD(
-      rdd: RDD[InternalRow],
-      schema: StructType,
-      broadcastConf: Broadcast[StorageConfiguration[_]],
-      maxGapBytes: Int,
-      lookaheadSize: Int,
       columnName: String): RDD[InternalRow] =
-    processAtOrdinal(rdd, schema, () => broadcastConf.value, maxGapBytes, lookaheadSize, schema.fieldIndex(columnName), None, None)
+    processAtOrdinal(rdd, schema, () => broadcastConf.value, maxGapBytes, lookaheadSize, schema.fieldIndex(columnName), None)
 
   /**
-   * Process RDD[InternalRow] directly, reading the blob column at a given position of `schema`.
+   * [[processRDD]] for the blob column at `structColIdx`, which stays unambiguous when several columns share a name.
    *
-   * Unlike [[processRDD]], the column is identified by its ordinal rather than its name, so it is
-   * unambiguous when several columns share a name (e.g. a join of two blob tables).
-   *
-   * @param rdd           Input RDD of InternalRows
-   * @param schema        Schema of the input RDD
-   * @param broadcastConf Broadcast storage configuration for file access
-   * @param maxGapBytes   Max gap to consider consecutive (default: 4096)
-   * @param lookaheadSize Rows to buffer for batching (default: 50)
-   * @param structColIdx  Ordinal of the blob column in `schema`
-   * @param tableBasePath Base path of the Hudi table the rows were read from, used to resolve scheme-less
-   *                      references (see [[resolveReferencePath]]); the rows carry no plan, so nothing is derived
-   * @param tableLayoutVersion Blob layout version of that table; None opens scheme-less references as written
-   * @return RDD with struct column + data column
-   * @throws IllegalArgumentException if the ordinal is out of range or the column has the wrong schema
+   * @param tableBasePath Base path relative references resolve against (see [[resolveReferencePath]])
    */
   def processRDDAtOrdinal(
       rdd: RDD[InternalRow],
@@ -947,12 +854,9 @@ object BatchedBlobReader {
       maxGapBytes: Int = DEFAULT_MAX_GAP_BYTES,
       lookaheadSize: Int = DEFAULT_LOOKAHEAD_SIZE,
       structColIdx: Int,
-      tableBasePath: Option[String] = None,
-      tableLayoutVersion: Option[String] = None): RDD[InternalRow] =
-    processAtOrdinal(rdd, schema, () => storageConfFrom(broadcastConf), maxGapBytes, lookaheadSize, structColIdx,
-      tableBasePath, tableLayoutVersion)
+      tableBasePath: Option[String] = None): RDD[InternalRow] =
+    processAtOrdinal(rdd, schema, () => storageConfFrom(broadcastConf), maxGapBytes, lookaheadSize, structColIdx, tableBasePath)
 
-  /** [[processRDDAtOrdinal]] with the storage configuration built on each executor by `storageConf`. */
   private def processAtOrdinal(
       rdd: RDD[InternalRow],
       schema: StructType,
@@ -960,8 +864,7 @@ object BatchedBlobReader {
       maxGapBytes: Int,
       lookaheadSize: Int,
       structColIdx: Int,
-      tableBasePath: Option[String],
-      tableLayoutVersion: Option[String]): RDD[InternalRow] = {
+      tableBasePath: Option[String]): RDD[InternalRow] = {
 
     require(maxGapBytes >= 0, "maxGapBytes must be non-negative")
     require(lookaheadSize > 0, "lookaheadSize must be positive")
@@ -979,7 +882,7 @@ object BatchedBlobReader {
     rdd.mapPartitions { partition =>
       val partitionConf = storageConf()
       val reader = new BatchedBlobReader(
-        HoodieStorageUtils.getStorage(_, partitionConf), maxGapBytes, lookaheadSize, tableBasePath, tableLayoutVersion)
+        HoodieStorageUtils.getStorage(_, partitionConf), maxGapBytes, lookaheadSize, tableBasePath)
 
       // Import implicit instances for InternalRow
       import RowAccessor.internalRowAccessor

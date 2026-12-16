@@ -34,19 +34,15 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
  *
  * Holds pre-extracted `blobAttr` and `output` rather than the originating
  * [[BatchedBlobRead]]: the logical tree reaches `HoodieFileIndex`, which
- * isn't Serializable and would fail task dispatch on executor send. Only plain
- * values (the blob column's ordinal, the base path string) reach executors.
+ * isn't Serializable and would fail task dispatch on executor send.
  *
  * @param child Child physical plan
  * @param maxGapBytes Maximum gap between reads to batch (from config)
  * @param storageConf Storage configuration for file access
  * @param lookaheadSize Number of rows to buffer for batch detection
- * @param blobAttr Blob column attribute resolved from the logical plan; located in the child's
- *                 output by exprId, so a same-named column (e.g. from the other side of a join) is never read
- * @param tableBasePath Base path of the Hudi table the blob column comes from (see [[BlobTableBasePath]]),
- *                      used to resolve managed references stored relative to it; None if unknown
+ * @param blobAttr Blob column attribute, located in the child's output by exprId
+ * @param tableBasePath Base path of the Hudi table the blob column comes from, if known
  * @param output Output attributes resolved from the logical plan
- * @param tableLayoutVersion Explicit layout version of the producing tables; None for legacy resolution
  */
 case class BatchedBlobReadExec(child: SparkPlan,
                                 maxGapBytes: Int,
@@ -54,18 +50,16 @@ case class BatchedBlobReadExec(child: SparkPlan,
                                 lookaheadSize: Int,
                                 blobAttr: Attribute,
                                 tableBasePath: Option[String],
-                                override val output: Seq[Attribute],
-                                tableLayoutVersion: Option[String] = None)
+                                override val output: Seq[Attribute])
   extends UnaryExecNode {
 
-  /** Constructs the node by its earlier column-name API, without a known table path or layout. */
   def this(child: SparkPlan,
            maxGapBytes: Int,
            storageConf: StorageConfiguration[_],
            lookaheadSize: Int,
            blobAttrName: String,
            output: Seq[Attribute]) =
-    this(child, maxGapBytes, storageConf, lookaheadSize, BatchedBlobReadExec.attributeNamed(child, blobAttrName), None, output, None)
+    this(child, maxGapBytes, storageConf, lookaheadSize, BatchedBlobReadExec.attributeNamed(child, blobAttrName), None, output)
 
   override protected def doExecute(): RDD[InternalRow] = {
     val ordinal = child.output.indexWhere(_.exprId == blobAttr.exprId)
@@ -81,8 +75,7 @@ case class BatchedBlobReadExec(child: SparkPlan,
       maxGapBytes,
       lookaheadSize,
       ordinal,
-      tableBasePath = tableBasePath,
-      tableLayoutVersion = tableLayoutVersion
+      tableBasePath
     )
   }
 
@@ -92,7 +85,6 @@ case class BatchedBlobReadExec(child: SparkPlan,
 }
 
 object BatchedBlobReadExec {
-  /** The earlier factory resolves exactly one output attribute of the requested name. */
   def apply(child: SparkPlan,
             maxGapBytes: Int,
             storageConf: StorageConfiguration[_],

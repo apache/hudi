@@ -27,7 +27,6 @@ import org.junit.jupiter.api.Tag
 
 import java.io.File
 
-/** Whole and pruned reads of BLOB columns return the stored references and inline bytes. */
 @Tag("functional")
 class TestBlobPrunedProjection extends HoodieSparkSqlTestBase {
 
@@ -99,13 +98,7 @@ class TestBlobPrunedProjection extends HoodieSparkSqlTestBase {
     }
   }
 
-  /**
-   * Pruned reads over file slices that have a base file: a COW table (base files only) and a MOR table whose
-   * update lands in a log file next to the base file. The MOR tests above use the in-memory index, so every
-   * row lives in a log file. A slice with only a base file is read by Spark's Parquet reader, not by the file
-   * group reader, so the COW reads and the MOR reads before the update pin that path; the MOR read after the
-   * update (base file + log file) goes through the file group reader and covers the BLOB alignment there.
-   */
+  /** A base-file-only slice is read by Spark's Parquet reader; a base file plus log files by the file group reader. */
   for (tableType <- Seq("cow", "mor")) {
     test(s"Pruned BLOB reads on a $tableType slice with a base file preserve references and inline bytes", functional) {
       withRecordType(Seq(HoodieRecordType.SPARK))(withTempDir { tmp =>
@@ -134,7 +127,6 @@ class TestBlobPrunedProjection extends HoodieSparkSqlTestBase {
     }
   }
 
-  /** Every latest file slice has a base file, and has log files exactly when `expectLogFiles`. */
   private def assertSlices(tablePath: String, expectLogFiles: Boolean): Unit = {
     val (_, view) = HoodieSparkSqlTestBase.getMetaClientAndFileSystemView(tablePath)
     try {

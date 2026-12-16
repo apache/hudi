@@ -41,19 +41,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * A task that opens many iterators one after another (one per file of a scan) must not keep every exhausted one reachable
- * from its completion listeners until the task ends: {@link CloseableIteratorListener#addListenerReleasedOnExhaustion} closes
- * an iterator once it is read to its end and drops the listener's reference, while {@link CloseableIteratorListener#addListener}
- * keeps it until task completion.
- */
 @Tag("functional")
-public class TestCloseableIteratorListener extends HoodieClientTestBase {
+class TestCloseableIteratorListener extends HoodieClientTestBase {
 
   private static final int ITERATORS = 3;
   private static final Map<String, AtomicInteger> CLOSE_COUNTS = new ConcurrentHashMap<>();
 
-  /** Runs in one task: drains {@link #ITERATORS} iterators, then reports per iterator "closed,reachable" after a full GC. */
+  /** Reports "closed,reachable" per iterator after a full GC. */
   private static List<String> drainInATask(boolean releasedOnExhaustion, String prefix) {
     List<String> states = new ArrayList<>();
     List<WeakReference<Object>> refs = new ArrayList<>();
@@ -84,7 +78,6 @@ public class TestCloseableIteratorListener extends HoodieClientTestBase {
     return states;
   }
 
-  /** A scala iterator over a {@link TrackingCloseableIterator} that forwards {@link #close}. */
   private static final class ClosingIterator extends scala.collection.AbstractIterator<String> implements AutoCloseable {
     private final TrackingCloseableIterator<String> delegate;
 

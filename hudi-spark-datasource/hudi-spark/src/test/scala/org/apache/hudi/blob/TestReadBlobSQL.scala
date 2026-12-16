@@ -61,7 +61,6 @@ class TestReadBlobSQL extends HoodieClientTestBase {
     val byName = BatchedBlobReadExec(child, 4096, conf, 8, "file_info", Seq(id, blob))
     assertEquals(blob.exprId, byName.blobAttr.exprId)
     assertEquals(None, byName.tableBasePath)
-    assertEquals(None, byName.tableLayoutVersion)
     assertEquals(blob.exprId, new BatchedBlobReadExec(child, 4096, conf, 8, "file_info", Seq(id, blob)).blobAttr.exprId)
     assertThrows(classOf[IllegalArgumentException], () => BatchedBlobReadExec(child, 4096, conf, 8, "missing", Seq(id, blob)))
     val duplicate = AttributeReference("file_info", BlobType())()
@@ -277,9 +276,6 @@ class TestReadBlobSQL extends HoodieClientTestBase {
     assertBytesContent(data1)
   }
 
-  /**
-   * A join of two blob tables whose blob columns share a name: each read_blob() call returns the bytes of its own side.
-   */
   @Test
   def testReadBlobOnBothSidesOfAJoinWithSameNamedColumns(): Unit = {
     val filePath = createTestFile(tempDir, "same_name_join.bin", 10000)
@@ -654,10 +650,6 @@ class TestReadBlobSQL extends HoodieClientTestBase {
   }
 }
 
-/**
- * Leaf plan that only declares its output, so the exec node can resolve child attributes
- * without a version-specific scan node constructor.
- */
 private case class OutputOnlyExec(output: Seq[Attribute]) extends LeafExecNode {
   override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException("output only")
 }

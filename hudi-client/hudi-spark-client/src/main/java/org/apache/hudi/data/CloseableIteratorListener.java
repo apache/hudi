@@ -33,7 +33,6 @@ import java.util.NoSuchElementException;
  */
 @Slf4j
 public class CloseableIteratorListener implements TaskCompletionListener {
-  /** The iterator to close; null once it was released, so the task's listener list no longer keeps it reachable. */
   private Object iterator;
 
   private CloseableIteratorListener(Object iterator) {
@@ -51,11 +50,8 @@ public class CloseableIteratorListener implements TaskCompletionListener {
   }
 
   /**
-   * Like {@link #addListener(scala.collection.Iterator)}, for one of the many iterators a task may open one after another (one
-   * per file of a scan): the returned iterator releases {@code iterator} once it is exhausted. When its {@code hasNext()} first
-   * returns false it closes {@code iterator} (if it is {@link AutoCloseable}) and drops its own and the listener's reference to
-   * it, so the iterator, and the row buffers it holds, do not stay reachable from the task's listeners until the task ends. An
-   * iterator that is not read to its end is closed at task completion, as with {@link #addListener(scala.collection.Iterator)}.
+   * Like {@link #addListener(scala.collection.Iterator)}, but also closes and unreferences {@code iterator} once it is exhausted,
+   * so a task that opens one iterator per file does not keep every exhausted one reachable until it ends.
    */
   public static <T> scala.collection.Iterator<T> addListenerReleasedOnExhaustion(scala.collection.Iterator<T> iterator) {
     CloseableIteratorListener listener = new CloseableIteratorListener(iterator);
@@ -73,7 +69,6 @@ public class CloseableIteratorListener implements TaskCompletionListener {
     release();
   }
 
-  /** Closes the iterator if it is {@link AutoCloseable} and drops the reference to it; later calls are no-ops. */
   synchronized void release() {
     Object released = iterator;
     iterator = null;
@@ -86,7 +81,6 @@ public class CloseableIteratorListener implements TaskCompletionListener {
     }
   }
 
-  /** The iterator {@link #addListenerReleasedOnExhaustion} returns: releases its delegate once exhausted or closed. */
   private static final class ReleasingIterator<T> extends scala.collection.AbstractIterator<T> implements Closeable {
     private scala.collection.Iterator<T> delegate;
     private CloseableIteratorListener listener;
