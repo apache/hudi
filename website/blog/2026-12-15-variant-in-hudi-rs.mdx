@@ -437,7 +437,7 @@ one integer field in a Variant column. The full scan included every row. The sel
 matched about 5%. Both engines returned the same results in every run.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-15-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.69 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
+  <img src="/assets/images/blog/2026-12-15-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.68 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
 </div>
 
 On these full scans, Spark took **1.4 to 1.9 times** as long as the native Rust reader and
