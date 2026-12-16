@@ -27,6 +27,7 @@ import org.apache.hudi.dataframe.HoodieDataFrameWriter
 import org.apache.hudi.exception.{HoodieDuplicateKeyException, HoodieMultipleMatchesException, HoodieNotSupportedException, HoodieUpsertException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.execution.{CommandResultExec, SparkPlanInfo}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
@@ -1649,8 +1650,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         checkedUpdateOrInsert("deleted") _, checkedUpdateFromTargetOrInsert("deleted") _)
       withSQLConf(DataSourceWriteOptions.MERGE_INTO_CARDINALITY_CHECK.key -> "true") {
         val recordPath = checkedMerges(tableType, indexType, orderingField, partitioned, dataFrameWritePath = false, Seq.empty, statements)
-        val multipleMatches = classOf[HoodieMultipleMatchesException].getName
-        assertResult(Seq(true, true, false), recordPath)(recordPath.take(3).map(_.swap.exists(_.error == multipleMatches)))
+        assertResult(Seq(true, true, false), recordPath)(recordPath.take(3).map(_.swap.exists(_.multipleMatches)))
         val locatesDeletedKey = tableType == "mor" && !indexType.startsWith("GLOBAL")
         assertResult(Seq(locatesDeletedKey, true), recordPath)(recordPath.drop(3).map(_.isLeft))
         // A failed statement leaves a requested instant, and nothing written.
@@ -1695,7 +1695,7 @@ class TestMergeIntoOnDataFrameWritePath extends HoodieSparkSqlTestBase with Merg
         properties, statements)
       assertResult(Seq(Some(classOf[HoodieDuplicateKeyException].getName), None, Some(classOf[HoodieMultipleMatchesException].getName),
         None, Some(classOf[HoodieDuplicateKeyException].getName)), recordPath)(recordPath.map(_.swap.toOption.map(failure =>
-          if (failure.error == classOf[HoodieMultipleMatchesException].getName) failure.error else failure.rootError)))
+          if (failure.multipleMatches) classOf[HoodieMultipleMatchesException].getName else failure.rootError)))
       assertResult(recordPath, "the DataFrame write path")(
         checkedMerges(tableType, indexType, orderingField = false, partitioned = false, dataFrameWritePath = true, properties, statements))
     }
@@ -1938,7 +1938,19 @@ object TestMergeIntoOnDataFrameWritePath {
    * How a statement fails: the class and the message of the exception and of its root cause, and the states of the
    * instants it leaves on the timeline.
    */
-  case class StatementFailure(error: String, message: String, rootError: String, rootMessage: String, states: Seq[String])
+  case class StatementFailure(error: String, message: String, rootError: String, rootMessage: String, states: Seq[String]) {
+
+    /**
+     * Whether the statement failed on more than one source row for a target row: with Spark's MERGE_CARDINALITY_VIOLATION
+     * error itself from Spark 4 on, and with a [[HoodieMultipleMatchesException]] before.
+     */
+    def multipleMatches: Boolean =
+      if (HoodieSparkUtils.gteqSpark4_0) {
+        error == classOf[SparkRuntimeException].getName && message.startsWith("[MERGE_CARDINALITY_VIOLATION]")
+      } else {
+        error == classOf[HoodieMultipleMatchesException].getName
+      }
+  }
 
   /** The write path a MERGE INTO statement is written on. */
   sealed trait WritePath
