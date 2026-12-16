@@ -28,7 +28,7 @@ import org.apache.hudi.common.data.HoodieData
 import org.apache.hudi.common.engine.{HoodieEngineContext, HoodieLocalEngineContext}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieDeltaWriteStat, HoodieFileFormat, HoodiePartitionMetadata, HoodieRecord, HoodieReplaceCommitMetadata, HoodieWriteStat, WriteOperationType}
-import org.apache.hudi.common.table.{HoodieTableMetaClient, HoodieTableVersion}
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
 import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.util.{MarkerUtils, Option => HOption}
@@ -2315,6 +2315,14 @@ class TestHoodieDataFrameWriter {
     val morPath = tempDir.resolve("test_table_declined_mor").toString
     writeHudi(Seq(("d1", "p1", 1L, "a1")), "insert", cowPath)
     writeHudi(Seq(("d1", "p1", 1L, "a1")), "insert", morPath, Map(DataSourceWriteOptions.TABLE_TYPE.key -> "MERGE_ON_READ"))
+    // A merge-on-read table of Vortex base files, which have no log block type of their own
+    val vortexPath = tempDir.resolve("test_table_declined_vortex").toString
+    writeHudi(Seq(("d1", "p1", 1L, "a1")), "insert", vortexPath, Map(DataSourceWriteOptions.TABLE_TYPE.key -> "MERGE_ON_READ"))
+    val vortexMetaClient = HoodieTableMetaClient.builder()
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).setBasePath(vortexPath).build()
+    val vortexFormat = new Properties()
+    vortexFormat.setProperty(HoodieTableConfig.BASE_FILE_FORMAT.key, HoodieFileFormat.VORTEX.name)
+    HoodieTableConfig.update(vortexMetaClient.getStorage, vortexMetaClient.getMetaPath, vortexFormat)
     def reason(path: String,
                operation: WriteOperationType,
                opts: Map[String, String],
@@ -2339,6 +2347,9 @@ class TestHoodieDataFrameWriter {
     // (case, expected reason, reason)
     val cases: Seq[(String, Option[String], Option[String])] = Seq(
       ("plain upsert", None, reason(cowPath, upsert, Map.empty)),
+      // The merge mode the write takes from the table, with which the write config asks for the log block type
+      ("vortex base files, mor", declined("base file format VORTEX"),
+        reason(vortexPath, upsert, Map(HoodieWriteConfig.RECORD_MERGE_MODE.key -> "EVENT_TIME_ORDERING"))),
       ("cardinality check", declined("upserts that fail when more than one row matches a stored record"),
         reason(cowPath, upsert, failOnMultipleMatches)),
       // The partitioned record level index locates a row in every partition that has its key.

@@ -95,12 +95,17 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
   override def unsupportedReason(spec: DataFrameWriteSpec): Option[String] = {
     val params = spec.parameters
     val tableConfig = spec.metaClient.getTableConfig
-    val writeConfig = resolveWriteConfig(spec)
+    lazy val writeConfig = resolveWriteConfig(spec)
     val mergeOnRead = tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
     lazy val index = SparkHoodieIndexFactory.createIndex(writeConfig)
     lazy val taggedUpsert = isTaggedUpsert(spec, index)
-    val checks: Seq[(() => Boolean, String)] = Seq(
+    // Checked before the write config is resolved, which fails for a base file format without a log block type
+    val tableChecks: Seq[(() => Boolean, String)] = Seq(
       (() => !SUPPORTED_OPERATIONS.contains(spec.operation), s"operation ${spec.operation.value}"),
+      (() => tableConfig.isLSMTreeStorageLayout, "the LSM tree storage layout"),
+      (() => tableConfig.getBaseFileFormat != HoodieFileFormat.PARQUET || tableConfig.isMultipleBaseFileFormatsEnabled,
+        s"base file format ${tableConfig.getBaseFileFormat}"))
+    lazy val checks: Seq[(() => Boolean, String)] = Seq(
       (() => StringUtils.nonEmpty(writeConfig.getIndexClass), "custom index classes"),
       (() => !SUPPORTED_INDEX_TYPES.contains(writeConfig.getIndexType), s"index type ${writeConfig.getIndexType}"),
       (() => writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET
@@ -112,9 +117,6 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
         "bucket indexes with non-blocking concurrency control or partition-level bucket numbers"),
       (() => writeConfig.getIndexType == HoodieIndex.IndexType.BUCKET && params.getOrElse(PROFILER, PROFILER_METADATA) == PROFILER_SHUFFLE_STATS,
         "bucket indexes with the shuffle-stats profiler"),
-      (() => tableConfig.isLSMTreeStorageLayout, "the LSM tree storage layout"),
-      (() => tableConfig.getBaseFileFormat != HoodieFileFormat.PARQUET || tableConfig.isMultipleBaseFileFormatsEnabled,
-        s"base file format ${tableConfig.getBaseFileFormat}"),
       (() => (isCustomMerge(writeConfig, tableConfig) || payloadDecides(writeConfig))
         && SparkHoodieIndexFactory.isGlobalIndex(writeConfig) && globalIndexMergesWithStoredRecords(spec, writeConfig, tableConfig),
         "custom merges a global index makes while tagging"),
@@ -155,8 +157,8 @@ class HoodieDataFrameWriter extends DataFrameWritePath with SparkAdapterSupport 
       // Only the partition paths of the rows are derived, whatever the table is.
       None
     } else {
-      firstUnsupported(checks ++ spec.mergeClauses.toSeq.flatMap(clauses =>
-        mergeClauseChecks(spec, clausesOfWrite(clauses, writeConfig, tableConfig), writeConfig)))
+      firstUnsupported(tableChecks).orElse(firstUnsupported(checks ++ spec.mergeClauses.toSeq.flatMap(clauses =>
+        mergeClauseChecks(spec, clausesOfWrite(clauses, writeConfig, tableConfig), writeConfig))))
     }
   }
 
