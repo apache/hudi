@@ -37,6 +37,8 @@ import org.apache.spark.sql.types._
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
 
+import java.io.File
+import java.nio.file.Files
 import java.util.Collections
 
 /**
@@ -278,26 +280,46 @@ class TestReadBlobSQL extends HoodieClientTestBase {
 
   @Test
   def testReadBlobOnBothSidesOfAJoinWithSameNamedColumns(): Unit = {
-    val filePath = createTestFile(tempDir, "same_name_join.bin", 10000)
+    val relative = ".hoodie/.blob/payload.bin"
+    val schema = StructType(Seq(
+      StructField("id", IntegerType, nullable = false),
+      StructField("file_info", BlobType().asInstanceOf[StructType], nullable = true, blobMetadata)))
 
-    def blobView(view: String, offset: Long): Unit =
-      sparkSession.createDataFrame(Seq((1, filePath, offset, 100L)))
-        .toDF("id", "external_path", "offset", "length")
-        .withColumn("file_info", blobStructCol("file_info", col("external_path"), col("offset"), col("length")))
-        .select("id", "file_info")
-        .createOrReplaceTempView(view)
+    def blobTable(name: String, payload: Array[Byte]): Unit = {
+      val tablePath = s"$tempDir/$name"
+      val blob = Row(HoodieSchema.Blob.OUT_OF_LINE, null, Row(relative, null, null, true))
+      sparkSession.createDataFrame(sparkSession.sparkContext.parallelize(Seq(Row(1, blob)), 1), schema)
+        .write.format("hudi")
+        .option("hoodie.table.name", name)
+        .option("hoodie.datasource.write.recordkey.field", "id")
+        .option("hoodie.datasource.write.operation", "bulk_insert")
+        .mode("overwrite")
+        .save(tablePath)
+      val stored = new File(tablePath, relative)
+      stored.getParentFile.mkdirs()
+      Files.write(stored.toPath, payload)
+      sparkSession.read.format("hudi").load(tablePath).createOrReplaceTempView(name)
+    }
 
-    blobView("blob_left", 0L)
-    blobView("blob_right", 300L)
+    blobTable("blob_left", Array[Byte](1, 2, 3))
+    blobTable("blob_right", Array[Byte](7, 8, 9, 10))
 
     val row = sparkSession.sql("""
       SELECT read_blob(l.file_info) AS left_data, read_blob(r.file_info) AS right_data
       FROM blob_left l
       JOIN blob_right r ON l.id = r.id
     """).collect().head
+    assertArrayEquals(Array[Byte](1, 2, 3), row.getAs[Array[Byte]]("left_data"))
+    assertArrayEquals(Array[Byte](7, 8, 9, 10), row.getAs[Array[Byte]]("right_data"))
 
-    assertBytesContent(row.getAs[Array[Byte]]("left_data"), expectedOffset = 0)
-    assertBytesContent(row.getAs[Array[Byte]]("right_data"), expectedOffset = 300)
+    val aliased = sparkSession.sql("""
+      SELECT read_blob(right_blob) AS right_data, read_blob(left_blob) AS left_data
+      FROM (SELECT l.file_info AS left_blob, r.file_info AS right_blob
+            FROM blob_left l
+            JOIN blob_right r ON l.id = r.id)
+    """).collect().head
+    assertArrayEquals(Array[Byte](1, 2, 3), aliased.getAs[Array[Byte]]("left_data"))
+    assertArrayEquals(Array[Byte](7, 8, 9, 10), aliased.getAs[Array[Byte]]("right_data"))
   }
 
   /**

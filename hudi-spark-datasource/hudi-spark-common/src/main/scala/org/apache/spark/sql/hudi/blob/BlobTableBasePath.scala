@@ -19,13 +19,13 @@
 
 package org.apache.spark.sql.hudi.blob
 
-import org.apache.hudi.{HoodieBaseRelation, HoodieFileIndex}
 import org.apache.hudi.common.table.HoodieTableMetaClient
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExprId}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
 import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
-import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.hudi.analysis.HoodieRelationMatcher
 
 /**
  * The base path of the Hudi table that produces a blob column, found by following the column's exprId through
@@ -77,12 +77,6 @@ object BlobTableBasePath {
       case a @ Alias(source: Attribute, _) if a.exprId == exprId => source
     }
 
-  private def hudiMetaClient(lr: LogicalRelation): Option[HoodieTableMetaClient] = lr.relation match {
-    case fs: HadoopFsRelation => fs.location match {
-      case fileIndex: HoodieFileIndex => Some(fileIndex.metaClient)
-      case _ => None
-    }
-    case rel: HoodieBaseRelation => Some(rel.metaClient)
-    case _ => None
-  }
+  private def hudiMetaClient(lr: LogicalRelation): Option[HoodieTableMetaClient] =
+    HoodieRelationMatcher.unapply(lr.relation).map(_.metaClient)
 }

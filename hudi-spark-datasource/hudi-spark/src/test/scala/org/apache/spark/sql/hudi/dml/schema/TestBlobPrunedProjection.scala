@@ -67,25 +67,21 @@ class TestBlobPrunedProjection extends HoodieSparkSqlTestBase {
 
   test("Whole BLOB reads preserve the stored values", functional) {
     withBlobTable { (tableName, _) =>
-      withSQLConf("hoodie.file.group.reader.enabled" -> "true") {
-        val rows = spark.sql(s"select id, b from $tableName order by id").collect()
-        assert(rows.map(_.getInt(0)).toSeq == Seq(1, 2, 3))
-        assert(rows(0).getStruct(1) == Row("OUT_OF_LINE", null, Row("/blob/first", 0L, 100L, false)))
-        assert(rows(1).getStruct(1) == Row("OUT_OF_LINE", null, Row("/blob/second", 7L, 60L, false)))
-        val inline = rows(2).getStruct(1)
-        assert(inline.getString(0) == "INLINE")
-        assert(inline.getAs[Array[Byte]](1).sameElements(Array[Byte](0x0a, 0x0b)))
-        assert(inline.isNullAt(2))
-      }
+      val rows = spark.sql(s"select id, b from $tableName order by id").collect()
+      assert(rows.map(_.getInt(0)).toSeq == Seq(1, 2, 3))
+      assert(rows(0).getStruct(1) == Row("OUT_OF_LINE", null, Row("/blob/first", 0L, 100L, false)))
+      assert(rows(1).getStruct(1) == Row("OUT_OF_LINE", null, Row("/blob/second", 7L, 60L, false)))
+      val inline = rows(2).getStruct(1)
+      assert(inline.getString(0) == "INLINE")
+      assert(inline.getAs[Array[Byte]](1).sameElements(Array[Byte](0x0a, 0x0b)))
+      assert(inline.isNullAt(2))
     }
   }
 
   test("Pruned BLOB reads preserve references and inline bytes", functional) {
     withBlobTable { (tableName, tablePath) =>
       for (vectorized <- Seq("true", "false")) {
-        withSQLConf("hoodie.file.group.reader.enabled" -> "true",
-          "spark.sql.parquet.enableVectorizedReader" -> vectorized,
-          "spark.sql.optimizer.nestedSchemaPruning.enabled" -> "true") {
+        withSQLConf("spark.sql.parquet.enableVectorizedReader" -> vectorized) {
           val expected = Seq(Row(1, "/blob/first", 100L), Row(2, "/blob/second", 60L), Row(3, null, null))
           assert(spark.sql(s"select id, b.reference.external_path, b.reference.length from $tableName order by id")
             .collect().toSeq == expected)
@@ -150,9 +146,7 @@ class TestBlobPrunedProjection extends HoodieSparkSqlTestBase {
 
   private def checkPrunedReads(tableName: String, tablePath: String, expected: Seq[Row]): Unit = {
     for (vectorized <- Seq("true", "false")) {
-      withSQLConf("hoodie.file.group.reader.enabled" -> "true",
-        "spark.sql.parquet.enableVectorizedReader" -> vectorized,
-        "spark.sql.optimizer.nestedSchemaPruning.enabled" -> "true") {
+      withSQLConf("spark.sql.parquet.enableVectorizedReader" -> vectorized) {
         assert(spark.sql(s"select id, b.reference.external_path, b.reference.length from $tableName order by id")
           .collect().toSeq == expected, s"vectorized=$vectorized")
         assert(spark.read.format("hudi").load(tablePath)
