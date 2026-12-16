@@ -122,7 +122,7 @@ class RecordIndexShards private(tableMetadata: HoodieTableMetadata,
    * The file slice of a shard, which the record reader of the metadata table reads for the keys
    * of the shard. The metadata table has to have the file groups the keys were routed among.
    */
-  private[execution] def fileSlice(metadata: HoodieBackedTableMetadata, shard: Int): FileSlice = shardPartitions match {
+  private[sql] def fileSlice(metadata: HoodieBackedTableMetadata, shard: Int): FileSlice = shardPartitions match {
     case Some(partitions) =>
       val partition = partitions(shard)
       val (first, count) = router.shardsOf(partition)
@@ -508,7 +508,7 @@ private class LocatedKeyIterator(keyRows: Iterator[InternalRow],
  * keys share few of them, so the strings built last are kept: at most `maxKeptStrings` of each,
  * which are a few tens of bytes each.
  */
-private[execution] class LocatedKeyWriter(maxKeptStrings: Int = 1 << 16) extends RecordIndexValueDecoder.Sink {
+private[sql] class LocatedKeyWriter(maxKeptStrings: Int = 1 << 16) extends RecordIndexValueDecoder.Sink {
   private val writer = new UnsafeRowWriter(5)
   private val fileIds = new java.util.HashMap[FileIdBits, UTF8String]()
   private val instants = new java.util.HashMap[InstantMillis, UTF8String]()

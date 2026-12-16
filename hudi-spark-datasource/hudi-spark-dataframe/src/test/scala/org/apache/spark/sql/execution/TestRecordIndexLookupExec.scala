@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.hudi.execution
+package org.apache.spark.sql.execution
 
 import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieReaderConfig}
@@ -31,6 +31,7 @@ import org.apache.hadoop.fs.FileSystem
 import org.apache.spark.{ShuffleDependency, SparkEnv}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
+import org.apache.spark.sql.hudi.execution.{LocatedKeyWriter, RecordIndexLookup, RecordIndexLookupExec, RecordIndexRouter, RecordIndexShards}
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{AfterAll, Assertions, BeforeAll, Test, TestInstance}
