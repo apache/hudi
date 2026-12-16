@@ -23,9 +23,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.spark.TaskContext;
 import org.apache.spark.util.TaskCompletionListener;
 
-import java.io.Closeable;
 import java.util.Iterator;
-import java.util.NoSuchElementException;
 
 /**
  * Helper class for adding a spark task completion listener that will ensure the iterator is closed if it is an instance of {@link AutoCloseable}.
@@ -33,7 +31,7 @@ import java.util.NoSuchElementException;
  */
 @Slf4j
 public class CloseableIteratorListener implements TaskCompletionListener {
-  private Object iterator;
+  private final Object iterator;
 
   private CloseableIteratorListener(Object iterator) {
     this.iterator = iterator;
@@ -50,73 +48,18 @@ public class CloseableIteratorListener implements TaskCompletionListener {
   }
 
   /**
-   * Like {@link #addListener(scala.collection.Iterator)}, but also closes and unreferences {@code iterator} once it is exhausted,
-   * so a task that opens one iterator per file does not keep every exhausted one reachable until it ends.
-   */
-  public static <T> scala.collection.Iterator<T> addListenerReleasedOnExhaustion(scala.collection.Iterator<T> iterator) {
-    CloseableIteratorListener listener = new CloseableIteratorListener(iterator);
-    TaskContext.get().addTaskCompletionListener(listener);
-    return new ReleasingIterator<>(iterator, listener);
-  }
-
-  /**
    * Closes the iterator if it also implements {@link AutoCloseable}, otherwise it is a no-op.
    *
    * @param context the spark context
    */
   @Override
   public void onTaskCompletion(TaskContext context) {
-    release();
-  }
-
-  synchronized void release() {
-    Object released = iterator;
-    iterator = null;
-    if (released instanceof AutoCloseable) {
+    if (iterator instanceof AutoCloseable) {
       try {
-        ((AutoCloseable) released).close();
+        ((AutoCloseable) iterator).close();
       } catch (Exception ex) {
         log.warn("Failed to properly close iterator", ex);
       }
-    }
-  }
-
-  private static final class ReleasingIterator<T> extends scala.collection.AbstractIterator<T> implements Closeable {
-    private scala.collection.Iterator<T> delegate;
-    private CloseableIteratorListener listener;
-
-    private ReleasingIterator(scala.collection.Iterator<T> delegate, CloseableIteratorListener listener) {
-      this.delegate = delegate;
-      this.listener = listener;
-    }
-
-    @Override
-    public boolean hasNext() {
-      if (delegate == null) {
-        return false;
-      }
-      if (delegate.hasNext()) {
-        return true;
-      }
-      close();
-      return false;
-    }
-
-    @Override
-    public T next() {
-      if (delegate == null) {
-        throw new NoSuchElementException("the iterator was exhausted and released");
-      }
-      return delegate.next();
-    }
-
-    @Override
-    public void close() {
-      if (listener != null) {
-        listener.release();
-      }
-      delegate = null;
-      listener = null;
     }
   }
 }
