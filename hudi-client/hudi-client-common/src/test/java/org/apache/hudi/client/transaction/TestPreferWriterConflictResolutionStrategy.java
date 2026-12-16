@@ -601,6 +601,50 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     Assertions.assertFalse(strategy.hasConflict(new ConcurrentOperation(currentInstant, clusteringMetadata()), otherOperation));
   }
 
+  @Test
+  void testClusterWithBlockingEnabledDoesNotBlockOnMarkedInflightReplaceCommit() throws Exception {
+    HoodieWriteConfig writeConfig = blockingWriteConfig();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String currentWriterInstant = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(currentWriterInstant, metaClient);
+    createClusterInflight(currentWriterInstant, metaClient);
+
+    String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
+    HoodieReplaceCommitMetadata markedReplaceMetadata = new HoodieReplaceCommitMetadata();
+    markedReplaceMetadata.setOperationType(WriteOperationType.INSERT_OVERWRITE);
+    markedReplaceMetadata.addMetadata(ConcurrentOperation.WORKLOAD_PROFILE_PENDING_KEY, Boolean.TRUE.toString());
+    HoodieTestTable.of(metaClient).addRequestedReplace(ingestionInstantTime, Option.empty())
+        .addInflightReplace(ingestionInstantTime, Option.of(markedReplaceMetadata));
+    HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
+        metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
+    heartbeatClient.start(ingestionInstantTime);
+
+    HoodieInstant currentInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, currentWriterInstant);
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    try {
+      List<HoodieInstant> candidateInstants = strategy.getCandidateInstants(
+          metaClient, currentInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
+      Assertions.assertEquals(1, candidateInstants.size(), candidateInstants.toString());
+      HoodieInstant inflightReplace = candidateInstants.get(0);
+      Assertions.assertEquals(HoodieTimeline.REPLACE_COMMIT_ACTION, inflightReplace.getAction());
+      Assertions.assertTrue(inflightReplace.isInflight());
+
+      ConcurrentOperation thisOperation = new ConcurrentOperation(currentInstant, clusteringMetadata());
+      ConcurrentOperation fromTimeline = new ConcurrentOperation(inflightReplace, metaClient);
+      ConcurrentOperation marked = new ConcurrentOperation(inflightReplace, markedReplaceMetadata);
+      Assertions.assertEquals(WriteOperationType.INSERT_OVERWRITE, marked.getOperationType());
+      Assertions.assertTrue(marked.isWorkloadProfilePending());
+      Assertions.assertTrue(marked.getMutatedPartitionAndFileIds().isEmpty());
+      Assertions.assertFalse(strategy.hasConflict(thisOperation, fromTimeline));
+      Assertions.assertFalse(strategy.hasConflict(thisOperation, marked), "a marked inflight replacecommit does not block clustering");
+    } finally {
+      heartbeatClient.stop(ingestionInstantTime);
+      heartbeatClient.close();
+    }
+  }
+
   /**
    * An INFLIGHT ingestion instant with an empty inflight file that its writer did not mark (bulk insert, the row writer and Flink
    * keep it empty for the whole write) is resolved as upstream resolves it, active heartbeat or not: a candidate, and no conflict

@@ -204,7 +204,7 @@ public class PreferWriterConflictResolutionStrategy
 
   /**
    * Whether {@code operation} is an ingestion instant that does not name the file groups it writes yet: a .requested one, or an
-   * INFLIGHT one its writer marked as pending its workload profile ({@link ConcurrentOperation#isWorkloadProfilePending()}) while
+   * INFLIGHT commit or delta commit its writer marked as pending its workload profile ({@link ConcurrentOperation#isWorkloadProfilePending()}) while
    * that writer's heartbeat is active. Clustering cannot tell which file groups such an instant writes. Any other inflight,
    * including an empty one a writer keeps for its whole write, is resolved by the file groups it names, as upstream.
    */
@@ -220,6 +220,7 @@ public class PreferWriterConflictResolutionStrategy
       return true;
     }
     return HoodieInstant.State.INFLIGHT.name().equals(state)
+        && (COMMIT_ACTION.equals(actionType) || DELTA_COMMIT_ACTION.equals(actionType))
         && operation.isWorkloadProfilePending()
         && operation.getMutatedPartitionAndFileIds().isEmpty()
         && isWriterHeartbeatActive.test(operation.getInstantTimestamp());
