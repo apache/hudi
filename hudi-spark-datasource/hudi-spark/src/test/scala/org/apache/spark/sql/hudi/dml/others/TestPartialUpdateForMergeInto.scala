@@ -139,6 +139,11 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
     testPartialUpdateIncrementalFullTableScanFallback("avro")
   }
 
+  test("Test partial update incremental query through the full table scan fallback on the legacy read path") {
+    testPartialUpdateIncrementalFullTableScanFallback("avro",
+      Map(HoodieReaderConfig.FILE_GROUP_READER_ENABLED.key -> "false"))
+  }
+
   test("Test partial update incremental query through the full table scan fallback excludes a late completion") {
     testPartialUpdateIncrementalFallbackExcludesLateCompletion("avro")
   }
@@ -773,7 +778,8 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
    * A log file the window references is removed after compaction, so the query falls back to a full table scan. A
    * partial update in the window to a record whose base row predates the window still returns the full row.
    */
-  def testPartialUpdateIncrementalFullTableScanFallback(logDataBlockFormat: String): Unit = {
+  def testPartialUpdateIncrementalFullTableScanFallback(logDataBlockFormat: String,
+                                                        readOptions: Map[String, String] = Map.empty): Unit = {
     withTempDir { tmp =>
       val tableName = generateTableName
       val basePath = tmp.getCanonicalPath + "/" + tableName
@@ -804,7 +810,7 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
         spark.sql(s"merge into $tableName t0 using (select 2 as id, 'd2v2' as descr, 1201 as ts) s0 " +
           "on t0.id = s0.id when matched then update set description = s0.descr, _ts = s0.ts")
 
-        val fallback = Map(DataSourceReadOptions.INCREMENTAL_FALLBACK_TO_FULL_TABLE_SCAN.key -> "true")
+        val fallback = Map(DataSourceReadOptions.INCREMENTAL_FALLBACK_TO_FULL_TABLE_SCAN.key -> "true") ++ readOptions
         checkAnswer(readIncrementalWithOptions(basePath, firstCompletionTime, mergeFullFileSliceEnabled ++ fallback,
           "id", "name", "price", "_ts", "description"))(
           Seq(1, "a1", 11.0, 1001, "d1"),

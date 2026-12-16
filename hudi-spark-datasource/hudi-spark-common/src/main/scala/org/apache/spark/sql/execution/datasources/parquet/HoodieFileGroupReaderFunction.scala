@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieSchemaConversionUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
+import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieSchemaConversionUtils, HoodieTableSchema, IncrementalMergeBounds, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.cdc.{CDCFileGroupIterator, HoodieCDCFileGroupSplit, HoodieCDCFileIndex}
 import org.apache.hudi.common.config.{HoodieReaderConfig, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
@@ -47,7 +47,7 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.generateUnsafeProjecti
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, In, InSet, JoinedRow, Literal, Predicate, UnsafeProjection}
 import org.apache.spark.sql.execution.datasources.{PartitionedFile, SparkColumnarFileReader, SparkSchemaTransformUtils}
-import org.apache.spark.sql.sources.{Filter, In => SourceIn}
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnarBatchUtils}
 import org.apache.spark.unsafe.types.UTF8String
@@ -86,7 +86,7 @@ private[parquet] class HoodieFileGroupReadState(val tableState: TableState,
                                                  val projectionInputSchema: StructType,
                                                  val baseFileReadSchemas: BaseFileReadSchemas,
                                                  val evaluateRequiredFiltersPerRow: Boolean,
-                                                 val mergeFullFileSliceForIncremental: Boolean) extends Serializable {
+                                                 val fullFileSliceMergeBounds: Option[IncrementalMergeBounds]) extends Serializable {
 
   /**
    * Parquet form of the table schema for base file reads. The conversion reads Hadoop's default resources, so it is
@@ -94,6 +94,14 @@ private[parquet] class HoodieFileGroupReadState(val tableState: TableState,
    */
   @transient lazy val tableSchemaAsMessageType: HOption[MessageType] =
     HOption.ofNullable(ParquetTableSchemaResolver.convertAvroSchemaToParquet(tableSchema.schema, new Configuration()))
+
+  /** The requested-time range bounding the full-file-slice merge of an incremental query. */
+  @transient lazy val fullFileSliceMergeRange: HOption[InstantRange] =
+    fullFileSliceMergeBounds.map(bounds => HOption.of(bounds.mergeRange)).getOrElse(HOption.empty[InstantRange]())
+
+  /** The commit times of the rows returned by the full-file-slice merge of an incremental query. */
+  @transient lazy val fullFileSliceMergeOutputCommitTimes: Set[UTF8String] =
+    fullFileSliceMergeBounds.map(_.outputCommitTimes.map(UTF8String.fromString)).getOrElse(Set.empty)
 }
 
 /**
@@ -216,24 +224,16 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
     // partial updates (unchanged columns come from the base file) and event-time ordering. The full file
     // group is merged with inputs bounded to the window end, and the merged rows are then filtered
     // by commit time.
-    val windowCommitTimes =
-      if (state.mergeFullFileSliceForIncremental && fileSlice.getLogFiles.findAny().isPresent) {
-        incrementalWindowCommitTimes(state.requiredFilters)
-      } else {
-        Set.empty[String]
-      }
     val postMergeCommitTimeFilter =
-      if (windowCommitTimes.isEmpty) {
+      if (state.fullFileSliceMergeBounds.isEmpty || !fileSlice.getLogFiles.findAny().isPresent) {
         None
       } else {
         state.projectionInputSchema.getFieldIndex(HoodieRecord.COMMIT_TIME_METADATA_FIELD)
-          .map(idx => commitTimeRowFilter(idx, windowCommitTimes))
+          .map(idx => commitTimeRowFilter(idx, state.fullFileSliceMergeOutputCommitTimes))
       }
     val (readFilters, instantRangeOpt) =
       if (postMergeCommitTimeFilter.isDefined) {
-        (Seq.empty[Filter], HOption.of(InstantRange.builder()
-          .rangeType(InstantRange.RangeType.CLOSED_CLOSED).nullableBoundary(true)
-          .endInstant(windowCommitTimes.max).build()))
+        (Seq.empty[Filter], state.fullFileSliceMergeRange)
       } else {
         (state.requiredFilters, state.instantRangeOpt)
       }
@@ -399,24 +399,12 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
 
 private[parquet] object HoodieFileGroupReaderFunction {
 
-  /**
-   * The commit times of the incremental window, taken from the `In` filter on the commit-time metadata
-   * field that the incremental relations put in `requiredFilters`. Empty when there is no such filter.
-   */
-  private def incrementalWindowCommitTimes(requiredFilters: Seq[Filter]): Set[String] =
-    requiredFilters.collect {
-      case SourceIn(attr, values) if attr == HoodieRecord.COMMIT_TIME_METADATA_FIELD =>
-        values.filter(_ != null).map(_.toString)
-    }.flatten.toSet
-
   /** Keeps merged rows whose `_hoodie_commit_time` (at `commitTimeIdx`) is one of `commitTimes`. */
-  private def commitTimeRowFilter(commitTimeIdx: Int, commitTimes: Set[String]): JPredicate[InternalRow] = {
-    val allowed: Set[UTF8String] = commitTimes.map(UTF8String.fromString)
+  private def commitTimeRowFilter(commitTimeIdx: Int, commitTimes: Set[UTF8String]): JPredicate[InternalRow] =
     new JPredicate[InternalRow] {
       override def test(row: InternalRow): Boolean =
-        !row.isNullAt(commitTimeIdx) && allowed.contains(row.getUTF8String(commitTimeIdx))
+        !row.isNullAt(commitTimeIdx) && commitTimes.contains(row.getUTF8String(commitTimeIdx))
     }
-  }
 
   /**
    * Set by the planner in the reader props when the scan returns columnar batches, so every file slice of the scan

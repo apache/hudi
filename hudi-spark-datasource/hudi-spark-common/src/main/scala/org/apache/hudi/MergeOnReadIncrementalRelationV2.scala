@@ -50,8 +50,15 @@ trait MergeOnReadIncrementalRelation {
   def listFileSplits(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Map[InternalRow, Seq[FileSlice]]
   def getRequiredFilters: Seq[Filter]
   def getInstantRange: HOption[InstantRange] = HOption.empty()
+  def getFullFileSliceMergeBounds: Option[IncrementalMergeBounds] = None
   def getIncrementalFilesSize: Long
 }
+
+/**
+ * Bounds of the full-file-slice merge of an incremental read: a file group with log files is merged with the
+ * records up to `mergeRange`, and the merged rows whose commit time is in `outputCommitTimes` are returned.
+ */
+case class IncrementalMergeBounds(mergeRange: InstantRange, outputCommitTimes: Set[String])
 
 case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
                                             override val optParams: Map[String, String],
@@ -91,7 +98,8 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       mergeType = mergeType,
       fileSplits = fileSplits,
       includedInstantTimeSet = Option(includedCommits.map(_.requestedTime).toSet),
-      instantRangeOpt = if (!fullTableScan && mergeFullFileSlice) windowEndInstantRange else getInstantRange,
+      instantRangeOpt = fullFileSliceMergeBounds.filter(_ => !fullTableScan)
+        .map(bounds => HOption.of(bounds.mergeRange)).getOrElse(getInstantRange),
       optionalFilters = optionalFilters,
       metaClient = metaClient,
       options = optParams)
@@ -157,6 +165,22 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
   override def getInstantRange: HOption[InstantRange] =
     if (fullTableScan) queryContext.getInstantRange else HOption.empty()
 
+  override def getFullFileSliceMergeBounds: Option[IncrementalMergeBounds] = fullFileSliceMergeBounds
+
+  /**
+   * With [[mergeFullFileSlice]] enabled, the merge is bounded to the window end so log blocks written after the
+   * window in a full file slice are not merged in, and the merged rows are kept when they were written in the window.
+   */
+  private lazy val fullFileSliceMergeBounds: Option[IncrementalMergeBounds] =
+    if (mergeFullFileSlice && includedCommits.nonEmpty) {
+      Some(IncrementalMergeBounds(
+        InstantRange.builder().rangeType(RangeType.CLOSED_CLOSED).nullableBoundary(true)
+          .endInstant(includedCommits.map(_.requestedTime).max).build(),
+        includedCommits.map(_.requestedTime).toSet))
+    } else {
+      None
+    }
+
   override def getIncrementalFilesSize: Long = {
     // A full table scan lists the whole table, so the affected files would underestimate its size.
     if (fullTableScan) Long.MaxValue else affectedFilesInCommits.asScala.map(_.getLength).sum
@@ -203,13 +227,14 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
     if (!mergeFullFileSlice || metaClient.getTableType == HoodieTableType.COPY_ON_WRITE || slicesWithoutBaseFile.isEmpty) {
       affectedSlices
     } else {
-      val fileIdsWithoutBaseFile = slicesWithoutBaseFile.map(_.getFileId).toSet
+      val fileGroupsWithoutBaseFile = slicesWithoutBaseFile.iterator.map(_.getFileGroupId).toSet
+      val partitionsToList = fileGroupsWithoutBaseFile.toList.map(_.getPartitionPath).distinct
       val engineContext = new HoodieSparkEngineContext(new JavaSparkContext(sqlContext.sparkContext))
       val fsView = FileSystemViewManager.createInMemoryFileSystemViewWithTimeline(
         engineContext, metaClient, fileIndex.getMetadataConfig,
         metaClient.getCommitsAndCompactionTimeline.findInstantsBeforeOrEquals(latestCommit))
-      val fullSlices = latestMergedFileSlices(fsView, slicesWithoutBaseFile.map(_.getPartitionPath).distinct,
-        latestCommit, slice => fileIdsWithoutBaseFile.contains(slice.getFileId))
+      val fullSlices = latestMergedFileSlices(fsView, partitionsToList, latestCommit,
+        slice => fileGroupsWithoutBaseFile.contains(slice.getFileGroupId), loadPartitionsFirst = true)
         .map(slice => slice.getFileGroupId -> withoutLogsCompletedAfterWindow(slice)).toMap
       affectedSlices.map { slice =>
         fullSlices.get(slice.getFileGroupId)
@@ -271,11 +296,18 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       .map(_.requestedTime).toSet
   }
 
-  /** The latest merged file slices of `fsView` in the given partitions that satisfy `include`; closes the view. */
+  /**
+   * The latest merged file slices of `fsView` in the given partitions that satisfy `include`, optionally loading
+   * the partitions in one call first; closes the view.
+   */
   private def latestMergedFileSlices(fsView: HoodieTableFileSystemView, partitionPaths: Seq[String],
-                                     latestCommit: String, include: FileSlice => Boolean): Seq[FileSlice] = {
+                                     latestCommit: String, include: FileSlice => Boolean,
+                                     loadPartitionsFirst: Boolean = false): Seq[FileSlice] = {
     try {
-      partitionPaths.flatMap { relativePartitionPath =>
+      if (loadPartitionsFirst) {
+        fsView.loadPartitions(partitionPaths.asJava)
+      }
+      partitionPaths.toList.flatMap { relativePartitionPath =>
         fsView.getLatestMergedFileSlicesBeforeOrOn(relativePartitionPath, latestCommit).iterator().asScala
           .filter(include)
       }
@@ -288,15 +320,6 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
 
   private def logFilesExist(slice: FileSlice): Boolean =
     slice.getLogFiles.iterator().asScala.forall(logFile => metaClient.getStorage.exists(logFile.getPath))
-
-  /**
-   * Bounds the file-group merge of the legacy RDD read to the window end, so log blocks written after
-   * the window in a full file slice are not merged in.
-   */
-  private def windowEndInstantRange: HOption[InstantRange] =
-    includedCommits.lastOption.map(last => HOption.of(InstantRange.builder()
-      .rangeType(RangeType.CLOSED_CLOSED).nullableBoundary(true).endInstant(last.requestedTime).build()))
-      .getOrElse(HOption.empty[InstantRange]())
 
   private def filterFileSlices(fileSlices: Seq[FileSlice], pathGlobPattern: String): Seq[FileSlice] = {
     val filteredFileSlices = if (!StringUtils.isNullOrEmpty(pathGlobPattern)) {
