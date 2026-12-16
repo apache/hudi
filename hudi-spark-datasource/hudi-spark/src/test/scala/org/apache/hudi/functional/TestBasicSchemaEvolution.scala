@@ -36,7 +36,7 @@ import org.apache.spark.sql.types.{DoubleType, IntegerType, LongType, StringType
 import org.junit.jupiter.api.{AfterEach, BeforeEach}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.{CsvSource, ValueSource}
 
 import java.util.function.Consumer
 
@@ -182,8 +182,8 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
     //       being DISABLED
     //
     //       In case schema reconciliation is DISABLED, table will be overwritten in the batch's schema,
-    //       entailing that the data in the added columns for table's existing records will be added w/ nulls,
-    //       in case new column is nullable, and would fail otherwise
+    //       entailing that the data in the added columns for table's existing records will be added w/ nulls
+    //       (a column the batch declares non-nullable is added to the table as nullable)
     if (true) {
       if (shouldReconcileSchema) {
         assertEquals(secondSchema, tableSchemaAfterSecondBatch)
@@ -376,9 +376,84 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
     } else {
       appendData(sixthSchema, sixthBatch)
     }
+  }
 
+  /**
+   * An upsert of one of three records of a copy-on-write file group, written with a schema that differs from the
+   * table's, merges the record into a file whose other records keep their values: an added nullable column is null
+   * for them, reordered columns are matched by name, a dropped column fails the write unless dropping is allowed,
+   * an int column read back as long or string carries its values, and turning schema on read on for an existing
+   * table keeps them, without reconciliation and with it when the update also adds a column. An added column that is
+   * not nullable in the incoming batch is added to the table as nullable, null for the other records.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = Array("add_nullable_column", "add_required_column", "reorder_columns", "drop_column",
+    "drop_column_allowed", "promote_int_to_long", "change_int_to_string", "enable_schema_on_read_with_reconcile",
+    "enable_schema_on_read_without_reconcile"))
+  def testUpdateWithChangedSchema(change: String): Unit = {
+    val _spark = spark
+    import _spark.implicits._
+    val opts = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> HoodieTableType.COPY_ON_WRITE.name,
+      DataSourceWriteOptions.OPERATION.key -> DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+    Seq(("1", "n1", 12, 1L, "p1"), ("2", "n2", 100, 1L, "p1"), ("3", "n3", 15, 1L, "p1"))
+      .toDF("_row_key", "name", "num", "timestamp", "partition")
+      .write.format("hudi").options(opts).mode(SaveMode.Overwrite).save(basePath)
 
-    // TODO add test w/ overlapping updates
+    def upsert(df: DataFrame, extraOpts: Map[String, String] = Map.empty): Unit =
+      df.write.format("hudi").options(opts ++ extraOpts).mode(SaveMode.Append).save(basePath)
+    def load(): DataFrame = spark.read.format("hudi").option(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key,
+      change.startsWith("enable_schema_on_read").toString).load(basePath)
+    def rows(columns: String*): Seq[Seq[Any]] =
+      load().select(columns.map(functions.col): _*).orderBy("_row_key").collect().map(_.toSeq).toSeq
+    def completedCommits(): Int =
+      createMetaClient(spark, basePath).getActiveTimeline.getCommitsTimeline.filterCompletedInstants.countInstants
+    val update = Seq(("1", "n1u", 34, 2L, "p1")).toDF("_row_key", "name", "num", "timestamp", "partition")
+    val updateAddingColumn = Seq(("1", "n1u", 34, 2L, "p1", scala.Option(7)))
+      .toDF("_row_key", "name", "num", "timestamp", "partition", "added")
+    val updatedWithAddedColumn = Seq(Seq("1", "n1u", 34, 7), Seq("2", "n2", 100, null), Seq("3", "n3", 15, null))
+    val updated = Seq(Seq("1", "n1u", 34), Seq("2", "n2", 100), Seq("3", "n3", 15))
+    val unchanged = Seq(Seq("1", "n1", 12), Seq("2", "n2", 100), Seq("3", "n3", 15))
+
+    change match {
+      case "add_nullable_column" =>
+        upsert(updateAddingColumn)
+        assertEquals(updatedWithAddedColumn, rows("_row_key", "name", "num", "added"))
+      case "add_required_column" =>
+        val schema = StructType(update.schema.fields :+ StructField("added", IntegerType, nullable = false))
+        upsert(sparkAdapter.getUnsafeUtils.createDataFrameFromRows(spark, Seq(Row("1", "n1u", 34, 2L, "p1", 7)), schema))
+        assertEquals((2, true), (completedCommits(), load().schema("added").nullable))
+        assertEquals(updatedWithAddedColumn, rows("_row_key", "name", "num", "added"))
+      case "reorder_columns" =>
+        upsert(update.select("num", "timestamp", "partition", "name", "_row_key"))
+        assertEquals(updated, rows("_row_key", "name", "num"))
+      case "drop_column" =>
+        assertThrows(classOf[SchemaCompatibilityException]) {
+          upsert(update.drop("name"))
+        }
+        assertEquals((1, unchanged), (completedCommits(), rows("_row_key", "name", "num")))
+      case "drop_column_allowed" =>
+        upsert(update.drop("name"), Map(HoodieWriteConfig.SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP.key -> "true"))
+        assertEquals(Seq("_row_key", "num", "partition", "timestamp"),
+          load().columns.filterNot(HoodieRecord.HOODIE_META_COLUMNS.contains(_)).sorted.toSeq)
+        assertEquals(Seq(Seq("1", 34), Seq("2", 100), Seq("3", 15)), rows("_row_key", "num"))
+      case "promote_int_to_long" =>
+        upsert(update.withColumn("num", functions.col("num").cast(LongType)))
+        assertEquals(LongType, load().schema("num").dataType)
+        assertEquals(Seq(Seq("1", "n1u", 34L), Seq("2", "n2", 100L), Seq("3", "n3", 15L)), rows("_row_key", "name", "num"))
+      case "change_int_to_string" =>
+        upsert(update.withColumn("num", functions.col("num").cast(StringType)))
+        assertEquals(StringType, load().schema("num").dataType)
+        assertEquals(Seq(Seq("1", "n1u", "34"), Seq("2", "n2", "100"), Seq("3", "n3", "15")), rows("_row_key", "name", "num"))
+      case "enable_schema_on_read_with_reconcile" =>
+        upsert(updateAddingColumn, Map(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key -> "true",
+          DataSourceWriteOptions.RECONCILE_SCHEMA.key -> "true"))
+        assertEquals(updatedWithAddedColumn, rows("_row_key", "name", "num", "added"))
+      case "enable_schema_on_read_without_reconcile" =>
+        upsert(update, Map(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key -> "true",
+          DataSourceWriteOptions.RECONCILE_SCHEMA.key -> "false"))
+        assertEquals(updated, rows("_row_key", "name", "num"))
+    }
   }
 
   private def schemaOnReadOpts(tableType: HoodieTableType, tableVersion: HoodieTableVersion): Map[String, String] = commonOpts ++ Map(
