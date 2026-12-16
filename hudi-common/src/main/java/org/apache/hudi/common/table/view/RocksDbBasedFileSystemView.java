@@ -494,21 +494,6 @@ public class RocksDbBasedFileSystemView extends IncrementalTimelineSyncFileSyste
   }
 
   @Override
-  protected Option<HoodieBaseFile> fetchLatestBaseFile(String partitionPath, String fileId) {
-    // Retries only file-slices of the file and filters for the latest
-    return Option
-        .ofNullable(rocksDB
-            .<HoodieBaseFile>prefixSearch(schemaHelper.getColFamilyForView(),
-                schemaHelper.getPrefixForDataFileViewByPartitionFile(partitionPath, fileId))
-            .map(Pair::getValue).reduce(null,
-                (x, y) -> ((x == null) ? y
-                    : (y == null) ? null
-                        : compareTimestamps(x.getCommitTime(), GREATER_THAN, y.getCommitTime())
-                            ? x
-                            : y)));
-  }
-
-  @Override
   Option<HoodieFileGroup> fetchHoodieFileGroup(String partitionPath, String fileId) {
     return Option.fromJavaOptional(getFileGroups(rocksDB.<FileSlice>prefixSearch(schemaHelper.getColFamilyForView(),
         schemaHelper.getPrefixForSliceViewByPartitionFile(partitionPath, fileId)).map(Pair::getValue)).findFirst());
