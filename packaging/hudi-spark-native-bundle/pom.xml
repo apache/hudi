@@ -298,6 +298,7 @@
                   <arguments>
                     <argument>${project.basedir}/src/build/java/BundleNativeLicenses.java</argument>
                     <argument>${project.build.directory}/${project.build.finalName}.jar</argument>
+                    <argument>${project.build.directory}/${project.build.finalName}-sources.jar</argument>
                   </arguments>
                 </configuration>
               </execution>

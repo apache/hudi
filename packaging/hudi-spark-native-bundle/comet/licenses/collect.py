@@ -31,8 +31,11 @@ HERE = Path(__file__).parent
 
 
 def sha256_file(path):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def about_report(workspace, target):
@@ -43,7 +46,7 @@ def about_report(workspace, target):
     ], cwd=workspace))
 
 
-def cargo_licenses(report):
+def cargo_licenses(report, rules):
     crates = {}
     key_by_id = {}
     for item in report["crates"]:
@@ -56,15 +59,30 @@ def cargo_licenses(report):
     if not crates:
         raise ValueError("Empty cargo-about dependency graph")
 
+    reviewed = set(rules["bundled"])
+    replacements = defaultdict(set)
+    for spec in rules["upstream"]:
+        reviewed.update(spec["packages"])
+        if "replaces" in spec:
+            replacements[spec["replaces"]].update(spec["packages"])
+    check_supplement_versions(crates, reviewed)
     licenses = defaultdict(set)
+    missing = set(crates)
     for entry in report["licenses"]:
         if not entry["used_by"]:
             continue
         owners = {key_by_id[usage["crate"]["id"]] for usage in entry["used_by"]}
         if not entry["text"].strip():
             raise ValueError(f"Missing cargo-about license text for {sorted(owners)}")
+        missing.difference_update(owners)
+        # A notice or a vendored attribution cannot replace a crate's SPDX template.
+        if entry["source_path"] is None and entry["id"] != "Apache-2.0":
+            if unreviewed := owners - replacements[entry["id"]]:
+                raise ValueError(f"Missing replacement for {entry['id']} SPDX template for {sorted(unreviewed)} "
+                                 "in supplements.json")
+            continue
         licenses[entry["text"].encode()].update(owners)
-    if missing := set(crates).difference(*licenses.values()):
+    if missing:
         raise ValueError(f"Cargo packages without license text: {sorted(missing)}")
     return crates, licenses
 
@@ -81,28 +99,32 @@ def attributions(root, repository=False):
             yield from sorted(f for f in path.rglob("*") if f.is_file())
 
 
-def check_supplement_versions(packages, rules):
-    reviewed = set(rules["bundled"])
-    reviewed.update(key for spec in rules["upstream"] for key in spec["packages"])
+def check_supplement_versions(packages, reviewed):
     reviewed_names = {key.partition("@")[0] for key in reviewed}
     unreviewed = [key for key in packages if key not in reviewed and key.partition("@")[0] in reviewed_names]
     if unreviewed:
         raise ValueError(f"Review package versions missing from supplements.json: {', '.join(unreviewed)}")
 
 
-def supplements(key, crate, rules, cache):
-    root = Path(crate["manifest_path"]).parent
-    paths = list(attributions(root))
-    if not (crate["source"] or "").startswith("registry+"):
-        # Git workspaces can keep their license and NOTICE above the crate directory.
-        repo = subprocess.check_output(["git", "-C", root, "rev-parse", "--show-toplevel"], text=True).strip()
-        paths.extend(attributions(Path(repo), repository=True))
-    paths.extend(root / path for path in rules["bundled"].get(key, []))
-    for path in paths:
-        yield path.name, path.read_bytes()
-    for spec in rules["upstream"]:
-        if key in spec["packages"]:
-            yield Path(spec["url"]).name, read_source(spec, root, cache)
+def supplements(crates, rules, cache):
+    repositories = defaultdict(set)
+    for key, crate in crates.items():
+        root = Path(crate["manifest_path"]).parent
+        if not (crate["source"] or "").startswith("registry+"):
+            repo = subprocess.check_output(["git", "-C", root, "rev-parse", "--show-toplevel"], text=True).strip()
+            repositories[Path(repo)].add(key)
+        paths = list(attributions(root))
+        paths.extend(root / path for path in rules["bundled"].get(key, []))
+        for path in paths:
+            yield path.name, path.read_bytes(), {key}
+        for spec in rules["upstream"]:
+            if key in spec["packages"]:
+                yield Path(spec["url"]).name, read_source(spec, root, cache), {key}
+
+    # Read the shared LICENSE and NOTICE once for all crates in each Git workspace.
+    for repo, owners in repositories.items():
+        for path in attributions(repo, repository=True):
+            yield path.name, path.read_bytes(), owners
 
 
 def section(title, sha, groups):
@@ -135,17 +157,19 @@ def collect(workspace, library, output):
     workspace = workspace.resolve()
     rustc = subprocess.check_output(["rustc", "-vV"], text=True)
     target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
-    crates, licenses = cargo_licenses(about_report(workspace, target))
     rules = json.loads((HERE / "supplements.json").read_text())
-    check_supplement_versions(crates, rules)
+    crates, licenses = cargo_licenses(about_report(workspace, target), rules)
 
     notices = defaultdict(set)
     cache = workspace.parent / "dev/target/hudi-license-sources"
-    for key, crate in crates.items():
-        for name, data in supplements(key, crate, rules, cache):
-            groups = notices if name.upper().startswith("NOTICE") else licenses
-            groups[data].add(key)
+    for name, data, owners in supplements(crates, rules, cache):
+        if not data.strip():
+            raise ValueError(f"Empty {name} for {sorted(owners)}")
+        groups = notices if name.upper().startswith("NOTICE") else licenses
+        groups[data].update(owners)
 
+    if missing := set(crates).difference(*licenses.values()):
+        raise ValueError(f"Missing supplemental license text for {sorted(missing)}")
     info = dict(sha256=sha256_file(library), target=target, rustc=rustc, packages=sorted(crates))
     write_inventory(output, info, licenses, notices)
 

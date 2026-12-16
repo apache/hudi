@@ -21,26 +21,25 @@ diff --git a/spark/pom.xml b/spark/pom.xml
 +    <hudi.native.license.phase>none</hudi.native.license.phase>
      <!-- The only published module: the parent pom skips deploying every module -->
      <maven.deploy.skip>false</maven.deploy.skip>
-@@ -676,5 +677,47 @@
+@@ -676,5 +677,46 @@
        </build>
      </profile>
-+
-+    <profile>
-+      <id>hudi-linux-native-licenses</id>
-+      <activation>
-+        <file>
-+          <exists>${basedir}/../dev/hudi-native-licenses/collect.py</exists>
-+        </file>
-+      </activation>
-+      <properties>
-+        <hudi.native.license.phase>process-resources</hudi.native.license.phase>
-+      </properties>
-+    </profile>
 +
 +    <profile>
 +      <id>release</id>
 +      <build>
 +        <plugins>
++          <plugin>
++            <groupId>org.apache.maven.plugins</groupId>
++            <artifactId>maven-source-plugin</artifactId>
++            <configuration>
++              <excludes>
++                <exclude>**/libcomet.so</exclude>
++                <exclude>**/libcomet.dylib</exclude>
++                <exclude>**/comet.dll</exclude>
++              </excludes>
++            </configuration>
++          </plugin>
 +          <plugin>
 +            <groupId>org.codehaus.mojo</groupId>
 +            <artifactId>exec-maven-plugin</artifactId>
@@ -54,7 +53,7 @@ diff --git a/spark/pom.xml b/spark/pom.xml
 +                  <workingDirectory>${project.basedir}/../native</workingDirectory>
 +                  <executable>python3</executable>
 +                  <arguments>
-+                    <argument>../dev/hudi-native-licenses/collect.py</argument>
++                    <argument>${env.HUDI_NATIVE_LICENSES_DIR}/collect.py</argument>
 +                    <argument>.</argument>
 +                    <argument>${jni.dir}/libcomet.so</argument>
 +                    <argument>${project.build.outputDirectory}/META-INF/hudi-native</argument>

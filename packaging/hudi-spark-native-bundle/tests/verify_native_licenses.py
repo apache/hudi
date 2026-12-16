@@ -18,6 +18,7 @@
 """Verify the native bundle's license inventory against the shipped JAR."""
 import hashlib
 import json
+from pathlib import Path
 import sys
 import zipfile
 
@@ -34,6 +35,14 @@ def verify_license_packages(section, packages):
 
 
 def verify(jar):
+    jar = Path(jar)
+    sources = jar.with_name(jar.stem + "-sources.jar")
+    if sources.is_file():
+        with zipfile.ZipFile(sources) as bundle:
+            for name in bundle.namelist():
+                if name.endswith((".so", ".dylib", ".jnilib", ".dll")):
+                    raise ValueError(f"Native binary in {sources.name}: {name}")
+
     with zipfile.ZipFile(jar) as bundle:
         names = bundle.namelist()
         libraries = [n for n in names if n.startswith("org/apache/comet/") and n.endswith("/libcomet.so")]
@@ -45,8 +54,11 @@ def verify(jar):
         if any(n.startswith("META-INF/hudi-native/") and ("/texts/" in n or n.endswith(".fragment")) for n in names):
             raise ValueError("Unexpected unmerged native license resources")
 
+        sha = hashlib.sha256()
         with bundle.open(libraries[0]) as lib:
-            digest = hashlib.file_digest(lib, "sha256").hexdigest()
+            while chunk := lib.read(1024 * 1024):
+                sha.update(chunk)
+        digest = sha.hexdigest()
         prefix = f"META-INF/hudi-native/{digest}/"
         info = json.loads(bundle.read(prefix + "inventory.json"))
         if info["sha256"] != digest:
