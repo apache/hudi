@@ -88,31 +88,30 @@ public class TestCompactionAdminClient extends HoodieClientTestBase {
 
   @Test
   public void testUnscheduleCompactionFileIdKeepsSiblingOpsInSamePartition() throws Exception {
-    int numOpsInPlan = 3;
-    CompactionTestUtils.setupAndValidateCompactionOperations(metaClient, false, numOpsInPlan,
-        0, 0, 0);
     String compactionInstant = "001";
-    HoodieCompactionPlan planBefore = CompactionUtils.getCompactionPlan(metaClient, compactionInstant);
-    assertEquals(numOpsInPlan, planBefore.getOperations().size());
-
-    HoodieCompactionOperation targetOp = planBefore.getOperations().get(0);
-    Set<String> siblingFileIds = planBefore.getOperations().stream()
-        .skip(1)
-        .map(HoodieCompactionOperation::getFileId)
-        .collect(Collectors.toSet());
+    HoodieCompactionPlan plan = CompactionTestUtils.createCompactionPlan(metaClient, "000", compactionInstant, 2, true, true);
+    HoodieCompactionOperation target = plan.getOperations().get(0);
+    HoodieCompactionOperation sibling = plan.getOperations().get(1);
+    // Bucket indexes can use the same file ID in more than one partition.
+    HoodieCompactionOperation otherPartition = HoodieCompactionOperation.newBuilder(target)
+        .setPartitionPath(HoodieTestUtils.DEFAULT_PARTITION_PATHS[1])
+        .build();
+    plan.getOperations().add(otherPartition);
+    CompactionTestUtils.scheduleCompaction(metaClient, compactionInstant, plan);
+    CompactionTestUtils.createDeltaCommit(metaClient, "000");
 
     client.unscheduleCompactionFileId(
-        new HoodieFileGroupId(targetOp.getPartitionPath(), targetOp.getFileId()), false, false);
+        new HoodieFileGroupId(target.getPartitionPath(), target.getFileId()), false, false);
 
     metaClient = HoodieTestUtils.createMetaClient(metaClient.getStorageConf(), basePath);
     HoodieCompactionPlan planAfter = CompactionUtils.getCompactionPlan(metaClient, compactionInstant);
-    assertEquals(numOpsInPlan - 1, planAfter.getOperations().size(),
-        "Only the target file group should be removed from the plan");
-    Set<String> remainingFileIds = planAfter.getOperations().stream()
-        .map(HoodieCompactionOperation::getFileId)
+    assertEquals(2, planAfter.getOperations().size());
+    Set<HoodieFileGroupId> remaining = planAfter.getOperations().stream()
+        .map(op -> new HoodieFileGroupId(op.getPartitionPath(), op.getFileId()))
         .collect(Collectors.toSet());
-    assertEquals(siblingFileIds, remainingFileIds,
-        "Sibling operations in the same partition must remain scheduled");
+    assertEquals(CollectionUtils.createSet(
+        new HoodieFileGroupId(sibling.getPartitionPath(), sibling.getFileId()),
+        new HoodieFileGroupId(otherPartition.getPartitionPath(), otherPartition.getFileId())), remaining);
   }
 
   @Test
