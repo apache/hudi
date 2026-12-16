@@ -1903,13 +1903,11 @@ public class TestHoodieClientOnCopyOnWriteStorage extends HoodieClientTestBase {
   /**
    * Verifies that clustering fails with {@link HoodieWriteConflictException} when
    * {@code hoodie.clustering.fail.on.pending.ingestion.during.conflict.resolution} is enabled
-   * and an ingestion .requested instant with an active heartbeat exists, or an ingestion instant that its writer moved to
-   * INFLIGHT marked as pending its workload profile: clustering cannot commit over the file groups such an instant is about to
-   * write.
+   * and an ingestion .requested instant, or an inflight one marked pending its workload profile, with an active heartbeat exists.
    */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  public void testClusteringFailsOnPendingIngestionRequestedInstant(boolean markedInflight) throws Exception {
+  void testClusteringFailsOnPendingIngestionRequestedInstant(boolean markedInflight) throws Exception {
     Properties properties = createOccProperties();
     HoodieCleanConfig cleanConfig = createCleanConfig(HoodieFailedWritesCleaningPolicy.LAZY, false);
     int numRecords = 200;
@@ -1919,8 +1917,7 @@ public class TestHoodieClientOnCopyOnWriteStorage extends HoodieClientTestBase {
         buildOccWriteConfig(properties, cleanConfig, new PreferWriterConflictResolutionStrategy()));
     seedTableWithFirstCommit(client, numRecords);
 
-    // Simulate an ingestion writer that has created a .requested commit with an active heartbeat; with markedInflight, it has
-    // also moved it to inflight marked as pending its workload profile, so the instant names no file group yet
+    // Simulate an ingestion writer that has created a .requested commit with an active heartbeat
     String ingestionRequestedTime = WriteClientTestUtils.createNewInstantTime();
     HoodieTestTable.of(metaClient).addRequestedCommit(ingestionRequestedTime);
     if (markedInflight) {
@@ -1957,13 +1954,8 @@ public class TestHoodieClientOnCopyOnWriteStorage extends HoodieClientTestBase {
     }
   }
 
-  /**
-   * An ingestion instant INFLIGHT with an empty inflight file that its writer did not mark (bulk insert, the row writer and Flink
-   * keep it empty for the whole write) does not block clustering with
-   * {@code hoodie.clustering.fail.on.pending.ingestion.during.conflict.resolution} on, heartbeat active or not, as before.
-   */
   @Test
-  public void testClusteringIsNotBlockedByAnUnmarkedEmptyInflightIngestion() throws Exception {
+  void testClusteringIsNotBlockedByAnUnmarkedEmptyInflightIngestion() throws Exception {
     Properties properties = createOccProperties();
     HoodieCleanConfig cleanConfig = createCleanConfig(HoodieFailedWritesCleaningPolicy.LAZY, false);
     int numRecords = 200;

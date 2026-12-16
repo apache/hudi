@@ -60,44 +60,23 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
   public static final String BLOOM_FILTER_EXPECTED_NDV = "parquet.bloom.filter.expected.ndv";
   public static final String BLOOM_FILTER_ENABLED = "parquet.bloom.filter.enabled";
   /**
-   * Internal key for Parquet's per-column statistics switch ({@code ParquetOutputFormat.STATISTICS_ENABLED}), set as
-   * {@code hoodie.parquet.internal.column.statistics.enabled#<dotted column path>=false} by a writer that needs it (for
-   * example through a parquet config injector); Parquet's own generic key is not read, so an ordinary writer is built as upstream builds it. Parquet keeps a full copy of the min and max of every
-   * finished row group's column chunk until the file closes; for a column of large binary values (inline blobs) that copy is
-   * the writer's largest live term, so such a column turns statistics off. Applied only by Parquet 1.15 or later, which has the
-   * builder method; on an older Parquet a key asking for {@code false} is refused, so a caller never believes statistics are off when they
-   * are not.
+   * Per-column statistics switch, set as {@code <key>#<dotted column path>=false}; needs Parquet 1.15 or later, and
+   * {@code false} is refused on an older Parquet.
    */
   public static final String COLUMN_STATISTICS_ENABLED = "hoodie.parquet.internal.column.statistics.enabled";
-  /**
-   * Internal key for Parquet's dictionary switch ({@code ParquetOutputFormat.ENABLE_DICTIONARY}), honoured here per column as
-   * {@code hoodie.parquet.internal.column.dictionary.enabled#<dotted column path>=false}: that column is written PLAIN (writer
-   * version 1) while the others keep the file's dictionary setting. Parquet's own generic key is not read. Large binary values (inline blobs) never repeat, so a dictionary only adds a
-   * fallback for them.
-   */
+  /** Per-column dictionary switch, set as {@code <key>#<dotted column path>=false}. */
   public static final String COLUMN_DICTIONARY_ENABLED = "hoodie.parquet.internal.column.dictionary.enabled";
-  /**
-   * Internal key for the minimum row count between Parquet's page size checks
-   * ({@code ParquetOutputFormat.MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK}); set by a writer that needs a finer cadence (for example
-   * through a parquet config injector). Parquet's own generic key is not read.
-   */
+  /** Minimum row count between Parquet's page size checks. */
   public static final String INTERNAL_MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK = "hoodie.parquet.internal.page.size.row.check.min";
-  /** Internal key for the maximum row count between Parquet's page size checks; see {@link #INTERNAL_MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK}. */
+  /** Maximum row count between Parquet's page size checks. */
   public static final String INTERNAL_MAX_ROW_COUNT_FOR_PAGE_SIZE_CHECK = "hoodie.parquet.internal.page.size.row.check.max";
   private static final Option<Method> COLUMN_STATISTICS_SWITCH = columnStatisticsSwitch();
-  /**
-   * {@code ParquetWriter.Builder#withMinRowCountForPageSizeCheck(int)} and {@code #withMaxRowCountForPageSizeCheck(int)}, looked
-   * up once; empty before Parquet 1.12.3 (the Spark 3.3 build), where an explicit page-check cadence key is skipped and Parquet
-   * keeps its default cadence (warned once per setter).
-   */
+  // Empty before Parquet 1.12.3, where the page-check cadence keys are skipped with a warning.
   private static final Option<Method> MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK_SETTER = builderIntSetter("withMinRowCountForPageSizeCheck");
   private static final Option<Method> MAX_ROW_COUNT_FOR_PAGE_SIZE_CHECK_SETTER = builderIntSetter("withMaxRowCountForPageSizeCheck");
   private static final AtomicBoolean MIN_ROW_COUNT_SKIP_WARNED = new AtomicBoolean(false);
   private static final AtomicBoolean MAX_ROW_COUNT_SKIP_WARNED = new AtomicBoolean(false);
-  /**
-   * Internal opt-in: {@link #canWrite()} checks the file size on every record instead of first after 100 records, so a file of
-   * large rows (inline blobs) rolls near its size target; set by a writer that needs it (for example through a parquet config injector).
-   */
+  /** Makes {@link #canWrite()} check the file size on every record, so a file of large rows rolls near its target. */
   public static final String INTERNAL_SIZE_CHECK_EVERY_RECORD = "hoodie.parquet.internal.size.check.every.record";
 
   public HoodieBaseParquetWriter(StoragePath file,
@@ -126,8 +105,7 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
     parquetWriterbuilder.withValidation(ParquetWriter.DEFAULT_IS_VALIDATING_ENABLED);
     parquetWriterbuilder.withWriterVersion(ParquetWriter.DEFAULT_WRITER_VERSION);
     parquetWriterbuilder.withConf(HadoopFSUtils.registerFileSystem(file, hadoopConf));
-    // withConf does not populate the builder's encoding properties. Explicit overrides also control
-    // row-group memory checks; leave ordinary writers on Parquet's default cadence.
+    // withConf does not populate the builder's encoding properties.
     applyPageSizeCheckRowCount(parquetWriterbuilder, hadoopConf, INTERNAL_MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
         MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK_SETTER, MIN_ROW_COUNT_SKIP_WARNED, ParquetProperties.DEFAULT_MINIMUM_RECORD_COUNT_FOR_CHECK);
     applyPageSizeCheckRowCount(parquetWriterbuilder, hadoopConf, INTERNAL_MAX_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
@@ -145,8 +123,7 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
   }
 
   /**
-   * Applies one Parquet bloom filter key of the configuration to the builder. Once we get parquet version >= 1.12 among all
-   * engines we can cleanup the reflexion hack.
+   * Once we get parquet version >= 1.12 among all engines we can cleanup the reflexion hack.
    */
   private static void handleParquetBloomFilter(ParquetWriter.Builder parquetWriterbuilder, Map.Entry<String, String> conf) {
     // inspired from https://github.com/apache/parquet-mr/blob/master/parquet-hadoop/src/main/java/org/apache/parquet/hadoop/ParquetOutputFormat.java#L458-L464
@@ -171,15 +148,11 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
     }
   }
 
-  /**
-   * Whether this Parquet can turn statistics off for one column ({@code ParquetWriter.Builder#withStatisticsEnabled(String,
-   * boolean)}, Parquet 1.15 or later).
-   */
+  /** Whether this Parquet has a per-column statistics switch (1.15 or later). */
   public static boolean supportsColumnStatisticsSwitch() {
     return COLUMN_STATISTICS_SWITCH.isPresent();
   }
 
-  /** {@code ParquetWriter.Builder#withStatisticsEnabled(String, boolean)}, looked up once; empty before Parquet 1.15. */
   private static Option<Method> columnStatisticsSwitch() {
     try {
       return Option.of(ParquetWriter.Builder.class.getMethod("withStatisticsEnabled", String.class, boolean.class));
@@ -188,7 +161,6 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
     }
   }
 
-  /** A {@code ParquetWriter.Builder} method taking one {@code int}, looked up once; empty when this Parquet has none. */
   private static Option<Method> builderIntSetter(String name) {
     try {
       return Option.of(ParquetWriter.Builder.class.getMethod(name, int.class));
@@ -197,10 +169,6 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
     }
   }
 
-  /**
-   * Applies {@code key} of {@code hadoopConf} to the builder when it is set and this Parquet has the setter; skips it otherwise,
-   * with a warning logged once per JVM for that setter.
-   */
   private static void applyPageSizeCheckRowCount(ParquetWriter.Builder parquetWriterbuilder, Configuration hadoopConf, String key,
                                                  Option<Method> setter, AtomicBoolean skipWarned, int defaultValue) {
     if (hadoopConf.get(key) == null) {
@@ -220,14 +188,6 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
     }
   }
 
-  /**
-   * Applies the per-column keys of {@code hadoopConf} to the builder in one pass over it: the Parquet bloom filter keys and
-   * every {@link #COLUMN_STATISTICS_ENABLED}{@code #<column>} and {@link #COLUMN_DICTIONARY_ENABLED}{@code #<column>} key;
-   * {@code withConf} does not populate the builder's encoding properties.
-   *
-   * @throws HoodieNotSupportedException when a statistics key asks for {@code false} and this Parquet has no per-column
-   *     statistics switch
-   */
   private static void handleColumnConfigs(ParquetWriter.Builder parquetWriterbuilder, Configuration hadoopConf) {
     String statisticsPrefix = COLUMN_STATISTICS_ENABLED + "#";
     String dictionaryPrefix = COLUMN_DICTIONARY_ENABLED + "#";
@@ -242,7 +202,6 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
     }
   }
 
-  /** Applies one {@link #COLUMN_STATISTICS_ENABLED}{@code #<column>} key; see {@link #handleColumnConfigs}. */
   private static void applyColumnStatistics(ParquetWriter.Builder parquetWriterbuilder, Map.Entry<String, String> conf, String column) {
     boolean enabled = Boolean.parseBoolean(conf.getValue());
     if (!COLUMN_STATISTICS_SWITCH.isPresent()) {
@@ -262,8 +221,7 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
 
   public boolean canWrite() {
     long writtenCount = getWrittenRecordCount();
-    // An empty handle always admits one whole row, even when the caller's file target is smaller.
-    // The opt-in path checks file bytes on each call; ordinary writers keep their cadence.
+    // An empty handle always admits one row, even when the file target is smaller.
     if (writtenCount > 0 && (sizeCheckEveryRecord || writtenCount >= recordCountForNextSizeCheck)) {
       long dataSize = getDataSize();
       // In some very extreme cases, like all records are same value, then it's possible

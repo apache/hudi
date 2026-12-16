@@ -529,14 +529,8 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     Assertions.assertEquals(0, candidateInstants.size());
   }
 
-  /**
-   * An ingestion instant its writer moved to INFLIGHT before the write, marked as pending its workload profile (as a writer marks
-   * it when it starts its instant before it knows the files it writes), names no file group yet, like a .requested one. With
-   * {@code hoodie.clustering.fail.on.pending.ingestion.during.conflict.resolution} on and its heartbeat active, clustering treats it
-   * as a .requested instant: a conflict, and a TABLE_SERVICE_VS_INGESTION failure.
-   */
   @Test
-  public void testClusterConflictingWithMarkedInflightIngestionInstantWithActiveHeartbeat() throws Exception {
+  void testClusterConflictingWithMarkedInflightIngestionInstantWithActiveHeartbeat() throws Exception {
     HoodieWriteConfig writeConfig = blockingWriteConfig();
     createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
     Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
@@ -575,12 +569,8 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     }
   }
 
-  /**
-   * A marked INFLIGHT ingestion instant whose writer is gone (no heartbeat) is resolved as upstream resolves an inflight: a
-   * candidate, but no conflict with clustering, since it names no file group.
-   */
   @Test
-  public void testClusterWithBlockingEnabledAndExpiredHeartbeatMarkedInflight() throws Exception {
+  void testClusterWithBlockingEnabledAndExpiredHeartbeatMarkedInflight() throws Exception {
     HoodieWriteConfig writeConfig = blockingWriteConfig();
     createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
     Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
@@ -588,7 +578,6 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     createClusterRequested(currentWriterInstant, metaClient);
     createClusterInflight(currentWriterInstant, metaClient);
 
-    // a marked inflight left by a writer with no heartbeat (dead)
     createInflightCommitPendingWorkloadProfile(WriteClientTestUtils.createNewInstantTime());
 
     HoodieInstant currentInstant =
@@ -645,13 +634,8 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     }
   }
 
-  /**
-   * An INFLIGHT ingestion instant with an empty inflight file that its writer did not mark (bulk insert, the row writer and Flink
-   * keep it empty for the whole write) is resolved as upstream resolves it, active heartbeat or not: a candidate, and no conflict
-   * with clustering, since it names no file group.
-   */
   @Test
-  public void testClusterWithBlockingEnabledDoesNotBlockOnUnmarkedEmptyInflight() throws Exception {
+  void testClusterWithBlockingEnabledDoesNotBlockOnUnmarkedEmptyInflight() throws Exception {
     HoodieWriteConfig writeConfig = blockingWriteConfig();
     createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
     Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
@@ -682,12 +666,8 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     }
   }
 
-  /**
-   * Control: an INFLIGHT ingestion instant whose inflight file holds its workload profile is resolved as before, by the file
-   * groups it names: clustering of other file groups does not conflict with it, heartbeat or not.
-   */
   @Test
-  public void testClusterWithBlockingEnabledResolvesInflightWithWorkloadProfileByFileGroups() throws Exception {
+  void testClusterWithBlockingEnabledResolvesInflightWithWorkloadProfileByFileGroups() throws Exception {
     HoodieWriteConfig writeConfig = blockingWriteConfig();
     createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
     Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
@@ -718,7 +698,6 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     return clusteringMetadata;
   }
 
-  /** An INFLIGHT commit whose inflight file carries the writer's pending-workload-profile marker, as such a writer writes it. */
   private void createInflightCommitPendingWorkloadProfile(String instantTime) throws Exception {
     HoodieTestTable.of(metaClient).addRequestedCommit(instantTime);
     metaClient.getActiveTimeline().transitionRequestedToInflight(
@@ -735,7 +714,6 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
         .build();
   }
 
-  /** An INFLIGHT commit whose inflight file holds a workload profile naming {@code fileId}, as a write writes it. */
   private void createInflightCommitWithWorkloadProfile(String instantTime, String fileId) throws Exception {
     HoodieTestTable.of(metaClient).addRequestedCommit(instantTime);
     metaClient.getActiveTimeline().transitionRequestedToInflight(

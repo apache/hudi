@@ -62,30 +62,20 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Public writer/file API checks; no private writer state or production test hooks. Large blob rows exercise the bounds the internal
- * settings give a writer of large values; small deterministic rows check rollover, the every-record size check and physical page
- * splits by readback.
- */
-public class TestHoodieBaseParquetWriterPageBounds {
+class TestHoodieBaseParquetWriterPageBounds {
   private static final int PAGE_TARGET = 1048576;
   private static final int GROUP_TARGET = 8388608;
   private static final int INLINE_THRESHOLD = 4194304;
   private static final int ENCODING_ALLOWANCE = 65536;
   private static final int FILE_TARGET = 8388608;
-  /** Rows written by the default-cadence check: fewer than Parquet's first file-size check at 100 records. */
+  // Below the first file-size check at 100 records.
   private static final int CADENCE_ROWS = 8;
-  /** The page target of the small-row checks: a few 256-byte rows fill a page. */
   private static final int TINY_PAGE_TARGET = 512;
 
   @TempDir
   Path tempDir;
 
-  /**
-   * A key asking for no statistics on one column is honoured where Parquet has the per-column switch (1.15+, the Spark 4
-   * builds) and refused where it has none (the Spark 3.x builds), so no caller believes they are off when they are not;
-   * a key asking for them is accepted either way. Runs on both, never skips.
-   */
+  /** A statistics=false key is honoured on Parquet 1.15 or later and refused before it, so this runs on every Spark profile. */
   @Test
   void statisticsOffNeedsTheSwitch() throws Exception {
     Schema avro = blobSchema();
@@ -113,17 +103,14 @@ public class TestHoodieBaseParquetWriterPageBounds {
     assertTrue(blobDataHasMinMax(acceptedOutput, on), "a key asking for statistics keeps blob.data's statistics");
   }
 
-  /** A per-column dictionary key writes that column PLAIN while the file keeps its dictionary for the others. */
   @Test
   void perColumnDictionaryKeyWritesOnlyThatColumnPlain() throws Exception {
-    // control: with the file's dictionary on and no key, repeated blob values are dictionary encoded
     assertTrue(blobDataUsesDictionary("dictionary-control", new Configuration()));
     Configuration conf = new Configuration();
     conf.setBoolean("hoodie.parquet.internal.column.dictionary.enabled#blob.data", false);
     assertFalse(blobDataUsesDictionary("dictionary-off", conf));
   }
 
-  /** Writes 16 rows whose blob values repeat, with the file's dictionary on; whether blob.data was dictionary encoded. */
   private boolean blobDataUsesDictionary(String name, Configuration conf) throws Exception {
     Schema avro = blobSchema();
     Path output = tempDir.resolve(name + ".parquet");
@@ -153,11 +140,6 @@ public class TestHoodieBaseParquetWriterPageBounds {
     return blobDictionary;
   }
 
-  /**
-   * Parquet's generic per-column and page-check keys in the Hadoop configuration leave an ordinary Hudi writer as upstream
-   * builds it: the column keeps the file's dictionary, the pages keep Parquet's default check cadence, and a generic key asking
-   * for no statistics is not refused.
-   */
   @Test
   void genericParquetKeysLeaveAnOrdinaryWriterUnchanged() throws Exception {
     Configuration dictionary = new Configuration();
@@ -180,7 +162,6 @@ public class TestHoodieBaseParquetWriterPageBounds {
     assertTrue(blobDataHasMinMax(statisticsOutput, statistics), "the generic statistics key leaves blob.data's statistics on");
   }
 
-  /** Whether every row group of {@code output} keeps min/max statistics for blob.data. */
   private static boolean blobDataHasMinMax(Path output, Configuration conf) throws Exception {
     boolean found = false;
     try (ParquetFileReader reader = ParquetFileReader.open(HadoopInputFile.fromPath(new org.apache.hadoop.fs.Path(output.toUri()), conf))) {
@@ -245,7 +226,6 @@ public class TestHoodieBaseParquetWriterPageBounds {
     assertRows(output, conf, CADENCE_ROWS, 1, true);
   }
 
-  /** Writes {@code expectedRows} rows of {@code bytes} and checks the writer rolls over exactly then; reads the rows back. */
   private void assertRollover(String name, Configuration conf, long fileTarget, int bytes, int expectedRows) throws Exception {
     Schema avro = blobSchema();
     Path output = tempDir.resolve(name + ".parquet");
@@ -262,7 +242,6 @@ public class TestHoodieBaseParquetWriterPageBounds {
     assertRows(output, conf, expectedRows, bytes, true);
   }
 
-  /** Writes 16 rows of 256 bytes at a 512-byte page target and counts the blob column's physical pages. */
   private void assertPhysicalPages(String name, Configuration conf, boolean configured) throws Exception {
     Schema avro = blobSchema();
     Path output = tempDir.resolve(name + ".parquet");
@@ -306,7 +285,6 @@ public class TestHoodieBaseParquetWriterPageBounds {
     assertRows(output, conf, 16, 256, false);
   }
 
-  /** Reads {@code rows} rows back and checks each whole blob row of {@code bytes} (zeros when compressible, else seeded). */
   private static void assertRows(Path output, Configuration conf, int rows, int bytes, boolean compressible) throws Exception {
     try (ParquetReader<GenericRecord> reader = AvroParquetReader.<GenericRecord>builder(new org.apache.hadoop.fs.Path(output.toUri())).withConf(conf).build()) {
       for (int index = 0; index < rows; index++) {
@@ -443,7 +421,7 @@ public class TestHoodieBaseParquetWriterPageBounds {
     assertEquals(rows, totalValues);
     if (!checks) {
       assertEquals(1, files);
-      // Default minimum100 keeps all16rows together; unconditional checks would split this page.
+      // Parquet's default minimum of 100 rows between checks keeps all 16 rows in one page.
       assertEquals(1, pages);
       assertTrue(maxPage > PAGE_TARGET);
     }

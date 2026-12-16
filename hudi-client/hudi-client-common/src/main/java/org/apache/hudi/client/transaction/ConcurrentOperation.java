@@ -59,12 +59,7 @@ import static org.apache.hudi.common.util.CommitUtils.getPartitionAndFileIdWitho
 @ToString(onlyExplicitlyIncluded = true)
 public class ConcurrentOperation {
 
-  /**
-   * Extra-metadata key a writer sets on the inflight commit metadata it writes when it moves its instant to INFLIGHT before the
-   * write has a workload profile (for example, a writer that starts its instant before it knows the files it writes). The write
-   * replaces that metadata with its profile, which does not carry the key; a write that writes no profile (bulk insert) must not
-   * be marked.
-   */
+  /** Extra-metadata key marking an inflight whose write has not yet replaced it with its workload profile. */
   public static final String WORKLOAD_PROFILE_PENDING_KEY = "hoodie.write.workload.profile.pending";
 
   @Getter
@@ -83,7 +78,6 @@ public class ConcurrentOperation {
   private Set<Pair<String, String>> mutatedPartitionAndFileIds = Collections.emptySet();
   @Getter
   private String rolledbackCommit;
-  /** Whether the instant's inflight metadata carries {@link #WORKLOAD_PROFILE_PENDING_KEY}. */
   @Getter
   private boolean workloadProfilePending;
 
@@ -117,11 +111,7 @@ public class ConcurrentOperation {
     }
   }
 
-  /**
-   * The inflight commit metadata a writer writes when it moves a commit or delta commit instant to INFLIGHT before its write has a
-   * workload profile: no write stats, the write's {@code operation}, and {@link #WORKLOAD_PROFILE_PENDING_KEY} set. The operation
-   * must be known: the timeline reads inflight metadata of operation UNKNOWN as an empty file, which drops the key.
-   */
+  /** Marked inflight metadata; {@code operation} must not be UNKNOWN, since the timeline reads such an inflight as empty. */
   public static HoodieCommitMetadata pendingWorkloadProfileMetadata(WriteOperationType operation) {
     HoodieCommitMetadata metadata = new HoodieCommitMetadata();
     metadata.setOperationType(operation);

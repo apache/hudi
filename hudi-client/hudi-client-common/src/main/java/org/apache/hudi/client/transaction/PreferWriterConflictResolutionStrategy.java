@@ -54,7 +54,6 @@ public class PreferWriterConflictResolutionStrategy
     extends SimpleConcurrentFileWritesConflictResolutionStrategy {
 
   private boolean isClusteringBlockForPendingIngestion;
-  /** Whether the writer of an instant still holds an active heartbeat; set with the candidates of a blocking clustering. */
   private Predicate<String> isWriterHeartbeatActive = instantTime -> true;
 
   /**
@@ -118,10 +117,8 @@ public class PreferWriterConflictResolutionStrategy
    *
    * <p>If the current write is clustering and
    * {@code hoodie.clustering.fail.on.pending.ingestion.during.conflict.resolution} is enabled,
-   * also includes ingestion {@code .requested} instants (filtering out those with expired heartbeats) so they can be evaluated
-   * by {@link #hasConflict} and {@link #resolveConflict}. Ingestion {@code .inflight} instants are candidates as without the
-   * setting; one whose writer marked it as pending its workload profile
-   * ({@link ConcurrentOperation#WORKLOAD_PROFILE_PENDING_KEY}) is treated like a .requested one while its heartbeat is active.</p>
+   * also includes ingestion {@code .requested} instants (filtering out those with expired heartbeats)
+   * so they can be evaluated by {@link #hasConflict} and {@link #resolveConflict}.</p>
    */
   private Stream<HoodieInstant> getCandidateInstantsForTableServicesCommits(
       HoodieActiveTimeline activeTimeline, HoodieInstant currentInstant,
@@ -203,10 +200,8 @@ public class PreferWriterConflictResolutionStrategy
   }
 
   /**
-   * Whether {@code operation} is an ingestion instant that does not name the file groups it writes yet: a .requested one, or an
-   * INFLIGHT commit or delta commit its writer marked as pending its workload profile ({@link ConcurrentOperation#isWorkloadProfilePending()}) while
-   * that writer's heartbeat is active. Clustering cannot tell which file groups such an instant writes. Any other inflight,
-   * including an empty one a writer keeps for its whole write, is resolved by the file groups it names, as upstream.
+   * Whether {@code operation} is ingestion that names no file group yet: a .requested instant, or an INFLIGHT commit or delta
+   * commit marked pending its workload profile whose writer's heartbeat is active.
    */
   private boolean isPendingIngestionWithoutWorkloadProfile(ConcurrentOperation operation) {
     String state = operation.getInstantActionState();
