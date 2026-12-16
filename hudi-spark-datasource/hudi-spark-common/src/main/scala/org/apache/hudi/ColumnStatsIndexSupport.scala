@@ -415,12 +415,7 @@ class ColumnStatsIndexSupport(spark: SparkSession,
         metadata.readIndexEntriesByKeyPrefixes(HoodieListData.eager(statsKeyPrefixes(targetColumns, prunedPartitions).asJava),
           statsPartition, shouldReadInMemory, RowReaderFactory)
       case _ =>
-        //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
-        loadColumnStatsIndexRecords(targetColumns, prunedPartitions, shouldReadInMemory).mapPartitions(JFunction.toJavaSerializableFunction(it => {
-          val converter = HoodieSchemaConversionUtils.createGenericRecordToInternalRowConverter(HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$), columnStatsRecordStructType)
-          // The converter reuses the row it returns
-          it.asScala.map(r => converter(r).map(_.copy()).orNull).asJava
-        }), false)
+        toColumnStatsRows(loadColumnStatsIndexRecords(targetColumns, prunedPartitions, shouldReadInMemory))
     }
   }
 
@@ -565,6 +560,15 @@ object ColumnStatsIndexSupport {
   )
 
   private[hudi] val columnStatsRecordStructType: StructType = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$))
+
+  /** The rows of the Column Stats Index records, of the layout of [[HoodieMetadataColumnStats]]. */
+  private[hudi] def toColumnStatsRows(records: HoodieData[HoodieMetadataColumnStats]): HoodieData[InternalRow] =
+    //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
+    records.mapPartitions(JFunction.toJavaSerializableFunction(it => {
+      val converter = HoodieSchemaConversionUtils.createGenericRecordToInternalRowConverter(HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$), columnStatsRecordStructType)
+      // The converter reuses the row it returns
+      it.asScala.map(r => converter(r).map(_.copy()).orNull).asJava
+    }), false)
 
   /**
    * @VisibleForTesting

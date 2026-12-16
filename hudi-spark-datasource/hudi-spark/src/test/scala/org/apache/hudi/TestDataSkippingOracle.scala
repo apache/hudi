@@ -37,6 +37,7 @@ import org.apache.hudi.testutils.HoodieSparkClientTestBase
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, Cast, Expression, FromUTCTimestamp, LessThan, Literal, RuntimeReplaceable, TimeZoneAwareExpression, ToUTCTimestamp}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.functions.{col, expr}
@@ -698,6 +699,11 @@ object TestDataSkippingOracle {
     override def loadColumnStatsIndexRecords(targetColumns: Seq[String], prunedPartitions: Option[Set[String]],
                                              shouldReadInMemory: Boolean): HoodieData[HoodieMetadataColumnStats] =
       HoodieListData.eager(records().filter(r => targetColumns.contains(r.getColumnName)).asJava)
+
+    // The mocked meta client has no metadata table to read the stats from stored bytes of
+    override def loadColumnStatsIndexRows(targetColumns: Seq[String], prunedPartitions: Option[Set[String]],
+                                          shouldReadInMemory: Boolean): HoodieData[InternalRow] =
+      ColumnStatsIndexSupport.toColumnStatsRows(loadColumnStatsIndexRecords(targetColumns, prunedPartitions, shouldReadInMemory))
 
     override def loadTransposed[T](targetColumns: Seq[String], shouldReadInMemory: Boolean, prunedPartitions: Option[Set[String]],
                                    prunedFileNamesOpt: Option[Set[String]])(block: DataFrame => T): T = {
