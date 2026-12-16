@@ -138,10 +138,10 @@ class TestStreamSyncRollbackFailure {
   }
 
   @Test
-  void rolledBackReturnsTheOriginalFailureWithTheRollbackFailureSuppressed() {
+  void rollbackReturnsTheOriginalFailureWithTheRollbackFailureSuppressed() {
     HoodieStreamerWriteException failure = new HoodieStreamerWriteException("original");
     HoodieRollbackException rollbackFailure = new HoodieRollbackException("rollback failed");
-    assertSame(failure, StreamSync.rolledBack(() -> {
+    assertSame(failure, StreamSync.rollback(() -> {
       throw rollbackFailure;
     }, failure));
     assertEquals(1, failure.getSuppressed().length);
@@ -149,10 +149,10 @@ class TestStreamSyncRollbackFailure {
   }
 
   @Test
-  void rolledBackRunsTheRollbackAndAddsNothingWhenItSucceeds() {
+  void rollbackRunsOnceAndAddsNothingWhenItSucceeds() {
     HoodieStreamerWriteException failure = new HoodieStreamerWriteException("original");
     int[] rollbacks = new int[1];
-    assertSame(failure, StreamSync.rolledBack(() -> rollbacks[0]++, failure));
+    assertSame(failure, StreamSync.rollback(() -> rollbacks[0]++, failure));
     assertEquals(1, rollbacks[0]);
     assertEquals(0, failure.getSuppressed().length);
   }

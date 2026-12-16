@@ -822,12 +822,12 @@ public class StreamSync implements Serializable, Closeable {
   }
 
   /** Rolls back {@code instantTime} and returns {@code failure}, with any rollback failure added as suppressed. */
-  private <E extends RuntimeException> E rolledBack(String instantTime, E failure) {
-    return rolledBack(() -> writeClient.rollback(instantTime), failure);
+  private <E extends RuntimeException> E rollback(String instantTime, E failure) {
+    return rollback(() -> writeClient.rollback(instantTime), failure);
   }
 
   @VisibleForTesting
-  static <E extends RuntimeException> E rolledBack(Runnable rollback, E failure) {
+  static <E extends RuntimeException> E rollback(Runnable rollback, E failure) {
     try {
       rollback.run();
     } catch (RuntimeException rollbackFailure) {
@@ -968,7 +968,7 @@ public class StreamSync implements Serializable, Closeable {
               case ROLLBACK_COMMIT:
                 // Roll back the inflight data-table instant so it doesn't leak under LAZY
                 // failed-writes cleanup policy (preserves HSWSV behavior).
-                throw rolledBack(instantTime, new HoodieStreamerWriteException("Error table commit failed for instant " + instantTime));
+                throw rollback(instantTime, new HoodieStreamerWriteException("Error table commit failed for instant " + instantTime));
               case LOG_ERROR:
                 log.error("Error table write failed for instant {}", instantTime);
                 break;
@@ -991,7 +991,7 @@ public class StreamSync implements Serializable, Closeable {
                 checkpointCommitMetadata, metaClient);
           } catch (HoodieValidationException e) {
             log.error("Pre-commit validators failed for instant {}", instantTime, e);
-            throw rolledBack(instantTime, new HoodieStreamerWriteException("Pre-commit validators failed for instant " + instantTime, e));
+            throw rollback(instantTime, new HoodieStreamerWriteException("Pre-commit validators failed for instant " + instantTime, e));
           }
         }
 
@@ -1013,7 +1013,7 @@ public class StreamSync implements Serializable, Closeable {
             WriteErrorReporter.logTopErrors(writeStatuses);
             // Roll back the inflight data-table instant so it doesn't leak under LAZY
             // failed-writes cleanup policy (preserves HSWSV behavior).
-            throw rolledBack(instantTime, new HoodieStreamerWriteException("Commit " + instantTime + " has write errors and commitOnErrors=false"));
+            throw rollback(instantTime, new HoodieStreamerWriteException("Commit " + instantTime + " has write errors and commitOnErrors=false"));
           }
         }
 
