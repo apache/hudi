@@ -71,6 +71,7 @@ import org.apache.hudi.common.table.view.TableFileSystemView.SliceView;
 import org.apache.hudi.common.util.Functions;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
+import org.apache.hudi.common.util.TablePathUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
@@ -781,12 +782,8 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    */
   protected Set<String> getInvalidDataPaths(WriteMarkers markers) throws IOException {
     return markers.createdAndMergedDataPaths(context, config.getFinalizeWriteParallelism()).stream()
-        .filter(path -> !isUnderMetaFolder(path))
+        .filter(path -> !TablePathUtils.isRelativePathUnderMetaFolder(path))
         .collect(Collectors.toSet());
-  }
-
-  static boolean isUnderMetaFolder(String relativePath) {
-    return relativePath.startsWith(HoodieTableMetaClient.METAFOLDER_NAME + "/");
   }
 
   /**
