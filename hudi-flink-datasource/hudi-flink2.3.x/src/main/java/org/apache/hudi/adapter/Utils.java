@@ -51,6 +51,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -81,6 +83,12 @@ public class Utils {
    * <p>The sorter constructor takes a {@code RecordComparator} in Flink 2.3.0 and a
    * {@code Supplier<RecordComparator>} since Flink 2.3.1 (FLINK-40959). The constructor is looked up
    * by reflection, so that the same jar works with both.
+   *
+   * <p>{@code comparatorFactory} has to return a new comparator on every call. A generated comparator
+   * can keep the state of a call in instance fields, so the sort thread and the merge thread of the
+   * sorter must not share one. Flink 2.3.1 asks the factory for a comparator for each of them. Flink
+   * 2.3.0 uses the one comparator it is given on both threads, so it gets one that forwards to an
+   * instance per thread.
    */
   public static BinaryExternalSorter getBinaryExternalSorter(
       final Object owner,
@@ -90,10 +98,10 @@ public class Utils {
       AbstractRowDataSerializer<RowData> inputSerializer,
       BinaryRowDataSerializer serializer,
       NormalizedKeyComputer normalizedKeyComputer,
-      RecordComparator comparator,
+      Supplier<RecordComparator> comparatorFactory,
       Configuration conf) {
     return newSorter(BinaryExternalSorter.class, owner, memoryManager, reservedMemorySize,
-        ioManager, inputSerializer, serializer, normalizedKeyComputer, comparator,
+        ioManager, inputSerializer, serializer, normalizedKeyComputer, comparatorFactory,
         conf.get(ExecutionConfigOptions.TABLE_EXEC_SORT_MAX_NUM_FILE_HANDLES),
         conf.get(ExecutionConfigOptions.TABLE_EXEC_SPILL_COMPRESSION_ENABLED),
         (int) conf.get(
@@ -103,9 +111,9 @@ public class Utils {
 
   /**
    * Instantiates {@code sorterClass} through the constructor form it has. The form with a
-   * {@code Supplier<RecordComparator>} gets a supplier that returns the given comparator, the form
-   * with a {@code RecordComparator} gets the comparator itself. An exception of the constructor is
-   * rethrown as it is.
+   * {@code Supplier<RecordComparator>} gets {@code comparatorFactory} itself, the form with a
+   * {@code RecordComparator} gets a comparator that forwards to an instance per thread. An exception
+   * of the constructor is rethrown as it is.
    */
   @VisibleForTesting
   static <T> T newSorter(
@@ -117,7 +125,7 @@ public class Utils {
       AbstractRowDataSerializer<RowData> inputSerializer,
       BinaryRowDataSerializer serializer,
       NormalizedKeyComputer normalizedKeyComputer,
-      RecordComparator comparator,
+      Supplier<RecordComparator> comparatorFactory,
       int maxNumFileHandles,
       boolean compressionEnabled,
       int compressionBlockSize,
@@ -125,19 +133,19 @@ public class Utils {
     Class<?>[] parameterTypes = {Object.class, MemoryManager.class, long.class, IOManager.class,
         AbstractRowDataSerializer.class, BinaryRowDataSerializer.class, NormalizedKeyComputer.class,
         Supplier.class, int.class, boolean.class, int.class, boolean.class};
-    Object comparatorArgument = (Supplier<RecordComparator>) () -> comparator;
+    Object comparatorArgument = comparatorFactory;
     Constructor<T> constructor;
     try {
       constructor = sorterClass.getConstructor(parameterTypes);
     } catch (NoSuchMethodException noSupplierForm) {
       parameterTypes[SORTER_COMPARATOR_INDEX] = RecordComparator.class;
-      comparatorArgument = comparator;
       try {
         constructor = sorterClass.getConstructor(parameterTypes);
       } catch (NoSuchMethodException e) {
         throw new HoodieNotSupportedException(sorterClass.getName() + " has no constructor that takes a"
             + " RecordComparator or a Supplier<RecordComparator>, this Flink version is not supported.");
       }
+      comparatorArgument = new PerThreadComparator(comparatorFactory);
     }
     try {
       return constructor.newInstance(owner, memoryManager, reservedMemorySize, ioManager, inputSerializer,
@@ -154,6 +162,30 @@ public class Utils {
       throw new HoodieException("Failed to create " + sorterClass.getName(), cause);
     } catch (ReflectiveOperationException e) {
       throw new HoodieException("Failed to create " + sorterClass.getName(), e);
+    }
+  }
+
+  /**
+   * Forwards every call to a comparator that belongs to the calling thread. The factory creates it
+   * on the first call of that thread. The comparators are kept here and not in a {@code ThreadLocal},
+   * so that nothing stays behind on a thread that lives longer than the sorter.
+   */
+  private static final class PerThreadComparator implements RecordComparator {
+    private final Supplier<RecordComparator> comparatorFactory;
+    private final Map<Thread, RecordComparator> comparators = new ConcurrentHashMap<>();
+
+    private PerThreadComparator(Supplier<RecordComparator> comparatorFactory) {
+      this.comparatorFactory = comparatorFactory;
+    }
+
+    @Override
+    public int compare(RowData row1, RowData row2) {
+      Thread thread = Thread.currentThread();
+      RecordComparator comparator = comparators.get(thread);
+      if (comparator == null) {
+        comparator = comparators.computeIfAbsent(thread, key -> comparatorFactory.get());
+      }
+      return comparator.compare(row1, row2);
     }
   }
 

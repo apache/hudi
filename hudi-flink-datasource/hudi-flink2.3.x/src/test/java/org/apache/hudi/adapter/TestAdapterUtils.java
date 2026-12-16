@@ -26,6 +26,7 @@ import org.apache.flink.runtime.io.disk.iomanager.IOManager;
 import org.apache.flink.runtime.io.disk.iomanager.IOManagerAsync;
 import org.apache.flink.runtime.memory.MemoryManager;
 import org.apache.flink.runtime.memory.MemoryManagerBuilder;
+import org.apache.flink.table.api.config.ExecutionConfigOptions;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
@@ -36,15 +37,21 @@ import org.apache.flink.table.runtime.typeutils.AbstractRowDataSerializer;
 import org.apache.flink.table.runtime.typeutils.BinaryRowDataSerializer;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.util.MutableObjectIterator;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Random;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -54,12 +61,27 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 public class TestAdapterUtils {
 
-  private static final RecordComparator COMPARATOR = (row1, row2) -> Integer.compare(row1.getInt(0), row2.getInt(0));
+  /**
+   * The comparators the factory handed out, in the order of the calls.
+   */
+  private final List<FirstFieldComparator> createdComparators = Collections.synchronizedList(new ArrayList<>());
 
   @Test
-  void testNewSorterWithComparatorConstructor() {
+  void testNewSorterWithComparatorConstructor() throws Exception {
     ComparatorSorter sorter = newSorter(ComparatorSorter.class);
-    assertSame(COMPARATOR, sorter.comparator);
+    // Flink 2.3.0 uses its one comparator on the sort thread and on the merge thread, so behind it
+    // every thread has to get a comparator of its own
+    RowData row1 = GenericRowData.of(1);
+    RowData row2 = GenericRowData.of(2);
+    assertTrue(sorter.comparator.compare(row1, row2) < 0);
+    assertTrue(sorter.comparator.compare(row2, row1) > 0);
+    Thread otherThread = new Thread(() -> sorter.comparator.compare(row1, row2));
+    otherThread.start();
+    otherThread.join();
+    assertEquals(2, createdComparators.size());
+    assertNotSame(createdComparators.get(0), createdComparators.get(1));
+    assertEquals(2, createdComparators.get(0).calls);
+    assertEquals(1, createdComparators.get(1).calls);
     assertEquals(128, sorter.maxNumFileHandles);
     assertTrue(sorter.compressionEnabled);
     assertEquals(64, sorter.compressionBlockSize);
@@ -69,9 +91,12 @@ public class TestAdapterUtils {
   @Test
   void testNewSorterWithSupplierConstructor() {
     SupplierSorter sorter = newSorter(SupplierSorter.class);
-    // the constructor asks the supplier twice, as Flink does for the sort and the merge comparator
-    assertSame(COMPARATOR, sorter.sortComparator);
-    assertSame(COMPARATOR, sorter.mergeComparator);
+    // the constructor asks the factory twice, as Flink 2.3.1 does for the sort and the merge
+    // comparator, and the two must not be the same instance
+    assertEquals(2, createdComparators.size());
+    assertSame(createdComparators.get(0), sorter.sortComparator);
+    assertSame(createdComparators.get(1), sorter.mergeComparator);
+    assertNotSame(sorter.sortComparator, sorter.mergeComparator);
     assertEquals(128, sorter.maxNumFileHandles);
     assertTrue(sorter.compressionEnabled);
     assertEquals(64, sorter.compressionBlockSize);
@@ -81,6 +106,7 @@ public class TestAdapterUtils {
   @Test
   void testNewSorterWithoutSupportedConstructor() {
     assertThrows(HoodieNotSupportedException.class, () -> newSorter(UnsupportedSorter.class));
+    assertTrue(createdComparators.isEmpty());
   }
 
   @Test
@@ -91,47 +117,67 @@ public class TestAdapterUtils {
 
   /**
    * Runs against the {@code BinaryExternalSorter} of the Flink version on the class path, whichever
-   * constructor form it has. With 1 MB of sort memory the rows spill, so the merge path is covered too.
+   * constructor form it has. The rows spill, and with four file handles the merge thread merges spill
+   * files while the sort thread still sorts. The comparator keeps the state of a call in instance
+   * fields, so the rows come back out of order when the two threads share one.
    */
   @Test
   void testBinaryExternalSorterSortsRows() throws Exception {
+    int numColumns = 11;
+    LogicalType[] types = new LogicalType[numColumns];
+    Arrays.fill(types, new IntType());
+    Configuration conf = new Configuration();
+    conf.set(ExecutionConfigOptions.TABLE_EXEC_SORT_MAX_NUM_FILE_HANDLES, 4);
     MemoryManager memoryManager = MemoryManagerBuilder.newBuilder().setMemorySize(64L * 1024 * 1024).build();
     IOManager ioManager = new IOManagerAsync();
-    BinaryRowDataSerializer serializer = new BinaryRowDataSerializer(1);
-    AtomicLong comparisons = new AtomicLong();
-    RecordComparator comparator = (row1, row2) -> {
-      comparisons.incrementAndGet();
-      return Integer.compare(row1.getInt(0), row2.getInt(0));
+    BinaryRowDataSerializer serializer = new BinaryRowDataSerializer(numColumns);
+    AtomicInteger numComparators = new AtomicInteger();
+    Supplier<RecordComparator> comparatorFactory = () -> {
+      numComparators.incrementAndGet();
+      return new StatefulComparator(numColumns);
     };
     BinaryExternalSorter sorter = Utils.getBinaryExternalSorter(
-        this, memoryManager, 1024L * 1024, ioManager, new RowDataSerializer(new IntType()),
-        serializer, new NoKeyComputer(), comparator, new Configuration());
+        this, memoryManager, 1024L * 1024, ioManager, new RowDataSerializer(types),
+        serializer, new NoKeyComputer(), comparatorFactory, conf);
     try {
       sorter.startThreads();
-      int numRows = 200_000;
+      int numRows = 300_000;
       Random random = new Random(1L);
-      long expectedSum = 0;
+      long expectedChecksum = 0;
+      int[] current = new int[numColumns];
       for (int i = 0; i < numRows; i++) {
-        int value = random.nextInt();
-        expectedSum += value;
-        sorter.write(GenericRowData.of(value));
+        Object[] values = new Object[numColumns];
+        for (int column = 0; column < numColumns; column++) {
+          current[column] = random.nextInt(3);
+          values[column] = current[column];
+        }
+        expectedChecksum += Arrays.hashCode(current);
+        sorter.write(GenericRowData.of(values));
       }
       MutableObjectIterator<BinaryRowData> iterator = sorter.getIterator();
       BinaryRowData row = serializer.createInstance();
       int count = 0;
-      long sum = 0;
-      int previous = Integer.MIN_VALUE;
+      int outOfOrder = 0;
+      long checksum = 0;
+      int[] previous = new int[numColumns];
       while ((row = iterator.next(row)) != null) {
-        int value = row.getInt(0);
-        assertTrue(value >= previous, "rows should come back in ascending order");
-        previous = value;
-        sum += value;
+        for (int column = 0; column < numColumns; column++) {
+          current[column] = row.getInt(column);
+        }
+        if (compare(previous, current) > 0) {
+          outOfOrder++;
+        }
+        checksum += Arrays.hashCode(current);
+        int[] swap = previous;
+        previous = current;
+        current = swap;
         count++;
       }
+      assertEquals(0, outOfOrder, "rows that come back before a smaller row");
       assertEquals(numRows, count);
-      assertEquals(expectedSum, sum);
-      assertTrue(sorter.getNumSpillFiles() > 0, "the rows should not fit into the sort memory");
-      assertTrue(comparisons.get() > 0, "the sorter should order the rows with the given comparator");
+      assertEquals(expectedChecksum, checksum);
+      assertTrue(sorter.getNumSpillFiles() > 4, "the merge thread should have spill files to merge");
+      assertTrue(numComparators.get() > 1, "the sort thread and the merge thread should not share a comparator");
     } finally {
       sorter.close();
       ioManager.close();
@@ -139,9 +185,62 @@ public class TestAdapterUtils {
     }
   }
 
-  private static <T> T newSorter(Class<T> sorterClass) {
+  private static int compare(int[] row1, int[] row2) {
+    for (int column = 0; column < row1.length; column++) {
+      if (row1[column] != row2[column]) {
+        return Integer.compare(row1[column], row2[column]);
+      }
+    }
+    return 0;
+  }
+
+  private <T> T newSorter(Class<T> sorterClass) {
+    Supplier<RecordComparator> comparatorFactory = () -> {
+      FirstFieldComparator comparator = new FirstFieldComparator();
+      createdComparators.add(comparator);
+      return comparator;
+    };
     return Utils.newSorter(sorterClass, new Object(), null, 1024L, null, null, null, null,
-        COMPARATOR, 128, true, 64, false);
+        comparatorFactory, 128, true, 64, false);
+  }
+
+  /**
+   * A class and not a lambda: every {@code new} gives an instance of its own. Counts its calls.
+   */
+  private static class FirstFieldComparator implements RecordComparator {
+    private int calls;
+
+    @Override
+    public int compare(RowData row1, RowData row2) {
+      calls++;
+      return Integer.compare(row1.getInt(0), row2.getInt(0));
+    }
+  }
+
+  /**
+   * Compares rows of INT columns and keeps the result of every column in an instance field between
+   * two steps, as a generated comparator does once Flink has split its code. Two threads that call
+   * the same instance at the same time get wrong results.
+   */
+  private static class StatefulComparator implements RecordComparator {
+    private final int[] columnResults;
+
+    private StatefulComparator(int numColumns) {
+      this.columnResults = new int[numColumns];
+    }
+
+    @Override
+    public int compare(RowData row1, RowData row2) {
+      for (int column = 0; column < columnResults.length; column++) {
+        columnResults[column] = Integer.compare(row1.getInt(column), row2.getInt(column));
+      }
+      for (int columnResult : columnResults) {
+        if (columnResult != 0) {
+          return columnResult;
+        }
+      }
+      return 0;
+    }
   }
 
   /**
