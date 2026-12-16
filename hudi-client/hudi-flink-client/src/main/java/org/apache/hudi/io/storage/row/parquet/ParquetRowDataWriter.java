@@ -25,11 +25,14 @@ import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.util.HoodieSchemaConverter;
 import org.apache.hudi.util.VectorConversionUtils;
 
+import org.apache.flink.core.memory.MemorySegment;
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.DecimalDataUtils;
 import org.apache.flink.table.data.MapData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.LocalZonedTimestampType;
@@ -264,13 +267,49 @@ public class ParquetRowDataWriter {
 
     @Override
     public void write(RowData row, int ordinal) {
-      recordConsumer.addBinary(Binary.fromReusedByteArray(row.getString(ordinal).toBytes()));
+      writeString(row.getString(ordinal));
     }
 
     @Override
     public void write(ArrayData array, int ordinal) {
-      recordConsumer.addBinary(Binary.fromReusedByteArray(array.getString(ordinal).toBytes()));
+      writeString(array.getString(ordinal));
     }
+
+    private void writeString(StringData value) {
+      recordConsumer.addBinary(toBinary(value));
+    }
+  }
+
+  private static Binary toBinary(StringData value) {
+    if (value instanceof BinaryStringData) {
+      BinaryStringData binaryString = (BinaryStringData) value;
+      MemorySegment[] segments = binaryString.getSegments();
+      int offset = binaryString.getOffset();
+      int sizeInBytes = binaryString.getSizeInBytes();
+      if (segments != null && offset >= 0 && sizeInBytes >= 0) {
+        int remainingOffset = offset;
+        for (int i = 0; i < segments.length; i++) {
+          MemorySegment segment = segments[i];
+          if (segment == null) {
+            break;
+          }
+          int segmentSize = segment.size();
+          if (remainingOffset < segmentSize
+              || (sizeInBytes == 0 && remainingOffset == segmentSize && i == segments.length - 1)) {
+            if (sizeInBytes <= segmentSize - remainingOffset && !segment.isOffHeap() && !segment.isFreed()) {
+              byte[] bytes = segment.getArray();
+              // Mark backing segment bytes as reused so Parquet copies any value retained for dictionaries or statistics.
+              return remainingOffset == 0 && sizeInBytes == bytes.length
+                  ? Binary.fromReusedByteArray(bytes)
+                  : Binary.fromReusedByteArray(bytes, remainingOffset, sizeInBytes);
+            }
+            break;
+          }
+          remainingOffset -= segmentSize;
+        }
+      }
+    }
+    return Binary.fromReusedByteArray(value.toBytes());
   }
 
   private class BinaryWriter implements FieldWriter {
