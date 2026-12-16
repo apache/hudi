@@ -76,8 +76,8 @@ import java.util.stream.Stream;
  * prepared with the audio contract). A mismatch refuses the job before anything is prepared, naming each key with the job's
  * and the table's value. The dependencies' jar versions are not part of the contract: a dependency upgrade that changes prep
  * output must bump its logic constant, which the golden prep tests prove. Performance, placement and implementation-class keys,
- * and the limits that only refuse a whole file before any of its rows ({@link #NON_OUTPUT_SETTINGS}), are excluded, and a key under the prep prefixes
- * that no prep setting declares is refused.
+ * and the file limits ({@link #NON_OUTPUT_SETTINGS}), are excluded, and a key under the prep prefixes that no prep setting
+ * declares is refused.
  *
  * <p>The JDK is not part of the contract. Text normalization, character classes and sentence boundaries follow the running JDK,
  * so the same versioned name or logic version can give slightly different output on a different JDK (a code point a newer
@@ -109,12 +109,7 @@ public final class PrepLogicVersions {
   /** Prefixes whose keys are prep settings: a user-set key under one of them must be a recognized one. */
   private static final String[] PREP_PREFIXES = {EmbeddingTableConfig.CHUNK_PREFIX, EmbeddingTableConfig.PDF_PREFIX,
       EmbeddingTableConfig.PREP_PREFIX};
-  /**
-   * Output-changing settings, pinned at their effective values; the overlap and audio.enabled are pinned besides. The video frame
-   * pixel limit and the audio duration limit are among them although they refuse a file: either can stop a file part-way (a
-   * later keyframe above the limit; audio found past the limit when the container declares no or a shorter duration), and a
-   * failed file keeps the rows it already emitted, so another value can leave other rows for the same file.
-   */
+  /** Output-changing settings, pinned at their effective values; the overlap and audio.enabled are pinned besides. */
   static final ConfigProperty<?>[] OUTPUT_SETTINGS = {
       EmbeddingTableConfig.CHUNK_MAX_TOKENS, EmbeddingTableConfig.CHUNK_MAX_WORDS,
       EmbeddingTableConfig.CHUNK_WINDOW_MAX_CHARS, EmbeddingTableConfig.CHUNK_SENTENCE_LOCALE,
@@ -123,20 +118,24 @@ public final class PrepLogicVersions {
       EmbeddingTableConfig.PDF_MAX_PAGE_GLYPHS, EmbeddingTableConfig.PDF_MAX_DECODED_STREAM_BYTES,
       EmbeddingTableConfig.PDF_MAX_PAGE_FONT_BYTES, EmbeddingTableConfig.PDF_MAX_GRAPHICS_DEPTH,
       EmbeddingTableConfig.PREP_VIDEO_KEYFRAME_INTERVAL_MS, EmbeddingTableConfig.PREP_VIDEO_DEDUP_METHOD,
-      EmbeddingTableConfig.PREP_VIDEO_DEDUP_MAX_DISTANCE, EmbeddingTableConfig.PREP_VIDEO_MAX_PIXELS,
+      EmbeddingTableConfig.PREP_VIDEO_DEDUP_MAX_DISTANCE,
       AudioConfigKeys.ENABLED, AudioConfigKeys.SAMPLE_RATE, AudioConfigKeys.VAD_THRESHOLD_DB, AudioConfigKeys.VAD_MIN_SILENCE_MS,
-      AudioConfigKeys.SEGMENT_MAX_MS, AudioConfigKeys.SEGMENT_MAX_BYTES, AudioConfigKeys.MAX_DURATION_MS
+      AudioConfigKeys.SEGMENT_MAX_MS, AudioConfigKeys.SEGMENT_MAX_BYTES
   };
   /**
    * Recognized prep settings that do not decide prep output and are not pinned: performance and placement keys,
    * implementation-class keys whose versioned name or id is pinned instead (the extension's preprocessor name, the tokenizer
-   * id), and the limits that only refuse a whole file before any of its rows (the input size caps, the image pixel limit and the
-   * image header limit), so such a limit can be added to or changed on an existing table. Raising a limit does not re-prepare a file it already refused: prep reads a file again only when its
-   * source row changes, so the refusal stays until the source object changes.
+   * id), and the file limits: the input size caps, the image pixel and header limits, the video frame pixel limit and the audio
+   * duration limit. The limits are operational, so one can be added to or changed on an existing table. A limit refuses a file
+   * with a quarantine entry; the video frame pixel limit and the audio duration limit can stop a file part-way (a later keyframe
+   * above the limit; audio found past the limit when the container declares no or a shorter duration), and the file keeps the
+   * rows it already emitted plus that quarantine entry. Raising a limit does not re-prepare a file it already refused: prep reads
+   * a file again only when its source row changes, so the refusal stays until the source object changes.
    */
   static final ConfigProperty<?>[] NON_OUTPUT_SETTINGS = {
       EmbeddingTableConfig.PDF_MAX_INPUT_BYTES, EmbeddingTableConfig.PREP_IMAGE_MAX_BYTES, EmbeddingTableConfig.PREP_VIDEO_MAX_BYTES,
       EmbeddingTableConfig.PREP_IMAGE_MAX_PIXELS, EmbeddingTableConfig.PREP_IMAGE_HEADER_MAX_BYTES,
+      EmbeddingTableConfig.PREP_VIDEO_MAX_PIXELS, AudioConfigKeys.MAX_DURATION_MS,
       EmbeddingTableConfig.TOKENIZER_CLASS, EmbeddingTableConfig.PREP_VIDEO_PREPROCESSOR_CLASS,
       EmbeddingTableConfig.PREP_VIDEO_HEAP_FIXED_BYTES, EmbeddingTableConfig.PREP_PREFETCH_MAX_BYTES,
       EmbeddingTableConfig.BALANCE_STRATEGY_CLASS, EmbeddingTableConfig.BALANCE_NUM_PARTITIONS,
@@ -398,8 +397,8 @@ public final class PrepLogicVersions {
 
   /**
    * The table property a job setting is stored as: {@value #PREFIX} and the setting's name below its family's prefix
-   * ({@code hoodie.unstructured.chunk.max.tokens}: {@code chunk.max.tokens}; {@code hoodie.unstructured.embedding.prep.video.max.pixels}:
-   * {@code video.max.pixels}; {@code hoodie.unstructured.embedding.audio.enabled}: {@code audio.enabled}).
+   * ({@code hoodie.unstructured.chunk.max.tokens}: {@code chunk.max.tokens}; {@code hoodie.unstructured.embedding.prep.video.keyframe.interval.ms}:
+   * {@code video.keyframe.interval.ms}; {@code hoodie.unstructured.embedding.audio.enabled}: {@code audio.enabled}).
    */
   static String settingProperty(String setting) {
     for (String prefix : new String[] {EmbeddingTableConfig.PREP_PREFIX, EmbeddingTableConfig.PREFIX,

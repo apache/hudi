@@ -142,8 +142,9 @@ public final class AudioConfigKeys {
 
   /**
    * Longest audio track accepted, ms; a longer one fails its video before any decode; default {@link #DEFAULT_MAX_DURATION_MS}.
-   * Pinned at its effective value: audio found past it while decoding (a container that declares no or a shorter duration) fails
-   * the video after the speech rows already kept, so a change needs a new table.
+   * Not pinned: it is operational, so it can be changed on an existing table; audio found past it while decoding (a container that
+   * declares no or a shorter duration) stops the video part-way, and the video keeps the rows already emitted plus its quarantine
+   * entry.
    */
   public static final ConfigProperty<Long> MAX_DURATION_MS = ConfigProperty
       .key(STYLE_PREFIX + "max.duration.ms")
@@ -151,8 +152,8 @@ public final class AudioConfigKeys {
       .markAdvanced()
       .sinceVersion(SINCE_VERSION)
       .withDocumentation("Longest audio track accepted, ms; a longer one fails its video before any decode; default 14400000. "
-          + "Pinned at its effective value: audio found past it while decoding fails the video after the speech rows already "
-          + "kept, so a change needs a new table.");
+          + "Not pinned: it is operational, so it can be changed on an existing table; audio found past it while decoding stops "
+          + "the video part-way, and the video keeps the rows already emitted plus its quarantine entry.");
   public static final long DEFAULT_MAX_DURATION_MS = 4L * 60 * 60 * 1000;
 
   private AudioConfigKeys() {

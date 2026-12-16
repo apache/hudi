@@ -418,17 +418,17 @@ class TestPrepLogicVersions {
   }
 
   /**
-   * The image pixel and header limits only refuse a whole file before its one row, so they are not pinned: a job that changes one
-   * keeps a table created with the defaults. The video frame pixel limit and the audio duration limit can stop a file part-way,
-   * after rows were kept, so they stay pinned and refuse, as an output setting does.
+   * None of the four file limits is pinned: the image pixel and header limits refuse a whole file before its one row, and the
+   * video frame pixel limit and the audio duration limit can stop a file part-way, where the file keeps the rows it already emitted
+   * plus one quarantine entry. They are operational, so a job that changes one keeps a table created with the defaults, while an
+   * output setting still refuses it.
    */
   @Test
-  void imageLimitsAreNotPinnedAndPartWayLimitsAre() {
+  void fileLimitsAreNotPinned() {
     TypedProperties audio = job(AudioConfigKeys.ENABLED.key(), "true", WhisperConfig.MODEL_DIR.key(), "/models");
     String[][] limits = {
         {EmbeddingTableConfig.PREP_IMAGE_MAX_PIXELS.key(), "1000", "image.max.pixels"},
-        {EmbeddingTableConfig.PREP_IMAGE_HEADER_MAX_BYTES.key(), "4096", "image.header.max.bytes"}};
-    String[][] pinnedLimits = {
+        {EmbeddingTableConfig.PREP_IMAGE_HEADER_MAX_BYTES.key(), "4096", "image.header.max.bytes"},
         {EmbeddingTableConfig.PREP_VIDEO_MAX_PIXELS.key(), "921600", "video.max.pixels"},
         {AudioConfigKeys.MAX_DURATION_MS.key(), "60000", "audio.max.duration.ms"}};
     for (TypedProperties base : new TypedProperties[] {new TypedProperties(), audio}) {
@@ -440,12 +440,6 @@ class TestPrepLogicVersions {
         changed.setProperty(limit[0], limit[1]);
         assertEquals(defaults, PrepLogicVersions.from(changed).tableProperties(), limit[0]);
         assertDoesNotThrow(() -> PrepLogicVersions.from(changed).checkTable(BASE, table(pins)), limit[0]);
-      }
-      for (String[] limit : pinnedLimits) {
-        assertTrue(defaults.containsKey(PIN + limit[2]), limit[2] + " is stored: " + defaults);
-        TypedProperties changed = TypedProperties.copy(base);
-        changed.setProperty(limit[0], limit[1]);
-        assertTrue(refusal(changed, pins).contains(PIN + limit[2] + "=" + limit[1]), limit[0]);
       }
       TypedProperties output = TypedProperties.copy(base);
       output.setProperty(EmbeddingTableConfig.PREP_VIDEO_KEYFRAME_INTERVAL_MS.key(), "500");

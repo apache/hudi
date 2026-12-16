@@ -563,8 +563,9 @@ public class EmbeddingTableConfig implements Serializable {
 
   /**
    * The most pixels per frame a video may declare; a larger one is its file's quarantine entry before any frame is decoded, which
-   * bounds the decoded frame and its raster per task. Default {@link #DEFAULT_PREP_VIDEO_MAX_PIXELS} (3840x2160). Pinned
-   * at its effective value: a later keyframe above it fails the file after the frames already kept, so a change needs a new table.
+   * bounds the decoded frame and its raster per task. Default {@link #DEFAULT_PREP_VIDEO_MAX_PIXELS} (3840x2160). Not pinned: it is
+   * operational, so it can be changed on an existing table; a later keyframe above it stops the file part-way, and the file keeps
+   * the frames already emitted plus its quarantine entry.
    */
   public static final ConfigProperty<Long> PREP_VIDEO_MAX_PIXELS = ConfigProperty
       .key(PREP_PREFIX + "video.max.pixels")
@@ -573,8 +574,8 @@ public class EmbeddingTableConfig implements Serializable {
       .sinceVersion(SINCE_1_3_0)
       .withDocumentation("The most pixels per frame a video may declare; a larger one is its file's quarantine entry before any frame "
           + "is decoded, which bounds the decoded frame and its raster per task. Default 8294400 (3840x2160). "
-          + "Pinned at its effective value: a later keyframe above it fails the file after the frames already kept, so a change "
-          + "needs a new table.");
+          + "Not pinned: it is operational, so it can be changed on an existing table; a later keyframe above it stops the file "
+          + "part-way, and the file keeps the frames already emitted plus its quarantine entry.");
 
   public static final long DEFAULT_PREP_VIDEO_MAX_PIXELS = 3840L * 2160;
 

@@ -20,7 +20,6 @@
 # Changing a line changes what existing tables accept: change it on purpose, in the same change as the code.
 hoodie.table.embedding.prep.audio.enabled=false
 hoodie.table.embedding.prep.audio.logic.version=prep-logic-v3;jtokkit=jtokkit-bpe-encoding-v1;normalizer=text-normalizer-v2;source-version-check=mtime-size-v1
-hoodie.table.embedding.prep.audio.max.duration.ms=14400000
 hoodie.table.embedding.prep.audio.sample.rate=16000
 hoodie.table.embedding.prep.audio.segment.max.bytes=1048576
 hoodie.table.embedding.prep.audio.segment.max.ms=30000
@@ -60,4 +59,3 @@ hoodie.table.embedding.prep.video.dedup.max.distance=4
 hoodie.table.embedding.prep.video.dedup.method=dhash
 hoodie.table.embedding.prep.video.keyframe.interval.ms=1000
 hoodie.table.embedding.prep.video.logic.version=prep-logic-v3;ffmpeg=video-keyframe-v3;jcodec=video-keyframe-h264mp4-v2;jcodec.decode=jcodec-decode-v1;source-version-check=mtime-size-v1
-hoodie.table.embedding.prep.video.max.pixels=8294400
