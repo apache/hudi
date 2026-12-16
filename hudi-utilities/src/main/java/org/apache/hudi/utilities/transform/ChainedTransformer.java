@@ -89,7 +89,7 @@ public class ChainedTransformer implements Transformer {
     }
   }
 
-  /** Splits and trims the stock class or id:class syntax for execution and schema planning alike. */
+  /** Parses {@code class} or {@code id:class} into the trimmed id, if any, and class name. */
   public static Pair<Option<String>, String> splitTransformer(String configured) {
     String[] parts = configured.trim().split(ID_TRANSFORMER_CLASS_NAME_DELIMITER, -1);
     if (parts.length > 2) {
@@ -161,12 +161,10 @@ public class ChainedTransformer implements Transformer {
       this.idOpt = Option.empty();
     }
 
-    /** Resolves one configured transformer with the same name parsing as its chain. */
     public static TransformerInfo from(String configured) {
       return load(splitTransformer(configured));
     }
 
-    /** Loads the transformer of an entry {@link #splitTransformer} has already parsed. */
     private static TransformerInfo load(Pair<Option<String>, String> name) {
       Transformer transformer = ReflectionUtils.loadClass(name.getRight());
       return name.getLeft().isPresent() ? new TransformerInfo(transformer, name.getLeft().get()) : new TransformerInfo(transformer);
@@ -183,7 +181,7 @@ public class ChainedTransformer implements Transformer {
       return getProperties(properties, transformerIds);
     }
 
-    /** The properties of this entry, excluding overrides of every other id in the chain. */
+    /** The properties with this entry's id-suffixed keys applied and every key suffixed by one of {@code transformerIds} removed. */
     public TypedProperties getProperties(TypedProperties properties, Set<String> transformerIds) {
       TypedProperties transformerProps = properties;
       if (idOpt.isPresent()) {

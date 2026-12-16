@@ -58,7 +58,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** The real streamer must consume error statuses before a commit releases their write cache. */
 @Tag("functional")
 class TestStreamSyncErrorStatusOrder extends SparkClientFunctionalTestHarness {
   @TempDir

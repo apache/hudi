@@ -62,8 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** Public row-writer construction must honor the configured Parquet injector. */
-public class TestHoodieInternalRowParquetConfigInjector {
+class TestHoodieInternalRowParquetConfigInjector {
   private static final StructType SCHEMA = new StructType().add("value", DataTypes.StringType, false);
   private static final int ROW_COUNT = 128;
   private static final String STORAGE_MARKER = "row.writer.injected.storage";
@@ -175,7 +174,6 @@ public class TestHoodieInternalRowParquetConfigInjector {
             + footer.get(HoodieBloomFilterWriteSupport.HOODIE_BLOOM_FILTER_TYPE_CODE));
   }
 
-  /** A config with meta fields populated, so the row writer writes a bloom filter. */
   private HoodieWriteConfig keyedConfig(String injector, String bloomType) {
     Properties properties = new Properties();
     if (injector != null) {
@@ -203,7 +201,6 @@ public class TestHoodieInternalRowParquetConfigInjector {
     }
   }
 
-  /** Switches the Hudi bloom filter to SIMPLE on a copy, as the injector contract requires. */
   public static class SimpleBloomInjector implements HoodieParquetConfigInjector {
     @Override
     public Pair<StorageConfiguration, HoodieConfig> injectConfig(StoragePath path, StorageConfiguration storageConf,
@@ -214,7 +211,6 @@ public class TestHoodieInternalRowParquetConfigInjector {
     }
   }
 
-  /** Returns independent copies, as required by the public injector contract. */
   public static class CopyingInjector implements HoodieParquetConfigInjector {
     @Override
     public Pair<StorageConfiguration, HoodieConfig> injectConfig(StoragePath path, StorageConfiguration storageConf,
@@ -229,7 +225,6 @@ public class TestHoodieInternalRowParquetConfigInjector {
     }
   }
 
-  /** Persists the constructor's storage marker, so the footer verifies storage reached write support. */
   public static class StorageMarkerWriteSupport extends HoodieRowParquetWriteSupport {
     private final String storageMarker;
 

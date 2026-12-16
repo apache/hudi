@@ -309,10 +309,6 @@ public class CloudObjectsSelectorCommon {
     return filter.toString();
   }
 
-  /**
-   * Splits a comma separated extension value into the entries that can actually be matched on,
-   * dropping blanks so a value like "pdf, ,docx" yields two extensions and "," yields none.
-   */
   static List<String> usableExtensions(String extensions) {
     return Arrays.stream(extensions.split(","))
         .map(String::trim)
@@ -320,21 +316,12 @@ public class CloudObjectsSelectorCommon {
         .collect(Collectors.toList());
   }
 
-  /**
-   * The file format as a single extension entry, trimmed: unlike the configured extension list it is
-   * never split on commas. A blank file format yields none.
-   */
+  /** The file format as one extension, never split on commas. */
   static List<String> fileFormatExtension(String fileFormat) {
     String extension = fileFormat.trim();
     return extension.isEmpty() ? Collections.emptyList() : Collections.singletonList(extension);
   }
 
-  /**
-   * Renders the file extension predicate. More than one extension matches any one of them, so a
-   * prefix holding several file types can be selected in a single sync; a single extension renders
-   * exactly the predicate it always did. Empty only when neither the configured extensions nor the
-   * fileFormat yields anything to match on, which leaves the filter unchanged.
-   */
   static String extensionClause(String objectKey, List<String> extensions) {
     List<String> predicates = extensions.stream()
         .map(extension -> String.format("%s like '%%%s'", objectKey, extension))

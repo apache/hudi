@@ -128,8 +128,6 @@ public class HoodieInternalRowFileWriterFactory {
                                                                                 StructType structType,
                                                                                 boolean populateMetaFields)
       throws IOException {
-    // The Parquet config injectors apply here as on the record writer path (HoodieSparkFileWriterFactory), so a
-    // bulk insert or a clustering through the row writer keeps the table's Parquet settings, the bloom filter included.
     Pair<StorageConfiguration, HoodieConfig> injectedConfigs =
         ParquetUtils.injectParquetWriterConfigs(path, table.getStorageConf(), writeSupportConfig);
     HoodieConfig config = injectedConfigs.getRight();

@@ -821,10 +821,7 @@ public class StreamSync implements Serializable, Closeable {
     }
   }
 
-  /**
-   * Rolls back a data-table instant that failed before commit and returns the original failure for the caller to throw.
-   * A rollback failure is suppressed so that it cannot mask the round's original failure.
-   */
+  /** Rolls back {@code instantTime} and returns {@code failure}, with any rollback failure added as suppressed. */
   private <E extends RuntimeException> E rolledBack(String instantTime, E failure) {
     return rolledBack(() -> writeClient.rollback(instantTime), failure);
   }
