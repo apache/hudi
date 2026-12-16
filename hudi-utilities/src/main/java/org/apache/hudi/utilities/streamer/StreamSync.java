@@ -970,7 +970,7 @@ public class StreamSync implements Serializable, Closeable {
         // Roll back the inflight data-table instant on validation failure so it doesn't leak
         // under LAZY failed-writes cleanup policy (consistent with Step 2 ROLLBACK_COMMIT and
         // the Step 4 gate below). Error-table records already committed in Step 2 are preserved
-        // by design — see Step 2's latent-quirk note.
+        // by design (see Step 2's latent-quirk note).
         if (validatorsConfigured) {
           try {
             SparkStreamerValidatorUtils.runValidators(props, instantTime, writeStatuses,

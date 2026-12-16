@@ -20,25 +20,34 @@
 package org.apache.hudi.utilities.streamer;
 
 import org.apache.hudi.client.WriteStatus;
-import org.apache.hudi.common.config.HoodieMetadataConfig;
-import org.apache.hudi.common.model.HoodieAvroPayload;
+import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
-import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
+import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.util.Option;
-import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness;
+import org.apache.hudi.utilities.schema.FilebasedSchemaProvider;
+import org.apache.hudi.utilities.sources.JsonDFSSource;
 
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.storage.StorageLevel;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.apache.hudi.config.HoodieErrorTableConfig.ENABLE_ERROR_TABLE_WRITE_UNIFICATION;
+import static org.apache.hudi.config.HoodieErrorTableConfig.ERROR_TABLE_BASE_PATH;
+import static org.apache.hudi.config.HoodieErrorTableConfig.ERROR_TABLE_ENABLED;
+import static org.apache.hudi.config.HoodieErrorTableConfig.ERROR_TABLE_WRITE_CLASS;
+import static org.apache.hudi.config.HoodieErrorTableConfig.ERROR_TARGET_TABLE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -52,12 +61,61 @@ class TestErrorTableWriteOnce extends SparkClientFunctionalTestHarness {
 
   private static final int ERROR_RECORD_COUNT = 20;
   private static final String BASE_TABLE_INSTANT = "20260913120000000";
+  private static final String SOURCE_SCHEMA = "{\"type\":\"record\",\"name\":\"triprec\",\"fields\":["
+      + "{\"name\":\"_row_key\",\"type\":\"string\"},"
+      + "{\"name\":\"partition_path\",\"type\":\"string\"},"
+      + "{\"name\":\"timestamp\",\"type\":\"long\"}]}";
+
+  /** One streamer batch whose source holds malformed JSON lines, run through {@code StreamSync}. */
+  @ParameterizedTest
+  @ValueSource(classes = {RddBackedErrorTableWriter.class, RddBackedErrorTableWriter.Unpersisted.class})
+  void streamerWritesEachErrorRecordOnce(Class<?> errorTableWriterClass) throws Exception {
+    List<String> validKeys = IntStream.range(0, ERROR_RECORD_COUNT)
+        .mapToObj(i -> String.format("key-%02d", i)).collect(Collectors.toList());
+    List<String> malformedLines = IntStream.range(0, ERROR_RECORD_COUNT)
+        .mapToObj(i -> String.format("malformed-%02d", i)).collect(Collectors.toList());
+    List<String> sourceLines = new ArrayList<>(malformedLines);
+    validKeys.forEach(key -> sourceLines.add(String.format(
+        "{\"_row_key\":\"%s\",\"partition_path\":\"p1\",\"timestamp\":0}", key)));
+    Files.createDirectories(tempDir.resolve("source"));
+    Files.write(tempDir.resolve("source").resolve("batch.json"), sourceLines, StandardCharsets.UTF_8);
+    Files.write(tempDir.resolve("source.avsc"), SOURCE_SCHEMA.getBytes(StandardCharsets.UTF_8));
+
+    String targetPath = tempDir.resolve("target").toUri().toString();
+    String errorTablePath = tempDir.resolve("error_table").toUri().toString();
+    HoodieStreamer.Config cfg = new HoodieStreamer.Config();
+    cfg.targetBasePath = targetPath;
+    cfg.targetTableName = "target";
+    cfg.tableType = HoodieTableType.COPY_ON_WRITE.name();
+    cfg.operation = WriteOperationType.UPSERT;
+    cfg.sourceClassName = JsonDFSSource.class.getName();
+    cfg.schemaProviderClassName = FilebasedSchemaProvider.class.getName();
+    cfg.sourceOrderingFields = "timestamp";
+
+    TypedProperties props = new TypedProperties();
+    props.setProperty("hoodie.datasource.write.recordkey.field", "_row_key");
+    props.setProperty("hoodie.datasource.write.partitionpath.field", "partition_path");
+    props.setProperty("hoodie.streamer.source.dfs.root", tempDir.resolve("source").toUri().toString());
+    props.setProperty("hoodie.streamer.schemaprovider.source.schema.file", tempDir.resolve("source.avsc").toUri().toString());
+    props.setProperty("hoodie.streamer.schemaprovider.target.schema.file", tempDir.resolve("source.avsc").toUri().toString());
+    props.setProperty(ERROR_TABLE_ENABLED.key(), "true");
+    props.setProperty(ERROR_TABLE_WRITE_CLASS.key(), errorTableWriterClass.getName());
+    props.setProperty(ENABLE_ERROR_TABLE_WRITE_UNIFICATION.key(), "true");
+    props.setProperty(ERROR_TABLE_BASE_PATH.key(), errorTablePath);
+    props.setProperty(ERROR_TARGET_TABLE.key(), "error_table");
+
+    new HoodieStreamer(cfg, jsc(), Option.of(props)).sync();
+
+    assertEquals(malformedLines, readRecordKeys(errorTablePath),
+        "the error table must hold each malformed line exactly once");
+    assertEquals(validKeys, readRecordKeys(targetPath));
+  }
 
   /** Counting before the commit, the order {@code StreamSync} uses. */
   @Test
   void countingBeforeCommitWritesEachErrorRecordOnce() throws Exception {
-    Fixture fixture = newFixture();
-    try (RddBackedErrorTableWriter writer = fixture.writer) {
+    List<String> expectedKeys = errorKeys();
+    try (RddBackedErrorTableWriter writer = newWriterWithErrors(expectedKeys)) {
       JavaRDD<WriteStatus> writeStatusRDD = writer.upsert(BASE_TABLE_INSTANT, Option.empty());
       assertNotEquals(StorageLevel.NONE(), writeStatusRDD.getStorageLevel(),
           "the write persists its statuses; counting before the commit relies on that cache");
@@ -67,7 +125,7 @@ class TestErrorTableWriteOnce extends SparkClientFunctionalTestHarness {
       assertTrue(ErrorTableCommitter.commit(writer, Option.of(writeStatusRDD), true,
           BASE_TABLE_INSTANT, Option.empty()), "error table commit should succeed");
 
-      assertEquals(fixture.expectedKeys, readErrorTableKeys(fixture.errorTablePath),
+      assertEquals(expectedKeys, readRecordKeys(errorTablePath()),
           "the error table must hold each error record exactly once");
       assertEquals(ERROR_RECORD_COUNT, counts.getTotalRecords());
       assertEquals(0L, counts.getTotalErrorRecords());
@@ -80,8 +138,8 @@ class TestErrorTableWriteOnce extends SparkClientFunctionalTestHarness {
    */
   @Test
   void countingAfterCommitWritesEveryErrorRecordTwice() throws Exception {
-    Fixture fixture = newFixture();
-    try (RddBackedErrorTableWriter writer = fixture.writer) {
+    List<String> expectedKeys = errorKeys();
+    try (RddBackedErrorTableWriter writer = newWriterWithErrors(expectedKeys)) {
       JavaRDD<WriteStatus> writeStatusRDD = writer.upsert(BASE_TABLE_INSTANT, Option.empty());
 
       assertTrue(ErrorTableCommitter.commit(writer, Option.of(writeStatusRDD), true,
@@ -92,17 +150,16 @@ class TestErrorTableWriteOnce extends SparkClientFunctionalTestHarness {
       assertEquals(ERROR_RECORD_COUNT, counts.getTotalRecords(),
           "the recomputed statuses still report one write's worth of records, which is why the "
               + "duplication was invisible to the counts");
-      List<String> expectedTwice = fixture.expectedKeys.stream()
+      List<String> expectedTwice = expectedKeys.stream()
           .flatMap(key -> Stream.of(key, key))
-          .sorted()
           .collect(Collectors.toList());
-      assertEquals(expectedTwice, readErrorTableKeys(fixture.errorTablePath),
+      assertEquals(expectedTwice, readRecordKeys(errorTablePath()),
           "every error record landed twice under the committed instant");
     }
   }
 
-  private List<String> readErrorTableKeys(String errorTablePath) {
-    return spark().read().format("hudi").load(errorTablePath)
+  private List<String> readRecordKeys(String tablePath) {
+    return spark().read().format("hudi").load(tablePath)
         .select(HoodieRecord.RECORD_KEY_METADATA_FIELD)
         .collectAsList().stream()
         .map(row -> row.getString(0))
@@ -110,58 +167,25 @@ class TestErrorTableWriteOnce extends SparkClientFunctionalTestHarness {
         .collect(Collectors.toList());
   }
 
-  private Fixture newFixture() throws Exception {
-    String errorTablePath = basePath() + "/error_table";
-    HoodieTableMetaClient.newTableBuilder()
-        .setTableType(HoodieTableType.COPY_ON_WRITE)
-        .setTableName("error_table")
-        .setPayloadClass(HoodieAvroPayload.class)
-        .setRecordKeyFields("_row_key")
-        .setPartitionFields("partition_path")
-        .initTable(storageConf().newInstance(), errorTablePath);
-
-    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
-        .withPath(errorTablePath)
-        .withSchema(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA)
-        .withParallelism(2, 2)
-        .withBulkInsertParallelism(2)
-        .withFinalizeWriteParallelism(2)
-        .withDeleteParallelism(2)
-        // Both are defaults, pinned because the tests depend on them. Releasing resources on
-        // commit is what drops the write-status cache and makes the recompute observable, and the
-        // snapshot read has to list the table directly: served from the metadata table it would
-        // only ever see the first write's files, hiding the duplicates as orphans.
-        .withReleaseResourceEnabled(true)
-        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
-        .forTable("error_table")
-        .build();
-
-    RddBackedErrorTableWriter writer =
-        new RddBackedErrorTableWriter(spark(), context(), writeConfig);
-
-    HoodieTestDataGenerator dataGenerator = new HoodieTestDataGenerator(0L);
-    List<HoodieRecord> errorRecords = dataGenerator.generateInserts(BASE_TABLE_INSTANT, ERROR_RECORD_COUNT);
-    List<ErrorEvent<HoodieRecord>> errorEvents = errorRecords.stream()
-        .map(record -> new ErrorEvent<>(record, ErrorEvent.ErrorReason.HUDI_WRITE_FAILURES))
-        .collect(Collectors.toList());
-    writer.addErrorEvents(jsc().parallelize(errorEvents, 2));
-
-    List<String> expectedKeys = errorRecords.stream()
-        .map(HoodieRecord::getRecordKey)
-        .sorted()
-        .collect(Collectors.toList());
-    return new Fixture(errorTablePath, writer, expectedKeys);
+  private String errorTablePath() {
+    return tempDir.resolve("error_table").toUri().toString();
   }
 
-  private static final class Fixture {
-    private final String errorTablePath;
-    private final RddBackedErrorTableWriter writer;
-    private final List<String> expectedKeys;
+  private static List<String> errorKeys() {
+    return IntStream.range(0, ERROR_RECORD_COUNT)
+        .mapToObj(i -> String.format("error-%02d", i)).collect(Collectors.toList());
+  }
 
-    private Fixture(String errorTablePath, RddBackedErrorTableWriter writer, List<String> expectedKeys) {
-      this.errorTablePath = errorTablePath;
-      this.writer = writer;
-      this.expectedKeys = expectedKeys;
-    }
+  private RddBackedErrorTableWriter newWriterWithErrors(List<String> errorKeys) {
+    TypedProperties props = new TypedProperties();
+    props.setProperty(ERROR_TABLE_BASE_PATH.key(), errorTablePath());
+    props.setProperty(ERROR_TARGET_TABLE.key(), "error_table");
+    RddBackedErrorTableWriter writer =
+        new RddBackedErrorTableWriter(new HoodieStreamer.Config(), spark(), props, context(), null);
+    List<ErrorEvent<?>> errorEvents = errorKeys.stream()
+        .map(key -> new ErrorEvent<>(key, ErrorEvent.ErrorReason.HUDI_WRITE_FAILURES))
+        .collect(Collectors.toList());
+    writer.addErrorEvents(jsc().parallelize(errorEvents, 2));
+    return writer;
   }
 }

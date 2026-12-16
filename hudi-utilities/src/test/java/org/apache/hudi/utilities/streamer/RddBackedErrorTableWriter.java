@@ -22,40 +22,84 @@ package org.apache.hudi.utilities.streamer;
 import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 
+import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericRecord;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.storage.StorageLevel;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+
+import static org.apache.hudi.config.HoodieErrorTableConfig.ERROR_TABLE_BASE_PATH;
+import static org.apache.hudi.config.HoodieErrorTableConfig.ERROR_TARGET_TABLE;
+
 /**
- * Error-table writer backed by a real {@link SparkRDDWriteClient} over a real Hudi table. Unlike
- * the stub writers elsewhere in the tree, its {@link #commit} releases the write statuses it is
- * given (and the upstream error events), which is what makes a later read of that RDD re-run the
- * write.
+ * Error-table writer backed by a real {@link SparkRDDWriteClient} over a real Hudi table, created
+ * at {@code hoodie.errortable.base.path} if absent. Unlike the stub writers elsewhere in the tree,
+ * its {@link #commit} releases the write statuses it is given (and the upstream error events),
+ * which is what makes a later read of that RDD re-run the write. Each error event becomes one row
+ * keyed by its payload's string form and partitioned by its {@link ErrorEvent.ErrorReason}.
  */
-class RddBackedErrorTableWriter extends BaseErrorTableWriter<ErrorEvent<HoodieRecord>> implements AutoCloseable {
+public class RddBackedErrorTableWriter extends BaseErrorTableWriter<ErrorEvent<?>> implements AutoCloseable {
+
+  private static final String RECORD_KEY_FIELD = "error_key";
+  private static final String PARTITION_FIELD = "reason";
+  private static final String SCHEMA_STR = "{\"type\":\"record\",\"name\":\"error_record\",\"fields\":["
+      + "{\"name\":\"" + RECORD_KEY_FIELD + "\",\"type\":\"string\"},"
+      + "{\"name\":\"" + PARTITION_FIELD + "\",\"type\":\"string\"}]}";
 
   // Raw: a parameterized client would reject the raw-element JavaRDD<HoodieRecord>.
   private final transient SparkRDDWriteClient writeClient;
   private transient JavaRDD<HoodieRecord> errorEventsRdd;
   private Option<String> errorTableInstantTime = Option.empty();
 
-  RddBackedErrorTableWriter(SparkSession sparkSession,
-                            HoodieSparkEngineContext context,
-                            HoodieWriteConfig writeConfig) {
-    super(new HoodieStreamer.Config(), sparkSession, new TypedProperties(), context, null);
+  public RddBackedErrorTableWriter(HoodieStreamer.Config cfg,
+                                   SparkSession sparkSession,
+                                   TypedProperties props,
+                                   HoodieSparkEngineContext context,
+                                   FileSystem fs) {
+    super(cfg, sparkSession, props, context, fs);
+    String basePath = props.getString(ERROR_TABLE_BASE_PATH.key());
+    String tableName = props.getString(ERROR_TARGET_TABLE.key());
+    initTableIfAbsent(context.getJavaSparkContext().hadoopConfiguration(), basePath, tableName);
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withSchema(SCHEMA_STR)
+        .withParallelism(2, 2)
+        .withBulkInsertParallelism(2)
+        .withFinalizeWriteParallelism(2)
+        .withDeleteParallelism(2)
+        // Both are defaults, pinned because the tests depend on them. Releasing resources on
+        // commit is what drops the write-status cache and makes the recompute observable, and the
+        // snapshot read has to list the table directly: served from the metadata table it would
+        // only ever see the first write's files, hiding the duplicates as orphans.
+        .withReleaseResourceEnabled(true)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .forTable(tableName)
+        .build();
     this.writeClient = new SparkRDDWriteClient(context, writeConfig);
   }
 
   @Override
-  public void addErrorEvents(JavaRDD<ErrorEvent<HoodieRecord>> errorEvent) {
-    JavaRDD<HoodieRecord> records = errorEvent.map(ErrorEvent::getPayload);
+  public void addErrorEvents(JavaRDD<ErrorEvent<?>> errorEvent) {
+    JavaRDD<HoodieRecord> records = errorEvent.map(RddBackedErrorTableWriter::toHoodieRecord);
     errorEventsRdd = errorEventsRdd == null ? records : errorEventsRdd.union(records);
   }
 
@@ -74,7 +118,7 @@ class RddBackedErrorTableWriter extends BaseErrorTableWriter<ErrorEvent<HoodieRe
     ValidationUtils.checkArgument(errorEventsRdd != null,
         "addErrorEvents must be called before upsert");
     if (errorEventsRdd.getStorageLevel().equals(StorageLevel.NONE())) {
-      errorEventsRdd.persist(StorageLevel.MEMORY_AND_DISK());
+      errorEventsRdd.persist(StorageLevel.MEMORY_AND_DISK_SER());
     }
     errorTableInstantTime = Option.of(writeClient.startCommit());
     return writeClient.bulkInsert(errorEventsRdd, errorTableInstantTime.get());
@@ -98,5 +142,47 @@ class RddBackedErrorTableWriter extends BaseErrorTableWriter<ErrorEvent<HoodieRe
   @Override
   public void close() {
     writeClient.close();
+  }
+
+  private static HoodieRecord toHoodieRecord(ErrorEvent<?> errorEvent) {
+    String key = String.valueOf(errorEvent.getPayload());
+    String partition = errorEvent.getReason().name();
+    GenericRecord record = new GenericData.Record(new Schema.Parser().parse(SCHEMA_STR));
+    record.put(RECORD_KEY_FIELD, key);
+    record.put(PARTITION_FIELD, partition);
+    return new HoodieAvroIndexedRecord(new HoodieKey(key, partition), record);
+  }
+
+  private static void initTableIfAbsent(Configuration hadoopConf, String basePath, String tableName) {
+    try {
+      if (HadoopFSUtils.getFs(basePath, hadoopConf).exists(new Path(basePath, HoodieTableMetaClient.METAFOLDER_NAME))) {
+        return;
+      }
+      HoodieTableMetaClient.newTableBuilder()
+          .setTableType(HoodieTableType.COPY_ON_WRITE)
+          .setTableName(tableName)
+          .setRecordKeyFields(RECORD_KEY_FIELD)
+          .setPartitionFields(PARTITION_FIELD)
+          .initTable(HadoopFSUtils.getStorageConf(hadoopConf), basePath);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /** Hands back write statuses that are not persisted, as a writer with no cache of its own would. */
+  public static class Unpersisted extends RddBackedErrorTableWriter {
+
+    public Unpersisted(HoodieStreamer.Config cfg,
+                       SparkSession sparkSession,
+                       TypedProperties props,
+                       HoodieSparkEngineContext context,
+                       FileSystem fs) {
+      super(cfg, sparkSession, props, context, fs);
+    }
+
+    @Override
+    public JavaRDD<WriteStatus> upsert(String baseTableInstantTime, Option<String> committedInstantTime) {
+      return super.upsert(baseTableInstantTime, committedInstantTime).unpersist();
+    }
   }
 }
