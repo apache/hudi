@@ -22,73 +22,20 @@ Publish after "Variant in hudi-rs" (apache/hudi#21131). Before publishing:
 - re-check the issue states in "What's next", and set the post date.
 -->
 
-Event payloads, API responses, IoT readings, feature vectors with a long tail of
-optional attributes: a lot of the data that lands in a lakehouse is semi-structured.
-Until now, Hudi users had two ways to store it, and neither is great.
+Variant is the open type for semi-structured data. A Variant column takes any
+JSON-like value, so rows can carry different fields and types without a schema
+change, and with **shredding** the fields that show up often are stored as ordinary
+typed Parquet columns that a query can read on their own. Hudi 1.2 added Variant
+and stores it unshredded. Hudi 2.0.0 adds shredding on write: on Spark 4.1 and later,
+Hudi picks the fields to shred on its own and keeps them shredded through upserts,
+compaction and clustering. If Variant or shredding is new to you, start with
+[Variant in hudi-rs](/blog/2026/12/15/variant-in-hudi-rs), which introduces both
+from the ground up. This post picks up from there, with how Hudi 2.0.0 shreds on a
+table that changes.
 
 <!--truncate-->
 
-The first is to keep the JSON as a string. Writes are easy and nothing breaks when
-a producer adds a field. But every query that needs one field has to read and parse
-the whole document for every row, and the engine cannot push a filter on that field
-down to the file.
-
-The second is to model the data as a struct. Reads are fast and columnar, but every
-new field is a schema change, every type change is a migration, and a struct with
-hundreds of sparse optional fields is painful to maintain.
-
-The **Variant** type removes that trade-off. A Variant column stores
-self-describing values, so rows can carry different fields and types without a
-schema change. It still keeps enough structure for the engine to read one field
-quickly. With **shredding**, the fields that show up often are stored as ordinary
-typed Parquet columns, so a query on one of them reads that column and nothing else.
-
-Hudi 1.2 added Variant as a column type and stores it unshredded. Hudi 2.0.0 adds
-shredding on write: on Spark 4.1 and later, Hudi picks the fields to shred on its
-own, and keeps them shredded through every write path and table service.
-
-This post covers what Variant is, how Hudi 2.0.0 stores and shreds it, how it
-behaves on a table that takes upserts and runs compaction and clustering, and how
-to try it. If you want to read and write Variant without a JVM, see
-[Variant in hudi-rs](/blog/2026/12/15/variant-in-hudi-rs), which also walks through
-the encoding byte by byte and shows how shredded columns speed up scans.
-
-## What Variant is
-
-Variant is an open encoding for semi-structured values. It started in Apache Spark
-(SPARK-45891) and is now part of the Apache Parquet specification, so any engine
-that implements the spec reads and writes the same bytes. Hudi did not invent a
-format here. It adopts the open one, so a Variant column in a Hudi table is the
-same thing as a Variant column anywhere else in the lakehouse.
-
-Each Variant value is stored as two binary parts: a **metadata** dictionary of
-field names, and a **value** holding the typed data. For a byte-by-byte walkthrough
-of the encoding, see
-[How Variant Stores Data](/blog/2026/12/15/variant-in-hudi-rs#how-variant-stores-data)
-in the hudi-rs post.
-
-In Spark SQL you work with it through a handful of functions: `parse_json` turns
-JSON text into a Variant, `variant_get(v, '$.path', 'type')` extracts a field as a
-typed value, and `cast(v as string)` turns it back into JSON.
-
-## Shredding: typed columns inside a Variant
-
-Stored as-is, a Variant column is two blobs per row. That is cheap to write, but a
-query on one field still has to read and decode every blob.
-
-Shredding fixes the read side. The writer looks at the data, picks the fields that
-appear consistently, and stores each of them in its own typed Parquet column under
-a `typed_value` group. Fields that were not shredded, and values that do not match
-the shredded type, stay in a residual `value` column, so nothing is lost and every
-row can still be rebuilt exactly.
-
-![Unshredded and shredded Parquet layouts of the same Variant column](/assets/images/blog/2026-12-09-variant-in-apache-hudi/shredding-layout.svg)
-
-On a shredded file, Spark 4.1 pushes `variant_get(v, '$.user_id', 'bigint')` into
-the scan and reads only the `user_id` int64 column. The query reads the same bytes
-as if `user_id` had been a plain column from the start.
-
-### Shredding is automatic on Spark 4.1
+## Shredding is automatic on Spark 4.1
 
 You do not declare which fields to shred. In Hudi 2.0.0 on Spark 4.1 and later, Hudi infers a
 shredding schema for each Parquet file it writes, from a sample of the records
@@ -270,7 +217,8 @@ progress or planned:
 ## Try it
 
 You need Hudi 2.0.0 on Spark 4.1 or later. The same SQL runs on Spark 4.0 as an experimental,
-unshredded setup.
+unshredded setup. `parse_json` turns JSON text into a Variant, `variant_get(v, '$.path', 'type')`
+extracts a field as a typed value, and `cast(v as string)` turns it back into JSON.
 
 ```sql
 create table events (
