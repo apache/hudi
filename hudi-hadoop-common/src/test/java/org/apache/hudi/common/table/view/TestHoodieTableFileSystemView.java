@@ -44,6 +44,7 @@ import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
@@ -108,6 +109,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Tests hoodie table file system view {@link HoodieTableFileSystemView}.
@@ -2279,6 +2284,199 @@ public class TestHoodieTableFileSystemView extends HoodieCommonTestHarness {
     assertTrue(fileIds.contains(fileId1));
     assertTrue(fileIds.contains(fileId2));
     assertFalse(fileIds.contains(fileId3));
+  }
+
+  /**
+   * Serving lookups must not go through {@link HoodieTableMetaClient#getActiveTimeline()}, which is synchronized:
+   * the view captures the active timeline at init and sync and consults that reference for its per-file predicates.
+   * The view is built through {@link #getFileSystemView(HoodieTimeline)} so that every view implementation under test
+   * is covered.
+   */
+  @Test
+  public void testLookupsDoNotQueryMetaClientForActiveTimeline() throws IOException {
+    String partitionPath = "2020/06/27";
+    new File(basePath + "/" + partitionPath).mkdirs();
+    String fileId1 = UUID.randomUUID().toString();
+    String fileId2 = UUID.randomUUID().toString();
+    String fileId3 = UUID.randomUUID().toString();
+    String commitTime1 = "1";
+    String commitTime2 = "2";
+    for (String fileId : Arrays.asList(fileId1, fileId2, fileId3)) {
+      new File(basePath + "/" + partitionPath + "/" + FSUtils.makeBaseFileName(commitTime1, TEST_WRITE_TOKEN, fileId, BASE_FILE_EXTENSION)).createNewFile();
+    }
+    // a second commit on fileId1 so that one file group carries two base files
+    String latestFileName1 = FSUtils.makeBaseFileName(commitTime2, TEST_WRITE_TOKEN, fileId1, BASE_FILE_EXTENSION);
+    new File(basePath + "/" + partitionPath + "/" + latestFileName1).createNewFile();
+    HashMap<String, List<String>> partitionToFiles1 = new HashMap<>();
+    partitionToFiles1.put(partitionPath, Arrays.asList(fileId1, fileId2, fileId3));
+    saveAsComplete(metaClient.getActiveTimeline(),
+        INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, commitTime1),
+        CommitUtils.buildMetadata(buildWriteStats(partitionToFiles1, commitTime1), new HashMap<>(), Option.empty(),
+            WriteOperationType.INSERT, "", HoodieTimeline.COMMIT_ACTION));
+    HashMap<String, List<String>> partitionToFiles2 = new HashMap<>();
+    partitionToFiles2.put(partitionPath, Collections.singletonList(fileId1));
+    saveAsComplete(metaClient.reloadActiveTimeline(),
+        INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, commitTime2),
+        CommitUtils.buildMetadata(buildWriteStats(partitionToFiles2, commitTime2), new HashMap<>(), Option.empty(),
+            WriteOperationType.UPSERT, "", HoodieTimeline.COMMIT_ACTION));
+
+    HoodieTableMetaClient originalMetaClient = metaClient;
+    HoodieTableMetaClient spiedMetaClient = spy(HoodieTestUtils.createMetaClient(metaClient.getStorageConf(), basePath));
+    // getFileSystemView(HoodieTimeline) builds the view on the harness meta client, so point it at the spy
+    metaClient = spiedMetaClient;
+    SyncableFileSystemView view = getFileSystemView(spiedMetaClient.getActiveTimeline().filterCompletedAndCompactionInstants());
+    try {
+      // first touch loads the partition; the assertions below are about steady-state lookups
+      assertTrue(view.getLatestBaseFile(partitionPath, fileId1).isPresent());
+      clearInvocations(spiedMetaClient);
+
+      for (int i = 0; i < 50; i++) {
+        assertEquals(latestFileName1, view.getLatestBaseFile(partitionPath, fileId1).get().getFileName());
+        assertEquals(commitTime1, view.getLatestBaseFile(partitionPath, fileId2).get().getCommitTime());
+        assertFalse(view.getLatestBaseFile(partitionPath, UUID.randomUUID().toString()).isPresent());
+        assertEquals(new HashSet<>(Arrays.asList(fileId1, fileId2, fileId3)),
+            view.getLatestBaseFiles(partitionPath).map(HoodieBaseFile::getFileId).collect(Collectors.toSet()));
+        assertEquals(4, view.getAllBaseFiles(partitionPath).count());
+        assertTrue(view.getLatestFileSlice(partitionPath, fileId3).isPresent());
+      }
+      verify(spiedMetaClient, never()).getActiveTimeline();
+
+      // after a sync, lookups are again served without the meta client's monitor
+      view.sync();
+      clearInvocations(spiedMetaClient);
+      for (int i = 0; i < 50; i++) {
+        assertEquals(latestFileName1, view.getLatestBaseFile(partitionPath, fileId1).get().getFileName());
+        assertEquals(3, view.getLatestBaseFiles(partitionPath).count());
+      }
+      verify(spiedMetaClient, never()).getActiveTimeline();
+    } finally {
+      view.close();
+      metaClient = originalMetaClient;
+    }
+  }
+
+  /**
+   * The view consults the active timeline it captured at init and sync to hide the output of a pending clustering.
+   * Drives a clustering through requested, inflight and completed and a compaction through pending and completed,
+   * syncing the same view between stages, and checks the latest base file of every file group at every stage: a stale
+   * captured timeline would keep hiding the clustered output after the clustering completes.
+   *
+   * <p>With {@code incrementalSync} false the view comes from {@link #getFileSystemView(HoodieTimeline)}, so every
+   * view implementation under test is covered with a full sync; with it true the in-memory view syncs incrementally.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testPendingClusteringVisibilityAcrossSyncs(boolean incrementalSync) throws IOException {
+    String partitionPath = "2020/06/27";
+    new File(basePath + "/" + partitionPath).mkdirs();
+    String fileId1 = UUID.randomUUID().toString();
+    String fileId2 = UUID.randomUUID().toString();
+    String clusteredFileId = UUID.randomUUID().toString();
+    String fileId4 = UUID.randomUUID().toString();
+
+    // commit 1 creates fileId1 and fileId2
+    String commitTime1 = "1";
+    String fileName1 = FSUtils.makeBaseFileName(commitTime1, TEST_WRITE_TOKEN, fileId1, BASE_FILE_EXTENSION);
+    String fileName2 = FSUtils.makeBaseFileName(commitTime1, TEST_WRITE_TOKEN, fileId2, BASE_FILE_EXTENSION);
+    new File(basePath + "/" + partitionPath + "/" + fileName1).createNewFile();
+    new File(basePath + "/" + partitionPath + "/" + fileName2).createNewFile();
+    HashMap<String, List<String>> partitionToFiles1 = new HashMap<>();
+    partitionToFiles1.put(partitionPath, Arrays.asList(fileId1, fileId2));
+    saveAsComplete(metaClient.getActiveTimeline(),
+        INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, commitTime1),
+        CommitUtils.buildMetadata(buildWriteStats(partitionToFiles1, commitTime1), new HashMap<>(), Option.empty(),
+            WriteOperationType.INSERT, "", HoodieTimeline.COMMIT_ACTION));
+    refreshFsView();
+
+    // clustering 2 over fileId1 and fileId2 is scheduled and moved to inflight; its output base file is already on storage
+    String clusterTime = "2";
+    String clusteredFileName = FSUtils.makeBaseFileName(clusterTime, TEST_WRITE_TOKEN, clusteredFileId, BASE_FILE_EXTENSION);
+    new File(basePath + "/" + partitionPath + "/" + clusteredFileName).createNewFile();
+    List<FileSlice>[] fileSliceGroups = new List[] {
+        Arrays.asList(fsView.getLatestFileSlice(partitionPath, fileId1).get(), fsView.getLatestFileSlice(partitionPath, fileId2).get())};
+    HoodieClusteringPlan plan = ClusteringUtils.createClusteringPlan("strategy", new HashMap<>(), fileSliceGroups, Collections.emptyMap());
+    HoodieInstant requestedClustering = INSTANT_GENERATOR.createNewInstant(State.REQUESTED, HoodieTimeline.CLUSTERING_ACTION, clusterTime);
+    metaClient.getActiveTimeline().saveToPendingClusterCommit(requestedClustering,
+        HoodieRequestedReplaceMetadata.newBuilder().setClusteringPlan(plan).setOperationType(WriteOperationType.CLUSTER.name()).build());
+    HoodieInstant inflightClustering = metaClient.getActiveTimeline().transitionClusterRequestedToInflight(requestedClustering, Option.empty());
+
+    // commit 3 creates fileId4 while the clustering is still inflight
+    String commitTime3 = "3";
+    String fileName4 = FSUtils.makeBaseFileName(commitTime3, TEST_WRITE_TOKEN, fileId4, BASE_FILE_EXTENSION);
+    new File(basePath + "/" + partitionPath + "/" + fileName4).createNewFile();
+    HashMap<String, List<String>> partitionToFiles3 = new HashMap<>();
+    partitionToFiles3.put(partitionPath, Collections.singletonList(fileId4));
+    saveAsComplete(metaClient.reloadActiveTimeline(),
+        INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, commitTime3),
+        CommitUtils.buildMetadata(buildWriteStats(partitionToFiles3, commitTime3), new HashMap<>(), Option.empty(),
+            WriteOperationType.INSERT, "", HoodieTimeline.COMMIT_ACTION));
+
+    // Build the view on the unfiltered active timeline so that the inflight clustering instant is part of the view's
+    // timeline: the clustered base file then passes the committed-slice check and is hidden only by the
+    // pending-clustering predicate, which is what this test exercises.
+    HoodieTimeline unfilteredTimeline = metaClient.reloadActiveTimeline();
+    SyncableFileSystemView view = incrementalSync ? getFileSystemView(unfilteredTimeline, true) : getFileSystemView(unfilteredTimeline);
+    try {
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId1, Option.of(fileName1));
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId2, Option.of(fileName2));
+      assertLatestBaseFileInPartitionScan(view, partitionPath, clusteredFileId, Option.empty());
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId4, Option.of(fileName4));
+      assertEquals(new HashSet<>(Arrays.asList(fileId1, fileId2, fileId4)),
+          view.getLatestBaseFiles(partitionPath).map(HoodieBaseFile::getFileId).collect(Collectors.toSet()));
+
+      // complete the clustering and sync the same view: the view must re-capture the timeline it consults
+      HashMap<String, List<String>> partitionToClusteredFiles = new HashMap<>();
+      partitionToClusteredFiles.put(partitionPath, Collections.singletonList(clusteredFileId));
+      Map<String, List<String>> partitionToReplacedFileIds = new HashMap<>();
+      partitionToReplacedFileIds.put(partitionPath, Arrays.asList(fileId1, fileId2));
+      HoodieReplaceCommitMetadata replaceMetadata = (HoodieReplaceCommitMetadata) CommitUtils.buildMetadata(
+          buildWriteStats(partitionToClusteredFiles, clusterTime), partitionToReplacedFileIds, Option.empty(),
+          WriteOperationType.CLUSTER, "", HoodieTimeline.REPLACE_COMMIT_ACTION);
+      metaClient.getActiveTimeline().transitionClusterInflightToComplete(true, inflightClustering, replaceMetadata);
+      view.sync();
+
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId1, Option.empty());
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId2, Option.empty());
+      assertLatestBaseFileInPartitionScan(view, partitionPath, clusteredFileId, Option.of(clusteredFileName));
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId4, Option.of(fileName4));
+      assertEquals(new HashSet<>(Arrays.asList(clusteredFileId, fileId4)),
+          view.getLatestBaseFiles(partitionPath).map(HoodieBaseFile::getFileId).collect(Collectors.toSet()));
+
+      // schedule a compaction on fileId4 whose output base file is already on storage: while the compaction is
+      // pending the lookup must keep returning the committed base file, and after it completes the new one
+      String compactionTime = "4";
+      String compactedFileName4 = FSUtils.makeBaseFileName(compactionTime, TEST_WRITE_TOKEN, fileId4, BASE_FILE_EXTENSION);
+      new File(basePath + "/" + partitionPath + "/" + compactedFileName4).createNewFile();
+      HoodieCompactionPlan compactionPlan = CompactionUtils.buildFromFileSlices(
+          Collections.singletonList(Pair.of(partitionPath, view.getLatestFileSlice(partitionPath, fileId4).get())), Option.empty(), Option.empty());
+      HoodieInstant requestedCompaction = INSTANT_GENERATOR.getCompactionRequestedInstant(compactionTime);
+      metaClient.getActiveTimeline().saveToCompactionRequested(requestedCompaction, compactionPlan);
+      metaClient.getActiveTimeline().transitionCompactionRequestedToInflight(requestedCompaction);
+      view.sync();
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId4, Option.of(fileName4));
+      assertLatestBaseFileInPartitionScan(view, partitionPath, clusteredFileId, Option.of(clusteredFileName));
+
+      HashMap<String, List<String>> partitionToCompactedFiles = new HashMap<>();
+      partitionToCompactedFiles.put(partitionPath, Collections.singletonList(fileId4));
+      saveAsComplete(metaClient.reloadActiveTimeline(),
+          INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMPACTION_ACTION, compactionTime),
+          CommitUtils.buildMetadata(buildWriteStats(partitionToCompactedFiles, compactionTime), new HashMap<>(), Option.empty(),
+              WriteOperationType.COMPACT, "", HoodieTimeline.COMMIT_ACTION));
+      view.sync();
+      assertLatestBaseFileInPartitionScan(view, partitionPath, fileId4, Option.of(compactedFileName4));
+      assertEquals(new HashSet<>(Arrays.asList(clusteredFileId, fileId4)),
+          view.getLatestBaseFiles(partitionPath).map(HoodieBaseFile::getFileId).collect(Collectors.toSet()));
+    } finally {
+      view.close();
+    }
+  }
+
+  private void assertLatestBaseFileInPartitionScan(SyncableFileSystemView view, String partitionPath, String fileId,
+                                                  Option<String> expectedFileName) {
+    List<String> latestFileNames = view.getLatestBaseFiles(partitionPath)
+        .filter(baseFile -> baseFile.getFileId().equals(fileId)).map(HoodieBaseFile::getFileName).collect(Collectors.toList());
+    assertEquals(expectedFileName.map(Collections::singletonList).orElse(Collections.emptyList()), latestFileNames,
+        "latest base file of " + fileId);
   }
 
   /**
