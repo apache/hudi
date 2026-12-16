@@ -706,6 +706,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .withSourceFields(Collections.singletonList("c1"))
         .build());
     // the second meta client did not load the secondary index definition, and must not drop it
+    assertFalse(secondMetaClient.getIndexForMetadataPartition(secondaryIndexName).isPresent());
     secondMetaClient.buildIndexDefinition(HoodieIndexDefinition.newBuilder()
         .withIndexName(columnStatsIndexName)
         .withIndexType(columnStatsIndexName)
@@ -713,6 +714,10 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .withVersion(HoodieIndexVersion.getCurrentVersion(HoodieTableVersion.current(), columnStatsIndexName))
         .withSourceFields(Arrays.asList("c1", "c2"))
         .build());
+    // the first meta client sees the definition the second one wrote once it reloads the index definitions
+    assertFalse(firstMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());
+    firstMetaClient.reloadIndexMetadata();
+    assertTrue(firstMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());
     HoodieTableMetaClient reloadedMetaClient = HoodieTableMetaClient.reload(firstMetaClient);
     assertTrue(reloadedMetaClient.getIndexForMetadataPartition(secondaryIndexName).isPresent());
     assertTrue(reloadedMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());

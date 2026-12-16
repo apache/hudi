@@ -136,13 +136,25 @@ public class ExpressionIndexer extends BaseIndexer {
 
   @Override
   public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context) {
+    Set<String> indexPartitions = dataTableMetaClient.getTableConfig().getMetadataPartitions()
+        .stream()
+        .filter(partition -> partition.startsWith(HoodieTableMetadataUtil.PARTITION_NAME_EXPRESSION_INDEX_PREFIX))
+        .collect(Collectors.toSet());
+    return buildUpdate(context, indexPartitions);
+  }
+
+  /**
+   * Builds the updates of the given expression index partitions from the commit metadata.
+   *
+   * @param context         shared metadata index update context
+   * @param indexPartitions expression index partitions to update
+   */
+  public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context, Set<String> indexPartitions) {
     if (!MetadataPartitionType.EXPRESSION_INDEX.isMetadataPartitionAvailable(dataTableMetaClient)) {
       log.info("Don't need to update expression index, since no expression index is available");
       return Collections.emptyList();
     }
-    return dataTableMetaClient.getTableConfig().getMetadataPartitions()
-        .stream()
-        .filter(partition -> partition.startsWith(HoodieTableMetadataUtil.PARTITION_NAME_EXPRESSION_INDEX_PREFIX))
+    return indexPartitions.stream()
         .map(partition -> {
           HoodieData<HoodieRecord> expressionIndexRecords;
           try {

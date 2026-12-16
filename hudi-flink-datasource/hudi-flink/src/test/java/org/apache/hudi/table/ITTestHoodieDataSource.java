@@ -38,6 +38,8 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.hadoop.fs.NonLocalSchemeLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -49,6 +51,7 @@ import org.apache.hudi.table.catalog.HoodieCatalogTestUtils;
 import org.apache.hudi.table.catalog.HoodieHiveCatalog;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.FlinkMiniCluster;
+import org.apache.hudi.utils.RuntimeContextUtils;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestSQL;
@@ -58,19 +61,29 @@ import org.apache.hudi.utils.factory.CollectSinkTableFactory;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.GenericRecord;
+import org.apache.flink.api.common.functions.RichMapFunction;
+import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.JobManagerOptions;
+import org.apache.flink.connector.base.source.reader.fetcher.SplitFetcher;
 import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.operators.SourceOperator;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.api.config.ExecutionConfigOptions;
 import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.catalog.AbstractCatalog;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CollectionUtil;
 import org.apache.parquet.avro.AvroParquetReader;
@@ -78,8 +91,10 @@ import org.apache.parquet.hadoop.ParquetReader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -108,6 +123,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -144,6 +160,7 @@ public class ITTestHoodieDataSource {
   // incomplete result. Re-reading from the same (already committed) table is idempotent, so retry a few
   // times before giving up. See submitAndFetchWithRetry.
   private static final int MAX_STREAM_READ_ATTEMPTS = 3;
+  private static final int SOURCE_V2_READERS = 2;
 
   private TableEnvironment streamTableEnv;
   private TableEnvironment batchTableEnv;
@@ -167,6 +184,87 @@ public class ITTestHoodieDataSource {
 
   @TempDir
   File tempFile;
+
+  @ParameterizedTest(name = "streaming={0}")
+  @ValueSource(booleans = {false, true})
+  @Timeout(180)
+  @ResourceLock("RecordingLocalFileSystem")
+  void testMetadataIoWithManySplits(boolean streaming) throws Exception {
+    Configuration writerConf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    writerConf.set(FlinkOptions.METADATA_ENABLED, false);
+    // Append mode assigns streaming splits by split number, so both readers get work.
+    writerConf.set(FlinkOptions.OPERATION, "insert");
+    int splits = 24;
+    List<RowData> expected = new ArrayList<>();
+    for (int i = 0; i < splits; i++) {
+      expected.add(TestData.insertRow(StringData.fromString("id" + i), StringData.fromString("name" + i), i,
+          TimestampData.fromEpochMillis(i), StringData.fromString("par" + i)));
+    }
+    TestData.writeData(expected, writerConf);
+
+    RecordingLocalFileSystem.reset();
+    try (RecordingLocalFileSystem.Scope ignored = RecordingLocalFileSystem.withScope(ITTestHoodieDataSource::inReader)) {
+      DataStream<Row> rows = readWithSourceV2(writerConf, streaming);
+      // Ask for one extra bounded row to also check end-of-input. A streaming source does not end.
+      List<Tuple2<Integer, Row>> records = rows.map(new TagReader())
+          .returns(Types.TUPLE(Types.INT, rows.getType())).executeAndCollect(streaming ? splits : splits + 1);
+      assertRowsEquals(records.stream().map(record -> record.f1).collect(Collectors.toList()), expected);
+      if (streaming) {
+        assertEquals(SOURCE_V2_READERS, records.stream().map(record -> record.f0).distinct().count());
+      }
+
+      Predicate<Call> dataOpen = Call.inScope().and(Call.operation("open")).and(Call.pathEndsWith(".parquet"))
+          .and(Call.underMetaFolder().negate());
+      assertEquals(splits, RecordingLocalFileSystem.getCalls(dataOpen).stream().map(Call::getPath).distinct().count(),
+          "Every planned file group should have a recorded reader-side data open");
+      Predicate<Call> properties = Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"));
+      Predicate<Call> timeline = Call.operation("listStatus", "listLocatedStatus").and(Call.pathEndsWith("/.hoodie/timeline"));
+      for (Predicate<Call> metadata : Arrays.asList(properties, timeline)) {
+        assertTrue(RecordingLocalFileSystem.count(Call.inScope().negate().and(metadata)) > 0, "Expected planning/discovery I/O");
+        Predicate<Call> readerIo = Call.inScope().and(metadata);
+        assertEquals(0, RecordingLocalFileSystem.count(readerIo), () -> RecordingLocalFileSystem.describe(readerIo));
+      }
+    } finally {
+      RecordingLocalFileSystem.reset();
+    }
+  }
+
+  @ParameterizedTest(name = "streaming={0}")
+  @ValueSource(booleans = {false, true})
+  @Timeout(180)
+  @ResourceLock("RecordingLocalFileSystem")
+  void testPreV8UncommittedLogBlock(boolean streaming) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode());
+    conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    conf.set(FlinkOptions.METADATA_ENABLED, false);
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
+    RowData original = TestData.DATA_SET_INSERT.get(0);
+    RowData otherPartition = TestData.DATA_SET_INSERT.get(2);
+    TestData.writeData(Collections.singletonList(original), conf);
+    TestData.writeData(Collections.singletonList(TestData.DATA_SET_UPDATE_INSERT.get(0)), conf);
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    HoodieInstant update = metaClient.getCommitsTimeline().filterCompletedInstants().lastInstant().get();
+    String updatedLog = metaClient.getActiveTimeline().readCommitMetadata(update).getWriteStats().get(0).getPath();
+    assertTrue(updatedLog.contains(".log."), "The update must be a log block");
+    // Advance the scan's upper bound past the update. Keep its physical block but mark it inflight:
+    // checking only the split's latest commit, rather than its committed instants, would emit age 24.
+    TestData.writeData(Collections.singletonList(otherPartition), conf);
+    metaClient.reloadActiveTimeline().revertToInflight(update);
+
+    try (RecordingLocalFileSystem.Scope ignored = RecordingLocalFileSystem.withScope(ITTestHoodieDataSource::inReader)) {
+      List<Row> actual = readWithSourceV2(conf, streaming).executeAndCollect(streaming ? 2 : 3);
+      assertRowsEquals(actual, Arrays.asList(original, otherPartition));
+      assertTrue(RecordingLocalFileSystem.count(Call.inScope().and(Call.operation("open")).and(Call.pathEndsWith(updatedLog))) > 0,
+          "The reader must open the log containing the uncommitted update");
+      Predicate<Call> listTimeline = Call.inScope().and(Call.operation("listStatus", "listLocatedStatus")).and(Call.pathEndsWith("/.hoodie"));
+      assertEquals(0, RecordingLocalFileSystem.count(listTimeline), () -> RecordingLocalFileSystem.describe(listTimeline));
+    } finally {
+      RecordingLocalFileSystem.reset();
+    }
+  }
 
   @ParameterizedTest
   @MethodSource("tableTypeAndBooleanTrueFalseParams")
@@ -4298,6 +4396,41 @@ public class ITTestHoodieDataSource {
       }
     }
     return totalRecords;
+  }
+
+  private static DataStream<Row> readWithSourceV2(Configuration writerConf, boolean streaming) {
+    Configuration conf = new Configuration(writerConf);
+    conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, true);
+    conf.set(FlinkOptions.READ_AS_STREAMING, streaming);
+    conf.set(FlinkOptions.READ_TASKS, SOURCE_V2_READERS);
+    if (streaming) {
+      conf.set(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST);
+    }
+    conf.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.FILE_IMPL_KEY, RecordingLocalFileSystem.class.getName());
+    conf.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.DISABLE_CACHE_KEY, "true");
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment().setParallelism(SOURCE_V2_READERS);
+    StreamTableEnvironment tables = StreamTableEnvironment.create(env);
+    tables.executeSql(TestConfigurations.getCreateHoodieTableDDL("t1", conf.toMap()));
+    return tables.toChangelogStream(tables.from("t1"));
+  }
+
+  // Reader initialization and snapshot delivery run on the source operator thread. Split I/O runs
+  // on a Flink fetcher. Capture both without depending on thread names or the order of discovery.
+  private static boolean inReader() {
+    for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+      String className = frame.getClassName();
+      if (className.equals(SourceOperator.class.getName()) || className.equals(SplitFetcher.class.getName())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static class TagReader extends RichMapFunction<Row, Tuple2<Integer, Row>> {
+    @Override
+    public Tuple2<Integer, Row> map(Row row) {
+      return Tuple2.of(RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext()), row);
+    }
   }
 
   /**

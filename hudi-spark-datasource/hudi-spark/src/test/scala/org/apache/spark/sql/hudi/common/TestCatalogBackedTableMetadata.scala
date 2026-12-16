@@ -24,8 +24,10 @@ import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.metadata.CatalogBackedTableMetadata
 import org.apache.hudi.storage.StoragePath
 
-import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertNull, assertTrue}
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
 import java.util.stream.Collectors
 
 /**
@@ -122,6 +124,70 @@ class TestCatalogBackedTableMetadata extends HoodieSparkSqlTestBase {
         Seq("4", "a4"),
         Seq("6", "a6")
       )
+
+      catalogBackedMetadata.close()
+    }
+  }
+
+  test("Test catalog-backed metadata is serializable for the file-system backed partition listing") {
+    withTempDir { tmp =>
+      val targetTable = generateTableName
+      val tablePath = s"${tmp.getCanonicalPath}/$targetTable"
+
+      spark.sql(
+        s"""
+           |create table $targetTable (
+           |  `id` string,
+           |  `name` string,
+           |  `ts` bigint,
+           |  `year` string,
+           |  `month` string
+           |) using hudi
+           | tblproperties (
+           |  'primaryKey' = 'id',
+           |  'type' = 'COW',
+           |  'preCombineField'='ts',
+           |  'hoodie.metadata.enable'='false'
+           | )
+           | partitioned by (`year`, `month`)
+           | location '$tablePath'
+        """.stripMargin)
+
+      spark.sql(
+        s"""
+           |INSERT INTO $targetTable VALUES
+           |  ('1', 'a1', 1000, '2024', '01'),
+           |  ('2', 'a2', 2000, '2024', '02')
+        """.stripMargin)
+
+      val metaClient = HoodieTableMetaClient.builder()
+        .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+        .setBasePath(tablePath)
+        .build()
+
+      val engine = new HoodieSparkEngineContext(spark.sparkContext)
+      val catalogBackedMetadata = new CatalogBackedTableMetadata(
+        engine, metaClient.getTableConfig, metaClient.getStorage, tablePath)
+      catalogBackedMetadata.getAllPartitionPaths
+
+      // An in-memory catalog hands back the table as it was created, and the storage properties of
+      // a ro/rt table are a `Map.withDefaultValue`, which cannot be serialized on all Scala
+      // versions. The file-system backed listing ships the metadata to the executors, so the
+      // catalog table must stay out of the serialized form.
+      val catalogTable = spark.sessionState.catalog.getTableMetadata(TableIdentifier(targetTable))
+      val catalogTableField = classOf[CatalogBackedTableMetadata].getDeclaredField("catalogTable")
+      catalogTableField.setAccessible(true)
+      catalogTableField.set(catalogBackedMetadata, catalogTable)
+
+      val serializedMetadata = new ByteArrayOutputStream()
+      val objectOutputStream = new ObjectOutputStream(serializedMetadata)
+      objectOutputStream.writeObject(catalogBackedMetadata)
+      objectOutputStream.close()
+
+      val deserializedMetadata = new ObjectInputStream(
+        new ByteArrayInputStream(serializedMetadata.toByteArray)).readObject()
+      assertNull(catalogTableField.get(deserializedMetadata),
+        "The catalog table should not be shipped to the executors")
 
       catalogBackedMetadata.close()
     }

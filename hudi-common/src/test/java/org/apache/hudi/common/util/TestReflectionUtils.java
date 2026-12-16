@@ -22,6 +22,7 @@ package org.apache.hudi.common.util;
 import org.apache.hudi.common.conflict.detection.DirectMarkerBasedDetectionStrategy;
 import org.apache.hudi.common.conflict.detection.EarlyConflictDetectionStrategy;
 import org.apache.hudi.common.conflict.detection.TimelineServerBasedDetectionStrategy;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathFilter;
@@ -33,6 +34,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.net.JarURLConnection;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -56,6 +58,8 @@ import static org.apache.hudi.common.util.ReflectionUtils.isSubClass;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -309,6 +313,51 @@ public class TestReflectionUtils {
       return supplier.get();
     } finally {
       Thread.currentThread().setContextClassLoader(original);
+    }
+  }
+
+  @Test
+  void testLoadClassRethrowsErrorFromConstructor() {
+    OutOfMemoryError error = new OutOfMemoryError("simulated");
+    assertSame(error, assertThrows(OutOfMemoryError.class, () -> ReflectionUtils.loadClass(
+        ThrowingClass.class.getName(), new Class<?>[] {Throwable.class}, error)));
+  }
+
+  @Test
+  void testLoadClassWrapsExceptionFromConstructor() {
+    IllegalStateException exception = new IllegalStateException("simulated");
+    HoodieException thrown = assertThrows(HoodieException.class, () -> ReflectionUtils.loadClass(
+        ThrowingClass.class.getName(), new Class<?>[] {Throwable.class}, exception));
+    assertTrue(thrown.getCause() instanceof InvocationTargetException);
+    assertSame(exception, thrown.getCause().getCause());
+  }
+
+  @Test
+  void testInvokeStaticMethodRethrowsError() {
+    StackOverflowError error = new StackOverflowError("simulated");
+    assertSame(error, assertThrows(StackOverflowError.class, () -> ReflectionUtils.invokeStaticMethod(
+        ThrowingClass.class.getName(), "throwIt", new Object[] {error}, Throwable.class)));
+  }
+
+  @Test
+  void testInvokeStaticMethodWrapsException() {
+    IllegalStateException exception = new IllegalStateException("simulated");
+    HoodieException thrown = assertThrows(HoodieException.class, () -> ReflectionUtils.invokeStaticMethod(
+        ThrowingClass.class.getName(), "throwIt", new Object[] {exception}, Throwable.class));
+    assertTrue(thrown.getCause() instanceof InvocationTargetException);
+    assertSame(exception, thrown.getCause().getCause());
+  }
+
+  /**
+   * Throws the given {@link Throwable} from its constructor or from a static method.
+   */
+  public static class ThrowingClass {
+    public ThrowingClass(Throwable toThrow) throws Throwable {
+      throw toThrow;
+    }
+
+    public static void throwIt(Throwable toThrow) throws Throwable {
+      throw toThrow;
     }
   }
 }

@@ -250,11 +250,15 @@ public class HoodieSource<T> extends FileIndexReader implements Source<T, Hoodie
               tableName, enumContext, splitProvider, discover, scanContext,
               enumeratorState == null ? Option.empty() : Option.of(enumeratorState));
     } else {
+      HoodieStaticSplitEnumerator enumerator = new HoodieStaticSplitEnumerator(
+          tableName, enumContext, splitProvider, scanContext, enumeratorState != null);
       if (enumeratorState == null) {
         List<HoodieSourceSplit> splits = createBatchHoodieSplits();
-        splitProvider.onDiscoveredSplits(splits);
+        if (!splits.isEmpty()) {
+          enumerator.addDiscoveredSplits(splits, scanContext.captureReaderTableState(metaClient));
+        }
       }
-      return new HoodieStaticSplitEnumerator(tableName, enumContext, splitProvider);
+      return enumerator;
     }
   }
 

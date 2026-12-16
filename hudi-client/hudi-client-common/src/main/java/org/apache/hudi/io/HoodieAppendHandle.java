@@ -509,8 +509,12 @@ public abstract class HoodieAppendHandle<T, I, K, O> extends HoodieWriteHandle<T
   protected void initNewStatus() {
     HoodieDeltaWriteStat prevStat = (HoodieDeltaWriteStat) this.writeStatus.getStat();
     HoodieDeltaWriteStat stat = prevStat.copy();
+    boolean secondaryKeysPreserved = this.writeStatus.getIndexStats().isSecondaryKeysPreserved();
     this.writeStatus = (WriteStatus) ReflectionUtils.loadClass(config.getWriteStatusClassName(),
         hoodieTable.shouldTrackSuccessRecords(), config.getWriteStatusFailureFraction(), hoodieTable.isMetadataTable());
+    // the new status covers the same secondary indexes, the handle adds their stats to the last status when it closes
+    secondaryIndexDefns.forEach(def -> this.writeStatus.getIndexStats().initSecondaryIndexStats(def.getIndexName()));
+    this.writeStatus.getIndexStats().setSecondaryKeysPreserved(secondaryKeysPreserved);
     this.writeStatus.setFileId(fileId);
     this.writeStatus.setPartitionPath(partitionPath);
     this.writeStatus.setStat(stat);

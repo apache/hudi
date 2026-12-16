@@ -288,6 +288,7 @@ public class IncrementalInputSplits implements Serializable {
     // version number should be monotonically increasing
     // fetch the instant offset by completion time
     String offsetToIssue = queryContext.getMaxCompletionTime();
+    List<MergeOnReadInputSplit> inputSplits;
 
     if (instantRange.isEmpty()) {
       // reading from the earliest, scans the partitions and files directly.
@@ -310,15 +311,13 @@ public class IncrementalInputSplits implements Serializable {
           readPartitions, pathInfoList, offsetToIssue, false);
       List<FileSlice> fileSlices = fileIndex.filterFileSlices(allFileSlices);
 
-      List<MergeOnReadInputSplit> inputSplits = getInputSplits(fileSlices, metaClient, endInstant, null);
-
-      return Result.instance(inputSplits, endInstant, offsetToIssue);
+      inputSplits = getInputSplits(fileSlices, metaClient, endInstant, null);
     } else {
-      List<MergeOnReadInputSplit> inputSplits = getIncInputSplits(
+      inputSplits = getIncInputSplits(
           metaClient, (org.apache.hadoop.conf.Configuration) metaClient.getStorageConf().unwrap(),
           commitTimeline, queryContext, instantRange.get(), endInstant, cdcEnabled);
-      return Result.instance(inputSplits, endInstant, offsetToIssue);
     }
+    return new Result(inputSplits, endInstant, offsetToIssue, queryContext.getActiveInstants().size());
   }
 
   /**
@@ -540,6 +539,10 @@ public class IncrementalInputSplits implements Serializable {
     private final String endInstant; // end instant to consume to
     private final String offset;     // monotonic increasing consumption offset
 
+    // The active timeline is the source of the undiscovered commit count, even for batches with no splits.
+    @Getter
+    private final int activeCommitCount;
+
     public static final Result EMPTY = instance(Collections.emptyList(), "");
 
     public boolean isEmpty() {
@@ -551,18 +554,19 @@ public class IncrementalInputSplits implements Serializable {
       return offset;
     }
 
-    private Result(List<MergeOnReadInputSplit> inputSplits, String endInstant, @Nullable String offset) {
+    private Result(List<MergeOnReadInputSplit> inputSplits, String endInstant, @Nullable String offset, int activeCommitCount) {
+      this.activeCommitCount = activeCommitCount;
       this.inputSplits = inputSplits;
       this.endInstant = endInstant;
       this.offset = offset;
     }
 
     public static Result instance(List<MergeOnReadInputSplit> inputSplits, String endInstant) {
-      return new Result(inputSplits, endInstant, null);
+      return new Result(inputSplits, endInstant, null, 0);
     }
 
     public static Result instance(List<MergeOnReadInputSplit> inputSplits, String endInstant, String offset) {
-      return new Result(inputSplits, endInstant, offset);
+      return new Result(inputSplits, endInstant, offset, 0);
     }
   }
 

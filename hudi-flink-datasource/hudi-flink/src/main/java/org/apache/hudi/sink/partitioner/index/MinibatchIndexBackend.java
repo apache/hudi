@@ -42,6 +42,13 @@ public interface MinibatchIndexBackend extends GlobalIndexBackend {
   Map<String, HoodieRecordGlobalLocation> get(List<String> recordKeys) throws IOException;
 
   /**
+   * Loads locations for subsequent single-key lookups. Backends can skip collecting the batch result.
+   */
+  default void warmup(List<String> recordKeys) throws IOException {
+    get(recordKeys);
+  }
+
+  /**
    * Updates locations for a batch of record keys.
    *
    * @param recordKeysAndLocations record-key and location pairs to write into the backend

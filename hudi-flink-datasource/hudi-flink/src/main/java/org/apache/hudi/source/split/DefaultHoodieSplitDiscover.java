@@ -30,7 +30,6 @@ import org.apache.hadoop.conf.Configuration;
 
 import javax.annotation.Nullable;
 
-import java.time.Instant;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
@@ -60,35 +59,46 @@ public class DefaultHoodieSplitDiscover implements HoodieContinuousSplitDiscover
   }
 
   @Override
-  public HoodieContinuousSplitBatch discoverSplits(String lastInstant) {
+  public synchronized HoodieContinuousSplitBatch discoverSplits(String lastInstant) {
+    if (metaClient != null) {
+      // Reload before planning: even the timeline layout used for discovery comes from these properties.
+      // The first poll that sees a table loads them in getOrCreateMetaClient instead.
+      metaClient.reloadTableConfig();
+    }
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null) {
       return HoodieContinuousSplitBatch.EMPTY;
     }
 
-    return incrementalInputSplits.inputHoodieSourceSplits(client, lastInstant, scanContext.isCdcEnabled());
+    // inputHoodieSourceSplits reloads the client's timeline. Keep it pinned through capture, even if
+    // an asynchronous read-lag calculation from a previous (paused) poll wants to refresh it.
+    HoodieContinuousSplitBatch batch = incrementalInputSplits.inputHoodieSourceSplits(
+        client, lastInstant, scanContext.isCdcEnabled());
+    if (!batch.getSplits().isEmpty()) {
+      batch.setReaderTableState(scanContext.captureReaderTableState(client));
+    }
+    return batch;
   }
 
   @Override
-  @Nullable
-  public Instant getOldestUndiscovered(@Nullable String offset, boolean reloadTimeline) {
+  public synchronized UndiscoveredCommits getUndiscoveredCommits(@Nullable String offset, boolean reloadTimeline) {
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null || offset == null) {
-      return null;
+      return UndiscoveredCommits.EMPTY;
     }
     if (reloadTimeline) {
       client.reloadActiveTimeline();
     }
-    return SplitReadLagUtils.getOldestUndiscovered(client, scanContext, offset);
+    return SplitReadLagUtils.getUndiscoveredCommits(client, scanContext, offset);
   }
 
   @Override
-  public Map<String, Instant> getSplitCompletionTimes(Collection<HoodieSourceSplit> splits) {
+  public synchronized Map<String, SplitLagInfo> getSplitLagInfo(Collection<HoodieSourceSplit> splits) {
     HoodieTableMetaClient client = getOrCreateMetaClient();
     if (client == null || splits.isEmpty()) {
       return Collections.emptyMap();
     }
-    return SplitReadLagUtils.getSplitCompletionTimes(client, splits);
+    return SplitReadLagUtils.getSplitLagInfo(client, splits);
   }
 
   @VisibleForTesting
