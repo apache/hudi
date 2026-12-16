@@ -840,12 +840,17 @@ public class TestHudiSmokeTest
                 .withPartitionStatsIndexEnabled(false)
                 .build();
         MaterializedResult totalRes = getQueryRunner().execute(session, "SELECT * FROM " + table);
-        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE country='SG' AND name='a1'");
+        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE country='SG' AND id = 1");
         int totalSplits = totalRes.getStatementStats().get().getTotalSplits();
         int prunedSplits = prunedRes.getStatementStats().get().getTotalSplits();
         assertThat(prunedSplits).isLessThan(totalSplits);
         // With colstats file skipping, only 1 split should be returned
         assertThat(prunedSplits).isEqualTo(1);
+
+        // The stats of string columns are not trusted below table version 10, so both file groups of the partition are read
+        MaterializedResult stringRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE country='SG' AND name='a1'");
+        assertThat(stringRes.getStatementStats().get().getTotalSplits()).isEqualTo(2);
+        assertThat(stringRes.getRowCount()).isEqualTo(1);
     }
 
     @Test
@@ -859,8 +864,8 @@ public class TestHudiSmokeTest
                 .withSecondaryIndexEnabled(false)
                 .withPartitionStatsIndexEnabled(false)
                 .build();
-        MaterializedResult roTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + " where name = 'Alice'");
-        MaterializedResult rtTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + "_rt where name = 'Cathy'");
+        MaterializedResult roTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + " where age = 30");
+        MaterializedResult rtTableRes = getQueryRunner().execute(session, "SELECT id, name FROM " + HUDI_NON_PART_MOR + "_rt where age = 34");
 
         // verify ro table returns results from base file
         int roTableSplits = roTableRes.getStatementStats().get().getTotalSplits();
@@ -892,7 +897,7 @@ public class TestHudiSmokeTest
                 .withPartitionStatsIndexEnabled(false)
                 .withResolveColumnNameCasingEnabled(true)
                 .build();
-        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM  " + table + " WHERE name='Alice'");
+        MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM  " + table + " WHERE age=30");
         MaterializedResult totalRes = getQueryRunner().execute(session, "SELECT * FROM " + table);
         int totalSplits = totalRes.getStatementStats().get().getTotalSplits();
         int totalRows = totalRes.getRowCount();
@@ -905,7 +910,7 @@ public class TestHudiSmokeTest
         assertThat(prunedRows).isEqualTo(1);
 
         // A hidden-column conjunct must not cost the physical predicate its index pruning
-        MaterializedResult hiddenRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE name='Alice' AND \"$file_size\" > 0");
+        MaterializedResult hiddenRes = getQueryRunner().execute(session, "SELECT * FROM " + table + " WHERE age=30 AND \"$file_size\" > 0");
         assertThat(hiddenRes.getStatementStats().get().getTotalSplits()).isEqualTo(1);
         assertThat(hiddenRes.getRowCount()).isEqualTo(1);
     }
@@ -1027,12 +1032,14 @@ public class TestHudiSmokeTest
         MaterializedResult prunedRes = getQueryRunner().execute(session, "SELECT * FROM " + table
                 // Add a constraint that is in colstats
                 + " WHERE ts < 1001 " +
-                // Add a constraint that is in colstats
+                // Add a constraint that is in colstats and only holds in the SG partition
+                "AND id < 2 " +
+                // Add a constraint on a column whose stats are not trusted below table version 10
                 "AND price < 200.00 " +
                 // Add a constraint on a column that is not in colstats
                 "AND _hoodie_file_name = 'abc' " +
                 // Add a simple null check constraint
-                "AND id is not null");
+                "AND name is not null");
         int prunedSplits = prunedRes.getStatementStats().get().getTotalSplits();
 
         // Partition stats index is only available for table versions >= 8

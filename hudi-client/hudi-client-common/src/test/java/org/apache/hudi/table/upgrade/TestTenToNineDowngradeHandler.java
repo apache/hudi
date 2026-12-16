@@ -225,6 +225,18 @@ class TestTenToNineDowngradeHandler {
   }
 
   @Test
+  void downgradeDropsColumnStatsAndPartitionStats(@TempDir Path basePath) throws Exception {
+    // Version 10 writers store a null null count for a column a file holds no statistics for, which version 9
+    // writers fail on, whatever the indexed columns
+    HoodieTableMetaClient metaClient = TestNineToTenUpgradeHandler.tableWithColumnStatsAndPartitionStats(basePath, HoodieTableVersion.TEN);
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath.toString()).build();
+    new TenToNineDowngradeHandler().downgrade(writeConfig, new HoodieLocalEngineContext(metaClient.getStorageConf()), "002",
+        TestNineToTenUpgradeHandler.helperFor(metaClient));
+
+    TestNineToTenUpgradeHandler.assertColumnStatsAndPartitionStatsDropped(metaClient);
+  }
+
+  @Test
   void tableCreationBelowVersionTenRefusesFractionalSecondsInTimestampPartitionPaths(@TempDir Path basePath) {
     IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> HoodieTableMetaClient.newTableBuilder()
         .setTableType(HoodieTableType.COPY_ON_WRITE)

@@ -110,6 +110,16 @@ public class TestHudiNonProjectionCompatibleMerger
     }
 
     @Test
+    public void testNestedRecordWithNullOnlyMemberMerges()
+    {
+        // detail nests a null-only member, which Hive sync leaves out of the struct. Projected, it reads through its
+        // metastore type; the narrow projections above read it unprojected, typed from the table schema
+        assertQuery(
+                "SELECT key, detail.label FROM " + RT_TABLE_NAME + " ORDER BY key",
+                "VALUES ('k1', 'k1_updated_label'), ('k2', 'k2_base_label')");
+    }
+
+    @Test
     public void testPayloadOnlyReadOptimizedTableReturnsBaseFileValues()
     {
         assertQuery(

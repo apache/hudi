@@ -45,10 +45,15 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroReadSupport;
 import org.apache.parquet.avro.AvroSchemaConverter;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.NanoTime;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -66,10 +71,13 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.schema.HoodieSchemaUtils.METADATA_FIELD_SCHEMA;
 import static org.apache.hudi.metadata.HoodieIndexVersion.V1;
+import static org.apache.hudi.metadata.HoodieIndexVersion.V2;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -122,6 +130,29 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
     for (String rowKey : rowKeys) {
       assertTrue(filterInFile.mightContain(rowKey), "key should be found in bloom filter");
     }
+  }
+
+  @Test
+  void testReadColumnStatsAndCodecs() throws Exception {
+    String filePath = Paths.get(basePath, "codecs.parquet").toUri().toString();
+    writeParquetFile(BloomFilterTypeCode.SIMPLE.name(), filePath, Arrays.asList("a", "b", "c"));
+    HoodieStorage storage = HoodieTestUtils.getStorage(filePath);
+    Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> statsAndCodecs = parquetUtils.readColumnStatsAndCodecs(
+        storage, new StoragePath(filePath), HoodieRecord.RECORD_KEY_METADATA_FIELD, V1);
+    assertEquals(Collections.singleton("GZIP"), statsAndCodecs.getRight());
+    assertEquals(1, statsAndCodecs.getLeft().size());
+    HoodieColumnRangeMetadata<Comparable> keyStats = statsAndCodecs.getLeft().get(0);
+    assertEquals(HoodieRecord.RECORD_KEY_METADATA_FIELD, keyStats.getColumnName());
+    assertEquals("a", keyStats.getMinValue().toString());
+    assertEquals("c", keyStats.getMaxValue().toString());
+    assertEquals(3, keyStats.getValueCount());
+    // the stats match those read on their own
+    assertEquals(parquetUtils.readColumnStatsFromMetadata(storage, new StoragePath(filePath),
+        Collections.singletonList(HoodieRecord.RECORD_KEY_METADATA_FIELD), V1), statsAndCodecs.getLeft());
+    Pair<List<HoodieColumnRangeMetadata<Comparable>>, Set<String>> missing = parquetUtils.readColumnStatsAndCodecs(
+        storage, new StoragePath(filePath), "missing_column", V1);
+    assertTrue(missing.getLeft().isEmpty());
+    assertTrue(missing.getRight().isEmpty());
   }
 
   @Test
@@ -368,6 +399,120 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
         fileName, recordKeyField, minKey, maxKey, 0, totalCount);
     validateColumnRangeMetadata(columnRangeMetadataList.get(2),
         fileName, partitionPathField, partitionPath, partitionPath, 0, totalCount);
+  }
+
+  /**
+   * Parquet reads no min / max for a FLOAT / DOUBLE chunk holding NaN, and writes no statistics at all, null count
+   * included, for a chunk whose min and max reach 4 KB together. The values of such a chunk are unknown.
+   */
+  @ParameterizedTest
+  @MethodSource("columnChunksWithoutStatistics")
+  public void testReadColumnStatsOfChunkWithoutStatistics(HoodieSchemaType type, List<Object> values) throws Exception {
+    HoodieColumnRangeMetadata<Comparable> range = writeAndReadColumnStats(type, values);
+    assertFalse(range.hasStats());
+    assertNull(range.getMinValue());
+    assertNull(range.getMaxValue());
+    assertEquals(values.size(), range.getValueCount());
+  }
+
+  private static Stream<Arguments> columnChunksWithoutStatistics() {
+    String longValue = String.join("", Collections.nCopies(4095, "Y"));
+    return Stream.of(
+        Arguments.of(HoodieSchemaType.DOUBLE, Arrays.asList(300.0, Double.NaN, 301.0)),
+        Arguments.of(HoodieSchemaType.DOUBLE, Arrays.asList(Double.NaN, Double.NaN)),
+        Arguments.of(HoodieSchemaType.FLOAT, Arrays.asList(1.0f, null, Float.NaN)),
+        Arguments.of(HoodieSchemaType.STRING, Arrays.asList("Y", longValue)),
+        Arguments.of(HoodieSchemaType.STRING, Arrays.asList("Y", null, longValue)));
+  }
+
+  /**
+   * Parquet keeps the null count but drops the min / max of a column with an undefined sort order, for ex INT96:
+   * the values of a chunk holding a non-null value are unknown.
+   */
+  @Test
+  public void testReadColumnStatsOfChunkWithUndefinedSortOrder() throws Exception {
+    String filePath = writeInt96File("message rec { optional int96 v; }",
+        groups -> Arrays.asList(
+            groups.newGroup().append("v", new NanoTime(2460000, 1L)),
+            groups.newGroup(),
+            groups.newGroup().append("v", new NanoTime(2460001, 2L))));
+    HoodieColumnRangeMetadata<Comparable> range = readColumnStats(filePath);
+    assertFalse(range.hasStats());
+    assertNull(range.getMinValue());
+    assertNull(range.getMaxValue());
+    assertEquals(3L, range.getValueCount());
+  }
+
+  /**
+   * Index version 2 has no value type for INT96: the column is left out, and the other columns keep their statistics.
+   */
+  @Test
+  public void testReadColumnStatsWithInt96ColumnAtIndexVersion2() throws Exception {
+    String filePath = writeInt96File("message rec { optional int96 v; optional int32 w; }",
+        groups -> Arrays.asList(
+            groups.newGroup().append("v", new NanoTime(2460000, 1L)).append("w", 2),
+            groups.newGroup().append("v", new NanoTime(2460001, 2L)).append("w", 5)));
+    List<HoodieColumnRangeMetadata<Comparable>> ranges = parquetUtils.readColumnStatsFromMetadata(
+        HoodieTestUtils.getStorage(filePath), new StoragePath(filePath), Arrays.asList("v", "w"), V2);
+    assertEquals(1, ranges.size());
+    assertEquals("w", ranges.get(0).getColumnName());
+    assertEquals(2, ranges.get(0).getMinValue());
+    assertEquals(5, ranges.get(0).getMaxValue());
+  }
+
+  @Test
+  public void testReadColumnStatsOfBoundedOrNullOnlyChunk() throws Exception {
+    // Still bounded: min "Y" and max together stay below 4 KB
+    HoodieColumnRangeMetadata<Comparable> strings = writeAndReadColumnStats(HoodieSchemaType.STRING,
+        Arrays.asList("Y", null, String.join("", Collections.nCopies(4094, "Y"))));
+    assertTrue(strings.hasStats());
+    assertEquals("Y", strings.getMinValue());
+    assertEquals(String.join("", Collections.nCopies(4094, "Y")), strings.getMaxValue());
+    assertEquals(1L, strings.getNullCount());
+
+    for (HoodieSchemaType type : Arrays.asList(HoodieSchemaType.DOUBLE, HoodieSchemaType.STRING)) {
+      HoodieColumnRangeMetadata<Comparable> nulls = writeAndReadColumnStats(type, Arrays.asList(null, null));
+      assertTrue(nulls.hasStats());
+      assertNull(nulls.getMinValue());
+      assertNull(nulls.getMaxValue());
+      assertEquals(2L, nulls.getNullCount());
+      assertEquals(2L, nulls.getValueCount());
+    }
+  }
+
+  private String writeInt96File(String messageType, Function<SimpleGroupFactory, List<Group>> rows) throws Exception {
+    MessageType schema = MessageTypeParser.parseMessageType(messageType);
+    String filePath = new StoragePath(basePath, UUID.randomUUID() + ".parquet").toString();
+    try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new Path(filePath)).withType(schema).build()) {
+      for (Group row : rows.apply(new SimpleGroupFactory(schema))) {
+        writer.write(row);
+      }
+    }
+    return filePath;
+  }
+
+  private HoodieColumnRangeMetadata<Comparable> writeAndReadColumnStats(HoodieSchemaType type, List<Object> values) throws Exception {
+    HoodieSchema schema = HoodieSchema.createRecord("rec", "", "", false, Collections.singletonList(
+        HoodieSchemaField.of("v", HoodieSchema.createNullable(type), "", HoodieSchema.NULL_VALUE)));
+    String filePath = new StoragePath(basePath, UUID.randomUUID() + ".parquet").toString();
+    HoodieAvroWriteSupport writeSupport = new HoodieAvroWriteSupport(
+        new AvroSchemaConverter().convert(schema.toAvroSchema()), schema, Option.empty(), new Properties());
+    try (ParquetWriter writer = new ParquetWriter(new Path(filePath), writeSupport, CompressionCodecName.GZIP,
+        120 * 1024 * 1024, ParquetWriter.DEFAULT_PAGE_SIZE)) {
+      for (Object value : values) {
+        GenericRecord rec = new GenericData.Record(schema.toAvroSchema());
+        rec.put("v", value);
+        writer.write(rec);
+      }
+    }
+    return readColumnStats(filePath);
+  }
+
+  private HoodieColumnRangeMetadata<Comparable> readColumnStats(String filePath) {
+    List<HoodieColumnRangeMetadata<Comparable>> ranges = parquetUtils.readColumnStatsFromMetadata(
+        HoodieTestUtils.getStorage(filePath), new StoragePath(filePath), Collections.singletonList("v"), V1);
+    assertEquals(1, ranges.size());
+    return ranges.get(0);
   }
 
   private HoodieSchema getSchema(String recordKeyField, String partitionPathField, String dataField) {

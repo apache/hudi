@@ -233,7 +233,8 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
       log.info("RDD PreppedRecords was persisted at: {}", inputRDD.getStorageLevel());
     }
 
-    HoodieData<HoodieRecord<T>> positionedRecords = HoodieIndexUtils.tagPositionsOfLocatedRecordsIfNeeded(inputRecords, operationType, config, table);
+    HoodieData<HoodieRecord<T>> positionedRecords = splitPreppedUpdates(
+        HoodieIndexUtils.tagPositionsOfLocatedRecordsIfNeeded(inputRecords, operationType, config, table));
     if (positionedRecords != inputRecords) {
       // Both the workload profile and the write read the positions, which come from reading base files
       positionedRecords.persist(config.getTaggedRecordStorageLevel(), context, HoodieDataCacheKey.of(config.getBasePath(), instantTime));
@@ -264,6 +265,15 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
       result.setSourceReadAndIndexDurationMs(sourceReadAndIndexDurationMs);
     }
     return result;
+  }
+
+  /**
+   * Rewrites the located records of a prepped upsert, which skip the write helper, the way the write helper rewrites
+   * the records the index locates in the {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS} write mode.
+   * The located records have their positions.
+   */
+  protected HoodieData<HoodieRecord<T>> splitPreppedUpdates(HoodieData<HoodieRecord<T>> positionedRecords) {
+    return positionedRecords;
   }
 
   /**

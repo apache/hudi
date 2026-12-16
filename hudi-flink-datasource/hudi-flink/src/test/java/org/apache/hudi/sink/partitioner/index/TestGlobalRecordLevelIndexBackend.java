@@ -30,7 +30,9 @@ import org.apache.hudi.utils.TestUtils;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.metrics.Gauge;
+import org.apache.flink.metrics.Histogram;
 import org.apache.flink.metrics.MetricGroup;
+import org.apache.flink.metrics.testutils.MetricListener;
 import org.apache.flink.runtime.clusterframework.types.ResourceID;
 import org.apache.flink.runtime.metrics.NoOpMetricRegistry;
 import org.apache.flink.runtime.metrics.groups.TaskManagerMetricGroup;
@@ -47,6 +49,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -58,8 +61,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -236,6 +241,49 @@ public class TestGlobalRecordLevelIndexBackend {
       assertEquals("par1", globalRecordLevelIndexBackend.get(Collections.singletonList("id2_0")).get("id2_0").getPartitionPath());
       assertEquals("par1", globalRecordLevelIndexBackend.get(Collections.singletonList("id3_0")).get("id3_0").getPartitionPath());
       assertEquals("par1", globalRecordLevelIndexBackend.get(Collections.singletonList("id4_0")).get("id4_0").getPartitionPath());
+    }
+  }
+
+  @Test
+  void testDefaultWarmupDelegatesToBatchLookup() throws IOException {
+    MinibatchIndexBackend backend = mock(MinibatchIndexBackend.class, CALLS_REAL_METHODS);
+    List<String> keys = Arrays.asList("id1", "id2", "id1");
+
+    backend.warmup(keys);
+
+    verify(backend).get(keys);
+  }
+
+  @Test
+  void testWarmupLoadsMissesAndCountsLookups() throws Exception {
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    try (GlobalRecordLevelIndexBackend backend = new GlobalRecordLevelIndexBackend(conf, -1)) {
+      MetricListener listener = new MetricListener();
+      backend.registerMetrics(listener.getMetricGroup());
+      Histogram hits = listener.getHistogram("localLookupKeysNum").get();
+      Histogram misses = listener.getHistogram("remoteLookupKeysNum").get();
+      Gauge<Double> ratio = listener.<Double>getGauge(FlinkIndexBackendMetrics.LOOKUP_CACHE_HIT_RATIO).get();
+
+      HoodieRecordGlobalLocation updated = new HoodieRecordGlobalLocation("par5", "002", "updated-file");
+      backend.update("id1", updated);
+      backend.warmup(Arrays.asList("id1", "id1", "id2", "new_key", "other_new_key"));
+      assertEquals(updated, backend.get("id1"));
+      assertEquals("par1", backend.get("id2").getPartitionPath());
+      assertNull(backend.get("new_key"));
+      assertEquals(2, hits.getStatistics().getMax());
+      assertEquals(3, misses.getStatistics().getMax());
+      assertEquals(2.0D / 5.0D, ratio.getValue().doubleValue());
+
+      backend.warmup(Arrays.asList("id1", "id2"));
+      assertEquals(2, hits.getCount());
+      assertEquals(1, misses.getCount());
+      assertEquals(1.0D, ratio.getValue().doubleValue());
+
+      backend.warmup(Collections.singletonList("new_key"));
+      assertNull(backend.get("new_key"));
+      assertEquals(0, hits.getStatistics().getMin());
+      assertEquals(1, misses.getStatistics().getMin());
+      assertEquals(0.0D, ratio.getValue().doubleValue());
     }
   }
 

@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Factory for {@link WriteProfile}.
@@ -119,13 +120,27 @@ public class WriteProfiles {
       List<HoodieCommitMetadata> metadataList,
       HoodieTableType tableType,
       boolean ignoreMissingFiles) {
+    return getFilesFromMetadata(basePath, hadoopConf, metadataList, tableType, ignoreMissingFiles, partition -> true);
+  }
+
+  /**
+   * Looks up files only in partitions accepted by the filter.
+   */
+  @Nullable
+  public static List<StoragePathInfo> getFilesFromMetadata(
+      Path basePath,
+      Configuration hadoopConf,
+      List<HoodieCommitMetadata> metadataList,
+      HoodieTableType tableType,
+      boolean ignoreMissingFiles,
+      Predicate<String> partitionFilter) {
     HoodieStorage storage = HoodieStorageUtils.getStorage(basePath.toString(), HadoopFSUtils.getStorageConf(hadoopConf));
     Map<String, StoragePathInfo> uniqueIdToInfoMap = new HashMap<>();
     // If a file has been touched multiple times in the given commits, the return value should keep the one
     // from the latest commit, so here we traverse in reverse order
     for (int i = metadataList.size() - 1; i >= 0; i--) {
-      for (Map.Entry<String, StoragePathInfo> entry : getFilesToRead(hadoopConf, metadataList.get(i),
-          basePath.toString(), tableType).entrySet()) {
+      for (Map.Entry<String, StoragePathInfo> entry : getFilesToRead(storage, metadataList.get(i),
+          basePath.toString(), tableType, partitionFilter).entrySet()) {
         if (StreamerUtil.isValidFile(entry.getValue())
             && !uniqueIdToInfoMap.containsKey(entry.getKey())) {
           if (StreamerUtil.fileExists(storage, entry.getValue().getPath())) {
@@ -140,16 +155,17 @@ public class WriteProfiles {
   }
 
   private static Map<String, StoragePathInfo> getFilesToRead(
-      Configuration hadoopConf,
+      HoodieStorage storage,
       HoodieCommitMetadata metadata,
       String basePath,
-      HoodieTableType tableType
+      HoodieTableType tableType,
+      Predicate<String> partitionFilter
   ) {
     switch (tableType) {
       case COPY_ON_WRITE:
-        return metadata.getFileIdToInfo(basePath);
+        return metadata.getFileIdToInfo(basePath, partitionFilter);
       case MERGE_ON_READ:
-        return metadata.getFullPathToInfo(HoodieStorageUtils.getStorage(basePath, HadoopFSUtils.getStorageConf(hadoopConf)), basePath);
+        return metadata.getFullPathToInfo(storage, basePath, partitionFilter);
       default:
         throw new AssertionError();
     }

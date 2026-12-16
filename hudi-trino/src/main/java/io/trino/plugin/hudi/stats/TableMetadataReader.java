@@ -56,21 +56,33 @@ public class TableMetadataReader
                 .flatMap(Collection::stream)
                 .collect(Collectors.groupingBy(HoodieMetadataColumnStats::getColumnName, Collectors.toList()))
                 .entrySet().stream()
-                .collect(Collectors.toMap(
-                        Map.Entry::getKey,
-                        e -> {
-                            long valueCount = 0L;
-                            long nullCount = 0L;
-                            long totalSize = 0L;
-                            long totalUncompressedSize = 0L;
-                            for (HoodieMetadataColumnStats stats : e.getValue()) {
-                                valueCount += stats.getValueCount();
-                                nullCount += stats.getNullCount();
-                                totalSize += stats.getTotalSize();
-                                totalUncompressedSize += stats.getTotalUncompressedSize();
-                            }
-                            return HoodieColumnRangeMetadata.create(
-                                    "", e.getKey(), null, null, nullCount, valueCount, totalSize, totalUncompressedSize, ValueMetadata.NULL_METADATA);
-                        }));
+                .collect(Collectors.toMap(Map.Entry::getKey, e -> getColumnRange(e.getKey(), e.getValue())));
+    }
+
+    /**
+     * Sums the counts and sizes of a column over the column stats of its files. The null count is
+     * {@link HoodieColumnRangeMetadata#UNKNOWN_NULL_COUNT} if a file holds no statistics for the column.
+     */
+    static HoodieColumnRangeMetadata getColumnRange(String columnName, List<HoodieMetadataColumnStats> columnStats)
+    {
+        long valueCount = 0L;
+        long nullCount = 0L;
+        boolean nullCountKnown = true;
+        long totalSize = 0L;
+        long totalUncompressedSize = 0L;
+        for (HoodieMetadataColumnStats stats : columnStats) {
+            valueCount += stats.getValueCount();
+            // A null null count marks a column the file holds no statistics for
+            if (stats.getNullCount() == null) {
+                nullCountKnown = false;
+            }
+            else {
+                nullCount += stats.getNullCount();
+            }
+            totalSize += stats.getTotalSize();
+            totalUncompressedSize += stats.getTotalUncompressedSize();
+        }
+        return HoodieColumnRangeMetadata.create(
+                "", columnName, null, null, nullCountKnown ? nullCount : HoodieColumnRangeMetadata.UNKNOWN_NULL_COUNT, valueCount, totalSize, totalUncompressedSize, ValueMetadata.NULL_METADATA);
     }
 }

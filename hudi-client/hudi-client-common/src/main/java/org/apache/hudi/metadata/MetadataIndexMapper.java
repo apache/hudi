@@ -59,6 +59,16 @@ public abstract class MetadataIndexMapper implements SerializableFunction<WriteS
     return records;
   }
 
+  /**
+   * Generates the post-processed metadata index records of the write statuses of a commit.
+   *
+   * @param writeStatuses the write statuses of the data table
+   * @return post-processed records
+   */
+  public HoodieData<HoodieRecord> generate(HoodieData<WriteStatus> writeStatuses) {
+    return postProcess(writeStatuses.flatMap(this));
+  }
+
   @Override
   public final Iterator<HoodieRecord> apply(WriteStatus writeStatus) throws Exception {
     return generateRecords(writeStatus).iterator();

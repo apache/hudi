@@ -115,7 +115,8 @@ object DeferredRecordIndexTestUtils {
 
   /**
    * Asserts the record index was sized from the given rows, per partition for the partitioned index and over the whole
-   * table for the global one, with the formula and the sizing configs the writer used.
+   * table for the global one, with the formula and the sizing configs the writer used. The writer has to set the entry
+   * size for the global index, which otherwise estimates it from the keys.
    */
   def assertRecordIndexSizedFrom(basePath: String,
                                  storageConf: StorageConfiguration[_],
@@ -123,8 +124,9 @@ object DeferredRecordIndexTestUtils {
                                  partitioned: Boolean,
                                  rowsPerPartition: java.util.Map[String, java.lang.Long]): Unit = {
     val metadataConfig = HoodieMetadataConfig.newBuilder().fromProperties(writeProps).build()
+    val entrySize: Int = metadataConfig.getIndexEntrySizeBytes.orElse(HoodieTableMetadataUtil.RECORD_INDEX_AVERAGE_RECORD_SIZE)
     val expectedFileGroupCount = (records: Long) => HoodieTableMetadataUtil.estimateFileGroupCount(
-      MetadataPartitionType.RECORD_INDEX, () => records, HoodieTableMetadataUtil.RECORD_INDEX_AVERAGE_RECORD_SIZE,
+      MetadataPartitionType.RECORD_INDEX, () => records, entrySize,
       if (partitioned) metadataConfig.getRecordLevelIndexMinFileGroupCount else metadataConfig.getGlobalRecordLevelIndexMinFileGroupCount,
       if (partitioned) metadataConfig.getRecordLevelIndexMaxFileGroupCount else metadataConfig.getGlobalRecordLevelIndexMaxFileGroupCount,
       metadataConfig.getRecordIndexGrowthFactor, metadataConfig.getRecordIndexMaxFileGroupSizeBytes)

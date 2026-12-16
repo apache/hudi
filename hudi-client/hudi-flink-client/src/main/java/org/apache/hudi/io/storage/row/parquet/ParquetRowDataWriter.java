@@ -288,9 +288,14 @@ public class ParquetRowDataWriter {
 
   private class VectorWriter implements FieldWriter {
     private final HoodieSchema.Vector vectorSchema;
+    private final ByteBuffer buffer;
+    // Parquet copies reused Binary values it retains (dictionary, statistics), so one buffer serves every write.
+    private final Binary binary;
 
     private VectorWriter(HoodieSchema.Vector vectorSchema) {
       this.vectorSchema = vectorSchema;
+      this.buffer = VectorConversionUtils.allocateVectorBuffer(vectorSchema);
+      this.binary = Binary.fromReusedByteArray(buffer.array());
     }
 
     @Override
@@ -304,8 +309,8 @@ public class ParquetRowDataWriter {
     }
 
     private void writeVector(ArrayData vectorArray) {
-      recordConsumer.addBinary(
-          Binary.fromReusedByteArray(VectorConversionUtils.encodeVectorArrayData(vectorArray, vectorSchema)));
+      VectorConversionUtils.encodeVectorArrayData(vectorArray, vectorSchema, buffer);
+      recordConsumer.addBinary(binary);
     }
   }
 

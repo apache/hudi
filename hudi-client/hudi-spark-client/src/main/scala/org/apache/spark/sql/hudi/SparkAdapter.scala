@@ -631,6 +631,12 @@ trait SparkAdapter extends Serializable {
    * Without the error class, it is the given exception.
    */
   def mergeCardinalityViolation(multipleMatches: HoodieMultipleMatchesException): Throwable = multipleMatches
+
+  /**
+   * Whether the type holds, at any depth, a string whose collation does not compare or order by its UTF-8 bytes,
+   * for ex `STRING COLLATE UTF8_LCASE`. Spark 3 has no collations.
+   */
+  def hasNonBinaryCollation(dataType: DataType): Boolean = false
 }
 
 /**

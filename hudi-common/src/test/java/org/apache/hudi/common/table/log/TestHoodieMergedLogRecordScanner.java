@@ -33,14 +33,17 @@ import org.apache.hudi.common.table.read.BufferedRecord;
 
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.IndexedRecord;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -51,6 +54,34 @@ import static org.mockito.Mockito.when;
 class TestHoodieMergedLogRecordScanner {
   @TempDir
   Path tempDir;
+
+  private final HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+
+  @BeforeEach
+  void setUp() {
+    when(metaClient.getTableConfig()).thenReturn(new HoodieTableConfig());
+  }
+
+  @Test
+  void testScannersExcludeCdcLogFiles() {
+    String inlineData = tempDir.resolve(".file-id_001.log.1_1-0-1").toString();
+    String nativePrefix = tempDir.resolve("file-id_1-0-1_002_1").toString();
+    String nativeData = nativePrefix + ".log.parquet";
+    String nativeDeletes = nativePrefix + ".deletes.parquet";
+    List<String> logPaths = Arrays.asList(
+        inlineData, inlineData + ".cdc", nativeData, nativePrefix + ".cdc.parquet", nativeDeletes);
+    List<String> expected = Arrays.asList(inlineData, nativeData, nativeDeletes);
+
+    HoodieUnMergedLogRecordScanner unmerged = HoodieUnMergedLogRecordScanner.newBuilder()
+        .withTableMetaClient(metaClient)
+        .withLogFilePaths(logPaths)
+        .build();
+    try (HoodieMergedLogRecordScanner merged = scanner(schema("scan"), new HoodiePreCombineAvroRecordMerger(), logPaths)) {
+      assertAll(
+          () -> assertEquals(expected, merged.logFilePaths, "Merged scanner log paths"),
+          () -> assertEquals(expected, unmerged.logFilePaths, "Unmerged scanner log paths"));
+    }
+  }
 
   @Test
   void testSchemaCacheIsOwnedByEachScanner() throws Exception {
@@ -69,8 +100,8 @@ class TestHoodieMergedLogRecordScanner {
       return new HoodiePreCombineAvroRecordMerger().merge(older, newer, context, invocation.getArgument(3));
     });
 
-    try (HoodieMergedLogRecordScanner first = scanner(firstSchema, merger);
-         HoodieMergedLogRecordScanner second = scanner(secondSchema, merger)) {
+    try (HoodieMergedLogRecordScanner first = scanner(firstSchema, merger, Collections.emptyList());
+         HoodieMergedLogRecordScanner second = scanner(secondSchema, merger, Collections.emptyList())) {
       first.processNextRecord(record(firstSchema, "first-insert"));
       first.processNextRecord(record(firstSchema, "first-update"));
       second.processNextRecord(record(secondSchema, "second-insert"));
@@ -87,12 +118,11 @@ class TestHoodieMergedLogRecordScanner {
     }
   }
 
-  private HoodieMergedLogRecordScanner scanner(HoodieSchema schema, HoodieRecordMerger merger) {
-    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
-    when(metaClient.getTableConfig()).thenReturn(new HoodieTableConfig());
+  private HoodieMergedLogRecordScanner scanner(HoodieSchema schema, HoodieRecordMerger merger, List<String> logPaths) {
     return HoodieMergedLogRecordScanner.newBuilder()
         .withTableMetaClient(metaClient)
-        .withLogFilePaths(Collections.emptyList())
+        .withBasePath(tempDir.toString())
+        .withLogFilePaths(logPaths)
         .withReaderSchema(schema)
         .withMaxMemorySizeInBytes(1024L * 1024)
         .withSpillableMapBasePath(tempDir.toString())

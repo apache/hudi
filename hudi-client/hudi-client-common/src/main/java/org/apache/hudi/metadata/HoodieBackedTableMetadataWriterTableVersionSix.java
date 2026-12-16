@@ -121,8 +121,11 @@ public abstract class HoodieBackedTableMetadataWriterTableVersionSix<I, O> exten
 
   @Override
   String generateUniqueInstantTime(String initializationTime) {
-    // if its initialized via Async indexer, we don't need to alter the init time
-    HoodieTimeline dataIndexTimeline = dataMetaClient.getActiveTimeline().filter(instant -> instant.getAction().equals(HoodieTimeline.INDEXING_ACTION));
+    // if its initialized via Async indexer, whose instant is pending, we don't need to alter the init time.
+    // The instant of a completed indexing is not reused, as the metadata table already has a commit at that
+    // time, which would be rolled back.
+    HoodieTimeline dataIndexTimeline = dataMetaClient.getActiveTimeline().filter(
+        instant -> instant.getAction().equals(HoodieTimeline.INDEXING_ACTION) && !instant.isCompleted());
     if (HoodieTableMetadataUtil.isIndexingCommit(dataIndexTimeline, initializationTime)) {
       return initializationTime;
     }

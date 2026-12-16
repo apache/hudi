@@ -303,12 +303,16 @@ public class HoodieTableMetaClient implements Serializable {
   }
 
   /**
-   * Reloads the index definitions from storage before they are changed. The definitions are written as one file, so a
-   * change applied to the definitions this meta client loaded earlier would drop the definitions that another meta
-   * client of the table wrote since, for example the secondary index definition that the metadata writer registers
-   * during a commit before the commit updates the column stats index definition.
+   * Reloads the index definitions from storage, to see the definitions that another meta client of the table wrote
+   * since this one loaded them. For example the metadata writer registers a secondary index created through write
+   * options with its own meta client, and the write that creates the index must see it to index its own records.
+   *
+   * <p>The definitions are also reloaded before they are changed. They are written as one file, so a change applied
+   * to the definitions this meta client loaded earlier would drop the definitions that another meta client of the
+   * table wrote since, for example the secondary index definition that the metadata writer registers during a commit
+   * before the commit updates the column stats index definition.
    */
-  private void reloadIndexMetadata() {
+  public void reloadIndexMetadata() {
     StoragePath indexDefinitionPath = new StoragePath(getIndexDefinitionPath());
     try {
       Option<byte[]> bytesOpt = FileIOUtils.readDataFromPath(storage, indexDefinitionPath, true);
@@ -1385,6 +1389,15 @@ public class HoodieTableMetaClient implements Serializable {
         }
       }
       setTableFormatConfigs(properties);
+      // A writer of a table of a pluggable table format that names no index takes the default index of the format,
+      // so the index type or class the table is created with is kept for writers that do not read the catalog
+      if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(hoodieConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))) {
+        for (String indexKey : new String[] {"hoodie.index.type", "hoodie.index.class"}) {
+          if (!StringUtils.isNullOrEmpty(hoodieConfig.getString(indexKey))) {
+            this.others.put(indexKey, hoodieConfig.getString(indexKey));
+          }
+        }
+      }
 
       if (hoodieConfig.contains(HoodieTableConfig.DATABASE_NAME)) {
         setDatabaseName(hoodieConfig.getString(HoodieTableConfig.DATABASE_NAME));

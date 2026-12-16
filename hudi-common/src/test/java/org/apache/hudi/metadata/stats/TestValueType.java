@@ -163,6 +163,8 @@ public class TestValueType {
     assertEquals(value, roundTripped);
     // castToDecimal accepts an already-typed BigDecimal unchanged
     assertEquals(value, ValueType.castToDecimal(value, meta));
+    // unless the column's scale has grown since
+    assertEquals("12.3000", ValueType.castToDecimal(new BigDecimal("12.30"), ValueMetadata.DecimalMetadata.create(14, 4)).toString());
     // integer input scaled by the metadata scale
     assertEquals(new BigDecimal("1.00"), ValueType.castToDecimal(100, meta));
     assertThrows(UnsupportedOperationException.class, () -> ValueType.castToDecimal(new Object(), meta));

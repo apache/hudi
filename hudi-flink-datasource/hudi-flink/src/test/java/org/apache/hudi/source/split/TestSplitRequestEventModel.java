@@ -33,15 +33,24 @@ class TestSplitRequestEventModel {
   void testAllConstructorsAndAccessors() {
     SplitRequestEvent empty = new SplitRequestEvent();
     assertTrue(empty.finishedSplitIds().isEmpty());
+    assertTrue(empty.finishedSplitKeys().isEmpty());
     assertNull(empty.requesterHostname());
 
     SplitRequestEvent withoutHost = new SplitRequestEvent(Collections.singletonList("split-1"));
     assertEquals(Collections.singletonList("split-1"), withoutHost.finishedSplitIds());
+    assertEquals(Collections.singletonList("split-1"), withoutHost.finishedSplitKeys());
     assertNull(withoutHost.requesterHostname());
 
     SplitRequestEvent withHost = new SplitRequestEvent(
         Arrays.asList("split-1", "split-2"), "worker.example");
     assertEquals(Arrays.asList("split-1", "split-2"), withHost.finishedSplitIds());
+    assertEquals(Arrays.asList("split-1", "split-2"), withHost.finishedSplitKeys());
     assertEquals("worker.example", withHost.requesterHostname());
+
+    SplitRequestEvent withKeys = new SplitRequestEvent(
+        Collections.singletonList("0:file"), Collections.singletonList("0:file\0par1\0c1"), "worker.example");
+    assertEquals(Collections.singletonList("0:file"), withKeys.finishedSplitIds());
+    assertEquals(Collections.singletonList("0:file\0par1\0c1"), withKeys.finishedSplitKeys());
+    assertEquals("worker.example", withKeys.requesterHostname());
   }
 }

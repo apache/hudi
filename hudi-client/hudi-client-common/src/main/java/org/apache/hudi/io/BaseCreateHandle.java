@@ -42,6 +42,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileWriter;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieInsertException;
+import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 
@@ -89,18 +90,29 @@ public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, 
   }
 
   /**
-   * The update-as-delete-insert write mode inserts the new version of an updated record of a merge-on-read table into
-   * a new file group, where it gets the values on update of the format meta columns for the record it replaces, so
-   * the handle stores the columns in the files it writes in that mode, unless its records already have them.
+   * A record a write inserts into a new file group as the new version of a record it replaces in another one gets the
+   * values on update of the format meta columns for the replaced record, so the handle stores the columns in the files
+   * it writes for a write that inserts such records, see {@link #mayWriteReplacingRecords()}, unless its records
+   * already have them.
    */
   @Override
   protected List<FormatMetaColumn> getFormatMetaColumns() {
-    if (preserveMetadata || hoodieTable.isMetadataTable() || !config.shouldWriteUpdatesAsDeletesAndInserts()
-        || hoodieTable.getMetaClient().getTableType() != HoodieTableType.MERGE_ON_READ) {
+    if (preserveMetadata || hoodieTable.isMetadataTable() || !mayWriteReplacingRecords()) {
       return Collections.emptyList();
     }
     List<FormatMetaColumn> columns = hoodieTable.getMetaClient().getTableFormat().getFormatMetaColumns();
     return columns.isEmpty() || writeSchema.getField(columns.get(0).field().name()).isPresent() ? Collections.emptyList() : columns;
+  }
+
+  /**
+   * Whether the write may insert the new version of a record that replaces a record of another file group: the
+   * update-as-delete-insert write mode inserts the new version of an updated record of a merge-on-read table into
+   * another file group, and a global index that updates partition paths inserts a record moved to another partition
+   * into a file group of that partition.
+   */
+  protected boolean mayWriteReplacingRecords() {
+    return (config.shouldWriteUpdatesAsDeletesAndInserts() && hoodieTable.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ)
+        || HoodieIndexUtils.movesRecordsAcrossPartitions(config, hoodieTable);
   }
 
   /**

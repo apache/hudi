@@ -18,15 +18,22 @@
 
 package org.apache.hudi.io.storage.row;
 
+import org.apache.hudi.client.IndexStats;
+import org.apache.hudi.client.SecondaryIndexStats;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.metadata.HoodieIndexVersion;
+import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.HoodieSparkClientTestHarness;
@@ -42,10 +49,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.Random;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.getJavaVersion;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -130,6 +139,44 @@ public class TestHoodieRowCreateHandle extends HoodieSparkClientTestHarness {
       fileNames.add(handle.getFileName());
       // verify output
       assertOutput(writeStatus, size, fileId, partitionPath, instantTime, totalInputRows, fileNames, fileAbsPaths, populateMetaFields);
+    }
+  }
+
+  /**
+   * With streaming metadata writes, the handle tracks an insert to each secondary index of the table for every row it
+   * writes. A handle that preserves the metadata of the rows, as clustering does, keeps their secondary keys and tracks
+   * none.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRowCreateHandleTracksSecondaryIndexStats(boolean preserveMetadata) throws Exception {
+    HoodieWriteConfig config = SparkDatasetTestUtils.getConfigBuilder(basePath, timelineServicePort)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().withStreamingWriteEnabled(true).build())
+        .build();
+    String indexName = MetadataPartitionType.SECONDARY_INDEX.getPartitionPath() + "idx_random_int";
+    metaClient.buildIndexDefinition(HoodieIndexDefinition.newBuilder()
+        .withIndexName(indexName)
+        .withIndexType(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath())
+        .withVersion(HoodieIndexVersion.getCurrentVersion(HoodieTableVersion.current(), indexName))
+        .withSourceFields(Collections.singletonList("randomInt"))
+        .build());
+    HoodieTable table = HoodieSparkTable.create(config, context, metaClient);
+    String partitionPath = HoodieTestDataGenerator.DEFAULT_PARTITION_PATHS[0];
+    HoodieRowCreateHandle handle = new HoodieRowCreateHandle(table, config, partitionPath, UUID.randomUUID().toString(), "000",
+        RANDOM.nextInt(100000), RANDOM.nextLong(), RANDOM.nextLong(), SparkDatasetTestUtils.STRUCT_TYPE, preserveMetadata);
+    Dataset<Row> inputRows = SparkDatasetTestUtils.getRandomRows(sqlContext, 10, partitionPath, false);
+    IndexStats indexStats = writeAndGetWriteStatus(inputRows, handle).getIndexStats();
+
+    assertTrue(indexStats.coversSecondaryIndex(indexName));
+    if (preserveMetadata) {
+      assertTrue(indexStats.getSecondaryIndexStats().isEmpty());
+    } else {
+      List<String> expected = inputRows.collectAsList().stream()
+          .map(row -> row.getString(HoodieRecord.RECORD_KEY_META_FIELD_ORD) + "," + row.getAs("randomInt") + ",false")
+          .sorted().collect(Collectors.toList());
+      List<SecondaryIndexStats> stats = indexStats.getSecondaryIndexStats().get(indexName);
+      assertEquals(expected, stats.stream().map(stat -> stat.getRecordKey() + "," + stat.getSecondaryKeyValue() + "," + stat.isDeleted())
+          .sorted().collect(Collectors.toList()));
     }
   }
 
