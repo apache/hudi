@@ -93,8 +93,8 @@ tell us whether any event in a row group has more than two clicks.
 
 [Shredding](https://github.com/apache/parquet-format/blob/master/VariantShredding.md) moves
 selected fields into typed Parquet columns. Parquet can encode and compress them by type
-and record min/max statistics. If every count in a row group is in the typed column
-and the maximum is two, our query can skip that group. A full scan still reads every group.
+and record min/max statistics. A reader can use those bounds to skip row groups that
+cannot match a filter.
 
 Suppose we choose a string for `user` and an `INT64` for `clicks`. Alice's count goes into
 the integer column. Bob's `"n/a"` stays in `clicks.value`, the binary **residual** for that
@@ -155,7 +155,6 @@ When it asks for the full event, hudi-rs combines the typed fields with the resi
 </div>
 
 With table version 9, Rust callers can choose which fields to shred on each append or upsert.
-
 For Spark compatibility by version, see the [Variant engine support table](/docs/sql_ddl#engine-support-for-variant).
 
 ## Try It Out
@@ -373,7 +372,7 @@ ORDER BY id;
 ## Making Variant Scans Fast
 
 **Optimization 1: Reuse the typed array.** The filter above needs only the click count.
-Imagine a batch with Alice's original three clicks and Carol's seven, both stored as integers.
+Consider a batch with Alice's original three clicks and Carol's seven, both stored as integers.
 The streaming reader can reuse the array Parquet decoded without rebuilding either event.
 
 <div style={{ textAlign: 'center' }}>
@@ -439,11 +438,11 @@ hudi-rs skip row groups.
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 3,938.58 and 2,281.44, shredded 3,630.34 and 612.39. MOR unshredded 4,984.06 and 2,383.64, shredded 4,870.65 and 2,347.47." width="1000"/>
 </div>
 
-The biggest difference came from **shredded COW data sorted by quantity**. Only 24,288 rows
-qualified, and the reader could skip most groups. The Rust query took **612.39 ms** versus
+The biggest difference came from **shredded COW data sorted by the queried field**. Only 24,288 rows
+qualified, and the reader could skip most row groups. The Rust query took **612.39 ms** versus
 **3,630.34 ms** in Spark.
 
-Order matters here. If large and small quantities were scattered across the file, more groups
+Order matters here. If large and small values were scattered across the file, more row groups
 would straddle the threshold. In the MOR test every file group had a log update, so the reader
 checked the merged rows and selective scan times stayed close to full scan times.
 
