@@ -428,9 +428,9 @@ The selective scan matched about 5%. Both engines returned the same results in e
   <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.68 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
 </div>
 
-On these full scans, Spark took **1.4 to 1.9 times** as long as hudi-rs. With or without
-shredding, hudi-rs took about **2.3 seconds** to scan each table, so shredding did not
-speed up full scans. It helped when the filter let hudi-rs skip row groups.
+On these full scans, Spark took **1.4 to 1.9 times** as long as hudi-rs. Shredding had
+little effect on full scans. hudi-rs took about **2.3 seconds** across all four layouts.
+The largest improvement came from skipping row groups during selective scans.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 3,938.58 and 2,281.44, shredded 3,630.34 and 612.39. MOR unshredded 4,984.06 and 2,383.64, shredded 4,870.65 and 2,347.47." width="1000"/>
