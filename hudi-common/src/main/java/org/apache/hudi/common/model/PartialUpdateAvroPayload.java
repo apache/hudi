@@ -18,7 +18,7 @@
 
 package org.apache.hudi.common.model;
 
-import org.apache.hudi.common.avro.HoodieAvroUtils;
+import org.apache.hudi.common.avro.AvroRecordContext;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.OrderingValues;
@@ -262,7 +262,7 @@ public class PartialUpdateAvroPayload extends OverwriteNonDefaultsWithLatestAvro
     if (orderingFields != null) {
       Comparable oldOrderingVal = OrderingValues.create(
           orderingFields,
-          field -> (Comparable) HoodieAvroUtils.getNestedFieldVal((GenericRecord) record, field, true, false));
+          field -> (Comparable) AvroRecordContext.getOrderingValueFromIndexedRecord(record, field));
 
       // pick the payload with greater ordering value as insert record
       return oldOrderingVal != null

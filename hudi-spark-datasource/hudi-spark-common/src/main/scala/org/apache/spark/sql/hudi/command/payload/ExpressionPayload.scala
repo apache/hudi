@@ -20,7 +20,7 @@ package org.apache.spark.sql.hudi.command.payload
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.HoodieSchemaConversionUtils.{convertHoodieSchemaToDataType, convertStructTypeToHoodieSchema}
 import org.apache.hudi.SparkAdapterSupport.sparkAdapter
-import org.apache.hudi.common.avro.HoodieAvroUtils
+import org.apache.hudi.common.avro.AvroRecordContext
 import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodiePayloadProps, HoodieRecord, HoodieRecordPayload, OverwriteWithLatestAvroPayload}
 import org.apache.hudi.common.schema.{HoodieAvroSchemaCache, HoodieSchema, HoodieSchemaUtils}
 import org.apache.hudi.common.util.{BinaryUtil, ConfigUtils, HoodieRecordUtils, Option => HOption, OrderingValues, StringUtils, ValidationUtils}
@@ -188,7 +188,7 @@ class ExpressionPayload(@transient record: GenericRecord,
         val orderingValue = OrderingValues.create(
           orderingFields,
           JFunction.toJavaFunction[String, Comparable[_]](
-            field => HoodieAvroUtils.getNestedFieldVal(incomingRecord, field, true, false).asInstanceOf[Comparable[_]]))
+            field => AvroRecordContext.getOrderingValueFromIndexedRecord(incomingRecord, field).asInstanceOf[Comparable[_]]))
         val incomingRecordPayload = HoodieRecordUtils.loadPayload(originalPayload, incomingRecord, orderingValue)
           .asInstanceOf[HoodieRecordPayload[_ <: HoodieRecordPayload[_]]]
         incomingRecordPayload.combineAndGetUpdateValue(existingRecord, schema.getAvroSchema, properties)
