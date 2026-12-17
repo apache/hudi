@@ -155,7 +155,10 @@ public class RemoteHoodieTableFileSystemView implements SyncableFileSystemView, 
   public RemoteHoodieTableFileSystemView(HoodieTableMetaClient metaClient, FileSystemViewStorageConfig viewConf) {
     this.basePath = metaClient.getBasePath().toString();
     this.metaClient = metaClient;
-    this.timeline = metaClient.getActiveTimeline().filterCompletedAndCompactionInstants();
+    // Use the same filter as the timeline server's view (see RequestHandler): a pending
+    // log compaction must be part of the hashed timeline on both sides, otherwise the
+    // hashes never match and every request triggers a full sync of the server view.
+    this.timeline = metaClient.getActiveTimeline().filterCompletedOrMajorOrMinorCompactionInstants();
     this.timelineServiceClient = new TimelineServiceClient(viewConf);
     this.hasLocalFallback = viewConf.getStorageType() == FileSystemViewStorageType.REMOTE_FIRST;
   }
@@ -439,7 +442,7 @@ public class RemoteHoodieTableFileSystemView implements SyncableFileSystemView, 
     Map<String, String> paramsMap = getParams();
     try {
       // refresh the local timeline first.
-      this.timeline = metaClient.reloadActiveTimeline().filterCompletedAndCompactionInstants();
+      this.timeline = metaClient.reloadActiveTimeline().filterCompletedOrMajorOrMinorCompactionInstants();
       return executeRequest(REFRESH_TABLE_URL, paramsMap, BOOLEAN_TYPE_REFERENCE, RequestMethod.POST);
     } catch (IOException e) {
       throw new HoodieRemoteException(e);
