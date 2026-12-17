@@ -119,7 +119,7 @@ jobs:
   changes:
     name: Detect docs-only changes
     if: github.event_name == 'merge_group'
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -2230,7 +2230,7 @@ jobs:
   # this job too, since nothing ran that it could aggregate.
   java-ci-result:
     name: Java CI result
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     if: ${{ always() && !(github.event_name == 'push' && github.repository == 'apache/hudi' && github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/heads/release-') && github.ref != 'refs/heads/branch-0.x') }}
     permissions: {}
     needs:
