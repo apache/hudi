@@ -76,6 +76,8 @@ import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.plugin.hudi.HudiErrorCode.HUDI_BAD_DATA;
+import static io.trino.plugin.hudi.util.HoodieSchemaAvroSerializer.rowFieldIndex;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
@@ -824,7 +826,7 @@ final class TestHoodieSchemaAvroSerializer
         HoodieSchemaAvroSerializer serializer = new HoodieSchemaAvroSerializer(List.of(dataColumn("v", type)), prefilledValues(), recordSchema);
         assertThatThrownBy(() -> serializer.buildRecordInPage(new PageBuilder(List.of(type)), record))
                 .isInstanceOf(TrinoException.class)
-                .hasMessageContaining("multiple of 4 bytes");
+                .hasMessage("Vector field v has dimension 2 but holds 7 bytes, not 8");
 
         // A vector whose array does not hold exactly its dimension cannot be written as its fixed
         PageBuilder pageBuilder = new PageBuilder(List.of(type));
@@ -834,6 +836,113 @@ final class TestHoodieSchemaAvroSerializer
         assertThatThrownBy(() -> serializer.serialize(page, 0))
                 .isInstanceOf(TrinoException.class)
                 .hasMessageContaining("dimension 2");
+    }
+
+    /**
+     * A vector value of another byte length than its field's fixed is rejected, even when the length is a whole number
+     * of elements: it would otherwise read as an array of another dimension.
+     */
+    @Test
+    void testVectorOfAnotherSizeIsRejected()
+    {
+        HoodieSchema vectorSchema = HoodieSchema.createVector(2, HoodieSchema.Vector.VectorElementType.FLOAT);
+        Schema recordSchema = HoodieSchema.createRecord("rec", null, null, List.of(HoodieSchemaField.of("v", vectorSchema))).toAvroSchema();
+        Type type = TYPE_MAPPER.toTypeSystem(vectorSchema);
+        GenericData.Record record = new GenericData.Record(recordSchema);
+        // Three floats, in a fixed of another schema than the field's
+        record.put("v", new GenericData.Fixed(Schema.createFixed("wider", null, null, 12), new byte[12]));
+
+        HoodieSchemaAvroSerializer serializer = new HoodieSchemaAvroSerializer(List.of(dataColumn("v", type)), prefilledValues());
+        assertThatThrownBy(() -> serializer.buildRecordInPage(new PageBuilder(List.of(type)), record))
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HUDI_BAD_DATA.toErrorCode()))
+                .hasMessage("Vector field v has dimension 2 but holds 12 bytes, not 8");
+    }
+
+    /**
+     * A time is a time of day: a raw time-millis or time-micros outside [0, one day) is rejected, including one whose
+     * scaling to picoseconds would overflow.
+     */
+    @ParameterizedTest
+    @MethodSource("timesOutOfRange")
+    void testTimeOutOfRangeIsRejected(HoodieSchema fieldSchema, Type type, Object value)
+    {
+        assertThatThrownBy(() -> buildSingleFieldRecordInPage(fieldSchema, type, value))
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HUDI_BAD_DATA.toErrorCode()))
+                .hasMessage("Time value %s of field f is out of range for a time of day".formatted(value));
+    }
+
+    static Stream<Arguments> timesOutOfRange()
+    {
+        return Stream.of(
+                Arguments.of(HoodieSchema.createTimeMillis(), TIME_MILLIS, -1),
+                Arguments.of(HoodieSchema.createTimeMillis(), TIME_MILLIS, 86_400_000),
+                Arguments.of(HoodieSchema.createTimeMicros(), TIME_MICROS, -1L),
+                Arguments.of(HoodieSchema.createTimeMicros(), TIME_MICROS, 86_400_000_000L),
+                Arguments.of(HoodieSchema.createTimeMicros(), TIME_MICROS, Long.MAX_VALUE));
+    }
+
+    /**
+     * A timestamp the column type cannot hold is rejected as bad data, whether it overflows on the way to microseconds
+     * or its milliseconds do not fit a short timestamp with time zone.
+     */
+    @ParameterizedTest
+    @MethodSource("timestampsOutOfRange")
+    void testTimestampOutOfRangeIsRejected(HoodieSchema fieldSchema, Type type, Object value, Class<? extends Exception> cause)
+    {
+        assertThatThrownBy(() -> buildSingleFieldRecordInPage(fieldSchema, type, value))
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HUDI_BAD_DATA.toErrorCode()))
+                .hasMessage("Timestamp value %s of field f is out of range for %s".formatted(value, type))
+                .hasCauseInstanceOf(cause);
+    }
+
+    static Stream<Arguments> timestampsOutOfRange()
+    {
+        return Stream.of(
+                Arguments.of(HoodieSchema.createTimestampMillis(), TIMESTAMP_TZ_MILLIS, Long.MAX_VALUE, ArithmeticException.class),
+                Arguments.of(HoodieSchema.createLocalTimestampMillis(), TIMESTAMP_MILLIS, Long.MAX_VALUE, ArithmeticException.class),
+                Arguments.of(HoodieSchema.createTimestampMicros(), TIMESTAMP_TZ_MICROS, Instant.MAX, ArithmeticException.class),
+                Arguments.of(HoodieSchema.createLocalTimestampMicros(), TIMESTAMP_MICROS, LocalDateTime.MAX, ArithmeticException.class),
+                // Fits in microseconds, but a short timestamp with time zone packs its milliseconds into 52 bits
+                Arguments.of(HoodieSchema.createTimestampMillis(), TIMESTAMP_TZ_MILLIS, 1L << 51, IllegalArgumentException.class));
+    }
+
+    private static void buildSingleFieldRecordInPage(HoodieSchema fieldSchema, Type type, Object value)
+    {
+        Schema recordSchema = HoodieSchema.createRecord("rec", null, null, List.of(HoodieSchemaField.of("f", fieldSchema))).toAvroSchema();
+        GenericData.Record record = new GenericData.Record(recordSchema);
+        record.put("f", value);
+        new HoodieSchemaAvroSerializer(List.of(dataColumn("f", type)), prefilledValues())
+                .buildRecordInPage(new PageBuilder(List.of(type)), record);
+    }
+
+    @Test
+    void testRowFieldIndexPrefersTheExactName()
+    {
+        RowType rowType = RowType.rowType(RowType.field("foo", VARCHAR), RowType.field("FOO", BIGINT), RowType.field("Bar", BIGINT));
+        assertThat(rowFieldIndex(rowType, "foo")).isEqualTo(0);
+        assertThat(rowFieldIndex(rowType, "FOO")).isEqualTo(1);
+        assertThat(rowFieldIndex(rowType, "Foo")).isEqualTo(0);
+        assertThat(rowFieldIndex(rowType, "bar")).isEqualTo(2);
+        assertThat(rowFieldIndex(rowType, "baz")).isEqualTo(-1);
+    }
+
+    /**
+     * A nested record whose field names differ only in case keeps each field's value and type through the round trip.
+     */
+    @Test
+    void testRecordWithFieldNamesDifferingInCaseRoundTrips()
+            throws IOException
+    {
+        HoodieSchema casedSchema = HoodieSchema.createRecord("cased", null, null, List.of(
+                HoodieSchemaField.of("foo", HoodieSchema.create(HoodieSchemaType.STRING)),
+                HoodieSchemaField.of("FOO", HoodieSchema.create(HoodieSchemaType.LONG))));
+        TypeCase typeCase = new TypeCase("record with fields foo and FOO", casedSchema,
+                output -> ((RowBlockBuilder) output).buildEntry(fields -> {
+                    VARCHAR.writeSlice(fields.get(0), utf8Slice("s"));
+                    BIGINT.writeLong(fields.get(1), 7);
+                }),
+                record(casedSchema, "s", 7L));
+        assertRoundTrip(typeCase, casedSchema, false);
     }
 
     private static void assertPageEquals(List<Type> types, Page actual, Page expected)

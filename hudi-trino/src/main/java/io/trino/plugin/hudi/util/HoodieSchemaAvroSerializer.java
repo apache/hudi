@@ -85,6 +85,7 @@ import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
@@ -523,7 +524,7 @@ public class HoodieSchemaAvroSerializer
             case ARRAY -> arrayToBlock(fieldName, schema, columnType(fieldName, schema, type, ArrayType.class));
             case MAP -> mapToBlock(fieldName, schema, columnType(fieldName, schema, type, MapType.class));
             case RECORD, BLOB, VARIANT -> recordToBlock(fieldName, schema, columnType(fieldName, schema, type, RowType.class));
-            case VECTOR -> vectorToBlock(fieldName, schema, vectorColumnType(fieldName, (HoodieSchema.Vector) schema, type));
+            case VECTOR -> vectorToBlock(fieldName, (HoodieSchema.Vector) schema, vectorColumnType(fieldName, (HoodieSchema.Vector) schema, type));
             // Unreachable: nonNullSchema rejects complex unions and getNonNullType() unwraps ["null", T]
             case UNION -> throw unsupported(fieldName, schema, "Trino has no union type");
             case NULL -> throw unsupported(fieldName, schema, "Trino has no null type");
@@ -576,7 +577,13 @@ public class HoodieSchemaAvroSerializer
     private static long picosOfDay(String fieldName, HoodieSchema schema, Object value, long picosPerUnit)
     {
         return switch (value) {
-            case Number units -> units.longValue() * picosPerUnit;
+            case Number units -> {
+                long unitsOfDay = units.longValue();
+                if (unitsOfDay < 0 || unitsOfDay >= PICOSECONDS_PER_DAY / picosPerUnit) {
+                    throw new TrinoException(HUDI_BAD_DATA, "Time value %s of field %s is out of range for a time of day".formatted(unitsOfDay, fieldName));
+                }
+                yield unitsOfDay * picosPerUnit;
+            }
             case LocalTime time -> time.toNanoOfDay() * PICOSECONDS_PER_NANOSECOND;
             default -> throw unexpectedValue(fieldName, schema, value);
         };
@@ -586,7 +593,7 @@ public class HoodieSchemaAvroSerializer
     {
         if (schema.isUtcAdjusted()) {
             TimestampWithTimeZoneType timestampType = columnType(fieldName, schema, type, TimestampWithTimeZoneType.class);
-            return (value, output) -> {
+            return outOfRangeAsBadData(fieldName, timestampType, (value, output) -> {
                 long epochMicros = switch (value) {
                     case Number units -> epochMicros(schema, units);
                     case Instant instant -> multiplyExact(instant.getEpochSecond(), MICROSECONDS_PER_SECOND) + instant.getNano() / NANOSECONDS_PER_MICROSECOND;
@@ -600,10 +607,10 @@ public class HoodieSchemaAvroSerializer
                     int picosOfMilli = floorMod(epochMicros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
                     timestampType.writeObject(output, LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, picosOfMilli, UTC_KEY));
                 }
-            };
+            });
         }
         TimestampType timestampType = columnType(fieldName, schema, type, TimestampType.class);
-        return (value, output) -> {
+        return outOfRangeAsBadData(fieldName, timestampType, (value, output) -> {
             long epochMicros = switch (value) {
                 case Number units -> epochMicros(schema, units);
                 case LocalDateTime dateTime -> multiplyExact(dateTime.toEpochSecond(UTC), MICROSECONDS_PER_SECOND) + dateTime.getNano() / NANOSECONDS_PER_MICROSECOND;
@@ -614,6 +621,22 @@ public class HoodieSchemaAvroSerializer
             }
             else {
                 timestampType.writeObject(output, new LongTimestamp(epochMicros, 0));
+            }
+        });
+    }
+
+    /**
+     * Reports a timestamp the column type cannot hold as bad data: {@code multiplyExact} overflowing while scaling the
+     * value to microseconds, or {@code packDateTimeWithZone} rejecting milliseconds it cannot pack.
+     */
+    private static AvroToBlock outOfRangeAsBadData(String fieldName, Type type, AvroToBlock toBlock)
+    {
+        return (value, output) -> {
+            try {
+                toBlock.append(value, output);
+            }
+            catch (ArithmeticException | IllegalArgumentException e) {
+                throw new TrinoException(HUDI_BAD_DATA, "Timestamp value %s of field %s is out of range for %s".formatted(value, fieldName, type), e);
             }
         };
     }
@@ -756,9 +779,17 @@ public class HoodieSchemaAvroSerializer
         }
     }
 
-    private static AvroToBlock vectorToBlock(String fieldName, HoodieSchema schema, ArrayType type)
+    private static AvroToBlock vectorToBlock(String fieldName, HoodieSchema.Vector schema, ArrayType type)
     {
-        return (value, output) -> ParquetReadConversions.writeVector(type, asBinary(fieldName, schema, value), output);
+        int dimension = schema.getDimension();
+        int fixedSize = schema.getFixedSize();
+        return (value, output) -> {
+            Slice bytes = asBinary(fieldName, schema, value);
+            if (bytes.length() != fixedSize) {
+                throw new TrinoException(HUDI_BAD_DATA, "Vector field %s has dimension %s but holds %s bytes, not %s".formatted(fieldName, dimension, bytes.length(), fixedSize));
+            }
+            ParquetReadConversions.writeVector(type, bytes, output);
+        };
     }
 
     // Avro value shapes
@@ -860,11 +891,17 @@ public class HoodieSchemaAvroSerializer
     }
 
     /**
-     * The index of the row field named {@code name}, matched case-insensitively, or -1 if the row has no such field.
+     * The index of the row field named exactly {@code name}, else of the first row field whose name matches it
+     * case-insensitively, or -1 if the row has no such field.
      */
     public static int rowFieldIndex(RowType type, String name)
     {
         List<RowType.Field> fields = type.getFields();
+        for (int field = 0; field < fields.size(); field++) {
+            if (fields.get(field).getName().map(name::equals).orElse(false)) {
+                return field;
+            }
+        }
         for (int field = 0; field < fields.size(); field++) {
             if (fields.get(field).getName().map(name::equalsIgnoreCase).orElse(false)) {
                 return field;
