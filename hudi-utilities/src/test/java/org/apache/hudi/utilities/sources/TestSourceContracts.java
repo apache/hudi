@@ -86,7 +86,7 @@ class TestSourceContracts {
   /** A contract that marks the properties it prepares. */
   public static final class MarkingContract implements SourceContract {
     @Override
-    public TypedProperties prepareJob(TypedProperties props) {
+    public TypedProperties prepareJobProperties(TypedProperties props) {
       TypedProperties prepared = TypedProperties.copy(props);
       prepared.setProperty("hoodie.test.prepared", "true");
       return prepared;
@@ -100,7 +100,7 @@ class TestSourceContracts {
     }
 
     @Override
-    public TypedProperties prepareJob(TypedProperties props) {
+    public TypedProperties prepareJobProperties(TypedProperties props) {
       return props;
     }
   }
@@ -111,7 +111,7 @@ class TestSourceContracts {
     }
 
     @Override
-    public TypedProperties prepareJob(TypedProperties props) {
+    public TypedProperties prepareJobProperties(TypedProperties props) {
       return props;
     }
   }
@@ -121,7 +121,7 @@ class TestSourceContracts {
     TypedProperties props = new TypedProperties();
     for (String source : new String[] {null, "", " ", "missing.Source", JsonDFSSource.class.getName(),
         UninitializableSource.class.getName()}) {
-      assertSame(SourceContracts.NONE, SourceContracts.of(source), String.valueOf(source));
+      assertSame(SourceContracts.NONE, SourceContracts.forSource(source), String.valueOf(source));
     }
   }
 
@@ -131,12 +131,12 @@ class TestSourceContracts {
     TypedProperties props = new TypedProperties();
     props.setProperty("k", "v");
     List<String> chain = Collections.singletonList("user.Transformer");
-    assertSame(props, contract.prepareJob(props));
-    assertSame(chain, contract.transformerChain(chain));
-    assertNull(contract.transformerChain(null));
-    assertTrue(contract.tableProperties().isEmpty());
-    contract.checkTable("/tmp/table", null);
-    contract.checkJob(null, null, chain, props, Option.empty(), Option.empty());
+    assertSame(props, contract.prepareJobProperties(props));
+    assertSame(chain, contract.resolveTransformerChain(chain));
+    assertNull(contract.resolveTransformerChain(null));
+    assertTrue(contract.getAdditionalTableProperties().isEmpty());
+    contract.validateTargetTable("/tmp/table", null);
+    contract.validatePreparedJob(null, null, chain, props, Option.empty(), Option.empty());
     assertEquals("v", props.getString("k"));
   }
 
@@ -144,27 +144,27 @@ class TestSourceContracts {
   void declaringSourceAndSubclassResolveWithoutInitialization() {
     TypedProperties props = new TypedProperties();
     for (Class<?> source : new Class<?>[] {DeclaringSource.class, DeclaringSubclass.class}) {
-      SourceContract contract = SourceContracts.of(" " + source.getName() + " ");
+      SourceContract contract = SourceContracts.forSource(" " + source.getName() + " ");
       assertTrue(contract instanceof MarkingContract, source.getName());
-      assertNotSame(contract, SourceContracts.of(source.getName()), "each job gets its own contract");
-      assertEquals("true", contract.prepareJob(props).getString("hoodie.test.prepared"));
+      assertNotSame(contract, SourceContracts.forSource(source.getName()), "each job gets its own contract");
+      assertEquals("true", contract.prepareJobProperties(props).getString("hoodie.test.prepared"));
       assertFalse(props.containsKey("hoodie.test.prepared"), "the caller's properties are not changed");
     }
-    assertSame(SourceContracts.NONE, SourceContracts.of(JsonDFSSource.class.getName()),
+    assertSame(SourceContracts.NONE, SourceContracts.forSource(JsonDFSSource.class.getName()),
         "a subclass's contract does not cover its superclass");
   }
 
   @Test
   void contractFailingToBuildPropagatesAsThrown() {
     IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-        () -> SourceContracts.of(RefusedSource.class.getName()));
+        () -> SourceContracts.forSource(RefusedSource.class.getName()));
     assertEquals("refused", refused.getMessage());
   }
 
   @Test
   void contractWithoutANoArgConstructorIsAConfigurationError() {
     HoodieException error = assertThrows(HoodieException.class,
-        () -> SourceContracts.of(MisdeclaredSource.class.getName()));
+        () -> SourceContracts.forSource(MisdeclaredSource.class.getName()));
     assertTrue(error.getMessage().contains(MisdeclaredSource.class.getName()), error.getMessage());
     assertTrue(error.getMessage().contains(NoDefaultConstructorContract.class.getName()), error.getMessage());
     assertTrue(error.getMessage().contains("public no-arg constructor"), error.getMessage());

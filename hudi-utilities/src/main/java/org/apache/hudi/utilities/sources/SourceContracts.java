@@ -40,7 +40,7 @@ public final class SourceContracts {
    *
    * @throws HoodieException when the declared contract class has no public no-arg constructor
    */
-  public static SourceContract of(String sourceClassName) {
+  public static SourceContract forSource(String sourceClassName) {
     if (StringUtils.isNullOrEmpty(sourceClassName)) {
       return NONE;
     }

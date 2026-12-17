@@ -331,8 +331,8 @@ public class StreamSync implements Serializable, Closeable {
     this.cfg = cfg;
     // the source's contract prepares the job before anything here reads its properties; properties the streamer service has
     // prepared pass through unchanged
-    this.sourceContract = SourceContracts.of(cfg.sourceClassName);
-    props = sourceContract.prepareJob(props);
+    this.sourceContract = SourceContracts.forSource(cfg.sourceClassName);
+    props = sourceContract.prepareJobProperties(props);
     this.hoodieSparkContext = hoodieSparkContext;
     this.sparkSession = sparkSession;
     this.storage = HoodieStorageUtils.getStorage(
@@ -359,14 +359,14 @@ public class StreamSync implements Serializable, Closeable {
     HoodieTableMetaClient metaClient = initializeMetaClient();
     // the contract's checks run before the source is built, so a job they refuse never builds its source; the chain's own syntax
     // is checked when the transformer is created, after it
-    sourceContract.checkTable(cfg.targetBasePath, metaClient.getTableConfig());
-    List<String> chain = sourceContract.transformerChain(cfg.transformerClassNames);
+    sourceContract.validateTargetTable(cfg.targetBasePath, metaClient.getTableConfig());
+    List<String> chain = sourceContract.resolveTransformerChain(cfg.transformerClassNames);
     if (sourceContract != SourceContracts.NONE) {
       // a source without a contract reads nothing more at start than without contracts
       TypedProperties jobProps = TypedProperties.copy(props);
       jobProps.setProperty(HoodieWriteConfig.BASE_PATH.key(), cfg.targetBasePath);
-      sourceContract.checkJob(hoodieSparkContext.jsc(), sparkSession, chain == null ? Collections.emptyList() : chain, jobProps,
-          userTargetSchema(), tableSchemaWithoutMetaFields(metaClient));
+      sourceContract.validatePreparedJob(hoodieSparkContext.jsc(), sparkSession, chain == null ? Collections.emptyList() : chain,
+          jobProps, userTargetSchema(), tableSchemaWithoutMetaFields(metaClient));
     }
     Source source = UtilHelpers.createSource(cfg.sourceClassName, props, hoodieSparkContext.jsc(), sparkSession, metrics, streamContext);
     this.formatAdapter = new SourceFormatAdapter(source, this.errorTableWriter, Option.of(props));
@@ -510,7 +510,7 @@ public class StreamSync implements Serializable, Closeable {
         DataSourceWriteOptions.PARTITION_EXTRACTOR_CLASS().key(),
         props.getString(HoodieSyncConfig.META_SYNC_PARTITION_EXTRACTOR_CLASS.key(),
             HoodieSyncConfig.META_SYNC_PARTITION_EXTRACTOR_CLASS.defaultValue()));
-    return tableBuilder.setAdditionalProperties(sourceContract.tableProperties())
+    return tableBuilder.setAdditionalProperties(sourceContract.getAdditionalTableProperties())
         .setTableType(cfg.tableType)
         .setTableName(cfg.targetTableName)
         .setArchiveLogFolder(TIMELINE_HISTORY_PATH.defaultValue())

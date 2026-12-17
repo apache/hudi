@@ -37,9 +37,9 @@ import java.util.Properties;
  * What a source requires of the Hudi Streamer job that reads it, applied when the job starts and before the source is built.
  * A source has a contract when its class declares one with {@link WithSourceContract}; every other source gets
  * {@link SourceContracts#NONE}, under which the streamer behaves as without contracts. A contract class has a public no-arg
- * constructor. {@link #prepareJob} is called first on every new contract; the other methods then answer for the job it
- * prepared. The streamer service and its sync each build their own contract, so a job is prepared and its table checked more
- * than once.
+ * constructor. {@link #prepareJobProperties} is called first on every new contract; the other methods then answer for the
+ * job it prepared. The streamer service and its sync each build their own contract, so a job is prepared and its table
+ * checked more than once.
  */
 @PublicAPIClass(maturity = ApiMaturityLevel.EVOLVING)
 public interface SourceContract {
@@ -50,14 +50,14 @@ public interface SourceContract {
    * properties (table type, payload class, merge mode, base file format) are read before the contract and are not prepared.
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  TypedProperties prepareJob(TypedProperties props);
+  TypedProperties prepareJobProperties(TypedProperties props);
 
   /**
    * Properties to persist when this source creates a new table, under keys of its own: the table builder refuses a key of a
    * defined table config.
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  default Properties tableProperties() {
+  default Properties getAdditionalTableProperties() {
     return new Properties();
   }
 
@@ -66,7 +66,7 @@ public interface SourceContract {
    * null (or empty) when the job configures none; a null or empty result runs no transformer.
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  default List<String> transformerChain(List<String> configured) {
+  default List<String> resolveTransformerChain(List<String> configured) {
     return configured;
   }
 
@@ -75,21 +75,22 @@ public interface SourceContract {
    * table. The sync also checks a table it has just created.
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  default void checkTable(String basePath, HoodieTableConfig tableConfig) {
+  default void validateTargetTable(String basePath, HoodieTableConfig tableConfig) {
   }
 
   /**
    * Checks the job before its source is built or any input is read; throws to refuse the job. Called only for a source with a
    * contract. The default accepts every job.
    *
-   * @param chain        the transformer chain the job runs, from {@link #transformerChain(List)}; empty when there is none
+   * @param chain        the transformer chain the job runs, from {@link #resolveTransformerChain(List)}; empty when there is
+   *                     none
    * @param props        the prepared job properties, with the target base path set
    * @param targetSchema the target schema of the job's schema provider, when it gives one
    * @param tableSchema  the table's latest writer schema without meta columns; empty for a new table, one with no commit, or
    *                     when the schema could not be read
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  default void checkJob(JavaSparkContext jsc, SparkSession spark, List<String> chain, TypedProperties props,
-                        Option<HoodieSchema> targetSchema, Option<StructType> tableSchema) {
+  default void validatePreparedJob(JavaSparkContext jsc, SparkSession spark, List<String> chain, TypedProperties props,
+                                   Option<HoodieSchema> targetSchema, Option<StructType> tableSchema) {
   }
 }

@@ -755,8 +755,8 @@ public class HoodieStreamer implements Serializable {
       this.asyncCompactService = Option.empty();
       this.asyncClusteringService = Option.empty();
       // the source's contract prepares the job before anything here reads its properties
-      SourceContract sourceContract = SourceContracts.of(cfg.sourceClassName);
-      this.props = sourceContract.prepareJob(properties.get());
+      SourceContract sourceContract = SourceContracts.forSource(cfg.sourceClassName);
+      this.props = sourceContract.prepareJobProperties(properties.get());
       this.postWriteTerminationStrategy = StringUtils.isNullOrEmpty(cfg.postWriteTerminationStrategyClass) ? Option.empty() :
           TerminationStrategyUtils.createPostWriteTerminationStrategy(props, cfg.postWriteTerminationStrategyClass);
       this.configurationHotUpdateStrategyOpt = StringUtils.isNullOrEmpty(cfg.configHotUpdateStrategyClass) ? Option.empty() :
@@ -776,7 +776,7 @@ public class HoodieStreamer implements Serializable {
           if (cfg.baseFileFormat == null) {
             cfg.baseFileFormat = "PARQUET"; // default for backward compatibility
           }
-          sourceContract.checkTable(cfg.targetBasePath, meta.getTableConfig());
+          sourceContract.validateTargetTable(cfg.targetBasePath, meta.getTableConfig());
           Map<String, String> propsToValidate = new HashMap<>();
           props.forEach((k, v) -> propsToValidate.put(k.toString(), v.toString()));
           HoodieWriterUtils.validateTableConfig(this.sparkSession, org.apache.hudi.HoodieConversionUtils.mapAsScalaImmutableMap(propsToValidate), meta.getTableConfig());
@@ -833,7 +833,7 @@ public class HoodieStreamer implements Serializable {
         streamSync.close();
       }
       // runs only after the properties changed
-      this.props = SourceContracts.of(cfg.sourceClassName).prepareJob(props);
+      this.props = SourceContracts.forSource(cfg.sourceClassName).prepareJobProperties(props);
       streamSync = new StreamSync(cfg, sparkSession, props, hoodieSparkContext,
           (FileSystem) storage.getFileSystem(), hiveConf, this::onInitializingWriteClient,
           new DefaultStreamContext(schemaProvider, Option.empty()));

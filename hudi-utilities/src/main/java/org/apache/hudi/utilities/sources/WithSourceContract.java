@@ -31,7 +31,7 @@ import java.lang.annotation.Target;
 /**
  * Gives a {@link Source} class its {@link SourceContract}. The contract class must have a public no-arg constructor. Subclasses
  * of the source inherit the annotation. The streamer reads it from the source class without initializing the class or building
- * the source ({@link SourceContracts#of}).
+ * the source ({@link SourceContracts#forSource}).
  */
 @PublicAPIClass(maturity = ApiMaturityLevel.EVOLVING)
 @Documented

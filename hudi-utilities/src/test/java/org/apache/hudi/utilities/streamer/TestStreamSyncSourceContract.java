@@ -136,14 +136,16 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     HoodieStreamer.Config cfg = config(ContractSource.class);
     TypedProperties props = props();
     try (StreamSync ignored = streamSync(cfg, props)) {
-      assertEquals(Arrays.asList("prepareJob", "checkTable", "checkJob", "source", "requiredTransformer"), EVENTS,
-          "the transformer is built from the contract's chain, after the source");
+      assertEquals(Arrays.asList("prepareJobProperties", "validateTargetTable", "validatePreparedJob", "source", "requiredTransformer"),
+          EVENTS, "the transformer is built from the contract's chain, after the source");
       assertEquals("true", RecordingSource.PROPS.get().getString(PREPARED_KEY), "the source reads the prepared properties");
       assertFalse(props.containsKey(PREPARED_KEY), "the caller's properties are not changed");
-      assertEquals("contract_source", RecordingContract.CHECKED_TABLE.get().getTableName(), "checkTable sees the table's config");
+      assertEquals("contract_source", RecordingContract.CHECKED_TABLE.get().getTableName(),
+          "validateTargetTable sees the table's config");
       assertEquals(Arrays.asList(ConfiguredTransformer.class.getName(), RequiredTransformer.class.getName()),
-          RecordingContract.CHECKED_CHAIN.get(), "checkJob sees the chain the contract returns");
-      assertEquals("true", RecordingContract.CHECKED_PROPS.get().getString(PREPARED_KEY), "checkJob sees the prepared properties");
+          RecordingContract.CHECKED_CHAIN.get(), "validatePreparedJob sees the chain the contract returns");
+      assertEquals("true", RecordingContract.CHECKED_PROPS.get().getString(PREPARED_KEY),
+          "validatePreparedJob sees the prepared properties");
       assertEquals(cfg.targetBasePath, RecordingContract.CHECKED_PROPS.get().getString(HoodieWriteConfig.BASE_PATH.key()));
       assertEquals("from-contract", tableConfig(cfg).getString(TABLE_KEY), "the new table carries the contract's properties");
     }
@@ -155,7 +157,8 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     RecordingContract.REFUSE_JOB.set(true);
     IllegalArgumentException refused = assertThrows(IllegalArgumentException.class, () -> streamSync(cfg, props()));
     assertEquals("refused by the test contract", refused.getMessage());
-    assertEquals(Arrays.asList("prepareJob", "checkTable", "checkJob"), EVENTS, "neither the source nor the transformer is built");
+    assertEquals(Arrays.asList("prepareJobProperties", "validateTargetTable", "validatePreparedJob"), EVENTS,
+        "neither the source nor the transformer is built");
   }
 
   /**
@@ -168,7 +171,8 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     HoodieStreamer.StreamSyncService onNewTable = new HoodieStreamer.StreamSyncService(cfg, new HoodieSparkEngineContext(jsc), fs,
         jsc.hadoopConfiguration(), Option.of(props()));
     try {
-      assertEquals(Arrays.asList("prepareJob", "prepareJob", "checkTable", "checkJob", "source", "requiredTransformer"), EVENTS);
+      assertEquals(Arrays.asList("prepareJobProperties", "prepareJobProperties", "validateTargetTable", "validatePreparedJob", "source",
+          "requiredTransformer"), EVENTS);
       assertEquals("true", onNewTable.getProps().getString(PREPARED_KEY), "the service keeps the prepared properties");
       assertEquals("true", RecordingSource.PROPS.get().getString(PREPARED_KEY), "the source reads the prepared properties");
       assertEquals("from-contract", tableConfig(cfg).getString(TABLE_KEY));
@@ -180,8 +184,8 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     HoodieStreamer.StreamSyncService onExistingTable = new HoodieStreamer.StreamSyncService(cfg, new HoodieSparkEngineContext(jsc), fs,
         jsc.hadoopConfiguration(), Option.of(props()));
     try {
-      assertEquals(Arrays.asList("prepareJob", "checkTable", "prepareJob", "checkTable", "checkJob", "source", "requiredTransformer"),
-          EVENTS);
+      assertEquals(Arrays.asList("prepareJobProperties", "validateTargetTable", "prepareJobProperties", "validateTargetTable",
+          "validatePreparedJob", "source", "requiredTransformer"), EVENTS);
     } finally {
       onExistingTable.close();
     }
@@ -219,8 +223,8 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     static final AtomicReference<TypedProperties> CHECKED_PROPS = new AtomicReference<>();
 
     @Override
-    public TypedProperties prepareJob(TypedProperties props) {
-      EVENTS.add("prepareJob");
+    public TypedProperties prepareJobProperties(TypedProperties props) {
+      EVENTS.add("prepareJobProperties");
       if (props.containsKey(PREPARED_KEY)) {
         return props;
       }
@@ -230,22 +234,22 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     }
 
     @Override
-    public Properties tableProperties() {
+    public Properties getAdditionalTableProperties() {
       Properties properties = new Properties();
       properties.setProperty(TABLE_KEY, "from-contract");
       return properties;
     }
 
     @Override
-    public List<String> transformerChain(List<String> configured) {
+    public List<String> resolveTransformerChain(List<String> configured) {
       List<String> chain = new ArrayList<>(configured);
       chain.add(RequiredTransformer.class.getName());
       return chain;
     }
 
     @Override
-    public void checkTable(String basePath, HoodieTableConfig tableConfig) {
-      EVENTS.add("checkTable");
+    public void validateTargetTable(String basePath, HoodieTableConfig tableConfig) {
+      EVENTS.add("validateTargetTable");
       CHECKED_TABLE.set(tableConfig);
       if (REFUSE_TABLE.get()) {
         throw new IllegalArgumentException("table refused by the test contract");
@@ -253,9 +257,9 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     }
 
     @Override
-    public void checkJob(JavaSparkContext jsc, SparkSession spark, List<String> chain, TypedProperties props,
-                         Option<HoodieSchema> targetSchema, Option<StructType> tableSchema) {
-      EVENTS.add("checkJob");
+    public void validatePreparedJob(JavaSparkContext jsc, SparkSession spark, List<String> chain, TypedProperties props,
+                                    Option<HoodieSchema> targetSchema, Option<StructType> tableSchema) {
+      EVENTS.add("validatePreparedJob");
       CHECKED_CHAIN.set(chain);
       CHECKED_PROPS.set(props);
       if (REFUSE_JOB.get()) {
