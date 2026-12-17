@@ -298,7 +298,9 @@ On Spark 4.1 and later, shredding is on by default and needs no schema from you:
 - Hudi infers a shredding schema for each Parquet file it writes, from a sample of the records
   going into that file, using Spark's own inference
   (`spark.sql.variant.inferShreddingSchema`). A Hudi file and a file written by Spark get the
-  same layout for the same data.
+  same layout for the same data, with one exception: Hudi does not shred object keys that are
+  not valid Avro names (letters, digits and underscores, not starting with a digit), such as
+  `user-id` or `first name`. Those keys stay in the residual `value` field.
 - Every Parquet file a write produces is shredded: base files and, on table version 10, the
   native Parquet log files of Merge-on-Read tables. Data blocks inside Avro-format log files stay
   unshredded and are shredded when compaction rewrites them into a base file.
@@ -307,13 +309,12 @@ On Spark 4.1 and later, shredding is on by default and needs no schema from you:
 - Files with different layouts can sit in the same table (unshredded, or shredded on different
   fields), and Spark 4.1 reads the same values from all of them. Compaction and clustering
   infer the layout again from the records they rewrite.
-- Spark 4.0, Spark 3.x and Flink writers write VARIANT unshredded.
+- Spark 4.0 writes VARIANT unshredded. Spark 3.x and Flink do not write VARIANT.
 
 | Config | Default | Description |
 |:-------|:--------|:------------|
 | `hoodie.parquet.variant.write.shredding.enabled` | `true` | Write VARIANT columns shredded. When `false`, every file is written unshredded. |
 | `hoodie.parquet.variant.shredding.schema.inference.enabled` | `true` | Infer the shredding schema per file from the records written to it. Takes effect only with a Spark 4.1+ writer. |
-| `hoodie.parquet.variant.allow.reading.shredded` | `true` | Allow reads of shredded files. When `false`, only unshredded files can be read. |
 
 These are write configs, not table configs. SQL DML and procedures called by table name pick them
 up from the table's properties; the DataSource writer, path-based procedures and the streamer
@@ -336,6 +337,12 @@ TBLPROPERTIES (
 To return a table that already has shredded files to the unshredded layout, run clustering with
 `hoodie.parquet.variant.write.shredding.enabled=false`. Turning off only the inference config
 does not strip the layout from files that are already shredded.
+
+`hoodie.parquet.variant.allow.reading.shredded` (default `true`) is a read config. Hudi checks it
+when its Avro reader rebuilds VARIANT values from a shredded file, and reads it from the Hadoop
+configuration (on Spark, `spark.hadoop.hoodie.parquet.variant.allow.reading.shredded`). When
+`false`, that read fails on a shredded file instead of dropping the shredded fields. Spark SQL
+queries follow Spark's own `spark.sql.variant.allowReadingShredded`.
 
 The writer buffers up to 4,096 records or 64 MB per open file before it creates the file, on
 top of Parquet's own row-group buffer. Size executor memory for the number of files a task keeps
