@@ -45,7 +45,6 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.storage.StorageLevel;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -57,14 +56,13 @@ import java.nio.file.Path;
 import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class TestStreamSyncRollbackFailure {
@@ -74,7 +72,7 @@ class TestStreamSyncRollbackFailure {
   @ParameterizedTest
   @CsvSource({"write errors,false", "write errors,true", "Error table commit failed,false", "Error table commit failed,true",
       "Pre-commit validators failed,false", "Pre-commit validators failed,true"})
-  void originalFailureRemainsPrimaryWhenRollbackFails(String expectedFailure, boolean rollbackFails) throws Exception {
+  void originalFailureRemainsPrimaryAfterRollback(String expectedFailure, boolean rollbackFails) throws Exception {
     HoodieTableMetaClient metaClient = HoodieTestUtils.init(tempDir.toString());
     HoodieStreamer.Config cfg = new HoodieStreamer.Config();
     cfg.targetBasePath = tempDir.toString();
@@ -110,6 +108,8 @@ class TestStreamSyncRollbackFailure {
     HoodieRollbackException rollbackFailure = new HoodieRollbackException("rollback failed");
     if (rollbackFails) {
       when(client.rollback("001")).thenThrow(rollbackFailure);
+    } else {
+      when(client.rollback("001")).thenReturn(true);
     }
     setField(sync, "writeClient", client);
     setField(sync, "errorWriteFailureStrategy", HoodieErrorTableConfig.ErrorWriteFailureStrategy.ROLLBACK_COMMIT);
@@ -120,6 +120,7 @@ class TestStreamSyncRollbackFailure {
     write.setAccessible(true);
     InvocationTargetException invocation = assertThrows(InvocationTargetException.class,
         () -> write.invoke(sync, metaClient, batch, false, mock(HoodieIngestionMetrics.class), null));
+    verify(client).rollback("001");
     Throwable failure = invocation.getCause();
     if (!(failure instanceof HoodieStreamerWriteException)) {
       throw new AssertionError("Expected original streamer failure", failure);
@@ -135,25 +136,5 @@ class TestStreamSyncRollbackFailure {
     Field field = StreamSync.class.getDeclaredField(name);
     field.setAccessible(true);
     field.set(sync, value);
-  }
-
-  @Test
-  void rollbackReturnsTheOriginalFailureWithTheRollbackFailureSuppressed() {
-    HoodieStreamerWriteException failure = new HoodieStreamerWriteException("original");
-    HoodieRollbackException rollbackFailure = new HoodieRollbackException("rollback failed");
-    assertSame(failure, StreamSync.rollback(() -> {
-      throw rollbackFailure;
-    }, failure));
-    assertEquals(1, failure.getSuppressed().length);
-    assertSame(rollbackFailure, failure.getSuppressed()[0]);
-  }
-
-  @Test
-  void rollbackRunsOnceAndAddsNothingWhenItSucceeds() {
-    HoodieStreamerWriteException failure = new HoodieStreamerWriteException("original");
-    int[] rollbacks = new int[1];
-    assertSame(failure, StreamSync.rollback(() -> rollbacks[0]++, failure));
-    assertEquals(1, rollbacks[0]);
-    assertEquals(0, failure.getSuppressed().length);
   }
 }

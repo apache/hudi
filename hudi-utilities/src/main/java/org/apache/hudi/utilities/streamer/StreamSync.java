@@ -822,14 +822,9 @@ public class StreamSync implements Serializable, Closeable {
   }
 
   /** Rolls back {@code instantTime} and returns {@code failure}, with any rollback failure added as suppressed. */
-  private <E extends RuntimeException> E rollback(String instantTime, E failure) {
-    return rollback(() -> writeClient.rollback(instantTime), failure);
-  }
-
-  @VisibleForTesting
-  static <E extends RuntimeException> E rollback(Runnable rollback, E failure) {
+  private HoodieStreamerWriteException rollback(String instantTime, HoodieStreamerWriteException failure) {
     try {
-      rollback.run();
+      writeClient.rollback(instantTime);
     } catch (RuntimeException rollbackFailure) {
       failure.addSuppressed(rollbackFailure);
     }
