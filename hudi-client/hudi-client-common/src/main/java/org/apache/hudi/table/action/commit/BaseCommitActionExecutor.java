@@ -192,10 +192,9 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
       });
       metadata.setOperationType(operationType);
 
-      HoodieActiveTimeline activeTimeline = table.getActiveTimeline();
       String commitActionType = getCommitActionType();
       HoodieInstant requested = table.getMetaClient().createNewInstant(State.REQUESTED, commitActionType, instantTime);
-      activeTimeline.transitionRequestedToInflight(requested, Option.of(metadata), config.shouldAllowMultiWriteOnSameInstant());
+      TransactionUtils.transitionRequestedToInflight(config, table.getMetaClient(), requested, Option.of(metadata));
     } catch (HoodieIOException io) {
       throw new HoodieCommitException("Failed to commit " + instantTime + " unable to save inflight metadata ", io);
     }
