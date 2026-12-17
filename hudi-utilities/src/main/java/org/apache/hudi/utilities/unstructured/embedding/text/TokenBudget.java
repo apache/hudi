@@ -29,6 +29,12 @@ import java.util.Arrays;
  */
 public final class TokenBudget {
 
+  /**
+   * Prefix ends {@link #checkedPrefixEnd} tries, in code points, when the first code point does not fit: it bounds the
+   * counts spent on a word that cannot fit.
+   */
+  static final int MAX_PROBED_CODE_POINTS = 16;
+
   private final Tokenizer tokenizer;
   private final int maxTokens;
   private final int maxWords;
@@ -75,34 +81,58 @@ public final class TokenBudget {
     return s.length() <= windowChars && words(s) <= maxWords && count(s) <= maxTokens;
   }
 
-  /** Tokens of {@code s}; {@code s} must not be longer than the window. */
+  /** Tokens of {@code s}; {@code s} must not be longer than the window. A negative count is a tokenizer failure. */
   public int count(String s) {
     if (s.length() > windowChars) {
       throw failure(PackFailures.Kind.INTERNAL, "tokenizer input of " + s.length() + " chars exceeds the window of "
           + windowChars);
     }
+    int tokens;
     try {
-      return tokenizer.countTokens(s);
+      tokens = tokenizer.countTokens(s);
     } catch (RuntimeException e) {
       throw failures.failure(PackFailures.Kind.TOKENIZER_ERROR, "tokenizer " + tokenizer.id() + " failed", e);
     }
+    if (tokens < 0) {
+      throw failures.failure(PackFailures.Kind.TOKENIZER_ERROR, "tokenizer " + tokenizer.id() + " counted " + tokens
+          + " tokens for a text of " + s.length() + " chars", null);
+    }
+    return tokens;
   }
 
   /**
    * A large code-point end {@code e} of {@code s} with {@code fits(head + s[0, e))}, found by a binary search over code-point
    * ends whose lower bound only moves to ends it has checked. Counts need not be monotone in the prefix length (BPE), so
-   * {@code e} is not promised to be the largest. 0 means the first code point of {@code s} was checked after {@code head}
-   * and does not fit; a longer prefix is not searched, so with non-monotone counts one may still fit.
+   * {@code e} is not promised to be the largest, and the first code point may not fit while a longer prefix does (a
+   * character that a merge with the next one makes cheaper): when the first code point does not fit, the ends up to
+   * {@link #MAX_PROBED_CODE_POINTS} code points are tried in order and the search continues from the first that fits.
+   * 0 when none of them fits.
    */
   int checkedPrefixEnd(String head, String s) {
     if (fits(head + s)) {
       return s.length();
     }
-    int fitsEnd = 0;
-    int exceeds = s.length();
+    if (s.isEmpty()) {
+      return 0;
+    }
+    int end = search(head, s, 0, s.length());
+    int probe = s.offsetByCodePoints(0, 1);           // checked by the search when it returns 0
+    for (int probed = 2; end == 0 && probed <= MAX_PROBED_CODE_POINTS; probed++) {
+      probe = s.offsetByCodePoints(probe, 1);
+      if (probe >= s.length()) {
+        break;                                        // the whole of s was checked above
+      }
+      if (fits(head + s.substring(0, probe))) {
+        end = search(head, s, probe, s.length());
+      }
+    }
+    return end;
+  }
+
+  /** The binary search of {@link #checkedPrefixEnd} between a checked fitting end and a checked exceeding end. */
+  private int search(String head, String s, int fitsEnd, int exceeds) {
     while (true) {
-      int mid = (fitsEnd + exceeds) >>> 1;
-      mid = Utf16.floor(s, mid);
+      int mid = Utf16.floor(s, (fitsEnd + exceeds) >>> 1);
       if (mid <= fitsEnd) {
         mid = s.offsetByCodePoints(fitsEnd, 1);
       }
@@ -127,7 +157,7 @@ public final class TokenBudget {
 
   /**
    * Whether char {@code i} of {@code s} is a word space: a U+0020 after a char that is not whitespace in any sense a
-   * tokenizer may use (Java's, a Unicode space separator, U+0085). An adding-up tokenizer's count splits there.
+   * tokenizer may use (Java's, a Unicode space separator, U+0085). An additive tokenizer's count splits there.
    */
   static boolean isWordSpace(CharSequence s, int i) {
     return i > 0 && s.charAt(i) == ' ' && !isAnyWhitespace(s.charAt(i - 1));

@@ -433,7 +433,7 @@ public final class ChunkPacker {
   /**
    * The first sentence ({@code text[0, sentenceEnd)}) does not fit alone after the chunk prefix {@code pre}, so
    * append its words while the candidate fits; if not even the first word fits, cut that word at code points. A prefix that
-   * does not fit alone, or the first code point of the word not fitting after it, is a {@link PackFailures.Kind#TOKENIZER_ERROR}.
+   * does not fit alone, or no prefix of the word fitting after it, is a {@link PackFailures.Kind#TOKENIZER_ERROR}.
    */
   private int forcedSplit(String text, int sentenceEnd, String pre) {
     if (!pre.isEmpty() && !budget.fits(pre)) {
@@ -462,15 +462,16 @@ public final class ChunkPacker {
 
   /**
    * No whole word fits: a large prefix of the first word (capped at the window) that fits, cut inside the word
-   * ({@link TokenBudget#checkedPrefixEnd}). Its first code point not fitting is a {@link PackFailures.Kind#TOKENIZER_ERROR}.
+   * ({@link TokenBudget#checkedPrefixEnd}). No prefix fitting is a {@link PackFailures.Kind#TOKENIZER_ERROR}.
    */
   private int splitInsideWord(String text, String pre, int wordEnd, int room) {
     // cap at the window on a code-point boundary, so a split never falls inside a surrogate pair
     String word = text.substring(0, Utf16.floor(text, Math.max(0, Math.min(wordEnd, room))));
     int end = budget.checkedPrefixEnd(pre, word);
     if (end == 0) {
-      throw budget.failure(PackFailures.Kind.TOKENIZER_ERROR, "the first code point of a word does not fit " + maxTokens
-          + " tokens" + (pre.isEmpty() ? "" : " after the chunk prefix of " + pre.length() + " chars"));
+      throw budget.failure(PackFailures.Kind.TOKENIZER_ERROR, "no prefix of up to " + TokenBudget.MAX_PROBED_CODE_POINTS
+          + " code points of a word fits " + maxTokens + " tokens" + (pre.isEmpty() ? "" : " after the chunk prefix of "
+          + pre.length() + " chars"));
     }
     cutInsideWord = true;
     return end;

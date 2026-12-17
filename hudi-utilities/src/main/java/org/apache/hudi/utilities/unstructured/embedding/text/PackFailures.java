@@ -28,7 +28,7 @@ public interface PackFailures {
   enum Kind {
     /** A limit the packer itself guarantees was breached (a re-count after a cut, a tokenizer input above the window). */
     INTERNAL,
-    /** The tokenizer failed, or not even one code point (or the chunk prefix alone) fits the token limit. */
+    /** The tokenizer failed or returned a negative count, or no prefix of a word (or not the chunk prefix alone) fits the limits. */
     TOKENIZER_ERROR
   }
 

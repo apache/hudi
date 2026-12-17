@@ -31,6 +31,11 @@ import org.apache.hudi.PublicAPIMethod;
 @PublicAPIClass(maturity = ApiMaturityLevel.EVOLVING)
 public interface Tokenizer {
 
+  /**
+   * The tokens of {@code text} under the target model's tokenizer: 0 for null or empty text, never negative, and the same
+   * for the same text on every call (the chunks of a table depend on it). A failure to count throws a
+   * {@link TokenizerException}; a negative count fails the file like one.
+   */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
   int countTokens(String text);
 
