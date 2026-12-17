@@ -150,7 +150,7 @@ event in binary while a newer one shreds `clicks`. A query still sees one `paylo
 When it asks for the full event, hudi-rs combines the typed fields with the residual.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/4-hudi-rs-variant-paths.png" alt="Whole-object reads reconstruct the logical Variant. Native writes validate values and optionally shred them for hudi-rs and Hudi Spark 4.1+ readers." width="1000"/>
+  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/4-hudi-rs-variant-paths.png" alt="A plain append writes file A unshredded, and an append that shreds user and clicks writes file B, in one Hudi table. Reading the full payload passes file A's values through and combines file B's typed fields with the residual, so both files return one logical payload column with one event per row." width="1000"/>
 </div>
 
 Rust callers can choose which fields to shred on each append or upsert.
