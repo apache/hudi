@@ -97,6 +97,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class TestParquetRowDataWriter {
 
@@ -388,6 +389,37 @@ class TestParquetRowDataWriter {
     assertEquals("theta", captured.get(1).toStringUsingUTF8());
     assertEquals("tango", captured.get(2).toStringUsingUTF8());
     assertEquals("after", captured.get(6).toStringUsingUTF8());
+  }
+
+  @Test
+  void testStringFallbackSkipsPrecedingSegmentsOnlyOnce() {
+    RecordConsumer consumer = mock(RecordConsumer.class);
+    ParquetRowDataWriter writer = new ParquetRowDataWriter(consumer, true, stringAndArraySchema());
+    MemorySegment prefix = mock(MemorySegment.class);
+    when(prefix.size()).thenReturn(8);
+    MemorySegment offHeap = MemorySegmentFactory.wrapOffHeapMemory(ByteBuffer.allocateDirect(5));
+    offHeap.put(0, "abcde".getBytes(StandardCharsets.UTF_8));
+    byte[] middle = "fg".getBytes(StandardCharsets.UTF_8);
+    byte[] tail = "hij".getBytes(StandardCharsets.UTF_8);
+    MemorySegment[] segments = {prefix, offHeap, MemorySegmentFactory.wrap(middle), MemorySegmentFactory.wrap(tail)};
+
+    writer.write(GenericRowData.of(
+        BinaryStringData.fromAddress(segments, 8, 3),
+        new GenericArrayData(new Object[] {
+            BinaryStringData.fromAddress(segments, 11, 5),
+            BinaryStringData.fromAddress(segments, 15, 3)
+        })));
+
+    // Each lookup skips the prefix once, even when the payload needs copying.
+    verify(prefix, times(3)).size();
+    ArgumentCaptor<Binary> values = ArgumentCaptor.forClass(Binary.class);
+    verify(consumer, times(3)).addBinary(values.capture());
+    offHeap.put(0, "!!!!!".getBytes(StandardCharsets.UTF_8));
+    Arrays.fill(middle, (byte) '!');
+    tail[0] = 'H';
+    assertEquals("abc", values.getAllValues().get(0).toStringUsingUTF8());
+    assertEquals("defgh", values.getAllValues().get(1).toStringUsingUTF8());
+    assertEquals("Hij", values.getAllValues().get(2).toStringUsingUTF8());
   }
 
   @Test

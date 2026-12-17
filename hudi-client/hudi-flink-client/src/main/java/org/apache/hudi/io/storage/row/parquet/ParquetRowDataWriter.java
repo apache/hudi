@@ -267,49 +267,62 @@ public class ParquetRowDataWriter {
 
     @Override
     public void write(RowData row, int ordinal) {
-      writeString(row.getString(ordinal));
+      recordConsumer.addBinary(toBinary(row.getString(ordinal)));
     }
 
     @Override
     public void write(ArrayData array, int ordinal) {
-      writeString(array.getString(ordinal));
-    }
-
-    private void writeString(StringData value) {
-      recordConsumer.addBinary(toBinary(value));
+      recordConsumer.addBinary(toBinary(array.getString(ordinal)));
     }
   }
 
   private static Binary toBinary(StringData value) {
-    if (value instanceof BinaryStringData) {
-      BinaryStringData binaryString = (BinaryStringData) value;
-      MemorySegment[] segments = binaryString.getSegments();
-      int offset = binaryString.getOffset();
-      int sizeInBytes = binaryString.getSizeInBytes();
-      if (segments != null && offset >= 0 && sizeInBytes >= 0) {
-        int remainingOffset = offset;
-        for (int i = 0; i < segments.length; i++) {
-          MemorySegment segment = segments[i];
-          if (segment == null) {
-            break;
-          }
-          int segmentSize = segment.size();
-          if (remainingOffset < segmentSize
-              || (sizeInBytes == 0 && remainingOffset == segmentSize && i == segments.length - 1)) {
-            if (sizeInBytes <= segmentSize - remainingOffset && !segment.isOffHeap() && !segment.isFreed()) {
-              byte[] bytes = segment.getArray();
-              // Mark backing segment bytes as reused so Parquet copies any value retained for dictionaries or statistics.
-              return remainingOffset == 0 && sizeInBytes == bytes.length
-                  ? Binary.fromReusedByteArray(bytes)
-                  : Binary.fromReusedByteArray(bytes, remainingOffset, sizeInBytes);
-            }
-            break;
-          }
-          remainingOffset -= segmentSize;
-        }
+    if (!(value instanceof BinaryStringData)) {
+      return Binary.fromReusedByteArray(value.toBytes());
+    }
+
+    BinaryStringData string = (BinaryStringData) value;
+    MemorySegment[] segments = string.getSegments();
+    int offset = string.getOffset();
+    int length = string.getSizeInBytes();
+    for (int i = 0; i < segments.length; i++) {
+      MemorySegment segment = segments[i];
+      int size = segment.size();
+      if (offset >= size && i < segments.length - 1) {
+        offset -= size;
+        continue;
       }
+      if (offset < 0 || offset > size || length < 0 || segment.isFreed()) {
+        break;
+      }
+
+      byte[] bytes = segment.getHeapMemory();
+      if (bytes != null && length <= size - offset) {
+        // Parquet must copy values it retains after the input row is reused.
+        return offset == 0 && length == bytes.length
+            ? Binary.fromReusedByteArray(bytes)
+            : Binary.fromReusedByteArray(bytes, offset, length);
+      }
+      if (i == 0) {
+        break;
+      }
+      // Flink's toBytes() would scan all the preceding segments again.
+      return copyString(segments, i, offset, length);
     }
     return Binary.fromReusedByteArray(value.toBytes());
+  }
+
+  private static Binary copyString(MemorySegment[] segments, int index, int offset, int length) {
+    byte[] bytes = new byte[length];
+    int copied = 0;
+    while (copied < length && index < segments.length) {
+      MemorySegment segment = segments[index++];
+      int count = Math.min(segment.size() - offset, length - copied);
+      segment.get(offset, bytes, copied, count);
+      copied += count;
+      offset = 0;
+    }
+    return Binary.fromReusedByteArray(bytes);
   }
 
   private class BinaryWriter implements FieldWriter {
