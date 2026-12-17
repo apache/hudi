@@ -223,8 +223,8 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
           s.dataType, sparkSession.sessionState.conf.orcVectorizedReaderNestedColumnEnabled))
       // TODO: Implement columnar batch reading https://github.com/apache/hudi/issues/17736
       val lanceBatchSupported = false
-      // The Vortex reader returns rows only
-      val vortexBatchSupported = false
+      // The Vortex reader returns batches of Arrow column vectors (see vectorTypes)
+      val vortexBatchSupported = true
 
       val formatSupportsBatch = if (isMultipleBaseFileFormatsEnabled) {
         parquetBatchSupported && orcBatchSupported
@@ -300,9 +300,10 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
                            partitionSchema: StructType,
                            sqlConf: SQLConf): Option[Seq[String]] = {
     val originalVectorTypes = super.vectorTypes(requiredSchema, partitionSchema, sqlConf)
-    if (isMOR) {
-      // A merge-on-read batch mixes the Parquet reader's vectors with row-id views and vectors written from log rows,
-      // so the generated code reads them through the ColumnVector interface
+    if (isMOR || hoodieFileFormat == HoodieFileFormat.VORTEX || isMultipleBaseFileFormatsEnabled) {
+      // A merge-on-read batch mixes the Parquet reader's vectors with row-id views and vectors written from log rows;
+      // Vortex batches have Arrow and constant column vectors, and multi-format tables may contain Vortex files.
+      // Returning None makes generated code read all columns through the ColumnVector interface.
       None
     } else if (mandatoryFields.isEmpty) {
       originalVectorTypes

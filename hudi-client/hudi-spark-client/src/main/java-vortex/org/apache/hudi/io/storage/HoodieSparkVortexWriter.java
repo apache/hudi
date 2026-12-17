@@ -35,13 +35,11 @@ import lombok.Builder;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.catalyst.InternalRow;
-import org.apache.spark.sql.execution.arrow.ArrowWriter$;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.ArrowUtils$;
 import org.apache.spark.unsafe.types.UTF8String;
 
 import java.io.IOException;
-import java.util.function.Function;
 
 import static org.apache.hudi.common.model.HoodieRecord.HoodieMetadataField.COMMIT_SEQNO_METADATA_FIELD;
 import static org.apache.hudi.common.model.HoodieRecord.HoodieMetadataField.COMMIT_TIME_METADATA_FIELD;
@@ -66,14 +64,17 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
   private static final long MIN_RECORDS_FOR_SIZE_CHECK = 100L;
   private static final long MAX_RECORDS_FOR_SIZE_CHECK = 10000L;
 
-  private final StructType sparkSchema;
   private final Schema arrowSchema;
   private final UTF8String fileName;
   private final UTF8String instantTime;
+  private final String instantTimeStr;
+  private final TaskContextSupplier taskContextSupplier;
   private final boolean populateMetaFields;
-  private final Function<Long, String> seqIdGenerator;
   private final long maxFileSize;
   private long recordCountForNextSizeCheck = MIN_RECORDS_FOR_SIZE_CHECK;
+  private int partitionId = -1;
+  private String lastPartitionPath;
+  private UTF8String lastPartitionPathUtf8;
 
   @Builder(builderMethodName = "builder")
   private static HoodieSparkVortexWriter create(
@@ -86,16 +87,22 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
       Option<BloomFilter> bloomFilterOpt,
       long maxFileSize,
       long allocatorSize,
-      long flushByteWatermark) {
+      long flushByteWatermark,
+      String edition,
+      boolean compact,
+      int workerThreads) {
     checkArgument(maxFileSize > 0, "maxFileSize must be a positive number");
     checkArgument(allocatorSize > 0, "allocatorSize must be a positive number");
     checkArgument(flushByteWatermark > 0, "flushByteWatermark must be a positive number");
     checkArgument(flushByteWatermark < allocatorSize,
         "flushByteWatermark (" + flushByteWatermark + ") must be less than allocatorSize ("
             + allocatorSize + ") so the byte-aware flush prevents reallocations from exceeding the cap");
+    checkArgument(edition != null && !edition.trim().isEmpty(), "edition must be a non-empty string");
+    checkArgument(workerThreads >= 0, "workerThreads must not be negative");
+
     return new HoodieSparkVortexWriter(file, sparkSchema, instantTime,
         taskContextSupplier, storage, populateMetaFields, bloomFilterOpt, maxFileSize,
-        allocatorSize, flushByteWatermark);
+        allocatorSize, flushByteWatermark, edition, compact, workerThreads);
   }
 
   /**
@@ -113,7 +120,10 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
       Option<BloomFilter> bloomFilterOpt,
       long maxFileSize,
       long allocatorSize,
-      long flushByteWatermark) {
+      long flushByteWatermark,
+      String edition,
+      boolean compact,
+      int workerThreads) {
     return builder()
         .file(file)
         .sparkSchema(sparkSchema)
@@ -125,6 +135,9 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
         .maxFileSize(maxFileSize)
         .allocatorSize(allocatorSize)
         .flushByteWatermark(flushByteWatermark)
+        .edition(edition)
+        .compact(compact)
+        .workerThreads(workerThreads)
         .build();
   }
 
@@ -137,6 +150,9 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
     private long maxFileSize = Long.parseLong(HoodieStorageConfig.VORTEX_MAX_FILE_SIZE.defaultValue());
     private long allocatorSize = Long.parseLong(HoodieStorageConfig.VORTEX_WRITE_ALLOCATOR_SIZE_BYTES.defaultValue());
     private long flushByteWatermark = Long.parseLong(HoodieStorageConfig.VORTEX_WRITE_FLUSH_BYTE_WATERMARK.defaultValue());
+    private String edition = HoodieStorageConfig.VORTEX_WRITE_EDITION.defaultValue();
+    private boolean compact = HoodieStorageConfig.VORTEX_WRITE_COMPACT.defaultValue();
+    private int workerThreads = HoodieStorageConfig.VORTEX_WORKER_THREADS.defaultValue();
   }
 
   private HoodieSparkVortexWriter(StoragePath file,
@@ -148,19 +164,19 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
                                   Option<BloomFilter> bloomFilterOpt,
                                   long maxFileSize,
                                   long allocatorSize,
-                                  long flushByteWatermark) {
-    super(file, DEFAULT_BATCH_SIZE, allocatorSize, flushByteWatermark,
+                                  long flushByteWatermark,
+                                  String edition,
+                                  boolean compact,
+                                  int workerThreads) {
+    super(file, DEFAULT_BATCH_SIZE, allocatorSize, flushByteWatermark, edition, compact, workerThreads, storage,
         bloomFilterOpt.map(HoodieBloomFilterRowWriteSupport::new));
-    this.sparkSchema = sparkSchema;
     this.arrowSchema = ArrowUtils$.MODULE$.toArrowSchema(sparkSchema, DEFAULT_TIMEZONE, false, false);
     this.fileName = UTF8String.fromString(file.getName());
+    this.instantTimeStr = instantTime;
     this.instantTime = UTF8String.fromString(instantTime);
+    this.taskContextSupplier = taskContextSupplier;
     this.populateMetaFields = populateMetaFields;
     this.maxFileSize = maxFileSize;
-    this.seqIdGenerator = recordIndex -> {
-      Integer partitionId = taskContextSupplier.getPartitionIdSupplier().get();
-      return HoodieRecord.generateSequenceId(instantTime, partitionId, recordIndex);
-    };
   }
 
   @Override
@@ -193,7 +209,7 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
 
   @Override
   protected HoodieBaseVortexWriter.ArrowWriter<InternalRow> createArrowWriter(VectorSchemaRoot root) {
-    return SparkArrowWriterAdapter.of(ArrowWriter$.MODULE$.create(root));
+    return SparkArrowWriterAdapter.of(VortexArrowFieldWriters.create(root));
   }
 
   /**
@@ -228,10 +244,24 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
                                       UTF8String recordKey,
                                       String partitionPath,
                                       long recordCount) {
+    if (partitionId < 0) {
+      partitionId = taskContextSupplier.getPartitionIdSupplier().get();
+    }
+    UTF8String partitionPathUtf8;
+    if (partitionPath == null) {
+      partitionPathUtf8 = null;
+    } else if (partitionPath.equals(lastPartitionPath)) {
+      partitionPathUtf8 = lastPartitionPathUtf8;
+    } else {
+      lastPartitionPath = partitionPath;
+      lastPartitionPathUtf8 = UTF8String.fromString(partitionPath);
+      partitionPathUtf8 = lastPartitionPathUtf8;
+    }
     row.update(COMMIT_TIME_METADATA_FIELD.ordinal(), instantTime);
-    row.update(COMMIT_SEQNO_METADATA_FIELD.ordinal(), UTF8String.fromString(seqIdGenerator.apply(recordCount)));
+    row.update(COMMIT_SEQNO_METADATA_FIELD.ordinal(),
+        UTF8String.fromString(HoodieRecord.generateSequenceId(instantTimeStr, partitionId, recordCount)));
     row.update(RECORD_KEY_METADATA_FIELD.ordinal(), recordKey);
-    row.update(PARTITION_PATH_METADATA_FIELD.ordinal(), UTF8String.fromString(partitionPath));
+    row.update(PARTITION_PATH_METADATA_FIELD.ordinal(), partitionPathUtf8);
     row.update(FILENAME_METADATA_FIELD.ordinal(), fileName);
   }
 
@@ -244,11 +274,6 @@ public class HoodieSparkVortexWriter extends HoodieBaseVortexWriter<InternalRow,
     @Override
     public void write(InternalRow row) {
       sparkArrowWriter.write(row);
-    }
-
-    @Override
-    public void reset() {
-      sparkArrowWriter.reset();
     }
 
     @Override
