@@ -30,7 +30,7 @@ import org.apache.hudi.common.util.{ConfigUtils, StringUtils}
 import org.apache.hudi.common.util.ConfigUtils.getStringWithAltKeys
 import org.apache.hudi.config.{HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.config.HoodieWriteConfig.{AVRO_SCHEMA_VALIDATE_ENABLE, SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP, TBL_NAME, WRITE_PARTIAL_UPDATE_SCHEMA}
-import org.apache.hudi.exception.{HoodieException, HoodieMultipleMatchesException, HoodieNotSupportedException}
+import org.apache.hudi.exception.{HoodieException, HoodieNotSupportedException}
 import org.apache.hudi.hive.HiveSyncConfigHolder
 import org.apache.hudi.index.{HoodieIndex, SparkMetadataTableGlobalRecordLevelIndex, SparkMetadataTableRecordLevelIndex}
 import org.apache.hudi.metadata.MetadataPartitionType
@@ -51,7 +51,6 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils._
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig.{combineOptions, getPartitionPathFieldWriteConfig}
-import org.apache.spark.sql.hudi.command.HoodieCommandMetrics.updateCommitMetrics
 import org.apache.spark.sql.hudi.command.MergeIntoHoodieTableCommand._
 import org.apache.spark.sql.hudi.command.PartialAssignmentMode.PartialAssignmentMode
 import org.apache.spark.sql.hudi.command.exception.HoodieAnalysisException
@@ -113,16 +112,16 @@ class MergeIntoFieldTypeMismatchException(message: String)
  *
  * TODO explain workflow for MOR tables
  */
-case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends HoodieLeafRunnableCommand
+case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends MergeIntoClausesOnDataFrameWritePath
   with SparkAdapterSupport
   with ProvidesHoodieConfig
   with PredicateHelper {
 
-  private var sparkSession: SparkSession = _
+  protected var sparkSession: SparkSession = _
 
   // The id each range checked source key column is projected under, kept across derivations of the input plan.
   // It is a new id, since Spark rejects an alias that reuses the id of an attribute and would drop the projection.
-  private val rangeCheckedKeyIds = mutable.Map.empty[ExprId, ExprId]
+  protected val rangeCheckedKeyIds = mutable.Map.empty[ExprId, ExprId]
 
   /**
    * The target table schema without hoodie meta fields.
@@ -130,13 +129,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   private lazy val targetTableSchema =
     removeMetaFields(mergeInto.targetTable.schema).fields
 
-  private lazy val hoodieCatalogTable = sparkAdapter.resolveHoodieTable(mergeInto.targetTable) match {
+  protected lazy val hoodieCatalogTable: HoodieCatalogTable = sparkAdapter.resolveHoodieTable(mergeInto.targetTable) match {
     case Some(catalogTable) => HoodieCatalogTable(sparkSession, catalogTable)
     case _ =>
       throw new HoodieAnalysisException(s"Failed to resolve MERGE INTO statement into the Hudi table. Got instead: ${mergeInto.targetTable}")
   }
 
-  private lazy val targetTableType = hoodieCatalogTable.tableTypeName
+  protected lazy val targetTableType: String = hoodieCatalogTable.tableTypeName
 
   /**
    * Whether the write reads the records the source records match and evaluates the matched clauses on both before
@@ -411,10 +410,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
 
       val processedInputDf: DataFrame = getProcessedInputDf(props)
       // Do the upsert
-      executeUpsert(processedInputDf, props)
+      if (!writeWithClauses(clauseInputDf(processedInputDf, props), props)) {
+        executeUpsert(processedInputDf, props)
+      }
       // Refresh the table in the catalog
       sparkSession.catalog.refreshTable(hoodieCatalogTable.table.qualifiedName)
     }
+    postMetrics()
 
     Seq.empty[Row]
   }
@@ -494,8 +496,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     }
   }
 
-  private val updatingActions: Seq[UpdateAction] = mergeInto.matchedActions.collect { case u: UpdateAction => u}
-  private val insertingActions: Seq[InsertAction] = mergeInto.notMatchedActions.collect { case u: InsertAction => u}
+  protected val updatingActions: Seq[UpdateAction] = mergeInto.matchedActions.collect { case u: UpdateAction => u}
+  protected val insertingActions: Seq[InsertAction] = mergeInto.notMatchedActions.collect { case u: InsertAction => u}
   private val deletingActions: Seq[DeleteAction] = mergeInto.matchedActions.collect { case u: DeleteAction => u}
 
   /**
@@ -570,7 +572,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * <li>{@code ts = source.sts}</li>
    * </ul>
    */
-  private def getProcessedInputDf(props: Map[String, String]): DataFrame = {
+  private def getProcessedInputDf(props: Map[String, String], storedColumns: Seq[Attribute] = Seq.empty): DataFrame = {
     val resolver = sparkSession.sessionState.analyzer.resolver
 
     // For pkless table, we need to project the meta columns by joining with the target table;
@@ -584,7 +586,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       val recordKeyCol = tableMetaCols.find(_.name == HoodieRecord.RECORD_KEY_METADATA_FIELD).get
       val joinData = sparkAdapter.getCatalystPlanUtils.createMITJoin(mergeInto.sourceTable, mergeInto.targetTable, LeftOuter, Some(mergeInto.mergeCondition), "NONE")
       val incomingDataCols = joinData.output.filterNot(mergeInto.targetTable.outputSet.contains)
-      val joined = splitMovedRecords(joinData, tableMetaCols, incomingDataCols)
+      val storedValues = storedColumns.map(attr => Alias(attr, storedValueColumn(attr.name))())
+      val joined = splitMovedRecords(joinData, tableMetaCols, incomingDataCols, storedValues)
       // Written as an insert, a source record that matches the table would be inserted again; with
       // no matched clause there is nothing it could do, so it is dropped here.
       if (mergeInto.matchedActions.isEmpty) {
@@ -669,9 +672,27 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   }
 
   /**
-   * The source records of a table without a record key, each with the meta columns of the target record it
-   * matches. A matched record that takes an update clause giving a partition column another value cannot be
-   * written back to the file group it was read from, so its source record holds the updated record in
+   * The rows of the statement that the write evaluates its clauses on: those of `processedInputDf`, which on a
+   * copy-on-write table without a record key also hold the stored values of the target record each matches that the
+   * clauses and the ordering read, in the columns [[storedValueColumn]] names. The clauses of a merge-on-read table
+   * without a record key read no stored value: a matched clause reads the source record alone, and an update leaves
+   * the columns it does not assign out of a partial update, which the write takes it as.
+   */
+  private def clauseInputDf(processedInputDf: DataFrame, props: Map[String, String]): DataFrame = {
+    val resolver = sparkSession.sessionState.conf.resolver
+    val read = if (hasPrimaryKey() || evaluatesMatchedClausesOnSourceOnly) {
+      Seq.empty
+    } else {
+      mergeIntoClauses(processedInputDf).toSeq.flatMap(clauses => clauses.targetOutput.filter(attr =>
+        clauses.references.contains(attr) || hoodieCatalogTable.orderingFields.asScala.exists(resolver(_, attr.name))))
+    }
+    if (read.isEmpty) processedInputDf else getProcessedInputDf(props, read)
+  }
+
+  /**
+   * The source records of a table without a record key, each with the meta columns and the `storedValues` of the
+   * target record it matches. A matched record that takes an update clause giving a partition column another value
+   * cannot be written back to the file group it was read from, so its source record holds the updated record in
    * [[MergeIntoKeyGenerator.MOVED_RECORD_FIELD]] and is split in two: one at the location of the target record,
    * which [[movedRecordClauses]] make delete it, and one without a location, which they insert into the partition
    * of its values. The update clauses are tried in the order [[ExpressionPayload]] tries them, against the joined
@@ -684,7 +705,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    */
   private def splitMovedRecords(joinData: LogicalPlan,
                                 tableMetaCols: Seq[Attribute],
-                                incomingDataCols: Seq[Attribute]): LogicalPlan = {
+                                incomingDataCols: Seq[Attribute],
+                                storedValues: Seq[NamedExpression]): LogicalPlan = {
     val resolver = sparkSession.sessionState.conf.resolver
     val targetDataAttrs = mergeInto.targetTable.output.filterNot(attr => isMetaField(attr.name))
     val partitionAttrs = hoodieCatalogTable.partitionFields.toSeq.flatMap { field =>
@@ -711,7 +733,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
         .reduceOption(Or).getOrElse(Literal.FalseLiteral)
     }
     if (changesPartition.forall(_ == Literal.FalseLiteral)) {
-      Project(tableMetaCols ++ incomingDataCols, joinData)
+      Project(tableMetaCols ++ storedValues ++ incomingDataCols, joinData)
     } else {
       val recordKeyCol = tableMetaCols.find(_.name == HoodieRecord.RECORD_KEY_METADATA_FIELD).get
       val partitionPathCol = tableMetaCols.find(_.name == HoodieRecord.PARTITION_PATH_METADATA_FIELD).get
@@ -751,7 +773,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       val updatedRecord = CreateNamedStruct(targetDataAttrs.flatMap(attr => Seq(Literal(attr.name), updatedByClause(attr))))
       val movedRecord = Alias(If(moves.toAttribute, updatedRecord, Literal(null, updatedRecord.dataType)),
         MergeIntoKeyGenerator.MOVED_RECORD_FIELD)()
-      val matched = Project((tableMetaCols ++ incomingDataCols) :+ movedRecord, checked)
+      val matched = Project((tableMetaCols ++ storedValues ++ incomingDataCols) :+ movedRecord, checked)
 
       val insertsMovedRecord = AttributeReference("_inserts_moved_record", BooleanType, nullable = false)()
       val split = Filter(
@@ -759,8 +781,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
         Expand(Seq(matched.output :+ Literal.FalseLiteral, matched.output :+ Literal.TrueLiteral),
           matched.output :+ insertsMovedRecord, matched))
       Project(
-        tableMetaCols.map(attr => Alias(If(insertsMovedRecord, Literal(null, attr.dataType), attr), attr.name)()) ++
-          incomingDataCols :+ movedRecord.toAttribute,
+        (tableMetaCols ++ storedValues.map(_.toAttribute)).map(attr =>
+          Alias(If(insertsMovedRecord, Literal(null, attr.dataType), attr), attr.name)()) ++ incomingDataCols :+ movedRecord.toAttribute,
         split)
     }
   }
@@ -888,6 +910,10 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * expressions to the ExpressionPayload#getInsertValue.
    */
   private def executeUpsert(sourceDF: DataFrame, parameters: Map[String, String]): Unit = {
+    // The payload takes the condition of a single deleting action.
+    if (deletingActions.length > 1) {
+      throw new HoodieAnalysisException(s"Only one deleting action is supported in MERGE INTO statement (provided ${deletingActions.length})")
+    }
     // Source data doesn't carry custom Hudi logical-type metadata (hudi_type, e.g. VECTOR/BLOB);
     // restore it from the catalog schema so downstream Avro conversion emits the right branch.
     val enrichedSourceSchema = HoodieSchemaConversionUtils.alignSchemaWithCatalog(
@@ -908,44 +934,9 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       (HoodieWriteConfig.WRITE_SCHEMA_OVERRIDE.key -> fullSchema.toString) +
       (DataSourceWriteOptions.TABLE_TYPE.key -> targetTableType)
 
-    // Only enable writing partial updates to data blocks for upserts to MOR tables,
-    // when ENABLE_MERGE_INTO_PARTIAL_UPDATES is set to true,
-    // and not all fields are updated
-    val writePartialUpdates = if (isPartialUpdateActionForMOR(parameters)) {
-      val updatedFieldSet = getUpdatedFields(updatingActions.map(a => a.assignments))
-      // Only enable partial updates if not all fields are updated
-      if (!areAllFieldsUpdated(updatedFieldSet)) {
-        val orderedUpdatedFieldSeq = getOrderedUpdatedFields(updatedFieldSet)
-        writeParams ++= Seq(
-          WRITE_PARTIAL_UPDATE_SCHEMA.key ->
-            HoodieSchemaUtils.generateProjectionSchema(fullSchema, orderedUpdatedFieldSeq.asJava).toString
-        )
-        true
-      } else {
-        false
-      }
-    } else {
-      false
-    }
-
-    // validate that we can support partial updates
-    if (writePartialUpdates) {
-      if (hoodieCatalogTable.tableConfig.getBootstrapBasePath.isPresent) {
-        throw new HoodieNotSupportedException(
-          "Partial updates are not supported for bootstrap tables. " + userGuideString)
-      }
-
-      if (!hoodieCatalogTable.tableConfig.populateMetaFields()) {
-        throw new HoodieNotSupportedException(
-          "Partial updates are not supported for virtual key tables. " + userGuideString)
-      }
-
-      if (parameters.getOrElse(DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.key(),
-        DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.defaultValue().toString).toBoolean) {
-        throw new HoodieNotSupportedException(
-          "Partial updates are not supported for tables with schema on read evolution. " + userGuideString)
-      }
-    }
+    val partialSchema = partialUpdateSchema(parameters)
+    val writePartialUpdates = partialSchema.isDefined
+    writeParams ++= partialSchema.map(schema => WRITE_PARTIAL_UPDATE_SCHEMA.key -> schema.toString)
 
     val movedRecords = movedRecordClauses(parameters)
     def clauseCondition(condition: Option[Expression]): Option[Expression] =
@@ -994,15 +985,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       PAYLOAD_ORIGINAL_AVRO_PAYLOAD -> hoodieCatalogTable.tableConfig.getPayloadClass
     )
 
-    writeParams += HoodieWriteConfig.SPARK_SQL_MERGE_INTO_MOVES_RECORDS_KEY -> movesRecordsOffLookup(parameters).toString
-    val asksForCheck = asksForCardinalityCheck(parameters)
-    writeParams += HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key ->
-      (asksForCheck && indexSupportsCardinalityCheck(parameters)).toString
-    if (asksForCheck) {
-      // The check combines the source records of a key the table does not hold only with this on, which a table
-      // without ordering fields leaves off. Without the check, it keeps them from becoming two rows of the key.
-      writeParams += HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key -> "true"
-    }
+    writeParams ++= matchedRecordOptions(parameters)
 
     val (structName, namespace) = HoodieSchemaConversionUtils.getRecordNameAndNamespace(hoodieCatalogTable.tableName)
     val schema = convertStructTypeToHoodieSchema(hoodieCatalogTable.tableSchema, structName, namespace)
@@ -1010,21 +993,13 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       HoodieSparkSqlWriter.write(sparkSession.sqlContext, SaveMode.Append, writeParams, enrichedSourceDF,
         schemaFromCatalog = Option.apply(schema))
     } catch {
-      case e: Exception if movedRecordCheckFailure(e).isDefined => throw new HoodieException(movedRecordCheckFailure(e).get, e)
-      case e: Exception => throw findMultipleMatchesException(e).map { multipleMatches =>
-        sparkAdapter.mergeCardinalityViolation(new HoodieMultipleMatchesException(multipleMatches.getRecordKey,
-          "MERGE statement matched a single row from the target table with multiple rows of the source table, "
-            + s"for record key ${multipleMatches.getRecordKey}. Set ${MERGE_INTO_CARDINALITY_CHECK.key} "
-            + "to false to combine those source rows into one update instead.", e))
-      }.getOrElse(e)
+      case e: Exception => throw statementFailure(e)
     }
-    if (!success) {
-      throw new HoodieException("Merge into Hoodie table command failed")
-    }
-    if (commitInstantTime.isPresent) {
-      updateCommitMetrics(metrics, hoodieCatalogTable.metaClient, commitInstantTime.get())
-    }
+    reportCommit(success, commitInstantTime)
   }
+
+  protected def statementFailure(e: Exception): Throwable =
+    movedRecordCheckFailure(e).map(new HoodieException(_, e)).getOrElse(mergeCardinalityViolation(e))
 
   /**
    * Whether more than one source row matching the same target row fails the statement. As in Spark, that applies
@@ -1032,7 +1007,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * is on only for a table of a non-native table format, as a native table combined such source rows before it. The
    * format is the one the table loads, which is native for a name that no table format implementation answers to.
    */
-  private def asksForCardinalityCheck(parameters: Map[String, String]): Boolean = {
+  protected def asksForCardinalityCheck(parameters: Map[String, String]): Boolean = {
     parameters.get(MERGE_INTO_CARDINALITY_CHECK.key).map(_.toBoolean).getOrElse(
       hoodieCatalogTable.metaClient.getTableFormat.getName != NativeTableFormat.TABLE_FORMAT) &&
       (mergeInto.matchedActions match {
@@ -1048,7 +1023,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * whether it supports the check is not known. The index types listed do not, see
    * [[HoodieIndex#locatesOnlyMatchingRecords]].
    */
-  private def indexSupportsCardinalityCheck(parameters: Map[String, String]): Boolean =
+  protected def indexSupportsCardinalityCheck(parameters: Map[String, String]): Boolean =
     !hasPrimaryKey() ||
       (indexClass(parameters).isEmpty && !Seq(HoodieIndex.IndexType.BUCKET, HoodieIndex.IndexType.RECORD_LEVEL_INDEX)
         .exists(indexType => parameters.get(HoodieIndexConfig.INDEX_TYPE.key).contains(indexType.name)))
@@ -1090,6 +1065,38 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       Seq(HoodieIndex.IndexType.SIMPLE, HoodieIndex.IndexType.BLOOM).exists(
         _.name == parameters.getOrElse(HoodieIndexConfig.INDEX_TYPE.key, HoodieIndex.IndexType.SIMPLE.name))
 
+  /**
+   * The schema of the fields the update clauses assign, in the order of the target table, which the updates are
+   * written to the data blocks with as partial updates: only for upserts to MOR tables, when
+   * ENABLE_MERGE_INTO_PARTIAL_UPDATES is set to true, and not all fields are updated. Fails the statement on a table
+   * that does not support partial updates.
+   */
+  private def partialUpdateSchema(parameters: Map[String, String]): Option[HoodieSchema] = {
+    val updatedFieldSet = if (isPartialUpdateActionForMOR(parameters)) {
+      Some(getUpdatedFields(updatingActions.map(a => a.assignments)))
+    } else {
+      None
+    }
+    updatedFieldSet.filterNot(areAllFieldsUpdated).map { updatedFields =>
+      if (hoodieCatalogTable.tableConfig.getBootstrapBasePath.isPresent) {
+        throw new HoodieNotSupportedException(
+          "Partial updates are not supported for bootstrap tables. " + userGuideString)
+      }
+
+      if (!hoodieCatalogTable.tableConfig.populateMetaFields()) {
+        throw new HoodieNotSupportedException(
+          "Partial updates are not supported for virtual key tables. " + userGuideString)
+      }
+
+      if (parameters.getOrElse(DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.key(),
+        DataSourceReadOptions.SCHEMA_EVOLUTION_ENABLED.defaultValue().toString).toBoolean) {
+        throw new HoodieNotSupportedException(
+          "Partial updates are not supported for tables with schema on read evolution. " + userGuideString)
+      }
+      HoodieSchemaUtils.generateProjectionSchema(getTableSchema, getOrderedUpdatedFields(updatedFields).asJava)
+    }
+  }
+
   private def isPartialUpdateActionForMOR(parameters: Map[String, String]) = {
     (evaluatesMatchedClausesOnSourceOnly
       && UPSERT_OPERATION_OPT_VAL == getOperationType(parameters)
@@ -1115,7 +1122,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * clause: a source record matching the table carries the location of its target record, which only the upsert
    * applies the clause to.
    */
-  private def getOperationType(parameters: Map[String, String]) = {
+  protected def getOperationType(parameters: Map[String, String]): String = {
     val upserts = if (hasPrimaryKey()) updatingActions.nonEmpty || upsertsWithoutUpdateClause else mergeInto.matchedActions.nonEmpty
     // The cardinality check runs on the records an upsert locates
     if (StringUtils.isNullOrEmpty(ConfigUtils.getOrderingFieldsStrDuringWrite(parameters.asJava))
@@ -1126,7 +1133,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
     }
   }
 
-  private def getTableSchema: HoodieSchema = {
+  protected def getTableSchema: HoodieSchema = {
     val (structName, nameSpace) = HoodieSchemaConversionUtils
       .getRecordNameAndNamespace(hoodieCatalogTable.tableName)
     convertStructTypeToHoodieSchema(new StructType(targetTableSchema), structName, nameSpace)
@@ -1356,10 +1363,16 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       })
   }
 
+  protected def clauseWriteParameters: Map[String, String] = {
+    val parameters = buildMergeIntoConfig(hoodieCatalogTable, evaluatesClausesInPayload = false)
+    parameters ++ partialUpdateSchema(parameters).map(schema => WRITE_PARTIAL_UPDATE_SCHEMA.key -> schema.toString)
+  }
+
   /**
    * Create the config for hoodie writer.
    */
-  private def buildMergeIntoConfig(hoodieCatalogTable: HoodieCatalogTable): Map[String, String] = {
+  private def buildMergeIntoConfig(hoodieCatalogTable: HoodieCatalogTable,
+                                   evaluatesClausesInPayload: Boolean = true): Map[String, String] = {
     val tableId = hoodieCatalogTable.table.identifier
     val targetTableDb = tableId.database.getOrElse("default")
     val targetTableName = tableId.identifier
@@ -1402,10 +1415,7 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       HoodieSyncConfig.META_SYNC_PARTITION_FIELDS.key -> tableConfig.getPartitionFieldProp,
       HoodieSyncConfig.META_SYNC_PARTITION_EXTRACTOR_CLASS.key -> hiveSyncConfig.getString(HoodieSyncConfig.META_SYNC_PARTITION_EXTRACTOR_CLASS),
       SqlKeyGenerator.PARTITION_SCHEMA -> partitionSchema.toDDL,
-      PAYLOAD_CLASS_NAME.key -> classOf[ExpressionPayload].getCanonicalName,
-      RECORD_MERGE_IMPL_CLASSES.key -> classOf[HoodieAvroRecordMerger].getName,
       HoodieWriteConfig.RECORD_MERGE_MODE.key() -> recordMergeMode.name(),
-      RECORD_MERGE_STRATEGY_ID.key() -> HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID,
 
       // NOTE: We have to explicitly override following configs to make sure no schema validation is performed
       //       as schema of the incoming dataset might be diverging from the table's schema (full schemas'
@@ -1421,7 +1431,14 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       HoodieWriteConfig.SPARK_SQL_MERGE_INTO_PREPPED_KEY -> isPrimaryKeylessTable.toString,
       HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY -> readsTargetRecordsOnWrite.toString,
       HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key() -> (!StringUtils.isNullOrEmpty(orderingFieldsAsString)).toString
-    )
+    ) ++ (if (evaluatesClausesInPayload) {
+      Map(
+        PAYLOAD_CLASS_NAME.key -> classOf[ExpressionPayload].getCanonicalName,
+        RECORD_MERGE_IMPL_CLASSES.key -> classOf[HoodieAvroRecordMerger].getName,
+        RECORD_MERGE_STRATEGY_ID.key() -> HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID)
+    } else {
+      Map.empty
+    })
 
     val opts = combineOptions(hoodieCatalogTable, tableConfig, sparkSession.sessionState.conf,
       defaultOpts = Map.empty, overridingOpts = overridingOpts)
@@ -1532,13 +1549,10 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
    * source record names, which a global index that updates the partition path does.
    * See [[HoodieWriteConfig.SPARK_SQL_MERGE_INTO_MOVES_RECORDS_KEY]].
    */
-  private def movesRecordsOffLookup(props: Map[String, String]): Boolean =
+  protected def movesRecordsOffLookup(props: Map[String, String]): Boolean =
     hasPrimaryKey() && hoodieCatalogTable.partitionFields.nonEmpty && useGlobalIndex(props) && partitionAssignmentsOffLookup.nonEmpty
 
   private def checkDeletingActions(deletingActions: Seq[DeleteAction], props: Map[String, String]): Unit = {
-    if (deletingActions.length > 1) {
-      throw new HoodieAnalysisException(s"Only one deleting action is supported in MERGE INTO statement (provided ${deletingActions.length})")
-    }
     // The delete of a merge-on-read table is written without the record it matches, and removes the key from a record
     // level index even when it loses to the record under the ordering
     if (deletingActions.nonEmpty && targetTableType == MOR_TABLE_TYPE_OPT_VAL
@@ -1744,9 +1758,6 @@ object MergeIntoHoodieTableCommand {
       }
     }
   }
-
-  private def findMultipleMatchesException(e: Throwable): Option[HoodieMultipleMatchesException] =
-    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).collectFirst { case m: HoodieMultipleMatchesException => m }
 
   def stripCasting(expr: Expression): Expression = expr match {
     case EqualTo(MatchCast(leftExpr, leftTargetType, _, _), MatchCast(rightExpr, rightTargetType, _, _))

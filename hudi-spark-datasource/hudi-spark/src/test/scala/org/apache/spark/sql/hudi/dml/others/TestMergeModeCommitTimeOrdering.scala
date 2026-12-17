@@ -25,10 +25,10 @@ import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion}
 import org.apache.hudi.common.testutils.HoodieTestUtils
 
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.validateTableConfig
 
-class TestMergeModeCommitTimeOrdering extends HoodieSparkSqlTestBase {
+class TestMergeModeCommitTimeOrdering extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
 
   Seq(
     "cow,current,false,false", "cow,current,false,true", "cow,current,true,false",

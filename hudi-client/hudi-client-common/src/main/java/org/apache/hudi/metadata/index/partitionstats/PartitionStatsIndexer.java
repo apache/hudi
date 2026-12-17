@@ -21,7 +21,6 @@ package org.apache.hudi.metadata.index.partitionstats;
 
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.data.HoodieData;
-import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -69,9 +68,9 @@ import static org.apache.hudi.common.util.StringUtils.isNullOrEmpty;
 import static org.apache.hudi.common.util.ValidationUtils.checkState;
 import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.getFilesToFetchColumnStats;
 import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.getMaxInstantTime;
+import static org.apache.hudi.metadata.HoodieMetadataWriteUtils.readColumnRangesOfFiles;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.existingIndexVersionOrDefault;
-import static org.apache.hudi.metadata.HoodieTableMetadataUtil.generateColumnStatsKeys;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getColumnsToIndex;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.translateWriteStatToFileStats;
 import static org.apache.hudi.metadata.MetadataPartitionType.PARTITION_STATS;
@@ -203,16 +202,8 @@ public class PartitionStatsIndexer extends BaseIndexer {
         Set<String> filesToFetchColumnStats = getFilesToFetchColumnStats(partitionedWriteStat, dataMetaClient, tableMetadata, dataWriteConfig, partitionName, maxInstantTime,
             instantTime, fileGroupIdsToReplaceMap, colsToIndex, partitionStatsIndexVersion);
         // Fetch metadata table COLUMN_STATS partition records for the above files
-        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata = tableMetadata
-            .getRecordsByKeyPrefixes(
-                HoodieListData.lazy(generateColumnStatsKeys(colsToIndex, partitionName)),
-                MetadataPartitionType.COLUMN_STATS.getPartitionPath(), false)
-            // schema and properties are ignored in getInsertValue, so simply pass as null
-            .map(record -> ((HoodieMetadataPayload) record.getData()).getColumnStatMetadata())
-            .filter(Option::isPresent)
-            .map(colStatsOpt -> colStatsOpt.get())
-            .filter(stats -> filesToFetchColumnStats.contains(stats.getFileName()))
-            .map(HoodieColumnRangeMetadata::fromColumnStats).collectAsList();
+        List<HoodieColumnRangeMetadata<Comparable>> partitionColumnMetadata = readColumnRangesOfFiles(tableMetadata, colsToIndex, partitionName,
+            filesToFetchColumnStats, MetadataPartitionType.COLUMN_STATS.getPartitionPath());
         // fileColumnMetadata already contains stats for the files from the current inflight commit.
         // Here it adds the stats for the committed files part of the latest merged file slices
         fileColumnMetadata.addAll(partitionColumnMetadata);

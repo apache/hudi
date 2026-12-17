@@ -41,6 +41,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -207,6 +208,43 @@ public enum ValueType {
   }
 
   private static ValueType[] myEnumValues;
+
+  /** The class of the wrapper the minimum and the maximum of a value of the type are stored in. */
+  public Class<?> getPrimitiveWrapperClass() {
+    return primitiveWrapperType.getWrapperClass();
+  }
+
+  /**
+   * Whether a stored minimum or maximum of the type is the value the payload of the column stats
+   * index writes back for it, when it reads the entry: the unscaled bytes of a decimal in their
+   * shortest form, and a UUID in its canonical form. Any value of another type is.
+   *
+   * @param storedValue the value of the wrapper: the bytes (an array or a buffer) of a decimal, and
+   *                    an object whose string is the UUID.
+   */
+  public boolean readsBackAsStored(Object storedValue) {
+    switch (this) {
+      case DECIMAL:
+        byte[] bytes;
+        if (storedValue instanceof ByteBuffer) {
+          ByteBuffer buffer = ((ByteBuffer) storedValue).duplicate();
+          bytes = new byte[buffer.remaining()];
+          buffer.get(bytes);
+        } else {
+          bytes = (byte[]) storedValue;
+        }
+        return bytes.length > 0 && Arrays.equals(new BigInteger(bytes).toByteArray(), bytes);
+      case UUID:
+        String value = storedValue.toString();
+        try {
+          return java.util.UUID.fromString(value).toString().equals(value);
+        } catch (IllegalArgumentException e) {
+          return false;
+        }
+      default:
+        return true;
+    }
+  }
 
   public static ValueType fromOrdinal(int i) {
     if (ValueType.myEnumValues == null) {

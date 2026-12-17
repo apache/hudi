@@ -33,7 +33,7 @@ import org.apache.hudi.common.util.CompactionUtils
 import org.apache.hudi.config.{HoodieClusteringConfig, HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.HoodieNotSupportedException
 
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.getMetaClientAndFileSystemView
 import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructField}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
@@ -42,7 +42,7 @@ import java.util.{List, Optional}
 
 import scala.collection.JavaConverters._
 
-class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
+class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
 
   testWithMergeHandles("Test partial update with COW and Avro log format") {
     testPartialUpdate("cow", "avro")

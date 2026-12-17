@@ -41,9 +41,10 @@ import org.apache.hudi.metadata.stats.ValueMetadata;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 import java.io.IOException;
@@ -53,6 +54,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.getDefaultStorageConf;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -61,21 +63,33 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class TestPartitionStatsIndexer {
 
+  static Stream<Arguments> missingStatsAndReads() {
+    return Stream.of("old", "current", "all", "complete").flatMap(missingStats -> Stream.of(
+        Arguments.of(missingStats, false, false), Arguments.of(missingStats, true, false), Arguments.of(missingStats, true, true)));
+  }
+
+  /**
+   * The stats of the files of the commit merge with those of the other files, read as records or, where the
+   * metadata table reads the stored bytes of its index entries, as the column ranges of those files.
+   */
   @ParameterizedTest
-  @ValueSource(strings = {"old", "current", "all", "complete"})
+  @MethodSource("missingStatsAndReads")
   @SuppressWarnings("unchecked")
-  void testPartitionStatsRequireEveryFileForEachColumn(String missingStats) {
+  void testPartitionStatsRequireEveryFileForEachColumn(String missingStats, boolean backedByTheMetadataTable, boolean fromStoredBytes) {
     HoodieEngineContext engineContext = new HoodieLocalEngineContext(getDefaultStorageConf());
     HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
     HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
-    HoodieTableMetadata tableMetadata = mock(HoodieTableMetadata.class);
+    HoodieTableMetadata tableMetadata = backedByTheMetadataTable ? mock(HoodieBackedTableMetadata.class) : mock(HoodieTableMetadata.class);
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().enable(true)
         .withMetadataIndexColumnStats(true).withColumnStatsIndexForColumns("age,name").build();
@@ -110,6 +124,12 @@ class TestPartitionStatsIndexer {
         .collect(Collectors.toList());
     when(tableMetadata.getRecordsByKeyPrefixes(any(), any(), anyBoolean()))
         .thenReturn((HoodieData) HoodieListData.eager(storedStats));
+    if (backedByTheMetadataTable) {
+      HoodieBackedTableMetadata backedMetadata = (HoodieBackedTableMetadata) tableMetadata;
+      when(backedMetadata.readsIndexEntriesFromStoredBytes()).thenReturn(fromStoredBytes);
+      when(backedMetadata.readIndexEntriesByKeyPrefixes(any(), eq(MetadataPartitionType.COLUMN_STATS.getPartitionPath()), eq(false), any()))
+          .thenReturn((HoodieData) HoodieListData.eager(oldStats));
+    }
 
     try (MockedStatic<HoodieTableMetadataUtil> util = mockStatic(HoodieTableMetadataUtil.class, CALLS_REAL_METHODS);
          MockedStatic<HoodieMetadataWriteUtils> writeUtils = mockStatic(HoodieMetadataWriteUtils.class)) {
@@ -119,9 +139,14 @@ class TestPartitionStatsIndexer {
       writeUtils.when(() -> HoodieMetadataWriteUtils.getMaxInstantTime(metaClient, "002")).thenReturn("002");
       writeUtils.when(() -> HoodieMetadataWriteUtils.getFilesToFetchColumnStats(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
           .thenReturn(Collections.singleton("old.parquet"));
+      writeUtils.when(() -> HoodieMetadataWriteUtils.readColumnRangesOfFiles(any(), any(), any(), any(), any())).thenCallRealMethod();
 
       List<HoodieRecord> records = PartitionStatsIndexer.convertMetadataToPartitionStatsRecords(
           commit, "002", engineContext, writeConfig, metaClient, tableMetadata, metadataConfig, Option.empty(), false).collectAsList();
+      verify(tableMetadata, times(fromStoredBytes ? 0 : 1)).getRecordsByKeyPrefixes(any(), any(), anyBoolean());
+      if (backedByTheMetadataTable) {
+        verify((HoodieBackedTableMetadata) tableMetadata, times(fromStoredBytes ? 1 : 0)).readIndexEntriesByKeyPrefixes(any(), any(), anyBoolean(), any());
+      }
       Map<String, HoodieMetadataColumnStats> result = records.stream()
           .map(record -> ((HoodieMetadataPayload) record.getData()).getColumnStatMetadata().get())
           .collect(Collectors.toMap(HoodieMetadataColumnStats::getColumnName, stats -> stats));

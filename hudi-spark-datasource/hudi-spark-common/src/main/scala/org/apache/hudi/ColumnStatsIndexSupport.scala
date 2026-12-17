@@ -24,7 +24,7 @@ import org.apache.hudi.avro.model._
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.data.{HoodieData, HoodieListData}
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.function.SerializableFunction
+import org.apache.hudi.common.function.{SerializableFunction, SerializableSupplier}
 import org.apache.hudi.common.model.{FileSlice, HoodieIndexDefinition, HoodieRecord}
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.schema.internal.InternalSchema
@@ -38,7 +38,7 @@ import org.apache.hudi.common.util.ValidationUtils.checkState
 import org.apache.hudi.common.util.collection
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
 import org.apache.hudi.data.HoodieJavaRDD
-import org.apache.hudi.metadata.{ColumnStatsIndexPrefixRawKey, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType}
+import org.apache.hudi.metadata.{ColumnStatsEntryLayout, ColumnStatsIndexPrefixRawKey, HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil, MetadataKeyedLookup, MetadataPartitionType}
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.getValidIndexedColumns
 import org.apache.hudi.metadata.stats.{HoodieColumnRangeMetadata, SparkValueMetadataUtils, ValueMetadata, ValueType}
@@ -46,6 +46,7 @@ import org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata
 import org.apache.hudi.util.JFunction
 
 import org.apache.avro.Conversions.DecimalConversion
+import org.apache.avro.LogicalTypes
 import org.apache.avro.generic.GenericData
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -198,16 +199,16 @@ class ColumnStatsIndexSupport(spark: SparkSession,
       case Some(cachedDF) =>
         block(cachedDF)
       case None =>
-        val colStatsRecords: HoodieData[HoodieMetadataColumnStats] = prunedFileNamesOpt match {
+        val colStatsRecords: HoodieData[InternalRow] = prunedFileNamesOpt match {
           case Some(prunedFileNames) =>
-            val filterFunction = new SerializableFunction[HoodieMetadataColumnStats, java.lang.Boolean] {
-              override def apply(r: HoodieMetadataColumnStats): java.lang.Boolean = {
-                prunedFileNames.contains(r.getFileName)
+            val filterFunction = new SerializableFunction[InternalRow, java.lang.Boolean] {
+              override def apply(r: InternalRow): java.lang.Boolean = {
+                prunedFileNames.contains(r.getString(StatsFileName))
               }
             }
-            loadColumnStatsIndexRecords(targetColumns, prunedPartitions, shouldReadInMemory).filter(filterFunction)
+            loadColumnStatsIndexRows(targetColumns, prunedPartitions, shouldReadInMemory).filter(filterFunction)
           case None =>
-            loadColumnStatsIndexRecords(targetColumns, prunedPartitions, shouldReadInMemory)
+            loadColumnStatsIndexRows(targetColumns, prunedPartitions, shouldReadInMemory)
         }
 
         withPersistedData(colStatsRecords, StorageLevel.MEMORY_ONLY) {
@@ -286,11 +287,11 @@ class ColumnStatsIndexSupport(spark: SparkSession,
    *       column references from the filtering expressions, and only transpose records corresponding to the
    *       columns referenced in those
    *
-   * @param colStatsRecords [[HoodieData[HoodieMetadataColumnStats]]] bearing raw Column Stats Index records
+   * @param colStatsRecords [[HoodieData[InternalRow]]] bearing raw Column Stats Index records, as rows of the layout of [[HoodieMetadataColumnStats]]
    * @param queryColumns target columns to be included into the final table
    * @return reshaped table according to the format outlined above
    */
-  private def transpose(colStatsRecords: HoodieData[HoodieMetadataColumnStats], queryColumns: Seq[String]): (HoodieData[Row], StructType) = {
+  private def transpose(colStatsRecords: HoodieData[InternalRow], queryColumns: Seq[String]): (HoodieData[Row], StructType) = {
     val tableSchemaFieldMap = tableSchema.fields.map(f => (f.name, f)).toMap
     // NOTE: We're sorting the columns to make sure final index schema matches layout
     //       of the transposed table
@@ -319,46 +320,41 @@ class ColumnStatsIndexSupport(spark: SparkSession,
       // has none for the query's column, the same as a file written before the column existed. So are statistics
       // without min / max for non-null values: those values are unknown. And so are those of a type the column has
       // been changed from, if its min / max do not bound the values of the new type
-      .filter(JFunction.toJavaSerializableFunction(r => sortedTargetColumnsSet.contains(r.getColumnName)
-        && statsValidFromInstants.get(r.getColumnName).forall(isWrittenSince(r.getFileName, _))
-        && !HoodieColumnRangeMetadata.hasUnknownValues(r)
-        && canBoundColumn(r, sortedTargetColDataTypeMap(r.getColumnName).dataType)))
+      .filter(JFunction.toJavaSerializableFunction(r => sortedTargetColumnsSet.contains(r.getString(StatsColumnName))
+        && statsValidFromInstants.get(r.getString(StatsColumnName)).forall(isWrittenSince(r.getString(StatsFileName), _))
+        && !hasUnknownValues(r)
+        && canBoundColumn(r, sortedTargetColDataTypeMap(r.getString(StatsColumnName)).dataType)))
       .mapToPair(JFunction.toJavaSerializableFunctionPairOut(r => {
-        if (r.getMinValue == null && r.getMaxValue == null) {
+        val colName = r.getString(StatsColumnName)
+        val valueCount = nullableLong(r, StatsValueCount)
+        val nullCount = nullableLong(r, StatsNullCount)
+        if (r.isNullAt(StatsMinValue) && r.isNullAt(StatsMaxValue)) {
           // Corresponding row could be null in either of the 2 cases
           //    - Column contains only null values (in that case both min/max have to be nulls)
           //    - This is a stubbed Column Stats record (used as a tombstone)
-          collection.Pair.of(r.getFileName, r)
+          collection.Pair.of(r.getString(StatsFileName), ColumnStatValues(colName, valueCount, null, null, nullCount))
         } else {
-          val minValueWrapper = r.getMinValue
-          val maxValueWrapper = r.getMaxValue
+          checkState(!r.isNullAt(StatsMinValue) && !r.isNullAt(StatsMaxValue), "Invalid Column Stats record: either both min/max have to be null, or both have to be non-null")
 
-          checkState(minValueWrapper != null && maxValueWrapper != null, "Invalid Column Stats record: either both min/max have to be null, or both have to be non-null")
-
-          val colName = r.getColumnName
           val colType = sortedTargetColDataTypeMap(colName).dataType
 
-          val valueMetadata = getValueMetadata(r.getValueType)
-          val minValue = extractColStatsValue(minValueWrapper, colType, valueMetadata, useJava8api)
-          val maxValue = extractColStatsValue(maxValueWrapper, colType, valueMetadata, useJava8api)
+          val valueMetadata = getValueMetadata(valueTypeInfo(r))
+          val minValue = extractColStatsValue(valueWrapper(r, StatsMinValue), colType, valueMetadata, useJava8api)
+          val maxValue = extractColStatsValue(valueWrapper(r, StatsMaxValue), colType, valueMetadata, useJava8api)
 
-          // Update min-/max-value structs w/ unwrapped values in-place
-          r.setMinValue(minValue)
-          r.setMaxValue(maxValue)
-
-          collection.Pair.of(r.getFileName, r)
+          collection.Pair.of(r.getString(StatsFileName), ColumnStatValues(colName, valueCount, minValue, maxValue, nullCount))
         }
       }))
       .groupByKey()
       .map(JFunction.toJavaSerializableFunction(p => {
-        val columnRecordsSeq: Seq[HoodieMetadataColumnStats] = p.getValue.asScala.toSeq
+        val columnRecordsSeq: Seq[ColumnStatValues] = p.getValue.asScala.toSeq
         val fileName: String = p.getKey
-        val valueCount: Long = columnRecordsSeq.head.getValueCount
+        val valueCount: Long = columnRecordsSeq.head.valueCount
 
         // To properly align individual rows (corresponding to a file) w/in the transposed projection, we need
         // to align existing column-stats for individual file with the list of expected ones for the
         // whole transposed projection (a superset of all files)
-        val columnRecordsMap = columnRecordsSeq.map(r => (r.getColumnName, r)).toMap
+        val columnRecordsMap = columnRecordsSeq.map(r => (r.columnName, r)).toMap
         val alignedColStatRecordsSeq = targetIndexedColumns.map(columnRecordsMap.get)
 
         val coalescedRowValuesSeq =
@@ -366,7 +362,7 @@ class ColumnStatsIndexSupport(spark: SparkSession,
             case (acc, opt) =>
               opt match {
                 case Some(colStatRecord) =>
-                  acc ++= Seq(colStatRecord.getMinValue, colStatRecord.getMaxValue, colStatRecord.getNullCount)
+                  acc ++= Seq(colStatRecord.minValue, colStatRecord.maxValue, colStatRecord.nullCount)
                 case None =>
                   // NOTE: This could occur in either of the following cases:
                   //    1. When certain columns exist in the schema but are absent in some data files due to
@@ -391,12 +387,7 @@ class ColumnStatsIndexSupport(spark: SparkSession,
 
   private def loadColumnStatsIndexForColumnsInternal(targetColumns: Seq[String], shouldReadInMemory: Boolean): DataFrame = {
     val colStatsDF = {
-      val colStatsRecords: HoodieData[HoodieMetadataColumnStats] = loadColumnStatsIndexRecords(targetColumns, Option.empty, shouldReadInMemory)
-      //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
-      val catalystRows: HoodieData[InternalRow] = colStatsRecords.mapPartitions(JFunction.toJavaSerializableFunction(it => {
-        val converter = HoodieSchemaConversionUtils.createGenericRecordToInternalRowConverter(HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$), columnStatsRecordStructType)
-        it.asScala.map(r => converter(r).orNull).asJava
-      }), false)
+      val catalystRows: HoodieData[InternalRow] = loadColumnStatsIndexRows(targetColumns, Option.empty, shouldReadInMemory)
 
       if (shouldReadInMemory) {
         // NOTE: This will instantiate a [[Dataset]] backed by [[LocalRelation]] holding all of the rows
@@ -412,15 +403,33 @@ class ColumnStatsIndexSupport(spark: SparkSession,
     colStatsDF.select(targetColumnStatsIndexColumns.map(col): _*)
   }
 
-  def loadColumnStatsIndexRecords(targetColumns: Seq[String], prunedPartitions: Option[Set[String]] = None, shouldReadInMemory: Boolean): HoodieData[HoodieMetadataColumnStats] = {
-    // Read Metadata Table's Column Stats Index records into [[HoodieData]] container by
-    //    - Fetching the records from CSI by key-prefixes (encoded column names)
-    //    - Extracting [[HoodieMetadataColumnStats]] records
-    //    - Filtering out nulls
+  /**
+   * Loads the rows of the Column Stats Index records of the target columns, of the layout of
+   * [[HoodieMetadataColumnStats]]. They are read from the stored bytes of the records where the
+   * metadata table reads its index entries so (see `HoodieBackedTableMetadata.readsIndexEntriesFromStoredBytes`).
+   */
+  def loadColumnStatsIndexRows(targetColumns: Seq[String], prunedPartitions: Option[Set[String]] = None, shouldReadInMemory: Boolean): HoodieData[InternalRow] = {
     checkState(targetColumns.nonEmpty)
+    metadataTable match {
+      case metadata: HoodieBackedTableMetadata if metadata.readsIndexEntriesFromStoredBytes() =>
+        metadata.readIndexEntriesByKeyPrefixes(HoodieListData.eager(statsKeyPrefixes(targetColumns, prunedPartitions).asJava),
+          statsPartition, shouldReadInMemory, RowReaderFactory)
+      case _ =>
+        //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
+        loadColumnStatsIndexRecords(targetColumns, prunedPartitions, shouldReadInMemory).mapPartitions(JFunction.toJavaSerializableFunction(it => {
+          val converter = HoodieSchemaConversionUtils.createGenericRecordToInternalRowConverter(HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$), columnStatsRecordStructType)
+          // The converter reuses the row it returns
+          it.asScala.map(r => converter(r).map(_.copy()).orNull).asJava
+        }), false)
+    }
+  }
 
-    // Create raw key prefixes based on column names and optional partition names
-    val rawKeys = if (prunedPartitions.isDefined) {
+  /** The metadata partition of the statistics. */
+  protected def statsPartition: String = HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS
+
+  /** The prefixes of the keys of the statistics of the target columns, in the pruned partitions if given. */
+  protected def statsKeyPrefixes(targetColumns: Seq[String], prunedPartitions: Option[Set[String]]): Seq[ColumnStatsIndexPrefixRawKey] =
+    if (prunedPartitions.isDefined) {
       val partitionsList = prunedPartitions.get.toList
       targetColumns.flatMap(colName =>
         partitionsList.map(partitionPath => new ColumnStatsIndexPrefixRawKey(colName, partitionPath))
@@ -429,9 +438,16 @@ class ColumnStatsIndexSupport(spark: SparkSession,
       targetColumns.map(colName => new ColumnStatsIndexPrefixRawKey(colName))
     }
 
+  def loadColumnStatsIndexRecords(targetColumns: Seq[String], prunedPartitions: Option[Set[String]] = None, shouldReadInMemory: Boolean): HoodieData[HoodieMetadataColumnStats] = {
+    // Read Metadata Table's Column Stats Index records into [[HoodieData]] container by
+    //    - Fetching the records from CSI by key-prefixes (encoded column names)
+    //    - Extracting [[HoodieMetadataColumnStats]] records
+    //    - Filtering out nulls
+    checkState(targetColumns.nonEmpty)
+
     val metadataRecords: HoodieData[HoodieRecord[HoodieMetadataPayload]] =
       metadataTable.getRecordsByKeyPrefixes(
-        HoodieListData.eager(rawKeys.asJava), HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS, shouldReadInMemory)
+        HoodieListData.eager(statsKeyPrefixes(targetColumns, prunedPartitions).asJava), statsPartition, shouldReadInMemory)
 
     val columnStatsRecords: HoodieData[HoodieMetadataColumnStats] =
       //TODO: [HUDI-8303] Explicit conversion might not be required for Scala 2.12+
@@ -548,7 +564,7 @@ object ColumnStatsIndexSupport {
     HoodieMetadataPayload.COLUMN_STATS_FIELD_COLUMN_NAME
   )
 
-  private val columnStatsRecordStructType: StructType = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$))
+  private[hudi] val columnStatsRecordStructType: StructType = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(HoodieSchema.fromAvroSchema(HoodieMetadataColumnStats.SCHEMA$))
 
   /**
    * @VisibleForTesting
@@ -590,9 +606,70 @@ object ColumnStatsIndexSupport {
   @inline def composeColumnStatStructType(col: String, statName: String, dataType: DataType) =
     StructField(formatColName(col, statName), dataType, nullable = true, Metadata.empty)
 
-  private def canBoundColumn(stats: HoodieMetadataColumnStats, dataType: DataType): Boolean =
-    (stats.getMinValue == null && stats.getMaxValue == null) ||
-      getValueMetadata(stats.getValueType).canBound(SparkValueMetadataUtils.getValueMetadata(dataType, HoodieIndexVersion.V2))
+  private val RowReaderFactory: SerializableSupplier[MetadataKeyedLookup.KeyReader[InternalRow]] =
+    new SerializableSupplier[MetadataKeyedLookup.KeyReader[InternalRow]] {
+      override def get(): MetadataKeyedLookup.KeyReader[InternalRow] = new ColumnStatsRowReader
+    }
+
+  // The fields of the rows of the Column Stats Index records, at the positions of the layout of the entries
+  private val StatsFileName = ColumnStatsEntryLayout.FILE_NAME
+  private val StatsColumnName = ColumnStatsEntryLayout.COLUMN_NAME
+  private val StatsMinValue = ColumnStatsEntryLayout.MIN_VALUE
+  private val StatsMaxValue = ColumnStatsEntryLayout.MAX_VALUE
+  private val StatsValueCount = ColumnStatsEntryLayout.VALUE_COUNT
+  private val StatsNullCount = ColumnStatsEntryLayout.NULL_COUNT
+  private val StatsValueType = ColumnStatsEntryLayout.VALUE_TYPE
+  private val ValueTypeStruct = columnStatsRecordStructType(StatsValueType).dataType.asInstanceOf[StructType]
+  private val ValueTypeOrdinal = ColumnStatsEntryLayout.VALUE_TYPE_ORDINAL
+  private val ValueTypeAdditionalInfo = ColumnStatsEntryLayout.VALUE_TYPE_ADDITIONAL_INFO
+  // The names of the wrappers of a minimum or a maximum, by the field of the struct of the row that holds each
+  private val WrapperNames: Array[String] = (0 until ColumnStatsEntryLayout.wrapperCount()).map(ColumnStatsEntryLayout.wrapperName).toArray
+
+  /** The statistics of a column of a file, with the minimum and the maximum unwrapped into values of the column. */
+  private case class ColumnStatValues(columnName: String, valueCount: java.lang.Long, minValue: Any, maxValue: Any, nullCount: java.lang.Long)
+
+  private def nullableLong(r: InternalRow, ordinal: Int): java.lang.Long = if (r.isNullAt(ordinal)) null else r.getLong(ordinal)
+
+  private def hasUnknownValues(r: InternalRow): Boolean =
+    r.isNullAt(StatsMinValue) && r.isNullAt(StatsMaxValue) &&
+      HoodieColumnRangeMetadata.hasUnknownValues(nullableLong(r, StatsNullCount), nullableLong(r, StatsValueCount))
+
+  private def valueTypeInfo(r: InternalRow): HoodieValueTypeInfo =
+    if (r.isNullAt(StatsValueType)) {
+      null
+    } else {
+      val valueType = r.getStruct(StatsValueType, ValueTypeStruct.length)
+      new HoodieValueTypeInfo(valueType.getInt(ValueTypeOrdinal),
+        if (valueType.isNullAt(ValueTypeAdditionalInfo)) null else valueType.getString(ValueTypeAdditionalInfo))
+    }
+
+  /** The wrapper the record of the row holds the minimum or the maximum in. */
+  private def valueWrapper(r: InternalRow, ordinal: Int): AnyRef = {
+    val wrapper = r.getStruct(ordinal, WrapperNames.length)
+    val field = WrapperNames.indices.find(!wrapper.isNullAt(_)).get
+    val value = wrapper.getStruct(field, 1)
+    WrapperNames(field) match {
+      case "BooleanWrapper" => new BooleanWrapper(value.getBoolean(0))
+      case "IntWrapper" => new IntWrapper(value.getInt(0))
+      case "LongWrapper" => new LongWrapper(value.getLong(0))
+      case "FloatWrapper" => new FloatWrapper(value.getFloat(0))
+      case "DoubleWrapper" => new DoubleWrapper(value.getDouble(0))
+      case "BytesWrapper" => new BytesWrapper(ByteBuffer.wrap(value.getBinary(0)))
+      case "StringWrapper" => new StringWrapper(value.getString(0))
+      case "DateWrapper" => new DateWrapper(value.getInt(0))
+      case "DecimalWrapper" =>
+        val decimalType = DecimalWrapper.SCHEMA$.getField("value").schema().getLogicalType.asInstanceOf[LogicalTypes.Decimal]
+        new DecimalWrapper(ByteBuffer.wrap(value.getDecimal(0, decimalType.getPrecision, decimalType.getScale).toJavaBigDecimal.unscaledValue().toByteArray))
+      case "TimeMicrosWrapper" => new TimeMicrosWrapper(java.time.LocalTime.ofNanoOfDay(Math.multiplyExact(value.getLong(0), 1000L)))
+      case "TimestampMicrosWrapper" => new TimestampMicrosWrapper(value.getLong(0))
+      case "LocalDateWrapper" => new LocalDateWrapper(value.getInt(0))
+      case other => throw new UnsupportedOperationException(s"Not recognized value wrapper type ($other)")
+    }
+  }
+
+  private def canBoundColumn(r: InternalRow, dataType: DataType): Boolean =
+    (r.isNullAt(StatsMinValue) && r.isNullAt(StatsMaxValue)) ||
+      getValueMetadata(valueTypeInfo(r)).canBound(SparkValueMetadataUtils.getValueMetadata(dataType, HoodieIndexVersion.V2))
 
   def extractColStatsValue(valueWrapper: AnyRef, dataType: DataType, valueMetadata: ValueMetadata, useJava8api: Boolean): Any = {
     valueMetadata.getValueType match {

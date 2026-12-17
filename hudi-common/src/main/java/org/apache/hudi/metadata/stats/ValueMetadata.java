@@ -31,6 +31,7 @@ import org.apache.avro.generic.GenericRecord;
 import org.apache.parquet.schema.PrimitiveType;
 
 import java.io.Serializable;
+import java.util.regex.Pattern;
 
 import static org.apache.hudi.metadata.HoodieMetadataPayload.COLUMN_STATS_FIELD_VALUE_TYPE;
 import static org.apache.hudi.metadata.HoodieMetadataPayload.COLUMN_STATS_FIELD_VALUE_TYPE_ADDITIONAL_INFO;
@@ -46,6 +47,7 @@ import static org.apache.hudi.metadata.HoodieMetadataPayload.COLUMN_STATS_FIELD_
 public class ValueMetadata implements Serializable {
 
   private static final ParquetAdapter PARQUET_ADAPTER = ParquetAdapter.getAdapter();
+  private static final Pattern DECIMAL_INFO = Pattern.compile("[0-9]+,[0-9]+");
 
   private final ValueType valueType;
 
@@ -210,6 +212,29 @@ public class ValueMetadata implements Serializable {
       return V1EmptyMetadata.get();
     }
     return NULL_METADATA;
+  }
+
+  /**
+   * Whether the value type of a stored column stats entry is one the payload of the index writes
+   * back as it is stored, when it reads the entry: a type after {@link ValueType#V1}, with the
+   * additional info of a decimal in the form {@link DecimalValueMetadata#encodeData} writes it, and
+   * none for another type.
+   */
+  public static boolean readsBackAsStored(int typeOrdinal, String additionalInfo) {
+    if (typeOrdinal <= ValueType.V1.ordinal() || typeOrdinal >= ValueType.values().length) {
+      return false;
+    }
+    if (ValueType.fromOrdinal(typeOrdinal) != ValueType.DECIMAL) {
+      return additionalInfo == null;
+    }
+    if (additionalInfo == null || !DECIMAL_INFO.matcher(additionalInfo).matches()) {
+      return false;
+    }
+    try {
+      return additionalInfo.equals(DecimalMetadata.create(additionalInfo).getAdditionalInfo());
+    } catch (NumberFormatException e) {
+      return false;
+    }
   }
 
   public static ValueMetadata getValueMetadata(HoodieValueTypeInfo valueTypeInfo) {

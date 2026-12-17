@@ -31,6 +31,7 @@ import org.apache.hudi.common.config.metrics.HoodieMetricsGraphiteConfig;
 import org.apache.hudi.common.config.metrics.HoodieMetricsJmxConfig;
 import org.apache.hudi.common.config.metrics.HoodieMetricsM3Config;
 import org.apache.hudi.common.config.metrics.HoodieMetricsPrometheusConfig;
+import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.ConsistencyGuardConfig;
@@ -78,6 +79,7 @@ import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -515,6 +517,33 @@ public class HoodieMetadataWriteUtils {
             fileSlice.getLogFiles().map(HoodieLogFile::getFileName)))
         .filter(e -> Objects.nonNull(e) && !filesWithColumnStats.contains(e))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * The column ranges of the given files of a partition of the data table, for the columns, from the column
+   * stats entries of an index partition of the metadata table. Where the metadata table reads its index
+   * entries from their stored bytes (see {@link HoodieBackedTableMetadata#readsIndexEntriesFromStoredBytes}),
+   * they are read from those bytes (see {@link ColumnRangeMetadataReader}), and from the records of the
+   * entries where not.
+   */
+  public static List<HoodieColumnRangeMetadata<Comparable>> readColumnRangesOfFiles(HoodieTableMetadata tableMetadata,
+                                                                                   List<String> columns,
+                                                                                   String partitionName,
+                                                                                   Set<String> fileNames,
+                                                                                   String indexPartition) {
+    if (tableMetadata instanceof HoodieBackedTableMetadata && ((HoodieBackedTableMetadata) tableMetadata).readsIndexEntriesFromStoredBytes()) {
+      return ((HoodieBackedTableMetadata) tableMetadata).readIndexEntriesByKeyPrefixes(
+          HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(columns, partitionName)), indexPartition, false,
+          () -> new ColumnRangeMetadataReader(fileNames)).collectAsList();
+    }
+    return tableMetadata.getRecordsByKeyPrefixes(HoodieListData.lazy(HoodieTableMetadataUtil.generateColumnStatsKeys(columns, partitionName)),
+            indexPartition, false)
+        .map(record -> record.getData().getColumnStatMetadata())
+        .filter(Option::isPresent)
+        .map(Option::get)
+        .filter(stats -> fileNames.contains(stats.getFileName()))
+        .map(HoodieColumnRangeMetadata::fromColumnStats)
+        .collectAsList();
   }
 
   /**

@@ -22,6 +22,7 @@ package org.apache.hudi.util
 import org.apache.hudi.common.util.collection.ClosableIterator
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import java.io.Closeable
@@ -34,10 +35,12 @@ import java.io.Closeable
  *                 or [[ColumnarBatch]] (vectorized), as returned by the Spark reader.
  */
 class CloseableInternalRowIterator(iterator: Iterator[_]) extends ClosableIterator[InternalRow] {
-  private var entryTypeKnown = false
-  private var isColumnarBatch = false
-  private var nextBatch: ColumnarBatch = _
-  private var seqInBatch: Int = -1
+  private var batch: ColumnarBatch = _
+  private var rowInBatch = 0
+  // Projects the rows of a batch to UnsafeRows, as Spark's ColumnarToRow does, so that a caller
+  // copying a row copies one buffer instead of boxing each column.
+  private var toUnsafe: UnsafeProjection = _
+  private var pendingRow: InternalRow = _
 
   override def close(): Unit = {
     iterator match {
@@ -47,40 +50,42 @@ class CloseableInternalRowIterator(iterator: Iterator[_]) extends ClosableIterat
   }
 
   override def hasNext: Boolean = {
-    seqInBatch >= 0 || iterator.hasNext
+    if (pendingRow != null || (batch != null && rowInBatch < batch.numRows())) {
+      return true
+    }
+    while (iterator.hasNext) {
+      iterator.next() match {
+        case next: ColumnarBatch =>
+          batch = next
+          rowInBatch = 0
+          if (next.numRows() > 0) {
+            return true
+          }
+        case row: InternalRow =>
+          batch = null
+          pendingRow = row
+          return true
+      }
+    }
+    false
   }
 
   override def next: InternalRow = {
-    if (!entryTypeKnown) {
-      entryTypeKnown = true
-      // First entry
-      val nextVal = iterator.next
-      seqInBatch = 0
-      nextVal match {
-        case _: ColumnarBatch =>
-          isColumnarBatch = true
-          nextBatch = nextVal.asInstanceOf[ColumnarBatch]
-          val result = nextBatch.getRow(seqInBatch)
-          seqInBatch += 1
-          if (seqInBatch >= nextBatch.numRows()) {
-            seqInBatch = -1
-          }
-          result
-        case _ =>
-          seqInBatch = -1
-          nextVal.asInstanceOf[InternalRow]
-      }
+    if (!hasNext) {
+      throw new NoSuchElementException()
+    }
+    if (pendingRow != null) {
+      val row = pendingRow
+      pendingRow = null
+      row
     } else {
-      if (isColumnarBatch) {
-        val result = nextBatch.getRow(seqInBatch)
-        seqInBatch += 1
-        if (seqInBatch >= nextBatch.numRows()) {
-          seqInBatch = -1
-        }
-        result
-      } else {
-        iterator.next.asInstanceOf[InternalRow]
+      if (toUnsafe == null) {
+        toUnsafe = UnsafeProjection.create(
+          (0 until batch.numCols()).map(i => batch.column(i).dataType()).toArray)
       }
+      val row = toUnsafe(batch.getRow(rowInBatch))
+      rowInBatch += 1
+      row
     }
   }
 }

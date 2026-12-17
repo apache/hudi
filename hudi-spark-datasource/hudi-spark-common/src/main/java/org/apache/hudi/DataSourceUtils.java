@@ -257,16 +257,23 @@ public class DataSourceUtils {
       String instantTime, boolean isPrepped) {
 
     if (isPrepped) {
-      HoodieRecord.HoodieRecordType recordType = client.getConfig().getRecordMerger().getRecordType();
-      JavaRDD<HoodieRecord> records = hoodieKeysAndLocations.map(tuple -> {
-        HoodieRecord record = new HoodieEmptyRecord(tuple._1, recordType);
-        record.setCurrentLocation(tuple._2.get());
-        return record;
-      });
+      JavaRDD<HoodieRecord> records = preppedDeleteRecords(client.getConfig().getRecordMerger().getRecordType(), hoodieKeysAndLocations);
       return new HoodieWriteResult(client.deletePrepped(records, instantTime));
     }
 
     return new HoodieWriteResult(client.delete(hoodieKeysAndLocations.map(tuple -> tuple._1()), instantTime));
+  }
+
+  /**
+   * The records of a prepped delete: an empty record of the given type per key, at its location.
+   */
+  public static JavaRDD<HoodieRecord> preppedDeleteRecords(HoodieRecord.HoodieRecordType recordType,
+                                                           JavaRDD<Tuple2<HoodieKey, Option<HoodieRecordLocation>>> hoodieKeysAndLocations) {
+    return hoodieKeysAndLocations.map(tuple -> {
+      HoodieRecord record = new HoodieEmptyRecord(tuple._1, recordType);
+      record.setCurrentLocation(tuple._2.get());
+      return record;
+    });
   }
 
   public static HoodieWriteResult doDeletePartitionsOperation(SparkRDDWriteClient client, List<String> partitionsToDelete,
@@ -396,9 +403,19 @@ public class DataSourceUtils {
         .mapToPair(record -> new Tuple2<Object, String>(
             isIndexingGlobal ? record.getRecordKey() : record.getKey(), record.getRecordKey()))
         .reduceByKey((first, second) -> {
-          throw new HoodieDuplicateKeyException(first, DUPLICATE_INCOMING_KEY_DETAIL);
+          throw duplicateIncomingKeyException(first);
         }, records.getNumPartitions())
         .count();
+  }
+
+  /** The exception for an inserted record with the given key that the table already holds, where the insert checks them. */
+  public static HoodieDuplicateKeyException duplicateExistingKeyException(String recordKey) {
+    return new HoodieDuplicateKeyException(recordKey, DUPLICATE_EXISTING_KEY_DETAIL);
+  }
+
+  /** The exception for more than one inserted record with the given key, where the insert checks them. */
+  public static HoodieDuplicateKeyException duplicateIncomingKeyException(String recordKey) {
+    return new HoodieDuplicateKeyException(recordKey, DUPLICATE_INCOMING_KEY_DETAIL);
   }
 
   /**
@@ -424,7 +441,7 @@ public class DataSourceUtils {
     }
     if (failOnDuplicates) {
       // Fail if duplicates are found and the flag is set
-      throw new HoodieDuplicateKeyException(record.getRecordKey(), DUPLICATE_EXISTING_KEY_DETAIL);
+      throw duplicateExistingKeyException(record.getRecordKey());
     }
     return false;
   }

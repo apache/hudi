@@ -2328,6 +2328,14 @@ public class HoodieTableMetadataUtil {
     return columnIndexID.asBase64EncodedString().concat(partitionID);
   }
 
+  /**
+   * Whether {@link #mergeColumnStatsRecords} returns newer column stats as they are whatever the older
+   * ones are, and the payload of the merge keeps them: a tight bound that is not deleted.
+   */
+  public static boolean newerColumnStatsDecideAlone(boolean isDeleted, boolean isTightBound) {
+    return !isDeleted && isTightBound;
+  }
+
   @SuppressWarnings({"rawtypes", "unchecked"})
   public static HoodieMetadataColumnStats mergeColumnStatsRecords(HoodieMetadataColumnStats prevColumnStats,
                                                                   HoodieMetadataColumnStats newColumnStats) {
@@ -2341,7 +2349,7 @@ public class HoodieTableMetadataUtil {
     }
 
     // If new column stats is tight bound, then discard the previous column stats
-    if (newColumnStats.getIsTightBound()) {
+    if (newerColumnStatsDecideAlone(newColumnStats.getIsDeleted(), newColumnStats.getIsTightBound())) {
       return newColumnStats;
     }
 

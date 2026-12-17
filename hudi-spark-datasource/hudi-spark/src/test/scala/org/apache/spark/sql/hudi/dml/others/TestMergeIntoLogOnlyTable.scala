@@ -21,9 +21,9 @@ package org.apache.spark.sql.hudi.dml.others
 
 import org.apache.hudi.testutils.DataSourceTestUtils
 
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 
-class TestMergeIntoLogOnlyTable extends HoodieSparkSqlTestBase {
+class TestMergeIntoLogOnlyTable extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
 
   test("Test Query Log Only MOR Table") {
     withRecordType()(withTempDir { tmp =>

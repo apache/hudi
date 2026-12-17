@@ -24,12 +24,12 @@ import org.apache.hudi.HoodieSparkUtils
 import org.apache.hudi.exception.{HoodieMultipleMatchesException, HoodieNotSupportedException}
 
 import org.apache.spark.SparkRuntimeException
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 
 /**
  * Spark SQL MERGE INTO statements where more than one source row matches the same target row.
  */
-class TestMergeIntoCardinalityCheck extends HoodieSparkSqlTestBase {
+class TestMergeIntoCardinalityCheck extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
 
   private val cardinalityError =
     "MERGE statement matched a single row from the target table with multiple rows of the source table"

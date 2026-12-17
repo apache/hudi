@@ -31,13 +31,13 @@ import org.apache.hudi.testutils.DataSourceTestUtils
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DoubleType, IntegerType, LongType, StringType, StructField}
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.slf4j.LoggerFactory
 
-class TestMergeIntoTable extends HoodieSparkSqlTestBase with ScalaAssertionSupport {
+class TestMergeIntoTable extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks with ScalaAssertionSupport {
   private val log = LoggerFactory.getLogger(getClass)
 
   testWithMergeHandles("Test MergeInto Basic") {

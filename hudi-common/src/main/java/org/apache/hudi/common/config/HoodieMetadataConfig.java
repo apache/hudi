@@ -737,6 +737,16 @@ public final class HoodieMetadataConfig extends HoodieConfig {
           + "file counts. Emitting these requires building a HoodieTableFileSystemView for the metadata table on "
           + "the driver, which adds memory pressure at scale; leave disabled unless you need the breakdown.");
 
+  public static final ConfigProperty<Boolean> INDEX_READ_FROM_STORED_BYTES_ENABLE = ConfigProperty
+      .key(METADATA_PREFIX + ".index.read.from.stored.bytes.enable")
+      .defaultValue(true)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("When enabled, the lookups of the record index, the secondary index, the column stats index, "
+          + "the partition stats index and the bloom filter index read the entries from the bytes the files of the metadata table store them in, "
+          + "rather than as records of the file group reader. A metadata table of the LSM layout is read by its own reader "
+          + "either way.");
+
   public long getMaxLogFileSize() {
     return getLong(MAX_LOG_FILE_SIZE_BYTES_PROP);
   }
@@ -1109,6 +1119,10 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
   public boolean isDetailedMetricsEnabled() {
     return getBoolean(ENABLE_DETAILED_METRICS);
+  }
+
+  public boolean isIndexReadFromStoredBytesEnabled() {
+    return getBoolean(INDEX_READ_FROM_STORED_BYTES_ENABLE);
   }
 
   public static class Builder {

@@ -554,6 +554,14 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
   }
 
   /**
+   * The end of the column stats index key of every entry of a file (see {@link #getColumnStatsIndexKey}): the
+   * file index ID of the name of the file, whose encoding has the same length for every name.
+   */
+  public static String getColumnStatsIndexKeyFileSuffix(String fileName) {
+    return new FileIndexID(fileName).asBase64EncodedString();
+  }
+
+  /**
    * Get column stats index key from the column range metadata.
    *
    * @param partitionName       - Partition name

@@ -22,14 +22,14 @@ package org.apache.spark.sql.hudi.dml.others
 import org.apache.hudi.common.table.timeline.TimelineUtils
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 
 /**
  * Regression coverage for MERGE INTO partition-column resolution. Assertions check
  * `_hoodie_partition_path` as well as the row values: unchanged data is what a dropped record
  * produces, so asserting only that passes whether or not the merge did any work.
  */
-class TestMergeIntoPartitionFieldResolution extends HoodieSparkSqlTestBase {
+class TestMergeIntoPartitionFieldResolution extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks {
 
   private val expectedError = "Failed to resolve partition fields"
 

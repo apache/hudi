@@ -18,6 +18,7 @@
 
 package org.apache.hudi.common.table.log.block;
 
+import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieLogFile;
@@ -28,6 +29,7 @@ import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
+import org.apache.hudi.core.io.storage.HFileReaderFactory;
 import org.apache.hudi.core.io.storage.HoodieAvroHFileReaderImplBase;
 import org.apache.hudi.core.io.storage.HoodieFileReader;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
@@ -214,6 +216,24 @@ public class HoodieHFileDataBlock extends HoodieDataBlock {
       return (ClosableIterator<T>) (fullKey ? reader.getEngineRecordsByKeysIterator(sortedKeys, readerSchema) :
               reader.getEngineRecordsByKeyPrefixIterator(sortedKeys, readerSchema));
     }
+  }
+
+  /**
+   * A factory of readers of the HFile of the block that read it in place, from the range of the
+   * log file that holds the content of the block.
+   *
+   * @param props the properties of the readers.
+   */
+  public HFileReaderFactory hfileReaderFactory(TypedProperties props) {
+    HoodieLogBlockContentLocation blockContentLoc = getBlockContentLocation().get();
+    StoragePath inlinePath = InLineFSUtils.getInlineFilePath(
+        blockContentLoc.getLogFile().getPath(),
+        blockContentLoc.getLogFile().getPath().toUri().getScheme(),
+        blockContentLoc.getContentPositionInLogFile(),
+        blockContentLoc.getBlockSize());
+    HoodieStorage inlineStorage = blockContentLoc.getStorage().newInstance(inlinePath, blockContentLoc.getStorage().getConf().getInline());
+    return HFileReaderFactory.builder().withStorage(inlineStorage).withProps(props)
+        .withPath(inlinePath).withFileSize(blockContentLoc.getBlockSize()).build();
   }
 
   private static StoragePathInfo getStoragePathInfo(StoragePath inlinePath, HoodieLogBlockContentLocation blockContentLoc) {

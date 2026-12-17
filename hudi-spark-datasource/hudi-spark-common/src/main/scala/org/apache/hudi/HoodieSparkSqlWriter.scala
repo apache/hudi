@@ -84,6 +84,7 @@ import java.util.function.{BiConsumer, BiFunction}
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.util.{Failure, Success, Try}
+import scala.util.control.NoStackTrace
 
 object HoodieSparkSqlWriter {
 
@@ -155,6 +156,28 @@ object HoodieSparkSqlWriter {
       schemaFromCatalog = schemaFromCatalog)
   }
 
+  /**
+   * Writes the source rows of a MERGE INTO with the clauses of the statement evaluated on them, which the DataFrame
+   * write path does. None when that path does not take the write: nothing is started for it then, and the caller
+   * writes the statement another way. With falling back disabled, the write fails with the reason instead.
+   */
+  def writeMergeIntoClauses(sqlContext: SQLContext,
+                            optParams: Map[String, String],
+                            sourceDf: DataFrame,
+                            schemaFromCatalog: Option[HoodieSchema],
+                            mergeClauses: MergeIntoClauses):
+  Option[(Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig)] = {
+    try {
+      Some(new HoodieSparkSqlWriterInternal().write(sqlContext, SaveMode.Append, optParams, sourceDf,
+        schemaFromCatalog = schemaFromCatalog, mergeClauses = Some(mergeClauses)))
+    } catch {
+      case _: MergeIntoClausesNotWritten => None
+    }
+  }
+
+  /** Raised, before anything is started, for a write whose MERGE INTO clauses the DataFrame write path does not take. */
+  private[hudi] class MergeIntoClausesNotWritten extends RuntimeException with NoStackTrace
+
   def bootstrap(sqlContext: SQLContext,
                 mode: SaveMode,
                 optParams: Map[String, String],
@@ -203,7 +226,8 @@ class HoodieSparkSqlWriterInternal {
             sourceDf: DataFrame,
             streamingWritesParamsOpt: Option[StreamingWriteParams] = Option.empty,
             hoodieWriteClient: Option[SparkRDDWriteClient[_]] = Option.empty,
-            schemaFromCatalog: Option[HoodieSchema] = Option.empty):
+            schemaFromCatalog: Option[HoodieSchema] = Option.empty,
+            mergeClauses: Option[MergeIntoClauses] = Option.empty):
   (Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig) = {
 
     val retryWrite: () => (Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig) = () => {
@@ -216,7 +240,7 @@ class HoodieSparkSqlWriterInternal {
         try {
           startedInstant = None
           toReturn = writeInternal(sqlContext, mode, optParams, sourceDf, streamingWritesParamsOpt, hoodieWriteClient,
-            schemaFromCatalog = schemaFromCatalog)
+            schemaFromCatalog = schemaFromCatalog, mergeClauses = mergeClauses)
           if (counter > 0) {
             log.info(s"Write Succeeded after $counter attempts")
           }
@@ -270,7 +294,8 @@ class HoodieSparkSqlWriterInternal {
                             sourceDf: DataFrame,
                             streamingWritesParamsOpt: Option[StreamingWriteParams] = Option.empty,
                             hoodieWriteClient: Option[SparkRDDWriteClient[_]] = Option.empty,
-                            schemaFromCatalog: Option[HoodieSchema] = Option.empty):
+                            schemaFromCatalog: Option[HoodieSchema] = Option.empty,
+                            mergeClauses: Option[MergeIntoClauses] = Option.empty):
   (Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig) = {
 
     assert(optParams.get("path").exists(!StringUtils.isNullOrEmpty(_)), "'path' must be set")
@@ -460,8 +485,9 @@ class HoodieSparkSqlWriterInternal {
         (s.getName, toScalaOption(s.getNamespace).orNull))
         .getOrElse(getRecordNameAndNamespace(tblName))
 
+      // The rows a MERGE INTO writes with its clauses evaluated on the input are the ones the clauses give.
       val sourceSchema = HoodieSchemaConversionUtils.convertUserStructTypeToHoodieSchema(
-        df.schema, avroRecordName, avroRecordNamespace)
+        mergeClauses.map(_.outputSchema).getOrElse(df.schema), avroRecordName, avroRecordNamespace)
       val internalSchemaOpt = HoodieSchemaUtils.getLatestTableInternalSchema(hoodieConfig, tableMetaClient).orElse {
         // In case we need to reconcile the schema and schema evolution is enabled,
         // we will force-apply schema evolution to the writer's schema
@@ -488,7 +514,35 @@ class HoodieSparkSqlWriterInternal {
 
             // Create a HoodieWriteClient & issue the delete.
             val internalSchemaOpt = HoodieSchemaUtils.getLatestTableInternalSchema(hoodieConfig, tableMetaClient)
-            val deleteOpts = addSchemaEvolutionParameters(parameters, internalSchemaOpt)
+            val schemaEvolutionOpts = addSchemaEvolutionParameters(parameters, internalSchemaOpt)
+            val preppedDelete = preppedSparkSqlWrites || preppedWriteOperation
+            // The keys of the rows to delete, and their locations for a prepped delete, read from the table config of the started commit.
+            def keysAndLocationsToDelete(): JavaRDD[(HoodieKey, HOption[HoodieRecordLocation])] = {
+              val deleteKeyGenProps = KeyGenUtils.withComplexKeyGenEncoding(TypedProperties.copy(hoodieConfig.getProps), tableMetaClient.getTableConfig)
+              val genericRecords = HoodieSparkUtils.createRdd(df, avroRecordName, avroRecordNamespace)
+              genericRecords.mapPartitions(it => {
+                val keyGenerator: Option[BaseKeyGenerator] = if (preppedDelete) {
+                  None
+                } else {
+                  Some(HoodieSparkKeyGeneratorFactory.createKeyGenerator(deleteKeyGenProps).asInstanceOf[BaseKeyGenerator])
+                }
+                it.map { avroRec =>
+                  HoodieCreateRecordUtils.getHoodieKeyAndMaybeLocationFromAvroRecord(keyGenerator, avroRec, preppedDelete, preppedSparkSqlWrites || preppedSparkSqlMergeInto || preppedWriteOperation)
+                }
+              }).toJavaRDD()
+            }
+            // Only a prepped delete gives the write client its records.
+            val recordWriteRecords = if (preppedDelete) {
+              Some((_: SparkRDDWriteClient[_], _: String) => DataSourceUtils.preppedDeleteRecords(
+                DataSourceUtils.createHoodieConfig(null, path, tblName, schemaEvolutionOpts.asJava).getRecordMerger.getRecordType,
+                keysAndLocationsToDelete()).asInstanceOf[JavaRDD[HoodieRecord[_]]])
+            } else {
+              None
+            }
+            val dataFrameWriteSpec = DataFrameWriteSpec(operation, schemaEvolutionOpts, tableMetaClient, df.schema, None,
+              preppedDelete, preppedDelete, streamingWritesParamsOpt.isDefined, recordWriteRecords = recordWriteRecords)
+            val dataFrameWritePath = DataFrameWritePath.select(dataFrameWriteSpec)
+            val deleteOpts = schemaEvolutionOpts ++ dataFrameWritePath.map(_.clientOptions(dataFrameWriteSpec)).getOrElse(Map.empty)
             // A client that is reused across writes gets the latest table schema upfront, so that a later change of the
             // table schema is detected. Otherwise the client sets it on its first delete.
             val deleteSchemaStr = if (writeClientOwnedByCaller) {
@@ -507,25 +561,18 @@ class HoodieSparkSqlWriterInternal {
               streamingWritesParamsOpt.map(_.asyncClusteringTriggerFn.get.apply(client))
             }
 
+            // scalastyle:off
+            if (dataFrameWritePath.isDefined) {
+              return writeAsDataFrame(dataFrameWritePath.get, dataFrameWriteSpec, client, parameters, df, basePath,
+                commitActionType, streamingWritesParamsOpt)
+            }
+            // scalastyle:on
+
             instantTime = recordStartedInstant(client, client.startCommit(commitActionType))
             // Ingestion setup may have recorded the encoding, and commit start may have upgraded the table.
             tableMetaClient.reloadTableConfig()
-            val deleteKeyGenProps = KeyGenUtils.withComplexKeyGenEncoding(TypedProperties.copy(hoodieConfig.getProps), tableMetaClient.getTableConfig)
-            val genericRecords = HoodieSparkUtils.createRdd(df, avroRecordName, avroRecordNamespace)
-            // Convert to RDD[HoodieKey]
-            val hoodieKeysAndLocationsToDelete = genericRecords.mapPartitions(it => {
-              val keyGenerator: Option[BaseKeyGenerator] = if (preppedSparkSqlWrites || preppedWriteOperation) {
-                None
-              } else {
-                Some(HoodieSparkKeyGeneratorFactory.createKeyGenerator(deleteKeyGenProps).asInstanceOf[BaseKeyGenerator])
-              }
-              it.map { avroRec =>
-                HoodieCreateRecordUtils.getHoodieKeyAndMaybeLocationFromAvroRecord(keyGenerator, avroRec, preppedSparkSqlWrites || preppedWriteOperation, preppedSparkSqlWrites || preppedSparkSqlMergeInto || preppedWriteOperation)
-              }
-            }).toJavaRDD()
-
             // Issue deletes
-            val writeStatuses = DataSourceUtils.doDeleteOperation(client, hoodieKeysAndLocationsToDelete, instantTime, preppedSparkSqlWrites || preppedWriteOperation)
+            val writeStatuses = DataSourceUtils.doDeleteOperation(client, keysAndLocationsToDelete(), instantTime, preppedDelete)
             (writeStatuses, client)
 
           case WriteOperationType.DELETE_PARTITION =>
@@ -538,14 +585,21 @@ class HoodieSparkSqlWriterInternal {
               .setConf(HadoopFSUtils.getStorageConfWithCopy(sparkContext.hadoopConfiguration))
               .setBasePath(basePath.toString)
               .build()
-            // Get list of partitions to delete
-            val partitionsToDelete = if (parameters.contains(DataSourceWriteOptions.PARTITIONS_TO_DELETE.key())) {
+            // Partitions the options name need no rows. Otherwise the rows name them, by their partition paths.
+            val partitionsFromOptions = parameters.contains(DataSourceWriteOptions.PARTITIONS_TO_DELETE.key())
+            val dataFrameWriteSpec = DataFrameWriteSpec(operation, parameters, tableMetaClient, df.schema, None,
+              keysFromMetaColumns = false, locationFromMetaColumns = false, streamingWritesParamsOpt.isDefined)
+            val dataFrameWritePath = if (partitionsFromOptions) None else DataFrameWritePath.select(dataFrameWriteSpec)
+            // Get list of partitions to delete, unless the DataFrame write path derives it from the rows
+            val partitionsToDelete: Option[java.util.List[String]] = if (partitionsFromOptions) {
               val partitionColsToDelete = parameters(DataSourceWriteOptions.PARTITIONS_TO_DELETE.key()).split(",")
-              java.util.Arrays.asList(resolvePartitionWildcards(java.util.Arrays.asList(partitionColsToDelete: _*).asScala.toList, jsc,
-                tableMetaClient.getStorage, hoodieConfig, basePath.toString, tableMetaClient): _*)
+              Some(java.util.Arrays.asList(resolvePartitionWildcards(java.util.Arrays.asList(partitionColsToDelete: _*).asScala.toList, jsc,
+                tableMetaClient.getStorage, hoodieConfig, basePath.toString, tableMetaClient): _*))
+            } else if (dataFrameWritePath.isDefined) {
+              None
             } else {
               val genericRecords = HoodieSparkUtils.createRdd(df, avroRecordName, avroRecordNamespace)
-              genericRecords.map(gr => keyGenerator.getKey(gr).getPartitionPath).toJavaRDD().distinct().collect()
+              Some(genericRecords.map(gr => keyGenerator.getKey(gr).getPartitionPath).toJavaRDD().distinct().collect())
             }
 
             // Issue the delete.
@@ -555,7 +609,10 @@ class HoodieSparkSqlWriterInternal {
               .asInstanceOf[SparkRDDWriteClient[_]]
             // Issue delete partitions
             instantTime = recordStartedInstant(client, client.startDeletePartitionCommit(tableMetaClient))
-            val writeResult =  DataSourceUtils.doDeletePartitionsOperation(client, partitionsToDelete, instantTime)
+            val writeResult = partitionsToDelete match {
+              case Some(partitions) => DataSourceUtils.doDeletePartitionsOperation(client, partitions, instantTime)
+              case None => dataFrameWritePath.get.write(dataFrameWriteSpec, client, instantTime, df).writeResult
+            }
             (writeResult, client)
 
           // Here all other (than DELETE, DELETE_PARTITION) write operations are handled
@@ -596,7 +653,40 @@ class HoodieSparkSqlWriterInternal {
             }
 
             // Create a HoodieWriteClient & issue the write.
-            val finalOpts = addSchemaEvolutionParameters(parameters, internalSchemaOpt, Some(writerSchema))
+            val schemaEvolutionOpts = addSchemaEvolutionParameters(parameters, internalSchemaOpt, Some(writerSchema))
+            val rowWriterBulkInsert = hoodieConfig.getBoolean(ENABLE_ROW_WRITER) && operation == WriteOperationType.BULK_INSERT
+            // The records the write client is given for the rows, made with the table config of the started commit.
+            def recordsOfRows(writeConfig: HoodieWriteConfig, instant: String): JavaRDD[HoodieRecord[_]] =
+              Try(HoodieCreateRecordUtils.createHoodieRecordRdd(
+                HoodieCreateRecordUtils.createHoodieRecordRddArgs(df, writeConfig, parameters, avroRecordName,
+                  avroRecordNamespace, writerSchema, processedDataSchema, operation, instant, preppedSparkSqlWrites,
+                  preppedSparkSqlMergeInto, preppedWriteOperation, tableMetaClient.getTableConfig))) match {
+                // CAST EXPLANATION:
+                // This cast is required due to Scala/Java generic variance mismatch.
+                // 1. Java returns JavaRDD[HoodieRecord[_ <: Object]] (wildcard maps to Object bound)
+                // 2. Scala expects JavaRDD[HoodieRecord[_]] (existential type maps to Any)
+                // 3. JavaRDD is Invariant in Scala, so these types are not compatible without a cast.
+                // Please do not remove, even if IDE marks it as redundant.
+                case Success(recs) => recs.asInstanceOf[JavaRDD[HoodieRecord[_]]]
+                case Failure(e) => throw new HoodieRecordCreationException("Failed to create Hoodie Spark Record", e)
+              }
+            // The rows a MERGE INTO gives its clauses to are not the records it writes.
+            val recordWriteRecords = if (mergeClauses.isDefined) {
+              None
+            } else {
+              Some((client: SparkRDDWriteClient[_], instant: String) => handleInsertDuplicates(
+                recordsOfRows(DataSourceUtils.createHoodieConfig(processedDataSchema.toString, path, tblName, schemaEvolutionOpts.asJava), instant),
+                hoodieConfig, tableMetaClient, operation, client, instant))
+            }
+            val dataFrameWriteSpec = DataFrameWriteSpec(operation, schemaEvolutionOpts, tableMetaClient, df.schema, Some(writerSchema),
+              preppedSparkSqlWrites || preppedWriteOperation,
+              preppedSparkSqlWrites || preppedWriteOperation || preppedSparkSqlMergeInto, streamingWritesParamsOpt.isDefined,
+              mergeClauses, recordWriteRecords)
+            val dataFrameWritePath = if (rowWriterBulkInsert) None else DataFrameWritePath.select(dataFrameWriteSpec)
+            if (mergeClauses.isDefined && dataFrameWritePath.isEmpty) {
+              throw new HoodieSparkSqlWriter.MergeIntoClausesNotWritten
+            }
+            val finalOpts = schemaEvolutionOpts ++ dataFrameWritePath.map(_.clientOptions(dataFrameWriteSpec)).getOrElse(Map.empty)
             val client = reusableWriteClient(hoodieWriteClient, streamingWritesParamsOpt, processedDataSchema.toString, finalOpts)
               .getOrElse {
                 // TODO(HUDI-4772) proper writer-schema has to be specified here
@@ -613,8 +703,12 @@ class HoodieSparkSqlWriterInternal {
 
             // Short-circuit if bulk_insert via row is enabled.
             // scalastyle:off
-            if (hoodieConfig.getBoolean(ENABLE_ROW_WRITER) && operation == WriteOperationType.BULK_INSERT) {
+            if (rowWriterBulkInsert) {
               return bulkInsertAsRow(client, parameters, hoodieConfig, df, mode, tblName, basePath, writerSchema, tableConfig)
+            }
+            if (dataFrameWritePath.isDefined) {
+              return writeAsDataFrame(dataFrameWritePath.get, dataFrameWriteSpec, client, parameters, df, basePath,
+                commitActionType, streamingWritesParamsOpt)
             }
             // scalastyle:on
 
@@ -624,19 +718,7 @@ class HoodieSparkSqlWriterInternal {
             tableMetaClient.reloadTableConfig()
             tableConfig = tableMetaClient.getTableConfig
             // Convert to RDD[HoodieRecord] and force type immediately
-            val hoodieRecords: JavaRDD[HoodieRecord[_]] = Try(HoodieCreateRecordUtils.createHoodieRecordRdd(
-              HoodieCreateRecordUtils.createHoodieRecordRddArgs(df, writeConfig, parameters, avroRecordName,
-                avroRecordNamespace, writerSchema, processedDataSchema, operation, instantTime, preppedSparkSqlWrites,
-                preppedSparkSqlMergeInto, preppedWriteOperation, tableConfig))) match {
-              // CAST EXPLANATION:
-              // This cast is required due to Scala/Java generic variance mismatch.
-              // 1. Java returns JavaRDD[HoodieRecord[_ <: Object]] (wildcard maps to Object bound)
-              // 2. Scala expects JavaRDD[HoodieRecord[_]] (existential type maps to Any)
-              // 3. JavaRDD is Invariant in Scala, so these types are not compatible without a cast.
-              // Please do not remove, even if IDE marks it as redundant.
-              case Success(recs) => recs.asInstanceOf[JavaRDD[HoodieRecord[_]]]
-              case Failure(e) => throw new HoodieRecordCreationException("Failed to create Hoodie Spark Record", e)
-            }
+            val hoodieRecords: JavaRDD[HoodieRecord[_]] = recordsOfRows(writeConfig, instantTime)
 
             try {
               // Remove duplicates from incoming records based on existing keys from storage.
@@ -1033,6 +1115,53 @@ class HoodieSparkSqlWriterInternal {
       val (writeSuccessful, compactionInstant, clusteringInstant) = commitAndPerformPostOperations(
         sqlContext.sparkSession, df.schema, writeResult, parameters, writeClient, tableConfig, jsc,
         TableInstantInfo(basePath, instantTime, executor.getCommitActionType, executor.getWriteOperationType), Option.empty)
+      (writeSuccessful, HOption.ofNullable(instantTime), compactionInstant, clusteringInstant, writeClient, tableConfig)
+    } finally {
+      closeWriteClient(writeClient, instantTime, tableConfig, parameters, jsc.hadoopConfiguration())
+    }
+  }
+
+  /**
+   * Runs the record write on the DataFrame write path and commits it. Mirrors [[bulkInsertAsRow]]:
+   * the instant is started here, and the commit and everything after it are shared with the other paths.
+   */
+  private def writeAsDataFrame(writePath: DataFrameWritePath,
+                               spec: DataFrameWriteSpec,
+                               writeClient: SparkRDDWriteClient[_],
+                               parameters: Map[String, String],
+                               df: DataFrame,
+                               basePath: Path,
+                               commitActionType: String,
+                               streamingWritesParamsOpt: Option[StreamingWriteParams]):
+  (Boolean, HOption[String], HOption[String], HOption[String], SparkRDDWriteClient[_], HoodieTableConfig) = {
+    val sparkSession = df.sparkSession
+    val jsc = new JavaSparkContext(sparkSession.sparkContext)
+    val instantTime = recordStartedInstant(writeClient, writeClient.startCommit(commitActionType))
+    // Ingestion setup may have recorded the encoding, and commit start may have upgraded the table.
+    spec.metaClient.reloadTableConfig()
+    val tableConfig = spec.metaClient.getTableConfig
+
+    val result = try {
+      writePath.write(spec, writeClient, instantTime, df)
+    } catch {
+      // The write tasks run in the write, and what fails in them is not always a HoodieException.
+      case e: Throwable =>
+        // close the write client in all cases
+        closeWriteClient(writeClient, instantTime, tableConfig, parameters, jsc.hadoopConfiguration())
+        throw e
+    }
+
+    val callerPreCommitFn = streamingWritesParamsOpt.flatMap(_.extraPreCommitFn)
+    val preCommitFn = new BiConsumer[HoodieTableMetaClient, HoodieCommitMetadata] {
+      override def accept(metaClient: HoodieTableMetaClient, commitMetadata: HoodieCommitMetadata): Unit = {
+        callerPreCommitFn.foreach(_.accept(metaClient, commitMetadata))
+        result.addExtraMetadata(commitMetadata)
+      }
+    }
+    try {
+      val (writeSuccessful, compactionInstant, clusteringInstant) = commitAndPerformPostOperations(
+        sparkSession, df.schema, result.writeResult, parameters, writeClient, tableConfig, jsc,
+        TableInstantInfo(basePath, instantTime, commitActionType, spec.operation), Some(preCommitFn))
       (writeSuccessful, HOption.ofNullable(instantTime), compactionInstant, clusteringInstant, writeClient, tableConfig)
     } finally {
       closeWriteClient(writeClient, instantTime, tableConfig, parameters, jsc.hadoopConfiguration())

@@ -60,6 +60,13 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
   private static final String DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL = "More than one inserted record has this key. "
       + "Set hoodie.datasource.insert.dup.policy to none to keep the duplicates.";
 
+  /**
+   * The exception for more than one record with the given key that a Spark SQL MERGE INTO inserts, where it checks them.
+   */
+  public static HoodieDuplicateKeyException duplicateSqlMergeIntoInsertException(String recordKey) {
+    return new HoodieDuplicateKeyException(recordKey, DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL);
+  }
+
   private HoodieWriteHelper() {
     super(HoodieData::deduceNumPartitions);
   }
@@ -116,7 +123,7 @@ public class HoodieWriteHelper<T, R> extends BaseWriteHelper<T, HoodieData<Hoodi
         .filter(record -> !record.isCurrentLocationKnown() && !record.shouldIgnore(writeSchema, props))
         .mapToPair(record -> Pair.of(globalIndex ? (Object) record.getRecordKey() : record.getKey(), record.getRecordKey()))
         .reduceByKey((first, second) -> {
-          throw new HoodieDuplicateKeyException(first, DUPLICATE_SQL_MERGE_INTO_INSERT_DETAIL);
+          throw duplicateSqlMergeIntoInsertException(first);
         }, parallelism)
         .count();
     return taggedRecords;

@@ -27,13 +27,13 @@ import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
 import org.apache.spark.sql.hudi.command.MergeIntoHoodieTableCommand
-import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.hudi.common.{HoodieSparkSqlTestBase, MergeIntoWritePathChecks}
 import org.junit.jupiter.api.Assertions.assertTrue
 
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
-class TestMergeIntoTableWithNonRecordKeyField extends HoodieSparkSqlTestBase with ScalaAssertionSupport {
+class TestMergeIntoTableWithNonRecordKeyField extends HoodieSparkSqlTestBase with MergeIntoWritePathChecks with ScalaAssertionSupport {
 
   test("Test Merge into extra cond") {
     Seq(true, false).foreach { sparkSqlOptimizedWrites =>

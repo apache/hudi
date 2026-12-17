@@ -244,7 +244,9 @@ class TestInsertDedupPolicy extends SparkClientFunctionalTestHarness {
   /**
    * The duplicate key check leaves the inserted records in their order, so a base file holds them in the order
    * of the insert, into an empty table and into one whose records the check looks up. The check and the write
-   * read the inserted records once.
+   * read the inserted records once. Both are properties of the record based write, which persists the inserted
+   * records; the DataFrame write path keeps nothing cached, so it reads its input again and writes inserts in key
+   * order.
    */
   @ParameterizedTest
   @CsvSource(Array("COPY_ON_WRITE,SIMPLE,", "COPY_ON_WRITE,GLOBAL_SIMPLE,", "COPY_ON_WRITE,BLOOM,",
@@ -255,7 +257,8 @@ class TestInsertDedupPolicy extends SparkClientFunctionalTestHarness {
       HoodieIndexConfig.INDEX_TYPE.key -> indexType,
       HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> (indexType == "RECORD_INDEX").toString,
       // every insert writes a new base file
-      HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0") ++ Option(dedupPolicy).map(INSERT_DUP_POLICY.key -> _)
+      HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0",
+      DATAFRAME_WRITE_PATH_ENABLE.key -> "false") ++ Option(dedupPolicy).map(INSERT_DUP_POLICY.key -> _)
     val reads = spark.sparkContext.longAccumulator
     def insert(ids: Seq[Int]): Unit = {
       reads.reset()

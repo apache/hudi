@@ -28,6 +28,7 @@ import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaField, HoodieSch
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType
 import org.apache.hudi.config.{HoodieBootstrapConfig, HoodieWriteConfig}
 import org.apache.hudi.core.io.storage.VariantShreddingInferenceFileWriter
+import org.apache.hudi.dataframe.HoodieDataFrameWriter
 import org.apache.hudi.keygen.NonpartitionedKeyGenerator
 import org.apache.hudi.testutils.DataSourceTestUtils
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
@@ -2804,60 +2805,79 @@ class TestVariantShreddingMixedLayouts extends HoodieSparkSqlTestBase with Varia
       )
     }
 
-    // The AVRO read reconstructs the residual rows through HoodieVariantReconstruction, SPARK
-    // natively, so both record types have to serve the split.
-    withVariantTable("head sample cow", "cow", props = Seq(NEW_FILE_GROUP_PER_COMMIT)) {
-      (tableName, tablePath, leg) =>
-      withWriteLayout(Inferred) {
-        spark.sql(s"insert into $tableName $sourceSql")
-      }
-      val instant = latestCompletedInstant(tablePath)
-      assertLayoutsByInstant(baseLayouts(tablePath), leg)(instant -> Some(Seq("a", "b")))
-      assertHeadAndTailReads(tableName, leg)
-
-      // The split is physical, not just a read-side artifact: every row types a and b, only the
-      // tail rows also carry a root residual (the unmatched "late" key).
-      val stats = baseLayouts(tablePath).map(l => inspectVariantRows(l.path))
-      assert(stats.map(_.rows).sum == total, s"[$leg] rows: $stats")
-      assert(stats.map(_.fieldTyped("a")).sum == total, s"[$leg] every row should type a: $stats")
-      assert(stats.map(_.rootResidual).sum == total - cap,
-        s"[$leg] only the tail rows should carry a root residual: $stats")
-    }
-
-    // MOR twin: the same rows in a base file, the late keys re-applied through a log file, then
-    // a compaction that re-infers from the merged rows. Whatever the compacted base types, the
-    // reads must hold.
-    // SPARK pinned: AVRO compaction over a shredded base is swept by the MOR compaction and declines tests.
-    withVariantTable("head sample mor", "mor",
-      props = Seq(NEW_FILE_GROUP_PER_COMMIT, "hoodie.compact.inline = 'false'"),
-      recordTypes = Seq(HoodieRecordType.SPARK)) { (tableName, tablePath, leg) =>
-      withWriteLayout(Inferred) {
-        spark.sql(s"insert into $tableName $sourceSql")
-      }
-      val baseInstant = latestCompletedInstant(tablePath)
-      assertLayoutsByInstant(baseLayouts(tablePath), leg)(baseInstant -> Some(Seq("a", "b")))
-
-      withWriteLayout(Inferred) {
-        spark.sql(s"update $tableName set v = parse_json($tailJson), ts = 1001 where id >= $cap")
-        runCompaction(tableName)
-      }
-      assertCompactionCount(tablePath, 1, leg)
-      assertHeadAndTailReads(tableName, leg)
-    }
-
-    // The row writer buffers through a decorator of its own, sharing the same cap constants.
-    // Record-type independent, SPARK pinned.
-    withVariantTable("head sample row writer", "cow", props = Seq(NEW_FILE_GROUP_PER_COMMIT),
-      recordTypes = Seq(HoodieRecordType.SPARK)) { (tableName, tablePath, leg) =>
-      withBulkInsertRowWriter {
+    // The head sample is the first rows of the insert in input order, which is the order the record
+    // based write keeps; the DataFrame write path writes the inserts of a file group in record key order.
+    withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "false") {
+      // The AVRO read reconstructs the residual rows through HoodieVariantReconstruction, SPARK
+      // natively, so both record types have to serve the split.
+      withVariantTable("head sample cow", "cow", props = Seq(NEW_FILE_GROUP_PER_COMMIT)) {
+        (tableName, tablePath, leg) =>
         withWriteLayout(Inferred) {
           spark.sql(s"insert into $tableName $sourceSql")
         }
+        val instant = latestCompletedInstant(tablePath)
+        assertLayoutsByInstant(baseLayouts(tablePath), leg)(instant -> Some(Seq("a", "b")))
+        assertHeadAndTailReads(tableName, leg)
+
+        // The split is physical, not just a read-side artifact: every row types a and b, only the
+        // tail rows also carry a root residual (the unmatched "late" key).
+        val stats = baseLayouts(tablePath).map(l => inspectVariantRows(l.path))
+        assert(stats.map(_.rows).sum == total, s"[$leg] rows: $stats")
+        assert(stats.map(_.fieldTyped("a")).sum == total, s"[$leg] every row should type a: $stats")
+        assert(stats.map(_.rootResidual).sum == total - cap,
+          s"[$leg] only the tail rows should carry a root residual: $stats")
       }
-      assertBulkInsertOperation(tablePath, leg)
-      val instant = latestCompletedInstant(tablePath)
-      assertLayoutsByInstant(baseLayouts(tablePath), leg)(instant -> Some(Seq("a", "b")))
-      assertHeadAndTailReads(tableName, leg)
+
+      // MOR twin: the same rows in a base file, the late keys re-applied through a log file, then
+      // a compaction that re-infers from the merged rows. Whatever the compacted base types, the
+      // reads must hold.
+      // SPARK pinned: AVRO compaction over a shredded base is swept by the MOR compaction and declines tests.
+      withVariantTable("head sample mor", "mor",
+        props = Seq(NEW_FILE_GROUP_PER_COMMIT, "hoodie.compact.inline = 'false'"),
+        recordTypes = Seq(HoodieRecordType.SPARK)) { (tableName, tablePath, leg) =>
+        withWriteLayout(Inferred) {
+          spark.sql(s"insert into $tableName $sourceSql")
+        }
+        val baseInstant = latestCompletedInstant(tablePath)
+        assertLayoutsByInstant(baseLayouts(tablePath), leg)(baseInstant -> Some(Seq("a", "b")))
+
+        withWriteLayout(Inferred) {
+          spark.sql(s"update $tableName set v = parse_json($tailJson), ts = 1001 where id >= $cap")
+          runCompaction(tableName)
+        }
+        assertCompactionCount(tablePath, 1, leg)
+        assertHeadAndTailReads(tableName, leg)
+      }
+
+      // The row writer buffers through a decorator of its own, sharing the same cap constants.
+      // Record-type independent, SPARK pinned.
+      withVariantTable("head sample row writer", "cow", props = Seq(NEW_FILE_GROUP_PER_COMMIT),
+        recordTypes = Seq(HoodieRecordType.SPARK)) { (tableName, tablePath, leg) =>
+        withBulkInsertRowWriter {
+          withWriteLayout(Inferred) {
+            spark.sql(s"insert into $tableName $sourceSql")
+          }
+        }
+        assertBulkInsertOperation(tablePath, leg)
+        val instant = latestCompletedInstant(tablePath)
+        assertLayoutsByInstant(baseLayouts(tablePath), leg)(instant -> Some(Seq("a", "b")))
+        assertHeadAndTailReads(tableName, leg)
+      }
+    }
+
+    // On the DataFrame write path the head sample is the first keys in record key order, so the
+    // inferred layout is not pinned; every row still reads back as written.
+    withSQLConf(DataSourceWriteOptions.DATAFRAME_WRITE_PATH_ENABLE.key -> "true") {
+      withVariantTable("head sample dataframe write", "cow", props = Seq(NEW_FILE_GROUP_PER_COMMIT),
+        recordTypes = Seq(HoodieRecordType.SPARK)) { (tableName, tablePath, leg) =>
+        val dataFrameWrites = HoodieDataFrameWriter.writeCount(tablePath)
+        withWriteLayout(Inferred) {
+          spark.sql(s"insert into $tableName $sourceSql")
+        }
+        assertResult(dataFrameWrites + 1, s"[$leg] the insert did not take the DataFrame write path")(
+          HoodieDataFrameWriter.writeCount(tablePath))
+        assertHeadAndTailReads(tableName, leg)
+      }
     }
   }
 
