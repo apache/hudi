@@ -55,6 +55,7 @@ module.exports = {
                 'sql_dml',
                 'writing_data',
                 'writing_tables_streaming_writes',
+                'spark_declarative_pipelines',
             ],
         },
         {
