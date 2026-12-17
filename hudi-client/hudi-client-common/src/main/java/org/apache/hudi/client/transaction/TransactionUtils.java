@@ -47,9 +47,9 @@ import static org.apache.hudi.config.HoodieWriteConfig.ENABLE_SCHEMA_CONFLICT_RE
 public class TransactionUtils {
 
   /**
-   * Transitions {@code requested} to inflight with {@code metadata}. When the write may overwrite its own inflight file
-   * ({@link HoodieWriteConfig#shouldAllowMultiWriteOnSameInstant()}) and a lock is required, the overwrite holds the table
-   * lock: an in-place overwrite briefly exposes an empty file, and conflict resolution reads pending instants under that lock.
+   * Transitions {@code requested} to inflight with {@code metadata}. With {@link HoodieWriteConfig#shouldAllowMultiWriteOnSameInstant()}
+   * the inflight file is written in place, new or overwritten, so a reader can see it empty; when a lock is required the write
+   * holds the table lock, under which conflict resolution reads pending instants.
    */
   public static void transitionRequestedToInflight(HoodieWriteConfig config, HoodieTableMetaClient metaClient,
                                                    HoodieInstant requested, Option<HoodieCommitMetadata> metadata) {

@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -743,12 +744,13 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
   }
 
   /**
-   * Clustering resolves conflicts under the table lock, so the overwrite of a marked inflight with its profile waits for that
-   * lock: an in-place overwrite exposes an empty file, which reads as an unmarked inflight that names no file group.
+   * Clustering resolves conflicts under the table lock, so a same-instant transition to inflight waits for that lock: the
+   * in-place write of the inflight file, a first transition or an overwrite of the marker, exposes an empty file, which reads
+   * as an unmarked inflight that names no file group.
    */
   @ParameterizedTest
-  @ValueSource(strings = {HoodieTimeline.COMMIT_ACTION, HoodieTimeline.DELTA_COMMIT_ACTION})
-  void testMarkedInflightOverwriteWaitsForTheLockClusteringHolds(String action) throws Exception {
+  @CsvSource({"commit,true", "commit,false", "deltacommit,true", "deltacommit,false"})
+  void testSameInstantInflightWriteWaitsForTheLockClusteringHolds(String action, boolean marked) throws Exception {
     HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
         .withPath(basePath)
         .withClusteringBlockForPendingIngestion(true)
@@ -764,14 +766,18 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     createClusterRequested(clusteringInstantTime, metaClient);
     createClusterInflight(clusteringInstantTime, metaClient);
     String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
-    createInflightPendingWorkloadProfile(action, ingestionInstantTime);
+    HoodieInstant requested = INSTANT_GENERATOR.createNewInstant(State.REQUESTED, action, ingestionInstantTime);
+    if (marked) {
+      createInflightPendingWorkloadProfile(action, ingestionInstantTime);
+    } else {
+      metaClient.getActiveTimeline().createNewInstant(requested);
+    }
     HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
         metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
     heartbeatClient.start(ingestionInstantTime);
 
     HoodieInstant clusteringInstant =
         INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, clusteringInstantTime);
-    HoodieInstant requested = INSTANT_GENERATOR.createNewInstant(State.REQUESTED, action, ingestionInstantTime);
     HoodieTableMetaClient writerMetaClient = HoodieTableMetaClient.reload(metaClient);
     ReentrantReadWriteLock tableLock = new InProcessLockProvider(new LockConfiguration(writeConfig.getProps()), metaClient.getStorageConf()).getLock();
     PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
@@ -791,13 +797,14 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
         writer.start();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (!tableLock.hasQueuedThread(writer)) {
-          Assertions.assertTrue(writer.isAlive() && System.nanoTime() < deadline, "the overwrite must wait for the table lock");
+          Assertions.assertTrue(writer.isAlive() && System.nanoTime() < deadline, "the inflight write must wait for the table lock");
           Thread.sleep(10);
         }
         ConcurrentOperation clustering = new ConcurrentOperation(clusteringInstant, metaClient);
-        ConcurrentOperation marked = pendingIngestion(strategy, clusteringInstant, lastSuccessfulInstant, writeConfig);
-        Assertions.assertTrue(marked.isWorkloadProfilePending());
-        Assertions.assertTrue(strategy.hasConflict(clustering, marked));
+        ConcurrentOperation pending = pendingIngestion(strategy, clusteringInstant, lastSuccessfulInstant, writeConfig);
+        Assertions.assertEquals(marked ? "INFLIGHT" : "REQUESTED", pending.getInstantActionState());
+        Assertions.assertEquals(marked, pending.isWorkloadProfilePending());
+        Assertions.assertTrue(strategy.hasConflict(clustering, pending));
       } finally {
         clusteringTransaction.endStateChange(Option.of(clusteringInstant));
       }
