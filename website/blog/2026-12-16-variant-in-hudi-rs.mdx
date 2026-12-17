@@ -404,7 +404,7 @@ count, so hudi-rs skips the group. In the second, one value is missing from the
 statistics. Only by reading the residual can hudi-rs tell whether that value matches.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/7-row-group-pruning.png" alt="For clicks greater than 2, row group 1 has a complete typed max of 2 and is skipped. Row group 2 also has a typed max of 2, but one count sits in the residual, so it is read. A log update on merge-on-read also means filtering after the merge." width="1000"/>
+  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/7-row-group-pruning.png" alt="For clicks greater than 2, row group 1 has a complete typed max of 2 and is skipped. Row group 2 also has a typed max of 2, but its residual holds the DOUBLE 4.0, which matches, so it is read. On merge-on-read, a log update means filtering after the merge." width="1000"/>
 </div>
 
 <details>
