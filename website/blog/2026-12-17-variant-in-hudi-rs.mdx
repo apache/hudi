@@ -367,7 +367,7 @@ ORDER BY id;
 
 ## Making Variant Scans Fast
 
-The Rust and DataFusion queries above need only `clicks` from each event. The hudi-rs
+The Rust and DataFusion queries above extract only `clicks` from each payload. The hudi-rs
 streaming reader can reduce the work of reading and filtering those counts in three ways.
 
 **Optimization 1: Reuse the typed array.** Consider a batch with Alice's original
