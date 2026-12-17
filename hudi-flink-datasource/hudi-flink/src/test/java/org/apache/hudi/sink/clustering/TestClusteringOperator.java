@@ -52,6 +52,7 @@ import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
+import org.apache.flink.table.runtime.generated.RecordComparator;
 import org.apache.flink.table.runtime.operators.sort.BinaryExternalSorter;
 import org.apache.flink.util.MutableObjectIterator;
 import org.apache.flink.util.function.ThrowingRunnable;
@@ -65,9 +66,12 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -428,6 +432,7 @@ class TestClusteringOperator {
     BinaryExternalSorter sorter = mock(BinaryExternalSorter.class);
     MutableObjectIterator<BinaryRowData> iterator = mock(MutableObjectIterator.class);
     BinaryRowData sortedRow = mock(BinaryRowData.class);
+    AtomicReference<Supplier<RecordComparator>> comparatorFactory = new AtomicReference<>();
     when(writeClient.getHoodieTable()).thenReturn(table);
     when(table.getStorage()).thenReturn(storage);
     when(table.getConfig()).thenReturn(writeConfig);
@@ -462,12 +467,17 @@ class TestClusteringOperator {
           any(Configuration.class), any(RuntimeContext.class))).thenReturn(writeClient);
       utils.when(() -> Utils.getBinaryExternalSorter(
           any(), any(), anyLong(), any(), any(), any(), any(), any(), any(Configuration.class)))
-          .thenReturn(sorter);
+          .thenAnswer(invocation -> {
+            comparatorFactory.set(invocation.getArgument(7));
+            return sorter;
+          });
       ioFactories.when(() -> HoodieIOFactory.getIOFactory(storage)).thenReturn(ioFactory);
 
       harness.open();
       harness.processElement(new StreamRecord<>(event("005", Collections.singletonList(operation))));
 
+      // the sorter asks for one comparator to sort with and another one to merge with
+      assertNotSame(comparatorFactory.get().get(), comparatorFactory.get().get());
       verify(sorter).startThreads();
       verify(sorter).write(any(BinaryRowData.class));
       verify(writerHelpers.constructed().get(0)).write(same(sortedRow));
