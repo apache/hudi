@@ -260,6 +260,9 @@ number, boolean, null) as two binary fields:
 | `metadata` | Encodes field names, types, and structure for efficient access |
 | `value` | The data payload |
 
+On Spark 4.1 and later, Hudi can also store a VARIANT column **shredded**, with frequently seen
+fields in their own typed Parquet columns. See [Shredding](#variant-shredding).
+
 On Spark 4.0+, declare the native type:
 
 ```sql
@@ -280,11 +283,88 @@ Without the explicit DDL below, the read throws `HoodieSchemaException` (caused 
 [Reading from Spark 3.x](#reading-variant-from-spark-3x-backward-compatibility).
 :::
 
+##### Shredding {#variant-shredding}
+
+An unshredded VARIANT is two binary fields per row, so a query on one field reads and decodes
+the whole value. Shredding stores selected fields of the value in typed Parquet columns under a
+`typed_value` group, following the Parquet
+[Variant shredding spec](https://github.com/apache/parquet-format/blob/master/VariantShredding.md).
+Fields that are not shredded, and values that do not match the shredded type, stay in the
+binary `value` field, so every row can still be rebuilt exactly. On a shredded file, Spark 4.1
+reads a `variant_get` on a shredded field from that field's typed column only.
+
+On Spark 4.1 and later, shredding is on by default and needs no schema from you:
+
+- Hudi infers a shredding schema for each Parquet file it writes, from a sample of the records
+  going into that file, using Spark's own inference
+  (`spark.sql.variant.inferShreddingSchema`). A Hudi file and a file written by Spark get the
+  same layout for the same data, with one exception: Hudi does not shred object keys that are
+  not valid Avro names (letters, digits and underscores, not starting with a digit), such as
+  `user-id` or `first name`. Those keys stay in the residual `value` field.
+- Every Parquet file a write produces is shredded: base files and, on table version 10, the
+  native Parquet log files of Merge-on-Read tables. Data blocks inside Avro-format log files stay
+  unshredded and are shredded when compaction rewrites them into a base file.
+- Only top-level VARIANT columns are shredded. A VARIANT nested inside a struct, array or map
+  is written unshredded.
+- Files with different layouts can sit in the same table (unshredded, or shredded on different
+  fields), and Spark 4.1 reads the same values from all of them. Compaction and clustering
+  infer the layout again from the records they rewrite.
+- Spark 4.0 writes VARIANT unshredded. Spark 3.x and Flink do not write VARIANT.
+
+| Config | Default | Description |
+|:-------|:--------|:------------|
+| `hoodie.parquet.variant.write.shredding.enabled` | `true` | Write VARIANT columns shredded. When `false`, every file is written unshredded. |
+| `hoodie.parquet.variant.shredding.schema.inference.enabled` | `true` | Infer the shredding schema per file from the records written to it. Takes effect only with a Spark 4.1+ writer. |
+
+These are write configs, not table configs. SQL DML and procedures called by table name pick them
+up from the table's properties; the DataSource writer, path-based procedures and the streamer
+must be given them on every write that needs a non-default value. For example, to keep a table
+unshredded:
+
+```sql
+CREATE TABLE events (
+    event_id  STRING,
+    payload   VARIANT,
+    ts        BIGINT
+) USING hudi
+TBLPROPERTIES (
+    primaryKey = 'event_id',
+    preCombineField = 'ts',
+    'hoodie.parquet.variant.write.shredding.enabled' = 'false'
+);
+```
+
+To return a table that already has shredded files to the unshredded layout, run clustering with
+`hoodie.parquet.variant.write.shredding.enabled=false`. Turning off only the inference config
+does not strip the layout from files that are already shredded.
+
+`hoodie.parquet.variant.allow.reading.shredded` (default `true`) is a read config. Hudi checks it
+when its Avro reader rebuilds VARIANT values from a shredded file, and reads it from the Hadoop
+configuration (on Spark, `spark.hadoop.hoodie.parquet.variant.allow.reading.shredded`). When
+`false`, that read fails on a shredded file instead of dropping the shredded fields. Spark SQL
+queries follow Spark's own `spark.sql.variant.allowReadingShredded`.
+
+The writer buffers up to 4,096 records or 64 MB per open file before it creates the file, on
+top of Parquet's own row-group buffer. Size executor memory for the number of files a task keeps
+open at once. Inference is skipped on tables that use schema-on-read evolution
+(`hoodie.internal.schema`).
+
+:::caution Shredded files and other engines
+Spark 4.1+ and [hudi-rs](https://github.com/apache/hudi-rs) read shredded files. Spark 4.0,
+Spark 3.x, Hive and Flink fail on them with an error, and Trino reads the
+shredded fields as null without an error. If any of these engines reads the table, write it with
+`hoodie.parquet.variant.write.shredding.enabled=false`.
+:::
+
+Column stats in the metadata table do not cover fields inside a shredded VARIANT, so data
+skipping does not apply to filters on them.
+
 ##### Reading VARIANT from Spark 3.x (backward compatibility) {#reading-variant-from-spark-3x-backward-compatibility}
 
-Hudi 1.2.0 supports Spark 3.4 and 3.5, but neither can construct a native `VariantType`. To
-read a Spark 4.0+ VARIANT table from Spark 3.x, create an external Hudi table at the existing
-location with the VARIANT column declared as a binary struct:
+Spark 3.x cannot construct a native `VariantType`. To read a Spark 4.0+ VARIANT table from
+Spark 3.x, create an external Hudi table at the existing location with the VARIANT column
+declared as a binary struct. This works on unshredded files only; a read of a shredded file
+fails with an error.
 
 ```sql
 CREATE TABLE IF NOT EXISTS events_3x (
@@ -325,13 +405,22 @@ decodable in application code if needed. What you do **not** get on Spark 3.x:
 
 ##### Engine support for `VARIANT`
 
-| Engine | Behavior |
-|:-------|:---------|
-| Spark 4.0+ | Native `VariantType` for read/write/query on COW and MOR (CREATE TABLE with `VARIANT` or DataFrame writes with `VariantType`). |
-| Spark 4.1 | Same as Spark 4.0. Spark 4.1's `PushVariantIntoScan` rewrites VARIANT projections into struct-of-extractions; Hudi recognizes that shape and returns the column as a logical VARIANT. |
-| Spark 3.x (3.4 / 3.5) | No native VARIANT. [Backward-compat read](#reading-variant-from-spark-3x-backward-compatibility) of a Spark 4.x-written table requires the explicit binary-struct DDL above; raw bytes only. |
-| Flink &lt; 2.1 | Throws `UnsupportedOperationException` on VARIANT columns. |
-| Flink ≥ 2.1 | Surfaces VARIANT as `ROW<metadata BYTES, value BYTES>`. Flink can read the underlying struct but cannot decode it as a variant value. |
+Spark 4.1 and later is the supported path for VARIANT. Spark 4.0 support is **experimental**.
+
+| Engine | Unshredded VARIANT | Shredded VARIANT |
+|:-------|:-------------------|:-----------------|
+| Spark 4.1+ | Native `VariantType` for read/write/query on COW and MOR (CREATE TABLE with `VARIANT` or DataFrame writes with `VariantType`). Spark 4.1's `PushVariantIntoScan` rewrites VARIANT projections into struct-of-extractions; Hudi recognizes that shape and returns the column as a logical VARIANT. | Read and write. [Shredding](#variant-shredding) and schema inference are on by default. |
+| Spark 4.0 (experimental) | Native `VariantType` for read/write/query on COW and MOR. | Not written: Spark 4.0 writes VARIANT unshredded. Reading a shredded file fails with an error. |
+| Spark 3.x | No native VARIANT. [Backward-compat read](#reading-variant-from-spark-3x-backward-compatibility) of a Spark 4.x-written table requires the explicit binary-struct DDL above; raw bytes only. | Read fails with an error. |
+| Hive | Hive sync maps VARIANT to a struct of the `metadata` and `value` binaries; raw bytes only. | Read fails with an error. |
+| Flink &lt; 2.1 | Throws `UnsupportedOperationException` on VARIANT columns. | Not supported. |
+| Flink 2.1+ | Reads VARIANT as a native Flink `VARIANT`. Write support is in progress ([#18870](https://github.com/apache/hudi/issues/18870)). | Read fails with an error. |
+| Trino | Surfaces VARIANT as a row of the `metadata` and `value` bytes; values are not decoded. | Shredded fields read as null, without an error. |
+| [hudi-rs](https://github.com/apache/hudi-rs) 0.7.0+ | Read and write on table version 9. | Read and write on table version 9; the writer names the fields to shred. |
+
+hudi-rs 0.7.0 reads and writes tables up to table version 9. Hudi 2.0.0 writers create table
+version 10 and upgrade older tables to it on write, so on a table that hudi-rs also uses, set
+`hoodie.write.table.version=9` on every Hudi writer.
 
 Spark's `PushVariantIntoScan` rule is controlled by `spark.sql.variant.pushVariantIntoScan` (on by
 default from Spark 4.1, off by default in Spark 4.0). Hudi reads the rewritten scan on Spark 4.1+.
@@ -341,10 +430,6 @@ Spark 4.0 keep it off: Hudi rejects a read of a table with a VARIANT column whil
 Hudi 1.2.0 and 1.2.1 on Spark 4.1, see the [1.2 release notes](/releases/release-1.2#known-issues).
 
 VARIANT columns are not supported on Lance-backed tables.
-
-Only unshredded VARIANT is exposed at the user-facing level: every Spark/Hudi schema conversion
-produces an unshredded VARIANT (two binary fields, `metadata` and `value`). The shredded variant
-write path exists in the engine but has no DDL, table-property, or session-config to enable it.
 
 #### Lance base file format
 
@@ -1227,7 +1312,7 @@ WITH (
 | struct        |  struct      |               |
 | `ArrayType(<elementType>)` with field metadata `hudi_type=VECTOR(dim[, elementType])` | VECTOR | Fixed-dimension embedding column. Element type is `FloatType`, `DoubleType`, or `ByteType` (INT8). See [Create table with unstructured and semi-structured column types](#create-table-with-unstructured-and-semi-structured-column-types). |
 | `StructType(type STRING, data BINARY, reference STRUCT<…>)` with field metadata `hudi_type=BLOB` | BLOB | Binary column with `INLINE` / `OUT_OF_LINE` storage. See [Create table with unstructured and semi-structured column types](#create-table-with-unstructured-and-semi-structured-column-types). |
-| `VariantType` (Spark 4.0+) or `StructType(metadata BINARY NOT NULL, value BINARY NOT NULL)` with field metadata `hudi_type=VARIANT` (Spark 3.x) | VARIANT | Semi-structured (JSON-like) column (unshredded). See [Create table with unstructured and semi-structured column types](#create-table-with-unstructured-and-semi-structured-column-types). |
+| `VariantType` (Spark 4.0+) or `StructType(metadata BINARY NOT NULL, value BINARY NOT NULL)` with field metadata `hudi_type=VARIANT` (Spark 3.x) | VARIANT | Semi-structured (JSON-like) column; shredded on write on Spark 4.1+ (see [Shredding](#variant-shredding)). See [Create table with unstructured and semi-structured column types](#create-table-with-unstructured-and-semi-structured-column-types). |
 | char          |              | not supported |
 | varchar       |              | not supported |
 | numeric       |              | not supported |
