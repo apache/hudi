@@ -819,4 +819,27 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
       }
     }, "Should throw HoodieIOException for invalid JSON");
   }
+
+  /** Additional properties reach the new table's config; a defined table config is refused, since the builder sets those itself. */
+  @Test
+  void tableBuilderCarriesAdditionalPropertiesAndRefusesDefinedTableConfigs() {
+    Properties additional = new Properties();
+    additional.setProperty("hoodie.test.additional.key", "carried");
+    Properties built = HoodieTableMetaClient.newTableBuilder()
+        .setAdditionalProperties(additional)
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("explicit_name")
+        .build();
+    assertEquals("carried", built.getProperty("hoodie.test.additional.key"));
+    assertEquals("explicit_name", built.getProperty(HoodieTableConfig.NAME.key()));
+
+    for (String definedKey : new String[] {HoodieTableConfig.NAME.key(), HoodieTableConfig.VERSION.key(),
+        HoodieTableConfig.BASE_FILE_FORMAT.getAlternatives().get(0)}) {
+      Properties defined = new Properties();
+      defined.setProperty(definedKey, "from_additional");
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+          () -> HoodieTableMetaClient.newTableBuilder().setAdditionalProperties(defined), definedKey);
+      assertTrue(refused.getMessage().contains(definedKey), refused.getMessage());
+    }
+  }
 }
