@@ -42,7 +42,7 @@ ALLOWED_TAGS = {
     'open architecture', 'mongodb', 'modern data architecture', 'mlops',
     'migration', 'markers', 'lsm tree', 'lock provider', 'late arriving data',
     'lakefs', 'lance', 'interoperability', 'hudi cli', 'guide', 'google scholar',
-    'blob', 'variant', 'vector', 'multimodal',
+    'blob', 'variant', 'semi-structured data', 'vector', 'multimodal',
     'forefathers', 'fastapi', 'dremio', 'deployment', 'deduplication', 'dbt',
     'database', 'data sharing', 'data processing', 'data platform', 'data mesh',
     'data governance', 'compression', 'code sample', 'caching',
