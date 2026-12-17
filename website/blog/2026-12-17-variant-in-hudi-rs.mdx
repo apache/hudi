@@ -4,7 +4,7 @@ excerpt: "hudi-rs 0.7.0 reads and writes Hudi Variant columns without a JVM. Lea
 description: "Read and write Hudi Variant columns in Rust, query fields with SQL, read encoded values in Python, and see when typed projection and row-group pruning speed up a scan."
 authors: [xuanyi-li, ethan-guo]
 category: deep-dive
-image: /assets/images/blog/2026-12-16-variant-in-hudi-rs/1-cover.png
+image: /assets/images/blog/2026-12-17-variant-in-hudi-rs/1-cover.png
 tags:
 - hudi-rs
 - rust
@@ -21,7 +21,7 @@ tags:
 */}
 
 <div style={{ textAlign: 'center', paddingTop: "1.5rem" }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/1-cover.png" alt="Hudi writers and readers share a logical Variant column. Rust, Python and SQL clients can read Hudi events." width="720"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/1-cover.png" alt="Hudi writers and readers share a logical Variant column. Rust, Python and SQL clients can read Hudi events." width="720"/>
 </div>
 
 <div style={{ '--ifm-code-font-size': '85%' }}>
@@ -64,7 +64,7 @@ then follows its field ID to the offset in the object's index. It can jump strai
 string without decoding the click count.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/2-variant-encoding.png" alt="Arrows trace the lookup of user: field ID 1 points to key 1 in the dictionary, value offset 2 points to the short-string header 0x15, and its length 5 spans the bytes of alice. Field ID 0 and value offset 0 lead to clicks and its int8 value 3." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/2-variant-encoding.png" alt="Arrows trace the lookup of user: field ID 1 points to key 1 in the dictionary, value offset 2 points to the short-string header 0x15, and its length 5 spans the bytes of alice. Field ID 0 and value offset 0 lead to clicks and its int8 value 3." width="1000"/>
 </div>
 
 <details>
@@ -98,7 +98,7 @@ in `clicks.value`, the binary **residual** for that field. His `tags` stay in th
 object's top-level residual.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/3-variant-shredding.png" alt="Alice has a typed count of 3. Bob has a typed user, a residual clicks string and a residual tags array. A non-object stays in the top-level residual." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/3-variant-shredding.png" alt="Alice has a typed count of 3. Bob has a typed user, a residual clicks string and a residual tags array. A non-object stays in the top-level residual." width="1000"/>
 </div>
 
 Bob's typed slot is null even though the key is present. Asking for an integer returns
@@ -150,7 +150,7 @@ event in binary while a newer one shreds `clicks`. A query still sees one `paylo
 When it asks for the full event, hudi-rs combines the typed fields with the residual.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/4-hudi-rs-variant-paths.png" alt="A plain append writes file A unshredded, and an append that shreds user and clicks writes file B, in one Hudi table. Reading the full payload passes file A's values through and combines file B's typed fields with the residual, so both files return one logical payload column with one event per row." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/4-hudi-rs-variant-paths.png" alt="A plain append writes file A unshredded, and an append that shreds user and clicks writes file B, in one Hudi table. Reading the full payload passes file A's values through and combines file B's typed fields with the residual, so both files return one logical payload column with one event per row." width="1000"/>
 </div>
 
 Rust callers can choose which fields to shred on each append or upsert.
@@ -351,15 +351,13 @@ print(result.column("payload").drop_null()[0].as_py())  # {'metadata': b'...', '
 ### Query from DuckDB
 
 The [DuckDB Hudi extension](https://github.com/alitrack/duckdb-hudi) passes Arrow batches to
-DuckDB, which exposes the column as native `VARIANT`. Use a build with shredded Variant read
-support in its hudi-rs dependency. In [eight COW and MOR checks](https://github.com/apache/hudi-rs/issues/630#issuecomment-7497453419),
-the v0.4.0 community extension read all four unshredded cases but missed typed values or failed
-to parse the schema on shredded tables. Rebuilding it with an updated hudi-rs passed all eight.
-[Build the extension and reproduce the checks](https://gist.github.com/wirybeaver/bdc706245d4c855699310cdcfc24ed44).
-For the local build, start DuckDB with `-unsigned` and substitute the path to the rebuilt extension below.
+DuckDB, which exposes the column as native `VARIANT`. The next extension release, built on
+hudi-rs 0.7.0, reads both unshredded and shredded Variant columns in COW and MOR tables.
+Until it is out, [build the extension locally](https://gist.github.com/wirybeaver/bdc706245d4c855699310cdcfc24ed44),
+start DuckDB with `-unsigned`, and substitute the path to your build below.
 
 ```sql
--- Load the compatible build from the reproduction steps above.
+-- Load the extension build.
 LOAD '/path/to/hudi.duckdb_extension';
 
 SELECT id, TRY_CAST(payload.clicks AS BIGINT) AS clicks
@@ -378,7 +376,7 @@ three clicks and Carol's seven, both stored as integers.
 The streaming reader can reuse the array Parquet decoded without rebuilding either event.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/5-scalar-projection.png" alt="Both readers load the whole payload column. A naive reader rebuilds each event and finds clicks again; hudi-rs reuses the typed clicks array, 3 and 7, without rebuilding any event." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/5-scalar-projection.png" alt="Both readers load the whole payload column. A naive reader rebuilds each event and finds clicks again; hudi-rs reuses the typed clicks array, 3 and 7, without rebuilding any event." width="1000"/>
 </div>
 
 **Optimization 2: Project before merging updates.** On a MOR table, the same update
@@ -388,7 +386,7 @@ counts first. The merger then carries only the counts and the fields it needs to
 the winner.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/6-mor-projection.png" alt="When a whole row wins, hudi-rs extracts clicks from Alice's base event and log update, and the merged count changes from 3 to 4. With IGNORE_DEFAULTS, the full events go into the merger and clicks is extracted afterwards." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/6-mor-projection.png" alt="When a whole row wins, hudi-rs extracts clicks from Alice's base event and log update, and the merged count changes from 3 to 4. With IGNORE_DEFAULTS, the full events go into the merger and clicks is extracted afterwards." width="1000"/>
 </div>
 
 **Optimization 3: Skip row groups.** Our filter selects events with more than two clicks.
@@ -397,7 +395,7 @@ that covers every count, so hudi-rs skips the group. In the second, one value is
 from the statistics. Only by reading the residual can hudi-rs tell whether that value matches.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/7-row-group-pruning.png" alt="For clicks greater than 2, row group 1 has a complete typed max of 2 and is skipped. Row group 2 also has a typed max of 2, but its residual holds the DOUBLE 4.0, which matches, so it is read. On merge-on-read, a log update means filtering after the merge." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/7-row-group-pruning.png" alt="For clicks greater than 2, row group 1 has a complete typed max of 2 and is skipped. Row group 2 also has a typed max of 2, but its residual holds the DOUBLE 4.0, which matches, so it is read. On merge-on-read, a log update means filtering after the merge." width="1000"/>
 </div>
 
 <details>
@@ -428,7 +426,7 @@ the integer field `qty` in the Variant column `v`. The full scan included every 
 The selective scan matched about 5%. Both engines returned the same results in every run.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.68 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.68 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
 </div>
 
 On these full scans, Spark took **1.4 to 1.9 times** as long as hudi-rs. With or without
@@ -437,7 +435,7 @@ the objects from S3 dominated the scan. Shredding helped most when the filter le
 hudi-rs skip row groups.
 
 <div style={{ textAlign: 'center' }}>
-  <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 3,938.58 and 2,281.44, shredded 3,630.34 and 612.39. MOR unshredded 4,984.06 and 2,383.64, shredded 4,870.65 and 2,347.47." width="1000"/>
+  <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 3,938.58 and 2,281.44, shredded 3,630.34 and 612.39. MOR unshredded 4,984.06 and 2,383.64, shredded 4,870.65 and 2,347.47." width="1000"/>
 </div>
 
 The biggest difference came from **shredded COW data sorted by the queried field**. Only 24,288 rows
