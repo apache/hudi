@@ -33,20 +33,15 @@ public class WordCountTokenizer implements Tokenizer {
 
   /**
    * True: a word never spans a space, so the words of {@code a + b} are those of {@code a} plus those of {@code b}. A
-   * subclass may count differently, so it adds up only when it says so itself.
+   * subclass may count differently, so it is additive only when it says so itself.
    */
   @Override
-  public boolean addsUpAtWordSpaces() {
+  public boolean isAdditiveAtWordSpaces() {
     return getClass() == WordCountTokenizer.class;
   }
 
   @Override
   public String id() {
     return TOKENIZER_ID;
-  }
-
-  @Override
-  public TokenUnit unit() {
-    return TokenUnit.WORDS;
   }
 }

@@ -24,7 +24,8 @@ import org.apache.hudi.PublicAPIMethod;
 
 /**
  * Counts tokens the way the target embedding model would, so chunks are cut below its input limit
- * (a configurable tokenizer computes the token count of the current chunk).
+ * (a configurable tokenizer computes the token count of the current chunk). The packer decides every cut from
+ * {@link #countTokens} alone, so the chunks of a text depend only on its counts.
  * Implementations need a public no-arg constructor.
  */
 @PublicAPIClass(maturity = ApiMaturityLevel.EVOLVING)
@@ -43,51 +44,16 @@ public interface Tokenizer {
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
   String id();
 
-  /** What {@link #countTokens} counts. */
-  @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  TokenUnit unit();
-
   /**
-   * Whether counts add up at a space that follows a non-whitespace char: {@code countTokens(a + b) == countTokens(a) +
-   * countTokens(b)} whenever {@code b} starts with U+0020 and {@code a} ends with a char that is not whitespace in any
-   * Unicode sense ({@link TokenBudget#isWordSpace}). It lets {@link TokenBudget} count a growing text by its new part
-   * only. False (the default) makes every count a full count of the text, which is always correct.
+   * Whether counts are additive at a word space: {@code countTokens(a + b) == countTokens(a) + countTokens(b)} whenever
+   * {@code b} starts with U+0020 and {@code a} ends with a char that is whitespace in no sense a tokenizer may use (not
+   * {@link Character#isWhitespace}, not {@link Character#isSpaceChar}, not U+0085). It lets the packer count a growing
+   * text by its new part only. False (the default) makes every count a full count of the text, which is always correct;
+   * claiming it falsely makes the packer's counts wrong, so its chunks differ from those of full counting or fail their
+   * re-count.
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  default boolean addsUpAtWordSpaces() {
+  default boolean isAdditiveAtWordSpaces() {
     return false;
   }
-
-  /**
-   * An end index {@code e} of {@code text} with {@code countTokens(text.substring(0, e)) <= maxTokens}, never inside a
-   * surrogate pair: {@code text.length()} when the whole text fits, 0 when no code point does. Counts need not be
-   * monotone in the prefix length (BPE), so the result is a CHECKED large end, not promised to be the largest: a binary
-   * search over code-point boundaries that only ever moves its lower bound to an end it has counted within the limit.
-   */
-  @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
-  default int prefixEndWithin(String text, int maxTokens) {
-    if (text == null || text.isEmpty() || maxTokens <= 0) {
-      return 0;
-    }
-    if (countTokens(text) <= maxTokens) {
-      return text.length();
-    }
-    int fits = 0;
-    int exceeds = text.length();
-    while (true) {
-      int mid = Utf16.floor(text, (fits + exceeds) >>> 1);
-      if (mid <= fits) {
-        mid = text.offsetByCodePoints(fits, 1);
-      }
-      if (mid >= exceeds) {
-        return fits;
-      }
-      if (countTokens(text.substring(0, mid)) <= maxTokens) {
-        fits = mid;
-      } else {
-        exceeds = mid;
-      }
-    }
-  }
-
 }

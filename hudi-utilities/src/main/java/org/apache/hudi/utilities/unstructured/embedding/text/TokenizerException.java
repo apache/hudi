@@ -27,7 +27,7 @@ import org.apache.hudi.exception.HoodieException;
  * <p>Its {@link Kind} says whether the same text could count on a later try: {@link Kind#PERMANENT} (the default) for a
  * failure of the text itself, isolated to its file (a prep error-table event), {@link Kind#RETRYABLE} for a
  * failure of the tokenizer's runtime (a resource or service it depends on failed, after the tokenizer's own bounded retries), which fails
- * the round ({@code PrepFailures.roundFailure}). A tokenizer's configuration error is a
+ * the whole preprocessing round. A tokenizer's configuration error is a
  * {@code PreprocessorConfigurationException}, never this exception. An exception built with an explicit kind prefixes its message with
  * {@code [PERMANENT] } or {@code [RETRYABLE] }, so the persisted prep error carries the classification.
  */
@@ -37,7 +37,7 @@ public class TokenizerException extends HoodieException {
 
   /** Whether a failed count could succeed on a later try. */
   public enum Kind {
-    /** The configuration or the text: the same input fails again (a text it cannot count). */
+    /** The text: the same input fails again (a text the tokenizer cannot count). */
     PERMANENT,
     /** The tokenizer's runtime: a later try may succeed (a timed-out or temporarily failing dependency). */
     RETRYABLE

@@ -37,9 +37,9 @@ import java.util.Objects;
  * mode a chunk is the caller's prefix plus such a slice. Every chunk is re-counted after the cut.
  *
  * <p>The fit tests, the paragraph preference and the overlap choice count each growing candidate by its new part
- * ({@link TokenBudget#prefixes}, {@link TokenBudget#suffixes}) when the tokenizer adds up at word spaces, so a chunk costs
+ * ({@link TokenBudget#prefixes}, {@link TokenBudget#suffixes}) when the tokenizer is additive at word spaces, so a chunk costs
  * work in its length rather than in its length times its words. Those counts equal full counts exactly
- * ({@link Tokenizer#addsUpAtWordSpaces}), so the chunks are those of full counting; a tokenizer that does not add up
+ * ({@link Tokenizer#isAdditiveAtWordSpaces}), so the chunks are those of full counting; a tokenizer that is not additive there
  * is counted in full.
  *
  * <p>Stream boundaries are the boundaries one {@link BreakIterator} sentence instance returns over the pending text,
@@ -47,7 +47,7 @@ import java.util.Objects;
  * when it is cut and are the only overlap starts considered.
  *
  * <p>Two modes. The PDF chunker's ({@link #ChunkPacker(TokenBudget, int, Locale)}): pages appended with
- * {@link #appendPage}, boundaries from the {@link BreakIterator}, no chunk prefix, failures of type {@code PdfFileFailure}; every
+ * {@link #appendPage}, boundaries from the {@link BreakIterator}, no chunk prefix; every
  * chunk is an exact slice of the stream. The DECLARED-boundary mode ({@link #withDeclaredBoundaries}), for text whose units
  * the caller knows (the transcript packer: an utterance end is a sentence boundary, a speaker turn a paragraph boundary):
  * pieces appended with {@link #appendSegment} name the boundary after them, which replaces the {@link BreakIterator} and
@@ -215,7 +215,7 @@ public final class ChunkPacker {
   }
 
   /** Whether text is pending that {@link #cut} would emit. */
-  public boolean hasPending() {
+  boolean hasPending() {
     return pending.length() > 0;
   }
 
@@ -433,7 +433,7 @@ public final class ChunkPacker {
   /**
    * The first sentence ({@code text[0, sentenceEnd)}) does not fit alone after the chunk prefix {@code pre}, so
    * append its words while the candidate fits; if not even the first word fits, cut that word at code points. A prefix that
-   * does not fit alone, or not even one code point after it, is a {@link PackFailures.Kind#TOKENIZER_ERROR}.
+   * does not fit alone, or the first code point of the word not fitting after it, is a {@link PackFailures.Kind#TOKENIZER_ERROR}.
    */
   private int forcedSplit(String text, int sentenceEnd, String pre) {
     if (!pre.isEmpty() && !budget.fits(pre)) {
@@ -460,22 +460,17 @@ public final class ChunkPacker {
     return splitInsideWord(text, pre, firstWordEnd < 0 ? limit : firstWordEnd, room);
   }
 
-  /** No whole word fits: the longest prefix of the first word (capped at the window) that fits, cut inside the word. */
+  /**
+   * No whole word fits: a large prefix of the first word (capped at the window) that fits, cut inside the word
+   * ({@link TokenBudget#checkedPrefixEnd}). Its first code point not fitting is a {@link PackFailures.Kind#TOKENIZER_ERROR}.
+   */
   private int splitInsideWord(String text, String pre, int wordEnd, int room) {
     // cap at the window on a code-point boundary, so a split never falls inside a surrogate pair
     String word = text.substring(0, Utf16.floor(text, Math.max(0, Math.min(wordEnd, room))));
-    int preTokens = pre.isEmpty() ? 0 : budget.count(pre);
-    int end = preTokens < maxTokens ? budget.prefixEndWithin(word, maxTokens - preTokens) : 0;
-    end = Math.max(0, Math.min(end, word.length()));
-    end = Utf16.floor(word, end);
-    while (end > 0 && !budget.fits(pre + word.substring(0, end))) {
-      end = word.offsetByCodePoints(end, -1);
-    }
-    if (end == 0 && !word.isEmpty()) {
-      end = budget.checkedPrefixEnd(pre, word);
-    }
+    int end = budget.checkedPrefixEnd(pre, word);
     if (end == 0) {
-      throw budget.failure(PackFailures.Kind.TOKENIZER_ERROR, "not even one code point fits " + maxTokens + " tokens");
+      throw budget.failure(PackFailures.Kind.TOKENIZER_ERROR, "the first code point of a word does not fit " + maxTokens
+          + " tokens" + (pre.isEmpty() ? "" : " after the chunk prefix of " + pre.length() + " chars"));
     }
     cutInsideWord = true;
     return end;

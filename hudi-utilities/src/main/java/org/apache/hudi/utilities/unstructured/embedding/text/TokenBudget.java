@@ -88,21 +88,11 @@ public final class TokenBudget {
     }
   }
 
-  /** The tokenizer's own (unchecked) prefix end of {@code s}, which is at most a window long. */
-  int prefixEndWithin(String s, int limit) {
-    if (s.length() > windowChars) {
-      throw failure(PackFailures.Kind.INTERNAL, "tokenizer input of " + s.length() + " chars exceeds the window");
-    }
-    try {
-      return tokenizer.prefixEndWithin(s, limit);
-    } catch (RuntimeException e) {
-      throw failures.failure(PackFailures.Kind.TOKENIZER_ERROR, "tokenizer " + tokenizer.id() + " failed", e);
-    }
-  }
-
   /**
-   * A large code-point end {@code e} of {@code s} with {@code fits(head + s[0, e))}, found by a binary search whose lower bound
-   * only moves to ends it has checked; 0 when not even one code point fits after {@code head}.
+   * A large code-point end {@code e} of {@code s} with {@code fits(head + s[0, e))}, found by a binary search over code-point
+   * ends whose lower bound only moves to ends it has checked. Counts need not be monotone in the prefix length (BPE), so
+   * {@code e} is not promised to be the largest. 0 means the first code point of {@code s} was checked after {@code head}
+   * and does not fit; a longer prefix is not searched, so with non-monotone counts one may still fit.
    */
   int checkedPrefixEnd(String head, String s) {
     if (fits(head + s)) {
@@ -129,10 +119,10 @@ public final class TokenBudget {
 
   /**
    * Whether {@link #prefixes} and {@link #suffixes} count a text by its new part: the tokenizer
-   * {@link Tokenizer#addsUpAtWordSpaces adds up at word spaces}. When false their counts are full counts.
+   * {@link Tokenizer#isAdditiveAtWordSpaces is additive at word spaces}. When false their counts are full counts.
    */
   boolean countsIncrementally() {
-    return tokenizer.addsUpAtWordSpaces();
+    return tokenizer.isAdditiveAtWordSpaces();
   }
 
   /**
