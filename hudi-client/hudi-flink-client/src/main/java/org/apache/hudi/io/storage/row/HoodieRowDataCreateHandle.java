@@ -178,9 +178,7 @@ public class HoodieRowDataCreateHandle implements Serializable {
         HoodieRecordDelegate recordDelegate = writeStatus.isTrackingSuccessfulWrites()
             ? HoodieRecordDelegate.create(recordKey, partitionPath, null, newRecordLocation) : null;
         writeStatus.markSuccess(recordDelegate, Option.empty());
-        if (eventTimeFieldGetter != null) {
-          updateEventTimeStats(rowData);
-        }
+        updateEventTimeStats(rowData);
       } catch (Throwable t) {
         log.error("Error writing record {}", record, t);
         if (!writeConfig.getIgnoreWriteFailed()) {
@@ -222,6 +220,10 @@ public class HoodieRowDataCreateHandle implements Serializable {
   }
 
   private void updateEventTimeStats(RowData rowData) {
+    if (eventTimeFieldGetter == null) {
+      return;
+    }
+
     long eventTime;
     try {
       Object value = eventTimeFieldGetter.getFieldOrNull(rowData);
@@ -234,13 +236,12 @@ public class HoodieRowDataCreateHandle implements Serializable {
       return;
     }
 
-    // Match WriteStatus's 10-character seconds and 13-character millis, counting the minus sign.
-    long millis;
-    if ((eventTime >= 1_000_000_000L && eventTime < 10_000_000_000L)
-        || (eventTime <= -100_000_000L && eventTime > -1_000_000_000L)) {
+    // Use the same unit inference as WriteStatus without converting the value to a string.
+    int length = signedDecimalLength(eventTime);
+    Long millis;
+    if (length == 10) {
       millis = eventTime * 1000;
-    } else if ((eventTime >= 1_000_000_000_000L && eventTime < 10_000_000_000_000L)
-        || (eventTime <= -100_000_000_000L && eventTime > -1_000_000_000_000L)) {
+    } else if (length == 13) {
       millis = eventTime;
     } else {
       return;
@@ -248,6 +249,15 @@ public class HoodieRowDataCreateHandle implements Serializable {
     HoodieWriteStat stat = writeStatus.getStat();
     stat.setMinEventTime(millis);
     stat.setMaxEventTime(millis);
+  }
+
+  private static int signedDecimalLength(long value) {
+    int length = value < 0 ? 1 : 0;
+    do {
+      length++;
+      value /= 10;
+    } while (value != 0);
+    return length;
   }
 
   /**
