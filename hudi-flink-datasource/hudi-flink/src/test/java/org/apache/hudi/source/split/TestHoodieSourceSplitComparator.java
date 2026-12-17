@@ -41,6 +41,7 @@ import java.util.concurrent.PriorityBlockingQueue;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -368,45 +369,40 @@ public class TestHoodieSourceSplitComparator {
   }
 
   @Test
+  public void testBaseFileInstantReusesMatchingLatestCommit() {
+    HoodieSourceSplit split = createSplit("20260126034717000", "/table/p1/f1_1-0-1_20260126034717000.parquet");
+
+    String instant = split.baseFileInstant();
+    assertSame(split.getLatestCommit(), instant);
+    assertSame(instant, split.baseFileInstant());
+  }
+
+  @Test
   public void testReturnedSplitsReuseCachedBaseFileInstant() {
     String sharedCommit = "20260126034717000";
     HoodieSourceSplit first = createSplit(1, sharedCommit, "/table/p1/f1_1-0-1_20260126034716100.parquet");
     HoodieSourceSplit second = createSplit(2, sharedCommit, "/table/p1/f2_1-0-1_20260126034716200.parquet");
     HoodieSourceSplit third = createSplit(3, sharedCommit, "/table/p1/f3_1-0-1_20260126034716300.parquet");
     HoodieSourceSplit fourth = createSplit(4, sharedCommit, "/table/p1/f4_1-0-1_20260126034716400.parquet");
-    List<String> expectedOrder = Arrays.asList(first.splitId(), second.splitId(), third.splitId(), fourth.splitId());
+    List<HoodieSourceSplit> expectedOrder = Arrays.asList(first, second, third, fourth);
 
     try (MockedStatic<FSUtils> fsUtils = mockStatic(FSUtils.class, CALLS_REAL_METHODS)) {
       GlobalHoodieSplitProvider globalProvider = new GlobalHoodieSplitProvider(true);
       globalProvider.onDiscoveredSplits(Arrays.asList(fourth, second, first, third));
 
-      List<HoodieSourceSplit> firstDrain = new ArrayList<>();
-      for (int i = 0; i < 4; i++) {
-        firstDrain.add(globalProvider.getNext(0, null).get());
-      }
-      assertEquals(expectedOrder, Arrays.asList(
-          firstDrain.get(0).splitId(), firstDrain.get(1).splitId(),
-          firstDrain.get(2).splitId(), firstDrain.get(3).splitId()));
-      fsUtils.verify(() -> FSUtils.getCommitTime(anyString()), times(4));
+      List<HoodieSourceSplit> returned = drain(globalProvider);
+      assertEquals(expectedOrder, returned);
+      fsUtils.verify(() -> FSUtils.getCommitTime(anyString()), times(expectedOrder.size()));
 
       // Returning splits populates a separate per-subtask queue with a fresh comparator instance.
-      List<HoodieSourceSplit> returned = new ArrayList<>(firstDrain);
       Collections.reverse(returned);
       globalProvider.onUnassignedSplits(returned, 0);
-      List<String> returnedOrder = new ArrayList<>();
-      for (int i = 0; i < 4; i++) {
-        returnedOrder.add(globalProvider.getNext(0, null).get().splitId());
-      }
-      assertEquals(expectedOrder, returnedOrder);
+      assertEquals(expectedOrder, drain(globalProvider));
 
       DefaultHoodieSplitProvider defaultProvider = new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(1));
       defaultProvider.onDiscoveredSplits(returned);
-      List<String> streamingOrder = new ArrayList<>();
-      for (int i = 0; i < 4; i++) {
-        streamingOrder.add(defaultProvider.getNext(0, null).get().splitId());
-      }
-      assertEquals(expectedOrder, streamingOrder);
-      fsUtils.verify(() -> FSUtils.getCommitTime(anyString()), times(4));
+      assertEquals(expectedOrder, drain(defaultProvider));
+      fsUtils.verify(() -> FSUtils.getCommitTime(anyString()), times(expectedOrder.size()));
     }
   }
 
@@ -451,6 +447,15 @@ public class TestHoodieSourceSplitComparator {
       fsUtils.verify(() -> FSUtils.getCommitTime(path1), times(2));
       fsUtils.verify(() -> FSUtils.getCommitTime(path2), never());
     }
+  }
+
+  private static List<HoodieSourceSplit> drain(HoodieSplitProvider provider) {
+    List<HoodieSourceSplit> splits = new ArrayList<>();
+    Option<HoodieSourceSplit> next;
+    while ((next = provider.getNext(0, null)).isPresent()) {
+      splits.add(next.get());
+    }
+    return splits;
   }
 
   private static HoodieSourceSplit javaRoundTrip(HoodieSourceSplit split) throws IOException, ClassNotFoundException {

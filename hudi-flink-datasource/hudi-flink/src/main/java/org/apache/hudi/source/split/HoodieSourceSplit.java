@@ -135,7 +135,9 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
   String baseFileInstant() {
     String instant = baseFileInstant;
     if (instant == null) {
-      instant = basePath.isPresent() ? FSUtils.getCommitTime(basePath.get()) : "";
+      String parsed = basePath.isPresent() ? FSUtils.getCommitTime(basePath.get()) : "";
+      // Base-file-only snapshots already hold the same instant in latestCommit.
+      instant = parsed.equals(latestCommit) ? latestCommit : parsed;
       baseFileInstant = instant;
     }
     return instant;
