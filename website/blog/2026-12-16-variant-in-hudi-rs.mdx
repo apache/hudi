@@ -237,26 +237,18 @@ table
             vec![Some(r#"{"user": "carol", "clicks": 7}"#), Some(r#"[1, "two", null]"#)],
         )?],
         AppendOptions {
-            variant_shredding: BTreeMap::from([("payload".to_string(), shredding.clone())]),
+            variant_shredding: BTreeMap::from([("payload".to_string(), shredding)]),
         },
     )
     .await?;
 ```
 
-At this point the two files use different layouts. Update Alice's count from 3 to 4, reusing the same
-shredding target for the rewrite.
+At this point the two files use different layouts. Update Alice's count from 3 to 4.
+A plain upsert rewrites her file without shredding, so the table keeps both layouts.
 
 ```rust
-use hudi::table::UpsertOptions;
-
 table
-    .upsert_with(
-        [events(vec![1], vec![Some(r#"{"user": "alice", "clicks": 4}"#)])?],
-        UpsertOptions {
-            variant_shredding: BTreeMap::from([("payload".to_string(), shredding)]),
-            ..Default::default()
-        },
-    )
+    .upsert([events(vec![1], vec![Some(r#"{"user": "alice", "clicks": 4}"#)])?])
     .await?;
 ```
 
