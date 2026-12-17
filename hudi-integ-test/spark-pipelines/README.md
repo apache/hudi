@@ -35,8 +35,8 @@ in-JVM `DataflowGraph` calls for the client/server protocol.
 | 3: `harness.py` | Separate `spark-submit` JVM with the candidate bundle | Bundle packaging, static server configuration, remote writes/reads, process ownership and cleanup | Existing Scala-DML job on PRs, pushes and merge groups |
 
 Both layers run as additional steps in existing `bot.yml` jobs; no new workflow,
-job, or matrix entry is added. Layer 2 runs in `test-spark-java17-scala-other-tests`
-and layer 3 in `test-spark-java17-scala-dml-tests`, only in their existing Spark 4.2
+job, or matrix entry is added. Layer 2 runs in `test-spark-java17-scala-other-2`
+and layer 3 in `test-spark-java17-scala-dml-2`, only in their existing Spark 4.3
 matrix entries. Each first completes its normal tests and coverage upload, then
 performs a clean Spark 4.1 rebuild so compiled classes cannot leak across profiles.
 Both jobs already feed `Java CI result`; an SDP failure therefore fails normal PR

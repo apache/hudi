@@ -1929,7 +1929,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
-      # Keeps Java CI within the ASF cap of 20 jobs at once (its 3 instances run one after another); see java-ci-result.
+      # Keeps Java CI within the ASF cap of 20 jobs at once (its 4 instances run one after another); see java-ci-result.
       max-parallel: 1
       matrix:
         include:
@@ -2261,7 +2261,7 @@ jobs:
   # `needs: changes` and `if: *route` to the job, and nothing else. The ASF GitHub Actions policy
   # caps the jobs running at once in a workflow at 20 (15 recommended), counted across all
   # matrices. The test jobs total 23 instances; `max-parallel` on validate-bundles and
-  # validate-bundle-spark4 holds back 3, so the test jobs can currently run 19 at once.
+  # validate-bundle-spark4 holds back 4, so the test jobs can currently run 19 at once.
   # test-fork-ci-status.cjs checks that number, counting `max-parallel`, and that no test job
   # waits on another. GitHub Actions has no workflow-level job cap, so a change that pushes the
   # number past 20 must lower `max-parallel` or serialize jobs through `needs`, and make that check
