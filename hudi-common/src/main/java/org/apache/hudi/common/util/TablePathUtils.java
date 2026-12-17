@@ -76,6 +76,11 @@ public class TablePathUtils {
     return path != null && path.contains("/" + HoodieTableMetaClient.METAFOLDER_NAME);
   }
 
+  /** Whether {@code relativePath}, relative to the table base path, lies under the table's root meta folder. */
+  public static boolean isRelativePathUnderMetaFolder(String relativePath) {
+    return relativePath.startsWith(HoodieTableMetaClient.METAFOLDER_NAME + "/");
+  }
+
   private static boolean isInsideMetadataTableInMetaFolder(String path) {
     return path != null && path.contains("/" + HoodieTableMetaClient.METADATA_TABLE_FOLDER_PATH);
   }
