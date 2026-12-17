@@ -32,9 +32,12 @@ import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.ComplexAvroKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.source.ExpressionPredicates;
+import org.apache.hudi.source.SplitBatch;
+import org.apache.hudi.source.StreamReadMonitoringOperator;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
+import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 import org.apache.hudi.util.SerializableSchema;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
@@ -46,7 +49,14 @@ import org.apache.flink.api.common.io.FileInputFormat;
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.runtime.plugable.SerializationDelegate;
+import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
+import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.graph.StreamEdge;
+import org.apache.flink.streaming.api.graph.StreamGraph;
+import org.apache.flink.streaming.runtime.partitioner.KeyGroupStreamPartitioner;
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.connector.ProviderContext;
@@ -204,6 +214,47 @@ public class TestHoodieTableSource {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
 
     assertNotNull(provider.produceDataStream(mock(ProviderContext.class), env));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {-1, 256})
+  void testLegacyFileIdRoutingWithUnalignedCheckpoints(int maxParallelism) {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, false);
+    conf.set(FlinkOptions.READ_TASKS, 4);
+    DataStreamScanProvider provider = (DataStreamScanProvider) createHoodieTableSource(conf)
+        .getScanRuntimeProvider(mock(ScanTableSource.ScanContext.class));
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    if (maxParallelism > 0) {
+      env.setMaxParallelism(maxParallelism);
+    }
+    env.enableCheckpointing(1000);
+    env.getCheckpointConfig().enableUnalignedCheckpoints();
+    DataStream<RowData> reader = provider.produceDataStream(mock(ProviderContext.class), env);
+    StreamGraph graph = env.getStreamGraph();
+    // Flink rejects custom partitioners when generating a job with unaligned checkpoints.
+    assertNotNull(graph.getJobGraph());
+    // Leave the reader's maximum unset unless the user configured it, so Flink can restore it.
+    assertEquals(maxParallelism, reader.getTransformation().getMaxParallelism());
+    StreamEdge edge = graph.getStreamNode(reader.getId()).getInEdges().get(0);
+    assertThat(graph.getSourceVertex(edge).getOperator(), is(instanceOf(StreamReadMonitoringOperator.class)));
+    assertEquals(1, graph.getSourceVertex(edge).getParallelism());
+    @SuppressWarnings("unchecked")
+    KeyGroupStreamPartitioner<SplitBatch, String> partitioner =
+        (KeyGroupStreamPartitioner<SplitBatch, String>) edge.getPartitioner();
+    int keyGroups = 256;
+    partitioner.configure(keyGroups);
+    // The dispatcher can override the planned four readers with two actual output channels.
+    partitioner.setup(2);
+    SerializationDelegate<StreamRecord<SplitBatch>> record = new SerializationDelegate<>(null);
+    MergeOnReadInputSplit split = mock(MergeOnReadInputSplit.class);
+    for (int i = 0; i < 32; i++) {
+      String fileId = "file" + i;
+      when(split.getFileId()).thenReturn(fileId);
+      record.setInstance(new StreamRecord<>(new SplitBatch(null, Collections.singletonList(split), null)));
+      assertEquals(KeyGroupRangeAssignment.assignKeyToParallelOperator(fileId, keyGroups, 2), partitioner.selectChannel(record));
+    }
   }
 
   @ParameterizedTest

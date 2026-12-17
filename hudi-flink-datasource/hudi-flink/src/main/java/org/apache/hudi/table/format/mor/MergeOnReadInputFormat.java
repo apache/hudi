@@ -26,6 +26,7 @@ import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCache;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
 import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.HoodieStorageUtils;
@@ -195,11 +196,18 @@ public class MergeOnReadInputFormat
     return HoodieScanContext.captureReaderTableState(metaClient, conf.get(FlinkOptions.CDC_ENABLED), resolvesSchemaVersions());
   }
 
+  /** Pre-v8 streaming readers refresh the timeline at split open to see late commits in existing logs. */
+  public static boolean canShareStreamingTableState(HoodieTableMetaClient metaClient) {
+    return metaClient.getTableConfig().getTableVersion().greaterThanOrEquals(HoodieTableVersion.EIGHT);
+  }
+
   /** Restored splits use the same visibility rules as newly discovered splits. */
   public void restoreTableState(Collection<MergeOnReadInputSplit> splits) {
     HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
-    Lazy<TableState> restored = Lazy.lazily(() -> captureTableState(metaClient));
-    splits.stream().filter(MergeOnReadInputSplit.canShareTableState(metaClient)).forEach(split -> split.setTableState(restored));
+    if (canShareStreamingTableState(metaClient)) {
+      Lazy<TableState> restored = Lazy.lazily(() -> captureTableState(metaClient));
+      splits.forEach(split -> split.setTableState(restored));
+    }
   }
 
   @Override
@@ -211,7 +219,7 @@ public class MergeOnReadInputFormat
       readerTableState = split.getTableState();
     }
     if (readerTableState == null) {
-      // Standalone readers and pre-v8 log splits with overlapping writes need the current timeline.
+      // Standalone readers and pre-v8 streaming splits use the current timeline.
       readerTableState = TableState.fromMetaClient(StreamerUtil.metaClientForReader(conf, hadoopConf));
     }
     if (storage == null) {

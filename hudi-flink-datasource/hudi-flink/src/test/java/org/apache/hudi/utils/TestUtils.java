@@ -145,9 +145,15 @@ public class TestUtils {
   }
 
   public static StreamReadMonitoringFunction getMonitorFunc(Configuration conf) {
+    return getMonitorFunc(conf, -1);
+  }
+
+  public static StreamReadMonitoringFunction getMonitorFunc(Configuration conf, int maxParallelism) {
     final String basePath = conf.get(FlinkOptions.PATH);
-    return new StreamReadMonitoringFunction(
-            conf.get(FlinkOptions.TABLE_NAME), conf, new Path(basePath), TestConfigurations.ROW_TYPE, 1024 * 1024L, null);
+    StreamReadMonitoringFunction function = new StreamReadMonitoringFunction(
+        conf.get(FlinkOptions.TABLE_NAME), conf, new Path(basePath), TestConfigurations.ROW_TYPE, 1024 * 1024L, null);
+    function.initializeSplitAssigner(conf.getOptional(FlinkOptions.READ_TASKS).orElse(1), maxParallelism);
+    return function;
   }
 
   public static MockStreamingRuntimeContext getMockRuntimeContext() {

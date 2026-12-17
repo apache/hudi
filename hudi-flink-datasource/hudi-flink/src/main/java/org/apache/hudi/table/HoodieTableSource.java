@@ -48,7 +48,9 @@ import org.apache.hudi.source.FileIndex;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.HoodieSource;
 import org.apache.hudi.source.IncrementalInputSplits;
+import org.apache.hudi.source.SplitBatch;
 import org.apache.hudi.source.StreamReadMonitoringFunction;
+import org.apache.hudi.source.StreamReadMonitoringOperator;
 import org.apache.hudi.source.StreamReadOperator;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionBucketIdFunc;
@@ -58,12 +60,9 @@ import org.apache.hudi.source.reader.HoodieRecordEmitter;
 import org.apache.hudi.source.reader.function.HoodieCdcSplitReaderFunction;
 import org.apache.hudi.source.reader.function.HoodieSplitReaderFunction;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
-import org.apache.hudi.source.rebalance.partitioner.StreamReadAppendPartitioner;
-import org.apache.hudi.source.rebalance.partitioner.StreamReadBucketIndexPartitioner;
-import org.apache.hudi.source.rebalance.selector.StreamReadAppendKeySelector;
-import org.apache.hudi.source.rebalance.selector.StreamReadBucketIndexKeySelector;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
+import org.apache.hudi.source.split.assign.HoodieSplitAssigners;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
@@ -91,7 +90,6 @@ import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
-import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.fs.Path;
@@ -99,7 +97,6 @@ import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.connector.ChangelogMode;
@@ -278,17 +275,22 @@ public class HoodieTableSource extends FileIndexReader implements
       MergeOnReadInputFormat inputFormat = (MergeOnReadInputFormat) getInputFormat(true);
       StreamReadMonitoringFunction monitoringFunction = new StreamReadMonitoringFunction(
           metaClient == null ? "" : metaClient.getTableConfig().getTableName(),
-          conf, FilePathUtils.toFlinkPath(path), tableRowType, maxCompactionMemoryInBytes, partitionPruner, inputFormat.resolvesSchemaVersions());
-      OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData> factory = StreamReadOperator.factory(inputFormat);
-      SingleOutputStreamOperator<MergeOnReadInputSplit> monitorOperatorStream = execEnv.addSource(monitoringFunction, getSourceOperatorName("split_monitor"))
+          conf, FilePathUtils.toFlinkPath(path), tableRowType, maxCompactionMemoryInBytes, partitionPruner,
+          inputFormat.resolvesSchemaVersions());
+      DataStream<SplitBatch> batches = new DataStreamSource<>(
+          execEnv, TypeInformation.of(SplitBatch.class), new StreamReadMonitoringOperator(execEnv.clean(monitoringFunction)),
+          false, getSourceOperatorName("split_monitor"))
           .uid(Pipelines.opUID("split_monitor", conf))
           .setParallelism(1)
           .setMaxParallelism(1);
 
-      DataStream<MergeOnReadInputSplit> sourceWithKey = addFileDistributionStrategy(monitorOperatorStream);
-
-      SingleOutputStreamOperator<RowData> streamReadSource = sourceWithKey
-          .transform("split_reader", typeInfo, factory)
+      // Flink rejects partitionCustom by default with unaligned checkpoints because it cannot
+      // guarantee correct replay of in-flight records after rescaling. keyBy(fileId) preserves key groups.
+      DataStream<SplitBatch> distributed = HoodieSplitAssigners.isFileIdRouting(conf)
+          ? batches.keyBy(SplitBatch::getRoutingFileId)
+          : batches.partitionCustom((readerId, numPartitions) -> readerId, SplitBatch::getReaderId);
+      SingleOutputStreamOperator<RowData> streamReadSource = distributed
+          .transform("split_reader", typeInfo, StreamReadOperator.factory(inputFormat))
           .uid(Pipelines.opUID("split_reader", conf))
           .setParallelism(conf.get(FlinkOptions.READ_TASKS));
       return new DataStreamSource<>(streamReadSource);
@@ -368,25 +370,6 @@ public class HoodieTableSource extends FileIndexReader implements
         .isStreaming(streaming)
         .limit(limit)
         .build();
-  }
-
-  /**
-   * Specify the file distribution strategy based on different upstream writing mechanisms,
-   *  to prevent hot spot issues during stream reading.
-   */
-  private DataStream<MergeOnReadInputSplit> addFileDistributionStrategy(SingleOutputStreamOperator<MergeOnReadInputSplit> source) {
-    if (OptionsResolver.isMorWithBucketIndexUpsert(conf)) {
-      return source.partitionCustom(new StreamReadBucketIndexPartitioner(conf), new StreamReadBucketIndexKeySelector());
-    } else if (OptionsResolver.isAppendMode(conf)) {
-      return source.partitionCustom(new StreamReadAppendPartitioner(conf.get(FlinkOptions.READ_TASKS)), new StreamReadAppendKeySelector());
-    } else {
-      return source.keyBy(new KeySelector<MergeOnReadInputSplit, String>() {
-        @Override
-        public String getKey(MergeOnReadInputSplit split) throws Exception {
-          return split.getFileId();
-        }
-      });
-    }
   }
 
   @Override

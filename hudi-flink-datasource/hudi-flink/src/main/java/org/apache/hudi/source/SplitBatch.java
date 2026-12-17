@@ -19,25 +19,33 @@
 package org.apache.hudi.source;
 
 import org.apache.hudi.common.table.read.TableState;
-import org.apache.hudi.common.util.Option;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 
 import lombok.Getter;
+import lombok.RequiredArgsConstructor;
 import org.apache.flink.util.CompressedSerializedValue;
 
-/** Carries the planned table state to the reader. Operator state stores the original split. */
-@Getter
-final class SplitWithTableState extends MergeOnReadInputSplit {
-  private static final long serialVersionUID = 2L;
+import javax.annotation.Nullable;
 
-  private final MergeOnReadInputSplit split;
+import java.io.Serializable;
+import java.util.List;
+
+/** Ordered splits for one reader. Only the original splits enter operator state. */
+@Getter
+@RequiredArgsConstructor
+public final class SplitBatch implements Serializable {
+  private static final long serialVersionUID = 1L;
+
+  // Only append and bucket routing need an explicit reader ID.
+  @Nullable
+  private final Integer readerId;
+  private final List<MergeOnReadInputSplit> splits;
+  // Absent when the reader needs the current timeline at split open.
+  @Nullable
   private final CompressedSerializedValue<TableState> serializedTableState;
 
-  SplitWithTableState(MergeOnReadInputSplit split, CompressedSerializedValue<TableState> serializedTableState) {
-    // The existing partitioners use the split number, partition path and file ID.
-    super(split.getSplitNumber(), null, Option.empty(), split.getLatestCommit(), split.getTablePath(),
-        0, null, null, split.getFileId(), split.getPartitionPath());
-    this.split = split;
-    this.serializedTableState = serializedTableState;
+  /** All splits in a file-ID batch belong to the same Flink key group. */
+  public String getRoutingFileId() {
+    return splits.get(0).getFileId();
   }
 }

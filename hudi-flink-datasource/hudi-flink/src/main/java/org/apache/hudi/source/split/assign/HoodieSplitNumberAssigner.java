@@ -18,8 +18,6 @@
 
 package org.apache.hudi.source.split.assign;
 
-import org.apache.hudi.source.split.HoodieSourceSplit;
-
 /**
  * Implementation of {@link HoodieSplitAssigner} that assigns Hoodie
  * source splits to task IDs using round-robin distribution based on split number.
@@ -41,7 +39,7 @@ public class HoodieSplitNumberAssigner implements HoodieSplitAssigner {
   }
 
   @Override
-  public int assign(HoodieSourceSplit split) {
-    return split.getSplitNum() % parallelism;
+  public int assign(int splitNumber, String partitionPath, String fileId) {
+    return splitNumber % parallelism;
   }
 }

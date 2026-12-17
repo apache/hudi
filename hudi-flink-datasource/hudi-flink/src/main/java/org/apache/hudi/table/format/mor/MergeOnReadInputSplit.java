@@ -18,11 +18,8 @@
 
 package org.apache.hudi.table.format.mor;
 
-import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.TableState;
-import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 
@@ -33,10 +30,6 @@ import org.apache.flink.core.io.InputSplit;
 import javax.annotation.Nullable;
 
 import java.util.List;
-import java.util.function.Predicate;
-
-import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN;
-import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 
 /**
  * Represents an input split of source, actually a data bucket.
@@ -63,7 +56,7 @@ public class MergeOnReadInputSplit implements InputSplit {
   // which is the start of next round reading.
   private long consumed = NUM_NO_CONSUMPTION;
 
-  // Splits in one discovery share the compressed value until the first split is opened.
+  // Decoded once when the first split of a batch is opened.
   @Setter
   @Nullable
   private transient Lazy<TableState> tableState;
@@ -94,26 +87,6 @@ public class MergeOnReadInputSplit implements InputSplit {
     this.instantRange = Option.ofNullable(instantRange);
     this.fileId = fileId;
     this.partitionPath = partitionPath;
-  }
-
-  /**
-   * Selects newly discovered or restored streaming splits that can share {@link TableState}.
-   *
-   * <p>Pre-v8 writers can append pending blocks to a log selected by an earlier commit. An exact
-   * set of completed instants excludes those blocks, but an earliest-to-end range can include them.
-   * If an older write completes before open, the reader needs the current timeline because V1
-   * discovery advances by requested time and later polls can miss the write.
-   */
-  public static Predicate<MergeOnReadInputSplit> canShareTableState(HoodieTableMetaClient metaClient) {
-    if (metaClient.getTableConfig().getTableVersion().greaterThanOrEquals(HoodieTableVersion.EIGHT)) {
-      return split -> true;
-    }
-    // Include REQUESTED because a writer can create logs between loading the timeline and listing files.
-    Lazy<Option<HoodieInstant>> firstPending = Lazy.lazily(() ->
-        metaClient.getCommitsTimeline().filterInflightsAndRequested().firstInstant());
-    return split -> split.logPaths.map(List::isEmpty).orElse(true)
-        || split.instantRange.map(range -> range.getRangeType() == InstantRange.RangeType.EXACT_MATCH).orElse(false)
-        || firstPending.get().map(instant -> compareTimestamps(split.latestCommit, LESSER_THAN, instant.requestedTime())).orElse(true);
   }
 
   @Override

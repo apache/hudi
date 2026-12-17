@@ -28,6 +28,10 @@ import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.prune.PartitionPruners;
+import org.apache.hudi.source.split.assign.DefaultHoodieSplitAssigner;
+import org.apache.hudi.source.split.assign.HoodieSplitAssigner;
+import org.apache.hudi.source.split.assign.HoodieSplitAssigners;
+import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 import org.apache.hudi.util.StreamerUtil;
 
@@ -53,9 +57,11 @@ import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -78,9 +84,11 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 public class StreamReadMonitoringFunction
-    extends RichSourceFunctionAdapter<MergeOnReadInputSplit> implements CheckpointedFunction {
+    extends RichSourceFunctionAdapter<SplitBatch> implements CheckpointedFunction {
 
   private static final long serialVersionUID = 1L;
+  // Bound each network record independently of the per-poll read.splits.limit.
+  static final int MAX_SPLITS_PER_BATCH = 64;
 
   /**
    * The path to monitor.
@@ -105,6 +113,8 @@ public class StreamReadMonitoringFunction
   private final boolean resolvesSchemaVersions;
 
   private final int splitsLimit;
+
+  private transient HoodieSplitAssigner splitAssigner;
 
   private transient Object checkpointLock;
 
@@ -174,6 +184,10 @@ public class StreamReadMonitoringFunction
         .build();
   }
 
+  public void initializeSplitAssigner(int readerParallelism, int maxParallelism) {
+    this.splitAssigner = HoodieSplitAssigners.createHoodieSplitAssigner(conf, readerParallelism, maxParallelism);
+  }
+
   @Override
   public void initializeState(FunctionInitializationContext context) throws Exception {
     this.remainingSplits = new ArrayList<>();
@@ -239,7 +253,7 @@ public class StreamReadMonitoringFunction
   }
 
   @Override
-  public void run(SourceContext<MergeOnReadInputSplit> context) throws Exception {
+  public void run(SourceContext<SplitBatch> context) throws Exception {
     checkpointLock = context.getCheckpointLock();
     while (isRunning) {
       synchronized (checkpointLock) {
@@ -264,7 +278,7 @@ public class StreamReadMonitoringFunction
   }
 
   @VisibleForTesting
-  public void monitorDirAndForwardSplits(SourceContext<MergeOnReadInputSplit> context) throws IOException {
+  public void monitorDirAndForwardSplits(SourceContext<SplitBatch> context) throws IOException {
     HoodieTableMetaClient metaClient = getOrCreateMetaClient();
     if (metaClient == null) {
       // table does not exist
@@ -282,20 +296,8 @@ public class StreamReadMonitoringFunction
     }
 
     List<MergeOnReadInputSplit> inputSplits = result.getInputSplits();
-    Predicate<MergeOnReadInputSplit> canShareTableState = MergeOnReadInputSplit.canShareTableState(metaClient);
     int endIndex = Math.min(splitsLimit, inputSplits.size());
-    for (int index = 0; index < endIndex; index++) {
-      MergeOnReadInputSplit split = inputSplits.get(index);
-      if (!canShareTableState.test(split)) {
-        context.collect(split);
-        continue;
-      }
-      if (pendingTableState == null) {
-        pendingTableState = CompressedSerializedValue.fromObject(
-            HoodieScanContext.captureReaderTableState(metaClient, cdcEnabled, resolvesSchemaVersions));
-      }
-      context.collect(new SplitWithTableState(split, pendingTableState));
-    }
+    forwardSplits(context, metaClient, inputSplits.subList(0, endIndex));
     remainingSplits = inputSplits.stream().skip(endIndex).collect(Collectors.toList());
     if (remainingSplits.isEmpty()) {
       pendingTableState = null;
@@ -319,6 +321,50 @@ public class StreamReadMonitoringFunction
     if (result.isEmpty()) {
       log.info("No new files to read for current run.");
     }
+  }
+
+  @VisibleForTesting
+  void forwardSplits(SourceContext<SplitBatch> context, HoodieTableMetaClient metaClient, List<MergeOnReadInputSplit> splits) throws IOException {
+    if (splits.isEmpty()) {
+      return;
+    }
+    CompressedSerializedValue<TableState> state = MergeOnReadInputFormat.canShareStreamingTableState(metaClient)
+        ? getOrCreateTableState(metaClient) : null;
+    boolean keyed = splitAssigner instanceof DefaultHoodieSplitAssigner;
+    Map<Integer, SplitBatch> batches = new LinkedHashMap<>();
+    String keyedCommit = null;
+    for (MergeOnReadInputSplit split : splits) {
+      // A reader may own several key groups. Append and bucket already batch in order per reader.
+      if (keyed && !Objects.equals(keyedCommit, split.getLatestCommit())) {
+        flushBatches(context, batches);
+        keyedCommit = split.getLatestCommit();
+      }
+
+      // Keep each keyed batch in one key group so it stays together on rescaling.
+      int batchKey = keyed ? ((DefaultHoodieSplitAssigner) splitAssigner).getKeyGroup(split.getFileId())
+          : splitAssigner.assign(split.getSplitNumber(), split.getPartitionPath(), split.getFileId());
+      SplitBatch batch = batches.computeIfAbsent(batchKey,
+          key -> new SplitBatch(keyed ? null : key, new ArrayList<>(), state));
+      batch.getSplits().add(split);
+      if (batch.getSplits().size() == MAX_SPLITS_PER_BATCH) {
+        batches.remove(batchKey);
+        context.collect(batch);
+      }
+    }
+    flushBatches(context, batches);
+  }
+
+  private CompressedSerializedValue<TableState> getOrCreateTableState(HoodieTableMetaClient metaClient) throws IOException {
+    if (pendingTableState == null) {
+      pendingTableState = CompressedSerializedValue.fromObject(
+          HoodieScanContext.captureReaderTableState(metaClient, cdcEnabled, resolvesSchemaVersions));
+    }
+    return pendingTableState;
+  }
+
+  private static void flushBatches(SourceContext<SplitBatch> context, Map<Integer, SplitBatch> batches) {
+    batches.values().forEach(context::collect);
+    batches.clear();
   }
 
   @Override

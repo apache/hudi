@@ -67,7 +67,7 @@ import java.util.concurrent.LinkedBlockingDeque;
  */
 @Slf4j
 public class StreamReadOperator extends AbstractStreamOperator<RowData>
-    implements OneInputStreamOperator<MergeOnReadInputSplit, RowData> {
+    implements OneInputStreamOperator<SplitBatch, RowData> {
 
   private static final int MINI_BATCH_SIZE = 2048;
 
@@ -83,8 +83,6 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
   private transient ListState<MergeOnReadInputSplit> inputSplitsState;
 
   private transient Queue<MergeOnReadInputSplit> splits;
-  private transient CompressedSerializedValue<TableState> lastSerializedTableState;
-  private transient Lazy<TableState> tableState;
 
   // Splits are read by the same thread that calls #processElement. Each read task is submitted to that thread by adding
   // them to the executor. This state is used to ensure that only one read task is in that splits queue at a time, so that
@@ -145,20 +143,14 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
   }
 
   @Override
-  public void processElement(StreamRecord<MergeOnReadInputSplit> element) {
-    MergeOnReadInputSplit split = element.getValue();
-    if (split instanceof SplitWithTableState) {
-      SplitWithTableState planned = (SplitWithTableState) split;
-      CompressedSerializedValue<TableState> serialized = planned.getSerializedTableState();
-      if (!serialized.equals(lastSerializedTableState)) {
-        // Keep queued schema histories compressed until the first split of the discovery opens.
-        tableState = Lazy.lazily(() -> deserializeTableState(serialized));
-        lastSerializedTableState = serialized;
-      }
-      split = planned.getSplit();
+  public void processElement(StreamRecord<SplitBatch> element) {
+    SplitBatch batch = element.getValue();
+    CompressedSerializedValue<TableState> serialized = batch.getSerializedTableState();
+    Lazy<TableState> tableState = serialized == null ? null : Lazy.lazily(() -> deserializeTableState(serialized));
+    for (MergeOnReadInputSplit split : batch.getSplits()) {
       split.setTableState(tableState);
+      splits.add(split);
     }
-    splits.add(split);
     enqueueProcessSplits();
   }
 
@@ -266,7 +258,7 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
     readMetrics.registerMetrics();
   }
 
-  public static OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData> factory(MergeOnReadInputFormat format) {
+  public static OneInputStreamOperatorFactory<SplitBatch, RowData> factory(MergeOnReadInputFormat format) {
     return new OperatorFactory(format);
   }
 
@@ -275,7 +267,7 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
   }
 
   private static class OperatorFactory extends AbstractStreamOperatorFactory<RowData>
-      implements OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData>, YieldingOperatorFactoryAdapter<RowData> {
+      implements OneInputStreamOperatorFactory<SplitBatch, RowData>, YieldingOperatorFactoryAdapter<RowData> {
 
     private final MergeOnReadInputFormat format;
 

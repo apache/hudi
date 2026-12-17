@@ -20,16 +20,12 @@ package org.apache.hudi.source.split.assign;
 
 import org.apache.hudi.source.split.HoodieSourceSplit;
 
-/**
- * Interface for assigning {@link HoodieSourceSplit} instances to task IDs.
- */
+/** Assigns legacy and Source V2 splits to reader subtasks. */
 public interface HoodieSplitAssigner {
 
-  /**
-   * Assigns a split to a specific task ID.
-   *
-   * @param split the split to assign
-   * @return the task ID that should process this split
-   */
-  int assign(HoodieSourceSplit split);
+  default int assign(HoodieSourceSplit split) {
+    return assign(split.getSplitNum(), split.getPartitionPath(), split.getFileId());
+  }
+
+  int assign(int splitNumber, String partitionPath, String fileId);
 }
