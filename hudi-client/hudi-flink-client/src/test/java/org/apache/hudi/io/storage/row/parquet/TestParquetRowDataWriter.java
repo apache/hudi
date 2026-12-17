@@ -563,6 +563,13 @@ class TestParquetRowDataWriter {
       }
     }
 
+    assertDictionaryAndStatistics(path, conf, dictionary, expectedRows, expectedArrays);
+    assertStringRows(path, conf, expectedRows, expectedArrays);
+  }
+
+  private static void assertDictionaryAndStatistics(
+      Path path, Configuration conf, boolean dictionary, List<String> expectedRows, List<List<String>> expectedArrays)
+      throws IOException {
     Set<String> expectedRowDistinct = expectedRows.stream().filter(Objects::nonNull).collect(Collectors.toSet());
     Set<String> expectedArrDistinct = expectedArrays.stream()
         .filter(Objects::nonNull)
@@ -599,7 +606,10 @@ class TestParquetRowDataWriter {
         }
       }
     }
+  }
 
+  private static void assertStringRows(
+      Path path, Configuration conf, List<String> expectedRows, List<List<String>> expectedArrays) throws IOException {
     try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), path).withConf(conf).build()) {
       for (int i = 0; i < expectedRows.size(); i++) {
         Group row = reader.read();
@@ -647,22 +657,9 @@ class TestParquetRowDataWriter {
   }
 
   private static StringData customStringData(String value) {
-    return new StringData() {
-      @Override
-      public byte[] toBytes() {
-        return value.getBytes(StandardCharsets.UTF_8);
-      }
-
-      @Override
-      public int compareTo(StringData other) {
-        return value.compareTo(other.toString());
-      }
-
-      @Override
-      public String toString() {
-        return value;
-      }
-    };
+    StringData data = mock(StringData.class);
+    when(data.toBytes()).thenReturn(value.getBytes(StandardCharsets.UTF_8));
+    return data;
   }
 
   private static GenericArrayData vectorData(VectorElementType type, int value) {

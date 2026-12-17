@@ -285,31 +285,33 @@ public class ParquetRowDataWriter {
     MemorySegment[] segments = string.getSegments();
     int offset = string.getOffset();
     int length = string.getSizeInBytes();
-    for (int i = 0; i < segments.length; i++) {
-      MemorySegment segment = segments[i];
-      int size = segment.size();
-      if (offset >= size && i < segments.length - 1) {
-        offset -= size;
-        continue;
-      }
-      if (offset < 0 || offset > size || length < 0 || segment.isFreed()) {
-        break;
-      }
-
-      byte[] bytes = segment.getHeapMemory();
-      if (bytes != null && length <= size - offset) {
-        // Parquet must copy values it retains after the input row is reused.
-        return offset == 0 && length == bytes.length
-            ? Binary.fromReusedByteArray(bytes)
-            : Binary.fromReusedByteArray(bytes, offset, length);
-      }
-      if (i == 0) {
-        break;
-      }
-      // Flink's toBytes() would scan all the preceding segments again.
-      return copyString(segments, i, offset, length);
+    if (segments.length == 0 || offset < 0 || length < 0) {
+      return Binary.fromReusedByteArray(value.toBytes());
     }
-    return Binary.fromReusedByteArray(value.toBytes());
+
+    int index = 0;
+    int size = segments[index].size();
+    while (index < segments.length - 1 && offset >= size) {
+      offset -= size;
+      index++;
+      size = segments[index].size();
+    }
+
+    MemorySegment segment = segments[index];
+    if (offset > size || segment.isFreed()) {
+      return Binary.fromReusedByteArray(value.toBytes());
+    }
+
+    byte[] bytes = segment.getHeapMemory();
+    if (bytes != null && length <= size - offset) {
+      // Parquet must copy values it retains after the input row is reused.
+      return offset == 0 && length == bytes.length
+          ? Binary.fromReusedByteArray(bytes)
+          : Binary.fromReusedByteArray(bytes, offset, length);
+    }
+
+    // Flink's toBytes() would scan all the preceding segments again.
+    return index == 0 ? Binary.fromReusedByteArray(value.toBytes()) : copyString(segments, index, offset, length);
   }
 
   private static Binary copyString(MemorySegment[] segments, int index, int offset, int length) {
