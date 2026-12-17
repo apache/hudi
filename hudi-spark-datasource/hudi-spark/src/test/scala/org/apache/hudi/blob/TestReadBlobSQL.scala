@@ -22,14 +22,23 @@ package org.apache.hudi.blob
 import org.apache.hudi.blob.BlobTestHelpers._
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.exception.HoodieIOException
+import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration
 import org.apache.hudi.testutils.HoodieClientTestBase
 
+import org.apache.hadoop.conf.Configuration
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
+import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.hudi.blob.BatchedBlobReadExec
 import org.apache.spark.sql.types._
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
 
+import java.io.File
+import java.nio.file.Files
 import java.util.Collections
 
 /**
@@ -44,6 +53,22 @@ import java.util.Collections
  * </ul>
  */
 class TestReadBlobSQL extends HoodieClientTestBase {
+
+  @Test
+  def testExecNodeByColumnNameResolvesExactlyOneChildAttribute(): Unit = {
+    val blob = AttributeReference("file_info", BlobType())()
+    val id = AttributeReference("id", IntegerType)()
+    val child = OutputOnlyExec(Seq(id, blob))
+    val conf = new HadoopStorageConfiguration(new Configuration())
+    val byName = BatchedBlobReadExec(child, 4096, conf, 8, "file_info", Seq(id, blob))
+    assertEquals(blob.exprId, byName.blobAttr.exprId)
+    assertEquals(None, byName.tableBasePath)
+    assertEquals(blob.exprId, new BatchedBlobReadExec(child, 4096, conf, 8, "file_info", Seq(id, blob)).blobAttr.exprId)
+    assertThrows(classOf[IllegalArgumentException], () => BatchedBlobReadExec(child, 4096, conf, 8, "missing", Seq(id, blob)))
+    val duplicate = AttributeReference("file_info", BlobType())()
+    val ambiguous = OutputOnlyExec(Seq(blob, duplicate))
+    assertThrows(classOf[IllegalArgumentException], () => BatchedBlobReadExec(ambiguous, 4096, conf, 8, "file_info", Seq(blob)))
+  }
 
   @Test
   def testReadOutOfLineBlobOnHudiBackedTable(): Unit = {
@@ -105,7 +130,7 @@ class TestReadBlobSQL extends HoodieClientTestBase {
 
   /**
    * The same out-of-line read, but with the blob reference on an object-store scheme while the table
-   * stays local. read_blob() reaches BatchedBlobReader through BatchedBlobReadExec and processRDD,
+   * stays local. read_blob() reaches BatchedBlobReader through BatchedBlobReadExec and processRDDAtOrdinal,
    * which is a separate call site from the readBatched path covered in TestBatchedBlobReader, so
    * storage resolved from a default file:/// URI fails here with
    * IllegalArgumentException: Wrong FS: s3a://..., expected: file:///.
@@ -251,6 +276,50 @@ class TestReadBlobSQL extends HoodieClientTestBase {
     // Verify data content
     val data1 = rows(0).getAs[Array[Byte]]("data")
     assertBytesContent(data1)
+  }
+
+  @Test
+  def testReadBlobOnBothSidesOfAJoinWithSameNamedColumns(): Unit = {
+    val relative = ".hoodie/.blob/payload.bin"
+    val schema = StructType(Seq(
+      StructField("id", IntegerType, nullable = false),
+      StructField("file_info", BlobType().asInstanceOf[StructType], nullable = true, blobMetadata)))
+
+    def blobTable(name: String, payload: Array[Byte]): Unit = {
+      val tablePath = s"$tempDir/$name"
+      val blob = Row(HoodieSchema.Blob.OUT_OF_LINE, null, Row(relative, null, null, true))
+      sparkSession.createDataFrame(sparkSession.sparkContext.parallelize(Seq(Row(1, blob)), 1), schema)
+        .write.format("hudi")
+        .option("hoodie.table.name", name)
+        .option("hoodie.datasource.write.recordkey.field", "id")
+        .option("hoodie.datasource.write.operation", "bulk_insert")
+        .mode("overwrite")
+        .save(tablePath)
+      val stored = new File(tablePath, relative)
+      stored.getParentFile.mkdirs()
+      Files.write(stored.toPath, payload)
+      sparkSession.read.format("hudi").load(tablePath).createOrReplaceTempView(name)
+    }
+
+    blobTable("blob_left", Array[Byte](1, 2, 3))
+    blobTable("blob_right", Array[Byte](7, 8, 9, 10))
+
+    val row = sparkSession.sql("""
+      SELECT read_blob(l.file_info) AS left_data, read_blob(r.file_info) AS right_data
+      FROM blob_left l
+      JOIN blob_right r ON l.id = r.id
+    """).collect().head
+    assertArrayEquals(Array[Byte](1, 2, 3), row.getAs[Array[Byte]]("left_data"))
+    assertArrayEquals(Array[Byte](7, 8, 9, 10), row.getAs[Array[Byte]]("right_data"))
+
+    val aliased = sparkSession.sql("""
+      SELECT read_blob(right_blob) AS right_data, read_blob(left_blob) AS left_data
+      FROM (SELECT l.file_info AS left_blob, r.file_info AS right_blob
+            FROM blob_left l
+            JOIN blob_right r ON l.id = r.id)
+    """).collect().head
+    assertArrayEquals(Array[Byte](1, 2, 3), aliased.getAs[Array[Byte]]("left_data"))
+    assertArrayEquals(Array[Byte](7, 8, 9, 10), aliased.getAs[Array[Byte]]("right_data"))
   }
 
   /**
@@ -601,4 +670,8 @@ class TestReadBlobSQL extends HoodieClientTestBase {
       assertBytesContent(row.getAs[Array[Byte]]("data"), expectedOffset = idx * 100)
     }
   }
+}
+
+private case class OutputOnlyExec(output: Seq[Attribute]) extends LeafExecNode {
+  override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException("output only")
 }

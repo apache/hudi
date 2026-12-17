@@ -19,24 +19,30 @@
 package org.apache.hudi.io;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieOperation;
 import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.IOType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.MetadataValues;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
+import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileWriter;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieInsertException;
+import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 
@@ -66,6 +72,11 @@ public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, 
   // updateFileName consults it on the preserve-metadata path.
   private final MetaFieldsMode metaFieldsMode =
       hoodieTable.getMetaClient().getTableConfig().getMetaFieldsMode();
+  // The record context of the records written, which sets their format meta columns
+  private RecordContext<T> recordContext;
+  // The write schema with the format meta columns and their positions in it, set up for the first record written
+  private HoodieSchema writeSchemaWithFormatMetaColumns;
+  private int[] formatMetaColumnPositions;
 
   public BaseCreateHandle(HoodieWriteConfig config, String instantTime, HoodieTable<T, I, K, O> hoodieTable,
                           String partitionPath, String fileId, Option<HoodieSchema> overriddenSchema,
@@ -76,6 +87,40 @@ public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, 
     writeStatus.setPartitionPath(partitionPath);
     writeStatus.setStat(new HoodieWriteStat());
     this.path = makeNewPath(partitionPath);
+  }
+
+  /**
+   * A record a write inserts into a new file group as the new version of a record it replaces in another one gets the
+   * values on update of the format meta columns for the replaced record, so the handle stores the columns in the files
+   * it writes for a write that inserts such records, see {@link #mayWriteReplacingRecords()}, unless its records
+   * already have them.
+   */
+  @Override
+  protected List<FormatMetaColumn> getFormatMetaColumns() {
+    if (preserveMetadata || hoodieTable.isMetadataTable() || !mayWriteReplacingRecords()) {
+      return Collections.emptyList();
+    }
+    List<FormatMetaColumn> columns = hoodieTable.getMetaClient().getTableFormat().getFormatMetaColumns();
+    return columns.isEmpty() || writeSchema.getField(columns.get(0).field().name()).isPresent() ? Collections.emptyList() : columns;
+  }
+
+  /**
+   * Whether the write may insert the new version of a record that replaces a record of another file group: the
+   * update-as-delete-insert write mode inserts the new version of an updated record of a merge-on-read table into
+   * another file group, and a global index that updates partition paths inserts a record moved to another partition
+   * into a file group of that partition.
+   */
+  protected boolean mayWriteReplacingRecords() {
+    return (config.shouldWriteUpdatesAsDeletesAndInserts() && hoodieTable.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ)
+        || HoodieIndexUtils.movesRecordsAcrossPartitions(config, hoodieTable);
+  }
+
+  /**
+   * Sets the record context of the records the handle writes. Without it, the handle uses the record context of the
+   * write config, which an engine context on an executor may not provide.
+   */
+  public void setRecordContext(RecordContext<T> recordContext) {
+    this.recordContext = recordContext;
   }
 
   /**
@@ -168,13 +213,45 @@ public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, 
       }
       fileWriter.write(record.getRecordKey(), populatedRecord, writeSchemaWithMetaFields, config.getProps());
     } else {
+      HoodieSchema recordSchema = schema;
+      if (!formatMetaColumns.isEmpty()) {
+        record = appendFormatMetaColumnValues(record, schema);
+        recordSchema = writeSchemaWithFormatMetaColumns;
+      }
       // rewrite the record to include metadata fields in schema, and the values will be set later.
-      record = record.prependMetaFields(schema, writeSchemaWithMetaFields, new MetadataValues(), config.getProps());
+      record = record.prependMetaFields(recordSchema, writeSchemaWithMetaFields, new MetadataValues(), config.getProps());
       if (isSecondaryIndexStatsStreamingWritesEnabled) {
         SecondaryIndexStreamingTracker.trackSecondaryIndexStats(record, writeStatus, writeSchemaWithMetaFields, secondaryIndexDefns, config);
       }
       fileWriter.writeWithMetadata(record.getKey(), record, writeSchemaWithMetaFields, config.getProps());
     }
+  }
+
+  /**
+   * Appends the format meta columns to the record: their values on update for the record it replaces in another file
+   * group, if any, see {@link HoodieRecord#getReplacedFormatMetaColumnValues}, and their values on write otherwise.
+   */
+  private HoodieRecord<T> appendFormatMetaColumnValues(HoodieRecord<T> record, HoodieSchema schema) {
+    if (writeSchemaWithFormatMetaColumns == null) {
+      writeSchemaWithFormatMetaColumns = HoodieSchemaUtils.appendFormatMetaColumns(writeSchema, formatMetaColumns);
+      if (recordContext == null) {
+        recordContext = (RecordContext<T>) hoodieTable.getRecordContextForWrite();
+      }
+      formatMetaColumnPositions = formatMetaColumns.stream()
+          .mapToInt(column -> writeSchemaWithFormatMetaColumns.getField(column.field().name()).get().pos()).toArray();
+    }
+    Object[] replacedValues = record.getReplacedFormatMetaColumnValues();
+    HoodieRecord<T> newRecord = record.rewriteRecordWithNewSchema(schema, config.getProps(), writeSchemaWithFormatMetaColumns);
+    T data = newRecord.getData();
+    for (int i = 0; i < formatMetaColumns.size(); i++) {
+      FormatMetaColumn column = formatMetaColumns.get(i);
+      Object value = replacedValues == null ? column.valueOnWrite(instantTime) : column.valueOnUpdate(instantTime, replacedValues[i]);
+      if (value != null) {
+        ValidationUtils.checkState(recordContext.setValue(data, formatMetaColumnPositions[i], value) == data,
+            "The format meta columns of a record have to be updated in place");
+      }
+    }
+    return newRecord;
   }
 
   /**

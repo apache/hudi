@@ -101,8 +101,8 @@ public final class RocksDbDiskMap<T extends Serializable, R> extends DiskMap<T, 
   public R remove(Object key) {
     R value = get(key);
     if (value != null) {
-      keySet.remove((T) key);
       getRocksDb().delete(ROCKSDB_COL_FAMILY, (T) key);
+      keySet.remove((T) key);
     }
     return value;
   }

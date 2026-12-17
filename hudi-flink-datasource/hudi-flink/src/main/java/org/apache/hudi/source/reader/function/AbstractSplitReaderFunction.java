@@ -18,16 +18,24 @@
 
 package org.apache.hudi.source.reader.function;
 
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.util.HoodieStorageUtils;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.source.ExpressionPredicates;
 import org.apache.hudi.source.reader.BatchRecords;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.util.FlinkWriteClients;
+import org.apache.hudi.util.StreamerUtil;
 
+import lombok.RequiredArgsConstructor;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
@@ -53,7 +61,7 @@ import java.util.function.BooleanSupplier;
  * row. {@link RowDataSerializer#copy(RowData)} preserves the record's {@code RowKind}, so no
  * re-apply is needed.
  */
-public abstract class AbstractSplitReaderFunction implements SplitReaderFunction<RowData> {
+public abstract class AbstractSplitReaderFunction implements SplitReaderFunction<RowData>, AutoCloseable {
 
   protected final Configuration conf;
   protected final InternalSchemaManager internalSchemaManager;
@@ -61,6 +69,7 @@ public abstract class AbstractSplitReaderFunction implements SplitReaderFunction
   protected final boolean emitDelete;
   private transient HoodieWriteConfig writeConfig;
   private transient org.apache.hadoop.conf.Configuration hadoopConf;
+  private transient HoodieStorage storage;
   private transient RowDataSerializer copySerializer;
 
   // Per-split cursor state (split-fetcher thread only).
@@ -147,7 +156,11 @@ public abstract class AbstractSplitReaderFunction implements SplitReaderFunction
 
   @Override
   public void close() throws Exception {
-    closeCurrentSplit();
+    try (HoodieStorage ignored = storage) {
+      closeCurrentSplit();
+    } finally {
+      storage = null;
+    }
   }
 
   private RowDataSerializer getCopySerializer() {
@@ -169,5 +182,30 @@ public abstract class AbstractSplitReaderFunction implements SplitReaderFunction
       hadoopConf = HadoopConfigurations.getHadoopConf(conf);
     }
     return hadoopConf;
+  }
+
+  protected HoodieStorage getStorage() {
+    if (storage == null) {
+      storage = HoodieStorageUtils.getStorage(conf.get(FlinkOptions.PATH), HadoopFSUtils.getStorageConf(getHadoopConf()));
+    }
+    return storage;
+  }
+
+  /** Use the state supplied when the reader accepted this split, including for lazily opened CDC files. */
+  protected SplitReadContext readContextForSplit(HoodieSourceSplit split) {
+    TableState tableStateSnapshot = split.getReaderTableState();
+    if (tableStateSnapshot != null) {
+      InternalSchemaManager schemaManager = internalSchemaManager.getQuerySchema().isEmptySchema()
+          ? internalSchemaManager : internalSchemaManager.copy(tableStateSnapshot);
+      return new SplitReadContext(Lazy.eagerly(tableStateSnapshot), schemaManager);
+    }
+    return new SplitReadContext(Lazy.lazily(() -> TableState.fromMetaClient(StreamerUtil.metaClientForReader(conf, getHadoopConf()))),
+        internalSchemaManager);
+  }
+
+  @RequiredArgsConstructor
+  protected static final class SplitReadContext {
+    final Lazy<TableState> tableState;
+    final InternalSchemaManager schemaManager;
   }
 }

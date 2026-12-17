@@ -30,11 +30,13 @@ import org.apache.hudi.common.table.log.KeySpec;
 import org.apache.hudi.common.table.log.block.HoodieDataBlock;
 import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
+import org.apache.hudi.common.table.read.BatchSupport;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.table.read.BufferedRecordMergerFactory;
 import org.apache.hudi.common.table.read.BufferedRecords;
 import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
@@ -42,10 +44,12 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieKeyException;
 
 import lombok.extern.slf4j.Slf4j;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -62,9 +66,23 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
 
   private static final String ROW_INDEX_COLUMN_NAME = "row_index";
   public static final String ROW_INDEX_TEMPORARY_COLUMN_NAME = "_tmp_metadata_" + ROW_INDEX_COLUMN_NAME;
+
+  /**
+   * Reader property: under commit-time ordering, take a delete block's positions from its header without reading
+   * its content. The deletes then carry no record key until a fallback to key-based merging reads the content, so
+   * it is ignored when the reader emits deletes, reports updates to a callback or returns the records of
+   * {@code HoodieFileGroupReader#getLogRecordsOnly}, which need those keys.
+   */
+  public static final String SKIP_DELETE_BLOCK_CONTENT = "hoodie.merge.record.positions.skip.delete.content";
   protected final String baseFileInstantTime;
+  private final boolean skipDeleteBlockContent;
+  // Delete blocks whose positions were taken from the header, read for their record keys on a fallback to key-based merging
+  private final List<HoodieDeleteBlock> skippedDeleteBlocks = new ArrayList<>();
   private long nextRecordPosition = 0L;
   private boolean needToDoHybridStrategy = false;
+  // Positions buffered by the log scan, built on the first base record. Most base records have no log record, so
+  // this saves each of them a boxed lookup into the record map.
+  private Roaring64NavigableMap bufferedPositions;
 
   public PositionBasedFileGroupRecordBuffer(HoodieReaderContext<T> readerContext,
                                             RecordMergeMode recordMergeMode,
@@ -75,6 +93,9 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
                                             UpdateProcessor<T> updateProcessor) {
     super(readerContext, recordMergeMode, partialUpdateModeOpt, props, orderingFieldNames, updateProcessor);
     this.baseFileInstantTime = baseFileInstantTime;
+    this.skipDeleteBlockContent = recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING
+        && props.getBoolean(SKIP_DELETE_BLOCK_CONTENT, false)
+        && !updateProcessor.readsDeleteKeys();
   }
 
   /**
@@ -169,8 +190,26 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
     }
   }
 
-  private void fallbackToKeyBasedBuffer() {
+  private void fallbackToKeyBasedBuffer() throws IOException {
     readerContext.setShouldMergeUseRecordPosition(false);
+    // Give the deletes taken from a header the record keys from the block content, newest block first, so they
+    // fall back like the deletes read from the content
+    for (int i = skippedDeleteBlocks.size() - 1; i >= 0; i--) {
+      HoodieDeleteBlock deleteBlock = skippedDeleteBlocks.get(i);
+      List<Long> recordPositions = deleteBlock.getRecordPositionList();
+      List<BufferedRecord<T>> deleteRecords = deleteBlock.getRecordsToDelete(readerContext);
+      if (deleteRecords.size() != recordPositions.size()) {
+        throw new HoodieException(String.format(
+            "Delete block yields %d records but its header has %d record positions.", deleteRecords.size(), recordPositions.size()));
+      }
+      for (int j = 0; j < recordPositions.size(); j++) {
+        BufferedRecord<T> entry = records.get(recordPositions.get(j));
+        if (entry != null && entry.isDelete() && entry.getRecordKey() == null) {
+          records.put(recordPositions.get(j), deleteRecords.get(j));
+        }
+      }
+    }
+    skippedDeleteBlocks.clear();
     //need to make a copy of the keys to avoid concurrent modification exception
     ArrayList<Serializable> positions = new ArrayList<>(records.keySet());
     for (Serializable position : positions) {
@@ -201,6 +240,17 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
       log.debug("Falling back to key based merging for delete block");
       fallbackToKeyBasedBuffer();
       super.processDeleteBlock(deleteBlock);
+      return;
+    }
+
+    if (skipDeleteBlockContent) {
+      // Under commit-time ordering a delete at a position supersedes everything before it, so the positions in the
+      // header are all the merge needs. The deletes carry no record key until a later fallback to key-based merging
+      // reads the block content.
+      for (Long recordPosition : recordPositions) {
+        records.put(recordPosition, BufferedRecords.createDelete(null, OrderingValues.getDefault()));
+      }
+      skippedDeleteBlocks.add(deleteBlock);
       return;
     }
 
@@ -255,8 +305,23 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
 
     nextRecordPosition = readerContext.getRecordContext().extractRecordPosition(baseRecord, readerSchema,
         ROW_INDEX_TEMPORARY_COLUMN_NAME, nextRecordPosition);
-    BufferedRecord<T> logRecordInfo = records.remove(nextRecordPosition++);
+    long position = nextRecordPosition++;
+    BufferedRecord<T> logRecordInfo = getBufferedPositions().contains(position) ? records.remove(position) : null;
     return super.hasNextBaseRecord(baseRecord, logRecordInfo);
+  }
+
+  private Roaring64NavigableMap getBufferedPositions() {
+    if (bufferedPositions == null) {
+      Roaring64NavigableMap positions = new Roaring64NavigableMap();
+      for (Serializable key : records.keySet()) {
+        if (key instanceof Long) {
+          positions.addLong((Long) key);
+        }
+      }
+      positions.runOptimize();
+      bufferedPositions = positions;
+    }
+    return bufferedPositions;
   }
 
   private boolean doHasNextFallbackBaseRecord(T baseRecord) throws IOException {
@@ -264,12 +329,19 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
       //see if there is a delete block with record positions
       nextRecordPosition = readerContext.getRecordContext().extractRecordPosition(baseRecord, readerSchema,
           ROW_INDEX_TEMPORARY_COLUMN_NAME, nextRecordPosition);
-      BufferedRecord<T> logRecordInfo  = records.remove(nextRecordPosition++);
-      if (logRecordInfo != null) {
-        //we have a delete that was not to be able to be converted. Since it is the newest version, the record is deleted
-        //remove a key based record if it exists
-        records.remove(readerContext.getRecordContext().getRecordKey(baseRecord, readerSchema));
-        return false;
+      BufferedRecord<T> positionDelete = records.remove(nextRecordPosition++);
+      if (positionDelete != null) {
+        // Deletes stay keyed by position only if buffered before the fallback, so a record buffered under the key
+        // of this row since the fallback is newer
+        String recordKey = readerContext.getRecordContext().getRecordKey(baseRecord, readerSchema);
+        BufferedRecord<T> keyRecord = records.remove(recordKey);
+        if (keyRecord != null && keyRecord.isDelete()) {
+          putAppliedDelete(recordKey, copy(keyRecord));
+        }
+        BufferedRecord<T> logRecord = keyRecord == null
+            ? positionDelete
+            : bufferedRecordMerger.deltaMerge(keyRecord, positionDelete).orElse(positionDelete);
+        return hasNextBaseRecord(baseRecord, logRecord);
       }
     }
     return super.hasNextBaseRecord(baseRecord);
@@ -323,5 +395,30 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
     }
 
     return blockPositions;
+  }
+
+  @Override
+  public Option<BatchMatcher<T>> batchMatcher(BatchSupport<T, ?> batchSupport) {
+    if (!readerContext.getShouldMergeUseRecordPosition()) {
+      return super.batchMatcher(batchSupport);
+    }
+    if (enablePartialMerging || records.getDiskBasedMapNumEntries() > 0) {
+      return Option.empty();
+    }
+    long[] positions = new long[records.size()];
+    int count = 0;
+    for (Serializable key : records.keySet()) {
+      if (!(key instanceof Long)) {
+        return Option.empty();
+      }
+      positions[count++] = (Long) key;
+    }
+    Arrays.sort(positions, 0, count);
+    @SuppressWarnings("unchecked")
+    BufferedRecord<T>[] sorted = new BufferedRecord[count];
+    for (int i = 0; i < count; i++) {
+      sorted[i] = records.get(positions[i]);
+    }
+    return Option.of(new BatchMatcher.PositionBased<>(count == positions.length ? positions : Arrays.copyOf(positions, count), sorted));
   }
 }

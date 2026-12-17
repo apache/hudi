@@ -100,6 +100,7 @@ import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
@@ -130,7 +131,6 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.hudi.configuration.FlinkOptions.LOOKUP_ASYNC;
-import static org.apache.hudi.configuration.FlinkOptions.LOOKUP_ASYNC_THREAD_NUMBER;
 import static org.apache.hudi.configuration.FlinkOptions.LOOKUP_JOIN_CACHE_TTL;
 import static org.apache.hudi.configuration.HadoopConfigurations.getParquetConf;
 import static org.apache.hudi.util.ExpressionUtils.filterSimpleCallExpression;
@@ -147,6 +147,7 @@ public class HoodieTableSource extends FileIndexReader implements
     SupportsFilterPushDown,
     LookupTableSource,
     SupportsReadingMetadata,
+    HoodieVectorSearchSupport,
     Serializable {
   private static final long serialVersionUID = 1L;
   private static final long NO_LIMIT_CONSTANT = -1;
@@ -244,6 +245,13 @@ public class HoodieTableSource extends FileIndexReader implements
    * @return the configured DataStream
    */
   private DataStream<RowData> produceNewSourceDataStream(StreamExecutionEnvironment execEnv) {
+    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      String queryType = conf.get(FlinkOptions.QUERY_TYPE);
+      if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(queryType) && !FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(queryType)) {
+        throw new HoodieException(String.format("Invalid query type : '%s', options ['%s', '%s'] are supported now", queryType,
+            FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_INCREMENTAL));
+      }
+    }
     HoodieSource<RowData> hoodieSource = createHoodieSource();
     DataStreamSource<RowData> source = execEnv.fromSource(
         hoodieSource, WatermarkStrategy.noWatermarks(), "hudi_source");
@@ -293,11 +301,10 @@ public class HoodieTableSource extends FileIndexReader implements
    * @return the configured HoodieSource instance
    */
   private HoodieSource<RowData> createHoodieSource() {
-    ValidationUtils.checkState(metaClient != null, "MetaClient must be initialized before creating HoodieSource");
     ValidationUtils.checkState(hadoopConf != null, "Hadoop configuration must be initialized");
     ValidationUtils.checkState(conf != null, "Configuration must be initialized");
 
-    HoodieSchema tableSchema = !tableDataExists() ? inferSchemaFromDdl() : getTableSchema();
+    HoodieSchema tableSchema = tableDataExists() ? getTableSchema() : inferSchemaFromDdl();
     final DataType rowDataType = HoodieSchemaConverter.convertToDataType(tableSchema);
     final RowType rowType = (RowType) rowDataType.getLogicalType();
     final RowType requiredRowType = (RowType) getProducedDataType().notNull().getLogicalType();
@@ -334,23 +341,25 @@ public class HoodieTableSource extends FileIndexReader implements
    * @return the configured HoodieScanContext instance
    */
   private HoodieScanContext createHoodieScanContext(RowType rowType) {
+    boolean streaming = conf.get(FlinkOptions.READ_AS_STREAMING);
     return HoodieScanContext.builder()
         .conf(conf)
         .path(path)
         .cdcEnabled(conf.get(FlinkOptions.CDC_ENABLED))
+        .resolvesSchemaVersions(!internalSchemaManager.getQuerySchema().isEmptySchema())
         .rowType(rowType)
         .startInstant(conf.get(FlinkOptions.READ_START_COMMIT))
         .endInstant(conf.get(FlinkOptions.READ_END_COMMIT))
         .skipCompaction(conf.get(FlinkOptions.READ_STREAMING_SKIP_COMPACT))
         .skipClustering(conf.get(FlinkOptions.READ_STREAMING_SKIP_CLUSTERING))
         .skipInsertOverwrite(conf.get(FlinkOptions.READ_STREAMING_SKIP_INSERT_OVERWRITE))
-        .maxCompactionMemoryInBytes(conf.get(FlinkOptions.COMPACTION_MAX_MEMORY))
+        .maxCompactionMemoryInBytes(maxCompactionMemoryInBytes)
         .maxPendingSplits(conf.get(FlinkOptions.READ_SPLITS_LIMIT))
         .partitionPruner(partitionPruner)
         .columnStatsProbe(columnStatsProbe)
-        .partitionBucketIdFunc(PartitionBucketIdFunc.create(this.dataBucketFunc,
-            this.metaClient, conf.get(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS)))
-        .isStreaming(conf.get(FlinkOptions.READ_AS_STREAMING))
+        .partitionBucketIdFunc(streaming ? null : PartitionBucketIdFunc.create(
+            dataBucketFunc, metaClient, conf.get(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS)))
+        .isStreaming(streaming)
         .limit(limit)
         .build();
   }
@@ -428,7 +437,6 @@ public class HoodieTableSource extends FileIndexReader implements
   public LookupRuntimeProvider getLookupRuntimeProvider(LookupContext context) {
     Duration duration = conf.get(LOOKUP_JOIN_CACHE_TTL);
     boolean asyncEnabled = conf.get(LOOKUP_ASYNC);
-    int asyncThreadNumber = conf.get(LOOKUP_ASYNC_THREAD_NUMBER);
     return LookupRuntimeProviderFactory.create(
         new HoodieLookupFunction(
             new HoodieLookupTableReader(this::getBatchInputFormat, conf),
@@ -436,7 +444,30 @@ public class HoodieTableSource extends FileIndexReader implements
             getLookupKeys(context.getKeys()),
             duration,
             conf
-        ), asyncEnabled, asyncThreadNumber);
+        ), asyncEnabled);
+  }
+
+  @Override
+  public VectorSearchRuntimeProvider getSearchRuntimeProvider(VectorSearchContext context) {
+    if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table requires query.type=snapshot");
+    }
+    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table does not support read.streaming.enabled=true");
+    }
+    if (OptionsResolver.isMorTable(conf) && FlinkOptions.REALTIME_SKIP_MERGE.equals(conf.get(FlinkOptions.MERGE_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a MERGE_ON_READ table does not support "
+          + FlinkOptions.MERGE_TYPE.key() + "=" + FlinkOptions.REALTIME_SKIP_MERGE);
+    }
+
+    return createVectorSearchFunction(context.getSearchColumns()[0][0]).asRuntimeProvider();
+  }
+
+  HoodieVectorSearchFunction createVectorSearchFunction(int searchColumnIndex) {
+    // Resolve CoW file paths or MoR splits once so all subtasks and retries search the same snapshot.
+    InputFormat<RowData, ?> snapshot = getBatchInputFormat();
+    return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(() -> snapshot, conf),
+        (RowType) getProducedDataType().notNull().getLogicalType(), searchColumnIndex);
   }
 
   private DataType getProducedDataType() {
@@ -567,7 +598,7 @@ public class HoodieTableSource extends FileIndexReader implements
 
   private InputFormat<RowData, ?> getStreamInputFormat() {
     // if table does not exist or table data does not exist, use schema from the DDL
-    HoodieSchema tableSchema = (this.metaClient == null || !tableDataExists()) ? inferSchemaFromDdl() : getTableSchema();
+    HoodieSchema tableSchema = tableDataExists() ? getTableSchema() : inferSchemaFromDdl();
     final DataType rowDataType = HoodieSchemaConverter.convertToDataType(tableSchema);
     final RowType rowType = (RowType) rowDataType.getLogicalType();
     final RowType requiredRowType = (RowType) getProducedDataType().notNull().getLogicalType();
@@ -595,6 +626,9 @@ public class HoodieTableSource extends FileIndexReader implements
    * Returns whether the hoodie table data exists .
    */
   private boolean tableDataExists() {
+    if (metaClient == null) {
+      return false;
+    }
     HoodieActiveTimeline activeTimeline = metaClient.getActiveTimeline();
     Option<Pair<HoodieInstant, HoodieCommitMetadata>> instantAndCommitMetadata = activeTimeline.getLastCommitMetadataWithValidData();
     return instantAndCommitMetadata.isPresent();

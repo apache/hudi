@@ -19,6 +19,9 @@
 
 package org.apache.hudi.metadata.model;
 
+import org.apache.hudi.common.model.BaseFile;
+import org.apache.hudi.common.util.Option;
+
 import lombok.Getter;
 import lombok.experimental.Accessors;
 
@@ -35,14 +38,21 @@ public class FileInfoAndPartition implements Serializable {
   private final String partitionPath;
   private final String filePath;
   private final long size;
+  // Bootstrap source file of a METADATA_ONLY bootstrap skeleton base file, which holds the data columns
+  private final Option<BaseFile> bootstrapBaseFile;
 
-  private FileInfoAndPartition(String partitionPath, String filePath, long size) {
+  private FileInfoAndPartition(String partitionPath, String filePath, long size, Option<BaseFile> bootstrapBaseFile) {
     this.partitionPath = partitionPath;
     this.filePath = filePath;
     this.size = size;
+    this.bootstrapBaseFile = bootstrapBaseFile;
   }
 
   public static FileInfoAndPartition of(String partition, String filePath, long size) {
-    return new FileInfoAndPartition(partition, filePath, size);
+    return new FileInfoAndPartition(partition, filePath, size, Option.empty());
+  }
+
+  public static FileInfoAndPartition of(String partition, String filePath, long size, Option<BaseFile> bootstrapBaseFile) {
+    return new FileInfoAndPartition(partition, filePath, size, bootstrapBaseFile);
   }
 }

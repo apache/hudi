@@ -52,6 +52,7 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class TestUpdateProcessor {
@@ -124,6 +125,17 @@ class TestUpdateProcessor {
     assertNull(result);
     verifyReadStats(readStats, 0, 0, 1);
     verify(updateCallback).onDelete(KEY, previous, merged.getHoodieOperation());
+  }
+
+  @Test
+  void testDeletedDuplicateIsCountedAndReportedToTheCallback() {
+    HoodieReadStats readStats = new HoodieReadStats();
+    BaseFileUpdateCallback<IndexedRecord> updateCallback = mock(BaseFileUpdateCallback.class);
+    UpdateProcessor<IndexedRecord> updateProcessor = new UpdateProcessor.CallbackProcessor<>(updateCallback, new UpdateProcessor.StandardUpdateProcessor<>(readStats, readerContext, false));
+    updateProcessor.processDeletedDuplicate();
+    verifyReadStats(readStats, 0, 0, 1);
+    verify(updateCallback).onDeletedDuplicate();
+    verifyNoMoreInteractions(updateCallback);
   }
 
   @Test

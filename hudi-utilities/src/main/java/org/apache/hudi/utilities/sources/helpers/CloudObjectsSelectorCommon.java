@@ -302,11 +302,36 @@ public class CloudObjectsSelectorCommon {
       filter.append(SPACE_DELIMTER).append(String.format("and %s not like '%%%s%%'", objectKey, ignoreRelativePathSubStr.get()));
     }
 
-    // Match files with a given extension, or use the fileFormat as the default.
-    getPropVal(props, CLOUD_DATAFILE_EXTENSION).or(() -> Option.of(fileFormat))
-        .map(val -> filter.append(SPACE_DELIMTER).append(String.format("and %s like '%%%s'", objectKey, val)));
+    // Fall back to the file format when the configured list has no usable extension.
+    List<String> extensions = usableExtensions(getPropVal(props, CLOUD_DATAFILE_EXTENSION).orElse(""));
+    filter.append(extensionClause(objectKey, extensions.isEmpty() ? fileFormatExtension(fileFormat) : extensions));
 
     return filter.toString();
+  }
+
+  static List<String> usableExtensions(String extensions) {
+    return Arrays.stream(extensions.split(","))
+        .map(String::trim)
+        .filter(extension -> !extension.isEmpty())
+        .collect(Collectors.toList());
+  }
+
+  /** The file format as one extension, never split on commas. */
+  static List<String> fileFormatExtension(String fileFormat) {
+    String extension = fileFormat.trim();
+    return extension.isEmpty() ? Collections.emptyList() : Collections.singletonList(extension);
+  }
+
+  static String extensionClause(String objectKey, List<String> extensions) {
+    List<String> predicates = extensions.stream()
+        .map(extension -> String.format("%s like '%%%s'", objectKey, extension))
+        .collect(Collectors.toList());
+    if (predicates.isEmpty()) {
+      return "";
+    }
+    return predicates.size() == 1
+        ? SPACE_DELIMTER + "and " + predicates.get(0)
+        : SPACE_DELIMTER + "and (" + String.join(" or ", predicates) + ")";
   }
 
   /**

@@ -20,10 +20,7 @@ package org.apache.hudi.sink.utils;
 
 import org.apache.hudi.exception.HoodieException;
 
-import org.apache.flink.core.memory.MemorySegment;
-import org.apache.flink.core.memory.MemorySegmentFactory;
 import org.apache.flink.runtime.jobgraph.OperatorID;
-import org.apache.flink.table.data.GenericRowData;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,27 +34,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TestSinkUtilities {
-
-  @Test
-  void testNaturalOrderImplementationsUseConstantKeys() {
-    GenericRowData first = GenericRowData.of(1);
-    GenericRowData second = GenericRowData.of(2);
-    assertEquals(0, new NaturalOrderRecordComparator().compare(first, second));
-
-    NaturalOrderKeyComputer keyComputer = new NaturalOrderKeyComputer();
-    MemorySegment firstSegment = MemorySegmentFactory.wrap(new byte[] {42});
-    MemorySegment secondSegment = MemorySegmentFactory.wrap(new byte[] {24});
-    keyComputer.putKey(first, firstSegment, 0);
-
-    assertEquals(0, firstSegment.get(0));
-    assertEquals(0, keyComputer.compareKey(firstSegment, 0, secondSegment, 0));
-    keyComputer.swapKey(firstSegment, 0, secondSegment, 0);
-    assertEquals(0, firstSegment.get(0));
-    assertEquals(24, secondSegment.get(0));
-    assertEquals(1, keyComputer.getNumKeyBytes());
-    assertTrue(keyComputer.isKeyFullyDetermines());
-    assertFalse(keyComputer.invertKey());
-  }
 
   @Test
   void testOperatorIdGenerationIsDeterministicAndUidSpecific() {

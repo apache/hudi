@@ -59,6 +59,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -105,7 +106,8 @@ import static org.apache.hudi.metadata.HoodieTableMetadataUtil.getPartitionStats
  */
 public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadataPayload> {
 
-  // Note: Variable is unused, but caching is required.
+  // Unused as a variable. Interning the class schema when this class loads keeps the reference check in getInsertValue
+  // hitting for equal schemas interned later; getInsertValue does not depend on it.
   private static final HoodieSchema HOODIE_METADATA_SCHEMA = HoodieSchemaCache.intern(
       HoodieSchema.fromAvroSchema(HoodieMetadataRecord.getClassSchema()));
   // Held for the reference-equality fast path in getInsertValue: getClassSchema() returns the
@@ -203,6 +205,9 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
    */
   public static final Lazy<HoodieMetadataColumnStats.Builder> METADATA_COLUMN_STATS_BUILDER_STUB = Lazy.lazily(HoodieMetadataColumnStats::newBuilder);
   private static final HoodieMetadataFileInfo DELETE_FILE_METADATA = new HoodieMetadataFileInfo(0L, true);
+  private static final Map<Long, String> NOT_PARSABLE_INSTANTS_BY_MILLIS = TimelineUtils.NOT_PARSABLE_TIMESTAMPS.stream()
+      .collect(Collectors.toMap(Long::parseLong, instantTime -> instantTime));
+  private static final long MAX_NOT_PARSABLE_INSTANT_MILLIS = Collections.max(NOT_PARSABLE_INSTANTS_BY_MILLIS.keySet());
   protected String key = null;
   protected int type = 0;
   protected Map<String, HoodieMetadataFileInfo> filesystemMetadata = null;
@@ -425,9 +430,12 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
     }
 
     // TODO: feature(schema): Swap this over to HOODIE_METADATA_SCHEMA after HoodieRecordPayload implementations are using HoodieSchema
-    // Reference equality against the generated class's SCHEMA$ singleton held in HOODIE_METADATA_AVRO_SCHEMA.
-    if (schema == null || schema == HOODIE_METADATA_AVRO_SCHEMA) {
-      // If the schema is same or none is provided, we can return the record directly
+    // The reference check is the fast path. The metadata schema has no meta fields, so an equal copy of it
+    // (parsed from its string form, for example on an executor) also gets the generated record: the
+    // branch below expects a schema that starts with the meta fields.
+    if (schema == null || schema == HOODIE_METADATA_AVRO_SCHEMA
+        || schema.getField(HoodieRecord.RECORD_KEY_METADATA_FIELD) == null) {
+      // No schema, or one without meta fields: return the generated record directly
       HoodieMetadataRecord record = new HoodieMetadataRecord(key, type, filesystemMetadata, bloomFilterMetadata,
           columnStatMetadata, recordIndexMetadata, secondaryIndexMetadata);
       return Option.of(record);
@@ -590,7 +598,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
             .setColumnName(columnRangeMetadata.getColumnName())
             .setMinValue(columnRangeMetadata.getMinValueWrapped())
             .setMaxValue(columnRangeMetadata.getMaxValueWrapped())
-            .setNullCount(columnRangeMetadata.getNullCount())
+            .setNullCount(getNullCountToStore(columnRangeMetadata))
             .setValueCount(columnRangeMetadata.getValueCount())
             .setTotalSize(columnRangeMetadata.getTotalSize())
             .setTotalUncompressedSize(columnRangeMetadata.getTotalUncompressedSize())
@@ -600,6 +608,13 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
         recordType);
 
     return new HoodieAvroRecord<>(key, payload);
+  }
+
+  /**
+   * A null null count stores a range without statistics: readers take it as missing statistics.
+   */
+  private static Long getNullCountToStore(HoodieColumnRangeMetadata<Comparable> columnRangeMetadata) {
+    return columnRangeMetadata.hasStats() ? columnRangeMetadata.getNullCount() : null;
   }
 
   public static Stream<HoodieRecord> createPartitionStatsRecords(String partitionPath,
@@ -624,7 +639,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
               .setColumnName(columnRangeMetadata.getColumnName())
               .setMinValue(columnRangeMetadata.getMinValueWrapped())
               .setMaxValue(columnRangeMetadata.getMaxValueWrapped())
-              .setNullCount(columnRangeMetadata.getNullCount())
+              .setNullCount(getNullCountToStore(columnRangeMetadata))
               .setValueCount(columnRangeMetadata.getValueCount())
               .setTotalSize(columnRangeMetadata.getTotalSize())
               .setTotalUncompressedSize(columnRangeMetadata.getTotalUncompressedSize())
@@ -661,11 +676,31 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
    * {@link #createRecordIndexUpdate(String, String, String, long, int)} overload per record.
    */
   public static long parseRecordIndexInstantTime(String instantTime) {
+    if (TimelineUtils.NOT_PARSABLE_TIMESTAMPS.contains(instantTime)) {
+      // the bootstrap instants, the base instant time of bootstrapped file groups, are no dates: store their numeric
+      // value, like TimelineUtils#parseDateFromInstantTimeSafely does, which formatRecordIndexInstantTime decodes back
+      return Long.parseLong(instantTime);
+    }
     try {
       return TimelineUtils.parseDateFromInstantTime(instantTime).getTime();
     } catch (Exception e) {
       throw new HoodieMetadataException("Failed to create metadata payload for record index. Instant time parsing for " + instantTime + " failed ", e);
     }
+  }
+
+  /**
+   * Formats the epoch millis stored in a record index entry back to the instant time, the inverse of
+   * {@link #parseRecordIndexInstantTime(String)}.
+   */
+  public static String formatRecordIndexInstantTime(long instantTimeMillis) {
+    // no real instant is within milliseconds of the epoch, so the numeric values of the special instants are unambiguous
+    if (instantTimeMillis >= 0 && instantTimeMillis <= MAX_NOT_PARSABLE_INSTANT_MILLIS) {
+      String instantTime = NOT_PARSABLE_INSTANTS_BY_MILLIS.get(instantTimeMillis);
+      if (instantTime != null) {
+        return instantTime;
+      }
+    }
+    return TimelineUtils.formatDate(new Date(instantTimeMillis));
   }
 
   /**
@@ -707,7 +742,7 @@ public class HoodieMetadataPayload implements HoodieRecordPayload<HoodieMetadata
       } catch (Exception e) {
         // reconstruct the instant time only on this cold error path; the hot per-record path keeps the pre-parsed millis
         throw new HoodieMetadataException(String.format("Invalid UUID or index: fileID=%s, partition=%s, instantTime=%s",
-            fileId, partition, TimelineUtils.formatDate(new Date(instantTimeMillis))), e);
+            fileId, partition, formatRecordIndexInstantTime(instantTimeMillis)), e);
       }
 
       HoodieMetadataPayload payload = new HoodieMetadataPayload(recordKey,

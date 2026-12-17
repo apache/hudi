@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.hudi.analysis
 
-import org.apache.hudi.{HoodieBaseRelation, HoodieFileIndex}
 import org.apache.hudi.SparkAdapterSupport.sparkAdapter
 
 import org.apache.spark.sql.SparkSession
@@ -27,9 +26,8 @@ import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.FilterEstimation
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.apache.spark.sql.hudi.analysis.Spark33HoodiePruneFileSourcePartitions.{exprUtils, getPartitionFiltersAndDataFilters, rebuildPhysicalOperation, HoodieRelationMatcher}
-import org.apache.spark.sql.sources.BaseRelation
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.hudi.analysis.Spark33HoodiePruneFileSourcePartitions.{exprUtils, getPartitionFiltersAndDataFilters, rebuildPhysicalOperation}
 import org.apache.spark.sql.types.StructType
 
 /**
@@ -92,14 +90,6 @@ case class Spark33HoodiePruneFileSourcePartitions(spark: SparkSession) extends R
 private object Spark33HoodiePruneFileSourcePartitions extends PredicateHelper {
 
   private val exprUtils = sparkAdapter.getCatalystExpressionUtils
-
-  private object HoodieRelationMatcher {
-    def unapply(relation: BaseRelation): Option[HoodieFileIndex] = relation match {
-      case HadoopFsRelation(fileIndex: HoodieFileIndex, _, _, _, _, _) => Some(fileIndex)
-      case r: HoodieBaseRelation => Some(r.fileIndex)
-      case _ => None
-    }
-  }
 
   private def rebuildPhysicalOperation(projects: Seq[NamedExpression],
                                        filters: Seq[Expression],

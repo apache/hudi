@@ -154,15 +154,20 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       cache.clear();
       try {
         long count = 0;
+        boolean reuseRows = cache.supportsRowReuse();
         GenericRowData reuse = new GenericRowData(rowType.getFieldCount());
+        GenericRowData reusableKey = reuseRows ? new GenericRowData(lookupFieldGetters.length) : null;
         try (HoodieLookupTableReader reader = partitionReader) {
           reader.open();
           RowData row;
           while ((row = reader.read(reuse)) != null) {
             count++;
-            RowData rowData = serializer.copy(row);
-            RowData key = extractLookupKey(rowData);
-            cache.addRow(key, rowData);
+            if (reuseRows) {
+              cache.addRow(extractLookupKey(row, reusableKey), row);
+            } else {
+              RowData rowData = serializer.copy(row);
+              cache.addRow(extractLookupKey(rowData), rowData);
+            }
           }
         }
         cache.flush();
@@ -195,11 +200,14 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   }
 
   private RowData extractLookupKey(RowData row) {
-    GenericRowData key = new GenericRowData(lookupFieldGetters.length);
+    return extractLookupKey(row, new GenericRowData(lookupFieldGetters.length));
+  }
+
+  private RowData extractLookupKey(RowData row, GenericRowData reuse) {
     for (int i = 0; i < lookupFieldGetters.length; i++) {
-      key.setField(i, lookupFieldGetters[i].getFieldOrNull(row));
+      reuse.setField(i, lookupFieldGetters[i].getFieldOrNull(row));
     }
-    return key;
+    return reuse;
   }
 
   @Override

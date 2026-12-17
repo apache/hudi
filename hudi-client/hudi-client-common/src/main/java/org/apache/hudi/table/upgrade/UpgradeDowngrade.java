@@ -188,6 +188,11 @@ public class UpgradeDowngrade {
       return;
     }
 
+    // Refuse a downgrade the data table cannot take before anything, including the metadata table, is changed
+    if (!isUpgrade && fromVersion.greaterThanOrEquals(HoodieTableVersion.TEN) && toVersion.lesserThan(HoodieTableVersion.TEN)) {
+      TenToNineDowngradeHandler.checkDowngradable(config, context, metaClient);
+    }
+
     // Perform rollback and compaction only if a specific handler requires it, before upgrade/downgrade process
     performRollbackAndCompactionIfRequired(fromVersion, toVersion, isUpgrade);
 
@@ -201,6 +206,14 @@ public class UpgradeDowngrade {
               .setConf(metaClient.getStorageConf().newInstance()).setBasePath(metadataTablePath).build();
           HoodieWriteConfig mdtWriteConfig = HoodieMetadataWriteUtils.createMetadataWriteConfig(
               config, HoodieFailedWritesCleaningPolicy.EAGER, metaClient.getTableConfig().getTableVersion());
+          // The handlers of the data table delete partitions of the metadata table when downgrading and when upgrading to
+          // version 10. A compaction that is still pending would fail every later write, as its plan names the deleted
+          // files. An earlier, failed attempt can have changed the version of the metadata table already.
+          if (!isUpgrade || (fromVersion.lesserThan(HoodieTableVersion.TEN) && toVersion.greaterThanOrEquals(HoodieTableVersion.TEN))) {
+            UpgradeDowngradeUtils.resolvePendingCompactions(upgradeDowngradeHelper.getTable(mdtWriteConfig, context), context, mdtWriteConfig,
+                upgradeDowngradeHelper, getTableVersionForTableServices(mdtMetaClient.getTableConfig().getTableVersion()));
+            mdtMetaClient.reloadActiveTimeline();
+          }
           new UpgradeDowngrade(mdtMetaClient, mdtWriteConfig, context, upgradeDowngradeHelper)
               .run(toVersion, instantTime);
         }
@@ -400,21 +413,22 @@ public class UpgradeDowngrade {
     }
     if (requireRollbackAndCompaction) {
       log.info("Rolling back failed writes and compacting table before upgrade/downgrade");
-      // For version SEVEN to EIGHT upgrade, use SIX as tableVersion to avoid hitting issue with WRITE_TABLE_VERSION,
-      // as table version SEVEN is not considered as a valid value due to being a bridge release.
-      // otherwise use current table version
-      HoodieTableVersion tableVersion = fromVersion == HoodieTableVersion.SEVEN
-          ? HoodieTableVersion.SIX 
-          : metaClient.getTableConfig().getTableVersion();
-
       UpgradeDowngradeUtils.rollbackFailedWritesAndCompact(
           upgradeDowngradeHelper.getTable(config, context),
           context, 
           config, 
           upgradeDowngradeHelper, 
           HoodieTableType.MERGE_ON_READ.equals(metaClient.getTableType()),
-          tableVersion);
+          getTableVersionForTableServices(fromVersion));
     }
+  }
+
+  /**
+   * Returns the version to run table services with before the table changes from the given version: SIX for SEVEN, a
+   * bridge release that is not a valid value of WRITE_TABLE_VERSION, and otherwise the version itself.
+   */
+  private static HoodieTableVersion getTableVersionForTableServices(HoodieTableVersion fromVersion) {
+    return fromVersion == HoodieTableVersion.SEVEN ? HoodieTableVersion.SIX : fromVersion;
   }
 
   /**

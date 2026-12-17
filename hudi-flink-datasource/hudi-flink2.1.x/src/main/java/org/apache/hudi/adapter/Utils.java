@@ -48,6 +48,7 @@ import org.apache.flink.table.types.logical.LogicalType;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.apache.hudi.common.schema.internal.action.TableChange.ColumnPositionChange.ColumnPositionType.AFTER;
 import static org.apache.hudi.common.schema.internal.action.TableChange.ColumnPositionChange.ColumnPositionType.FIRST;
@@ -73,10 +74,10 @@ public class Utils {
       AbstractRowDataSerializer<RowData> inputSerializer,
       BinaryRowDataSerializer serializer,
       NormalizedKeyComputer normalizedKeyComputer,
-      RecordComparator comparator,
+      Supplier<RecordComparator> comparatorFactory,
       Configuration conf) {
     return new BinaryExternalSorter(owner, memoryManager, reservedMemorySize,
-        ioManager, inputSerializer, serializer, normalizedKeyComputer, comparator,
+        ioManager, inputSerializer, serializer, normalizedKeyComputer, comparatorFactory.get(),
         conf.get(ExecutionConfigOptions.TABLE_EXEC_SORT_MAX_NUM_FILE_HANDLES),
         conf.get(ExecutionConfigOptions.TABLE_EXEC_SPILL_COMPRESSION_ENABLED),
         (int) conf.get(

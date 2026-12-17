@@ -19,19 +19,23 @@
 package org.apache.hudi.functional
 
 import org.apache.hudi.DataSourceWriteOptions._
-import org.apache.hudi.common.config.{HoodieMetadataConfig, TypedProperties}
+import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieStorageConfig, TypedProperties}
 import org.apache.hudi.common.data.HoodieListData
-import org.apache.hudi.common.model.HoodieTableType
+import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieTableType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.timeline.HoodieInstant
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.recordsToStrings
 import org.apache.hudi.common.util.HoodieDataUtils
 import org.apache.hudi.common.util.Option
 import org.apache.hudi.config.{HoodieClusteringConfig, HoodieWriteConfig}
-import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieTableMetadataUtil, MetadataPartitionType}
+import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieRecordIndexEntrySizeEstimator, HoodieTableMetadataUtil, MetadataPartitionType}
+import org.apache.hudi.metadata.model.FileSliceAndPartition
+import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.testutils.HoodieSparkClientTestBase
 
 import org.apache.spark.sql._
+import org.apache.spark.sql.functions.{col, concat_ws, sha2, substring, when}
 import org.junit.jupiter.api._
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
@@ -216,5 +220,53 @@ class TestMetadataRecordIndex extends HoodieSparkClientTestBase {
       .join(prevDf, prevDf.columns, "leftanti")
     assertEquals(0, nonMatchingRecords.count())
     assertEquals(readDf.count(), prevDf.count())
+  }
+
+  /**
+   * The global record index takes its file group count from an entry size estimated from the base file footers, and
+   * that estimate covers, without far overshooting, the bytes its entries take in the HFiles.
+   */
+  @Test
+  def testGlobalRecordIndexFileGroupsFollowTheEstimatedEntrySize(): Unit = {
+    val rows = 200000L
+    val id = col("id")
+    val hash = sha2(id.cast("string"), 256)
+    val uuid = concat_ws("-", substring(hash, 1, 8), substring(hash, 9, 4), substring(hash, 13, 4), substring(hash, 17, 4),
+      substring(hash, 21, 12))
+    val df = spark.range(rows).select(uuid.as("_row_key"), when(id % 2 === 0, "p1").otherwise("p2").as("partition"), id.as("timestamp"))
+    df.write.format("hudi").options(commonOpts + (HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "false"))
+      .option(OPERATION.key, BULK_INSERT_OPERATION_OPT_VAL).mode(SaveMode.Overwrite).save(basePath)
+
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+    val fileSlices = storage.listFiles(new StoragePath(basePath)).asScala
+      .filter(f => f.getPath.getName.endsWith(".parquet") && !f.getPath.toString.contains("/.hoodie/"))
+      .map { f =>
+        val baseFile = new HoodieBaseFile(f)
+        val partition = FSUtils.getRelativePartitionPath(new StoragePath(basePath), f.getPath.getParent)
+        val fileSlice = new FileSlice(partition, baseFile.getCommitTime, baseFile.getFileId)
+        fileSlice.setBaseFile(baseFile)
+        FileSliceAndPartition.of(partition, fileSlice)
+      }
+    val entrySize = HoodieRecordIndexEntrySizeEstimator.estimateEntrySize(context, metaClient, fileSlices.asJava)
+
+    // 1MB file groups, so that the 200k entries spread over several; the HFile bloom filters are left out so that the
+    // HFile sizes are those of the entries
+    val maxFileGroupBytes = 1024 * 1024L
+    df.limit(10).write.format("hudi").options(commonOpts ++ Map(
+      HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_MIN_FILE_GROUP_COUNT_PROP.key -> "1",
+      HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_MAX_FILE_GROUP_COUNT_PROP.key -> "1000",
+      HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key -> maxFileGroupBytes.toString,
+      HoodieStorageConfig.HFILE_WITH_BLOOM_FILTER_ENABLED.key -> "false"))
+      .option(OPERATION.key, UPSERT_OPERATION_OPT_VAL).mode(SaveMode.Append).save(basePath)
+
+    val indexDir = new StoragePath(metaClient.getMetaPath, "metadata/" + MetadataPartitionType.RECORD_INDEX.getPartitionPath)
+    val hfiles = storage.listDirectEntries(indexDir).asScala.filter(f => FSUtils.isBaseFile(f.getPath))
+    val fileGroups = hfiles.map(f => FSUtils.getFileId(f.getPath.getName)).distinct.size
+    val growthFactor = HoodieMetadataConfig.RECORD_INDEX_GROWTH_FACTOR_PROP.defaultValue().toDouble
+    assertEquals(math.max(1L, (rows * growthFactor).toLong / (maxFileGroupBytes / entrySize)).toInt, fileGroups)
+    // the index is initialized in one commit, so each file group has one base file holding its share of the entries
+    val actualEntrySize = hfiles.map(_.getLength).sum.toDouble / rows
+    assertTrue(entrySize >= actualEntrySize && entrySize <= 1.5 * actualEntrySize,
+      s"estimated $entrySize bytes per entry against $actualEntrySize in the HFiles")
   }
 }

@@ -29,6 +29,8 @@ import org.apache.hudi.common.table.log.block.HoodieDeleteBlock
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
+import org.apache.spark.sql.catalyst.expressions.InSet
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 
 import scala.collection.JavaConverters._
@@ -37,6 +39,19 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
 
   override protected def beforeAll(): Unit = {
     initQueryIndexConf()
+  }
+
+  /**
+   * Runs `check` with data skipping off, as the caller's session conf has it, then again with data
+   * skipping on in the session conf and the table properties.
+   */
+  private def checkWithAndWithoutDataSkipping(tableName: String)(check: => Unit): Unit = {
+    check
+    withSQLConf("hoodie.enable.data.skipping" -> "true") {
+      spark.sql(s"alter table $tableName set tblproperties ('hoodie.enable.data.skipping' = 'true')")
+      spark.catalog.refreshTable(tableName)
+      check
+    }
   }
 
   test("Test the data skipping query involves conditions " +
@@ -361,6 +376,56 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Data skipping keeps files for terms that are not order-preserving in the column") {
+    // With partition stats on, PartitionStatsIndexSupport.filterNonSqlExpressions drops the date_add,
+    // date_sub and shiftright(a, a) filters before translation (it matches DateAdd, DateSub and the cast
+    // of the shift amount to int), so only the two | filters and datediff exercise partition stats
+    Seq(false, true).foreach { partitionStats =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          "hoodie.metadata.index.partition.stats.enable" -> partitionStats.toString,
+          "hoodie.metadata.index.column.stats.column.list" -> "a,d",
+          "hoodie.enable.data.skipping" -> "false",
+          "hoodie.fileIndex.dataSkippingFailureMode" -> "strict"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (id int, a bigint, d date, ts long, dt string) using hudi
+               | tblproperties (primaryKey = 'id', orderingFields = 'ts', type = 'cow')
+               | partitioned by (dt)
+               | location '${tmp.getCanonicalPath}'
+               |""".stripMargin)
+          // One file per partition, so that each file's min and max come from two rows
+          spark.sql(s"insert into $tableName values (1, 1, date'2024-01-31', 1, 'par1'), " +
+            "(2, 2, date'2024-02-01', 1, 'par1')")
+          spark.sql(s"insert into $tableName values (3, 64, date'2024-05-10', 1, 'par2'), " +
+            "(4, 65, date'2024-05-11', 1, 'par2')")
+          assert(spark.sql(s"select input_file_name() from $tableName").collect().map(_.getString(0)).toSet.size == 2)
+          // Each term maps the min of its file above the max: 1 | 2 = 3 > 2 | 2 = 2, a bigint shifts by
+          // the low 6 bits of the amount (64 >> 64 = 64 > 65 >> 65 = 32), and dayofmonth drops from 31 to
+          // 1 at the end of January
+          val queries = Seq(
+            "(a | 2) = 3" -> 1,
+            "(2 | a) = 3" -> 1,
+            "shiftright(a, a) = 64" -> 3,
+            "date_add(d, dayofmonth(d)) = date'2024-03-02'" -> 1,
+            "date_sub(d, -dayofmonth(d)) = date'2024-03-02'" -> 1,
+            "datediff(d, trunc(d, 'MM')) = 30" -> 1)
+          checkWithAndWithoutDataSkipping(tableName) {
+            queries.foreach { case (filter, id) =>
+              withClue(s"$filter: ") {
+                checkAnswer(s"select id from $tableName where $filter")(Seq(id))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("Partition statistics survive MOR delete-only inline log appends") {
     withTempDir { tmp =>
       val tableName = generateTableName
@@ -583,6 +648,92 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
               Seq(22, "c2", 220.0)
             )
           }
+        }
+      }
+    }
+  }
+
+  test("Test data skipping keeps files whose every value starts with a LIKE prefix") {
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          "hoodie.metadata.index.partition.stats.enable" -> "true",
+          "hoodie.fileIndex.dataSkippingFailureMode" -> "strict",
+          "hoodie.enable.data.skipping" -> "false"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  s string,
+               |  ts long,
+               |  dt string
+               |) using hudi
+               | tblproperties (primaryKey = 'id', orderingFields = 'ts', type = '$tableType')
+               | partitioned by (dt)
+               | location '${tmp.getCanonicalPath}'
+               |""".stripMargin)
+          // Every value of partition p1 starts with 'abc', so its file's and its partition's min sorts after 'abc'
+          spark.sql(s"insert into $tableName values (1, 'abc1', 1, 'p1'), (2, 'abc9', 1, 'p1')")
+          spark.sql(s"insert into $tableName values (3, 'xyz', 1, 'p2')")
+          // The update writes a new base file (COW) or a log file (MOR) holding only 'abc5'
+          spark.sql(s"update $tableName set s = 'abc5', ts = 2 where id = 3")
+
+          checkWithAndWithoutDataSkipping(tableName) {
+            checkAnswer(s"select id, s from $tableName where s like 'abc%' order by id")(
+              Seq(1, "abc1"),
+              Seq(2, "abc9"),
+              Seq(3, "abc5")
+            )
+            checkAnswer(s"select id from $tableName where s like 'abd%'")()
+          }
+        }
+      }
+    }
+  }
+
+  test("Test data skipping on an IN list of more than 10 DATE and TIMESTAMP values") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      withSQLConf(
+        "hoodie.metadata.enable" -> "true",
+        "hoodie.metadata.index.column.stats.enable" -> "true",
+        "hoodie.enable.data.skipping" -> "true",
+        "hoodie.fileIndex.dataSkippingFailureMode" -> "strict",
+        // keep every commit in its own base file so column stats have files to skip
+        "hoodie.parquet.small.file.limit" -> "0",
+        "spark.sql.adaptive.enabled" -> "false"
+      ) {
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  d date,
+             |  inst timestamp,
+             |  ts long
+             |) using hudi
+             | tblproperties (primaryKey = 'id', orderingFields = 'ts')
+             | location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, date'2023-09-01', timestamp'2023-09-01 12:00:00', 1)")
+        spark.sql(s"insert into $tableName values (2, date'2023-09-19', timestamp'2023-09-19 12:00:00', 1)")
+        spark.sql(s"insert into $tableName values (3, date'2023-09-30', timestamp'2023-09-30 12:00:00', 1)")
+
+        // More than spark.sql.optimizer.inSetConversionThreshold (10) values: Spark turns the IN into an InSet,
+        // whose values are internal ones (a DATE is an INT of days, a TIMESTAMP a LONG of micros)
+        val days = 15 to 25
+        val dates = days.map(day => s"date'2023-09-$day'").mkString(", ")
+        val instants = days.map(day => s"timestamp'2023-09-$day 12:00:00'").mkString(", ")
+        Seq(s"d in ($dates)", s"inst in ($instants)").foreach { predicate =>
+          val df = spark.sql(s"select id from $tableName where $predicate")
+          assert(df.queryExecution.optimizedPlan.find(_.expressions.exists(_.find(_.isInstanceOf[InSet]).isDefined)).isDefined,
+            s"$predicate should be an InSet")
+          assertResult(Seq(2), predicate)(df.collect().map(_.getInt(0)).toSeq)
+          val scannedFiles = df.queryExecution.executedPlan.collect { case scan: FileSourceScanExec => scan.metrics("numFiles").value }.sum
+          assertResult(1, predicate)(scannedFiles)
         }
       }
     }

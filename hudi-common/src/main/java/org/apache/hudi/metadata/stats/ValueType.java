@@ -432,7 +432,9 @@ public enum ValueType {
     int precision = decimalMetadata.getPrecision();
     int scale = decimalMetadata.getScale();
     if (val instanceof BigDecimal) {
-      return (BigDecimal) val;
+      // Only the unscaled value is stored, so it has to be of the column's scale, which can have grown since
+      BigDecimal decimal = (BigDecimal) val;
+      return decimal.scale() < scale ? decimal.setScale(scale) : decimal;
     } else if (val instanceof GenericData.Fixed) {
       return convertBytesToBigDecimal(((GenericData.Fixed) val).bytes(), precision, scale);
     } else if (val instanceof ByteBuffer) {

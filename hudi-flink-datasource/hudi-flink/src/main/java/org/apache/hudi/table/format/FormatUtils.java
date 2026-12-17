@@ -25,10 +25,12 @@ import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.serialization.DefaultSerializer;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.lsm.HoodieLsmFileGroupReader;
 import org.apache.hudi.common.table.read.lsm.LsmReaderUtils;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
@@ -39,6 +41,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.source.ExpressionPredicates;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.util.FlinkClientUtil;
 import org.apache.hudi.util.HoodieSchemaConverter;
@@ -147,25 +150,36 @@ public class FormatUtils {
       boolean emitDelete,
       List<ExpressionPredicates.Predicate> predicates,
       Option<InstantRange> instantRangeOption) {
-    if (!LsmReaderUtils.shouldUseLsmReader(metaClient.getTableConfig(), mergeType)) {
-      return createFileGroupReader(metaClient, writeConfig, internalSchemaManager, fileSlice,
-          tableSchema, requiredSchema, latestInstant, mergeType, emitDelete, predicates, instantRangeOption);
+    return createRecordReader(TableState.fromMetaClient(metaClient), readerStorage(metaClient), writeConfig,
+        internalSchemaManager, fileSlice, tableSchema, requiredSchema, latestInstant, mergeType, emitDelete, predicates, instantRangeOption);
+  }
+
+  /** Creates a file-group reader with the split's table state and the task's storage. */
+  public static HoodieRecordReader<RowData> createRecordReader(
+      TableState tableState,
+      HoodieStorage storage,
+      HoodieWriteConfig writeConfig,
+      InternalSchemaManager internalSchemaManager,
+      FileSlice fileSlice,
+      HoodieSchema tableSchema,
+      HoodieSchema requiredSchema,
+      String latestInstant,
+      String mergeType,
+      boolean emitDelete,
+      List<ExpressionPredicates.Predicate> predicates,
+      Option<InstantRange> instantRangeOption) {
+    FlinkRowDataReaderContext readerContext = new FlinkRowDataReaderContext(
+        storage.getConf(), () -> internalSchemaManager, predicates, tableState.getTableConfig(), instantRangeOption);
+    TypedProperties typedProps = readProperties(tableState.getTableConfig(), writeConfig, mergeType);
+    if (!LsmReaderUtils.shouldUseLsmReader(tableState.getTableConfig(), mergeType)) {
+      return createFileGroupReader(tableState, storage, readerContext, typedProps, internalSchemaManager, fileSlice,
+          tableSchema, requiredSchema, latestInstant, emitDelete);
     }
-
-    final FlinkRowDataReaderContext readerContext =
-        new FlinkRowDataReaderContext(
-            metaClient.getStorageConf(),
-            () -> internalSchemaManager,
-            predicates,
-            metaClient.getTableConfig(),
-            instantRangeOption);
-
-    final TypedProperties typedProps = FlinkClientUtil.getReadProps(metaClient.getTableConfig(), writeConfig);
-    typedProps.put(HoodieReaderConfig.MERGE_TYPE.key(), mergeType);
 
     return HoodieLsmFileGroupReader.<RowData>builder()
         .withReaderContext(readerContext)
-        .withHoodieTableMetaClient(metaClient)
+        .withTableState(tableState)
+        .withStorage(storage)
         .withLatestCommitTime(latestInstant)
         .withBaseFileOption(fileSlice.getBaseFile())
         .withLogFiles(fileSlice.getLogFiles())
@@ -179,22 +193,12 @@ public class FormatUtils {
   }
 
   /**
-   * Create a {@link HoodieFileGroupReader}.
+   * Creates the general file-group reader, including for LSM tables.
    *
-   * @param metaClient            Hoodie metadata client
-   * @param writeConfig           Hoodie write configuration
-   * @param internalSchemaManager Internal schema manager
-   * @param fileSlice             The file slice
-   * @param tableSchema           The schema of table
-   * @param requiredSchema        The required query schema
-   * @param latestInstant         The latest instant
-   * @param mergeType             The type of merging mode
-   * @param emitDelete            Flag to emit DELETE record
-   * @param predicates            The expression predicates
-   * @param instantRangeOption    The instant range used to filter files
-   *
-   * @return A {@link HoodieFileGroupReader}.
+   * @deprecated Use {@link #createRecordReader(HoodieTableMetaClient, HoodieWriteConfig, InternalSchemaManager,
+   *     FileSlice, HoodieSchema, HoodieSchema, String, String, boolean, List, Option)} for layout-aware reads.
    */
+  @Deprecated
   public static HoodieFileGroupReader<RowData> createFileGroupReader(
       HoodieTableMetaClient metaClient,
       HoodieWriteConfig writeConfig,
@@ -207,21 +211,53 @@ public class FormatUtils {
       boolean emitDelete,
       List<ExpressionPredicates.Predicate> predicates,
       Option<InstantRange> instantRangeOption) {
+    FlinkRowDataReaderContext readerContext = new FlinkRowDataReaderContext(
+        metaClient.getStorageConf(), () -> internalSchemaManager, predicates, metaClient.getTableConfig(), instantRangeOption);
+    return createFileGroupReader(TableState.fromMetaClient(metaClient), readerStorage(metaClient), readerContext,
+        readProperties(metaClient.getTableConfig(), writeConfig, mergeType), internalSchemaManager, fileSlice,
+        tableSchema, requiredSchema, latestInstant, emitDelete);
+  }
 
-    final FlinkRowDataReaderContext readerContext =
-        new FlinkRowDataReaderContext(
-            metaClient.getStorageConf(),
-            () -> internalSchemaManager,
-            predicates,
-            metaClient.getTableConfig(),
-            instantRangeOption);
+  private static TypedProperties readProperties(HoodieTableConfig tableConfig, HoodieWriteConfig writeConfig, String mergeType) {
+    TypedProperties props = FlinkClientUtil.getReadProps(tableConfig, writeConfig);
+    props.put(HoodieReaderConfig.MERGE_TYPE.key(), mergeType);
+    return props;
+  }
 
-    final TypedProperties typedProps = FlinkClientUtil.getReadProps(metaClient.getTableConfig(), writeConfig);
-    typedProps.put(HoodieReaderConfig.MERGE_TYPE.key(), mergeType);
+  private static HoodieStorage readerStorage(HoodieTableMetaClient metaClient) {
+    return metaClient.getStorage().newInstance(metaClient.getBasePath(), metaClient.getStorageConf());
+  }
 
+  /**
+   * Creates the general file-group reader for a file slice. This also serves skip-merge reads on LSM tables.
+   *
+   * @param tableState            table metadata used to read this slice
+   * @param storage               storage used to open the base and log files
+   * @param readerContext         Flink row reader context carrying the predicates and instant range
+   * @param typedProps            read properties including the merge type
+   * @param internalSchemaManager supplies the internal query schema for schema evolution
+   * @param fileSlice             partition, optional base file, and log files to read
+   * @param tableSchema           full table schema
+   * @param requiredSchema        schema projected by the query
+   * @param latestInstant         latest commit instant visible to this read
+   * @param emitDelete            whether to emit delete records
+   * @return a file-group reader that produces Flink {@link RowData}
+   */
+  private static HoodieFileGroupReader<RowData> createFileGroupReader(
+      TableState tableState,
+      HoodieStorage storage,
+      FlinkRowDataReaderContext readerContext,
+      TypedProperties typedProps,
+      InternalSchemaManager internalSchemaManager,
+      FileSlice fileSlice,
+      HoodieSchema tableSchema,
+      HoodieSchema requiredSchema,
+      String latestInstant,
+      boolean emitDelete) {
     return HoodieFileGroupReader.<RowData>builder()
         .withReaderContext(readerContext)
-        .withHoodieTableMetaClient(metaClient)
+        .withTableState(tableState)
+        .withStorage(storage)
         .withLatestCommitTime(latestInstant)
         .withBaseFileOption(fileSlice.getBaseFile())
         .withLogFiles(fileSlice.getLogFiles())

@@ -36,14 +36,22 @@ import io.trino.plugin.hive.avro.AvroHiveFileUtils;
 import io.trino.plugin.hive.util.HiveTypeTranslator;
 import io.trino.plugin.hudi.storage.HudiTrinoStorage;
 import io.trino.plugin.hudi.storage.TrinoStorageConfiguration;
+import io.trino.plugin.hudi.util.TrinoTypeMapper;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.UuidType;
 import io.trino.spi.type.VarcharType;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
@@ -84,6 +92,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -109,6 +118,9 @@ import static io.trino.plugin.hudi.HudiErrorCode.HUDI_FILESYSTEM_ERROR;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_META_CLIENT_ERROR;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_SCHEMA_ERROR;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_UNSUPPORTED_FILE_FORMAT;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampType.createTimestampType;
 import static java.lang.Math.toIntExact;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_DEPRECATED_WRITE_CONFIG_KEY;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY;
@@ -129,6 +141,8 @@ public final class HudiUtil
     private static final Logger log = Logger.get(HudiUtil.class);
     // Maps Avro schemas (incl. logical types) to Trino types for toColumnHandle. Stateless, so shared.
     private static final NativeLogicalTypesAvroTypeBlockHandler AVRO_TYPE_HANDLER = new NativeLogicalTypesAvroTypeBlockHandler();
+    // Only builds the map types toMetadataHiveType translates and throws away, so no shared instance is needed
+    private static final TypeOperators METADATA_TYPE_OPERATORS = new TypeOperators();
     private static final Cache<Schema, Map<String, Schema.Field>> SCHEMA_FIELD_CACHE =
             EvictableCacheBuilder.newBuilder()
                     .maximumWeight(10L * 1000L * 1024L) // 10MB
@@ -330,7 +344,7 @@ public final class HudiUtil
     }
 
     /**
-     * Retrieves a field from the given Avro schema by column name.
+     * Looks up a field in the given Avro schema by column name.
      * <p>
      * The lookup proceeds in two steps:
      * <ul>
@@ -340,30 +354,35 @@ public final class HudiUtil
      *
      * @param columnName Column name to search for.
      * @param schema Avro {@link Schema} in which to search.
-     * @return The matching {@link Schema.Field}, if found.
-     * @throws TrinoException if no field matches the given column name.
+     * @return The matching {@link Schema.Field}, or empty if the schema has no such field.
      */
-    public static Schema.Field getFieldFromSchema(String columnName, Schema schema)
+    public static Optional<Schema.Field> findFieldInSchema(String columnName, Schema schema)
     {
         Schema.Field field = schema.getField(columnName);
         if (field != null) {
-            return field;
+            return Optional.of(field);
         }
 
         try {
-            field = SCHEMA_FIELD_CACHE
-                    .get(schema, () -> buildFieldLookup(schema)).get(columnName.toLowerCase(Locale.ROOT));
-            if (field != null) {
-                return field;
-            }
+            return Optional.ofNullable(SCHEMA_FIELD_CACHE
+                    .get(schema, () -> buildFieldLookup(schema)).get(columnName.toLowerCase(Locale.ROOT)));
         }
         catch (ExecutionException e) {
             throw new TrinoException(HUDI_SCHEMA_ERROR,
                     "Failed to build field lookup for schema", e);
         }
+    }
 
-        throw new TrinoException(HUDI_SCHEMA_ERROR,
-                "Failed to get column " + columnName + " from table schema");
+    /**
+     * Same lookup as {@link #findFieldInSchema}, for callers that require the field to exist.
+     *
+     * @throws TrinoException if no field matches the given column name.
+     */
+    public static Schema.Field getFieldFromSchema(String columnName, Schema schema)
+    {
+        return findFieldInSchema(columnName, schema)
+                .orElseThrow(() -> new TrinoException(HUDI_SCHEMA_ERROR,
+                        "Failed to get column " + columnName + " from table schema"));
     }
 
     /**
@@ -384,7 +403,7 @@ public final class HudiUtil
     {
         Type trinoType;
         try {
-            trinoType = AVRO_TYPE_HANDLER.typeFor(field.schema().toAvroSchema());
+            trinoType = AVRO_TYPE_HANDLER.typeFor(withoutNullOnlyFields(field.schema().toAvroSchema()));
         }
         catch (AvroTypeException e) {
             throw new TrinoException(HUDI_SCHEMA_ERROR,
@@ -398,6 +417,69 @@ public final class HudiUtil
                 Optional.empty(),
                 HiveColumnHandle.ColumnType.REGULAR,
                 Optional.empty());
+    }
+
+    /**
+     * Builds a {@link HiveColumnHandle} for a table-schema field, typed with {@link TrinoTypeMapper}. Used for the
+     * fields of the archived timeline, which {@link io.trino.plugin.hudi.util.HoodieSchemaAvroSerializer} converts
+     * from these types. The merge path still types its handles with {@link #toColumnHandle}.
+     * <p>
+     * The handle's {@code hiveColumnIndex} is a placeholder: page sources built from these handles resolve
+     * parquet columns by name, so the ordinal is never used to locate data.
+     * <p>
+     * The Hive type is metadata only: the category matters for predicate pushdown
+     * ({@code ParquetPageSourceFactory.getParquetTupleDomain} skips non-primitive categories), the Trino type
+     * drives decoding. See {@link #toMetadataHiveType}.
+     */
+    public static HiveColumnHandle toSchemaTypedColumnHandle(HoodieSchemaField field, TrinoTypeMapper typeMapper)
+    {
+        Type trinoType = typeMapper.toTypeSystem(field.schema());
+        return new HiveColumnHandle(
+                field.name(),
+                0,
+                toMetadataHiveType(trinoType),
+                trinoType,
+                Optional.empty(),
+                HiveColumnHandle.ColumnType.REGULAR,
+                Optional.empty());
+    }
+
+    /**
+     * The Hive type a schema-typed handle carries when no metastore column supplies one. Trino types Hive cannot
+     * declare are replaced, at any depth, by a primitive Hive type of the same category: timestamp with time zone by
+     * timestamp, time(3) by int, time(6) by bigint, as a Hive sync declares them, and uuid by string, as a sync from
+     * the parquet schema declares the text Hudi stores (one from the Hudi schema declares binary since #14344).
+     * Metadata only: the category matters for predicate pushdown, the Trino type drives decoding.
+     */
+    @VisibleForTesting
+    static HiveType toMetadataHiveType(Type type)
+    {
+        return HiveTypeTranslator.toHiveType(toHiveDeclarableType(type));
+    }
+
+    private static Type toHiveDeclarableType(Type type)
+    {
+        if (type instanceof TimestampWithTimeZoneType timestampWithTimeZoneType) {
+            return createTimestampType(timestampWithTimeZoneType.getPrecision());
+        }
+        if (type instanceof TimeType timeType) {
+            return timeType.getPrecision() <= 3 ? INTEGER : BIGINT;
+        }
+        if (type instanceof UuidType) {
+            return VarcharType.VARCHAR;
+        }
+        if (type instanceof ArrayType arrayType) {
+            return new ArrayType(toHiveDeclarableType(arrayType.getElementType()));
+        }
+        if (type instanceof MapType mapType) {
+            return new MapType(toHiveDeclarableType(mapType.getKeyType()), toHiveDeclarableType(mapType.getValueType()), METADATA_TYPE_OPERATORS);
+        }
+        if (type instanceof RowType rowType) {
+            return RowType.from(rowType.getFields().stream()
+                    .map(field -> new RowType.Field(field.getName(), toHiveDeclarableType(field.getType())))
+                    .toList());
+        }
+        return type;
     }
 
     /**
@@ -479,7 +561,7 @@ public final class HudiUtil
      * Returns {@code projection} extended with a handle for every {@code dataSchema} field it does not
      * already carry (matched case-insensitively), typed from the field's Avro schema via
      * {@link #toColumnHandle}. Projection handles keep their order and instances; missing fields are
-     * appended in schema order.
+     * appended in schema order. Fields that can only hold null are left out ({@link #isNullOnly}).
      */
     public static List<HiveColumnHandle> appendMissingSchemaColumns(HoodieSchema dataSchema, List<HiveColumnHandle> projection)
     {
@@ -489,11 +571,90 @@ public final class HudiUtil
 
         List<HiveColumnHandle> columns = new ArrayList<>(projection);
         for (HoodieSchemaField field : dataSchema.getFields()) {
-            if (existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
+            if (!isNullOnly(field) && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
                 columns.add(toColumnHandle(field));
             }
         }
         return columns;
+    }
+
+    /**
+     * Whether a field can only hold null: {@code "null"}, or a union of nothing but {@code "null"}. Such a field has no
+     * Trino type and no column: the Parquet writer does not write it and Hive sync does not register it. The file-group
+     * reader fills it with null, its only value, so readers leave it out rather than ask for a type it does not have.
+     * {@link #toColumnHandle} leaves out such fields nested in a record.
+     */
+    public static boolean isNullOnly(HoodieSchemaField field)
+    {
+        return TrinoTypeMapper.isNullOnly(field.schema());
+    }
+
+    /**
+     * {@code schema} without the record fields that can only hold null, at any depth, for typing a column whose record
+     * schema nests one: Hive sync leaves such a field out of the struct, the Parquet writer does not write it, and Trino
+     * has no type for it. Returns {@code schema} itself when it nests none.
+     */
+    private static Schema withoutNullOnlyFields(Schema schema)
+    {
+        return withoutNullOnlyFields(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static Schema withoutNullOnlyFields(Schema schema, Set<Schema> recordsInProgress)
+    {
+        return switch (schema.getType()) {
+            case RECORD -> {
+                if (!recordsInProgress.add(schema)) {
+                    // A recursive record: left as is, Trino fails to type it either way
+                    yield schema;
+                }
+                boolean pruned = false;
+                List<Schema.Field> fields = new ArrayList<>();
+                for (Schema.Field field : schema.getFields()) {
+                    if (isNullOnly(field.schema())) {
+                        pruned = true;
+                        continue;
+                    }
+                    Schema fieldSchema = withoutNullOnlyFields(field.schema(), recordsInProgress);
+                    pruned |= fieldSchema != field.schema();
+                    // Only typed, so the field's default and doc are not carried
+                    fields.add(new Schema.Field(field.name(), fieldSchema));
+                }
+                recordsInProgress.remove(schema);
+                if (!pruned) {
+                    yield schema;
+                }
+                if (fields.isEmpty()) {
+                    throw new TrinoException(HUDI_SCHEMA_ERROR, "Trino has no row type without fields, and every field of record %s can only hold null"
+                            .formatted(schema.getFullName()));
+                }
+                yield Schema.createRecord(schema.getName(), schema.getDoc(), schema.getNamespace(), schema.isError(), fields);
+            }
+            case ARRAY -> {
+                Schema elementType = withoutNullOnlyFields(schema.getElementType(), recordsInProgress);
+                yield elementType == schema.getElementType() ? schema : Schema.createArray(elementType);
+            }
+            case MAP -> {
+                Schema valueType = withoutNullOnlyFields(schema.getValueType(), recordsInProgress);
+                yield valueType == schema.getValueType() ? schema : Schema.createMap(valueType);
+            }
+            case UNION -> {
+                List<Schema> types = schema.getTypes().stream()
+                        .map(type -> withoutNullOnlyFields(type, recordsInProgress))
+                        .toList();
+                boolean pruned = false;
+                for (int i = 0; i < types.size(); i++) {
+                    pruned |= types.get(i) != schema.getTypes().get(i);
+                }
+                yield pruned ? Schema.createUnion(types) : schema;
+            }
+            default -> schema;
+        };
+    }
+
+    private static boolean isNullOnly(Schema schema)
+    {
+        return schema.getType() == Schema.Type.NULL
+                || (schema.getType() == Schema.Type.UNION && schema.getTypes().stream().allMatch(type -> type.getType() == Schema.Type.NULL));
     }
 
     public static List<HiveColumnHandle> prependHudiMetaAndMergeRequiredColumns(HudiTableHandle tableHandle, List<HiveColumnHandle> dataColumns)
@@ -579,12 +740,14 @@ public final class HudiUtil
      * For a CUSTOM merge mode with a registered merger, it includes any data columns the merger reads at
      * merge time (e.g. an arbitrary decision column) so that those columns are read from the base file even
      * when the query does not project them -- without this the merger would see null for an un-projected
-     * column.
+     * column. The merger is asked against {@code lazyTableSchema}, the schema the table handle carries, so the
+     * schema is resolved once per handle.
      */
     public static List<HiveColumnHandle> getMergeRequiredColumnHandles(
             Table table,
             TypeManager typeManager,
             Lazy<HoodieTableMetaClient> lazyMetaClient,
+            Lazy<HoodieSchema> lazyTableSchema,
             List<String> recordMergerImpls,
             HiveTimestampPrecision timestampPrecision)
     {
@@ -610,14 +773,7 @@ public final class HudiUtil
                 TypedProperties props = new TypedProperties();
                 props.putAll(tableConfig.getProps());
                 props.setProperty(RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY, String.join(",", recordMergerImpls));
-                HoodieSchema tableSchema;
-                try {
-                    tableSchema = new TableSchemaResolver(metaClient).getTableSchema();
-                }
-                catch (Exception e) {
-                    throw new TrinoException(HUDI_SCHEMA_ERROR, "Failed to resolve table schema for merge column resolution", e);
-                }
-                String[] mandatoryFields = merger.get().getMandatoryFieldsForMerging(tableSchema, tableConfig, props);
+                String[] mandatoryFields = merger.get().getMandatoryFieldsForMerging(lazyTableSchema.get(), tableConfig, props);
                 if (mandatoryFields != null) {
                     Collections.addAll(requiredColumnNames, mandatoryFields);
                 }
@@ -711,7 +867,7 @@ public final class HudiUtil
         List<HiveColumnHandle> columns = new ArrayList<>(projection);
         for (String name : requiredNames) {
             HoodieSchemaField field = schemaFields.get(name.toLowerCase(Locale.ROOT));
-            if (field != null && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
+            if (field != null && !isNullOnly(field) && existingColumns.add(field.name().toLowerCase(Locale.ROOT))) {
                 columns.add(toColumnHandle(field));
             }
         }
