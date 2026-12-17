@@ -26,6 +26,10 @@ tags:
 
 <div style={{ '--ifm-code-font-size': '85%' }}>
 
+hudi-rs 0.7.0 reads and writes Hudi `VARIANT` columns without a JVM. You can keep each
+event intact, query individual fields, and use shredding to skip row groups that
+cannot match a filter.
+
 ## Why Variant?
 
 Application logs, API responses, product attributes and tool outputs from AI agents often contain
@@ -45,9 +49,8 @@ report the count differently.
 We want Alice's event to match. We also want to keep Bob's original `"n/a"` and his new `tags` field.
 A JSON string preserves both events, but each query has to parse text to find the count.
 
-A Hudi [`VARIANT`](/docs/sql_ddl#variant) column lets us keep the whole event and ask for just one field as an integer.
-With hudi-rs 0.7.0, we can write the table from Rust and read it from Rust, Python, DataFusion or
-DuckDB without a JVM. [Try the Variant examples with hudi-rs](#try-it-out).
+With a Hudi [`VARIANT`](/docs/sql_ddl#variant) column, we can ask for `clicks` as an integer
+and still retrieve Bob's original event. [Try the examples in Rust, DataFusion, Python and DuckDB](#try-it-out).
 
 ## How Variant Stores Data
 
@@ -90,8 +93,8 @@ tell us whether any event in a row group has more than two clicks.
 
 [Shredding](https://github.com/apache/parquet-format/blob/master/VariantShredding.md) moves
 selected fields into typed Parquet columns. Parquet can encode and compress them by type
-and record min/max statistics. A reader can use those bounds to skip row groups and read
-the typed values directly from the remaining row groups.
+and record min/max statistics. If every count in a row group is in the typed column
+and the maximum is two, our query can skip that group. A full scan still reads every group.
 
 Suppose we choose a string for `user` and an `INT64` for `clicks`. Alice's count goes into
 the integer column. Bob's `"n/a"` stays in `clicks.value`, the binary **residual** for that
@@ -152,12 +155,6 @@ When it asks for the full event, hudi-rs combines the typed fields with the resi
 </div>
 
 With table version 9, Rust callers can choose which fields to shred on each append or upsert.
-The table type determines where updates go and how a snapshot reads them.
-
-- **Copy-on-write (COW).** An upsert rewrites the affected base files. A snapshot reads
-  the latest base files, which may contain shredded or unshredded Variant columns.
-- **Merge-on-read (MOR).** An upsert can write Variant values into Parquet log blocks.
-  A snapshot must merge these updates with the base files before determining the final values.
 
 For Spark compatibility by version, see the [Variant engine support table](/docs/sql_ddl#engine-support-for-variant).
 
@@ -383,7 +380,7 @@ ORDER BY id;
 
 ## Making Variant Scans Fast
 
-**Optimization 1 — Reuse the typed array.** The filter above needs only the click count.
+**Optimization 1: Reuse the typed array.** The filter above needs only the click count.
 Imagine a batch with Alice's original three clicks and Carol's seven, both stored as integers.
 The streaming reader can reuse the array Parquet decoded without rebuilding either event.
 
@@ -391,19 +388,20 @@ The streaming reader can reuse the array Parquet decoded without rebuilding eith
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/5-scalar-projection.png" alt="Both readers load the whole payload column. A naive reader rebuilds each event and finds clicks again; hudi-rs reuses the typed clicks array, 3 and 7, without rebuilding any event." width="1000"/>
 </div>
 
-**Optimization 2 — Project before merging updates.** On a MOR table, the same update
+**Optimization 2: Project before merging updates.** On a MOR table, the same update
 could leave Alice's original count of three in the base file and her new count of four
 in a log. If the key and timestamp determine which row wins, hudi-rs can extract both
-counts first. The merger then carries only the counts
-and the fields it needs to choose the winner.
+counts first. The merger then carries only the counts and the fields it needs to choose
+the winner.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/6-mor-projection.png" alt="When a whole row wins, hudi-rs extracts clicks from Alice's base event and log update, and the merged count changes from 3 to 4. With IGNORE_DEFAULTS, the full events go into the merger and clicks is extracted afterwards." width="1000"/>
 </div>
 
-**Optimization 3 — Skip row groups.** Our filter selects events with more than two clicks.
-If every count is in the typed column and the maximum is two, hudi-rs can skip the entire
-row group. If Bob's typed slot is empty, the maximum tells us nothing about his residual value.
+**Optimization 3: Skip row groups.** Our filter selects events with more than two clicks.
+Row groups 1 and 2 both have a typed maximum of two. In the first, that covers every
+count, so hudi-rs skips the group. In the second, one value is missing from the
+statistics. Only by reading the residual can hudi-rs tell whether that value matches.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/7-row-group-pruning.png" alt="For clicks greater than 2, row group 1 has a complete typed max of 2 and is skipped. Row group 2 also has a typed max of 2, but one count sits in the residual, so it is read. A log update on merge-on-read also means filtering after the merge." width="1000"/>
@@ -440,8 +438,10 @@ matched about 5%. Both engines returned the same results in every run.
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.68 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
 </div>
 
-On these full scans, Spark took **1.4 to 1.9 times** as long as the native Rust reader and
-consumer. For shredded MOR, the median fell from 4,265.79 ms in Spark to 2,322.68 ms in Rust.
+On these full scans, Spark took **1.4 to 1.9 times** as long as hudi-rs. With or without
+shredding, hudi-rs took about **2.3 seconds** to scan each table. That suggests reading
+the objects from S3 dominated the scan. Shredding helped most when the filter let
+hudi-rs skip row groups.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 3,938.58 and 2,281.44, shredded 3,630.34 and 612.39. MOR unshredded 4,984.06 and 2,383.64, shredded 4,870.65 and 2,347.47." width="1000"/>
@@ -465,18 +465,19 @@ groups. Each MOR file group also had one unshredded log update setting `qty = 52
 Both queries computed `COUNT(qty)` and `SUM(qty)`. The selective query added
 `WHERE qty >= 500000`.
 
-**Execution.** Spark 4.1.4 with Hudi 1.2.1 used two local task slots and the default
+**Execution.** Both engines ran on the same two-vCPU EC2 instance (`m7i-flex.large`)
+in the same AWS Region as the S3 bucket (`us-east-2`). Spark 4.1.4 with Hudi 1.2.1
+used two local task slots (`local[2]`) and the default
 `spark.sql.variant.pushVariantIntoScan=true`. A PySpark DataFrame extracted
 `try_variant_get(v, '$.qty', 'bigint')`, applied the filter when requested and aggregated
 the results. The native Rust streaming reader handled projection and filtering, and the
 Rust consumer computed the aggregates. The runtime used two Tokio workers with up to
 two batch transforms in flight per stage on the blocking pool.
 
-**Timing.** Both engines ran on the same two-vCPU EC2 instance in the same AWS Region as
-the S3 bucket. We repeated Spark → hudi-rs → hudi-rs → Spark three times, starting a
-fresh JVM or Rust process for each run. After two warmup
-rounds across all workloads, each workload ran once to warm up and once for timing.
-The charts show the median of six timed runs per engine and workload.
+**Timing.** Each visit started a fresh JVM or Rust process and ran two warmup rounds
+across all eight workloads. For each workload, we then ran one warmup query immediately
+followed by one timed query. We repeated the visit order Spark → hudi-rs → hudi-rs → Spark
+three times. The charts show the median of six visits per engine and workload.
 
 At this scale Spark's query planning and scheduling can account for a substantial share
 of elapsed time. Performance on larger tables may differ.
