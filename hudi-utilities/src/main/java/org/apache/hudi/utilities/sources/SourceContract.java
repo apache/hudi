@@ -45,13 +45,17 @@ import java.util.Properties;
 public interface SourceContract {
 
   /**
-   * Returns the job's settings, rejecting conflicts without changing the caller's properties. A contract's result is accepted
-   * as input and returned with the same settings.
+   * Returns the job's properties as the source needs them, rejecting conflicts without changing the caller's properties. A
+   * contract's result is accepted as input and returned with the same settings. Options the streamer takes outside its
+   * properties (table type, payload class, merge mode, base file format) are read before the contract and are not prepared.
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
   TypedProperties prepareJob(TypedProperties props);
 
-  /** Opaque properties to persist when this source creates a new table. */
+  /**
+   * Properties to persist when this source creates a new table, under keys of its own: the table builder refuses a key of a
+   * defined table config.
+   */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
   default Properties tableProperties() {
     return new Properties();

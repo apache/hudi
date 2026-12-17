@@ -93,6 +93,7 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     EVENTS.clear();
     RecordingSource.PROPS.set(null);
     RecordingContract.REFUSE_JOB.set(false);
+    RecordingContract.REFUSE_TABLE.set(false);
     RecordingContract.CHECKED_TABLE.set(null);
     RecordingContract.CHECKED_CHAIN.set(null);
     RecordingContract.CHECKED_PROPS.set(null);
@@ -135,7 +136,8 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     HoodieStreamer.Config cfg = config(ContractSource.class);
     TypedProperties props = props();
     try (StreamSync ignored = streamSync(cfg, props)) {
-      assertEquals(Arrays.asList("prepareJob", "checkTable", "checkJob", "source"), EVENTS);
+      assertEquals(Arrays.asList("prepareJob", "checkTable", "checkJob", "source", "requiredTransformer"), EVENTS,
+          "the transformer is built from the contract's chain, after the source");
       assertEquals("true", RecordingSource.PROPS.get().getString(PREPARED_KEY), "the source reads the prepared properties");
       assertFalse(props.containsKey(PREPARED_KEY), "the caller's properties are not changed");
       assertEquals("contract_source", RecordingContract.CHECKED_TABLE.get().getTableName(), "checkTable sees the table's config");
@@ -153,7 +155,7 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     RecordingContract.REFUSE_JOB.set(true);
     IllegalArgumentException refused = assertThrows(IllegalArgumentException.class, () -> streamSync(cfg, props()));
     assertEquals("refused by the test contract", refused.getMessage());
-    assertEquals(Arrays.asList("prepareJob", "checkTable", "checkJob"), EVENTS, "the source is not built");
+    assertEquals(Arrays.asList("prepareJob", "checkTable", "checkJob"), EVENTS, "neither the source nor the transformer is built");
   }
 
   /**
@@ -166,7 +168,8 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     HoodieStreamer.StreamSyncService onNewTable = new HoodieStreamer.StreamSyncService(cfg, new HoodieSparkEngineContext(jsc), fs,
         jsc.hadoopConfiguration(), Option.of(props()));
     try {
-      assertEquals(Arrays.asList("prepareJob", "prepareJob", "checkTable", "checkJob", "source"), EVENTS);
+      assertEquals(Arrays.asList("prepareJob", "prepareJob", "checkTable", "checkJob", "source", "requiredTransformer"), EVENTS);
+      assertEquals("true", onNewTable.getProps().getString(PREPARED_KEY), "the service keeps the prepared properties");
       assertEquals("true", RecordingSource.PROPS.get().getString(PREPARED_KEY), "the source reads the prepared properties");
       assertEquals("from-contract", tableConfig(cfg).getString(TABLE_KEY));
     } finally {
@@ -177,10 +180,20 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     HoodieStreamer.StreamSyncService onExistingTable = new HoodieStreamer.StreamSyncService(cfg, new HoodieSparkEngineContext(jsc), fs,
         jsc.hadoopConfiguration(), Option.of(props()));
     try {
-      assertEquals(Arrays.asList("prepareJob", "checkTable", "prepareJob", "checkTable", "checkJob", "source"), EVENTS);
+      assertEquals(Arrays.asList("prepareJob", "checkTable", "prepareJob", "checkTable", "checkJob", "source", "requiredTransformer"),
+          EVENTS);
     } finally {
       onExistingTable.close();
     }
+
+    // a table that both the contract and the stock validation refuse: the contract's refusal is the one reported
+    RecordingContract.REFUSE_TABLE.set(true);
+    TypedProperties otherRecordKey = props();
+    otherRecordKey.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "other_id");
+    IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+        () -> new HoodieStreamer.StreamSyncService(cfg, new HoodieSparkEngineContext(jsc), fs, jsc.hadoopConfiguration(),
+            Option.of(otherRecordKey)));
+    assertEquals("table refused by the test contract", refused.getMessage());
   }
 
   @Test
@@ -200,6 +213,7 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
    */
   public static final class RecordingContract implements SourceContract {
     static final AtomicBoolean REFUSE_JOB = new AtomicBoolean();
+    static final AtomicBoolean REFUSE_TABLE = new AtomicBoolean();
     static final AtomicReference<HoodieTableConfig> CHECKED_TABLE = new AtomicReference<>();
     static final AtomicReference<List<String>> CHECKED_CHAIN = new AtomicReference<>();
     static final AtomicReference<TypedProperties> CHECKED_PROPS = new AtomicReference<>();
@@ -233,6 +247,9 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     public void checkTable(String basePath, HoodieTableConfig tableConfig) {
       EVENTS.add("checkTable");
       CHECKED_TABLE.set(tableConfig);
+      if (REFUSE_TABLE.get()) {
+        throw new IllegalArgumentException("table refused by the test contract");
+      }
     }
 
     @Override
@@ -255,8 +272,11 @@ class TestStreamSyncSourceContract extends UtilitiesTestBase {
     }
   }
 
-  /** A transformer the test contract requires. */
+  /** A transformer the test contract requires; it records that it was built. */
   public static class RequiredTransformer extends ConfiguredTransformer {
+    public RequiredTransformer() {
+      EVENTS.add("requiredTransformer");
+    }
   }
 
   /** A row source without a contract that records the properties it is built with. */
