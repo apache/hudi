@@ -326,7 +326,7 @@ class TestComplexKeyGenEncoding extends HoodieSparkClientTestBase with ScalaAsse
     val keyGenerator = new ComplexKeyGenerator(props)
     val orderingValue = java.lang.Long.valueOf(ts)
     val records = HoodieSparkUtils.createRdd(df, structName, namespace)
-      .map(record => new HoodieAvroRecord(keyGenerator.getKey(record), new OverwriteWithLatestAvroPayload(record, orderingValue))
+      .map(record => new HoodieAvroRecord[OverwriteWithLatestAvroPayload](keyGenerator.getKey(record), new OverwriteWithLatestAvroPayload(record, orderingValue))
         .asInstanceOf[HoodieRecord[OverwriteWithLatestAvroPayload]])
       .toJavaRDD()
     val client = DataSourceUtils.createHoodieClient(jsc, schema.toString, basePath, tblName, opts.asJava)
