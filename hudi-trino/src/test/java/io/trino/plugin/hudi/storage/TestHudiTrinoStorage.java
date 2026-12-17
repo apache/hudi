@@ -16,24 +16,31 @@ package io.trino.plugin.hudi.storage;
 import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.local.LocalFileSystem;
 import io.trino.filesystem.memory.MemoryFileSystem;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.HoodieStorageUtils;
+import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
+import org.apache.hudi.storage.inline.InLineFSUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.hudi.common.config.HoodieStorageConfig.HOODIE_STORAGE_CLASS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -219,6 +226,32 @@ class TestHudiTrinoStorage
                 Location.of(EXTENSION_POINT_PATH + "/.hoodie/hoodie.properties")).exists()).isTrue();
         assertThat(fileSystem.newInputFile(
                 Location.of(EXTENSION_POINT_PATH + "/.hoodie/timeline/001.commit.requested")).exists()).isTrue();
+    }
+
+    @Test
+    void testInlineOpenSeekableIsBoundedByTheInlineContent(@TempDir Path rootPath)
+            throws IOException
+    {
+        TrinoFileSystem fileSystem = new LocalFileSystem(rootPath);
+        fileSystem.newOutputFile(Location.of("local:///table/.f1_001.log.1_0-1-1"))
+                .createOrOverwrite("0123456789ABCDEFGHIJ".getBytes(UTF_8));
+        HoodieStorage inlineStorage = new HudiTrinoInlineStorage(
+                new HudiTrinoStorage(fileSystem, new TrinoStorageConfiguration()));
+        StoragePath inlinePath = InLineFSUtils.getInlineFilePath(
+                new StoragePath("local:///table/.f1_001.log.1_0-1-1"), "local", 5, 10);
+
+        try (SeekableDataInputStream stream = inlineStorage.openSeekable(inlinePath, 4096, false)) {
+            assertThat(stream.getPos()).isEqualTo(0);
+            assertThat(stream.read()).isEqualTo('5');
+            stream.seek(7);
+            byte[] tail = new byte[3];
+            stream.readFully(tail);
+            assertThat(new String(tail, UTF_8)).isEqualTo("CDE");
+            assertThat(stream.getPos()).isEqualTo(10);
+            // The outer file has more bytes here, but they belong to the next block
+            assertThatThrownBy(stream::readByte).isInstanceOf(EOFException.class);
+            assertThatThrownBy(() -> stream.seek(11)).isInstanceOf(IOException.class);
+        }
     }
 
     private static HudiTrinoStorage createStorageWithFiles()

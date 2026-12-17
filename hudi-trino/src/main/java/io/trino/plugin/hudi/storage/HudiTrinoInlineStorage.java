@@ -13,8 +13,8 @@
  */
 package io.trino.plugin.hudi.storage;
 
-import io.trino.filesystem.TrinoInputStream;
-import io.trino.plugin.hudi.io.InlineSeekableDataInputStream;
+import io.trino.plugin.hudi.io.InlineTrinoInputFile;
+import io.trino.plugin.hudi.io.TrinoSeekableDataInputStream;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.io.SeekableDataInputStream;
@@ -107,10 +107,11 @@ public class HudiTrinoInlineStorage
     public SeekableDataInputStream openSeekable(StoragePath path, int bufferSize, boolean wrapStream)
             throws IOException
     {
-        return new InlineSeekableDataInputStream(
-                (TrinoInputStream) storage.open(getFilePathFromInlinePath(path)),
+        InlineTrinoInputFile inlineFile = new InlineTrinoInputFile(
+                storage.newInputFile(getFilePathFromInlinePath(path)),
                 InLineFSUtils.startOffset(path),
                 InLineFSUtils.length(path));
+        return new TrinoSeekableDataInputStream(inlineFile.newStream());
     }
 
     @Override
