@@ -21,10 +21,11 @@ package org.apache.spark.sql.execution.datasources.parquet
 
 import org.apache.hudi.common.util.collection.ClosableIterator
 
+import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertSame, assertThrows, assertTrue}
-import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 
@@ -35,6 +36,13 @@ class TestFileGroupReaderIteratorClose {
 
   private val inputSchema = new StructType().add("value", IntegerType)
   private val invalidOutputSchema = new StructType().add("missing", IntegerType)
+
+  // A scan builds its projection inside a task
+  @BeforeEach
+  def setTaskContext(): Unit = TaskContext.setTaskContext(TaskContext.empty())
+
+  @AfterEach
+  def unsetTaskContext(): Unit = TaskContext.unset()
 
   private class RecordingIterator(closeFailure: Option[RuntimeException]) extends ClosableIterator[InternalRow] {
     var closed = false

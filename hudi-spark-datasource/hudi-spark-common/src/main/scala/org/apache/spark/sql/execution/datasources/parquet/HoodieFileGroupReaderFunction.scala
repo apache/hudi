@@ -301,7 +301,9 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
         .withLength(baseFileLength)
         .withShouldUseRecordPosition(state.shouldUseRecordPosition)
         .build()
-      val batches = reader.getClosableBatchIterator[ColumnarBatch]()
+      val batches = closeOnFailure(reader) {
+        reader.getClosableBatchIterator[ColumnarBatch]()
+      }
       new Iterator[ColumnarBatch] with Closeable {
         override def hasNext: Boolean = batches.hasNext
 

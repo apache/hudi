@@ -23,6 +23,9 @@ import org.apache.hudi.HoodieSparkUtils
 import org.apache.hudi.common.config.HoodieReaderConfig
 
 import org.apache.hadoop.fs.{FSDataInputStream, FSInputStream, LocalFileSystem, Path}
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.hudi.common.{ExclusiveSuite, HoodieSparkSqlTestBase}
 import org.junit.jupiter.api.Tag
 
@@ -34,18 +37,19 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
  * A merge-on-read snapshot read that fails while the file group reader loads its log files closes every base file
  * stream it opened rather than leaving one open with nothing to close it.
  *
- * The row-based read opens the base file before it loads the log files, so the failure finds the base file open. The
- * vectorized read loads the log files first and may open the base file on another thread meanwhile, closing it once
- * that open completes, so whether it is opened at all depends on timing and its close can follow the failed query.
+ * The row-based read opens the base file before it loads the log files, so the failure finds the base file open, whether
+ * the scan returns rows or returns the merged rows as batches. The vectorized read loads the log files first and, when
+ * it merges by position, opens the base file on another thread meanwhile, closing it once that open completes, so the
+ * open and its close can follow the failed query.
  *
  * Exclusive: it replaces the local file system of the shared Hadoop conf, which every concurrently running suite reads.
  */
 @Tag("functional")
-class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase with ExclusiveSuite {
+class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase with ExclusiveSuite with AdaptiveSparkPlanHelper {
   private val functional = new org.scalatest.Tag("functional")
 
   test("A failed log file read releases the opened base file", functional) {
-    withLogFileTable { tableName =>
+    withLogFileTable { (tableName, _) =>
       withSQLConf(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key -> "false") {
         // Control: a read that completes leaves no base file stream open, so the count observes every close.
         OpenTrackingLocalFileSystem.reset(failLogs = false)
@@ -54,8 +58,28 @@ class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase wit
         assert(OpenTrackingLocalFileSystem.openBaseFiles.get() == 0,
           s"base file streams left open after a completed read: ${OpenTrackingLocalFileSystem.openBaseFiles.get()}")
 
+        val read = spark.sql(s"select id, name from $tableName")
+        assert(!scanReturnsBatches(read), "the scan must return rows")
         OpenTrackingLocalFileSystem.reset(failLogs = true)
-        assertFailsOnInjectedLogFailure(tableName)
+        assertFailsOnInjectedLogFailure(read)
+        assert(OpenTrackingLocalFileSystem.baseFileOpens.get() > 0, "the read must open the base file before the log files")
+        assert(OpenTrackingLocalFileSystem.openBaseFiles.get() == 0,
+          s"base file streams left open after the failed read: ${OpenTrackingLocalFileSystem.openBaseFiles.get()}")
+      }
+    }
+  }
+
+  test("A failed log file read of a batch scan merged row by row releases the opened base file", functional) {
+    withLogFileTable { (_, basePath) =>
+      // The session leaves the vectorized merge on, so the scan returns batches. The read option turns the merge off,
+      // so the file group reader merges row by row and returns the rows as batches.
+      withSQLConf(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key -> "true") {
+        val read = spark.read.format("hudi").option(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key, "false")
+          .load(basePath).select("id", "name")
+        assert(scanReturnsBatches(read), "the scan must return batches")
+        OpenTrackingLocalFileSystem.reset(failLogs = true)
+        assertFailsOnInjectedLogFailure(read)
+        assert(OpenTrackingLocalFileSystem.earlyBaseOpens.get() == 0, "the read must merge row by row")
         assert(OpenTrackingLocalFileSystem.baseFileOpens.get() > 0, "the read must open the base file before the log files")
         assert(OpenTrackingLocalFileSystem.openBaseFiles.get() == 0,
           s"base file streams left open after the failed read: ${OpenTrackingLocalFileSystem.openBaseFiles.get()}")
@@ -66,12 +90,14 @@ class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase wit
   test("A failed log file read of a vectorized merge-on-read scan closes any base file it opened", functional) {
     // The base file is opened ahead of the log scan only when the log records are merged by position
     assume(HoodieSparkUtils.gteqSpark3_5, "position-based merging requires Spark 3.5+")
-    withLogFileTable { tableName =>
+    withLogFileTable { (tableName, _) =>
       withSQLConf(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key -> "true",
         HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key -> "true") {
+        val read = spark.sql(s"select id, name from $tableName")
+        assert(scanReturnsBatches(read), "the scan must return batches")
         // An open ahead of the log scan that is still running when the log file fails: it completes after the failure
         OpenTrackingLocalFileSystem.reset(failLogs = true, earlyOpenDelayMs = 2000)
-        assertFailsOnInjectedLogFailure(tableName)
+        assertFailsOnInjectedLogFailure(read)
         // A base file opened ahead of the log scan is closed once its open completes, which here follows the failure.
         // The open runs on a pool thread that may not have started when the query fails, so wait for it to happen.
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
@@ -90,8 +116,11 @@ class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase wit
     }
   }
 
-  /** Runs `f` on a merge-on-read table whose file slice has a log file, read through [[OpenTrackingLocalFileSystem]]. */
-  private def withLogFileTable(f: String => Unit): Unit = {
+  /**
+   * Runs `f` on the name and base path of a merge-on-read table whose file slice has a log file, read through
+   * [[OpenTrackingLocalFileSystem]].
+   */
+  private def withLogFileTable(f: (String, String) => Unit): Unit = {
     withTempDir { tmp =>
       val tableName = generateTableName
       spark.sql(
@@ -111,7 +140,7 @@ class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase wit
       hadoopConf.set("fs.file.impl", classOf[OpenTrackingLocalFileSystem].getName)
       hadoopConf.setBoolean("fs.file.impl.disable.cache", true)
       try {
-        f(tableName)
+        f(tableName, tmp.getCanonicalPath)
       } finally {
         OpenTrackingLocalFileSystem.reset(failLogs = false)
         if (previousImpl == null) hadoopConf.unset("fs.file.impl") else hadoopConf.set("fs.file.impl", previousImpl)
@@ -120,8 +149,12 @@ class TestFileGroupReaderReleaseOnOpenFailure extends HoodieSparkSqlTestBase wit
     }
   }
 
-  private def assertFailsOnInjectedLogFailure(tableName: String): Unit = {
-    val failure = intercept[Exception](spark.sql(s"select id, name from $tableName").collect())
+  private def scanReturnsBatches(read: DataFrame): Boolean =
+    collectFirst(read.queryExecution.executedPlan) { case scan: FileSourceScanExec => scan.supportsColumnar }
+      .getOrElse(fail(s"no file scan in the plan: ${read.queryExecution.executedPlan}"))
+
+  private def assertFailsOnInjectedLogFailure(read: DataFrame): Unit = {
+    val failure = intercept[Exception](read.collect())
     assert(Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
       .exists(cause => cause.getMessage != null && cause.getMessage.contains(OpenTrackingLocalFileSystem.InjectedMessage)),
       s"the read must fail on the injected log file failure: $failure")
