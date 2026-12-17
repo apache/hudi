@@ -38,11 +38,24 @@ public interface LookupCache extends Closeable {
    * Adds a single row to the cache under the given lookup key.
    * Multiple rows may be associated with the same key.
    *
+   * <p>Unless {@link #supportsRowReuse()} returns {@code true}, the cache may retain references
+   * to {@code key} and {@code row} after this method returns, so callers must pass detached
+   * instances.
+   *
    * @param key   the lookup key row (contains only the join key fields)
    * @param row   the full dimension table row
    * @throws IOException if the write fails
    */
   void addRow(RowData key, RowData row) throws IOException;
+
+  /**
+   * Whether {@link #addRow(RowData, RowData)} consumes {@code key} and {@code row} before
+   * returning without retaining references to either, allowing callers to reuse or mutate them
+   * across calls.
+   */
+  default boolean supportsRowReuse() {
+    return false;
+  }
 
   /**
    * Flushes buffered writes after loading the cache. Implementations must also make buffered

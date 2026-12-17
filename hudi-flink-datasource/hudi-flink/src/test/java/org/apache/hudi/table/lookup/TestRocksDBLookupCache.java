@@ -25,6 +25,7 @@ import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.IntType;
@@ -39,14 +40,17 @@ import org.mockito.MockedConstruction;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -203,6 +207,47 @@ class TestRocksDBLookupCache {
       assertEquals(2, rows.size());
       assertEquals(value, rows.get(0).getString(0).toString());
       assertEquals("tail", rows.get(1).getString(0).toString());
+    }
+  }
+
+  @Test
+  void testSupportsRowReuseWithMutatedKeysAndNestedFields() throws Exception {
+    RowType keyType = RowType.of(new IntType(), new VarCharType(VarCharType.MAX_LENGTH));
+    RowType rowType = RowType.of(
+        new IntType(), new VarCharType(VarCharType.MAX_LENGTH), RowType.of(new VarBinaryType(VarBinaryType.MAX_LENGTH)));
+    try (RocksDBLookupCache cache = new RocksDBLookupCache(
+        InternalSerializers.create(keyType), InternalSerializers.create(rowType), tempFile.getAbsolutePath())) {
+      assertTrue(cache.supportsRowReuse());
+      byte[] keyBuf = "alpha".getBytes(StandardCharsets.UTF_8);
+      byte[] nestedBuf = new byte[] {1, 1, 1, 1};
+      GenericRowData reusableKey = GenericRowData.of(1, BinaryStringData.fromBytes(keyBuf));
+      GenericRowData reusableNested = GenericRowData.of(nestedBuf);
+      GenericRowData reusableRow = GenericRowData.of(1, BinaryStringData.fromBytes(keyBuf), reusableNested);
+      cache.addRow(reusableKey, reusableRow);
+
+      Arrays.fill(keyBuf, (byte) 'X');
+      Arrays.fill(nestedBuf, (byte) 2);
+      reusableKey.setField(0, null);
+      reusableKey.setField(1, null);
+      reusableRow.setField(0, null);
+      reusableRow.setField(1, null);
+      cache.addRow(reusableKey, reusableRow);
+
+      Arrays.fill(nestedBuf, (byte) 9);
+      reusableKey.setField(0, -1);
+      reusableRow.setField(0, -1);
+
+      List<RowData> alphaRows = cache.getRows(GenericRowData.of(1, StringData.fromString("alpha")));
+      assertEquals(1, alphaRows.size());
+      assertEquals(1, alphaRows.get(0).getInt(0));
+      assertEquals("alpha", alphaRows.get(0).getString(1).toString());
+      assertArrayEquals(new byte[] {1, 1, 1, 1}, alphaRows.get(0).getRow(2, 1).getBinary(0));
+
+      List<RowData> nullRows = cache.getRows(GenericRowData.of(null, null));
+      assertEquals(1, nullRows.size());
+      assertTrue(nullRows.get(0).isNullAt(0));
+      assertTrue(nullRows.get(0).isNullAt(1));
+      assertArrayEquals(new byte[] {2, 2, 2, 2}, nullRows.get(0).getRow(2, 1).getBinary(0));
     }
   }
 
