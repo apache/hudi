@@ -529,8 +529,9 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     Assertions.assertEquals(0, candidateInstants.size());
   }
 
-  @Test
-  void testClusterConflictingWithMarkedInflightIngestionInstantWithActiveHeartbeat() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {HoodieTimeline.COMMIT_ACTION, HoodieTimeline.DELTA_COMMIT_ACTION})
+  void testClusterConflictingWithMarkedInflightIngestionInstantWithActiveHeartbeat(String action) throws Exception {
     HoodieWriteConfig writeConfig = blockingWriteConfig();
     createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
     Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
@@ -539,7 +540,7 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     createClusterInflight(currentWriterInstant, metaClient);
 
     String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
-    createInflightCommitPendingWorkloadProfile(ingestionInstantTime);
+    createInflightPendingWorkloadProfile(action, ingestionInstantTime);
     HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
         metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
     heartbeatClient.start(ingestionInstantTime);
@@ -552,6 +553,7 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
           metaClient, currentInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
       Assertions.assertEquals(1, candidateInstants.size());
       Assertions.assertEquals(ingestionInstantTime, candidateInstants.get(0).requestedTime());
+      Assertions.assertEquals(action, candidateInstants.get(0).getAction());
       Assertions.assertTrue(candidateInstants.get(0).isInflight());
 
       ConcurrentOperation thisOperation = new ConcurrentOperation(currentInstant, clusteringMetadata());
@@ -569,8 +571,9 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     }
   }
 
-  @Test
-  void testClusterWithBlockingEnabledAndExpiredHeartbeatMarkedInflight() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {HoodieTimeline.COMMIT_ACTION, HoodieTimeline.DELTA_COMMIT_ACTION})
+  void testClusterWithBlockingEnabledAndExpiredHeartbeatMarkedInflight(String action) throws Exception {
     HoodieWriteConfig writeConfig = blockingWriteConfig();
     createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
     Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
@@ -578,7 +581,7 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     createClusterRequested(currentWriterInstant, metaClient);
     createClusterInflight(currentWriterInstant, metaClient);
 
-    createInflightCommitPendingWorkloadProfile(WriteClientTestUtils.createNewInstantTime());
+    createInflightPendingWorkloadProfile(action, WriteClientTestUtils.createNewInstantTime());
 
     HoodieInstant currentInstant =
         INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, currentWriterInstant);
@@ -698,10 +701,10 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
     return clusteringMetadata;
   }
 
-  private void createInflightCommitPendingWorkloadProfile(String instantTime) throws Exception {
-    HoodieTestTable.of(metaClient).addRequestedCommit(instantTime);
-    metaClient.getActiveTimeline().transitionRequestedToInflight(
-        INSTANT_GENERATOR.createNewInstant(State.REQUESTED, HoodieTimeline.COMMIT_ACTION, instantTime),
+  private void createInflightPendingWorkloadProfile(String action, String instantTime) throws Exception {
+    HoodieInstant requested = INSTANT_GENERATOR.createNewInstant(State.REQUESTED, action, instantTime);
+    metaClient.getActiveTimeline().createNewInstant(requested);
+    metaClient.getActiveTimeline().transitionRequestedToInflight(requested,
         Option.of(ConcurrentOperation.pendingWorkloadProfileMetadata(WriteOperationType.INSERT)));
   }
 

@@ -49,6 +49,8 @@ import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
@@ -203,6 +205,12 @@ class TestHoodieBaseParquetWriterPageBounds {
   @Test
   void smallRowsFitWithinBound() throws Exception {
     writeAndAssert("small", 4096, 16, true, false);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void largeRowsNearTheInlineThresholdFitWithinBound(boolean compressible) throws Exception {
+    writeAndAssert("large-" + compressible, INLINE_THRESHOLD - 1, 6, true, compressible);
   }
 
   @Test
