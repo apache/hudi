@@ -16,7 +16,6 @@ tags:
 ---
 
 {/* Before publishing:
-  - Release hudi-rs 0.7.0. Check the Python and Rust install commands against the release.
   - Once a community build supports shredded reads, name it in "Query from DuckDB" and update the LOAD example.
 */}
 
@@ -368,8 +367,8 @@ ORDER BY id;
 
 ## Making Variant Scans Fast
 
-The query above needs only `payload.clicks` from each event. hudi-rs can reduce
-the work of reading and filtering those counts in three ways.
+The Rust and DataFusion queries above need only `clicks` from each event. The hudi-rs
+streaming reader can reduce the work of reading and filtering those counts in three ways.
 
 **Optimization 1: Reuse the typed array.** Consider a batch with Alice's original
 three clicks and Carol's seven, both stored as integers.
@@ -430,17 +429,16 @@ The selective scan matched about 5%. Both engines returned the same results in e
 </div>
 
 On these full scans, Spark took **1.4 to 1.9 times** as long as hudi-rs. With or without
-shredding, hudi-rs took about **2.3 seconds** to scan each table. That suggests reading
-the objects from S3 dominated the scan. Shredding helped most when the filter let
-hudi-rs skip row groups.
+shredding, hudi-rs took about **2.3 seconds** to scan each table, so shredding did not
+speed up full scans. It helped when the filter let hudi-rs skip row groups.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-17-variant-in-hudi-rs/9-bench-selective-scan.png" alt="Filtered scans in milliseconds, Spark and Rust respectively. COW unshredded 3,938.58 and 2,281.44, shredded 3,630.34 and 612.39. MOR unshredded 4,984.06 and 2,383.64, shredded 4,870.65 and 2,347.47." width="1000"/>
 </div>
 
 The biggest difference came from **shredded COW data sorted by the queried field**. Only 24,288 rows
-qualified, and the reader could skip most row groups. The Rust query took **612.39 ms** versus
-**3,630.34 ms** in Spark.
+qualified, and the reader could skip most row groups. The Rust query took **612.39 ms**,
+versus 2,281.44 ms on the unshredded COW table and **3,630.34 ms** in Spark.
 
 Order matters here. If large and small values were scattered across the file, more row groups
 would straddle the threshold. In the MOR test every file group had a log update, so the reader
@@ -473,7 +471,7 @@ three times. The charts show the median of six visits per engine and workload.
 At this scale Spark's query planning and scheduling can account for a substantial share
 of elapsed time. Performance on larger tables may differ.
 
-[See the benchmark queries and per-run results](https://github.com/apache/hudi-rs/issues/630#issuecomment-7760080912).
+[See the benchmark setup and per-run results](https://github.com/apache/hudi-rs/issues/630#issuecomment-7760080912).
 
 </details>
 
