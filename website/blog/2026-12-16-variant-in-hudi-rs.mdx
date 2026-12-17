@@ -1,7 +1,7 @@
 ---
 title: "Variant in hudi-rs: Semi-Structured Data Without a JVM"
-excerpt: "hudi-rs 0.7.0 reads and writes Hudi Variant columns without a JVM. Learn how Parquet stores semi-structured data, how shredding speeds up selective scans, and how to query Variant fields from Rust, Python, DataFusion and DuckDB."
-description: "Read and write Hudi Variant columns in Rust, query them from Python and SQL, and see when typed projection and row-group pruning speed up a scan."
+excerpt: "hudi-rs 0.7.0 reads and writes Hudi Variant columns without a JVM. Learn how Parquet stores semi-structured data, how shredding speeds up selective scans, and how to query Variant fields from Rust, DataFusion and DuckDB."
+description: "Read and write Hudi Variant columns in Rust, query fields with SQL, read encoded values in Python, and see when typed projection and row-group pruning speed up a scan."
 authors: [xuanyi-li, ethan-guo]
 category: deep-dive
 image: /assets/images/blog/2026-12-16-variant-in-hudi-rs/1-cover.png
@@ -92,13 +92,10 @@ event. But Parquet sees the entire object as a binary value, so its statistics c
 tell us whether any event in a row group has more than two clicks.
 
 [Shredding](https://github.com/apache/parquet-format/blob/master/VariantShredding.md) moves
-selected fields into typed Parquet columns. Parquet can encode and compress them by type
-and record min/max statistics. A reader can use those bounds to skip row groups that
-cannot match a filter.
-
-Suppose we choose a string for `user` and an `INT64` for `clicks`. Alice's count goes into
-the integer column. Bob's `"n/a"` stays in `clicks.value`, the binary **residual** for that
-field. His `tags` stay in the object's top-level residual.
+selected fields into typed Parquet columns. Suppose we choose a string for `user` and
+an `INT64` for `clicks`. Alice's count goes into the integer column. Bob's `"n/a"` stays
+in `clicks.value`, the binary **residual** for that field. His `tags` stay in the
+object's top-level residual.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/3-variant-shredding.png" alt="Alice has a typed count of 3. Bob has a typed user, a residual clicks string and a residual tags array. A non-object stays in the top-level residual." width="1000"/>
@@ -106,6 +103,10 @@ field. His `tags` stay in the object's top-level residual.
 
 Bob's typed slot is null even though the key is present. Asking for an integer returns
 SQL `NULL`, while reading the full event recovers `"n/a"` from the residual.
+
+Parquet can now compress the counts as integers and record their minimum and maximum
+for each row group. When those bounds cover every count, a reader can skip row groups
+that cannot match a filter.
 
 <details>
 <summary>The Parquet schema and the four possible field layouts</summary>
@@ -141,10 +142,8 @@ present value with its own binary encoding.
 
 ## Reading and Writing Variant in Hudi
 
-hudi-rs 0.7.0 reads and writes Variant columns in [copy-on-write (COW) and merge-on-read
-(MOR) tables](/docs/table_types). Hudi defines `VARIANT` in its
-[type system](https://github.com/apache/hudi/blob/master/rfc/rfc-99/rfc-99.md).
-Both hudi-rs and Hudi Spark use the Parquet Variant encoding described above.
+Hudi defines `VARIANT` in its [type system](https://github.com/apache/hudi/blob/master/rfc/rfc-99/rfc-99.md),
+and hudi-rs supports it in both [copy-on-write (COW) and merge-on-read (MOR) tables](/docs/table_types).
 
 Files in the same table can use different layouts. An older file might store the entire
 event in binary while a newer one shreds `clicks`. A query still sees one `payload` column.
@@ -154,7 +153,7 @@ When it asks for the full event, hudi-rs combines the typed fields with the resi
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/4-hudi-rs-variant-paths.png" alt="Whole-object reads reconstruct the logical Variant. Native writes validate values and optionally shred them for hudi-rs and Hudi Spark 4.1+ readers." width="1000"/>
 </div>
 
-With table version 9, Rust callers can choose which fields to shred on each append or upsert.
+Rust callers can choose which fields to shred on each append or upsert.
 For Spark compatibility by version, see the [Variant engine support table](/docs/sql_ddl#engine-support-for-variant).
 
 ## Try It Out
@@ -371,8 +370,11 @@ ORDER BY id;
 
 ## Making Variant Scans Fast
 
-**Optimization 1: Reuse the typed array.** The filter above needs only the click count.
-Consider a batch with Alice's original three clicks and Carol's seven, both stored as integers.
+The query above needs only `payload.clicks` from each event. hudi-rs can reduce
+the work of reading and filtering those counts in three ways.
+
+**Optimization 1: Reuse the typed array.** Consider a batch with Alice's original
+three clicks and Carol's seven, both stored as integers.
 The streaming reader can reuse the array Parquet decoded without rebuilding either event.
 
 <div style={{ textAlign: 'center' }}>
@@ -390,9 +392,9 @@ the winner.
 </div>
 
 **Optimization 3: Skip row groups.** Our filter selects events with more than two clicks.
-Row groups 1 and 2 both have a typed maximum of two. In the first, that covers every
-count, so hudi-rs skips the group. In the second, one value is missing from the
-statistics. Only by reading the residual can hudi-rs tell whether that value matches.
+In the figure below, row groups 1 and 2 both have a typed maximum of two. In the first,
+that covers every count, so hudi-rs skips the group. In the second, one value is missing
+from the statistics. Only by reading the residual can hudi-rs tell whether that value matches.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/7-row-group-pruning.png" alt="For clicks greater than 2, row group 1 has a complete typed max of 2 and is skipped. Row group 2 also has a typed max of 2, but its residual holds the DOUBLE 4.0, which matches, so it is read. On merge-on-read, a log update means filtering after the merge." width="1000"/>
@@ -422,8 +424,8 @@ logs to merge, an update can also change the count, so the reader filters the wi
 
 We compared hudi-rs and Hudi Spark on Amazon S3 using 524,288 rows in eight base files per
 table. We tested both COW and MOR, with and without shredding. Each query counted and summed
-one integer field in a Variant column. The full scan included every row. The selective scan
-matched about 5%. Both engines returned the same results in every run.
+the integer field `qty` in the Variant column `v`. The full scan included every row.
+The selective scan matched about 5%. Both engines returned the same results in every run.
 
 <div style={{ textAlign: 'center' }}>
   <img src="/assets/images/blog/2026-12-16-variant-in-hudi-rs/8-bench-full-scan.png" alt="Full scans in milliseconds, Spark and Rust respectively. COW unshredded 3,333.49 and 2,358.27, shredded 3,235.52 and 2,253.09. MOR unshredded 4,539.68 and 2,356.55, shredded 4,265.79 and 2,322.68." width="1000"/>
