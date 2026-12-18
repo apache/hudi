@@ -16,17 +16,28 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.unstructured.embedding.source;
+package org.apache.hudi.utilities.unstructured.embedding.prep;
 
-/**
- * A release step that is itself a resource: a try-with-resources over several releases runs each whatever the ones before it
- * threw (in reverse order of declaration), the first failure thrown and the later ones suppressed into it. Over a block, a
- * release runs whatever the block threw, and its failure is suppressed into the block's.
- *
- * @param <X> the checked exception the release may throw ({@link RuntimeException} for none)
- */
-@FunctionalInterface
-public interface Release<X extends Exception> extends AutoCloseable {
-  @Override
-  void close() throws X;
+import org.apache.hudi.utilities.unstructured.embedding.text.Utf16;
+
+/** Cuts error text to a column's char limit. */
+public final class ErrorText {
+
+  private ErrorText() {
+  }
+
+  /**
+   * {@code text} cut to at most {@code maxChars} chars, one fewer when the cut would keep the high half of a surrogate pair
+   * without its low half; {@code null} stays {@code null}, and a {@code maxChars} of 0 or less keeps nothing.
+   */
+  public static String truncate(String text, int maxChars) {
+    if (text == null || text.length() <= maxChars) {
+      return text;
+    }
+    if (maxChars <= 0) {
+      return "";
+    }
+    int end = Utf16.floor(text, maxChars, true);
+    return text.substring(0, end);
+  }
 }
