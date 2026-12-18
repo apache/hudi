@@ -43,6 +43,8 @@ import java.io.InputStream;
 import java.io.Serializable;
 import java.net.URI;
 import java.nio.file.AccessDeniedException;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -88,8 +90,8 @@ public class BlobReader implements Serializable {
   // 0: the file system's own read-ahead
   private final long readaheadBytes;
   private transient HoodieStorage baseStorage;
-  /** The whole-object status checked for each object on this reader, consumed by the next open of that object. */
-  private transient Map<StoragePath, SourceObjectVersion> checkedVersions;
+  /** The whole-object statuses checked for each object on this reader, oldest first: each open of the object consumes one. */
+  private transient Map<StoragePath, Deque<SourceObjectVersion>> checkedVersions;
   private transient Map<String, HoodieStorage> storageBySchemeAuthority;
 
   /** A reader for absolute paths that tries each open once ({@link TransientFailureRetryPolicy#NONE}). */
@@ -213,16 +215,13 @@ public class BlobReader implements Serializable {
    * Verifies the listed version before prep consumes a whole out-of-line source object, including read-ahead bytes.
    * Inline bytes and explicit stored ranges already identify their bytes. A zero modification time is unknown; size is always
    * compared. The next open of the same object retains the checked status for a pinned read when available and verifies the
-   * status after reading; a check of another object in between does not replace it.
+   * status after reading. A later check does not replace it: checks of one object are consumed by its opens oldest first, so
+   * when the object changes between two checks, the open that follows the first check reports the change.
    * Changed objects fail their file, while a status request's storage failure keeps the source-open retry policy.
    */
   public synchronized void checkVersion(Row blob, long modificationTime, long length) throws IOException {
     ParsedBlob parsed = parse(blob);
-    if (parsed.data != null) {
-      return;
-    }
-    checkedVersions().remove(parsed.path);
-    if (parsed.offset != null) {
+    if (parsed.data != null || parsed.offset != null) {
       return;
     }
     SourceObjectVersion checked = openRetry.call("check blob source version " + parsed.path, () -> {
@@ -235,10 +234,10 @@ public class BlobReader implements Serializable {
         throw classifyStorageFailure(storage, parsed.path, failure);
       }
     }, BlobReader::isTransient);
-    checkedVersions().put(parsed.path, checked);
+    checkedVersions().computeIfAbsent(parsed.path, path -> new ArrayDeque<>()).addLast(checked);
   }
 
-  private Map<StoragePath, SourceObjectVersion> checkedVersions() {
+  private Map<StoragePath, Deque<SourceObjectVersion>> checkedVersions() {
     if (checkedVersions == null) {
       checkedVersions = new HashMap<>();
     }
@@ -254,10 +253,12 @@ public class BlobReader implements Serializable {
   /** Captures the pending version for a later cache read, or returns a no-op if no check is pending. */
   public synchronized VersionCheck captureVersionCheck(Row blob) throws IOException {
     ParsedBlob parsed = parse(blob);
-    SourceObjectVersion version = parsed.path == null ? null : checkedVersions().get(parsed.path);
-    if (version == null) {
+    Deque<SourceObjectVersion> pending = parsed.path == null ? null : checkedVersions().get(parsed.path);
+    if (pending == null) {
       return consumer -> { };
     }
+    // the check just made
+    SourceObjectVersion version = pending.peekLast();
     return consumer -> consumer.recheckVersion(version, parsed);
   }
 
@@ -276,7 +277,15 @@ public class BlobReader implements Serializable {
   }
 
   private synchronized SourceObjectVersion takeCheckedVersion(StoragePath path) {
-    return checkedVersions().remove(path);
+    Deque<SourceObjectVersion> pending = checkedVersions().get(path);
+    if (pending == null) {
+      return null;
+    }
+    SourceObjectVersion version = pending.pollFirst();
+    if (pending.isEmpty()) {
+      checkedVersions().remove(path);
+    }
+    return version;
   }
 
   private InputStream open(ParsedBlob parsed, Long objectLength) throws IOException {
