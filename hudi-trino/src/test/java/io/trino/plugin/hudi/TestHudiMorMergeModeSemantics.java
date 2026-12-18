@@ -16,9 +16,12 @@ package io.trino.plugin.hudi;
 import io.trino.plugin.hudi.testing.CommitTimeOrderingHudiTablesInitializer;
 import io.trino.plugin.hudi.testing.CompositeHudiTablesInitializer;
 import io.trino.plugin.hudi.testing.EventTimeDeletesHudiTablesInitializer;
+import io.trino.plugin.hudi.testing.EventTimeDeletesHudiTablesInitializer.OrderingType;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -46,6 +49,8 @@ public class TestHudiMorMergeModeSemantics
         return HudiQueryRunner.builder()
                 .setDataLoader(new CompositeHudiTablesInitializer(
                         new EventTimeDeletesHudiTablesInitializer(),
+                        new EventTimeDeletesHudiTablesInitializer(OrderingType.DECIMAL),
+                        new EventTimeDeletesHudiTablesInitializer(OrderingType.TIMESTAMP_MILLIS),
                         new CommitTimeOrderingHudiTablesInitializer()))
                 .build();
     }
@@ -63,14 +68,16 @@ public class TestHudiMorMergeModeSemantics
                 "VALUES ('k1', 'k1_base', CAST(10 AS BIGINT)), ('k2', 'k2_base', 20), ('k3', 'k3_base', 30)");
     }
 
-    @Test
-    public void testEventTimeMergeWithDeletes()
+    @ParameterizedTest
+    @EnumSource(OrderingType.class)
+    public void testEventTimeMergeWithDeletes(OrderingType orderingType)
     {
         // k1: higher-ts update wins; k2: hard-deleted; k3: soft-deleted (higher ts);
         // k4: OBSOLETE soft delete (lower ts) -> base row survives;
-        // k5: untouched; k6: OBSOLETE update (lower ts) -> base row survives
+        // k5: untouched; k6: OBSOLETE update (lower ts) -> base row survives.
+        // A decimal or timestamp ordering field compares the base row's converted value against the log's
         assertQuery(
-                "SELECT key, name, value FROM " + EventTimeDeletesHudiTablesInitializer.RT_TABLE_NAME + " ORDER BY key",
+                "SELECT key, name, value FROM " + orderingType.rtTableName() + " ORDER BY key",
                 "VALUES ('k1', 'k1_updated', CAST(11 AS BIGINT)), ('k4', 'k4_base', 40),"
                         + " ('k5', 'k5_base', 50), ('k6', 'k6_base', 60)");
     }
@@ -117,27 +124,29 @@ public class TestHudiMorMergeModeSemantics
     }
 
     @Test
-    public void testCharMatchesBaseReaderOnUntouchedRow()
+    public void testStringMatchesBaseReaderOnUntouchedRow()
     {
         String query = "SELECT code FROM %s WHERE key = 'k3'";
         Object readOptimized = computeScalar(query.formatted(CommitTimeOrderingHudiTablesInitializer.TABLE_NAME));
-        assertThat(readOptimized).isEqualTo(" ab  ");
+        assertThat(readOptimized).isEqualTo(" ab");
         assertThat(computeScalar(query.formatted(CommitTimeOrderingHudiTablesInitializer.RT_TABLE_NAME))).isEqualTo(readOptimized);
     }
 
     @Test
-    public void testCharFilterMatchesLeadingSpaceOnSnapshotRead()
+    public void testStringFilterMatchesLeadingSpaceOnSnapshotRead()
     {
         assertQuery(
-                "SELECT key FROM " + CommitTimeOrderingHudiTablesInitializer.RT_TABLE_NAME + " WHERE code = CAST(' ab' AS CHAR(5))",
+                "SELECT key FROM " + CommitTimeOrderingHudiTablesInitializer.RT_TABLE_NAME + " WHERE code = ' ab'",
                 "VALUES 'k3'");
+        assertQueryReturnsEmptyResult(
+                "SELECT key FROM " + CommitTimeOrderingHudiTablesInitializer.RT_TABLE_NAME + " WHERE code = 'ab'");
     }
 
     @Test
-    public void testCharKeepsTabsOnUpdatedRow()
+    public void testStringKeepsTabsOnUpdatedRow()
     {
         assertThat(computeScalar("SELECT code FROM " + CommitTimeOrderingHudiTablesInitializer.RT_TABLE_NAME + " WHERE key = 'k1'"))
-                .isEqualTo("\tx\t  ");
+                .isEqualTo("\tx\t");
     }
 
     @Test

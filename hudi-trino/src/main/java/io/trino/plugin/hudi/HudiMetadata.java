@@ -28,6 +28,7 @@ import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hudi.stats.HudiTableStatistics;
 import io.trino.plugin.hudi.stats.TableStatisticsReader;
 import io.trino.plugin.hudi.util.HudiTableTypeUtils;
+import io.trino.plugin.hudi.util.TrinoTypeMapper;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
@@ -94,6 +95,7 @@ import static io.trino.plugin.hudi.HudiUtil.buildTableMetaClient;
 import static io.trino.plugin.hudi.HudiUtil.getLatestTableSchema;
 import static io.trino.plugin.hudi.HudiSessionProperties.getRecordMergerImpls;
 import static io.trino.plugin.hudi.HudiUtil.getMergeRequiredColumnHandles;
+import static io.trino.plugin.hudi.HudiUtil.withSchemaColumnTypes;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.QUERY_REJECTED;
 import static io.trino.spi.StandardErrorCode.UNSUPPORTED_TABLE_TYPE;
@@ -118,6 +120,7 @@ public class HudiMetadata
     private final HiveMetastore metastore;
     private final TrinoFileSystemFactory fileSystemFactory;
     private final TypeManager typeManager;
+    private final TrinoTypeMapper typeMapper;
     private final ExecutorService tableStatisticsExecutor;
 
     public HudiMetadata(
@@ -129,6 +132,7 @@ public class HudiMetadata
         this.metastore = requireNonNull(metastore, "metastore is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
+        this.typeMapper = new TrinoTypeMapper(typeManager.getTypeOperators());
         this.tableStatisticsExecutor = requireNonNull(tableStatisticsExecutor, "tableStatisticsExecutor is null");
     }
 
@@ -165,9 +169,14 @@ public class HudiMetadata
         String inputFormat = table.getStorage().getStorageFormat().getInputFormat();
         HoodieTableType hoodieTableType = HudiTableTypeUtils.fromInputFormat(inputFormat);
         Lazy<HoodieTableMetaClient> lazyMetaClient = Lazy.lazily(() -> buildTableMetaClient(fileSystem, tableName.toString(), basePath));
-        // Always carried in the handle (tableSchemaStr), so workers merge with the schema the planner resolved instead
-        // of resolving it again per split
+        // Always carried in the handle (tableSchemaStr), so workers merge with the schema the planner typed the columns
+        // from instead of resolving it again per split
         Lazy<HoodieSchema> hudiTableSchema = Lazy.lazily(() -> getLatestTableSchema(lazyMetaClient.get(), tableName.getTableName()));
+        Lazy<List<HiveColumnHandle>> lazyMergeRequiredColumns = Lazy.lazily(() -> {
+            List<HiveColumnHandle> mergeRequiredColumns = getMergeRequiredColumnHandles(table, typeManager, lazyMetaClient, hudiTableSchema, getRecordMergerImpls(session), NANOSECONDS);
+            // Typed like the planner's handles, so a merge-required column the query also projects reads the same way
+            return withSchemaColumnTypes(mergeRequiredColumns, hudiTableSchema.get(), typeMapper);
+        });
 
         return new HudiTableHandle(
                 table,
@@ -177,7 +186,7 @@ public class HudiMetadata
                 table.getStorage().getLocation(),
                 hoodieTableType,
                 getPartitionKeyColumnHandles(table, typeManager),
-                Lazy.lazily(() -> getMergeRequiredColumnHandles(table, typeManager, lazyMetaClient, hudiTableSchema, getRecordMergerImpls(session), NANOSECONDS)),
+                lazyMergeRequiredColumns,
                 ImmutableSet.of(),
                 TupleDomain.all(),
                 TupleDomain.all(),
@@ -223,7 +232,7 @@ public class HudiMetadata
     public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table)
     {
         HudiTableHandle hudiTableHandle = (HudiTableHandle) table;
-        return getTableMetadata(hudiTableHandle.getSchemaTableName(), getColumnsToHide(session));
+        return getTableMetadata(hudiTableHandle.getSchemaTableName(), getColumnsToHide(session), metastoreTable -> getColumnHandles(metastoreTable, resolveTableSchema(hudiTableHandle)));
     }
 
     @Override
@@ -287,8 +296,34 @@ public class HudiMetadata
         HudiTableHandle hudiTableHandle = (HudiTableHandle) tableHandle;
         Table table = metastore.getTable(hudiTableHandle.getSchemaName(), hudiTableHandle.getTableName())
                 .orElseThrow(() -> new TableNotFoundException(schemaTableName(hudiTableHandle.getSchemaName(), hudiTableHandle.getTableName())));
-        return hiveColumnHandles(table, typeManager, NANOSECONDS).stream()
+        return getColumnHandles(table, resolveTableSchema(hudiTableHandle)).stream()
                 .collect(toImmutableMap(HiveColumnHandle::getName, identity()));
+    }
+
+    /**
+     * The table's column handles: from the metastore, with the data columns retyped from the Hudi table schema when
+     * there is one. Partition columns keep their metastore types. getTableStatistics keys its statistics on these same
+     * handles, so they must stay equal to the planner's.
+     */
+    private List<HiveColumnHandle> getColumnHandles(Table table, Optional<HoodieSchema> tableSchema)
+    {
+        List<HiveColumnHandle> columnHandles = hiveColumnHandles(table, typeManager, NANOSECONDS);
+        return tableSchema
+                .map(schema -> withSchemaColumnTypes(columnHandles, schema, typeMapper))
+                .orElse(columnHandles);
+    }
+
+    /**
+     * The Hudi table schema the handle's columns are typed from, or empty for a table without completed commits: such a
+     * table reads as empty and may not have a schema to resolve yet, so its columns keep their metastore types.
+     */
+    private static Optional<HoodieSchema> resolveTableSchema(HudiTableHandle tableHandle)
+    {
+        if (!tableHandle.hasCompletedCommits()) {
+            return Optional.empty();
+        }
+        return Optional.of(Optional.ofNullable(tableHandle.getTableSchema())
+                .orElseGet(() -> getLatestTableSchema(tableHandle.getMetaClient(), tableHandle.getTableName())));
     }
 
     @Override
@@ -389,7 +424,8 @@ public class HudiMetadata
     private Optional<RelationColumnsMetadata> getTableColumnMetadata(ConnectorSession session, SchemaTableName table)
     {
         try {
-            List<ColumnMetadata> columns = getTableMetadata(table, getColumnsToHide(session)).getColumns();
+            // Listings stay on the metastore types until a table whose Hudi schema cannot be resolved has a fallback (#21079)
+            List<ColumnMetadata> columns = getTableMetadata(table, getColumnsToHide(session), metastoreTable -> hiveColumnHandles(metastoreTable, typeManager, NANOSECONDS)).getColumns();
             return Optional.of(RelationColumnsMetadata.forTable(table, columns));
         }
         catch (TableNotFoundException _) {
@@ -397,12 +433,15 @@ public class HudiMetadata
         }
     }
 
-    private ConnectorTableMetadata getTableMetadata(SchemaTableName tableName, Collection<String> columnsToHide)
+    private ConnectorTableMetadata getTableMetadata(
+            SchemaTableName tableName,
+            Collection<String> columnsToHide,
+            Function<Table, List<HiveColumnHandle>> columnHandlesGetter)
     {
         Table table = metastore.getTable(tableName.getSchemaName(), tableName.getTableName())
                 .orElseThrow(() -> new TableNotFoundException(tableName));
         Function<HiveColumnHandle, ColumnMetadata> metadataGetter = columnMetadataGetter(table);
-        List<ColumnMetadata> columns = hiveColumnHandles(table, typeManager, NANOSECONDS).stream()
+        List<ColumnMetadata> columns = columnHandlesGetter.apply(table).stream()
                 .filter(column -> !columnsToHide.contains(column.getName()))
                 .map(metadataGetter)
                 .collect(toImmutableList());

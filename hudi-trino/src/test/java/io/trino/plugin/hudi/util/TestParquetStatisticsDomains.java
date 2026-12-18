@@ -56,7 +56,9 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -199,7 +201,13 @@ class TestParquetStatisticsDomains
                 // over an INT32 column would still be hashed as raw bytes against a filter built from four-byte
                 // integer hashes, so the guard has to drop it rather than lean on getDomain declining.
                 dropped("timestamp over an unannotated INT64", TIMESTAMP_MILLIS, plain(INT64), ALL),
-                dropped("varbinary over INT32", VARBINARY, plain(INT32), ALL));
+                dropped("varbinary over INT32", VARBINARY, plain(INT32), ALL),
+                // The bloom filter hashes a uuid lookup as its 16 raw bytes, while parquet-mr hashed a uuid stored as
+                // text by its 36 characters, so every lookup would miss and drop the row group
+                dropped("uuid over BINARY string", UUID, annotated(BINARY, LogicalTypeAnnotation.stringType()), ALL),
+                // getDomain has no branch for these either, and the types do not say which unit the file counts in
+                dropped("timestamp with time zone over INT64 timestamp", TIMESTAMP_TZ_MILLIS, annotated(INT64, LogicalTypeAnnotation.timestampType(true, TimeUnit.MILLIS)), ALL),
+                dropped("time over INT32 time", TIME_MILLIS, annotated(INT32, LogicalTypeAnnotation.timeType(true, TimeUnit.MILLIS)), ALL));
     }
 
     @ParameterizedTest

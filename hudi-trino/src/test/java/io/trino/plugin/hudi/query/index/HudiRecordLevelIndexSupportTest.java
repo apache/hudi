@@ -33,6 +33,13 @@ import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.extra
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.UuidType.UUID;
+import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -296,6 +303,27 @@ public class HudiRecordLevelIndexSupportTest
         // The code should take the first value from the IN list for building the key
         assertThat(result).hasSize(3);
         assertThat(result).isEqualTo(List.of("value1", "value2", "value3"));
+    }
+
+    @Test
+    public void testConstructRecordKeys_TypesWithoutKeyText()
+    {
+        // The Trino value of these types does not give the key the writer stored, so no key is built and nothing is pruned
+        for (Domain domain : List.of(
+                singleValue(TIME_MILLIS, 1_000_000_000L),
+                singleValue(TIMESTAMP_MICROS, 1_000_000L),
+                singleValue(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(1_000, UTC_KEY)),
+                singleValue(UUID, javaUuidToTrinoUuid(new java.util.UUID(1, 2))),
+                Domain.multipleValues(TIMESTAMP_MICROS, List.of(1_000_000L, 2_000_000L)))) {
+            assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(TupleDomain.withColumnDomains(Map.of("key1", domain)), List.of("key1")))
+                    .as("single key of type %s", domain.getType())
+                    .isEmpty();
+            // A composite key needs the text of every part
+            assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(
+                    TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"), "part2", domain)), List.of("part1", "part2")))
+                    .as("composite key with a part of type %s", domain.getType())
+                    .isEmpty();
+        }
     }
 
     @Test
