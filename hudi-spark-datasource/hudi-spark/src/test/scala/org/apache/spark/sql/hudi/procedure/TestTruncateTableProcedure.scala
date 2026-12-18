@@ -47,6 +47,13 @@ class TestTruncateTableProcedure extends HoodieSparkProcedureTestBase {
            | )
      """.stripMargin)
 
+      // a property the table config does not define is kept by the truncate
+      val additional = new java.util.Properties()
+      additional.setProperty("hoodie.test.additional.key", "carried")
+      val created = getTableMetaClient(tablePath)
+      HoodieTableMetaClient.newTableBuilder().fromTableConfig(created.getTableConfig)
+        .setAdditionalProperties(additional).initTable(created.getStorageConf, tablePath)
+
       spark.sql(s"insert into $tableName select 1, 'a1', 10.0, 1000L")
       spark.sql(s"insert into $tableName select 2, 'a2', 20.0, 1500L")
       spark.sql(s"insert into $tableName select 3, 'a3', 30.0, 2000L")
@@ -54,6 +61,8 @@ class TestTruncateTableProcedure extends HoodieSparkProcedureTestBase {
 
       //Step2: call truncate_table procedure
       spark.sql(s"""call truncate_table(table => '$tableName')""")
+      assertEquals("carried",
+        getTableMetaClient(tablePath).getTableConfig.getProps.getProperty("hoodie.test.additional.key"))
 
       val fs = new Path(tablePath).getFileSystem(spark.sparkContext.hadoopConfiguration)
       val files = fs.listStatus(new Path(tablePath))

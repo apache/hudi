@@ -64,7 +64,8 @@ case class TruncateHoodieTableCommand(
     }
 
     val basePath = hoodieCatalogTable.tableLocation
-    val properties = hoodieCatalogTable.tableConfig.getProps
+    // read before the table path is deleted
+    val tableConfig = hoodieCatalogTable.tableConfig
 
     // If we have not specified the partition, truncate will delete all the data in the table path
     if (partitionSpec.isEmpty) {
@@ -79,7 +80,7 @@ case class TruncateHoodieTableCommand(
 
       // ReInit hoodie.properties
       val metaClient = HoodieTableMetaClient.newTableBuilder()
-        .fromProperties(properties)
+        .fromTableConfig(tableConfig)
         .setTableCreateSchema(currentSchema.toString)
         .initTable(
           HadoopFSUtils.getStorageConf(sparkSession.sessionState.newHadoopConf),

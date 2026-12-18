@@ -23,19 +23,23 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.io.storage.TestHoodieStorageBase;
 import org.apache.hudi.storage.HoodieInstantWriter;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.junit.jupiter.api.Test;
 
+import java.io.FileNotFoundException;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -140,6 +144,64 @@ public class TestHoodieHadoopStorage extends TestHoodieStorageBase {
     assertEquals(1, storage.listDirectEntries(directory).size());
     StoragePath temporaryPath = storage.listDirectEntries(directory).get(0).getPath();
     storage.deleteTemporaryFileAfterTest(temporaryPath);
+  }
+
+  @Test
+  void testVersionedPathInfoDescribesTheFile() throws IOException {
+    HoodieStorage storage = getStorage();
+    StoragePath path = new StoragePath(getTempDir(), "versioned/object.bin");
+    writeBytes(storage, path, new byte[] {1, 2, 3, 4, 5});
+    StoragePathInfo plain = storage.getPathInfo(path);
+    StoragePathInfo versioned = storage.getVersionedPathInfo(path);
+    assertTrue(versioned instanceof HadoopStoragePathInfo);
+    assertEquals(5L, versioned.getLength());
+    assertEquals(plain.getModificationTime(), versioned.getModificationTime());
+    assertEquals(plain.getPath(), versioned.getPath());
+    // the local file system reports no content version
+    assertEquals(plain.getContentVersion(), versioned.getContentVersion());
+    assertThrows(FileNotFoundException.class, () -> storage.getVersionedPathInfo(new StoragePath(getTempDir(), "versioned/absent")));
+  }
+
+  @Test
+  void testOpenSeekableWithKnownInfoReadsTheSameBytes() throws IOException {
+    HoodieStorage storage = getStorage();
+    StoragePath path = new StoragePath(getTempDir(), "known/object.bin");
+    byte[] bytes = {9, 8, 7, 6, 5, 4};
+    writeBytes(storage, path, bytes);
+    StoragePathInfo listed = new StoragePathInfo(path, bytes.length, false, (short) 0, 0L, 0L);
+    StoragePathInfo[] infos = {null, listed, storage.getVersionedPathInfo(path)};
+    for (StoragePathInfo info : infos) {
+      for (long readahead : new long[] {0L, 1024L}) {
+        try (SeekableDataInputStream in = storage.openSeekable(path, 4096, info, readahead)) {
+          in.seek(2);
+          byte[] tail = new byte[4];
+          in.readFully(tail);
+          assertArrayEquals(new byte[] {7, 6, 5, 4}, tail, "info " + info + ", read-ahead " + readahead);
+          assertEquals(6L, in.getPos());
+        }
+      }
+    }
+  }
+
+  @Test
+  void testOpenSeekableWithKnownInfoWrapsAMissingFileLikeThePlainOpen() {
+    HoodieStorage storage = getStorage();
+    StoragePath absent = new StoragePath(getTempDir(), "known/absent.bin");
+    StoragePathInfo listed = new StoragePathInfo(absent, 6L, false, (short) 0, 0L, 0L);
+    HoodieIOException plain = assertThrows(HoodieIOException.class, () -> storage.openSeekable(absent, 4096, false));
+    HoodieIOException known = assertThrows(HoodieIOException.class, () -> storage.openSeekable(absent, 4096, listed, 1024L));
+    assertEquals(plain.getMessage(), known.getMessage());
+    assertTrue(known.getCause() instanceof FileNotFoundException);
+  }
+
+  private HoodieStorage getStorage() {
+    return getStorage(getFileSystem(getConf()), getConf());
+  }
+
+  private static void writeBytes(HoodieStorage storage, StoragePath path, byte[] bytes) throws IOException {
+    try (OutputStream out = storage.create(path, true)) {
+      out.write(bytes);
+    }
   }
 
   private static class CloseFailingHoodieHadoopStorage extends HoodieHadoopStorage {

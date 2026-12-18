@@ -1370,13 +1370,32 @@ public class HoodieTableMetaClient implements Serializable {
      * @throws IllegalArgumentException for a key (or alternative key) of a defined table config, which the builder sets itself
      */
     public TableBuilder setAdditionalProperties(Properties properties) {
-      Set<String> definedKeys = HoodieTableConfig.definedTableConfigs().stream()
-          .flatMap(config -> Stream.concat(Stream.of(config.key()), config.getAlternatives().stream()))
-          .collect(Collectors.toSet());
+      Set<String> definedKeys = definedTableConfigKeys();
       properties.stringPropertyNames().forEach(key -> checkArgument(!definedKeys.contains(key),
           () -> "Additional table property " + key + " is a defined table config; set it through the table builder"));
       this.others.putAll(properties);
       return this;
+    }
+
+    private static Set<String> definedTableConfigKeys() {
+      return HoodieTableConfig.definedTableConfigs().stream()
+          .flatMap(config -> Stream.concat(Stream.of(config.key()), config.getAlternatives().stream()))
+          .collect(Collectors.toSet());
+    }
+
+    /**
+     * Sets this builder from the config of an existing table, to write that table's properties again (a rename, a
+     * truncate): as {@link #fromProperties(Properties)}, and keeps the properties {@link HoodieTableConfig} does not define,
+     * which the table was created with through {@link #setAdditionalProperties(Properties)}.
+     */
+    public TableBuilder fromTableConfig(HoodieTableConfig tableConfig) {
+      Properties tableProperties = tableConfig.getProps();
+      fromProperties(tableProperties);
+      Set<String> definedKeys = definedTableConfigKeys();
+      Properties additional = new Properties();
+      tableProperties.stringPropertyNames().stream().filter(key -> !definedKeys.contains(key))
+          .forEach(key -> additional.setProperty(key, tableProperties.getProperty(key)));
+      return setAdditionalProperties(additional);
     }
 
     public TableBuilder fromMetaClient(HoodieTableMetaClient metaClient) {

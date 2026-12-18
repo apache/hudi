@@ -25,12 +25,12 @@ import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.storage.StorageSchemes;
+import org.apache.hudi.storage.hadoop.HadoopStorageFailures;
 import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
 import org.apache.hudi.utilities.unstructured.storage.StorageReferenceRules;
 
-import org.apache.hadoop.fs.UnsupportedFileSystemException;
-import org.apache.hadoop.security.AccessControlException;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.hudi.blob.BatchedBlobReader;
 
@@ -43,6 +43,8 @@ import java.io.InputStream;
 import java.io.Serializable;
 import java.net.URI;
 import java.nio.file.AccessDeniedException;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -88,8 +90,8 @@ public class BlobReader implements Serializable {
   // 0: the file system's own read-ahead
   private final long readaheadBytes;
   private transient HoodieStorage baseStorage;
-  /** The whole-object status checked for each object on this reader, consumed by the next open of that object. */
-  private transient Map<StoragePath, SourceObjectVersion> checkedVersions;
+  /** The whole-object statuses checked for each object on this reader, oldest first: each open of the object consumes one. */
+  private transient Map<StoragePath, Deque<SourceObjectVersion>> checkedVersions;
   private transient Map<String, HoodieStorage> storageBySchemeAuthority;
 
   /** A reader for absolute paths that tries each open once ({@link TransientFailureRetryPolicy#NONE}). */
@@ -154,9 +156,9 @@ public class BlobReader implements Serializable {
   /**
    * Whether {@code failure} of an open is transient: a storage failure ({@link IOException} in its cause chain) that is neither the
    * file's own ({@link SourceFailures#isContentFailure}) nor an access denial ({@link SourceFailures#isAccessDenial}:
-   * {@link AccessDeniedException}, a 403 or a KMS denial; Hadoop's {@link AccessControlException}, an HDFS permission check; the
+   * {@link AccessDeniedException}, a 403 or a KMS denial; Hadoop's AccessControlException, an HDFS permission check; the
    * GCS connector's 403 response, except one that names a rate-limit reason) nor a served scheme's missing file system
-   * ({@link UnsupportedFileSystemException}, or a {@link ClassNotFoundException} of its configured implementation: a connector
+   * ({@link HadoopStorageFailures#isUnsupportedFileSystem}, or a {@link ClassNotFoundException} of its configured implementation: a connector
    * jar absent) — platform failures, which retrying in-commit cannot help.
    */
   public static boolean isTransient(Throwable failure) {
@@ -166,7 +168,7 @@ public class BlobReader implements Serializable {
     }
     boolean storageFailure = false;
     for (Throwable cause : ExceptionUtil.getCauses(failure)) {
-      if (SourceFailures.isAccessDenial(cause) || cause instanceof UnsupportedFileSystemException
+      if (SourceFailures.isAccessDenial(cause) || HadoopStorageFailures.isUnsupportedFileSystem(cause)
           || cause instanceof ClassNotFoundException || cause instanceof NoClassDefFoundError) {
         // a 403 / KMS denial (S3A or the GCS connector), an HDFS permission check or a missing file system: a platform failure,
         // never retried in the round
@@ -213,16 +215,13 @@ public class BlobReader implements Serializable {
    * Verifies the listed version before prep consumes a whole out-of-line source object, including read-ahead bytes.
    * Inline bytes and explicit stored ranges already identify their bytes. A zero modification time is unknown; size is always
    * compared. The next open of the same object retains the checked status for a pinned read when available and verifies the
-   * status after reading; a check of another object in between does not replace it.
+   * status after reading. A later check does not replace it: checks of one object are consumed by its opens oldest first, so
+   * when the object changes between two checks, the open that follows the first check reports the change.
    * Changed objects fail their file, while a status request's storage failure keeps the source-open retry policy.
    */
   public synchronized void checkVersion(Row blob, long modificationTime, long length) throws IOException {
     ParsedBlob parsed = parse(blob);
-    if (parsed.data != null) {
-      return;
-    }
-    checkedVersions().remove(parsed.path);
-    if (parsed.offset != null) {
+    if (parsed.data != null || parsed.offset != null) {
       return;
     }
     SourceObjectVersion checked = openRetry.call("check blob source version " + parsed.path, () -> {
@@ -235,10 +234,10 @@ public class BlobReader implements Serializable {
         throw classifyStorageFailure(storage, parsed.path, failure);
       }
     }, BlobReader::isTransient);
-    checkedVersions().put(parsed.path, checked);
+    checkedVersions().computeIfAbsent(parsed.path, path -> new ArrayDeque<>()).addLast(checked);
   }
 
-  private Map<StoragePath, SourceObjectVersion> checkedVersions() {
+  private Map<StoragePath, Deque<SourceObjectVersion>> checkedVersions() {
     if (checkedVersions == null) {
       checkedVersions = new HashMap<>();
     }
@@ -254,10 +253,12 @@ public class BlobReader implements Serializable {
   /** Captures the pending version for a later cache read, or returns a no-op if no check is pending. */
   public synchronized VersionCheck captureVersionCheck(Row blob) throws IOException {
     ParsedBlob parsed = parse(blob);
-    SourceObjectVersion version = parsed.path == null ? null : checkedVersions().get(parsed.path);
-    if (version == null) {
+    Deque<SourceObjectVersion> pending = parsed.path == null ? null : checkedVersions().get(parsed.path);
+    if (pending == null) {
       return consumer -> { };
     }
+    // the check just made
+    SourceObjectVersion version = pending.peekLast();
     return consumer -> consumer.recheckVersion(version, parsed);
   }
 
@@ -276,7 +277,15 @@ public class BlobReader implements Serializable {
   }
 
   private synchronized SourceObjectVersion takeCheckedVersion(StoragePath path) {
-    return checkedVersions().remove(path);
+    Deque<SourceObjectVersion> pending = checkedVersions().get(path);
+    if (pending == null) {
+      return null;
+    }
+    SourceObjectVersion version = pending.pollFirst();
+    if (pending.isEmpty()) {
+      checkedVersions().remove(path);
+    }
+    return version;
   }
 
   private InputStream open(ParsedBlob parsed, Long objectLength) throws IOException {
@@ -459,16 +468,19 @@ public class BlobReader implements Serializable {
   }
 
   /**
-   * Opens {@code path} ({@link SourceObjectOpener}: with the object's listed length when known, so S3A sends no HEAD, and this
-   * reader's read-ahead); a FileNotFoundException is the file's absence only when a re-check finds it absent (a local "Permission
+   * Opens {@code path} ({@link HoodieStorage#openSeekable(StoragePath, int, StoragePathInfo, long)}: with the object's listed
+   * length when known, so S3A sends no HEAD, and this reader's read-ahead); a FileNotFoundException is the file's absence only when a re-check finds it absent (a local "Permission
    * denied" is a FileNotFoundException of a file that is there: an access denial, a platform failure). An open with a known
    * length is lazy on S3A: a missing object is then reported at the first read or seek, which re-check it the same way.
    */
   private SeekableDataInputStream openChecked(HoodieStorage storage, StoragePath path, Long knownLength,
                                                SourceObjectVersion version) throws IOException {
     try {
-      return version == null ? SourceObjectOpener.open(storage, path, READ_BUFFER_BYTES, knownLength, readaheadBytes)
-          : version.open(storage, READ_BUFFER_BYTES, knownLength, readaheadBytes);
+      if (version != null) {
+        return version.open(storage, READ_BUFFER_BYTES, readaheadBytes);
+      }
+      StoragePathInfo knownInfo = knownLength == null ? null : new StoragePathInfo(path, knownLength, false, (short) 0, 0L, 0L);
+      return storage.openSeekable(path, READ_BUFFER_BYTES, knownInfo, readaheadBytes);
     } catch (IOException | RuntimeException e) {
       // the storage layer may wrap the FileNotFoundException (HoodieIOException "Exception creating input stream")
       throw classifyStorageFailure(storage, path, e);
@@ -481,7 +493,7 @@ public class BlobReader implements Serializable {
    */
   private static Exception classifyStorageFailureImpl(HoodieStorage storage, StoragePath path, Exception failure) {
     for (Throwable cause : ExceptionUtil.getCauses(failure)) {
-      if ("org.apache.hadoop.fs.s3a.RemoteFileChangedException".equals(cause.getClass().getName())) {
+      if (HadoopStorageFailures.isObjectChanged(cause)) {
         BlobSourceChangedException changed = new BlobSourceChangedException("Source object " + path + " changed during its pinned read");
         changed.initCause(failure);
         return changed;
@@ -627,7 +639,7 @@ public class BlobReader implements Serializable {
   private boolean isMalformedStorageReference(StoragePath path, RuntimeException failure) {
     URI uri = path.toUri();
     for (Throwable cause : ExceptionUtil.getCauses(failure)) {
-      if (cause instanceof UnsupportedFileSystemException) {
+      if (HadoopStorageFailures.isUnsupportedFileSystem(cause)) {
         // a scheme this deployment serves whose file system is missing is a platform fault (a connector jar absent on
         // the executor), never the reference's; a scheme outside that set is the reference's own fault
         String scheme = uri.getScheme();
