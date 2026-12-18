@@ -18,6 +18,8 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.text;
 
+import org.apache.hudi.exception.HoodieException;
+
 import java.util.Arrays;
 
 /**
@@ -72,7 +74,7 @@ public final class TokenBudget {
   }
 
   /** The caller's failure of {@code kind}, to be thrown. */
-  RuntimeException failure(PackFailures.Kind kind, String message) {
+  HoodieException failure(PackFailures.Kind kind, String message) {
     return failures.failure(kind, message, null);
   }
 
