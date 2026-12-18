@@ -7,22 +7,24 @@
  * "License"); you may not use this file except in compliance
  * with the License.  You may obtain a copy of the License at
  *
- *      http://www.apache.org/licenses/LICENSE-2.0
+ *   http://www.apache.org/licenses/LICENSE-2.0
  *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
  */
 
-package org.apache.hudi.utilities.unstructured.embedding.source;
+package org.apache.hudi.storage.hadoop;
 
+import org.apache.hudi.exception.ExceptionUtil;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.io.hadoop.HadoopSeekableDataInputStream;
-import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FileStatus;
@@ -41,6 +43,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 
+import static org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToHadoopPath;
+
 /**
  * Opens a stored object for reading through its Hadoop file system, using what the caller already knows about it:
  * <ul>
@@ -51,16 +55,15 @@ import java.util.concurrent.ExecutionException;
  *       reader that seeks reads that many bytes per request instead of the file system's default.</li>
  * </ul>
  * A checked status is passed to the public openFile builder on any connector that supports it, retaining available
- * conditional-read metadata. A storage that is not a Hadoop file system, and an open without a known length, read-ahead or checked status, is opened as
- * {@link HoodieStorage#openSeekable} opens it. A failure to open is the
- * {@link HoodieIOException} {@link HoodieStorage#openSeekable} throws, so callers classify it as before.
+ * conditional-read metadata. A failure to open is the {@link HoodieIOException}
+ * {@link HoodieHadoopStorage#openSeekable(StoragePath, int, boolean)} throws, so callers classify both alike.
  *
  * <p>This module compiles against Hadoop 2, which has neither {@code openFile} nor {@code S3AFileStatus}; both are reached
  * reflectively, and a missing method, class or constructor falls back to the plain open.
  */
-final class SourceObjectOpener {
+final class HadoopObjectOpener {
 
-  private static final Logger LOG = LoggerFactory.getLogger(SourceObjectOpener.class);
+  private static final Logger LOG = LoggerFactory.getLogger(HadoopObjectOpener.class);
   static final String S3A_FILE_SYSTEM = "org.apache.hadoop.fs.s3a.S3AFileSystem";
   static final String S3A_FILE_STATUS = "org.apache.hadoop.fs.s3a.S3AFileStatus";
   /** The standard openFile length option (Hadoop 3.3.5+); older S3A ignores it and relies on the file status. */
@@ -68,40 +71,32 @@ final class SourceObjectOpener {
 
   private static final OpenFileApi OPEN_FILE_API = OpenFileApi.load();
 
-  private SourceObjectOpener() {
+  private HadoopObjectOpener() {
   }
 
   /**
    * Opens {@code path} for random access.
    *
-   * @param knownLength the object's length when the caller knows it (from a listing), else null
+   * @param knownInfo the info of the object when the caller has it (its length from a listing, or the status
+   *                  {@link HoodieHadoopStorage#getVersionedPathInfo} returned), else null
    * @param readaheadBytes the read-ahead to set on the stream, or 0 to keep the file system's
    */
-  static SeekableDataInputStream open(HoodieStorage storage, StoragePath path, int bufferSize, Long knownLength,
+  static SeekableDataInputStream open(FileSystem fs, StoragePath path, int bufferSize, StoragePathInfo knownInfo,
                                       long readaheadBytes) throws IOException {
-    return open(storage, path, bufferSize, knownLength, readaheadBytes, null);
-  }
-
-  /** Uses a previously checked status, retaining its ETag/version for a connector's conditional GET. */
-  static SeekableDataInputStream open(HoodieStorage storage, StoragePath path, int bufferSize, Long knownLength,
-                                      long readaheadBytes, FileStatus checkedStatus) throws IOException {
-    Object fileSystem = storage.getFileSystem();
-    if (!(fileSystem instanceof FileSystem) || (knownLength == null && readaheadBytes <= 0 && checkedStatus == null)) {
-      // nothing to add to the storage's own open: open exactly as it does
-      return storage.openSeekable(path, bufferSize, false);
-    }
-    FileSystem fs = (FileSystem) fileSystem;
-    Path hadoopPath = new Path(path.toUri());
+    FileStatus checkedStatus = knownInfo instanceof HadoopStoragePathInfo ? ((HadoopStoragePathInfo) knownInfo).getFileStatus() : null;
+    Path hadoopPath = convertToHadoopPath(path);
     FSDataInputStream in;
     try {
-      in = checkedStatus != null && OPEN_FILE_API.available()
-          ? OPEN_FILE_API.open(fs, hadoopPath, checkedStatus, checkedStatus.getLen(), bufferSize)
-          : knownLength == null ? null : openWithKnownLength(fs, hadoopPath, knownLength, bufferSize);
+      if (checkedStatus != null) {
+        in = OPEN_FILE_API.available() ? OPEN_FILE_API.open(fs, hadoopPath, checkedStatus, checkedStatus.getLen(), bufferSize) : null;
+      } else {
+        in = knownInfo == null ? null : openWithKnownLength(fs, hadoopPath, knownInfo.getLength(), bufferSize);
+      }
       if (in == null) {
         in = fs.open(hadoopPath, bufferSize);
       }
     } catch (IOException e) {
-      // the same wrapping HoodieStorage#openSeekable applies, so a failure reads as it did before
+      // the wrapping of HadoopFSUtils#getFSDataInputStream, so a failure reads like one of the plain open
       throw new HoodieIOException(String.format("Exception creating input stream from file: %s", path), e);
     }
     try {
@@ -125,7 +120,7 @@ final class SourceObjectOpener {
     try {
       in.setReadahead(readaheadBytes);
     } catch (IOException | RuntimeException e) {
-      SourceFailures.rethrowJvmFailure(e);
+      ExceptionUtil.rethrowJvmFailure(e);
       // a stream without read-ahead (a local file: UnsupportedOperationException) reads as it always has
       LOG.debug("Stream does not take a read-ahead of {} bytes", readaheadBytes, e);
     }
@@ -187,7 +182,7 @@ final class SourceObjectOpener {
           String.class, String.class);
     } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
       if (!(e instanceof LinkageError)) {
-        SourceFailures.rethrowJvmFailure(e);
+        ExceptionUtil.rethrowJvmFailure(e);
       }
       LOG.debug("No S3AFileStatus for {}; opening it with a status request", path, e);
       return null;
@@ -197,7 +192,7 @@ final class SourceObjectOpener {
       Path qualified = fs.makeQualified(path);
       return (FileStatus) constructor.newInstance(length, 0L, qualified, fs.getDefaultBlockSize(qualified), null, null, null);
     } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-      SourceFailures.rethrowJvmFailure(e);
+      ExceptionUtil.rethrowJvmFailure(e);
       LOG.debug("Cannot construct S3AFileStatus for {}; opening it with a status request", path, e);
       return null;
     }
@@ -225,7 +220,7 @@ final class SourceObjectOpener {
             builder.getMethod("opt", String.class, String.class), builder.getMethod("build"));
       } catch (NoSuchMethodException | RuntimeException | LinkageError e) {
         if (!(e instanceof LinkageError)) {
-          SourceFailures.rethrowJvmFailure(e);
+          ExceptionUtil.rethrowJvmFailure(e);
         }
         return new OpenFileApi(null, null, null, null);
       }
@@ -244,7 +239,7 @@ final class SourceObjectOpener {
         builder = opt.invoke(builder, "fs.option.openfile.buffer.size", Integer.toString(bufferSize));
         future = build.invoke(builder);
       } catch (InvocationTargetException e) {
-        SourceFailures.rethrowJvmFailure(e);
+        ExceptionUtil.rethrowJvmFailure(e);
         Throwable cause = e.getCause();
         if (cause instanceof IOException) {
           throw (IOException) cause;
@@ -253,7 +248,7 @@ final class SourceObjectOpener {
         warnOnce("openFile refused the file status (" + cause + ")");
         return null;
       } catch (IllegalAccessException | RuntimeException e) {
-        SourceFailures.rethrowJvmFailure(e);
+        ExceptionUtil.rethrowJvmFailure(e);
         warnOnce("openFile is not callable (" + e + ")");
         return null;
       }
@@ -289,7 +284,7 @@ final class SourceObjectOpener {
 
     /** Unwraps a failed open: rethrows its cause, or returns null (after a warning) for an IllegalArgumentException. */
     private static FSDataInputStream openFailure(ExecutionException e, Path path) throws IOException {
-      SourceFailures.rethrowJvmFailure(e);
+      ExceptionUtil.rethrowJvmFailure(e);
       Throwable cause = e.getCause();
       while ((cause instanceof CompletionException || cause instanceof ExecutionException)
           && cause.getCause() != null) {
