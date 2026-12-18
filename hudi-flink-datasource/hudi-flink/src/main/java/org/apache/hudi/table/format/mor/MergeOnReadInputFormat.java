@@ -314,6 +314,12 @@ public class MergeOnReadInputFormat
       }
       return FormatUtils.getLanceRecordIterator(path, requiredSchema, hadoopConf);
     }
+    if (path.endsWith(HoodieFileFormat.ORC.getFileExtension())) {
+      if (requiredSchema == null) {
+        requiredSchema = HoodieSchemaCache.intern(HoodieSchema.parse(tableState.getRequiredSchema()));
+      }
+      return FormatUtils.getOrcRecordIterator(path, requiredSchema, hadoopConf);
+    }
 
     if (readFieldTypes == null) {
       HoodieSchema tableSchema = HoodieSchema.parse(tableState.getTableSchema());

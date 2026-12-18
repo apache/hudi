@@ -2803,6 +2803,40 @@ public class TestHoodieTableFileSystemView extends HoodieCommonTestHarness {
         fileSlice.getLogFiles().map(HoodieLogFile::getFileName).sorted().collect(Collectors.toList()));
   }
 
+  @Test
+  public void testMultiBaseFileFormatsIncludesAllFormatsAndMatchesEndsWith() throws IOException {
+    Properties props = new Properties();
+    props.setProperty(HoodieTableConfig.MULTIPLE_BASE_FILE_FORMATS_ENABLE.key(), "true");
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), props);
+    metaClient.reloadTableConfig();
+
+    String partitionPath = "2024/01/01";
+    String fullPartitionPath = basePath + "/" + partitionPath;
+    new File(fullPartitionPath).mkdirs();
+
+    String commitTime = "00000001";
+    String parquetFile = FSUtils.makeBaseFileName(commitTime, TEST_WRITE_TOKEN, "fg-parquet", HoodieFileFormat.PARQUET.getFileExtension());
+    String orcFile = FSUtils.makeBaseFileName(commitTime, TEST_WRITE_TOKEN, "fg-orc", HoodieFileFormat.ORC.getFileExtension());
+    String lanceFile = FSUtils.makeBaseFileName(commitTime, TEST_WRITE_TOKEN, "fg-lance", HoodieFileFormat.LANCE.getFileExtension());
+    String vortexFile = FSUtils.makeBaseFileName(commitTime, TEST_WRITE_TOKEN, "fg-vortex", HoodieFileFormat.VORTEX.getFileExtension());
+    String bogusFile = parquetFile + ".tmp";
+
+    new File(fullPartitionPath + "/" + parquetFile).createNewFile();
+    new File(fullPartitionPath + "/" + orcFile).createNewFile();
+    new File(fullPartitionPath + "/" + lanceFile).createNewFile();
+    new File(fullPartitionPath + "/" + vortexFile).createNewFile();
+    new File(fullPartitionPath + "/" + bogusFile).createNewFile();
+
+    new File(basePath + "/.hoodie/timeline/" + commitTime + "_" + commitTime + ".commit").createNewFile();
+    refreshFsView(false);
+
+    Set<String> listedBaseFiles = roView.getLatestBaseFiles(partitionPath)
+        .map(HoodieBaseFile::getFileName)
+        .collect(Collectors.toSet());
+    assertEquals(new HashSet<>(Arrays.asList(parquetFile, orcFile, lanceFile, vortexFile)), listedBaseFiles);
+    assertFalse(listedBaseFiles.contains(bogusFile));
+  }
+
   static class FileSystemViewExpectedState {
     Set<String> logFilesCurrentlyPresent = new HashSet<>();
     Set<String> baseFilesCurrentlyPresent = new HashSet<>();

@@ -226,8 +226,11 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
       // The Vortex reader returns rows only
       val vortexBatchSupported = false
 
+      // Multi-format tables can mix formats with incompatible ColumnVector implementations
+      // (e.g. Parquet OnHeapColumnVector vs ORC OrcAtomicColumnVector) or row-only readers
+      // (Lance, Vortex), so disable vectorized batch reads when multi-format is enabled.
       val formatSupportsBatch = if (isMultipleBaseFileFormatsEnabled) {
-        parquetBatchSupported && orcBatchSupported
+        false
       } else if (hoodieFileFormat == HoodieFileFormat.PARQUET) {
         parquetBatchSupported
       } else if (hoodieFileFormat == HoodieFileFormat.ORC) {
