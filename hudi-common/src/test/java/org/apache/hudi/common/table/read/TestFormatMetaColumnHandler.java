@@ -22,7 +22,6 @@ package org.apache.hudi.common.table.read;
 import org.apache.hudi.common.BaseFileColumnResolver;
 import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.avro.AvroRecordContext;
-import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieOperation;
 import org.apache.hudi.common.model.MetaFieldsMode;
@@ -107,7 +106,7 @@ class TestFormatMetaColumnHandler {
     HoodieTableConfig tableConfig = new HoodieTableConfig();
     tableConfig.setValue(HoodieTableConfig.META_FIELDS_MODE, MetaFieldsMode.NONE.name());
     tableConfig.setValue(HoodieTableConfig.RECORDKEY_FIELDS, "key");
-    return new AvroRecordContext(tableConfig, null, new TypedProperties());
+    return new AvroRecordContext(tableConfig, null);
   }
 
   /**
