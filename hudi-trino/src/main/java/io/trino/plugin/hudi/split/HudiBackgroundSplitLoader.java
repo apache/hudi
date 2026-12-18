@@ -29,6 +29,7 @@ import io.trino.plugin.hudi.HudiTableHandle;
 import io.trino.plugin.hudi.partition.HiveHudiPartitionInfo;
 import io.trino.plugin.hudi.partition.HudiPartitionInfoLoader;
 import io.trino.plugin.hudi.query.HudiDirectoryLister;
+import io.trino.plugin.hudi.query.HudiSnapshotDirectoryLister;
 import io.trino.plugin.hudi.query.index.HudiPartitionStatsIndexSupport;
 import io.trino.plugin.hudi.query.index.IndexSupportFactory;
 import io.trino.spi.connector.ConnectorSession;
@@ -78,7 +79,7 @@ public class HudiBackgroundSplitLoader
     public static final String EQUALS_STR = "=";
 
     private final HudiTableHandle tableHandle;
-    private final HudiDirectoryLister hudiDirectoryLister;
+    private final ConnectorSession session;
     private final AsyncQueue<ConnectorSplit> asyncQueue;
     private final Executor executor;
     private final int splitGeneratorNumThreads;
@@ -94,7 +95,6 @@ public class HudiBackgroundSplitLoader
     public HudiBackgroundSplitLoader(
             ConnectorSession session,
             HudiTableHandle tableHandle,
-            HudiDirectoryLister hudiDirectoryLister,
             AsyncQueue<ConnectorSplit> asyncQueue,
             ExecutorService executor,
             HudiSplitWeightProvider hudiSplitWeightProvider,
@@ -104,7 +104,7 @@ public class HudiBackgroundSplitLoader
             Consumer<Throwable> errorListener)
     {
         this.tableHandle = requireNonNull(tableHandle, "tableHandle is null");
-        this.hudiDirectoryLister = requireNonNull(hudiDirectoryLister, "hudiDirectoryLister is null");
+        this.session = requireNonNull(session, "session is null");
         this.asyncQueue = requireNonNull(asyncQueue, "asyncQueue is null");
         this.splitGeneratorNumThreads = getSplitGeneratorParallelism(session);
         this.hudiSplitFactory = new HudiSplitFactory(tableHandle, hudiSplitWeightProvider, getTargetSplitSize(session));
@@ -145,6 +145,13 @@ public class HudiBackgroundSplitLoader
             asyncQueue.finish();
             return;
         }
+
+        // Capture the selected paths before any generator starts draining the queue.
+        List<String> partitionPaths = enableMetadataTable
+                ? partitionQueue.stream().map(HiveHudiPartitionInfo::getRelativePartitionPath).toList()
+                : List.of();
+        HudiDirectoryLister hudiDirectoryLister = new HudiSnapshotDirectoryLister(
+                session, tableHandle, enableMetadataTable, lazyTableMetadata, partitionPaths);
 
         List<HudiPartitionInfoLoader> splitGenerators = new ArrayList<>();
         List<ListenableFuture<Void>> futures = new ArrayList<>();
