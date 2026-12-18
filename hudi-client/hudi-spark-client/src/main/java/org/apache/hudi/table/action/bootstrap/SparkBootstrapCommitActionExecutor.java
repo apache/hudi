@@ -25,10 +25,13 @@ import org.apache.hudi.client.bootstrap.BootstrapWriteStatus;
 import org.apache.hudi.client.bootstrap.FullRecordBootstrapDataProvider;
 import org.apache.hudi.client.bootstrap.HoodieBootstrapSchemaProvider;
 import org.apache.hudi.client.bootstrap.HoodieSparkBootstrapSchemaProvider;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.client.bootstrap.selector.BootstrapModeSelector;
 import org.apache.hudi.client.bootstrap.translator.BootstrapPartitionPathTranslator;
+import org.apache.hudi.client.bootstrap.translator.IdentityBootstrapPartitionPathTranslator;
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
 import org.apache.hudi.client.utils.SparkValidatorUtils;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.data.HoodieData;
@@ -37,6 +40,7 @@ import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstant.State;
@@ -45,14 +49,17 @@ import org.apache.hudi.common.util.CommitUtils;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ReflectionUtils;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.data.HoodieJavaRDD;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.keygen.KeyGeneratorInterface;
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.table.action.commit.BaseCommitActionExecutor;
@@ -66,14 +73,19 @@ import org.apache.spark.api.java.JavaRDD;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.client.bootstrap.BootstrapMode.FULL_RECORD;
 import static org.apache.hudi.client.bootstrap.BootstrapMode.METADATA_ONLY;
+import static org.apache.hudi.client.bootstrap.BootstrapMode.REGISTER_ONLY;
 import static org.apache.hudi.common.util.ValidationUtils.checkArgument;
 import static org.apache.hudi.config.HoodieWriteConfig.WRITE_STATUS_STORAGE_LEVEL_VALUE;
 import static org.apache.hudi.table.action.bootstrap.MetadataBootstrapHandlerFactory.getMetadataHandler;
@@ -115,17 +127,32 @@ public class SparkBootstrapCommitActionExecutor<T>
       HoodieTableMetaClient metaClient = table.getMetaClient();
       Option<HoodieInstant> completedInstant =
           metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
-      checkArgument(!completedInstant.isPresent(),
+      Map<BootstrapMode, List<Pair<String, List<HoodieFileStatus>>>> partitionSelections = listAndProcessSourcePartitions(completedInstant.isPresent());
+      partitionSelections.values().removeIf(List::isEmpty);
+      boolean registerOnly = !partitionSelections.isEmpty() && partitionSelections.keySet().stream().allMatch(REGISTER_ONLY::equals);
+      // Registering more partitions in place does not rewrite anything, so it may run on a table that has data.
+      checkArgument(!completedInstant.isPresent() || registerOnly || partitionSelections.isEmpty(),
           "Active Timeline is expected to be empty for bootstrap to be performed. "
               + "If you want to re-bootstrap, please rollback bootstrap first !!");
-      Map<BootstrapMode, List<Pair<String, List<HoodieFileStatus>>>> partitionSelections = listAndProcessSourcePartitions();
+      if (partitionSelections.isEmpty()) {
+        log.info("No partitions of {} left to bootstrap into {}", config.getBootstrapSourceBasePath(), config.getBasePath());
+        return new HoodieBootstrapWriteMetadata(Option.empty(), Option.empty(), Collections.emptyList());
+      }
+      if (partitionSelections.containsKey(REGISTER_ONLY)) {
+        // fail before anything is rewritten, rather than once the other partitions are bootstrapped
+        ZeroCopyBootstrapPartitionRegistrar.validateMetadataConfig(config, metaClient);
+        ZeroCopyBootstrapPartitionRegistrar.validateOnlyFilesMetadataPartition(metaClient);
+      }
 
       // First run metadata bootstrap which will auto commit
       Option<HoodieWriteMetadata<HoodieData<WriteStatus>>> metadataResult = metadataBootstrap(partitionSelections.get(METADATA_ONLY));
       // if there are full bootstrap to be performed, perform that too
       Option<HoodieWriteMetadata<HoodieData<WriteStatus>>> fullBootstrapResult = fullBootstrap(partitionSelections.get(FULL_RECORD));
+      // partitions registered in place (zero copy bootstrap) are registered by the write client, once the above completed
+      List<String> registerOnlyPartitions = partitionSelections.getOrDefault(REGISTER_ONLY, Collections.emptyList()).stream()
+          .map(Pair::getKey).collect(Collectors.toList());
 
-      return new HoodieBootstrapWriteMetadata(metadataResult, fullBootstrapResult);
+      return new HoodieBootstrapWriteMetadata(metadataResult, fullBootstrapResult, registerOnlyPartitions);
     } catch (IOException ioe) {
       throw new HoodieIOException(ioe.getMessage(), ioe);
     }
@@ -269,19 +296,52 @@ public class SparkBootstrapCommitActionExecutor<T>
    * @return
    * @throws IOException
    */
-  private Map<BootstrapMode, List<Pair<String, List<HoodieFileStatus>>>> listAndProcessSourcePartitions() throws IOException {
+  private Map<BootstrapMode, List<Pair<String, List<HoodieFileStatus>>>> listAndProcessSourcePartitions(boolean tableHasData) throws IOException {
     List<Pair<String, List<HoodieFileStatus>>> folders = BootstrapUtils.getAllLeafFoldersWithFiles(
         table.getBaseFileFormat(), bootstrapSourceStorage, config.getBootstrapSourceBasePath(), context);
-
-    log.info("Fetching Bootstrap Schema !!");
-    HoodieBootstrapSchemaProvider sourceSchemaProvider = new HoodieSparkBootstrapSchemaProvider(config);
-    bootstrapSchema = sourceSchemaProvider.getBootstrapSchema(context, folders).toString();
-    log.info("Bootstrap Schema :{}", bootstrapSchema);
+    if (tableHasData) {
+      // Bootstrapping a table that has data only registers more partitions in place: those already registered or
+      // already under the table are left out.
+      HoodieTableMetaClient metaClient = table.getMetaClient();
+      ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
+      List<Pair<String, List<HoodieFileStatus>>> remaining = new ArrayList<>();
+      for (Pair<String, List<HoodieFileStatus>> folder : folders) {
+        if (!registry.contains(folder.getKey()) && !metaClient.getStorage().exists(new StoragePath(metaClient.getBasePath(), folder.getKey()))) {
+          remaining.add(folder);
+        }
+      }
+      folders = remaining;
+      if (folders.isEmpty()) {
+        return Collections.emptyMap();
+      }
+    }
 
     BootstrapModeSelector selector =
         (BootstrapModeSelector) ReflectionUtils.loadClass(config.getBootstrapModeSelectorClass(), config);
 
     Map<BootstrapMode, List<String>> result = selector.select(folders);
+
+    // The files of partitions registered in place are only listed, never read: they may sit in an archival storage tier.
+    // So the schema comes from the partitions that are rewritten, or else from the write config.
+    Set<String> registerOnlyPartitions = new HashSet<>(result.getOrDefault(REGISTER_ONLY, Collections.emptyList()));
+    if (!registerOnlyPartitions.isEmpty() && !IdentityBootstrapPartitionPathTranslator.class.getName().equals(config.getBootstrapPartitionPathTranslatorClass())) {
+      throw new HoodieNotSupportedException("Bootstrap mode " + REGISTER_ONLY + " does not support a partition path translator: "
+          + config.getBootstrapPartitionPathTranslatorClass());
+    }
+    List<Pair<String, List<HoodieFileStatus>>> foldersToRewrite = folders.stream()
+        .filter(folder -> !registerOnlyPartitions.contains(folder.getKey())).collect(Collectors.toList());
+    log.info("Fetching Bootstrap Schema !!");
+    if (!registerOnlyPartitions.isEmpty() && foldersToRewrite.isEmpty()) {
+      if (StringUtils.isNullOrEmpty(config.getSchema())) {
+        throw new HoodieException("Bootstrap mode " + REGISTER_ONLY + " never reads the files it registers, so the schema must be "
+            + "provided in the write config (" + HoodieWriteConfig.AVRO_SCHEMA_STRING.key() + ")");
+      }
+      bootstrapSchema = HoodieSchema.parse(config.getSchema()).toString();
+    } else {
+      HoodieBootstrapSchemaProvider sourceSchemaProvider = new HoodieSparkBootstrapSchemaProvider(config);
+      bootstrapSchema = sourceSchemaProvider.getBootstrapSchema(context, foldersToRewrite).toString();
+    }
+    log.info("Bootstrap Schema :{}", bootstrapSchema);
 
     Map<String, List<HoodieFileStatus>> partitionToFiles = folders.stream().collect(
         Collectors.toMap(Pair::getKey, Pair::getValue));

@@ -25,6 +25,7 @@ import org.apache.hudi.avro.model.HoodieRestoreMetadata;
 import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.callback.common.WriteStatusValidator;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.client.embedded.EmbeddedTimelineService;
 import org.apache.hudi.client.heartbeat.WriterHeartbeatUtils;
 import org.apache.hudi.client.transaction.TransactionManager;
@@ -97,6 +98,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.BulkInsertPartitioner;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.bootstrap.HoodieBootstrapWriteMetadata;
 import org.apache.hudi.table.action.commit.BaseWriteHelper;
 import org.apache.hudi.table.action.commit.CommitMetadataResolverFactory;
 import org.apache.hudi.table.action.restore.RestoreUtils;
@@ -447,6 +449,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload
     HoodieTable table = createTable(config);
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
+    ZeroCopyBootstrapPartitionRegistrar.validateWrite(table.getMetaClient(), metadata);
 
     // Merge rolling metadata after conflict resolution, still within the lock
     mergeRollingMetadata(table, metadata);
@@ -468,8 +471,22 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
       throw new HoodieException("Cannot bootstrap the table in multi-writer mode");
     }
     HoodieTable<T, I, K, O> table = initTable(WriteOperationType.UPSERT, Option.ofNullable(HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS));
-    tableServiceClient.rollbackFailedBootstrap();
-    table.bootstrap(context, extraMetadata);
+    if (table.getMetaClient().getCommitsTimeline().filterCompletedInstants()
+        .findInstantsAfter(HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS).empty()) {
+      // Only a failed bootstrap is rolled back. A table with data written after its bootstrap may only register more
+      // partitions in place, and its metadata table must be kept.
+      tableServiceClient.rollbackFailedBootstrap();
+    }
+    registerOnlyBootstrapPartitions(table.bootstrap(context, extraMetadata));
+  }
+
+  /**
+   * Registers in place the partitions bootstrap selected for {@link org.apache.hudi.client.bootstrap.BootstrapMode#REGISTER_ONLY}.
+   */
+  protected void registerOnlyBootstrapPartitions(HoodieBootstrapWriteMetadata<?> bootstrapResult) {
+    if (bootstrapResult != null && bootstrapResult.getRegisterOnlyPartitions() != null && !bootstrapResult.getRegisterOnlyPartitions().isEmpty()) {
+      ZeroCopyBootstrapPartitionRegistrar.register(this, Option.ofNullable(config.getBootstrapSourceBasePath()), bootstrapResult.getRegisterOnlyPartitions());
+    }
   }
 
   /**
