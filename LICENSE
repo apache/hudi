@@ -550,3 +550,6 @@ The test resources of hudi-utilities include public-domain material:
   hudi-utilities/src/test/fixtures/video-fixtures.zip. LibriVox recordings are in the public domain.
 - A transcript of the first 180 s of the same LibriVox recording, under
   hudi-utilities/src/test/resources/org/apache/hudi/utilities/unstructured/embedding/audio/transcript/. Public domain.
+- Passages of "The Selfish Giant" from Project Gutenberg eBook #902, "The Happy Prince, and Other Tales"
+  (https://www.gutenberg.org/ebooks/902), under
+  hudi-utilities/src/test/resources/org/apache/hudi/utilities/unstructured/embedding/audio/whisper/. Public domain.
