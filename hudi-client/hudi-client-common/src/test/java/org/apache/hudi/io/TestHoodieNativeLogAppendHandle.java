@@ -422,6 +422,8 @@ public class TestHoodieNativeLogAppendHandle {
     when(metaClient.getTableConfig()).thenReturn(tableConfig);
     when(metaClient.getIndexMetadata()).thenReturn(Option.empty());
     when(tableConfig.getTableVersion()).thenReturn(HoodieTableVersion.TEN);
+    when(tableConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))
+        .thenReturn(HoodieTableConfig.TABLE_FORMAT.defaultValue());
     when(tableConfig.getRecordMergeMode()).thenReturn(RecordMergeMode.COMMIT_TIME_ORDERING);
     when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
     return table;
