@@ -32,6 +32,7 @@ import org.apache.hudi.common.util.Option
 import org.apache.hudi.common.util.StringUtils.isNullOrEmpty
 import org.apache.hudi.config.{HoodieCleanConfig, HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.{ExceptionUtil, HoodieAppendException, HoodieException, HoodieUpgradeDowngradeException}
+import org.apache.hudi.functional.WriteScenarioTestUtils.{baseFileRowCounts, commitCounts, completedActions, lastCommitStats, latestFileIds, latestFileSlices, rec, scenarioOpts, snapshotRows, tableRow, writeRecords, CommitCounts}
 import org.apache.hudi.index.HoodieIndex.IndexType
 import org.apache.hudi.keygen.constant.KeyGeneratorType
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.{metadataPartitionExists, PARTITION_NAME_SECONDARY_INDEX_PREFIX}
@@ -2731,6 +2732,194 @@ class TestMORDataSource extends HoodieSparkClientTestBase with SparkDatasetMixin
       assertEquals(100, BigDecimal(rows.head.get(1).toString).toInt)
     }
   }
+
+  /**
+   * Updates of records in two partitions append a log file to the file group of each partition, a delete appends
+   * another, and compaction merges the log files into new base files and counts the updates and deletes it applied.
+   */
+  @Test
+  def testUpdatesAndDeletesAcrossPartitionsThenCompaction(): Unit = {
+    val opts = scenarioOpts("MERGE_ON_READ") + (HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE")
+    writeRecords(spark, basePath, (1 to 6).map(i => rec(s"$i", 1, "p1", "a")) ++ (7 to 10).map(i => rec(s"$i", 1, "p2", "a")),
+      UPSERT_OPERATION_OPT_VAL, opts)
+    assertEquals(CommitCounts("deltacommit", 10, 0, 0), commitCounts(lastCommitStats(basePath)))
+    assertEquals(Seq(0, 0), Seq("p1", "p2").map(logFileCount))
+
+    writeRecords(spark, basePath, (1 to 8).map(i => rec(s"$i", 2, if (i <= 6) "p1" else "p2", "b")),
+      UPSERT_OPERATION_OPT_VAL, opts)
+    assertEquals(CommitCounts("deltacommit", 0, 8, 0), commitCounts(lastCommitStats(basePath)))
+    assertEquals(Seq(1, 1), Seq("p1", "p2").map(logFileCount))
+
+    writeRecords(spark, basePath, Seq(rec("9", 3, "p2", "x"), rec("10", 3, "p2", "x")), DELETE_OPERATION_OPT_VAL,
+      opts ++ Map(HoodieCompactionConfig.INLINE_COMPACT.key -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "3"))
+    assertEquals(CommitCounts("deltacommit", 0, 0, 2), commitCounts(lastCommitStats(basePath, 1)))
+    val compactionStats = lastCommitStats(basePath)
+    assertEquals((CommitCounts("commit", 0, 8, 2), WriteOperationType.COMPACT),
+      (commitCounts(compactionStats), compactionStats.operation))
+    assertEquals(Seq("deltacommit", "deltacommit", "deltacommit", "commit"), completedActions(basePath))
+    assertEquals(Seq(0, 0), Seq("p1", "p2").map(logFileCount))
+    assertEquals(Seq(6L, 2L), Seq("p1", "p2").flatMap(baseFileRowCounts(spark, basePath, _)))
+    assertEquals((1 to 8).map(i => tableRow(s"$i", if (i <= 6) "p1" else "p2", 2, "b")).sorted, snapshotRows(spark, basePath))
+  }
+
+  /**
+   * Inserts pack a small base file without log files through a merge that also takes the updates of the file group,
+   * updates alone go to a log file, and a file group with a log file takes no more inserts until it is compacted.
+   */
+  @Test
+  def testSmallFileHandlingOnMergeOnRead(): Unit = {
+    val opts = scenarioOpts("MERGE_ON_READ") + (HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE")
+    writeRecords(spark, basePath, (1 to 4).map(i => rec(s"$i", 1, "p1", "a")), UPSERT_OPERATION_OPT_VAL, opts)
+    val fileId = latestFileIds(basePath, "p1").head
+
+    writeRecords(spark, basePath, Seq(rec("1", 2, "p1", "b"), rec("5", 2, "p1", "a"), rec("6", 2, "p1", "a")),
+      UPSERT_OPERATION_OPT_VAL, opts)
+    val padStats = lastCommitStats(basePath)
+    assertEquals((CommitCounts("deltacommit", 2, 1, 0), Set(fileId)), (commitCounts(padStats), padStats.fileIds))
+    assertEquals((Set(fileId), 0), (latestFileIds(basePath, "p1"), logFileCount("p1")))
+    assertEquals(Seq(6L), baseFileRowCounts(spark, basePath, "p1"))
+
+    writeRecords(spark, basePath, Seq(rec("2", 3, "p1", "b")), UPSERT_OPERATION_OPT_VAL, opts)
+    assertEquals(CommitCounts("deltacommit", 0, 1, 0), commitCounts(lastCommitStats(basePath)))
+    assertEquals((Set(fileId), 1), (latestFileIds(basePath, "p1"), logFileCount("p1")))
+
+    writeRecords(spark, basePath, Seq(rec("7", 4, "p1", "a")), UPSERT_OPERATION_OPT_VAL, opts)
+    val newFileGroupStats = lastCommitStats(basePath)
+    assertEquals(CommitCounts("deltacommit", 1, 0, 0), commitCounts(newFileGroupStats))
+    assertEquals(newFileGroupStats.fileIds + fileId, latestFileIds(basePath, "p1"))
+    assertEquals(2, latestFileIds(basePath, "p1").size)
+
+    writeRecords(spark, basePath, Seq(rec("3", 5, "p1", "b")), UPSERT_OPERATION_OPT_VAL,
+      opts ++ Map(HoodieCompactionConfig.INLINE_COMPACT.key -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"))
+    assertEquals("commit", lastCommitStats(basePath).action)
+    assertEquals(0, logFileCount("p1"))
+    assertEquals(Seq(1L, 6L), baseFileRowCounts(spark, basePath, "p1"))
+    assertEquals(Seq(tableRow("1", "p1", 2, "b"), tableRow("2", "p1", 3, "b"), tableRow("3", "p1", 5, "b"),
+      tableRow("4", "p1", 1, "a"), tableRow("5", "p1", 2, "a"), tableRow("6", "p1", 2, "a"), tableRow("7", "p1", 4, "a")),
+      snapshotRows(spark, basePath))
+  }
+
+  /**
+   * With a bucket index of one bucket per partition, the inserts of later writes go to the file group of the bucket,
+   * and compaction merges them into its base file.
+   */
+  @Test
+  def testInsertsIntoTheBucketOfABucketIndex(): Unit = {
+    val opts = scenarioOpts("MERGE_ON_READ") ++ Map(
+      HoodieIndexConfig.INDEX_TYPE.key -> "BUCKET",
+      HoodieIndexConfig.BUCKET_INDEX_NUM_BUCKETS.key -> "1",
+      HoodieIndexConfig.BUCKET_INDEX_HASH_FIELD.key -> "id")
+    writeRecords(spark, basePath, Seq(rec("1", 1, "p1", "a"), rec("2", 1, "p1", "a")), INSERT_OPERATION_OPT_VAL, opts)
+    val fileIds = latestFileIds(basePath, "p1")
+    assertEquals(1, fileIds.size)
+    val logFilesBefore = logFileCount("p1")
+
+    writeRecords(spark, basePath, Seq(rec("3", 2, "p1", "a")), INSERT_OPERATION_OPT_VAL, opts)
+    val stats = lastCommitStats(basePath)
+    assertEquals(("deltacommit", fileIds), (stats.action, stats.fileIds))
+    assertEquals(fileIds, latestFileIds(basePath, "p1"))
+    assertEquals(logFilesBefore + 1, logFileCount("p1"))
+
+    writeRecords(spark, basePath, Seq(rec("4", 3, "p1", "a")), INSERT_OPERATION_OPT_VAL,
+      opts ++ Map(HoodieCompactionConfig.INLINE_COMPACT.key -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"))
+    assertEquals("commit", lastCommitStats(basePath).action)
+    assertEquals((fileIds, 0), (latestFileIds(basePath, "p1"), logFileCount("p1")))
+    assertEquals(Seq(4L), baseFileRowCounts(spark, basePath, "p1"))
+    assertEquals(Seq(tableRow("1", "p1", 1, "a"), tableRow("2", "p1", 1, "a"), tableRow("3", "p1", 2, "a"),
+      tableRow("4", "p1", 3, "a")), snapshotRows(spark, basePath))
+  }
+
+  /**
+   * An insert overwrite replaces the file groups of the partition with their log files, compaction leaves the replaced
+   * file groups alone, and delete partition replaces the file groups of a partition with log files.
+   */
+  @Test
+  def testInsertOverwriteThenCompactionAndDeletePartition(): Unit = {
+    val opts = scenarioOpts("MERGE_ON_READ") + (HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE")
+    writeRecords(spark, basePath, (1 to 3).map(i => rec(s"$i", 1, "p1", "a")) :+ rec("4", 1, "p2", "a"),
+      UPSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("1", 2, "p1", "b")), UPSERT_OPERATION_OPT_VAL, opts)
+    val p1Before = latestFileIds(basePath, "p1")
+    val p2Before = latestFileIds(basePath, "p2")
+    assertEquals(1, logFileCount("p1"))
+
+    writeRecords(spark, basePath, Seq(rec("5", 3, "p1", "a")), INSERT_OVERWRITE_OPERATION_OPT_VAL, opts)
+    val overwriteStats = lastCommitStats(basePath)
+    assertEquals(CommitCounts("replacecommit", 1, 0, 0), commitCounts(overwriteStats))
+    assertEquals(Map("p1" -> p1Before), overwriteStats.partitionToReplacedFileIds)
+    val p1After = latestFileIds(basePath, "p1")
+    assertEquals(overwriteStats.fileIds, p1After)
+    assertTrue(p1After.intersect(p1Before).isEmpty)
+
+    writeRecords(spark, basePath, Seq(rec("5", 4, "p1", "b")), UPSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("4", 5, "p2", "b")), UPSERT_OPERATION_OPT_VAL,
+      opts ++ Map(HoodieCompactionConfig.INLINE_COMPACT.key -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"))
+    val compactionStats = lastCommitStats(basePath)
+    assertEquals((CommitCounts("commit", 0, 2, 0), p1After ++ p2Before), (commitCounts(compactionStats), compactionStats.fileIds))
+    assertEquals(Seq(0, 0), Seq("p1", "p2").map(logFileCount))
+    assertEquals(Seq(tableRow("4", "p2", 5, "b"), tableRow("5", "p1", 4, "b")), snapshotRows(spark, basePath))
+
+    writeRecords(spark, basePath, Seq(rec("4", 6, "p2", "c")), UPSERT_OPERATION_OPT_VAL, opts)
+    assertEquals(1, logFileCount("p2"))
+    writeRecords(spark, basePath, Seq.empty, DELETE_PARTITION_OPERATION_OPT_VAL,
+      opts + (DataSourceWriteOptions.PARTITIONS_TO_DELETE.key -> "p2"))
+    val deletePartitionStats = lastCommitStats(basePath)
+    assertEquals(("replacecommit", WriteOperationType.DELETE_PARTITION), (deletePartitionStats.action, deletePartitionStats.operation))
+    assertEquals(Map("p2" -> p2Before), deletePartitionStats.partitionToReplacedFileIds)
+    assertEquals(Seq(tableRow("5", "p1", 4, "b")), snapshotRows(spark, basePath))
+  }
+
+  /**
+   * Inline compaction runs on each write that meets its trigger, the number of delta commits since the last compaction,
+   * the time since then, either of them or both, and only when a file group has log files; the compacted base file holds the record
+   * the ordering of the table picks, so a later update with a lower ordering value wins under commit time ordering.
+   * Inline log compaction runs once a file group has as many log files as its threshold, and adds one log file.
+   */
+  @ParameterizedTest
+  @CsvSource(value = Array(
+    "NUM_COMMITS,3,3600,EVENT_TIME_ORDERING,deltacommit deltacommit deltacommit commit deltacommit",
+    "NUM_COMMITS,3,3600,COMMIT_TIME_ORDERING,deltacommit deltacommit deltacommit commit deltacommit",
+    "NUM_AND_TIME,1,3600,EVENT_TIME_ORDERING,deltacommit deltacommit deltacommit deltacommit",
+    "NUM_AND_TIME,3,0,EVENT_TIME_ORDERING,deltacommit deltacommit deltacommit commit deltacommit",
+    "NUM_OR_TIME,10,0,COMMIT_TIME_ORDERING,deltacommit deltacommit commit deltacommit commit deltacommit commit",
+    "NUM_OR_TIME,3,3600,EVENT_TIME_ORDERING,deltacommit deltacommit deltacommit commit deltacommit",
+    "TIME_ELAPSED,10,0,COMMIT_TIME_ORDERING,deltacommit deltacommit commit deltacommit commit deltacommit commit",
+    "LOG_COMPACTION,3,0,EVENT_TIME_ORDERING,deltacommit deltacommit deltacommit deltacommit deltacommit"))
+  def testInlineCompactionTriggers(strategy: String, deltaCommits: Int, seconds: Int, mergeMode: String,
+                                   expectedActions: String): Unit = {
+    val logCompaction = strategy == "LOG_COMPACTION"
+    val compactionOpts = if (logCompaction) Map(
+      HoodieCompactionConfig.INLINE_LOG_COMPACT.key -> "true",
+      HoodieCompactionConfig.LOG_COMPACTION_BLOCKS_THRESHOLD.key -> deltaCommits.toString)
+    else Map(
+      HoodieCompactionConfig.INLINE_COMPACT.key -> "true",
+      HoodieCompactionConfig.INLINE_COMPACT_TRIGGER_STRATEGY.key -> strategy,
+      HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> deltaCommits.toString,
+      HoodieCompactionConfig.INLINE_COMPACT_TIME_DELTA_SECONDS.key -> seconds.toString)
+    val opts = scenarioOpts("MERGE_ON_READ") ++ compactionOpts ++ Map(
+      HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE",
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> mergeMode)
+    writeRecords(spark, basePath, (1 to 4).map(i => rec(s"$i", 10, "p1", "a")), UPSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("1", 5, "p1", "b"), rec("2", 5, "p1", "b")), UPSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("1", 7, "p1", "c"), rec("2", 7, "p1", "c")), UPSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("3", 12, "p1", "d")), UPSERT_OPERATION_OPT_VAL, opts)
+
+    assertEquals(expectedActions.split(" ").toSeq, completedActions(basePath))
+    if (logCompaction) {
+      // the log files of the three updates, and the one log compaction wrote
+      assertEquals((WriteOperationType.LOG_COMPACT, 4), (lastCommitStats(basePath).operation, logFileCount("p1")))
+    }
+    val (ts, value) = if (mergeMode == RecordMergeMode.COMMIT_TIME_ORDERING.name) (7, "c") else (10, "a")
+    assertEquals(Seq(tableRow("1", "p1", ts, value), tableRow("2", "p1", ts, value), tableRow("3", "p1", 12, "d"),
+      tableRow("4", "p1", 10, "a")), snapshotRows(spark, basePath))
+  }
+
+  private def logFileCount(partition: String): Int =
+    latestFileSlices(basePath, partition).map(_.getLogFiles.count().toInt).sum
 }
 
 object TestMORDataSource {
