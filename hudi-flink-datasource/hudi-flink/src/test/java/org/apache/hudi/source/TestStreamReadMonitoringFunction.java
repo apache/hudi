@@ -46,6 +46,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.checkpoint.OperatorSubtaskState;
 import org.apache.flink.runtime.io.network.api.writer.ResultPartitionWriter;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
+import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.util.AbstractStreamOperatorTestHarness;
 import org.apache.flink.table.data.RowData;
@@ -552,7 +553,40 @@ public class TestStreamReadMonitoringFunction {
 
   @ParameterizedTest
   @ValueSource(ints = {128, 256})
-  void testFileIdBatchesUseRuntimeKeyGroups(int maxParallelism) throws Exception {
+  void testAlignedFileIdBatchesFillAcrossCommitsPerReader(int maxParallelism) throws Exception {
+    int readers = 4;
+    conf.set(FlinkOptions.READ_TASKS, 2);
+    // A backlog of small commits used to send nearly one copy of the snapshot per split.
+    List<MergeOnReadInputSplit> splits = IntStream.range(0, 1024)
+        .mapToObj(i -> newSplit(i, Option.empty(), String.valueOf(1000 + i / 8)))
+        .collect(Collectors.toList());
+    CollectingSourceContext context = new CollectingSourceContext();
+    StreamReadMonitoringFunction function = TestUtils.getMonitorFunc(conf);
+    try (AbstractStreamOperatorTestHarness<SplitBatch> harness = createHarness(function, readers, maxParallelism)) {
+      harness.open();
+      function.forwardSplits(context, StreamerUtil.createMetaClient(conf), splits);
+    }
+
+    int limit = StreamReadMonitoringFunction.MAX_SPLITS_PER_BATCH;
+    IntStream.range(0, readers).forEach(reader -> {
+      List<MergeOnReadInputSplit> expected = splits.stream()
+          .filter(split -> KeyGroupRangeAssignment.assignKeyToParallelOperator(split.getFileId(), maxParallelism, readers) == reader)
+          .collect(Collectors.toList());
+      List<SplitBatch> batches = context.batches.stream()
+          .filter(batch -> KeyGroupRangeAssignment.assignKeyToParallelOperator(batch.getRoutingFileId(), maxParallelism, readers) == reader)
+          .collect(Collectors.toList());
+      assertEquals((expected.size() + limit - 1) / limit, batches.size());
+      for (int i = 0; i < batches.size(); i++) {
+        SplitBatch batch = batches.get(i);
+        assertNull(batch.getReaderId());
+        assertEquals(expected.subList(i * limit, Math.min((i + 1) * limit, expected.size())), batch.getSplits());
+      }
+    });
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {128, 256})
+  void testUnalignedFileIdBatchesUseRuntimeKeyGroups(int maxParallelism) throws Exception {
     conf.set(FlinkOptions.READ_TASKS, 4);
     List<MergeOnReadInputSplit> splits = IntStream.range(0, 512)
         .mapToObj(i -> newSplit(i, Option.empty())).collect(Collectors.toList());
@@ -560,6 +594,12 @@ public class TestStreamReadMonitoringFunction {
     StreamReadMonitoringFunction function = TestUtils.getMonitorFunc(conf);
     // Two readers default to 128 key groups, but a restored checkpoint can retain 256.
     try (AbstractStreamOperatorTestHarness<SplitBatch> harness = createHarness(function, 2, maxParallelism)) {
+      CheckpointConfig checkpoints = new CheckpointConfig();
+      checkpoints.setCheckpointInterval(1000);
+      checkpoints.enableUnalignedCheckpoints();
+      // Flink 2.2 moved this setting from the stream configuration to the job configuration.
+      harness.getStreamConfig().getConfiguration().addAll(checkpoints.toConfiguration());
+      harness.getEnvironment().getJobConfiguration().addAll(checkpoints.toConfiguration());
       harness.open();
       function.forwardSplits(context, StreamerUtil.createMetaClient(conf), splits);
     }
@@ -581,7 +621,7 @@ public class TestStreamReadMonitoringFunction {
   }
 
   @Test
-  void testFileIdBatchesPreserveCommitOrderAcrossKeyGroups() throws IOException {
+  void testUnalignedFileIdBatchesPreserveCommitOrderAcrossKeyGroups() throws IOException {
     conf.set(FlinkOptions.READ_TASKS, 4);
     // At max parallelism 128, file2 and file7 share group 112. Group 119 also belongs to reader 3.
     List<MergeOnReadInputSplit> splits = List.of(
@@ -589,7 +629,9 @@ public class TestStreamReadMonitoringFunction {
         newSplit(5, Option.empty(), "002"),
         newSplit(7, Option.empty(), "003"));
     CollectingSourceContext context = new CollectingSourceContext();
-    TestUtils.getMonitorFunc(conf, 128).forwardSplits(context, StreamerUtil.createMetaClient(conf), splits);
+    StreamReadMonitoringFunction function = TestUtils.getMonitorFunc(conf);
+    function.initializeSplitAssigner(4, 128, true);
+    function.forwardSplits(context, StreamerUtil.createMetaClient(conf), splits);
 
     assertEquals(splits, context.splits);
     assertEquals(3, context.batches.size());

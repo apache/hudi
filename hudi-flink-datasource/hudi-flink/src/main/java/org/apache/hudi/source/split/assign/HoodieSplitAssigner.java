@@ -19,6 +19,7 @@
 package org.apache.hudi.source.split.assign;
 
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 
 /** Assigns legacy and Source V2 splits to reader subtasks. */
 public interface HoodieSplitAssigner {
@@ -28,4 +29,9 @@ public interface HoodieSplitAssigner {
   }
 
   int assign(int splitNumber, String partitionPath, String fileId);
+
+  /** Legacy splits normally batch by destination reader, including across commit boundaries. */
+  default int batchKey(MergeOnReadInputSplit split, boolean byKeyGroup) {
+    return assign(split.getSplitNumber(), split.getPartitionPath(), split.getFileId());
+  }
 }

@@ -18,6 +18,8 @@
 
 package org.apache.hudi.source;
 
+import org.apache.hudi.utils.SourceContextUtils;
+
 import org.apache.flink.runtime.io.network.api.writer.ResultPartitionWriter;
 import org.apache.flink.streaming.api.operators.StreamSource;
 
@@ -34,7 +36,8 @@ public class StreamReadMonitoringOperator extends StreamSource<SplitBatch, Strea
     // The monitor's only output feeds split_reader. Flink's keyBy uses this writer's key-group
     // count, which may come from a checkpoint after rescaling.
     ResultPartitionWriter writer = getContainingTask().getEnvironment().getWriter(0);
-    getUserFunction().initializeSplitAssigner(writer.getNumberOfSubpartitions(), writer.getNumTargetKeyGroups());
+    getUserFunction().initializeSplitAssigner(writer.getNumberOfSubpartitions(), writer.getNumTargetKeyGroups(),
+        SourceContextUtils.isUnalignedCheckpointsEnabled(getContainingTask()));
     super.open();
   }
 }

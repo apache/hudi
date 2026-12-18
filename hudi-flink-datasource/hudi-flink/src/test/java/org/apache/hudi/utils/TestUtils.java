@@ -152,7 +152,7 @@ public class TestUtils {
     final String basePath = conf.get(FlinkOptions.PATH);
     StreamReadMonitoringFunction function = new StreamReadMonitoringFunction(
         conf.get(FlinkOptions.TABLE_NAME), conf, new Path(basePath), TestConfigurations.ROW_TYPE, 1024 * 1024L, null);
-    function.initializeSplitAssigner(conf.getOptional(FlinkOptions.READ_TASKS).orElse(1), maxParallelism);
+    function.initializeSplitAssigner(conf.getOptional(FlinkOptions.READ_TASKS).orElse(1), maxParallelism, false);
     return function;
   }
 

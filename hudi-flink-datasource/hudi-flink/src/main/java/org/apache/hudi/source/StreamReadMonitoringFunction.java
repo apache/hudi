@@ -28,7 +28,6 @@ import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.prune.PartitionPruners;
-import org.apache.hudi.source.split.assign.DefaultHoodieSplitAssigner;
 import org.apache.hudi.source.split.assign.HoodieSplitAssigner;
 import org.apache.hudi.source.split.assign.HoodieSplitAssigners;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
@@ -115,6 +114,7 @@ public class StreamReadMonitoringFunction
   private final int splitsLimit;
 
   private transient HoodieSplitAssigner splitAssigner;
+  private transient boolean batchByKeyGroup;
 
   private transient Object checkpointLock;
 
@@ -184,8 +184,9 @@ public class StreamReadMonitoringFunction
         .build();
   }
 
-  public void initializeSplitAssigner(int readerParallelism, int maxParallelism) {
+  public void initializeSplitAssigner(int readerParallelism, int maxParallelism, boolean unalignedCheckpoints) {
     this.splitAssigner = HoodieSplitAssigners.createHoodieSplitAssigner(conf, readerParallelism, maxParallelism);
+    this.batchByKeyGroup = unalignedCheckpoints && HoodieSplitAssigners.isFileIdRouting(conf);
   }
 
   @Override
@@ -330,19 +331,18 @@ public class StreamReadMonitoringFunction
     }
     CompressedSerializedValue<TableState> state = MergeOnReadInputFormat.canShareStreamingTableState(metaClient)
         ? getOrCreateTableState(metaClient) : null;
-    boolean keyed = splitAssigner instanceof DefaultHoodieSplitAssigner;
+    boolean keyed = HoodieSplitAssigners.isFileIdRouting(conf);
     Map<Integer, SplitBatch> batches = new LinkedHashMap<>();
     String keyedCommit = null;
     for (MergeOnReadInputSplit split : splits) {
-      // A reader may own several key groups. Append and bucket already batch in order per reader.
-      if (keyed && !Objects.equals(keyedCommit, split.getLatestCommit())) {
+      // Only unaligned checkpoints can replay in-flight batches after rescaling. Keep those
+      // batches within one key group and flush across groups in commit order for each reader.
+      if (batchByKeyGroup && !Objects.equals(keyedCommit, split.getLatestCommit())) {
         flushBatches(context, batches);
         keyedCommit = split.getLatestCommit();
       }
 
-      // Keep each keyed batch in one key group so it stays together on rescaling.
-      int batchKey = keyed ? ((DefaultHoodieSplitAssigner) splitAssigner).getKeyGroup(split.getFileId())
-          : splitAssigner.assign(split.getSplitNumber(), split.getPartitionPath(), split.getFileId());
+      int batchKey = splitAssigner.batchKey(split, batchByKeyGroup);
       SplitBatch batch = batches.computeIfAbsent(batchKey,
           key -> new SplitBatch(keyed ? null : key, new ArrayList<>(), state));
       batch.getSplits().add(split);

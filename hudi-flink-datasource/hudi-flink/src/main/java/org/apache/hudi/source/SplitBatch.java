@@ -44,7 +44,7 @@ public final class SplitBatch implements Serializable {
   @Nullable
   private final CompressedSerializedValue<TableState> serializedTableState;
 
-  /** All splits in a file-ID batch belong to the same Flink key group. */
+  /** The first file ID routes the entire batch to its reader, or to its key group for unaligned checkpoints. */
   public String getRoutingFileId() {
     return splits.get(0).getFileId();
   }
