@@ -215,6 +215,9 @@ public class TestHoodieTableSource {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
 
     assertNotNull(provider.produceDataStream(mock(ProviderContext.class), env));
+
+    conf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_READ_OPTIMIZED);
+    assertThrows(HoodieException.class, () -> provider.produceDataStream(mock(ProviderContext.class), env));
   }
 
   @ParameterizedTest
