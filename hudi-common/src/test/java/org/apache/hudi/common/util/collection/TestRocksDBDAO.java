@@ -19,7 +19,9 @@
 package org.apache.hudi.common.util.collection;
 
 import org.apache.hudi.common.serialization.CustomSerializer;
+import org.apache.hudi.common.serialization.DefaultSerializer;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
+import org.apache.hudi.common.util.SerializationUtils;
 import org.apache.hudi.exception.HoodieException;
 
 import lombok.Value;
@@ -42,6 +44,7 @@ import org.rocksdb.DBOptions;
 import org.rocksdb.InfoLogLevel;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
+import org.rocksdb.RocksIterator;
 
 import java.io.File;
 import java.io.IOException;
@@ -67,7 +70,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -80,6 +85,14 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests RocksDB manager {@link RocksDBDAO}.
@@ -585,6 +598,152 @@ public class TestRocksDBDAO {
     List<String> values = new ArrayList<>();
     dbManager.<String, RuntimeException>prefixSearchValues(family, prefix, values::add);
     return values;
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testIteratorClosesOnExhaustionOrDaoClose(boolean stopEarly) throws IllegalAccessException {
+    dbManager.put("default", 1, "one");
+    if (stopEarly) {
+      dbManager.put("default", 2, "two");
+    }
+    Iterator<Pair<Integer, String>> iterator = dbManager.iterator("default");
+    AbstractImmutableNativeReference cursor = reachableOpenHandles(iterator).keySet().stream()
+        .filter(RocksIterator.class::isInstance).findFirst().orElseThrow(AssertionError::new);
+    assertTrue(iterator.hasNext());
+    assertTrue(iterator.hasNext());
+    assertEquals(Pair.of(1, "one"), iterator.next());
+    assertEquals(stopEarly, iterator.hasNext());
+    assertEquals(stopEarly, cursor.isOwningHandle());
+
+    dbManager.close();
+    assertFalse(cursor.isOwningHandle());
+    assertFalse(iterator.hasNext());
+    assertThrows(IllegalStateException.class, iterator::next);
+    assertThrows(IllegalArgumentException.class, () -> dbManager.iterator("default"));
+  }
+
+  @Test
+  void testCloseCanFinishDuringDeserialization() {
+    DefaultSerializer<String> serializer = spy(new DefaultSerializer<String>());
+    ConcurrentHashMap<String, CustomSerializer<?>> serializers = new ConcurrentHashMap<>();
+    serializers.put("default", serializer);
+    RocksDBDAO dao = new RocksDBDAO("/iterator", dbManager.getRocksDBBasePath(), serializers);
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      dao.put("default", 1, "one");
+      Iterator<Pair<Integer, String>> iterator = dao.iterator("default");
+      doAnswer(invocation -> {
+        executor.submit(dao::close).get(10, TimeUnit.SECONDS);
+        return invocation.callRealMethod();
+      }).when(serializer).deserialize(any());
+      assertEquals(Pair.of(1, "one"), iterator.next());
+      assertFalse(iterator.hasNext());
+    } finally {
+      executor.shutdownNow();
+      dao.close();
+    }
+  }
+
+  @Test
+  void testConcurrentCloseWaitsForTeardown() throws Exception {
+    CountDownLatch closing = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    dbManager = spy(dbManager);
+    doAnswer(invocation -> {
+      closing.countDown();
+      assertTrue(resume.await(10, TimeUnit.SECONDS));
+      return invocation.callRealMethod();
+    }).when(dbManager).getRocksDB();
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<?> first = executor.submit(dbManager::close);
+      assertTrue(closing.await(10, TimeUnit.SECONDS));
+      Future<?> second = executor.submit(dbManager::close);
+      assertThrows(TimeoutException.class, () -> second.get(100, TimeUnit.MILLISECONDS));
+      resume.countDown();
+      first.get(10, TimeUnit.SECONDS);
+      second.get(10, TimeUnit.SECONDS);
+    } finally {
+      resume.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void testEmptyIterator() throws RocksDBException {
+    RocksIterator cursor = mock(RocksIterator.class);
+    Iterator<?> iterator = iteratorWithCursor(cursor);
+    assertFalse(iterator.hasNext());
+    assertFalse(iterator.hasNext());
+    assertThrows(IllegalStateException.class, iterator::next);
+    verify(cursor).isValid();
+    verify(cursor).status();
+    verify(cursor).close();
+  }
+
+  @Test
+  void testIteratorSeekFailure() throws RocksDBException {
+    RocksIterator cursor = mock(RocksIterator.class);
+    RocksDBException failure = new RocksDBException("seek failed");
+    doThrow(failure).when(cursor).status();
+
+    assertSame(failure, assertThrows(HoodieException.class, () -> iteratorWithCursor(cursor)).getCause());
+    verify(cursor).seekToFirst();
+    verify(cursor).close();
+  }
+
+  @Test
+  void testIteratorClosesWhenSeekThrows() {
+    RocksIterator cursor = mock(RocksIterator.class);
+    RuntimeException failure = new IllegalStateException("seek failed");
+    doThrow(failure).when(cursor).seekToFirst();
+    assertSame(failure, assertThrows(IllegalStateException.class, () -> iteratorWithCursor(cursor)));
+    verify(cursor).close();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testIteratorAdvanceFailure(boolean callHasNext) throws IOException, RocksDBException {
+    RocksIterator cursor = mock(RocksIterator.class);
+    when(cursor.isValid()).thenReturn(true);
+    when(cursor.key()).thenReturn(SerializationUtils.serialize(1));
+    when(cursor.value()).thenReturn(SerializationUtils.serialize("one"));
+    RocksDBException failure = new RocksDBException("advance failed");
+    doAnswer(invocation -> {
+      when(cursor.isValid()).thenReturn(false);
+      doThrow(failure).when(cursor).status();
+      return null;
+    }).when(cursor).next();
+
+    Iterator<?> iterator = iteratorWithCursor(cursor);
+    assertEquals(Pair.of(1, "one"), iterator.next());
+    // The next validity check must surface the failed advance, even if the caller skips hasNext().
+    HoodieException error = assertThrows(HoodieException.class, callHasNext ? iterator::hasNext : iterator::next);
+    assertSame(failure, error.getCause());
+    assertFalse(iterator.hasNext());
+    verify(cursor).status();
+    verify(cursor).close();
+  }
+
+  @Test
+  void testIteratorClosesOnDeserializationFailure() {
+    RocksIterator cursor = mock(RocksIterator.class);
+    when(cursor.isValid()).thenReturn(true);
+    when(cursor.key()).thenReturn(null);
+    Iterator<?> iterator = iteratorWithCursor(cursor);
+    assertThrows(IllegalArgumentException.class, iterator::next);
+    assertFalse(iterator.hasNext());
+    verify(cursor).close();
+  }
+
+  private Iterator<?> iteratorWithCursor(RocksIterator cursor) {
+    RocksDBDAO dao = spy(dbManager);
+    RocksDB db = mock(RocksDB.class);
+    doReturn(db).when(dao).getRocksDB();
+    when(db.newIterator(any(ColumnFamilyHandle.class))).thenReturn(cursor);
+    return dao.iterator("default");
   }
 
   @Test
