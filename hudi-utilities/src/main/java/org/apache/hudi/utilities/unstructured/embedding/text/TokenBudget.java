@@ -117,7 +117,7 @@ public final class TokenBudget {
     }
     int end = search(head, s, 0, s.length());
     int probe = s.offsetByCodePoints(0, 1);           // checked by the search when it returns 0
-    for (int probed = 2; end == 0 && probed <= MAX_PROBED_CODE_POINTS; probed++) {
+    for (int probed = 2; end == 0 && probe < s.length() && probed <= MAX_PROBED_CODE_POINTS; probed++) {
       probe = s.offsetByCodePoints(probe, 1);
       if (probe >= s.length()) {
         break;                                        // the whole of s was checked above

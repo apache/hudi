@@ -63,6 +63,18 @@ class TestTokenBudget {
   }
 
   @Test
+  void singleCodePointThatExceedsTheBudgetFailsThroughThePacker() {
+    TokenBudget budget = budget(CODE_POINTS, 2);
+    for (String word : Arrays.asList("A", "\uD83D\uDE00")) { // an emoji: one code point, two chars
+      assertEquals(0, budget.checkedPrefixEnd("P:", word));
+      ChunkPacker packer = ChunkPacker.withDeclaredBoundaries(budget, 0, (mark, start) -> "P:");
+      packer.appendSegment(word, 1, ChunkPacker.Boundary.SENTENCE);
+      PackingFailure failure = assertThrows(PackingFailure.class, () -> packer.cut(true));
+      assertEquals(PackFailures.Kind.TOKENIZER_ERROR, failure.kind);
+    }
+  }
+
+  @Test
   void checkedPrefixEndFindsALongerPrefixWhenTheFirstCodePointDoesNotFit() {
     // "P:A" counts 5 and "P:AB" counts 4 under a limit of 4, so the search alone would stop at 0
     assertEquals(2, budget(MERGING, 4).checkedPrefixEnd("P:", "ABx"));
