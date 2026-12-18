@@ -39,6 +39,7 @@ import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieInsertException;
+import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.exception.MissingSchemaFieldException;
 import org.apache.hudi.exception.SchemaCompatibilityException;
 import org.apache.hudi.metadata.HoodieIndexVersion;
@@ -648,6 +649,52 @@ public class TestHoodieTableSchemaEvolution extends HoodieCommonTestHarness {
     SchemaCompatibilityException exception = assertThrows(SchemaCompatibilityException.class, () ->
         HoodieTable.validateSecondaryIndexSchemaEvolution(tableSchema, retypedSchema, indexMetadata, false));
     assertTrue(exception.getMessage().contains("cannot evolve from schema"), exception.getMessage());
+  }
+
+  /**
+   * A schema change goes through {@link InternalSchema}, which must not make an untouched column of a type that
+   * supports a secondary index look retyped.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "\"string\"",
+      "{\"type\": \"string\", \"avro.java.string\": \"String\"}",
+      "\"int\"",
+      "\"long\"",
+      "\"double\"",
+      "\"float\"",
+      "[\"null\", \"long\"]",
+      "{\"type\": \"int\", \"logicalType\": \"date\"}",
+      "{\"type\": \"int\", \"logicalType\": \"time-millis\"}",
+      "{\"type\": \"long\", \"logicalType\": \"time-micros\"}",
+      "{\"type\": \"long\", \"logicalType\": \"timestamp-millis\"}",
+      "{\"type\": \"long\", \"logicalType\": \"timestamp-micros\"}"
+  })
+  public void testIndexedColumnTypeKeptByInternalSchema(String indexedColumnType) {
+    HoodieSchema tableSchema = HoodieSchema.parse(orderingFieldSchema(indexedColumnType));
+    HoodieSchema alteredSchema = InternalSchemaConverter.convert(InternalSchemaConverter.convert(tableSchema), tableSchema.getFullName());
+    HoodieIndexMetadata indexMetadata = createIndexMetadata(createSecondaryIndexDefinition("secondary_index_ts", "ts"));
+
+    assertDoesNotThrow(() ->
+        HoodieTable.validateSecondaryIndexSchemaEvolution(tableSchema, alteredSchema, indexMetadata, false));
+  }
+
+  @Test
+  public void testValidateDeleteSchemaChecksOnlyOrderingFields() throws Exception {
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("\"int\""));
+
+    HoodieTable promoteOrderingField = createTable(orderingFieldSchema("\"long\""), false);
+    HoodieUpsertException exception = assertThrows(HoodieUpsertException.class, promoteOrderingField::validateDeleteSchema);
+    assertEquals(orderingFieldTypeChangeMessage("ts", "int", "long"), exception.getCause().getMessage());
+
+    // The compatibility check is not run for a delete, even though the column drop config would reject this schema
+    HoodieTable dropColumn = createTable(orderingFieldSchema("\"int\"").replace("{\"name\": \"id\", \"type\": \"int\"},", ""), false);
+    assertThrows(HoodieUpsertException.class, dropColumn::validateUpsertSchema);
+    assertDoesNotThrow(() -> dropColumn.validateDeleteSchema());
+
+    // Commit time ordering never compares ordering values
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("\"int\""), RecordMergeMode.COMMIT_TIME_ORDERING);
+    assertDoesNotThrow(() -> createTable(orderingFieldSchema("\"long\""), false).validateDeleteSchema());
   }
 
   @Test

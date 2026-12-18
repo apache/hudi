@@ -19,9 +19,11 @@
 package org.apache.hudi.table.action.commit;
 
 import org.apache.hudi.client.HoodieJavaWriteClient;
+import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.internal.Types;
 import org.apache.hudi.common.table.HoodieTableConfig;
@@ -29,6 +31,8 @@ import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.ExceptionUtil;
+import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.exception.SchemaCompatibilityException;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
@@ -39,15 +43,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Properties;
 
 import static org.apache.hudi.common.table.timeline.HoodieTimeline.COMMIT_ACTION;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.createSimpleRecord;
 import static org.apache.hudi.common.testutils.SchemaTestUtil.getSchemaFromResource;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Tests for schema evolution client api.
@@ -111,11 +119,37 @@ public class TestSchemaEvolutionClient extends HoodieJavaClientTestHarness {
     assertEquals(Types.StringType.get(), getFieldByName("time").type());
   }
 
+  @Test
+  public void testDeleteWithOrderingFieldTypeChangeRejected() {
+    HoodieKey key = createSimpleRecord("1", "2000-01-01T00:00:00.000Z", 1).getKey();
+
+    // A delete with the table schema works
+    String instantTime = writeClient.startCommit();
+    List<WriteStatus> writeStatuses = writeClient.delete(new ArrayList<>(Collections.singletonList(key)), instantTime);
+    assertTrue(writeClient.commit(instantTime, writeStatuses, Option.empty(), COMMIT_ACTION, Collections.emptyMap()));
+    assertEquals(1, writeStatuses.stream().mapToLong(status -> status.getStat().getNumDeletes()).sum());
+
+    // A delete commits its writer schema as the table schema, so it cannot change the type of the ordering field
+    String retypedSchema = SCHEMA.toString().replace("\"name\":\"time\",\"type\":\"string\"", "\"name\":\"time\",\"type\":\"long\"");
+    assertNotEquals(SCHEMA.toString(), retypedSchema);
+    try (HoodieJavaWriteClient<IndexedRecord> retypedClient = getWriteClient(retypedSchema)) {
+      String retypedInstantTime = retypedClient.startCommit();
+      HoodieUpsertException exception = assertThrows(HoodieUpsertException.class,
+          () -> retypedClient.delete(new ArrayList<>(Collections.singletonList(key)), retypedInstantTime));
+      assertEquals("Ordering field 'time' cannot change type from 'string' to 'long'. "
+          + "The type of an ordering field cannot be changed after the table is created.", ExceptionUtil.getRootCause(exception).getMessage());
+    }
+  }
+
   private HoodieJavaWriteClient<IndexedRecord> getWriteClient() {
+    return getWriteClient(SCHEMA.toString());
+  }
+
+  private HoodieJavaWriteClient<IndexedRecord> getWriteClient(String schema) {
     HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
         .withEngineType(EngineType.JAVA)
         .withPath(basePath)
-        .withSchema(SCHEMA.toString())
+        .withSchema(schema)
         .withProps(Collections.singletonMap(HoodieWriteConfig.TBL_NAME.key(), "hoodie_test_table"))
         .build();
     return new HoodieJavaWriteClient<>(context, config);
