@@ -43,7 +43,7 @@ class TestUnstructuredSourcePolicy {
   @Test
   void defaultsToCurrentPdfImageAndVideoTypes() {
     List<String> expected = Arrays.asList("pdf", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "mp4", "mov", "avi", "mkv", "webm");
-    assertEquals(expected, UnstructuredSourcePolicy.fileExtensions(new TypedProperties()));
+    assertEquals(expected, UnstructuredSourcePolicy.getEffectiveFileExtensions(new TypedProperties()));
   }
 
   @ParameterizedTest
@@ -52,7 +52,7 @@ class TestUnstructuredSourcePolicy {
     TypedProperties props = new TypedProperties();
     props.setProperty(BLOB_EXTENSIONS, extensions);
     IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-        () -> UnstructuredSourcePolicy.fileExtensions(props));
+        () -> UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
     assertTrue(failure.getMessage().contains(extensions.split(",")[extensions.split(",").length - 1]), failure.getMessage());
   }
 
@@ -62,7 +62,7 @@ class TestUnstructuredSourcePolicy {
     TypedProperties props = new TypedProperties();
     props.setProperty(CloudSourceConfig.DATAFILE_FORMAT.key(), format);
     IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-        () -> UnstructuredSourcePolicy.fileExtensions(props));
+        () -> UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
     assertTrue(failure.getMessage().contains(CloudSourceConfig.DATAFILE_FORMAT.key()), failure.getMessage());
   }
 
@@ -71,21 +71,21 @@ class TestUnstructuredSourcePolicy {
     TypedProperties props = new TypedProperties();
     props.setProperty(BLOB_EXTENSIONS, "pdf,png,jpg");
     props.setProperty(CloudSourceConfig.CLOUD_DATAFILE_EXTENSION.key(), " png, pdf ");
-    assertEquals(Arrays.asList("pdf", "png"), UnstructuredSourcePolicy.fileExtensions(props));
+    assertEquals(Arrays.asList("pdf", "png"), UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
   }
 
   @Test
   void cloudExtensionListAcceptsALeadingDot() {
     TypedProperties props = new TypedProperties();
     props.setProperty(CloudSourceConfig.CLOUD_DATAFILE_EXTENSION.key(), ".pdf, .png,jpg");
-    assertEquals(Arrays.asList("pdf", "png", "jpg"), UnstructuredSourcePolicy.fileExtensions(props));
+    assertEquals(Arrays.asList("pdf", "png", "jpg"), UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
   }
 
   @Test
   void cloudExtensionListCannotWidenTheTypes() {
     TypedProperties props = new TypedProperties();
     props.setProperty(CloudSourceConfig.CLOUD_DATAFILE_EXTENSION.key(), "pdf,json");
-    assertThrows(IllegalArgumentException.class, () -> UnstructuredSourcePolicy.fileExtensions(props));
+    assertThrows(IllegalArgumentException.class, () -> UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
   }
 
   static Stream<String> structuredExtensions() {
@@ -98,7 +98,7 @@ class TestUnstructuredSourcePolicy {
     TypedProperties props = new TypedProperties();
     props.setProperty(BLOB_EXTENSIONS, extension);
     IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-        () -> UnstructuredSourcePolicy.fileExtensions(props));
+        () -> UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
     assertTrue(failure.getMessage().contains(extension), failure.getMessage());
   }
 
@@ -114,7 +114,7 @@ class TestUnstructuredSourcePolicy {
     TypedProperties props = new TypedProperties();
     props.setProperty(key, value);
     IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-        () -> UnstructuredSourcePolicy.fileExtensions(props));
+        () -> UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
     assertTrue(failure.getMessage().contains("extensions"), failure.getMessage());
   }
 
@@ -124,14 +124,14 @@ class TestUnstructuredSourcePolicy {
   void honoursEachNarrowingListIndependently(String key) {
     TypedProperties props = new TypedProperties();
     props.setProperty(key, "png");
-    assertEquals(Collections.singletonList("png"), UnstructuredSourcePolicy.fileExtensions(props));
+    assertEquals(Collections.singletonList("png"), UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
   }
 
   @Test
   void legacyExtensionAliasCannotWidenTheSet() {
     TypedProperties props = new TypedProperties();
     props.setProperty("hoodie.deltastreamer.source.cloud.data.select.file.extension", "png,json");
-    assertThrows(IllegalArgumentException.class, () -> UnstructuredSourcePolicy.fileExtensions(props));
+    assertThrows(IllegalArgumentException.class, () -> UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
   }
 
   @Test
@@ -139,7 +139,7 @@ class TestUnstructuredSourcePolicy {
     TypedProperties props = new TypedProperties();
     props.setProperty(BLOB_EXTENSIONS, "pdf");
     props.setProperty(CloudSourceConfig.CLOUD_DATAFILE_EXTENSION.key(), "png");
-    assertEquals(Collections.emptyList(), UnstructuredSourcePolicy.fileExtensions(props));
+    assertEquals(Collections.emptyList(), UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
   }
 
   @ParameterizedTest
@@ -147,8 +147,8 @@ class TestUnstructuredSourcePolicy {
   void permitsExplicitEmptyFormatAndRejectsNonemptyFormatAliases(String key) {
     TypedProperties props = new TypedProperties();
     props.setProperty(key, "");
-    assertEquals(13, UnstructuredSourcePolicy.fileExtensions(props).size());
+    assertEquals(13, UnstructuredSourcePolicy.getEffectiveFileExtensions(props).size());
     props.setProperty(key, "parquet");
-    assertThrows(IllegalArgumentException.class, () -> UnstructuredSourcePolicy.fileExtensions(props));
+    assertThrows(IllegalArgumentException.class, () -> UnstructuredSourcePolicy.getEffectiveFileExtensions(props));
   }
 }

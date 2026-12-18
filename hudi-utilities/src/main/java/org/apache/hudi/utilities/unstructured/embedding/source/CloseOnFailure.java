@@ -20,13 +20,13 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
 
 /**
  * Runs a {@link Release} of what a step opened when the step does not complete, for a try-with-resources block: whatever way
- * the block is left before {@link #succeeded()}, an exception or an Error included, the release runs, and a failure of the
- * release is suppressed into the block's failure, which stays the one thrown. After {@link #succeeded()} closing it does nothing.
+ * the block is left before {@link #markSuccessful()}, an exception or an Error included, the release runs, and a failure of the
+ * release is suppressed into the block's failure, which stays the one thrown. After {@link #markSuccessful()} closing it does nothing.
  *
  * <pre>{@code
  * try (CloseOnFailure<IOException> guard = new CloseOnFailure<>(source::close)) {
  *   wrapped = new Wrapper(source);
- *   guard.succeeded();
+ *   guard.markSuccessful();
  * }
  * }</pre>
  *
@@ -42,7 +42,7 @@ public final class CloseOnFailure<E extends Exception> implements AutoCloseable 
   }
 
   /** The guarded step completed: closing releases nothing. */
-  public void succeeded() {
+  public void markSuccessful() {
     succeeded = true;
   }
 

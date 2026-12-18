@@ -23,7 +23,7 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.utilities.sources.helpers.CloudObjectMetadata;
-import org.apache.hudi.utilities.unstructured.embedding.source.BlobBytesSource;
+import org.apache.hudi.utilities.unstructured.embedding.source.BlobReader;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
@@ -211,7 +211,7 @@ public class TestBlobRowBuilder {
     byte[] current = bytes(currentSize, 2);
     Files.write(source.resolve("current.mp4"), current);
     assertEquals(100L, column(row, BlobTableSchema.SOURCE_FILE_SIZE), "the row retains its observed size");
-    BlobBytesSource reader = new BlobBytesSource(HadoopFSUtils.getStorageConf(new Configuration()));
+    BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(new Configuration()));
     Row blob = (Row) column(row, BlobTableSchema.BLOB);
     Row reference = blob.getStruct(2);
     StructType blobType = (StructType) BlobTableSchema.schema().apply(BlobTableSchema.BLOB).dataType();

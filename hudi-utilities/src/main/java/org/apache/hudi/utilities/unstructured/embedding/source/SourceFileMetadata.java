@@ -23,7 +23,7 @@ import java.io.Serializable;
 /**
  * The source-row columns of one file a {@link org.apache.hudi.utilities.unstructured.embedding.prep.FilePreprocessor} may look at (the row minus its bytes).
  */
-public class FileMeta implements Serializable {
+public class SourceFileMetadata implements Serializable {
 
   private static final long serialVersionUID = 1L;
 
@@ -33,7 +33,7 @@ public class FileMeta implements Serializable {
   private final String fileExtension;
   private final long fileSize;
 
-  public FileMeta(String sourcePathSha, long sourceModificationTime, String fileExtension, long fileSize) {
+  public SourceFileMetadata(String sourcePathSha, long sourceModificationTime, String fileExtension, long fileSize) {
     this.sourcePathSha = sourcePathSha;
     this.sourceModificationTime = sourceModificationTime;
     this.fileExtension = fileExtension;
@@ -41,7 +41,7 @@ public class FileMeta implements Serializable {
   }
 
   /** A file whose version tag is not known (preprocessor tests): modification time 0. */
-  public FileMeta(String sourcePathSha, String fileExtension, long fileSize) {
+  public SourceFileMetadata(String sourcePathSha, String fileExtension, long fileSize) {
     this(sourcePathSha, 0L, fileExtension, fileSize);
   }
 

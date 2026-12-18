@@ -20,7 +20,7 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
 
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
-import org.apache.hudi.utilities.unstructured.retry.TransientRetry;
+import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSDataInputStream;
@@ -51,7 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Storage failures must not silently quarantine a present source file. */
-public class TestBlobBytesSourceStorageFailures {
+class TestBlobReaderStorageFailures {
   @TempDir
   Path temp;
 
@@ -115,12 +115,12 @@ public class TestBlobBytesSourceStorageFailures {
     }
   }
 
-  private BlobBytesSource source(String fault) {
+  private BlobReader reader(String fault) {
     Configuration conf = new Configuration(false);
     conf.set("fs.r7.impl", FailingFileSystem.class.getName());
     conf.setBoolean("fs.r7.impl.disable.cache", true);
     conf.set("test.source.fault", fault);
-    return new BlobBytesSource(HadoopFSUtils.getStorageConf(conf));
+    return new BlobReader(HadoopFSUtils.getStorageConf(conf));
   }
 
   private Row blob() throws IOException {
@@ -134,9 +134,9 @@ public class TestBlobBytesSourceStorageFailures {
   @Test
   void failedAbsenceRecheckIsRetryableStorageFailure() throws IOException {
     Row blob = blob();
-    IOException failure = assertThrows(IOException.class, () -> source("recheck").open(blob));
+    IOException failure = assertThrows(IOException.class, () -> reader("recheck").open(blob));
     assertFalse(SourceFailures.isContentFailure(failure), failure.toString());
-    assertTrue(BlobBytesSource.isTransient(failure));
+    assertTrue(BlobReader.isTransient(failure));
     assertTrue(failure.getMessage().contains("absence could not be confirmed"));
     assertTrue(failure.getSuppressed().length > 0, "the original open failure is retained");
   }
@@ -144,31 +144,31 @@ public class TestBlobBytesSourceStorageFailures {
   @Test
   void eofSeekingInsideALongerObjectIsStorageFailure() throws IOException {
     Row blob = blob();
-    IOException failure = assertThrows(IOException.class, () -> source("seek").open(blob));
+    IOException failure = assertThrows(IOException.class, () -> reader("seek").open(blob));
     assertFalse(SourceFailures.isContentFailure(failure));
-    assertTrue(BlobBytesSource.isTransient(failure));
+    assertTrue(BlobReader.isTransient(failure));
   }
 
   @Test
   void configuredConnectorConstructionFailureIsPlatformFailure() throws IOException {
     Row blob = blob();
-    IOException failure = assertThrows(IOException.class, () -> source("construction").open(blob));
+    IOException failure = assertThrows(IOException.class, () -> reader("construction").open(blob));
     assertFalse(SourceFailures.isContentFailure(failure));
-    assertFalse(BlobBytesSource.isTransient(failure));
+    assertFalse(BlobReader.isTransient(failure));
     assertTrue(failure.getMessage().contains("Cannot get storage"));
   }
 
   /** A JVM failure anywhere in a storage failure's cause or suppressed graph is never transient (RV3217-2, as CODE-1). */
   @Test
   void storageFailureCarryingAJvmFailureIsNotTransient() {
-    assertFalse(BlobBytesSource.isTransient(new IOException("read", new OutOfMemoryError("injected heap"))));
-    assertFalse(BlobBytesSource.isTransient(new UncheckedIOException(new IOException("read", new IncompatibleClassChangeError("injected")))));
+    assertFalse(BlobReader.isTransient(new IOException("read", new OutOfMemoryError("injected heap"))));
+    assertFalse(BlobReader.isTransient(new UncheckedIOException(new IOException("read", new IncompatibleClassChangeError("injected")))));
     IOException suppressed = new IOException("read");
     suppressed.addSuppressed(new OutOfMemoryError("injected heap"));
-    assertFalse(BlobBytesSource.isTransient(suppressed));
+    assertFalse(BlobReader.isTransient(suppressed));
     // controls: ordinary storage failures stay transient
-    assertTrue(BlobBytesSource.isTransient(new IOException("read timed out")));
-    assertTrue(BlobBytesSource.isTransient(new UncheckedIOException(new IOException("connection reset"))));
+    assertTrue(BlobReader.isTransient(new IOException("read timed out")));
+    assertTrue(BlobReader.isTransient(new UncheckedIOException(new IOException("connection reset"))));
   }
 
   /** The open retry keeps a wrapped JVM failure instead of erasing it with a later successful try (RV3217-2). */
@@ -176,12 +176,12 @@ public class TestBlobBytesSourceStorageFailures {
   void openRetryDoesNotEraseAWrappedJvmFailure() {
     OutOfMemoryError fatal = new OutOfMemoryError("injected heap");
     AtomicInteger tries = new AtomicInteger();
-    IOException thrown = assertThrows(IOException.class, () -> new TransientRetry(3, 0L).call("open (test)", () -> {
+    IOException thrown = assertThrows(IOException.class, () -> new TransientFailureRetryPolicy(3, 0L).call("open (test)", () -> {
       if (tries.incrementAndGet() == 1) {
         throw new IOException("read", fatal);
       }
       return "bytes";
-    }, BlobBytesSource::isTransient));
+    }, BlobReader::isTransient));
     assertSame(fatal, thrown.getCause());
     assertEquals(1, tries.get(), "no retry after a JVM failure");
   }

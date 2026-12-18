@@ -26,7 +26,7 @@ import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StorageSchemes;
-import org.apache.hudi.utilities.unstructured.retry.TransientRetry;
+import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
 import org.apache.hudi.utilities.unstructured.storage.StorageReferenceRules;
 
 import org.apache.hadoop.fs.UnsupportedFileSystemException;
@@ -56,22 +56,22 @@ import scala.Option;
  *   <li>{@code INLINE}: a stream over {@code blob.data};</li>
  *   <li>{@code OUT_OF_LINE}: the object at {@code reference.external_path} when it has a URI scheme or a leading slash;
  *       restricted to {@code [offset, offset + length)} when those are set. Any other path is relative to its table and is
- *       resolved only by a source built with a table base path (compute reading the embedding table's {@code prepared_image},
+ *       resolved only by a reader built with a table base path (compute reading the embedding table's {@code prepared_image},
  *       which the input store writes into the table's own {@code .hoodie/.blob} folder): it resolves against the base,
  *       regardless of {@code managed}, as {@code read_blob()} does ({@link BatchedBlobReader#resolveReferencePath}) and must
- *       stay inside it; writers require managed=true for a relative path and managed=false for any other. A source without
+ *       stay inside it; writers require managed=true for a relative path and managed=false for any other. A reader without
  *       a base path (prep reading source objects where the source announced them) refuses every relative path.</li>
  * </ul>
  * An absolute path is opened on the storage for its own {@code scheme://authority} (one storage per scheme+authority, cached); a
  * relative one on the base-path storage.
  *
  * <p>Opening an OUT_OF_LINE blob (resolving its storage, opening and seeking to its range) is retried in-commit under the
- * source's {@link TransientRetry} when it fails transiently ({@link #isTransient}): any storage failure except the file's own
+ * reader's {@link TransientFailureRetryPolicy} when it fails transiently ({@link #isTransient}): any storage failure except the file's own
  * ({@link SourceFailures#isContentFailure}: gone, short, a malformed reference) and a platform failure (an access denial such
  * as a 403 or KMS denial, {@link AccessDeniedException}); {@link #openSeekable} opens the same bytes for random access under
  * the same rules. Reads of an opened stream are not retried here: the caller's decoder holds state.
  */
-public class BlobBytesSource implements Serializable {
+public class BlobReader implements Serializable {
 
   private static final long serialVersionUID = 1L;
   private static final int READ_BUFFER_BYTES = 64 * 1024;
@@ -84,46 +84,46 @@ public class BlobBytesSource implements Serializable {
   // null: no table to resolve a relative path against, so every relative path is refused
   private final String tableBasePath;
   private final StorageConfiguration<?> storageConf;
-  private final TransientRetry openRetry;
+  private final TransientFailureRetryPolicy openRetry;
   // 0: the file system's own read-ahead
   private final long readaheadBytes;
   private transient HoodieStorage baseStorage;
-  /** The whole-object status checked for each object on this source, consumed by the next open of that object. */
+  /** The whole-object status checked for each object on this reader, consumed by the next open of that object. */
   private transient Map<StoragePath, SourceObjectVersion> checkedVersions;
   private transient Map<String, HoodieStorage> storageBySchemeAuthority;
 
-  /** A source of absolute paths only, that tries each open once ({@link TransientRetry#NONE}). */
-  public BlobBytesSource(StorageConfiguration<?> storageConf) {
-    this(storageConf, TransientRetry.NONE);
+  /** A reader for absolute paths that tries each open once ({@link TransientFailureRetryPolicy#NONE}). */
+  public BlobReader(StorageConfiguration<?> storageConf) {
+    this(storageConf, TransientFailureRetryPolicy.NONE);
   }
 
   /**
-   * A source of absolute paths only: a relative {@code external_path} is refused.
+   * A reader for absolute paths only: a relative {@code external_path} is refused.
    *
    * @param openRetry the in-commit retry of a transient failure to open an OUT_OF_LINE blob
    */
-  public BlobBytesSource(StorageConfiguration<?> storageConf, TransientRetry openRetry) {
+  public BlobReader(StorageConfiguration<?> storageConf, TransientFailureRetryPolicy openRetry) {
     this(null, storageConf, openRetry);
   }
 
   /**
-   * A source that resolves a relative path against {@code tableBasePath} and tries each open once
-   * ({@link TransientRetry#NONE}).
+   * A reader that resolves a relative path against {@code tableBasePath} and tries each open once
+   * ({@link TransientFailureRetryPolicy#NONE}).
    */
-  public BlobBytesSource(String tableBasePath, StorageConfiguration<?> storageConf) {
-    this(tableBasePath, storageConf, TransientRetry.NONE);
+  public BlobReader(String tableBasePath, StorageConfiguration<?> storageConf) {
+    this(tableBasePath, storageConf, TransientFailureRetryPolicy.NONE);
   }
 
   /**
-   * @param tableBasePath the base path of the table its relative references resolve against, or null for a source of
+   * @param tableBasePath the base path of the table its relative references resolve against, or null for a reader of
    *     absolute paths only
    * @param openRetry the in-commit retry of a transient failure to open an OUT_OF_LINE blob
    */
-  public BlobBytesSource(String tableBasePath, StorageConfiguration<?> storageConf, TransientRetry openRetry) {
+  public BlobReader(String tableBasePath, StorageConfiguration<?> storageConf, TransientFailureRetryPolicy openRetry) {
     this(tableBasePath, storageConf, openRetry, 0L);
   }
 
-  private BlobBytesSource(String tableBasePath, StorageConfiguration<?> storageConf, TransientRetry openRetry, long readaheadBytes) {
+  private BlobReader(String tableBasePath, StorageConfiguration<?> storageConf, TransientFailureRetryPolicy openRetry, long readaheadBytes) {
     this.tableBasePath = tableBasePath;
     this.storageConf = storageConf;
     this.openRetry = openRetry;
@@ -131,24 +131,24 @@ public class BlobBytesSource implements Serializable {
   }
 
   /**
-   * This source, trying each open once ({@link TransientRetry#NONE}): data prep's read ahead of the next file, whose failure the
-   * task's own open, with this source's retry, meets again.
+   * Returns a reader that opens each object once for read-ahead ({@link TransientFailureRetryPolicy#NONE}).
+   * If read-ahead fails, the task can use the original reader with its retry policy.
    */
-  public BlobBytesSource withoutOpenRetry() {
-    return new BlobBytesSource(tableBasePath, storageConf, TransientRetry.NONE, readaheadBytes);
+  public BlobReader withoutOpenRetry() {
+    return new BlobReader(tableBasePath, storageConf, TransientFailureRetryPolicy.NONE, readaheadBytes);
   }
 
   /**
-   * This source, with every OUT_OF_LINE stream it opens set to read {@code bytes} ahead where the stream takes a read-ahead (S3A
+   * A copy of this reader, with every OUT_OF_LINE stream it opens set to read {@code bytes} ahead where the stream takes a read-ahead (S3A
    * does; a local file does not). It changes the requests a seeking reader sends, never the bytes it reads.
    *
    * @param bytes the read-ahead in bytes; 0 keeps the file system's own
    */
-  public BlobBytesSource withReadahead(long bytes) {
+  public BlobReader withReadahead(long bytes) {
     if (bytes < 0) {
       throw new IllegalArgumentException("Read-ahead must be >= 0 but is " + bytes);
     }
-    return new BlobBytesSource(tableBasePath, storageConf, openRetry, bytes);
+    return new BlobReader(tableBasePath, storageConf, openRetry, bytes);
   }
 
   /**
@@ -182,7 +182,7 @@ public class BlobBytesSource implements Serializable {
    *
    * @param blob the {@code blob} column value (a struct with fields type, data, reference)
    * @throws BlobReferenceException for a malformed row or reference: a null blob, INLINE without data, an unknown type,
-   *     OUT_OF_LINE without a reference or with an empty or unparseable path, a relative one this source does not resolve
+   *     OUT_OF_LINE without a reference or with an empty or unparseable path, a relative one this reader does not resolve
    *     (no table base path or escaping the base), a range
    *     {@code read_blob()} refuses (offset and length not both set or both null, or either negative; checked before any
    *     storage access), or a reference whose storage cannot be built for its own fault (an unserved scheme, an invalid or
@@ -232,9 +232,9 @@ public class BlobBytesSource implements Serializable {
         version.checkListed(modificationTime, length);
         return version;
       } catch (IOException | RuntimeException failure) {
-        throw notFoundChecked(storage, parsed.path, failure);
+        throw classifyStorageFailure(storage, parsed.path, failure);
       }
-    }, BlobBytesSource::isTransient);
+    }, BlobReader::isTransient);
     checkedVersions().put(parsed.path, checked);
   }
 
@@ -248,10 +248,11 @@ public class BlobBytesSource implements Serializable {
   /** Retains the connector identity observed by checkVersion across a read-ahead cache handoff. */
   @FunctionalInterface
   public interface VersionCheck {
-    void check(BlobBytesSource consumer) throws IOException;
+    void check(BlobReader consumer) throws IOException;
   }
 
-  public synchronized VersionCheck checkedVersionCheck(Row blob) throws IOException {
+  /** Captures the pending version for a later cache read, or returns a no-op if no check is pending. */
+  public synchronized VersionCheck captureVersionCheck(Row blob) throws IOException {
     ParsedBlob parsed = parse(blob);
     SourceObjectVersion version = parsed.path == null ? null : checkedVersions().get(parsed.path);
     if (version == null) {
@@ -261,7 +262,7 @@ public class BlobBytesSource implements Serializable {
   }
 
   private void recheckVersion(SourceObjectVersion version, ParsedBlob parsed) throws IOException {
-    // the read is served from the cache: this source's own pending check of the object is not opened
+    // the read is served from the cache: this reader's own pending check of the object is not opened
     takeCheckedVersion(parsed.path);
     openRetry.call("check cached blob source version " + parsed.path, () -> {
       HoodieStorage storage = storageFor(parsed.path, parsed.absolute);
@@ -269,9 +270,9 @@ public class BlobBytesSource implements Serializable {
         version.recheck(storage);
         return true;
       } catch (IOException | RuntimeException failure) {
-        throw notFoundChecked(storage, parsed.path, failure);
+        throw classifyStorageFailure(storage, parsed.path, failure);
       }
-    }, BlobBytesSource::isTransient);
+    }, BlobReader::isTransient);
   }
 
   private synchronized SourceObjectVersion takeCheckedVersion(StoragePath path) {
@@ -283,7 +284,7 @@ public class BlobBytesSource implements Serializable {
       return new ByteArrayInputStream(parsed.data);
     }
     SourceObjectVersion version = takeCheckedVersion(parsed.path);
-    return openRetry.call("open blob " + parsed.path, () -> openRange(parsed, objectLength, version), BlobBytesSource::isTransient);
+    return openRetry.call("open blob " + parsed.path, () -> openRange(parsed, objectLength, version), BlobReader::isTransient);
   }
 
   private InputStream openRange(ParsedBlob blob, Long objectLength, SourceObjectVersion version) throws IOException {
@@ -360,7 +361,7 @@ public class BlobBytesSource implements Serializable {
       return new ByteArrayBlob(parsed.data);
     }
     SourceObjectVersion version = takeCheckedVersion(parsed.path);
-    return openRetry.call("open blob " + parsed.path, () -> openSeekableRange(parsed, objectLength, version), BlobBytesSource::isTransient);
+    return openRetry.call("open blob " + parsed.path, () -> openSeekableRange(parsed, objectLength, version), BlobReader::isTransient);
   }
 
   /** The listed length of the object an unranged reference names; null for a ranged one, whose object length is not known. */
@@ -380,7 +381,7 @@ public class BlobBytesSource implements Serializable {
         size = knownLength != null ? knownLength : pathStorage.getPathInfo(blob.path).getLength();
       }
     } catch (IOException | RuntimeException e) {
-      throw notFoundChecked(pathStorage, blob.path, e);
+      throw classifyStorageFailure(pathStorage, blob.path, e);
     }
     SeekableDataInputStream in = openChecked(pathStorage, blob.path, knownLength, version);
     try {
@@ -459,7 +460,7 @@ public class BlobBytesSource implements Serializable {
 
   /**
    * Opens {@code path} ({@link SourceObjectOpener}: with the object's listed length when known, so S3A sends no HEAD, and this
-   * source's read-ahead); a FileNotFoundException is the file's absence only when a re-check finds it absent (a local "Permission
+   * reader's read-ahead); a FileNotFoundException is the file's absence only when a re-check finds it absent (a local "Permission
    * denied" is a FileNotFoundException of a file that is there: an access denial, a platform failure). An open with a known
    * length is lazy on S3A: a missing object is then reported at the first read or seek, which re-check it the same way.
    */
@@ -470,16 +471,15 @@ public class BlobBytesSource implements Serializable {
           : version.open(storage, READ_BUFFER_BYTES, knownLength, readaheadBytes);
     } catch (IOException | RuntimeException e) {
       // the storage layer may wrap the FileNotFoundException (HoodieIOException "Exception creating input stream")
-      throw notFoundChecked(storage, path, e);
+      throw classifyStorageFailure(storage, path, e);
     }
   }
 
   /**
-   * {@code failure} as it is, unless its cause chain holds a FileNotFoundException of a file that a re-check finds present: then an
-   * access denial carrying it (the file is there and unreadable, a platform failure); a re-check that cannot be made is no proof of
-   * absence either, so that failure becomes a plain storage failure.
+   * Maps a failed conditional read to a version change. For a missing file, a recheck distinguishes a confirmed absence
+   * from an access denial (file present) or a storage failure (recheck failed). Other failures pass through unchanged.
    */
-  private static Exception notFoundCheckedImpl(HoodieStorage storage, StoragePath path, Exception failure) {
+  private static Exception classifyStorageFailureImpl(HoodieStorage storage, StoragePath path, Exception failure) {
     for (Throwable cause : ExceptionUtil.getCauses(failure)) {
       if ("org.apache.hadoop.fs.s3a.RemoteFileChangedException".equals(cause.getClass().getName())) {
         BlobSourceChangedException changed = new BlobSourceChangedException("Source object " + path + " changed during its pinned read");
@@ -510,8 +510,8 @@ public class BlobBytesSource implements Serializable {
     return denied;
   }
 
-  private static IOException notFoundChecked(HoodieStorage storage, StoragePath path, Exception failure) {
-    Exception checked = notFoundCheckedImpl(storage, path, failure);
+  private static IOException classifyStorageFailure(HoodieStorage storage, StoragePath path, Exception failure) {
+    Exception checked = classifyStorageFailureImpl(storage, path, failure);
     if (checked instanceof RuntimeException) {
       throw (RuntimeException) checked;
     }
@@ -528,15 +528,15 @@ public class BlobBytesSource implements Serializable {
     try {
       in.seek(offset);
     } catch (EOFException e) {
-      throw shortOrFailed(e, storage, path, offset);
+      throw classifySeekFailure(e, storage, path, offset);
     } catch (IOException | RuntimeException e) {
       // a lazy open (S3A) may report the object missing at its first seek: absent only when a re-check finds it absent
-      throw notFoundChecked(storage, path, e);
+      throw classifyStorageFailure(storage, path, e);
     }
   }
 
   /** The failure of a seek that met an EOFException: the object's shortness when it is shorter than {@code offset}, else storage. */
-  private static IOException shortOrFailed(EOFException e, HoodieStorage storage, StoragePath path, long offset) {
+  private static IOException classifySeekFailure(EOFException e, HoodieStorage storage, StoragePath path, long offset) {
     long objectLength;
     try {
       objectLength = storage.getPathInfo(path).getLength();
@@ -662,7 +662,7 @@ public class BlobBytesSource implements Serializable {
       try {
         return in.read();
       } catch (IOException | RuntimeException e) {
-        throw notFoundChecked(storage, path, e);
+        throw classifyStorageFailure(storage, path, e);
       }
     }
 
@@ -671,7 +671,7 @@ public class BlobBytesSource implements Serializable {
       try {
         return in.read(buffer, off, len);
       } catch (IOException | RuntimeException e) {
-        throw notFoundChecked(storage, path, e);
+        throw classifyStorageFailure(storage, path, e);
       }
     }
 
@@ -680,7 +680,7 @@ public class BlobBytesSource implements Serializable {
       try {
         return in.skip(n);
       } catch (IOException | RuntimeException e) {
-        throw notFoundChecked(storage, path, e);
+        throw classifyStorageFailure(storage, path, e);
       }
     }
 
@@ -689,7 +689,7 @@ public class BlobBytesSource implements Serializable {
       try {
         return in.available();
       } catch (IOException | RuntimeException e) {
-        throw notFoundChecked(storage, path, e);
+        throw classifyStorageFailure(storage, path, e);
       }
     }
   }
@@ -925,7 +925,7 @@ public class BlobBytesSource implements Serializable {
         n = in.read(buffer, offset, (int) Math.min(len, remaining));
       } catch (IOException | RuntimeException e) {
         // a FileNotFoundException of a read is the file's absence only when a re-check finds it absent, as at open
-        throw notFoundChecked(storage, path, e);
+        throw classifyStorageFailure(storage, path, e);
       }
       if (n < 0) {
         throw new BlobTruncatedException(BLOB_FILE + path + " ended early: expected " + remaining

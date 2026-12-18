@@ -37,7 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * The two classifiers of a failure to read a blob source: {@link SourceFailures#isContentFailure} (the file's own fault, its
- * quarantine entry) and {@link BlobBytesSource#isTransient} (an open the source retries in the round).
+ * quarantine entry) and {@link BlobReader#isTransient} (an open the source retries in the round).
  */
 public class TestSourceFailures {
 
@@ -79,7 +79,7 @@ public class TestSourceFailures {
   @MethodSource("failures")
   void classifiesTheFailure(String name, Throwable failure, boolean content, boolean transientFailure) {
     assertEquals(content, SourceFailures.isContentFailure(failure), "content failure: " + name);
-    assertEquals(transientFailure, BlobBytesSource.isTransient(failure), "transient: " + name);
+    assertEquals(transientFailure, BlobReader.isTransient(failure), "transient: " + name);
   }
 
   private static AccessDeniedException denied(Throwable cause) {

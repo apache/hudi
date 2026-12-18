@@ -44,11 +44,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link BlobBytesSource} over OUT_OF_LINE blobs in local files: an absolute reference is read whole, or only its
+ * {@link BlobReader} over OUT_OF_LINE blobs in local files: an absolute reference is read whole, or only its
  * {@code [offset, offset + length)} range; a range the stored object cannot fill, or a file that is gone, is the file's content
  * failure; a malformed reference is refused before any read.
  */
-public class TestBlobBytesSourceRangeReads {
+class TestBlobReaderRangeReads {
 
   private static final StructType BLOB = (StructType) BlobType.dataType();
   private static final byte[] DIGITS = "0123456789".getBytes(StandardCharsets.UTF_8);
@@ -59,7 +59,7 @@ public class TestBlobBytesSourceRangeReads {
   @Test
   void readsTheWholeObjectWithoutARange() throws Exception {
     String path = write("whole.bin", DIGITS);
-    try (InputStream in = source().open(outOfLine(path, null, null))) {
+    try (InputStream in = reader().open(outOfLine(path, null, null))) {
       assertArrayEquals(DIGITS, FileIOUtils.readAsByteArray(in));
     }
   }
@@ -67,10 +67,10 @@ public class TestBlobBytesSourceRangeReads {
   @Test
   void readsOnlyTheRange() throws Exception {
     String path = write("range.bin", DIGITS);
-    try (InputStream in = source().open(outOfLine(path, 2L, 5L))) {
+    try (InputStream in = reader().open(outOfLine(path, 2L, 5L))) {
       assertArrayEquals("23456".getBytes(StandardCharsets.UTF_8), FileIOUtils.readAsByteArray(in));
     }
-    try (InputStream in = source().open(outOfLine(path, 0L, 3L))) {
+    try (InputStream in = reader().open(outOfLine(path, 0L, 3L))) {
       assertEquals('0', in.read());
       assertEquals('1', in.read());
       assertEquals('2', in.read());
@@ -81,7 +81,7 @@ public class TestBlobBytesSourceRangeReads {
   @Test
   void zeroLengthReadReturnsZero() throws Exception {
     String path = write("zero.bin", DIGITS);
-    try (InputStream in = source().open(outOfLine(path, 4L, 2L))) {
+    try (InputStream in = reader().open(outOfLine(path, 4L, 2L))) {
       byte[] buffer = new byte[4];
       assertEquals(0, in.read(buffer, 0, 0), "inside the range");
       assertEquals(2, in.read(buffer, 0, 4));
@@ -93,7 +93,7 @@ public class TestBlobBytesSourceRangeReads {
   @Test
   void rangePastTheEndOfTheObjectFailsOnRead() throws Exception {
     String path = write("short.bin", DIGITS);
-    try (InputStream in = source().open(outOfLine(path, 8L, 5L))) {
+    try (InputStream in = reader().open(outOfLine(path, 8L, 5L))) {
       BlobTruncatedException truncated = assertThrows(BlobTruncatedException.class, () -> FileIOUtils.readAsByteArray(in));
       assertTrue(SourceFailures.isContentFailure(truncated));
       assertTrue(truncated.getMessage().contains("3 more bytes"), truncated.getMessage());
@@ -103,7 +103,7 @@ public class TestBlobBytesSourceRangeReads {
   @Test
   void offsetPastTheEndOfTheObjectFailsAtOpen() throws Exception {
     String path = write("offset.bin", DIGITS);
-    BlobTruncatedException truncated = assertThrows(BlobTruncatedException.class, () -> source().open(outOfLine(path, 20L, 1L)));
+    BlobTruncatedException truncated = assertThrows(BlobTruncatedException.class, () -> reader().open(outOfLine(path, 20L, 1L)));
     assertTrue(SourceFailures.isContentFailure(truncated));
     assertTrue(truncated.getMessage().contains("holds 10 bytes, before the recorded offset 20"), truncated.getMessage());
   }
@@ -112,10 +112,10 @@ public class TestBlobBytesSourceRangeReads {
   void missingFileIsAContentFailure() {
     String path = temp.resolve("gone.bin").toUri().toString();
     for (Row blob : new Row[] {outOfLine(path, null, null), outOfLine(path, 2L, 3L)}) {
-      Exception missing = assertThrows(Exception.class, () -> source().open(blob));
+      Exception missing = assertThrows(Exception.class, () -> reader().open(blob));
       assertTrue(ExceptionUtil.isCausedBy(missing, FileNotFoundException.class), String.valueOf(missing));
       assertTrue(SourceFailures.isContentFailure(missing), String.valueOf(missing));
-      assertFalse(BlobBytesSource.isTransient(missing), "a file that is gone is never retried");
+      assertFalse(BlobReader.isTransient(missing), "a file that is gone is never retried");
     }
   }
 
@@ -131,12 +131,12 @@ public class TestBlobBytesSourceRangeReads {
         outOfLine(path, null, 3L),
         outOfLine(path, -1L, 3L),
         outOfLine(path, 0L, -3L)};
-    BlobBytesSource source = source();
+    BlobReader reader = reader();
     for (Row blob : malformed) {
-      BlobReferenceException refused = assertThrows(BlobReferenceException.class, () -> source.open(blob), String.valueOf(blob));
+      BlobReferenceException refused = assertThrows(BlobReferenceException.class, () -> reader.open(blob), String.valueOf(blob));
       assertTrue(SourceFailures.isContentFailure(refused));
     }
-    assertTrue(assertThrows(BlobReferenceException.class, () -> source.resolve("present.bin")).getMessage()
+    assertTrue(assertThrows(BlobReferenceException.class, () -> reader.resolve("present.bin")).getMessage()
         .contains("reads an object only by its absolute path"));
   }
 
@@ -152,8 +152,8 @@ public class TestBlobBytesSourceRangeReads {
     return new GenericRowWithSchema(values, BLOB);
   }
 
-  private static BlobBytesSource source() {
-    return new BlobBytesSource(HadoopFSUtils.getStorageConf(new Configuration()));
+  private static BlobReader reader() {
+    return new BlobReader(HadoopFSUtils.getStorageConf(new Configuration()));
   }
 
   private String write(String name, byte[] bytes) throws Exception {

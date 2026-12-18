@@ -27,12 +27,12 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /** Reads a required, enumerated key of {@link UnstructuredSourceConfig}. */
-final class UnstructuredSourceKeys {
+final class UnstructuredSourceConfigParser {
 
   /** The source class every refusal of an unset or unknown value names. */
   static final String SOURCE = "UnstructuredDataSource";
 
-  private UnstructuredSourceKeys() {
+  private UnstructuredSourceConfigParser() {
   }
 
   /**

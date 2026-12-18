@@ -77,7 +77,7 @@ class TestBlobColumnParquetSettings {
 
     HoodieConfig unset = new HoodieConfig();
     unset.setValue(BlobParquetConfigInjector.DELEGATE_CLASS, SnappyInjector.class.getName());
-    assertEquals(BlobPhysicalPins.DEFAULT_CODEC, new BlobParquetConfigInjector()
+    assertEquals(BlobTableStorageProperties.DEFAULT_CODEC, new BlobParquetConfigInjector()
         .injectConfig(new StoragePath("file:/table/file.parquet"), storage, unset, true).getRight()
         .getString(HoodieStorageConfig.PARQUET_COMPRESSION_CODEC_NAME), "a job that sets no codec writes with the codec the table pins");
   }

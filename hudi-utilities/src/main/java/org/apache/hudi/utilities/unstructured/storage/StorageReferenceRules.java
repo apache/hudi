@@ -36,7 +36,7 @@ import java.util.function.Supplier;
 
 /**
  * Write-reference ownership and the rules that tell a storage reference's own fault from the platform's, used by the blob reader
- * ({@code BlobBytesSource}). A caller keeps its own classification precedence and exception mapping; the read rules only answer:
+ * ({@code BlobReader}). A caller keeps its own classification precedence and exception mapping; the read rules only answer:
  * is a scheme served, and is a construction failure the reference's own (an invalid authority, a missing required authority, an
  * out-of-range port).
  */

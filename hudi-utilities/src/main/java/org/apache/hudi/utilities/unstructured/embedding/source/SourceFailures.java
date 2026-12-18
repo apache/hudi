@@ -32,13 +32,13 @@ import java.util.Set;
 
 /**
  * Tells a storage failure that is a file's own fault from one a later run may not see: a
- * source that is gone ({@link FileNotFoundException}: at open {@code BlobBytesSource} re-checks it, and a file found present becomes
+ * source that is gone ({@link FileNotFoundException}: at open {@code BlobReader} re-checks it, and a file found present becomes
  * an access denial; a FileNotFoundException of a later read, e.g. an S3A lazy open, is re-checked the same way),
- * short ({@link BlobTruncatedException}, raised only by {@code BlobBytesSource}'s own range checks) or whose blob
+ * short ({@link BlobTruncatedException}, raised only by {@code BlobReader}'s own range checks) or whose blob
  * row names no readable range ({@link BlobReferenceException}) gives the same answer on every read, so it is a content failure of
  * its file (its quarantine entry); any other storage failure is an interruption ({@code SourceReadException} of data prep). A
  * bare {@link java.io.EOFException} is not a content failure: Hadoop also reports a dropped connection as one. Used by
- * {@link BlobBytesSource#isTransient}.
+ * {@link BlobReader#isTransient}.
  */
 public final class SourceFailures {
 

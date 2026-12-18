@@ -35,25 +35,25 @@ import java.nio.charset.StandardCharsets;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-/** {@link BlobBytesSource} over the INLINE blobs the blob ingest writes, and how {@link FileMeta} names a file. */
-public class TestBlobBytesSourceInline {
+/** {@link BlobReader} over the INLINE blobs the blob ingest writes, and how {@link SourceFileMetadata} names a file. */
+class TestBlobReaderInline {
 
   @Test
   void opensTheInlineBytesOfABlobStruct() throws Exception {
     byte[] bytes = "%PDF-1.7 inline bytes".getBytes(StandardCharsets.UTF_8);
-    BlobBytesSource source = new BlobBytesSource(HadoopFSUtils.getStorageConf(new Configuration()));
+    BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(new Configuration()));
     Row blob = inlineBlob(bytes);
-    try (InputStream in = source.open(blob)) {
+    try (InputStream in = reader.open(blob)) {
       assertArrayEquals(bytes, FileIOUtils.readAsByteArray(in));
     }
-    try (InputStream again = source.open(blob)) {
+    try (InputStream again = reader.open(blob)) {
       assertArrayEquals(bytes, FileIOUtils.readAsByteArray(again), "every open is a fresh stream from the start");
     }
   }
 
   @Test
-  void fileMetaNamesTheFileByItsSourcePathSha() {
-    assertEquals("source_path_sha abc (pdf, 42 bytes)", new FileMeta("abc", "pdf", 42L).toString());
+  void sourceFileMetadataNamesTheFileByItsSourcePathSha() {
+    assertEquals("source_path_sha abc (pdf, 42 bytes)", new SourceFileMetadata("abc", "pdf", 42L).toString());
   }
 
   private static Row inlineBlob(byte[] bytes) {

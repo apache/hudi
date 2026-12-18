@@ -18,7 +18,7 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.prep;
 
-import org.apache.hudi.utilities.unstructured.embedding.source.BlobBytesSupplier;
+import org.apache.hudi.utilities.unstructured.embedding.source.BlobInputStreamSupplier;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,7 +39,7 @@ public final class StreamDigest {
   private StreamDigest() {
   }
 
-  public static Map<String, String> digest(BlobBytesSupplier bytes) throws IOException {
+  public static Map<String, String> digest(BlobInputStreamSupplier bytes) throws IOException {
     CRC32 crc = new CRC32();
     long total = 0;
     byte[] buffer = new byte[BUFFER_BYTES];

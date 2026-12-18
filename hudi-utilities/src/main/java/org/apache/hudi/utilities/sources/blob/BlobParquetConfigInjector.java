@@ -71,7 +71,7 @@ public class BlobParquetConfigInjector implements HoodieParquetConfigInjector {
     // The table pins the job's codec, the blob default when the job sets none: a delegate must not write files with another.
     String codec = hoodieConfig.getString(HoodieStorageConfig.PARQUET_COMPRESSION_CODEC_NAME);
     configCopy.setValue(HoodieStorageConfig.PARQUET_COMPRESSION_CODEC_NAME,
-        codec == null || codec.trim().isEmpty() ? BlobPhysicalPins.DEFAULT_CODEC : codec.trim());
+        codec == null || codec.trim().isEmpty() ? BlobTableStorageProperties.DEFAULT_CODEC : codec.trim());
     checkLegacyStatisticsBudget(TypedProperties.copy(hoodieConfig.getProps()),
         configCopy.getIntOrDefault(HoodieStorageConfig.PARQUET_BLOCK_SIZE), statisticsSwitch);
     storageCopy.set(HoodieBaseParquetWriter.INTERNAL_MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK, "1");

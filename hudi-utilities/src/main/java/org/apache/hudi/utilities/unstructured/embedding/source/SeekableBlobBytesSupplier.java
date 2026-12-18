@@ -21,11 +21,11 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
 import java.io.IOException;
 
 /**
- * A {@link BlobBytesSupplier} that can also open the file for random access. A preprocessor that only needs part of a file
+ * A {@link BlobInputStreamSupplier} that can also open the file for random access. A preprocessor that only needs part of a file
  * (an image header, which a TIFF may keep at its END) uses {@link #openSeekable()} and reads only what it needs; one that
  * streams the file uses {@link #open()}.
  */
-public interface SeekableBlobBytesSupplier extends BlobBytesSupplier {
+public interface SeekableBlobBytesSupplier extends BlobInputStreamSupplier {
 
   /** Opens a fresh random-access view of the file's bytes; the caller closes it. */
   SeekableBlob openSeekable() throws IOException;

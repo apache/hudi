@@ -39,15 +39,15 @@ import java.util.function.Predicate;
  * interrupt flag set, or an InterruptedIOException that is not a SocketTimeoutException / a ClosedByInterruptException in the
  * failure's cause chain: the task is being killed, a timed-out request is retried). Nothing is recorded anywhere but the log.
  */
-public final class TransientRetry implements Serializable {
+public final class TransientFailureRetryPolicy implements Serializable {
 
   private static final long serialVersionUID = 1L;
-  private static final Logger LOG = LoggerFactory.getLogger(TransientRetry.class);
+  private static final Logger LOG = LoggerFactory.getLogger(TransientFailureRetryPolicy.class);
 
   /** Cap of one wait between tries: 30 s. */
   public static final long MAX_BACKOFF_MS = 30_000L;
   /** One try, no retry. */
-  public static final TransientRetry NONE = new TransientRetry(1, 0L);
+  public static final TransientFailureRetryPolicy NONE = new TransientFailureRetryPolicy(1, 0L);
 
   private final int maxAttempts;
   private final long backoffMs;
@@ -58,12 +58,12 @@ public final class TransientRetry implements Serializable {
    * @param backoffMs   the wait before the second try, at least 0
    * @throws IllegalArgumentException for a value out of range
    */
-  public TransientRetry(int maxAttempts, long backoffMs) {
+  public TransientFailureRetryPolicy(int maxAttempts, long backoffMs) {
     this(maxAttempts, backoffMs, MAX_BACKOFF_MS);
   }
 
   /** A retry policy with a caller-selected cap on one wait; all times must be nonnegative. */
-  public TransientRetry(int maxAttempts, long backoffMs, long maxBackoffMs) {
+  public TransientFailureRetryPolicy(int maxAttempts, long backoffMs, long maxBackoffMs) {
     if (maxAttempts < 1) {
       throw new IllegalArgumentException("A retry needs at least one attempt, got " + maxAttempts);
     }
@@ -106,7 +106,7 @@ public final class TransientRetry implements Serializable {
         if (first == null) {
           first = e;
         }
-        long wait = waitBefore(attempt + 1);
+        long wait = getBackoffMillis(attempt + 1);
         LOG.warn("UNSTRUCTURED-TRANSIENT-RETRY {}: try {} of {} failed, retrying in {} ms", what, attempt, maxAttempts, wait, e);
         sleep(wait, what);
       }
@@ -130,7 +130,7 @@ public final class TransientRetry implements Serializable {
   }
 
   /** The wait before try {@code attempt} (2 or more): {@link #backoffMs} doubled per earlier retry, capped. */
-  public long waitBefore(int attempt) {
+  public long getBackoffMillis(int attempt) {
     double wait = backoffMs * Math.pow(2, attempt - 2.0);
     return (long) Math.min((double) maxBackoffMs, wait);
   }
@@ -151,6 +151,6 @@ public final class TransientRetry implements Serializable {
 
   @Override
   public String toString() {
-    return "TransientRetry{maxAttempts=" + maxAttempts + ", backoffMs=" + backoffMs + "}";
+    return "TransientFailureRetryPolicy{maxAttempts=" + maxAttempts + ", backoffMs=" + backoffMs + "}";
   }
 }

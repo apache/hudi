@@ -27,7 +27,7 @@ import org.apache.hudi.utilities.sources.helpers.CloudObjectsSelectorCommon;
  * The cloud whose events table an unstructured data source reads ({@link UnstructuredSourceConfig#CLOUD}): the object key and size
  * columns of that table, and the selector type that sets the path prefix and the bucket column.
  */
-public enum UnstructuredCloud {
+public enum UnstructuredSourceCloudProvider {
 
   /** The events table of the S3 events source; the path prefix is {@code hoodie.streamer.source.s3incr.fs.prefix}. */
   S3("s3", CloudObjectsSelectorCommon.Type.S3, CloudObjectsSelectorCommon.S3_OBJECT_KEY, CloudObjectsSelectorCommon.S3_OBJECT_SIZE),
@@ -39,7 +39,7 @@ public enum UnstructuredCloud {
   private final String keyColumn;
   private final String sizeColumn;
 
-  UnstructuredCloud(String configValue, CloudObjectsSelectorCommon.Type selectorType, String keyColumn, String sizeColumn) {
+  UnstructuredSourceCloudProvider(String configValue, CloudObjectsSelectorCommon.Type selectorType, String keyColumn, String sizeColumn) {
     this.configValue = configValue;
     this.selectorType = selectorType;
     this.keyColumn = keyColumn;
@@ -51,8 +51,8 @@ public enum UnstructuredCloud {
    *
    * @throws IllegalArgumentException naming the key and its values when it is unset or another value
    */
-  public static UnstructuredCloud from(TypedProperties props) {
-    return UnstructuredSourceKeys.read(props, UnstructuredSourceConfig.CLOUD, values(), UnstructuredCloud::configValue);
+  public static UnstructuredSourceCloudProvider from(TypedProperties props) {
+    return UnstructuredSourceConfigParser.read(props, UnstructuredSourceConfig.CLOUD, values(), UnstructuredSourceCloudProvider::configValue);
   }
 
   /** The value of {@link UnstructuredSourceConfig#CLOUD} that names this cloud. */

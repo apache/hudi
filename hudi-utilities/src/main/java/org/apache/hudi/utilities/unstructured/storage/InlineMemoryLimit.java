@@ -37,10 +37,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * inline or out of line can depend on the executor's heap. That is a choice: refusing the threshold instead would fail a round on
  * the job's configuration whenever a task's heap is below the driver's, while an out-of-line value is a shape every reader
  * handles and no row key depends on. This class holds the terms and the maths only; it names no table's keys:
- * {@link #aboveCeiling} and {@link #sizeDown} take them.
+ * {@link #getLimitExceededMessage} and {@link #sizeDown} take them.
  */
 @Slf4j
-public final class InlineCeiling {
+public final class InlineMemoryLimit {
 
   /** The warnings already logged by {@link #warnOnce}. */
   private static final Set<String> WARNED = ConcurrentHashMap.newKeySet();
@@ -55,8 +55,8 @@ public final class InlineCeiling {
   private final int executorCores;
   private final int taskCpus;
 
-  public InlineCeiling(double fraction, long executorHeapBytes, String executorHeapSource, long reservedBytes, int executorCores,
-                       int taskCpus) {
+  public InlineMemoryLimit(double fraction, long executorHeapBytes, String executorHeapSource, long reservedBytes, int executorCores,
+                           int taskCpus) {
     this.fraction = fraction;
     this.executorHeapBytes = executorHeapBytes;
     this.executorHeapSource = executorHeapSource;
@@ -100,7 +100,7 @@ public final class InlineCeiling {
    * @param maxBytesKey the key of the inline threshold
    * @param fractionKey the key of the heap fraction
    */
-  public String aboveCeiling(long inlineMaxBytes, String where, String maxBytesKey, String fractionKey) {
+  public String getLimitExceededMessage(long inlineMaxBytes, String where, String maxBytesKey, String fractionKey) {
     long ceiling = ceilingBytes();
     if (inlineMaxBytes <= ceiling) {
       return null;
@@ -119,7 +119,7 @@ public final class InlineCeiling {
    * @param fractionKey the key of the heap fraction
    */
   public long sizeDown(long inlineMaxBytes, String where, String maxBytesKey, String fractionKey) {
-    String above = aboveCeiling(inlineMaxBytes, where, maxBytesKey, fractionKey);
+    String above = getLimitExceededMessage(inlineMaxBytes, where, maxBytesKey, fractionKey);
     if (above != null) {
       warnOnce(above + " The inline threshold is sized down to the ceiling, " + ceilingBytes() + " bytes: a file larger than "
           + "that is stored out of line. Lower " + maxBytesKey + " to the ceiling or give each task more heap (executor memory, "

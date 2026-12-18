@@ -35,7 +35,7 @@ public final class UnstructuredSourcePolicy {
       "parquet", "orc", "avro", "json", "jsonl", "csv", "xml", "hfile");
 
   /**
-   * The source name the one-argument {@link #fileExtensions(TypedProperties)} puts in its refusals: the unstructured data source
+   * The source name the one-argument {@link #getEffectiveFileExtensions(TypedProperties)} puts in its refusals: the unstructured data source
    * without its mode, because that caller knows no particular job.
    */
   private static final String ANY_UNSTRUCTURED_SOURCE = "UnstructuredDataSource";
@@ -44,11 +44,11 @@ public final class UnstructuredSourcePolicy {
   }
 
   /**
-   * {@link #fileExtensions(TypedProperties, String)} for a caller that runs after the job's source validated the same properties
+   * {@link #getEffectiveFileExtensions(TypedProperties, String)} for a caller that runs after the job's source validated the same properties
    * ({@code BlobSourceSetup.validate}), so its refusals do not fire there.
    */
-  public static List<String> fileExtensions(TypedProperties props) {
-    return fileExtensions(props, ANY_UNSTRUCTURED_SOURCE);
+  public static List<String> getEffectiveFileExtensions(TypedProperties props) {
+    return getEffectiveFileExtensions(props, ANY_UNSTRUCTURED_SOURCE);
   }
 
   /**
@@ -59,7 +59,7 @@ public final class UnstructuredSourcePolicy {
    * @throws IllegalArgumentException for a nonempty explicit datafile format or an unusable,
    *                                 structured or unsupported extension list
    */
-  public static List<String> fileExtensions(TypedProperties props, String source) {
+  public static List<String> getEffectiveFileExtensions(TypedProperties props, String source) {
     String format = ConfigUtils.getStringWithAltKeys(props, CloudSourceConfig.DATAFILE_FORMAT, "");
     if (!format.isEmpty()) {
       throw new IllegalArgumentException(CloudSourceConfig.DATAFILE_FORMAT.key()

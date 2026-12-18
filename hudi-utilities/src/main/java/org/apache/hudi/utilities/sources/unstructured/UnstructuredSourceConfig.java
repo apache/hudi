@@ -48,7 +48,7 @@ public class UnstructuredSourceConfig extends HoodieConfig {
           + "hoodie.unstructured.embedding.mode). Required, no default. A table keeps the mode it was created with: the record "
           + "key check refuses an existing table written in the other mode.");
 
-  /** The cloud whose events table the source reads: {@code s3} or {@code gcs} ({@link UnstructuredCloud}). */
+  /** The cloud whose events table the source reads: {@code s3} or {@code gcs} ({@link UnstructuredSourceCloudProvider}). */
   public static final ConfigProperty<String> CLOUD = ConfigProperty
       .key(PREFIX + "cloud")
       .noDefaultValue("<required>")

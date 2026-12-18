@@ -21,7 +21,7 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
 import java.io.EOFException;
 
 /**
- * A blob's stored bytes end before the range its row records: thrown only by {@link BlobBytesSource}'s own range checks (a stream
+ * A blob's stored bytes end before the range its row records: thrown only by {@link BlobReader}'s own range checks (a stream
  * that ends inside its range, or an object shorter than the recorded offset), so it says something about the stored object, the
  * same on every read: the file's bad input. A bare {@link EOFException} from the storage client is
  * not one: Hadoop also reports a dropped connection (e.g. to an HDFS NameNode) as an EOFException, which is a storage failure.

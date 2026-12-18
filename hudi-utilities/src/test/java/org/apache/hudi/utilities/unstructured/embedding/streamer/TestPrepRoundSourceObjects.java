@@ -26,7 +26,7 @@ import org.apache.hudi.utilities.sources.blob.BlobRowBuilder;
 import org.apache.hudi.utilities.sources.blob.BlobTableConfig;
 import org.apache.hudi.utilities.sources.blob.BlobTableSchema;
 import org.apache.hudi.utilities.sources.helpers.CloudObjectMetadata;
-import org.apache.hudi.utilities.unstructured.embedding.source.BlobBytesSource;
+import org.apache.hudi.utilities.unstructured.embedding.source.BlobReader;
 import org.apache.hudi.utilities.unstructured.embedding.source.BlobSourceChangedException;
 
 import org.apache.hadoop.conf.Configuration;
@@ -80,23 +80,23 @@ class TestPrepRoundSourceObjects extends SparkClientFunctionalTestHarness {
     Files.write(folder.resolve("grown.pdf"), "%PDF overwritten, longer".getBytes(StandardCharsets.UTF_8));
     Files.setLastModifiedTime(folder.resolve("grown.pdf"), FileTime.fromMillis(1000L));
 
-    BlobBytesSource source = new BlobBytesSource(storageConf);
+    BlobReader reader = new BlobReader(storageConf);
     Map<String, Row> prepared = new TreeMap<>();
     for (Row out : spark().createDataFrame(listing, BlobTableSchema.schema()).collectAsList()) {
       prepared.put(out.getAs(BlobTableSchema.SOURCE_FILE_NAME), out);
     }
     for (String changed : Arrays.asList("touched.pdf", "grown.pdf")) {
-      BlobSourceChangedException failure = assertThrows(BlobSourceChangedException.class, () -> checkListedVersion(source,
+      BlobSourceChangedException failure = assertThrows(BlobSourceChangedException.class, () -> checkListedVersion(reader,
           prepared.get(changed)), changed);
       assertTrue(failure.getMessage().contains("changed since it was listed"), failure.getMessage());
     }
-    checkListedVersion(source, prepared.get("kept.pdf"));
+    checkListedVersion(reader, prepared.get("kept.pdf"));
   }
 
   /** The version check prep runs before it opens a row's object: against the row's own listed modification time and size. */
-  private static void checkListedVersion(BlobBytesSource source, Row row) throws IOException {
+  private static void checkListedVersion(BlobReader reader, Row row) throws IOException {
     assertEquals(1000L, (long) row.<Long>getAs(BlobTableSchema.SOURCE_MODIFICATION_TIME), "the listing's status call");
-    source.checkVersion(row.getAs(BlobTableSchema.BLOB), row.getAs(BlobTableSchema.SOURCE_MODIFICATION_TIME),
+    reader.checkVersion(row.getAs(BlobTableSchema.BLOB), row.getAs(BlobTableSchema.SOURCE_MODIFICATION_TIME),
         row.<Long>getAs(BlobTableSchema.SOURCE_FILE_SIZE));
   }
 }

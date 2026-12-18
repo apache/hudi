@@ -61,7 +61,7 @@ public class BlobRowBuilder implements Serializable {
   public BlobRowBuilder(TypedProperties props, StorageConfiguration<?> storageConf) {
     this.storageConf = storageConf;
     this.inlineMaxBytes = BlobTableConfig.roundInlineMaxBytes(props);
-    this.inlineMaxHeapFraction = BlobInlineCeiling.fraction(props);
+    this.inlineMaxHeapFraction = BlobInlineMemoryLimit.fraction(props);
     this.inlineCeilingEnforced = ConfigUtils.getBooleanWithAltKeys(props, BlobTableConfig.INLINE_CEILING_ENFORCE);
   }
 
@@ -132,13 +132,13 @@ public class BlobRowBuilder implements Serializable {
 
   /**
    * The inline threshold of this task: the round's threshold (already sized to the driver's ceiling) sized down to this task's
-   * {@link BlobInlineCeiling} (the executor's own max heap), computed once per builder instance. Outside a Spark task there is no
+   * {@link BlobInlineMemoryLimit} (the executor's own max heap), computed once per builder instance. Outside a Spark task there is no
    * task heap share, and the round's threshold is used.
    */
   private long inlineLimit() {
     if (taskInlineLimit == null) {
       taskInlineLimit = TaskContext.get() == null ? inlineMaxBytes
-          : BlobInlineCeiling.inTask(SparkEnv.get().conf(), inlineMaxHeapFraction)
+          : BlobInlineMemoryLimit.inTask(SparkEnv.get().conf(), inlineMaxHeapFraction)
               .limit(inlineMaxBytes, inlineCeilingEnforced, "in the task before its first inline read");
     }
     return taskInlineLimit;

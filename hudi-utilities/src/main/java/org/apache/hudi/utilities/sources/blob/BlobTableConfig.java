@@ -39,7 +39,7 @@ import java.util.stream.Collectors;
  * the upstream checkpoint, instant and byte budgets.
  * Inline values use the configured threshold or its default. The blob job's Parquet codec and bloom filter are set by its
  * source class when the job leaves them unset (uncompressed, no bloom filter); any value the job sets is kept. The effective
- * threshold, codec and bloom switch are pinned in the table's properties when it is created ({@link BlobPhysicalPins}), and a
+ * threshold, codec and bloom switch are pinned in the table's properties when it is created ({@link BlobTableStorageProperties}), and a
  * job whose effective values differ is refused.
  */
 @Immutable
@@ -60,9 +60,9 @@ public class BlobTableConfig extends HoodieConfig {
    * key's documentation. The declared 1 MiB default is effective on Parquet 1.15+ (the Spark 4 builds). On Spark 3.5's older
    * Parquet, which cannot disable statistics per column, the effective default is 10 KiB and configured values are capped at
    * 80 KiB ({@link ParquetInlineCap}). The effective value is pinned in the table's properties when it is created
-   * ({@link BlobPhysicalPins#INLINE_MAX_BYTES}): a job whose effective value differs (for example a Spark 3.5-created table,
+   * ({@link BlobTableStorageProperties#INLINE_MAX_BYTES}): a job whose effective value differs (for example a Spark 3.5-created table,
    * 10 KiB, written by a Spark 4 job that leaves this key unset, 1 MiB) is refused before anything is written.
-   * Sized down to {@link BlobInlineCeiling} when above it, for a round only: a round's readers read
+   * Sized down to {@link BlobInlineMemoryLimit} when above it, for a round only: a round's readers read
    * {@link #roundInlineMaxBytes(TypedProperties)}, which carries that sizing; the table pins read
    * {@link #inlineMaxBytes(TypedProperties)}, the configured value. Whether a file is stored inline can therefore depend on the
    * executor heap of the round that stores it.
@@ -98,7 +98,7 @@ public class BlobTableConfig extends HoodieConfig {
   /**
    * The inline threshold a blob round uses: {@link #INLINE_MAX_BYTES} as the job sets it, or its default, on a Parquet with the
    * per-column statistics switch; without it 10 KiB by default and at most 80 KiB ({@link ParquetInlineCap}). A job writing an
-   * existing table must match its pinned effective threshold ({@link BlobPhysicalPins#INLINE_MAX_BYTES}).
+   * existing table must match its pinned effective threshold ({@link BlobTableStorageProperties#INLINE_MAX_BYTES}).
    */
   public static long inlineMaxBytes(TypedProperties props) {
     return inlineMaxBytes(props, HoodieBaseParquetWriter.supportsColumnStatisticsSwitch());
@@ -120,8 +120,8 @@ public class BlobTableConfig extends HoodieConfig {
 
   /**
    * Runtime only, never a job setting: the threshold the round uses when the driver sized it down to the inline ceiling
-   * ({@link BlobInlineCeiling#sizeOnDriver}), absent otherwise. It is kept apart from {@link #INLINE_MAX_BYTES}, so the
-   * configured value, the one the table pins ({@link BlobPhysicalPins}), stays as the job set it.
+   * ({@link BlobInlineMemoryLimit#applyDriverInlineLimit}), absent otherwise. It is kept apart from {@link #INLINE_MAX_BYTES}, so the
+   * configured value, the one the table pins ({@link BlobTableStorageProperties}), stays as the job set it.
    */
   public static final String SIZED_INLINE_MAX_BYTES = PREFIX + "inline.max.bytes.sized";
 
@@ -135,7 +135,7 @@ public class BlobTableConfig extends HoodieConfig {
   }
 
   /**
-   * Fraction of the per-task heap share that the inline threshold may reach (see {@link BlobInlineCeiling}). The default 1/64 keeps
+   * Fraction of the per-task heap share that the inline threshold may reach (see {@link BlobInlineMemoryLimit}). The default 1/64 keeps
    * the modeled per-task memory of a blob round (about 112 MiB that does not depend on the threshold plus 50 times the threshold for
    * two open file writers) under the per-task share once that share is at least 511 MiB.
    */

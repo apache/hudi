@@ -21,7 +21,7 @@ package org.apache.hudi.utilities.sources.blob;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.io.hadoop.HoodieBaseParquetWriter;
-import org.apache.hudi.utilities.unstructured.storage.InlineCeiling;
+import org.apache.hudi.utilities.unstructured.storage.InlineMemoryLimit;
 
 import lombok.Getter;
 import org.apache.spark.SparkConf;
@@ -41,18 +41,18 @@ import java.util.regex.Pattern;
  * {@link BlobTableConfig#INLINE_CEILING_ENFORCE} on (the default) a threshold above the ceiling is sized down to the ceiling, with
  * one WARN per JVM naming both, so a file above the ceiling is stored out of line; off, the threshold is used as configured. The
  * driver sizes the threshold at each round's fetch and writes the sized value into the job's properties under a runtime-only key
- * ({@link #sizeOnDriver}), so the round's tasks read that value while the configured, pinned threshold is kept.
+ * ({@link #applyDriverInlineLimit}), so the round's tasks read that value while the configured, pinned threshold is kept.
  *
  * <p>On a cluster the driver reads the executor heap from spark.executor.memory while a task reads its JVM's maximum heap, which can be
  * lower (by a survivor space under the parallel collector): a task sizes the threshold down again by that margin before its first
- * inline read, so the storage shape can depend on the executor's heap ({@link InlineCeiling} says why that is accepted).
+ * inline read, so the storage shape can depend on the executor's heap ({@link InlineMemoryLimit} says why that is accepted).
  * Spark's system memory override spark.testing.memory is not honoured.
  *
- * <p>The maths and the warning text are the shared, key-free {@link InlineCeiling}'s; this class reads the terms from the Spark
+ * <p>The maths and the warning text are the shared, key-free {@link InlineMemoryLimit}'s; this class reads the terms from the Spark
  * conf and names the blob table's keys.
  */
 @Getter
-public final class BlobInlineCeiling {
+public final class BlobInlineMemoryLimit {
 
   /** Spark's reserved system memory outside tests (UnifiedMemoryManager RESERVED_SYSTEM_MEMORY_BYTES). */
   static final long SPARK_RESERVED_SYSTEM_MEMORY_BYTES = 300L * 1024 * 1024;
@@ -76,8 +76,8 @@ public final class BlobInlineCeiling {
   private final int executorCores;
   private final int taskCpus;
 
-  BlobInlineCeiling(double fraction, long executorHeapBytes, String executorHeapSource, long reservedBytes, int executorCores,
-                    int taskCpus) {
+  BlobInlineMemoryLimit(double fraction, long executorHeapBytes, String executorHeapSource, long reservedBytes, int executorCores,
+                        int taskCpus) {
     this.fraction = fraction;
     this.executorHeapBytes = executorHeapBytes;
     this.executorHeapSource = executorHeapSource;
@@ -90,20 +90,20 @@ public final class BlobInlineCeiling {
    * The ceiling as the driver sees it when the job starts, from the Spark conf: in local mode the executor is this JVM, otherwise
    * its heap is spark.executor.memory.
    */
-  public static BlobInlineCeiling onDriver(SparkConf conf, double fraction) {
+  public static BlobInlineMemoryLimit onDriver(SparkConf conf, double fraction) {
     String master = conf.get(SPARK_MASTER, "");
     if (isLocal(master)) {
-      return new BlobInlineCeiling(fraction, Runtime.getRuntime().maxMemory(), "this JVM's max heap", reservedBytes(conf),
+      return new BlobInlineMemoryLimit(fraction, Runtime.getRuntime().maxMemory(), "this JVM's max heap", reservedBytes(conf),
           executorCores(conf, master), taskCpus(conf));
     }
-    return new BlobInlineCeiling(fraction, conf.getSizeAsMb(SPARK_EXECUTOR_MEMORY, "1g") * MIB, SPARK_EXECUTOR_MEMORY,
+    return new BlobInlineMemoryLimit(fraction, conf.getSizeAsMb(SPARK_EXECUTOR_MEMORY, "1g") * MIB, SPARK_EXECUTOR_MEMORY,
         reservedBytes(conf), executorCores(conf, master), taskCpus(conf));
   }
 
   /** The ceiling inside a task: the executor's own max heap, the slots and reserve from the executor's Spark conf. */
-  public static BlobInlineCeiling inTask(SparkConf conf, double fraction) {
+  public static BlobInlineMemoryLimit inTask(SparkConf conf, double fraction) {
     String master = conf.get(SPARK_MASTER, "");
-    return new BlobInlineCeiling(fraction, Runtime.getRuntime().maxMemory(), "the executor JVM's max heap", reservedBytes(conf),
+    return new BlobInlineMemoryLimit(fraction, Runtime.getRuntime().maxMemory(), "the executor JVM's max heap", reservedBytes(conf),
         executorCores(conf, master), taskCpus(conf));
   }
 
@@ -116,12 +116,12 @@ public final class BlobInlineCeiling {
    * @return the threshold the round uses
    * @throws BlobSourceConfigException when the fraction is not in (0, 1] (an IllegalArgumentException)
    */
-  public static long sizeOnDriver(TypedProperties props, SparkConf conf) {
-    return sizeOnDriver(props, conf, HoodieBaseParquetWriter.supportsColumnStatisticsSwitch());
+  public static long applyDriverInlineLimit(TypedProperties props, SparkConf conf) {
+    return applyDriverInlineLimit(props, conf, HoodieBaseParquetWriter.supportsColumnStatisticsSwitch());
   }
 
-  /** As {@link #sizeOnDriver(TypedProperties, SparkConf)}, for a Parquet with or without the per-column statistics switch. */
-  static long sizeOnDriver(TypedProperties props, SparkConf conf, boolean statisticsSwitch) {
+  /** As {@link #applyDriverInlineLimit(TypedProperties, SparkConf)}, for a Parquet with or without the per-column statistics switch. */
+  static long applyDriverInlineLimit(TypedProperties props, SparkConf conf, boolean statisticsSwitch) {
     long configured = inlineMaxBytes(props, statisticsSwitch);
     long limit = onDriver(conf, fraction(props)).limit(configured,
         ConfigUtils.getBooleanWithAltKeys(props, BlobTableConfig.INLINE_CEILING_ENFORCE), "on the driver at job start");
@@ -174,23 +174,23 @@ public final class BlobInlineCeiling {
   }
 
   /** True when the executor heap is this JVM's own maximum heap (local mode on the driver, or inside a task). */
-  public boolean readsThisJvm() {
+  public boolean usesCurrentJvmHeap() {
     return !SPARK_EXECUTOR_MEMORY.equals(executorHeapSource);
   }
 
   /** Task slots of one executor: executor cores / spark.task.cpus, at least 1. */
   public int slots() {
-    return inlineCeiling().slots();
+    return inlineMemoryLimit().slots();
   }
 
   /** The heap one task may count on: (executor heap - reserved memory) / slots, at least 0. */
   public long shareBytes() {
-    return inlineCeiling().shareBytes();
+    return inlineMemoryLimit().shareBytes();
   }
 
   /** The largest inline threshold allowed: floor(fraction x share). */
   public long ceilingBytes() {
-    return inlineCeiling().ceilingBytes();
+    return inlineMemoryLimit().ceilingBytes();
   }
 
   /**
@@ -200,15 +200,15 @@ public final class BlobInlineCeiling {
    * @param where where the ceiling is computed, for the message
    */
   public long limit(long inlineMaxBytes, boolean enforce, String where) {
-    InlineCeiling ceiling = inlineCeiling();
+    InlineMemoryLimit ceiling = inlineMemoryLimit();
     if (enforce) {
       return ceiling.sizeDown(inlineMaxBytes, where, BlobTableConfig.INLINE_MAX_BYTES.key(),
           BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key());
     }
-    String above = ceiling.aboveCeiling(inlineMaxBytes, where, BlobTableConfig.INLINE_MAX_BYTES.key(),
+    String above = ceiling.getLimitExceededMessage(inlineMaxBytes, where, BlobTableConfig.INLINE_MAX_BYTES.key(),
         BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key());
     if (above != null) {
-      InlineCeiling.warnOnce(BlobTableConfig.INLINE_CEILING_ENFORCE.key() + " is false, so the threshold is used as configured: "
+      InlineMemoryLimit.warnOnce(BlobTableConfig.INLINE_CEILING_ENFORCE.key() + " is false, so the threshold is used as configured: "
           + above);
     }
     return inlineMaxBytes;
@@ -216,12 +216,12 @@ public final class BlobInlineCeiling {
 
   /** How the ceiling was computed, every term with its value. */
   public String derivation() {
-    return inlineCeiling().derivation(BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key());
+    return inlineMemoryLimit().derivation(BlobTableConfig.INLINE_MAX_HEAP_FRACTION.key());
   }
 
   /** These terms as the shared, key-free ceiling. */
-  private InlineCeiling inlineCeiling() {
-    return new InlineCeiling(fraction, executorHeapBytes, executorHeapSource, reservedBytes, executorCores, taskCpus);
+  private InlineMemoryLimit inlineMemoryLimit() {
+    return new InlineMemoryLimit(fraction, executorHeapBytes, executorHeapSource, reservedBytes, executorCores, taskCpus);
   }
 
   static boolean isLocal(String master) {

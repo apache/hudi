@@ -22,7 +22,7 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.utilities.sources.blob.SourceOpenHooks;
 import org.apache.hudi.utilities.unstructured.embedding.source.fixtures.EtagStatusFileSystem;
-import org.apache.hudi.utilities.unstructured.retry.TransientRetry;
+import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -52,12 +52,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Data prep's reads of a source object whose length the listing already has: {@link BlobBytesSource#openSeekable(Row, long)} and
- * {@link BlobBytesSource#open(Row, long)} send no status request and read exactly the bytes the length-less opens read; a source
- * {@link BlobBytesSource#withReadahead with a read-ahead} sets it on every stream it opens; bytes read ahead are served as the
+ * Data prep's reads of a source object whose length the listing already has: {@link BlobReader#openSeekable(Row, long)} and
+ * {@link BlobReader#open(Row, long)} send no status request and read exactly the bytes the length-less opens read; a reader
+ * {@link BlobReader#withReadahead with a read-ahead} sets it on every stream it opens; bytes read ahead are served as the
  * storage blob serves them.
  */
-class TestBlobBytesSourceKnownLength {
+class TestBlobReaderKnownLength {
 
   private static final StructType BLOB = (StructType) BlobType.dataType();
   private static final StructType REFERENCE = (StructType) BLOB.apply(HoodieSchema.Blob.EXTERNAL_REFERENCE).dataType();
@@ -76,21 +76,21 @@ class TestBlobBytesSourceKnownLength {
   void knownLengthSendsNoStatusRequest() throws IOException {
     byte[] file = sequence(70_000);
     String path = object("whole.bin", file);
-    BlobBytesSource source = source();
+    BlobReader reader = reader();
 
-    try (SeekableBlob seekable = source.openSeekable(outOfLine(path, null, null))) {
+    try (SeekableBlob seekable = reader.openSeekable(outOfLine(path, null, null))) {
       assertArrayEquals(file, readAll(seekable));
     }
     assertEquals(1, CountingObjectFileSystem.counts(path).statuses.get(), "the length-less open asks for the length");
 
     CountingObjectFileSystem.clear();
-    try (SeekableBlob seekable = source.openSeekable(outOfLine(path, null, null), file.length)) {
+    try (SeekableBlob seekable = reader.openSeekable(outOfLine(path, null, null), file.length)) {
       assertEquals(file.length, seekable.length());
       assertArrayEquals(file, readAll(seekable));
       seekable.seek(65_000);
       assertArrayEquals(Arrays.copyOfRange(file, 65_000, 70_000), readAll(seekable));
     }
-    try (InputStream in = source.open(outOfLine(path, null, null), file.length)) {
+    try (InputStream in = reader.open(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(in));
     }
     assertEquals(0, CountingObjectFileSystem.counts(path).statuses.get(), "no status request with the listed length");
@@ -102,11 +102,11 @@ class TestBlobBytesSourceKnownLength {
   void rangedReferenceReadsItsRange() throws IOException {
     byte[] file = sequence(300);
     String path = object("ranged.bin", file);
-    try (SeekableBlob seekable = source().openSeekable(outOfLine(path, 10L, 100L), file.length)) {
+    try (SeekableBlob seekable = reader().openSeekable(outOfLine(path, 10L, 100L), file.length)) {
       assertEquals(100, seekable.length());
       assertArrayEquals(Arrays.copyOfRange(file, 10, 110), readAll(seekable));
     }
-    try (InputStream in = source().open(outOfLine(path, 10L, 100L), file.length)) {
+    try (InputStream in = reader().open(outOfLine(path, 10L, 100L), file.length)) {
       assertArrayEquals(Arrays.copyOfRange(file, 10, 110), readAll(in));
     }
     assertEquals(0, CountingObjectFileSystem.counts(path).statuses.get());
@@ -117,7 +117,7 @@ class TestBlobBytesSourceKnownLength {
   void anInlineBlobIsItsData() throws IOException {
     byte[] data = sequence(50);
     Row inline = new GenericRowWithSchema(new Object[] {HoodieSchema.Blob.INLINE, data, null}, BLOB);
-    try (SeekableBlob seekable = source().openSeekable(inline, 999L)) {
+    try (SeekableBlob seekable = reader().openSeekable(inline, 999L)) {
       assertEquals(50, seekable.length());
       assertArrayEquals(data, readAll(seekable));
     }
@@ -137,16 +137,16 @@ class TestBlobBytesSourceKnownLength {
   @Test
   void anObjectShorterThanItsListedLengthIsTruncated() throws IOException {
     String path = object("short.bin", sequence(40));
-    try (SeekableBlob seekable = source().openSeekable(outOfLine(path, null, null), 100L)) {
+    try (SeekableBlob seekable = reader().openSeekable(outOfLine(path, null, null), 100L)) {
       BlobTruncatedException truncated = assertThrows(BlobTruncatedException.class, () -> readAll(seekable));
       assertTrue(SourceFailures.isContentFailure(truncated));
     }
-    try (InputStream in = source().open(outOfLine(path, null, null), 100L)) {
+    try (InputStream in = reader().open(outOfLine(path, null, null), 100L)) {
       BlobTruncatedException truncated = assertThrows(BlobTruncatedException.class, () -> readAll(in));
       assertTrue(truncated.getMessage().contains("expected 60 more bytes"), truncated.getMessage());
       assertTrue(SourceFailures.isContentFailure(truncated));
     }
-    try (InputStream in = source().open(outOfLine(path, null, null), 100L)) {
+    try (InputStream in = reader().open(outOfLine(path, null, null), 100L)) {
       assertThrows(BlobTruncatedException.class, () -> in.skip(100L), "a skip past the end of the short object");
     }
   }
@@ -156,7 +156,7 @@ class TestBlobBytesSourceKnownLength {
   void anObjectLongerThanItsListedLengthIsReadWhole() throws IOException {
     byte[] file = sequence(40);
     String path = object("grown.bin", file);
-    try (InputStream in = source().open(outOfLine(path, null, null), 30L)) {
+    try (InputStream in = reader().open(outOfLine(path, null, null), 30L)) {
       assertArrayEquals(file, readAll(in));
     }
   }
@@ -172,24 +172,24 @@ class TestBlobBytesSourceKnownLength {
         throw new IOException("injected 503 Slow Down");
       }
     });
-    BlobBytesSource source = new BlobBytesSource(storageConf(), new TransientRetry(2, 0L));
-    try (SeekableBlob seekable = source.openSeekable(outOfLine(path, null, null), file.length)) {
+    BlobReader reader = new BlobReader(storageConf(), new TransientFailureRetryPolicy(2, 0L));
+    try (SeekableBlob seekable = reader.openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable));
     }
     assertEquals(2, attempts[0]);
   }
 
-  /** A source with a read-ahead sets it on every stream it opens; the default source leaves the file system's own. */
+  /** A reader with a read-ahead sets it on every stream it opens; the default reader leaves the file system's own. */
   @Test
   void theReadaheadIsSetOnEveryOpenedStream() throws IOException {
     byte[] file = sequence(5_000);
     String path = object("readahead.bin", file);
-    try (SeekableBlob seekable = source().openSeekable(outOfLine(path, null, null), file.length)) {
+    try (SeekableBlob seekable = reader().openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable));
     }
     assertEquals(-1L, CountingObjectFileSystem.counts(path).readahead.get(), "no read-ahead by default");
 
-    BlobBytesSource prep = source().withReadahead(BlobBytesSource.PREP_SOURCE_READAHEAD_BYTES);
+    BlobReader prep = reader().withReadahead(BlobReader.PREP_SOURCE_READAHEAD_BYTES);
     try (SeekableBlob seekable = prep.openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable), "the read-ahead changes no byte");
     }
@@ -199,8 +199,8 @@ class TestBlobBytesSourceKnownLength {
       assertArrayEquals(Arrays.copyOf(file, 100), readAll(in));
     }
     assertEquals(1024L * 1024, CountingObjectFileSystem.counts(path).readahead.get(), "the stream open too");
-    BlobBytesSource source = source();
-    assertThrows(IllegalArgumentException.class, () -> source.withReadahead(-1L));
+    BlobReader reader = reader();
+    assertThrows(IllegalArgumentException.class, () -> reader.withReadahead(-1L));
   }
 
   /** A stream that takes no read-ahead (a local file) reads as before. */
@@ -208,8 +208,8 @@ class TestBlobBytesSourceKnownLength {
   void streamWithoutReadaheadReadsAsBefore() throws IOException {
     byte[] file = sequence(3_000);
     String path = Files.write(temp.resolve("local.bin"), file).toUri().toString();
-    BlobBytesSource prep = new BlobBytesSource(HadoopFSUtils.getStorageConf(new Configuration()))
-        .withReadahead(BlobBytesSource.PREP_SOURCE_READAHEAD_BYTES);
+    BlobReader prep = new BlobReader(HadoopFSUtils.getStorageConf(new Configuration()))
+        .withReadahead(BlobReader.PREP_SOURCE_READAHEAD_BYTES);
     try (SeekableBlob seekable = prep.openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable));
     }
@@ -221,8 +221,8 @@ class TestBlobBytesSourceKnownLength {
     byte[] file = sequence(1_000);
     String path = object("ahead.bin", file);
     Row row = outOfLine(path, null, null);
-    try (SeekableBlob stored = source().openSeekable(row, file.length);
-         SeekableBlob ahead = source().openSeekable(row, file.clone())) {
+    try (SeekableBlob stored = reader().openSeekable(row, file.length);
+         SeekableBlob ahead = reader().openSeekable(row, file.clone())) {
       assertEquals(stored.length(), ahead.length());
       assertArrayEquals(readAll(stored), readAll(ahead));
       stored.seek(990);
@@ -236,12 +236,12 @@ class TestBlobBytesSourceKnownLength {
     }
     assertEquals(1, CountingObjectFileSystem.counts(path).opens.get(), "only the storage blob opened the object");
     Row inline = new GenericRowWithSchema(new Object[] {HoodieSchema.Blob.INLINE, file, null}, BLOB);
-    BlobBytesSource source = source();
-    assertThrows(IllegalArgumentException.class, () -> source.openSeekable(inline, file));
+    BlobReader reader = reader();
+    assertThrows(IllegalArgumentException.class, () -> reader.openSeekable(inline, file));
     Row ranged = outOfLine(path, 0L, 10L);
-    assertThrows(IllegalArgumentException.class, () -> source.openSeekable(ranged, file));
+    assertThrows(IllegalArgumentException.class, () -> reader.openSeekable(ranged, file));
     Row unnamed = outOfLine("", null, null);
-    assertThrows(BlobReferenceException.class, () -> source.openSeekable(unnamed, file));
+    assertThrows(BlobReferenceException.class, () -> reader.openSeekable(unnamed, file));
   }
 
   /** Only S3A is opened with a file status; any other file system, and this Hadoop without openFile, opens as before. */
@@ -261,26 +261,26 @@ class TestBlobBytesSourceKnownLength {
   void overwriteBetweenCheckedStatusAndReadIsReportedAsChanged() throws IOException {
     String path = object("changed.bin", new byte[] {1, 2, 3});
     Row blob = outOfLine(path, null, null);
-    BlobBytesSource source = source();
-    source.checkVersion(blob, 0L, 3L);
+    BlobReader reader = reader();
+    reader.checkVersion(blob, 0L, 3L);
     long before = Files.getLastModifiedTime(local("changed.bin")).toMillis();
     Files.write(local("changed.bin"), new byte[] {4, 5, 6});
     Files.setLastModifiedTime(local("changed.bin"), java.nio.file.attribute.FileTime.fromMillis(before + 2000));
     assertThrows(BlobSourceChangedException.class, () -> {
-      try (InputStream in = source.open(blob, 3L)) {
+      try (InputStream in = reader.open(blob, 3L)) {
         readAll(in);
       }
     });
   }
 
-  /** A check of one object does not replace the pending check of another on the same source. */
+  /** A check of one object does not replace the pending check of another on the same reader. */
   @Test
   void interleavedChecksKeepTheCheckOfEachObject() throws IOException {
     Row first = outOfLine(object("first.bin", new byte[] {1, 2, 3}), null, null);
     Row second = outOfLine(object("second.bin", new byte[] {1, 2, 3}), null, null);
-    BlobBytesSource source = source();
-    source.checkVersion(first, 0L, 3L);
-    source.checkVersion(second, 0L, 3L);
+    BlobReader reader = reader();
+    reader.checkVersion(first, 0L, 3L);
+    reader.checkVersion(second, 0L, 3L);
     for (String key : new String[] {"first.bin", "second.bin"}) {
       long before = Files.getLastModifiedTime(local(key)).toMillis();
       Files.write(local(key), new byte[] {4, 5, 6});
@@ -288,7 +288,7 @@ class TestBlobBytesSourceKnownLength {
     }
     for (Row blob : new Row[] {first, second}) {
       assertThrows(BlobSourceChangedException.class, () -> {
-        try (InputStream in = source.open(blob, 3L)) {
+        try (InputStream in = reader.open(blob, 3L)) {
           readAll(in);
         }
       });
@@ -299,9 +299,9 @@ class TestBlobBytesSourceKnownLength {
   void unchangedObjectAfterCheckedStatusKeepsItsBytes() throws IOException {
     String path = object("unchanged.bin", new byte[] {1, 2, 3});
     Row blob = outOfLine(path, null, null);
-    BlobBytesSource source = source();
-    source.checkVersion(blob, 0L, 3L);
-    try (InputStream in = source.open(blob, 3L)) {
+    BlobReader reader = reader();
+    reader.checkVersion(blob, 0L, 3L);
+    try (InputStream in = reader.open(blob, 3L)) {
       assertArrayEquals(new byte[] {1, 2, 3}, readAll(in));
     }
   }
@@ -335,17 +335,17 @@ class TestBlobBytesSourceKnownLength {
     Configuration conf = new Configuration();
     CountingObjectFileSystem.installCounting(conf, temp.resolve("buckets"));
     conf.set("fs.countfs.impl", EtagFileSystem.class.getName());
-    BlobBytesSource source = new BlobBytesSource(HadoopFSUtils.getStorageConf(conf));
+    BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(conf));
     Row blob = outOfLine(path, null, null);
     EtagFileSystem.etag = "initial";
-    source.checkVersion(blob, 0L, 3L);
-    try (InputStream unchanged = source.open(blob, 3L)) {
+    reader.checkVersion(blob, 0L, 3L);
+    try (InputStream unchanged = reader.open(blob, 3L)) {
       assertArrayEquals(new byte[] {1, 2, 3}, readAll(unchanged));
     }
-    source.checkVersion(blob, 0L, 3L);
+    reader.checkVersion(blob, 0L, 3L);
     EtagFileSystem.etag = "replacement";
     assertThrows(BlobSourceChangedException.class, () -> {
-      try (SeekableBlob changed = source.openSeekable(blob, 3L)) {
+      try (SeekableBlob changed = reader.openSeekable(blob, 3L)) {
         readAll(changed);
       }
     });
@@ -362,22 +362,22 @@ class TestBlobBytesSourceKnownLength {
     EtagStatusFileSystem.hidden = hidden;
     EtagStatusFileSystem.versionId = nullVersion ? "null" : null;
     EtagStatusFileSystem.unavailableEtag = false;
-    BlobBytesSource source = new BlobBytesSource(HadoopFSUtils.getStorageConf(conf));
+    BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(conf));
     Row blob = outOfLine(path, null, null);
     EtagStatusFileSystem.etag = "initial";
-    source.checkVersion(blob, 0L, 3L);
-    try (InputStream unchanged = source.open(blob, 3L)) {
+    reader.checkVersion(blob, 0L, 3L);
+    try (InputStream unchanged = reader.open(blob, 3L)) {
       assertArrayEquals(new byte[] {1, 2, 3}, readAll(unchanged));
     }
-    source.checkVersion(blob, 0L, 3L);
+    reader.checkVersion(blob, 0L, 3L);
     EtagStatusFileSystem.etag = "replacement";
     assertThrows(BlobSourceChangedException.class, () -> {
       if (seekable) {
-        try (SeekableBlob changed = source.openSeekable(blob, 3L)) {
+        try (SeekableBlob changed = reader.openSeekable(blob, 3L)) {
           readAll(changed);
         }
       } else {
-        try (InputStream changed = source.open(blob, 3L)) {
+        try (InputStream changed = reader.open(blob, 3L)) {
           readAll(changed);
         }
       }
@@ -393,17 +393,17 @@ class TestBlobBytesSourceKnownLength {
     EtagStatusFileSystem.hidden = false;
     EtagStatusFileSystem.versionId = "version-a";
     EtagStatusFileSystem.unavailableEtag = true;
-    BlobBytesSource source = new BlobBytesSource(HadoopFSUtils.getStorageConf(conf));
+    BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(conf));
     Row blob = outOfLine(path, null, null);
     try {
-      source.checkVersion(blob, 0L, 3L);
-      try (InputStream unchanged = source.open(blob, 3L)) {
+      reader.checkVersion(blob, 0L, 3L);
+      try (InputStream unchanged = reader.open(blob, 3L)) {
         assertArrayEquals(new byte[] {1, 2, 3}, readAll(unchanged));
       }
-      source.checkVersion(blob, 0L, 3L);
+      reader.checkVersion(blob, 0L, 3L);
       EtagStatusFileSystem.versionId = "version-b";
       assertThrows(BlobSourceChangedException.class, () -> {
-        try (InputStream changed = source.open(blob, 3L)) {
+        try (InputStream changed = reader.open(blob, 3L)) {
           readAll(changed);
         }
       });
@@ -413,18 +413,18 @@ class TestBlobBytesSourceKnownLength {
     }
   }
 
-  private BlobBytesSource source() {
-    return new BlobBytesSource(storageConf());
+  private BlobReader reader() {
+    return new BlobReader(storageConf());
   }
 
   private void readSeekable(String path) throws IOException {
-    try (SeekableBlob blob = source().openSeekable(outOfLine(path, null, null), 10L)) {
+    try (SeekableBlob blob = reader().openSeekable(outOfLine(path, null, null), 10L)) {
       readAll(blob);
     }
   }
 
   private void readStream(String path) throws IOException {
-    try (InputStream in = source().open(outOfLine(path, null, null), 10L)) {
+    try (InputStream in = reader().open(outOfLine(path, null, null), 10L)) {
       readAll(in);
     }
   }

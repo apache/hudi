@@ -26,7 +26,7 @@ import java.io.InputStream;
  * stream it must close); it never receives the bytes as an array, so memory stays independent of file size.
  */
 @FunctionalInterface
-public interface BlobBytesSupplier {
+public interface BlobInputStreamSupplier {
 
   InputStream open() throws IOException;
 }

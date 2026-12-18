@@ -44,7 +44,7 @@ import java.util.function.ToLongFunction;
  * ({@link org.apache.hudi.utilities.sources.unstructured.UnstructuredMode}); one that does not rewrites the table's files with
  * its own codec and bloom filter.
  */
-public final class BlobPhysicalPins {
+public final class BlobTableStorageProperties {
 
   /** The inline threshold in bytes the table was created with ({@link BlobTableConfig#inlineMaxBytes(TypedProperties)}). */
   public static final ConfigProperty<String> INLINE_MAX_BYTES = ConfigProperty
@@ -66,7 +66,7 @@ public final class BlobPhysicalPins {
   public static final String CREATED_BY_AN_EARLIER_BUILD = "; the table was created by an earlier build that does not store it: "
       + "write this job to a new table";
 
-  private BlobPhysicalPins() {
+  private BlobTableStorageProperties() {
   }
 
   /** The pins of the job of {@code props}, by table property, as the job resolves them. */

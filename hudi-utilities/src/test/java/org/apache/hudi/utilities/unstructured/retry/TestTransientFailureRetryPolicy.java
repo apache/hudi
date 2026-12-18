@@ -32,8 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** {@link TransientRetry}: bounded, backoff doubling and capped, never retries an interruption or a non-transient failure. */
-class TestTransientRetry {
+/** {@link TransientFailureRetryPolicy}: bounded, backoff doubling and capped, never retries an interruption or a non-transient failure. */
+class TestTransientFailureRetryPolicy {
 
   @AfterEach
   void clearInterrupt() {
@@ -42,19 +42,19 @@ class TestTransientRetry {
 
   @Test
   void callersCanUseDifferentBackoffCaps() {
-    TransientRetry source = new TransientRetry(5, 20_000L);
-    TransientRetry compute = new TransientRetry(5, 20_000L, 60_000L);
-    assertEquals(20_000L, source.waitBefore(2));
-    assertEquals(30_000L, source.waitBefore(3));
-    assertEquals(40_000L, compute.waitBefore(3));
-    assertEquals(60_000L, compute.waitBefore(4));
-    assertThrows(IllegalArgumentException.class, () -> new TransientRetry(2, 1L, -1L));
+    TransientFailureRetryPolicy source = new TransientFailureRetryPolicy(5, 20_000L);
+    TransientFailureRetryPolicy compute = new TransientFailureRetryPolicy(5, 20_000L, 60_000L);
+    assertEquals(20_000L, source.getBackoffMillis(2));
+    assertEquals(30_000L, source.getBackoffMillis(3));
+    assertEquals(40_000L, compute.getBackoffMillis(3));
+    assertEquals(60_000L, compute.getBackoffMillis(4));
+    assertThrows(IllegalArgumentException.class, () -> new TransientFailureRetryPolicy(2, 1L, -1L));
   }
 
   @Test
   void transientFailureIsRetriedUntilItSucceeds() throws IOException {
     AtomicInteger tries = new AtomicInteger();
-    String value = new TransientRetry(3, 0).call("step", () -> {
+    String value = new TransientFailureRetryPolicy(3, 0).call("step", () -> {
       if (tries.incrementAndGet() < 3) {
         throw new IOException("503 Slow Down");
       }
@@ -67,7 +67,7 @@ class TestTransientRetry {
   @Test
   void lastFailureCarriesTheFirstAsSuppressedWhenTheBoundIsSpent() {
     AtomicInteger tries = new AtomicInteger();
-    IOException last = assertThrows(IOException.class, () -> new TransientRetry(3, 0).call("step", () -> {
+    IOException last = assertThrows(IOException.class, () -> new TransientFailureRetryPolicy(3, 0).call("step", () -> {
       throw new IOException("try " + tries.incrementAndGet());
     }, failure -> true));
     assertEquals("try 3", last.getMessage());
@@ -79,7 +79,7 @@ class TestTransientRetry {
   void nonTransientFailureIsNeverRetried() {
     AtomicInteger tries = new AtomicInteger();
     IOException denied = new IOException("403 Forbidden");
-    assertSame(denied, assertThrows(IOException.class, () -> new TransientRetry(3, 0).call("step", () -> {
+    assertSame(denied, assertThrows(IOException.class, () -> new TransientFailureRetryPolicy(3, 0).call("step", () -> {
       tries.incrementAndGet();
       throw denied;
     }, failure -> false)));
@@ -90,7 +90,7 @@ class TestTransientRetry {
   @Test
   void interruptionIsNeverRetried() {
     AtomicInteger tries = new AtomicInteger();
-    assertThrows(InterruptedIOException.class, () -> new TransientRetry(3, 0).call("step", () -> {
+    assertThrows(InterruptedIOException.class, () -> new TransientFailureRetryPolicy(3, 0).call("step", () -> {
       tries.incrementAndGet();
       throw new InterruptedIOException("read interrupted");
     }, failure -> true));
@@ -98,7 +98,7 @@ class TestTransientRetry {
 
     AtomicInteger flagged = new AtomicInteger();
     Thread.currentThread().interrupt();
-    assertThrows(IOException.class, () -> new TransientRetry(3, 0).call("step", () -> {
+    assertThrows(IOException.class, () -> new TransientFailureRetryPolicy(3, 0).call("step", () -> {
       flagged.incrementAndGet();
       throw new IOException("503 Slow Down");
     }, failure -> true));
@@ -112,7 +112,7 @@ class TestTransientRetry {
     for (IOException timeout : new IOException[] {new SocketTimeoutException("read timed out"),
         new ConnectTimeoutException("connect timed out")}) {
       AtomicInteger tries = new AtomicInteger();
-      String value = new TransientRetry(3, 0).call("step", () -> {
+      String value = new TransientFailureRetryPolicy(3, 0).call("step", () -> {
         if (tries.incrementAndGet() < 3) {
           throw timeout;
         }
@@ -125,15 +125,15 @@ class TestTransientRetry {
 
   @Test
   void backoffDoublesAndIsCapped() {
-    TransientRetry retry = new TransientRetry(10, 1000);
-    assertEquals(1000, retry.waitBefore(2));
-    assertEquals(2000, retry.waitBefore(3));
-    assertEquals(TransientRetry.MAX_BACKOFF_MS, retry.waitBefore(10));
+    TransientFailureRetryPolicy retry = new TransientFailureRetryPolicy(10, 1000);
+    assertEquals(1000, retry.getBackoffMillis(2));
+    assertEquals(2000, retry.getBackoffMillis(3));
+    assertEquals(TransientFailureRetryPolicy.MAX_BACKOFF_MS, retry.getBackoffMillis(10));
   }
 
   @Test
   void boundsAreValidated() {
-    assertThrows(IllegalArgumentException.class, () -> new TransientRetry(0, 0));
-    assertThrows(IllegalArgumentException.class, () -> new TransientRetry(1, -1));
+    assertThrows(IllegalArgumentException.class, () -> new TransientFailureRetryPolicy(0, 0));
+    assertThrows(IllegalArgumentException.class, () -> new TransientFailureRetryPolicy(1, -1));
   }
 }
