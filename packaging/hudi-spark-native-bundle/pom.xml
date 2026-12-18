@@ -261,6 +261,13 @@
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-jar-plugin</artifactId>
+            <configuration>
+              <forceCreation>true</forceCreation>
+            </configuration>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-shade-plugin</artifactId>
             <version>${maven-shade-plugin.version}</version>
             <executions>
@@ -273,6 +280,26 @@
                       <include>org.apache.hudi:hudi-spark-comet_${scala.binary.version}</include>
                     </includes>
                   </artifactSet>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>exec-maven-plugin</artifactId>
+            <version>3.1.0</version>
+            <executions>
+              <execution>
+                <id>assemble-native-bundle-licenses</id>
+                <phase>${hudi.spark.native.bundle.jar.phase}</phase>
+                <goals><goal>exec</goal></goals>
+                <configuration>
+                  <executable>${java.home}/bin/java</executable>
+                  <arguments>
+                    <argument>${project.basedir}/src/build/java/BundleNativeLicenses.java</argument>
+                    <argument>${project.build.directory}/${project.build.finalName}.jar</argument>
+                    <argument>${project.build.directory}/${project.build.finalName}-sources.jar</argument>
+                  </arguments>
                 </configuration>
               </execution>
             </executions>
