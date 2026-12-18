@@ -32,6 +32,7 @@ import org.apache.hudi.avro.model.HoodieSavepointMetadata;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.HoodiePendingRollbackInfo;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
@@ -49,8 +50,10 @@ import org.apache.hudi.common.model.HoodieIndexMetadata;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaComparatorForSchemaEvolution;
 import org.apache.hudi.common.schema.HoodieSchemaCompatibility;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -111,6 +114,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -921,7 +925,9 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
 
     boolean shouldValidate = config.shouldValidateAvroSchema();
     boolean allowProjection = config.shouldAllowAutoEvolutionColumnDrop();
-    if ((!shouldValidate && allowProjection)
+    boolean checkCompatibility = shouldValidate || !allowProjection;
+    List<String> orderingFields = getOrderingFieldsOfFixedType();
+    if ((!checkCompatibility && orderingFields.isEmpty())
         || getActiveTimeline().getCommitsTimeline().filterCompletedInstants().empty()
         || StringUtils.isNullOrEmpty(config.getSchema())
     ) {
@@ -938,13 +944,18 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
 
       HoodieSchema writerSchema = HoodieSchemaUtils.createHoodieWriteSchema(config.getSchema(), false);
       HoodieSchema tableSchema = HoodieSchemaUtils.addMetadataFields(existingTableSchemaOpt.get());
-      HoodieSchemaCompatibility.checkSchemaCompatible(tableSchema, writerSchema, shouldValidate, allowProjection, getDropPartitionColNames());
-      
-      // Check secondary index column compatibility
-      Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
-      if (indexMetadata.isPresent()) {
-        validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata.get());
+      if (checkCompatibility) {
+        HoodieSchemaCompatibility.checkSchemaCompatible(tableSchema, writerSchema, shouldValidate, allowProjection, getDropPartitionColNames());
+
+        // Check secondary index column compatibility
+        Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
+        if (indexMetadata.isPresent()) {
+          validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata.get());
+        }
       }
+
+      // The type of an ordering field is checked regardless of the column drop config
+      validateOrderingFieldSchemaEvolution(tableSchema, writerSchema, orderingFields);
     } catch (SchemaCompatibilityException e) {
       throw e;
     } catch (Exception e) {
@@ -954,17 +965,32 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
 
   /**
    * Ensure that the current writerSchema, the new schema of an explicit schema change such as {@code ALTER TABLE},
-   * does not evolve, rename or drop a column that has a secondary index.
+   * does not evolve, rename or drop a column that has a secondary index, and does not change the type of an
+   * ordering field.
    *
    * Unlike {@link #validateSchema()}, the writerSchema is not checked for compatibility with the latest schema of
    * this dataset: a schema change renames or drops columns on purpose. So this check does not depend on
    * {@link HoodieWriteConfig#SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP} or {@link HoodieWriteConfig#AVRO_SCHEMA_VALIDATE_ENABLE}.
    */
   public void validateAlterSchema() throws SchemaCompatibilityException {
+    if (StringUtils.isNullOrEmpty(config.getSchema())) {
+      // Check not required
+      return;
+    }
+    validateAlterSchema(HoodieSchema.parse(config.getSchema()));
+  }
+
+  /**
+   * Same as {@link #validateAlterSchema()}, with the new schema of the schema change passed in instead of
+   * taken from the write config.
+   *
+   * @param newSchema the schema of the table after the schema change
+   */
+  public void validateAlterSchema(HoodieSchema newSchema) throws SchemaCompatibilityException {
     Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
-    if (indexMetadata.isEmpty()
+    List<String> orderingFields = getOrderingFieldsOfFixedType();
+    if ((indexMetadata.isEmpty() && orderingFields.isEmpty())
         || getActiveTimeline().getCommitsTimeline().filterCompletedInstants().empty()
-        || StringUtils.isNullOrEmpty(config.getSchema())
     ) {
       // Check not required
       return;
@@ -977,14 +1003,102 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
         return;
       }
 
-      HoodieSchema writerSchema = HoodieSchemaUtils.createHoodieWriteSchema(config.getSchema(), false);
+      HoodieSchema writerSchema = HoodieSchemaUtils.addMetadataFields(newSchema);
       HoodieSchema tableSchema = HoodieSchemaUtils.addMetadataFields(existingTableSchemaOpt.get());
-      validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata.get(), false);
+      if (indexMetadata.isPresent()) {
+        validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata.get(), false);
+      }
+      validateOrderingFieldSchemaEvolution(tableSchema, writerSchema, orderingFields);
     } catch (SchemaCompatibilityException e) {
       throw e;
     } catch (Exception e) {
       throw new SchemaCompatibilityException("Failed to read schema/check compatibility for base path " + metaClient.getBasePath(), e);
     }
+  }
+
+  /**
+   * Returns the ordering fields whose type must not change. There are none under commit time ordering, which
+   * never compares ordering values.
+   */
+  private List<String> getOrderingFieldsOfFixedType() {
+    HoodieTableConfig tableConfig = metaClient.getTableConfig();
+    return tableConfig.getRecordMergeMode() == RecordMergeMode.COMMIT_TIME_ORDERING
+        ? Collections.emptyList()
+        : tableConfig.getOrderingFields();
+  }
+
+  /**
+   * Validates that the type of an ordering field does not change. The file group reader compares the ordering
+   * values of records written before and after a schema change, which requires them to have the same type.
+   *
+   * <p>A change of nullability is allowed. An ordering field missing from either schema is not checked here: a
+   * writer may omit columns, and renaming or dropping columns is validated elsewhere.
+   *
+   * @param tableSchema the current table schema
+   * @param writerSchema the new writer schema
+   * @param orderingFields the ordering fields of the table, which may be nested fields in dot notation
+   * @throws SchemaCompatibilityException if the type of an ordering field changes
+   */
+  static void validateOrderingFieldSchemaEvolution(
+      HoodieSchema tableSchema,
+      HoodieSchema writerSchema,
+      List<String> orderingFields) throws SchemaCompatibilityException {
+    for (String orderingField : orderingFields) {
+      Option<Pair<String, HoodieSchemaField>> tableFieldOpt = HoodieSchemaUtils.getNestedField(tableSchema, orderingField);
+      Option<Pair<String, HoodieSchemaField>> writerFieldOpt = HoodieSchemaUtils.getNestedField(writerSchema, orderingField);
+      if (tableFieldOpt.isEmpty() || writerFieldOpt.isEmpty()) {
+        continue;
+      }
+      HoodieSchema tableFieldType = tableFieldOpt.get().getRight().schema().getNonNullType();
+      HoodieSchema writerFieldType = writerFieldOpt.get().getRight().schema().getNonNullType();
+      if (!isSameOrderingFieldType(tableFieldType, writerFieldType)) {
+        throw new SchemaCompatibilityException(String.format(
+            "Ordering field '%s' cannot change type from '%s' to '%s'. "
+            + "The type of an ordering field cannot be changed after the table is created.",
+            orderingField, toTypeName(tableFieldType), toTypeName(writerFieldType)));
+      }
+    }
+  }
+
+  /**
+   * Compares the types, including logical types and their parameters, but not custom properties or docs.
+   */
+  private static boolean isSameOrderingFieldType(HoodieSchema tableFieldType, HoodieSchema writerFieldType) {
+    if (tableFieldType.getType() != writerFieldType.getType()) {
+      return false;
+    }
+    switch (tableFieldType.getType()) {
+      case DECIMAL:
+        // Whether a decimal is stored as bytes or as fixed does not affect its values
+        HoodieSchema.Decimal tableDecimal = (HoodieSchema.Decimal) tableFieldType;
+        HoodieSchema.Decimal writerDecimal = (HoodieSchema.Decimal) writerFieldType;
+        return tableDecimal.getPrecision() == writerDecimal.getPrecision() && tableDecimal.getScale() == writerDecimal.getScale();
+      case FIXED:
+        // The name of a fixed type does not affect its values
+        return tableFieldType.getFixedSize() == writerFieldType.getFixedSize();
+      default:
+        return HoodieSchemaComparatorForSchemaEvolution.schemaEquals(tableFieldType, writerFieldType);
+    }
+  }
+
+  /**
+   * Renders a type for an error message, e.g. {@code int}, {@code decimal(10,2)} or {@code timestamp-micros}.
+   */
+  private static String toTypeName(HoodieSchema schema) {
+    if (schema.getType() == HoodieSchemaType.DECIMAL) {
+      HoodieSchema.Decimal decimal = (HoodieSchema.Decimal) schema;
+      return String.format("decimal(%d,%d)", decimal.getPrecision(), decimal.getScale());
+    }
+    if (schema.getAvroSchema().getLogicalType() != null) {
+      return schema.getAvroSchema().getLogicalType().getName();
+    }
+    if (schema.getType() == HoodieSchemaType.FIXED) {
+      return String.format("fixed(%d)", schema.getFixedSize());
+    }
+    if (schema.getType().isComplex()) {
+      return schema.toString();
+    }
+    return schema.getType().name().toLowerCase(Locale.ROOT);
   }
 
   /**
