@@ -179,7 +179,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
       case _ =>
         readBaseFile(file, state, conf)
     }
-    CloseableIteratorListener.addListener(iter)
+    CloseableIteratorListener.addListenerReleasedOnExhaustion(iter)
   }
 
   private def scanReturnsBatch(state: HoodieFileGroupReadState): Boolean =
@@ -460,7 +460,6 @@ private[parquet] object HoodieFileGroupReaderFunction {
 
   private def makeCloseableFileGroupMappingRecordIterator(closeableFileGroupRecordIterator: ClosableIterator[InternalRow],
                                                           mappingFunction: Function[InternalRow, InternalRow]): Iterator[InternalRow] = {
-    CloseableIteratorListener.addListener(closeableFileGroupRecordIterator)
     new Iterator[InternalRow] with Closeable {
       override def hasNext: Boolean = closeableFileGroupRecordIterator.hasNext
 
