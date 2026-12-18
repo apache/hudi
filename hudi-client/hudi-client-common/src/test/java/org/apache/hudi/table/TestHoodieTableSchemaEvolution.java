@@ -18,27 +18,34 @@
 
 package org.apache.hudi.table;
 
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
+import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
+import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.schema.internal.convert.InternalSchemaConverter;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieInsertException;
 import org.apache.hudi.exception.MissingSchemaFieldException;
 import org.apache.hudi.exception.SchemaCompatibilityException;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.MetadataPartitionType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -47,12 +54,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -346,7 +355,7 @@ public class TestHoodieTableSchemaEvolution extends HoodieCommonTestHarness {
 
     // ALTER TABLE ... ALTER COLUMN age TYPE long, with the column drop config on, which skips every check in validateSchema
     HoodieTable retypeIndexedColumn = createTable(TABLE_SCHEMA.replace("\"age\", \"type\": \"int\"", "\"age\", \"type\": \"long\""), true);
-    assertDoesNotThrow(retypeIndexedColumn::validateSchema);
+    assertDoesNotThrow(() -> retypeIndexedColumn.validateSchema());
     SchemaCompatibilityException exception = assertThrows(SchemaCompatibilityException.class, retypeIndexedColumn::validateAlterSchema);
     assertEquals("Column 'age' has secondary index 'secondary_index_idx_age' and cannot evolve from schema '\"int\"' to '\"long\"'. "
         + "Please drop the secondary index before changing the column type.", exception.getMessage());
@@ -401,7 +410,10 @@ public class TestHoodieTableSchemaEvolution extends HoodieCommonTestHarness {
         Arguments.of("{\"type\": \"int\", \"logicalType\": \"date\"}", "\"int\"", orderingFieldTypeChangeMessage("ts", "date", "int")),
         Arguments.of("{\"type\": \"fixed\", \"name\": \"ts_fixed\", \"size\": 8}",
             "{\"type\": \"fixed\", \"name\": \"ts_fixed\", \"size\": 16}",
-            orderingFieldTypeChangeMessage("ts", "fixed(8)", "fixed(16)"))
+            orderingFieldTypeChangeMessage("ts", "fixed(8)", "fixed(16)")),
+        // A schema change stores an enum as a string
+        Arguments.of("{\"type\": \"enum\", \"name\": \"ts_enum\", \"symbols\": [\"A\", \"B\"]}", "\"string\"",
+            orderingFieldTypeChangeMessage("ts", "enum", "string"))
     );
   }
 
@@ -522,7 +534,7 @@ public class TestHoodieTableSchemaEvolution extends HoodieCommonTestHarness {
 
     HoodieTable promoteOtherField = createTable(orderingFieldSchema("\"int\"")
         .replace("{\"name\": \"id\", \"type\": \"int\"}", "{\"name\": \"id\", \"type\": \"long\"}"), allowAutoEvolutionColumnDrop);
-    assertDoesNotThrow(promoteOtherField::validateSchema);
+    assertDoesNotThrow(() -> promoteOtherField.validateSchema());
   }
 
   @Test
@@ -549,8 +561,150 @@ public class TestHoodieTableSchemaEvolution extends HoodieCommonTestHarness {
 
     // Commit time ordering never compares ordering values
     HoodieTable promoteOrderingField = createTable(orderingFieldSchema("\"long\""), false);
-    assertDoesNotThrow(promoteOrderingField::validateSchema);
+    assertDoesNotThrow(() -> promoteOrderingField.validateSchema());
     assertDoesNotThrow(() -> promoteOrderingField.validateAlterSchema());
+  }
+
+  @Test
+  public void testOrderingFieldRenamedOrDropped() throws Exception {
+    HoodieSchema withOrderingField = HoodieSchema.parse(orderingFieldSchema("\"int\""));
+    HoodieSchema withoutOrderingField = HoodieSchema.parse(TABLE_SCHEMA);
+    SchemaCompatibilityException exception = assertThrows(SchemaCompatibilityException.class, () ->
+        HoodieTable.validateOrderingFieldSchemaEvolution(withOrderingField, withoutOrderingField, Collections.singletonList("ts"), false));
+    assertEquals("Ordering field 'ts' cannot be renamed or dropped.", exception.getMessage());
+    // An ordering field missing from the table schema is still not checked
+    assertDoesNotThrow(() ->
+        HoodieTable.validateOrderingFieldSchemaEvolution(withoutOrderingField, withOrderingField, Collections.singletonList("ts"), false));
+
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("\"int\""));
+    // ALTER TABLE ... DROP COLUMN ts, and ALTER TABLE ... RENAME COLUMN ts TO ts2
+    for (String alteredSchema : Arrays.asList(
+        orderingFieldSchema("\"int\"").replace(",  {\"name\": \"ts\", \"type\": \"int\"}", ""),
+        orderingFieldSchema("\"int\"").replace("{\"name\": \"ts\",", "{\"name\": \"ts2\","))) {
+      HoodieTable alterOrderingField = createTable(alteredSchema, true);
+      exception = assertThrows(SchemaCompatibilityException.class, () -> alterOrderingField.validateAlterSchema());
+      assertEquals("Ordering field 'ts' cannot be renamed or dropped.", exception.getMessage());
+      // A writer may omit the ordering field when the column drop config allows it
+      assertDoesNotThrow(() -> alterOrderingField.validateSchema());
+    }
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideVersionSixPayloadClasses")
+  public void testOrderingFieldTypeChangeOnVersionSixTable(String payloadClass, boolean typeChangeAllowed) throws Exception {
+    initPath();
+    Properties props = new Properties();
+    props.setProperty(HoodieTableConfig.VERSION.key(), String.valueOf(HoodieTableVersion.SIX.versionCode()));
+    props.setProperty(HoodieTableConfig.TIMELINE_LAYOUT_VERSION.key(), "1");
+    props.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "ts");
+    props.setProperty(HoodieTableConfig.PAYLOAD_CLASS_NAME.key(), payloadClass);
+    metaClient = HoodieTestUtils.init(basePath, getTableType(), props);
+    // A table written by Hudi 0.x has no merge mode in its table config
+    HoodieTableConfig.delete(metaClient.getStorage(), metaClient.getMetaPath(),
+        new HashSet<>(Arrays.asList(HoodieTableConfig.RECORD_MERGE_MODE.key(), HoodieTableConfig.RECORD_MERGE_STRATEGY_ID.key())));
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+    assertEquals(HoodieTableVersion.SIX, metaClient.getTableConfig().getTableVersion());
+    assertFalse(metaClient.getTableConfig().contains(HoodieTableConfig.RECORD_MERGE_MODE));
+    assertEquals(Collections.singletonList("ts"), metaClient.getTableConfig().getOrderingFields());
+    assertEquals(payloadClass, metaClient.getTableConfig().getPayloadClass());
+    addCommitWithSchema(orderingFieldSchema("\"int\""));
+
+    HoodieTable promoteOrderingField = createTable(orderingFieldSchema("\"long\""), false);
+    if (typeChangeAllowed) {
+      assertDoesNotThrow(() -> promoteOrderingField.validateSchema());
+      assertDoesNotThrow(() -> promoteOrderingField.validateAlterSchema());
+    } else {
+      SchemaCompatibilityException exception = assertThrows(SchemaCompatibilityException.class, promoteOrderingField::validateSchema);
+      assertEquals(orderingFieldTypeChangeMessage("ts", "int", "long"), exception.getMessage());
+      exception = assertThrows(SchemaCompatibilityException.class, () -> promoteOrderingField.validateAlterSchema());
+      assertEquals(orderingFieldTypeChangeMessage("ts", "int", "long"), exception.getMessage());
+    }
+  }
+
+  private static Stream<Arguments> provideVersionSixPayloadClasses() {
+    return Stream.of(
+        // Inferred as commit time ordering
+        Arguments.of(OverwriteWithLatestAvroPayload.class.getName(), true),
+        // Inferred as event time ordering
+        Arguments.of(DefaultHoodieRecordPayload.class.getName(), false));
+  }
+
+  @Test
+  public void testIndexedColumnCustomPropertiesIgnored() {
+    String tableSchemaStr = TABLE_SCHEMA.replace("\"name\", \"type\": \"string\"",
+        "\"name\", \"type\": {\"type\": \"string\", \"avro.java.string\": \"String\"}");
+    HoodieSchema tableSchema = HoodieSchema.parse(tableSchemaStr);
+    HoodieIndexMetadata indexMetadata = createIndexMetadata(createSecondaryIndexDefinition("secondary_index_name", "name"));
+
+    // A schema change goes through InternalSchema, which drops custom properties
+    HoodieSchema alteredSchema = InternalSchemaConverter.convert(InternalSchemaConverter.convert(tableSchema), tableSchema.getFullName());
+    assertFalse(alteredSchema.getField("name").get().schema().getNonNullType().getAvroSchema().getObjectProps().containsKey("avro.java.string"));
+    assertDoesNotThrow(() ->
+        HoodieTable.validateSecondaryIndexSchemaEvolution(tableSchema, alteredSchema, indexMetadata, false));
+    assertDoesNotThrow(() ->
+        HoodieTable.validateSecondaryIndexSchemaEvolution(tableSchema, HoodieSchema.parse(TABLE_SCHEMA), indexMetadata, false));
+
+    HoodieSchema retypedSchema = HoodieSchema.parse(TABLE_SCHEMA.replace("\"name\", \"type\": \"string\"", "\"name\", \"type\": \"int\""));
+    SchemaCompatibilityException exception = assertThrows(SchemaCompatibilityException.class, () ->
+        HoodieTable.validateSecondaryIndexSchemaEvolution(tableSchema, retypedSchema, indexMetadata, false));
+    assertTrue(exception.getMessage().contains("cannot evolve from schema"), exception.getMessage());
+  }
+
+  @Test
+  public void testOrderingFieldCheckedAgainstWriteSchemaOverride() throws Exception {
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("\"int\""));
+
+    // MERGE INTO commits the write schema override, the target table schema, rather than the source schema
+    HoodieTable sameTypeOverride = createTable(orderingFieldSchema("\"long\""), false,
+        HoodieWriteConfig.WRITE_SCHEMA_OVERRIDE.key(), orderingFieldSchema("\"int\""));
+    assertDoesNotThrow(() -> sameTypeOverride.validateSchema());
+
+    HoodieTable otherTypeOverride = createTable(orderingFieldSchema("\"int\""), false,
+        HoodieWriteConfig.WRITE_SCHEMA_OVERRIDE.key(), orderingFieldSchema("\"long\""));
+    SchemaCompatibilityException exception = assertThrows(SchemaCompatibilityException.class, otherTypeOverride::validateSchema);
+    assertEquals(orderingFieldTypeChangeMessage("ts", "int", "long"), exception.getMessage());
+  }
+
+  @Test
+  public void testOrderingFieldTimestampPrecisionChangeRejectedWithOverride() throws Exception {
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("{\"type\": \"long\", \"logicalType\": \"timestamp-millis\"}"));
+
+    // The timestamp logical type override does not exempt an ordering field
+    HoodieTable retypeOrderingField = createTable(orderingFieldSchema("{\"type\": \"long\", \"logicalType\": \"timestamp-micros\"}"), false,
+        HoodieCommonConfig.TIMESTAMP_LOGICAL_TYPE_OVERRIDES.key(), "ts:timestamp-micros");
+    SchemaCompatibilityException exception = assertThrows(SchemaCompatibilityException.class, retypeOrderingField::validateSchema);
+    assertEquals(orderingFieldTypeChangeMessage("ts", "timestamp-millis", "timestamp-micros"), exception.getMessage());
+  }
+
+  @Test
+  public void testOrderingFieldTypeChangeAllowedForInsertOverwriteTable() throws Exception {
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("\"int\""));
+
+    // insert_overwrite_table replaces every file group
+    HoodieTable promoteOrderingField = createTable(orderingFieldSchema("\"long\""), false);
+    assertDoesNotThrow(() -> promoteOrderingField.validateInsertSchema(WriteOperationType.INSERT_OVERWRITE_TABLE));
+    for (Executable validation : Arrays.<Executable>asList(
+        () -> promoteOrderingField.validateInsertSchema(WriteOperationType.INSERT_OVERWRITE),
+        promoteOrderingField::validateInsertSchema)) {
+      HoodieInsertException exception = assertThrows(HoodieInsertException.class, validation);
+      assertEquals(orderingFieldTypeChangeMessage("ts", "int", "long"), exception.getCause().getMessage());
+    }
+
+    // The other checks still apply
+    HoodieTable dropColumn = createTable(orderingFieldSchema("\"long\"").replace("{\"name\": \"id\", \"type\": \"int\"},", ""), false);
+    HoodieInsertException exception = assertThrows(HoodieInsertException.class,
+        () -> dropColumn.validateInsertSchema(WriteOperationType.INSERT_OVERWRITE_TABLE));
+    assertTrue(exception.getCause() instanceof MissingSchemaFieldException, exception.getCause().toString());
+  }
+
+  @Test
+  public void testValidateAlterSchemaParsesOnlyWhenRequired() throws Exception {
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("\"int\""));
+    assertThrows(SchemaCompatibilityException.class, () -> createTable("not a schema", false).validateAlterSchema());
+
+    // Under commit time ordering and without secondary indexes there is nothing to check
+    initMetaClientWithOrderingField("ts", orderingFieldSchema("\"int\""), RecordMergeMode.COMMIT_TIME_ORDERING);
+    assertDoesNotThrow(() -> createTable("not a schema", false).validateAlterSchema());
   }
 
   private void initMetaClientWithOrderingField(String orderingField, String tableSchema) throws Exception {
@@ -565,6 +719,10 @@ public class TestHoodieTableSchemaEvolution extends HoodieCommonTestHarness {
       props.setProperty(HoodieTableConfig.RECORD_MERGE_MODE.key(), recordMergeMode.name());
     }
     metaClient = HoodieTestUtils.init(basePath, getTableType(), props);
+    addCommitWithSchema(tableSchema);
+  }
+
+  private void addCommitWithSchema(String tableSchema) throws Exception {
     HoodieCommitMetadata commitMetadata = new HoodieCommitMetadata();
     commitMetadata.addMetadata(HoodieCommitMetadata.SCHEMA_KEY, tableSchema);
     HoodieTestTable.of(metaClient).addCommit("001", Option.of(commitMetadata));
@@ -587,8 +745,19 @@ public class TestHoodieTableSchemaEvolution extends HoodieCommonTestHarness {
   }
 
   private HoodieTable createTable(String writerSchema, boolean allowAutoEvolutionColumnDrop) {
+    return createTable(writerSchema, allowAutoEvolutionColumnDrop, new Properties());
+  }
+
+  private HoodieTable createTable(String writerSchema, boolean allowAutoEvolutionColumnDrop, String key, String value) {
+    Properties props = new Properties();
+    props.setProperty(key, value);
+    return createTable(writerSchema, allowAutoEvolutionColumnDrop, props);
+  }
+
+  private HoodieTable createTable(String writerSchema, boolean allowAutoEvolutionColumnDrop, Properties props) {
     HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
         .withPath(basePath)
+        .withProperties(props)
         .withSchema(writerSchema)
         .withAllowAutoEvolutionColumnDrop(allowAutoEvolutionColumnDrop)
         .build();

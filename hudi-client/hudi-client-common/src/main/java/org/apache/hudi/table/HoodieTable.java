@@ -49,6 +49,7 @@ import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieWriteStat;
+import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaComparatorForSchemaEvolution;
 import org.apache.hudi.common.schema.HoodieSchemaCompatibility;
@@ -77,6 +78,7 @@ import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.TablePathUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.common.util.collection.Triple;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieDuplicateDataFileDetectedException;
 import org.apache.hudi.exception.HoodieException;
@@ -120,6 +122,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -922,11 +925,24 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    * GenericRecords with writerSchema. Hence, we need to ensure that this conversion can take place without errors.
    */
   public void validateSchema() throws HoodieUpsertException, HoodieInsertException {
+    validateSchema(WriteOperationType.UNKNOWN);
+  }
+
+  /**
+   * Same as {@link #validateSchema()}, for a write of the given operation type. The type of an ordering field is not
+   * checked for {@link WriteOperationType#INSERT_OVERWRITE_TABLE}, which replaces every file group of the table, so
+   * no record of the old type is read with records of the new type.
+   *
+   * @param operationType the type of the write operation
+   */
+  public void validateSchema(WriteOperationType operationType) throws HoodieUpsertException, HoodieInsertException {
 
     boolean shouldValidate = config.shouldValidateAvroSchema();
     boolean allowProjection = config.shouldAllowAutoEvolutionColumnDrop();
     boolean checkCompatibility = shouldValidate || !allowProjection;
-    List<String> orderingFields = getOrderingFieldsOfFixedType();
+    List<String> orderingFields = operationType == WriteOperationType.INSERT_OVERWRITE_TABLE
+        ? Collections.emptyList()
+        : getOrderingFieldsOfFixedType();
     if ((!checkCompatibility && orderingFields.isEmpty())
         || getActiveTimeline().getCommitsTimeline().filterCompletedInstants().empty()
         || StringUtils.isNullOrEmpty(config.getSchema())
@@ -954,8 +970,15 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
         }
       }
 
-      // The type of an ordering field is checked regardless of the column drop config
-      validateOrderingFieldSchemaEvolution(tableSchema, writerSchema, orderingFields);
+      // The type of an ordering field is checked regardless of the column drop config, against the schema that is
+      // committed, which differs from the writer schema when the write schema is overridden, e.g. by MERGE INTO
+      if (!orderingFields.isEmpty()) {
+        String committedSchemaStr = config.getWriteSchema();
+        HoodieSchema committedSchema = StringUtils.isNullOrEmpty(committedSchemaStr) || committedSchemaStr.equals(config.getSchema())
+            ? writerSchema
+            : HoodieSchemaUtils.createHoodieWriteSchema(committedSchemaStr, false);
+        validateOrderingFieldSchemaEvolution(tableSchema, committedSchema, orderingFields, true);
+      }
     } catch (SchemaCompatibilityException e) {
       throw e;
     } catch (Exception e) {
@@ -977,7 +1000,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
       // Check not required
       return;
     }
-    validateAlterSchema(HoodieSchema.parse(config.getSchema()));
+    validateSchemaChange(() -> HoodieSchema.parse(config.getSchema()));
   }
 
   /**
@@ -987,6 +1010,16 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    * @param newSchema the schema of the table after the schema change
    */
   public void validateAlterSchema(HoodieSchema newSchema) throws SchemaCompatibilityException {
+    validateSchemaChange(() -> newSchema);
+  }
+
+  /**
+   * Implements {@link #validateAlterSchema()} and {@link #validateAlterSchema(HoodieSchema)}. The new schema is only
+   * obtained once the check is known to be required.
+   *
+   * @param newSchemaSupplier supplies the schema of the table after the schema change
+   */
+  private void validateSchemaChange(Supplier<HoodieSchema> newSchemaSupplier) throws SchemaCompatibilityException {
     Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
     List<String> orderingFields = getOrderingFieldsOfFixedType();
     if ((indexMetadata.isEmpty() && orderingFields.isEmpty())
@@ -1003,12 +1036,12 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
         return;
       }
 
-      HoodieSchema writerSchema = HoodieSchemaUtils.addMetadataFields(newSchema);
+      HoodieSchema writerSchema = HoodieSchemaUtils.addMetadataFields(newSchemaSupplier.get());
       HoodieSchema tableSchema = HoodieSchemaUtils.addMetadataFields(existingTableSchemaOpt.get());
       if (indexMetadata.isPresent()) {
         validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata.get(), false);
       }
-      validateOrderingFieldSchemaEvolution(tableSchema, writerSchema, orderingFields);
+      validateOrderingFieldSchemaEvolution(tableSchema, writerSchema, orderingFields, false);
     } catch (SchemaCompatibilityException e) {
       throw e;
     } catch (Exception e) {
@@ -1018,36 +1051,66 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
 
   /**
    * Returns the ordering fields whose type must not change. There are none under commit time ordering, which
-   * never compares ordering values.
+   * never compares ordering values. A table of a version before {@link HoodieTableVersion#EIGHT} may have no merge
+   * mode in its table config, which is then inferred the same way as the file group reader does.
    */
   private List<String> getOrderingFieldsOfFixedType() {
     HoodieTableConfig tableConfig = metaClient.getTableConfig();
-    return tableConfig.getRecordMergeMode() == RecordMergeMode.COMMIT_TIME_ORDERING
+    RecordMergeMode recordMergeMode = tableConfig.getRecordMergeMode();
+    HoodieTableVersion tableVersion = tableConfig.getTableVersion();
+    if (tableVersion.lesserThan(HoodieTableVersion.EIGHT)) {
+      Triple<RecordMergeMode, String, String> mergingConfigs = HoodieTableConfig.inferMergingConfigsForPreV9Table(
+          recordMergeMode, tableConfig.getPayloadClass(), tableConfig.getRecordMergeStrategyId(),
+          tableConfig.getOrderingFieldsStr().orElse(null), tableVersion);
+      recordMergeMode = mergingConfigs.getLeft();
+    }
+    return recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING
         ? Collections.emptyList()
         : tableConfig.getOrderingFields();
+  }
+
+  /**
+   * Same as {@link #validateOrderingFieldSchemaEvolution(HoodieSchema, HoodieSchema, List, boolean)}, with ordering
+   * fields allowed to be missing from the writer schema.
+   */
+  static void validateOrderingFieldSchemaEvolution(
+      HoodieSchema tableSchema,
+      HoodieSchema writerSchema,
+      List<String> orderingFields) throws SchemaCompatibilityException {
+    validateOrderingFieldSchemaEvolution(tableSchema, writerSchema, orderingFields, true);
   }
 
   /**
    * Validates that the type of an ordering field does not change. The file group reader compares the ordering
    * values of records written before and after a schema change, which requires them to have the same type.
    *
-   * <p>A change of nullability is allowed. An ordering field missing from either schema is not checked here: a
-   * writer may omit columns, and renaming or dropping columns is validated elsewhere.
+   * <p>A change of nullability is allowed. An ordering field missing from the table schema is not checked.
    *
    * @param tableSchema the current table schema
    * @param writerSchema the new writer schema
    * @param orderingFields the ordering fields of the table, which may be nested fields in dot notation
-   * @throws SchemaCompatibilityException if the type of an ordering field changes
+   * @param allowMissingFields whether an ordering field may be missing from the writer schema. A writer may omit
+   *                           columns, while a schema change that renames or drops an ordering field would let a
+   *                           later schema change add it back with another type.
+   * @throws SchemaCompatibilityException if the type of an ordering field changes, or if an ordering field is
+   *                                      missing from the writer schema and that is not allowed
    */
   static void validateOrderingFieldSchemaEvolution(
       HoodieSchema tableSchema,
       HoodieSchema writerSchema,
-      List<String> orderingFields) throws SchemaCompatibilityException {
+      List<String> orderingFields,
+      boolean allowMissingFields) throws SchemaCompatibilityException {
     for (String orderingField : orderingFields) {
       Option<Pair<String, HoodieSchemaField>> tableFieldOpt = HoodieSchemaUtils.getNestedField(tableSchema, orderingField);
-      Option<Pair<String, HoodieSchemaField>> writerFieldOpt = HoodieSchemaUtils.getNestedField(writerSchema, orderingField);
-      if (tableFieldOpt.isEmpty() || writerFieldOpt.isEmpty()) {
+      if (tableFieldOpt.isEmpty()) {
         continue;
+      }
+      Option<Pair<String, HoodieSchemaField>> writerFieldOpt = HoodieSchemaUtils.getNestedField(writerSchema, orderingField);
+      if (writerFieldOpt.isEmpty()) {
+        if (allowMissingFields) {
+          continue;
+        }
+        throw new SchemaCompatibilityException(String.format("Ordering field '%s' cannot be renamed or dropped.", orderingField));
       }
       HoodieSchema tableFieldType = tableFieldOpt.get().getRight().schema().getNonNullType();
       HoodieSchema writerFieldType = writerFieldOpt.get().getRight().schema().getNonNullType();
@@ -1094,6 +1157,9 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
     }
     if (schema.getType() == HoodieSchemaType.FIXED) {
       return String.format("fixed(%d)", schema.getFixedSize());
+    }
+    if (schema.getType() == HoodieSchemaType.ENUM) {
+      return "enum";
     }
     if (schema.getType().isComplex()) {
       return schema.toString();
@@ -1172,14 +1238,9 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
             columnName, indexName));
       }
 
-      if (writerField != null && !tableField.schema().equals(writerField.schema())) {
-        // Check if this is just making the field nullable/non-nullable, which is safe from SI perspective
-        HoodieSchema nonNullTableField = tableField.schema().getNonNullType();
-        HoodieSchema nonNullWriterField = writerField.schema().getNonNullType();
-        if (nonNullTableField.equals(nonNullWriterField)) {
-          continue;
-        }
-        
+      // A change of nullability, custom properties or docs is safe from SI perspective
+      if (writerField != null && !HoodieSchemaComparatorForSchemaEvolution.schemaEquals(
+          tableField.schema().getNonNullType(), writerField.schema().getNonNullType())) {
         String errorMessage = String.format(
             "Column '%s' has secondary index '%s' and cannot evolve from schema '%s' to '%s'. "
             + "Please drop the secondary index before changing the column type.",
@@ -1202,12 +1263,22 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
   }
 
   public void validateInsertSchema() throws HoodieInsertException {
+    validateInsertSchema(WriteOperationType.UNKNOWN);
+  }
+
+  /**
+   * Same as {@link #validateInsertSchema()}, for an insert of the given operation type, see
+   * {@link #validateSchema(WriteOperationType)}.
+   *
+   * @param operationType the type of the write operation
+   */
+  public void validateInsertSchema(WriteOperationType operationType) throws HoodieInsertException {
     if (isMetadataTable) {
       return;
     }
     // validate only for data table
     try {
-      validateSchema();
+      validateSchema(operationType);
     } catch (HoodieException e) {
       throw new HoodieInsertException("Failed insert schema compatibility check", e);
     }

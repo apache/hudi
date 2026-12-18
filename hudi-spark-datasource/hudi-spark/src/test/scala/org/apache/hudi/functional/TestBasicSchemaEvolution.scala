@@ -24,7 +24,7 @@ import org.apache.hudi.common.model.{HoodieRecord, HoodieTableType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.util.Option
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieWriteConfig}
-import org.apache.hudi.exception.{ExceptionUtil, HoodieUpsertException, SchemaCompatibilityException}
+import org.apache.hudi.exception.{ExceptionUtil, HoodieInsertException, HoodieUpsertException, SchemaCompatibilityException}
 import org.apache.hudi.functional.TestBasicSchemaEvolution.{dropColumn, injectColumnAt}
 import org.apache.hudi.testutils.{DataSourceTestUtils, HoodieSparkClientTestBase}
 import org.apache.hudi.util.JFunction
@@ -417,6 +417,50 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
     assertEquals(LongType, df.schema("age").dataType)
     assertEquals(IntegerType, df.schema("timestamp").dataType)
     assertEquals(Seq(Row("1", "a1_update", 100L, 2), Row("2", "a2", 20L, 1)), readRows())
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieTableType])
+  def testOrderingFieldTypeChangeByOperation(tableType: HoodieTableType): Unit = {
+    val _spark = spark
+    import _spark.implicits._
+    // `timestamp` is the ordering field
+    val opts = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name,
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> RecordMergeMode.EVENT_TIME_ORDERING.name)
+
+    def write(df: DataFrame, operation: String, mode: SaveMode = SaveMode.Append, extraOpts: Map[String, String] = Map.empty): Unit =
+      df.write.format("hudi").options(opts ++ extraOpts + (DataSourceWriteOptions.OPERATION.key -> operation)).mode(mode).save(basePath)
+
+    def readRows(): Seq[Row] = spark.read.format("hudi").load(basePath)
+      .select("_row_key", "name", "timestamp")
+      .orderBy("_row_key")
+      .collect().toSeq
+
+    write(Seq(("1", "a1", 1L, "p1"), ("2", "a2", 1L, "p1")).toDF("_row_key", "name", "timestamp", "partition"),
+      DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL, SaveMode.Overwrite)
+
+    // An int batch is written into the long ordering field
+    write(Seq(("1", "a1_update", 2, "p1")).toDF("_row_key", "name", "timestamp", "partition"), DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+    assertEquals(LongType, spark.read.format("hudi").load(basePath).schema("timestamp").dataType)
+    assertEquals(Seq(Row("1", "a1_update", 2L), Row("2", "a2", 1L)), readRows())
+
+    // long > double on the ordering field through the row writer bulk insert
+    val thrown = assertThrows(classOf[HoodieInsertException]) {
+      write(Seq(("3", "a3", 3.0, "p1")).toDF("_row_key", "name", "timestamp", "partition"),
+        DataSourceWriteOptions.BULK_INSERT_OPERATION_OPT_VAL, extraOpts = Map(DataSourceWriteOptions.ENABLE_ROW_WRITER.key -> "true"))
+    }
+    assertEquals("Ordering field 'timestamp' cannot change type from 'long' to 'double'. "
+      + "The type of an ordering field cannot be changed after the table is created.", ExceptionUtil.getRootCause(thrown).getMessage)
+    assertEquals(Seq(Row("1", "a1_update", 2L), Row("2", "a2", 1L)), readRows())
+
+    // insert_overwrite_table replaces every file group, so the type may change with it
+    write(Seq(("3", "a3", 3.0, "p1"), ("4", "a4", 3.0, "p2")).toDF("_row_key", "name", "timestamp", "partition"),
+      DataSourceWriteOptions.INSERT_OVERWRITE_TABLE_OPERATION_OPT_VAL)
+    assertEquals(DoubleType, spark.read.format("hudi").load(basePath).schema("timestamp").dataType)
+    assertEquals(Seq(Row("3", "a3", 3.0), Row("4", "a4", 3.0)), readRows())
+    write(Seq(("3", "a3_update", 4.0, "p1")).toDF("_row_key", "name", "timestamp", "partition"), DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+    assertEquals(Seq(Row("3", "a3_update", 4.0), Row("4", "a4", 3.0)), readRows())
   }
 
   private def schemaOnReadOpts(tableType: HoodieTableType, tableVersion: HoodieTableVersion): Map[String, String] = commonOpts ++ Map(

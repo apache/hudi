@@ -82,7 +82,7 @@ public abstract class BaseDatasetBulkInsertCommitActionExecutor implements Seria
 
   protected void preExecute() {
     table = writeClient.initTable(getWriteOperationType(), Option.ofNullable(instantTime));
-    table.validateInsertSchema();
+    table.validateInsertSchema(getWriteOperationType());
     writeClient.preWrite(instantTime, getWriteOperationType(), table.getMetaClient());
   }
 

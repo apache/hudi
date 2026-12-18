@@ -41,6 +41,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 
@@ -129,14 +130,14 @@ public abstract class ITTestSchemaEvolutionBySQL {
   void testDropColumns() {
     execInsertSql(tableEnv, INITIALIZE_INSERT_SQL);
 
-    String alterSql = "alter table t1 drop f_date";
+    String alterSql = "alter table t1 drop f_str";
     tableEnv.executeSql(alterSql);
 
     List<Row> result = CollectionUtil.iterableToList(
         () -> tableEnv.sqlQuery("select * from t1").execute().collect());
     String expected = "["
-        + "+I[1, first, 1], "
-        + "+I[2, second, 2]]";
+        + "+I[1, 2022-02-02, 1], "
+        + "+I[2, 2022-02-02, 2]]";
     assertRowsEquals(result, expected);
   }
 
@@ -214,6 +215,14 @@ public abstract class ITTestSchemaEvolutionBySQL {
         + "The type of an ordering field cannot be changed after the table is created.", e.getCause().getMessage());
     // The rejected change leaves no instant on the timeline
     assertEquals(instantCount, metaClient.reloadActiveTimeline().countInstants());
+
+    // Dropping or renaming the ordering field would let a later change add it back with another type
+    for (String alterSql : Arrays.asList("alter table t1 drop f_date", "alter table t1 rename f_date to f_day")) {
+      e = assertThrows(TableException.class, () -> tableEnv.executeSql(alterSql), alterSql);
+      assertTrue(e.getCause() instanceof SchemaCompatibilityException);
+      assertEquals("Ordering field 'f_date' cannot be renamed or dropped.", e.getCause().getMessage());
+      assertEquals(instantCount, metaClient.reloadActiveTimeline().countInstants());
+    }
 
     // Other columns can still change type
     tableEnv.executeSql("alter table t1 modify f_int bigint");
