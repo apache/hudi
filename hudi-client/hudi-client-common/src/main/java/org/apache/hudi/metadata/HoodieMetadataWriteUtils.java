@@ -20,6 +20,7 @@ package org.apache.hudi.metadata;
 
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.client.FailOnFirstErrorWriteStatus;
+import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
@@ -78,6 +79,8 @@ import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.io.compress.CompressionCodec;
+import org.apache.hudi.io.compress.HoodieCompressorFactory;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -128,6 +131,7 @@ public class HoodieMetadataWriteUtils {
   // ever. Hence, we use a very large basefile size in metadata table. The actual size of the HFiles created will
   // eventually depend on the number of file groups selected for each partition (See estimateFileGroupCount function)
   private static final long MDT_MAX_HFILE_SIZE_BYTES = 10 * 1024 * 1024 * 1024L; // 10GB
+  private static final String SUPPORTED_HFILE_COMPRESSION_ALGORITHMS = "NONE, GZ, ZSTD, LZ4, SNAPPY";
 
   /**
    * Creates the initial empty log file for a metadata table file group so that the file group can be discovered by
@@ -188,6 +192,39 @@ public class HoodieMetadataWriteUtils {
         writer.appendBlock(block);
       }
     }
+  }
+
+  /**
+   * Returns {@link HoodieMetadataConfig#HFILE_COMPRESSION_ALGORITHM} of the data table, the codec of the metadata
+   * table HFiles, after checking that the HFile writer can produce it.
+   */
+  static String metadataHFileCompressionAlgorithm(HoodieWriteConfig writeConfig) {
+    return validateHFileCompressionAlgorithm(writeConfig.getMetadataConfig().getHFileCompressionAlgorithm().trim(),
+        HoodieMetadataConfig.HFILE_COMPRESSION_ALGORITHM);
+  }
+
+  /**
+   * Returns {@link HoodieMetadataConfig#HFILE_BLOCK_SIZE} of the data table, the block size of the metadata table
+   * HFile base files.
+   */
+  static int metadataHFileBlockSize(HoodieWriteConfig writeConfig) {
+    int blockSize = writeConfig.getMetadataConfig().getHFileBlockSize();
+    ValidationUtils.checkArgument(blockSize > 0,
+        () -> HoodieMetadataConfig.HFILE_BLOCK_SIZE.key() + " must be positive, but was " + blockSize);
+    return blockSize;
+  }
+
+  /**
+   * Fails at config time on a codec the HFile writer cannot produce, rather than in an executor mid-write.
+   */
+  private static String validateHFileCompressionAlgorithm(String codecName, ConfigProperty<String> config) {
+    try {
+      HoodieCompressorFactory.getCompressor(CompressionCodec.findCodecByName(codecName));
+    } catch (IllegalArgumentException e) {
+      throw new HoodieMetadataException("Unsupported value '" + codecName + "' for " + config.key()
+          + "; supported: " + SUPPORTED_HFILE_COMPRESSION_ALGORITHMS, e);
+    }
+    return codecName;
   }
 
   /**
@@ -308,6 +345,9 @@ public class HoodieMetadataWriteUtils {
             .withMaxDeltaSecondsBeforeCompaction(writeConfig.getMetadataMaxDeltaSecondsBeforeCompaction())
             .build())
         .withStorageConfig(HoodieStorageConfig.newBuilder().hfileMaxFileSize(MDT_MAX_HFILE_SIZE_BYTES)
+            // The MDT does not inherit the data table's HFile settings; it has its own configs for them.
+            .hfileCompressionAlgorithm(metadataHFileCompressionAlgorithm(writeConfig))
+            .hfileBlockSize(metadataHFileBlockSize(writeConfig))
             .allowDuplicatesWithHfileWrites(writeConfig.allowDuplicatesWithHfileWrites())
             .logFileMaxSize(maxLogFileSizeBytes)
             .parquetCompressionCodec(writeConfig.getParquetCompressionCodec())

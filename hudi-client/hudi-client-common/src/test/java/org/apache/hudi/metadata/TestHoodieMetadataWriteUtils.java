@@ -716,4 +716,71 @@ public class TestHoodieMetadataWriteUtils {
       assertNull(metadataWriteConfig.getLockProviderClass());
     }
   }
+
+  @Test
+  void testMetadataHFileConfigsApplyToMetadataTableOnly() {
+    int blockSize = 64 * 1024;
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath("/tmp/base_path/")
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder()
+            .withHFileCompressionAlgorithm("ZSTD")
+            .withHFileBlockSize(blockSize)
+            .build())
+        .build();
+
+    HoodieWriteConfig metadataWriteConfig = HoodieMetadataWriteUtils.createMetadataWriteConfig(
+        writeConfig, HoodieFailedWritesCleaningPolicy.EAGER, HoodieTableVersion.EIGHT);
+
+    assertEquals("ZSTD", metadataWriteConfig.getHFileCompressionAlgorithm());
+    assertEquals(blockSize, metadataWriteConfig.getHFileBlockSize());
+    // The data table keeps its own HFile settings.
+    assertEquals(HoodieStorageConfig.HFILE_COMPRESSION_ALGORITHM_NAME.defaultValue(), writeConfig.getHFileCompressionAlgorithm());
+    assertEquals(Integer.parseInt(HoodieStorageConfig.HFILE_BLOCK_SIZE.defaultValue()), writeConfig.getHFileBlockSize());
+  }
+
+  @Test
+  void testMetadataHFileConfigsDoNotInheritDataTableSettings() {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath("/tmp/base_path/")
+        .withStorageConfig(HoodieStorageConfig.newBuilder()
+            .hfileCompressionAlgorithm("SNAPPY")
+            .hfileBlockSize(4096)
+            .build())
+        .build();
+
+    HoodieWriteConfig metadataWriteConfig = HoodieMetadataWriteUtils.createMetadataWriteConfig(
+        writeConfig, HoodieFailedWritesCleaningPolicy.EAGER, HoodieTableVersion.EIGHT);
+
+    assertEquals(HoodieStorageConfig.HFILE_COMPRESSION_ALGORITHM_NAME.defaultValue(), metadataWriteConfig.getHFileCompressionAlgorithm());
+    assertEquals(Integer.parseInt(HoodieStorageConfig.HFILE_BLOCK_SIZE.defaultValue()), metadataWriteConfig.getHFileBlockSize());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"LZO", "BOGUS"})
+  void testCreateMetadataWriteConfigRejectsUnsupportedMetadataHFileCodec(String codec) {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath("/tmp/base_path/")
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().withHFileCompressionAlgorithm(codec).build())
+        .build();
+
+    HoodieMetadataException exception = assertThrows(HoodieMetadataException.class,
+        () -> HoodieMetadataWriteUtils.createMetadataWriteConfig(
+            writeConfig, HoodieFailedWritesCleaningPolicy.EAGER, HoodieTableVersion.EIGHT));
+    assertTrue(exception.getMessage().contains(codec));
+    assertTrue(exception.getMessage().contains(HoodieMetadataConfig.HFILE_COMPRESSION_ALGORITHM.key()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1})
+  void testCreateMetadataWriteConfigRejectsNonPositiveMetadataHFileBlockSize(int blockSize) {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath("/tmp/base_path/")
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().withHFileBlockSize(blockSize).build())
+        .build();
+
+    IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+        () -> HoodieMetadataWriteUtils.createMetadataWriteConfig(
+            writeConfig, HoodieFailedWritesCleaningPolicy.EAGER, HoodieTableVersion.EIGHT));
+    assertTrue(exception.getMessage().contains(HoodieMetadataConfig.HFILE_BLOCK_SIZE.key()));
+  }
 }

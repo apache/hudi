@@ -21,6 +21,7 @@ package org.apache.hudi.io.hfile;
 
 import org.apache.hudi.io.ByteArraySeekableDataInputStream;
 import org.apache.hudi.io.ByteBufferBackedInputStream;
+import org.apache.hudi.io.compress.CompressionCodec;
 import org.apache.hudi.io.hfile.protobuf.generated.HFileProtos;
 import org.apache.hudi.io.util.IOUtils;
 
@@ -37,6 +38,8 @@ import org.apache.hadoop.hbase.io.hfile.HFileContextBuilder;
 import org.apache.hadoop.io.DataOutputBuffer;
 import org.apache.hadoop.io.WritableUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -305,6 +308,46 @@ class TestHFileWriter {
     byte[] enc32080 = HFileIndexBlock.getVarIntBytes(32080);
     assertEquals(3, enc32080.length);
     assertEquals(32080, IOUtils.readVarLong(enc32080, 0));
+  }
+
+  /**
+   * Writes and reads back a multi-block HFile with each supported compression codec. A small block
+   * size makes the file span many blocks, so sequential reads cross block boundaries and point
+   * lookups must locate and decompress the right block.
+   */
+  @ParameterizedTest
+  @EnumSource(value = CompressionCodec.class, names = {"NONE", "GZIP", "ZSTD", "LZ4", "SNAPPY"})
+  void testWriteAndReadBackWithCompression(CompressionCodec codec) throws IOException {
+    int numRecords = 1000;
+    String[] keys = new String[numRecords];
+    byte[][] values = new byte[numRecords][];
+    for (int i = 0; i < numRecords; i++) {
+      keys[i] = String.format("key%06d", i);
+      values[i] = bytes(String.format("value-for-record-%06d-padded-for-compressibility", i));
+    }
+    byte[] hfile = writeNativeHFile(
+        HFileContext.builder().compressionCodec(codec).blockSize(512).build(), keys, values, null, null);
+
+    try (HFileReaderImpl reader = openReader(hfile)) {
+      reader.initializeMetadata();
+      assertEquals(numRecords, reader.getNumKeyValueEntries());
+      assertTrue(reader.seekTo());
+      for (int i = 0; i < numRecords; i++) {
+        KeyValue kv = reader.getKeyValue().get();
+        assertEquals(keys[i], kv.getKey().getContentInString(), "key " + i);
+        assertEquals(new String(values[i], StandardCharsets.UTF_8), HFileByteUtils.getValue(kv), "value " + i);
+        reader.next();
+      }
+    }
+
+    try (HFileReaderImpl reader = openReader(hfile)) {
+      reader.initializeMetadata();
+      assertTrue(reader.seekTo());
+      for (int i = 0; i < numRecords; i += 97) {
+        assertEquals(HFileReader.SEEK_TO_FOUND, reader.seekTo(new UTF8StringKey(keys[i])), "seek to key " + i);
+        assertEquals(new String(values[i], StandardCharsets.UTF_8), HFileByteUtils.getValue(reader.getKeyValue().get()), "value at key " + i);
+      }
+    }
   }
 
   /**
