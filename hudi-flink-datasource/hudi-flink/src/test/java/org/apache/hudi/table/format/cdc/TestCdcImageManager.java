@@ -27,6 +27,7 @@ import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.table.format.FormatUtils;
 
+import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.core.memory.DataOutputViewStreamWrapper;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
@@ -47,6 +48,7 @@ import org.mockito.MockedStatic;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -55,6 +57,7 @@ import java.util.Map;
 import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.HOODIE_RECORD_KEY_COL_POS;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -141,6 +144,34 @@ class TestCdcImageManager {
 
   private static RowData imageRow(RowKind kind, String key, String value) {
     return GenericRowData.ofKind(kind, StringData.fromString(value), null, StringData.fromString(key));
+  }
+
+  @Test
+  void testReuseAfterBufferGrowthBeyondRetentionLimit() throws ReflectiveOperationException {
+    Map<String, byte[]> images = new HashMap<>();
+    RowData smaller = GenericRowData.of(StringData.fromString("a".repeat(600 * 1024)));
+    RowData larger = GenericRowData.of(StringData.fromString("b".repeat(616 * 1024)));
+    Field bufferField = CdcImageManager.class.getDeclaredField("imageBuffer");
+    Field serializerField = CdcImageManager.class.getDeclaredField("serializer");
+    bufferField.setAccessible(true);
+    serializerField.setAccessible(true);
+
+    try (CdcImageManager manager = new CdcImageManager(rowType("value"), mock(HoodieWriteConfig.class), null)) {
+      manager.updateImageRecord("a", images, smaller);
+      Object serializer = serializerField.get(manager);
+      // Flink doubles the output capacity past 1 MiB even though both images fit.
+      manager.updateImageRecord("b", images, larger);
+      DataOutputSerializer buffer = (DataOutputSerializer) bufferField.get(manager);
+      assertNotNull(buffer);
+      byte[] retained = buffer.getSharedBuffer();
+      assertEquals(images.get("b").length, retained.length);
+
+      manager.updateImageRecord("a", images, smaller);
+      manager.updateImageRecord("b", images, larger);
+      assertSame(serializer, serializerField.get(manager));
+      assertSame(buffer, bufferField.get(manager));
+      assertSame(retained, buffer.getSharedBuffer());
+    }
   }
 
   @Test

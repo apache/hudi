@@ -144,19 +144,22 @@ public class CdcImageManager implements AutoCloseable {
     if (imageBuffer == null) {
       imageBuffer = new DataOutputSerializer(INITIAL_BUFFER_SIZE);
     }
-    boolean reusable = false;
+    byte[] bytes = null;
     try {
       getSerializer().serialize(row, imageBuffer);
-      reusable = imageBuffer.getSharedBuffer().length <= MAX_RETAINED_BUFFER_SIZE;
       // Each cache entry must own its bytes across subsequent writes.
-      return imageBuffer.getCopyOfBuffer();
+      bytes = imageBuffer.getCopyOfBuffer();
+      return bytes;
     } finally {
-      if (reusable) {
-        imageBuffer.clear();
-      } else {
+      if (bytes == null || bytes.length > MAX_RETAINED_BUFFER_SIZE) {
         // Flink's binary row writer can grow even if conversion fails before writing to imageBuffer.
         imageBuffer = null;
         serializer = null;
+      } else if (imageBuffer.getSharedBuffer().length > MAX_RETAINED_BUFFER_SIZE) {
+        // Flink can double the capacity past the limit even when the image itself fits.
+        imageBuffer = new DataOutputSerializer(bytes.length);
+      } else {
+        imageBuffer.clear();
       }
     }
   }
