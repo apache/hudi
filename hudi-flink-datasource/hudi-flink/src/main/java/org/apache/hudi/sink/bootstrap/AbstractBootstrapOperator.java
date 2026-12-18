@@ -43,6 +43,8 @@ public abstract class AbstractBootstrapOperator
     extends AbstractStreamOperator<HoodieFlinkInternalRow>
     implements OneInputStreamOperator<HoodieFlinkInternalRow, HoodieFlinkInternalRow> {
 
+  private static final long MAX_WAIT_MS = 5000;
+
   protected final Configuration conf;
 
   protected AbstractBootstrapOperator(Configuration conf) {
@@ -67,6 +69,8 @@ public abstract class AbstractBootstrapOperator
     GlobalAggregateManager aggregateManager = getRuntimeContext().getGlobalAggregateManager();
     int taskNum = RuntimeContextUtils.getNumberOfParallelSubtasks(getRuntimeContext());
     int readyTaskNum = 1;
+    // poll quickly while the other tasks are about to finish, then back off to one poll per 5 seconds
+    long waitMs = 100;
     while (taskNum != readyTaskNum) {
       try {
         readyTaskNum = aggregateManager.updateGlobalAggregate(
@@ -74,7 +78,10 @@ public abstract class AbstractBootstrapOperator
             taskID,
             new BootstrapAggFunction());
         log.info("Waiting for other bootstrap tasks to complete, taskId = {}, ready = {}/{}", taskID, readyTaskNum, taskNum);
-        TimeUnit.SECONDS.sleep(5);
+        if (readyTaskNum != taskNum) {
+          TimeUnit.MILLISECONDS.sleep(waitMs);
+          waitMs = Math.min(waitMs * 2, MAX_WAIT_MS);
+        }
       } catch (Exception e) {
         log.error("Updating global task bootstrap summary failed", e);
       }
