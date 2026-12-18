@@ -19,8 +19,10 @@
 package org.apache.hudi.sink.partitioner.profile;
 
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
@@ -30,7 +32,9 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
+import org.apache.hudi.util.FileExistenceChecker;
 import org.apache.hudi.util.StreamerUtil;
 
 import lombok.AccessLevel;
@@ -44,9 +48,13 @@ import javax.annotation.Nullable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -135,15 +143,23 @@ public class WriteProfiles {
       boolean ignoreMissingFiles,
       Predicate<String> partitionFilter) {
     HoodieStorage storage = HoodieStorageUtils.getStorage(basePath.toString(), HadoopFSUtils.getStorageConf(hadoopConf));
+    return resolveFiles(storage, basePath.toString(), metadataList, tableType, ignoreMissingFiles, partitionFilter,
+        path -> StreamerUtil.fileExists(storage, path));
+  }
+
+  @Nullable
+  private static List<StoragePathInfo> resolveFiles(
+      HoodieStorage storage, String basePath, List<HoodieCommitMetadata> metadataList, HoodieTableType tableType,
+      boolean ignoreMissingFiles, Predicate<String> partitionFilter, Predicate<StoragePath> exists) {
     Map<String, StoragePathInfo> uniqueIdToInfoMap = new HashMap<>();
     // If a file has been touched multiple times in the given commits, the return value should keep the one
     // from the latest commit, so here we traverse in reverse order
     for (int i = metadataList.size() - 1; i >= 0; i--) {
       for (Map.Entry<String, StoragePathInfo> entry : getFilesToRead(storage, metadataList.get(i),
-          basePath.toString(), tableType, partitionFilter).entrySet()) {
+          basePath, tableType, partitionFilter).entrySet()) {
         if (StreamerUtil.isValidFile(entry.getValue())
             && !uniqueIdToInfoMap.containsKey(entry.getKey())) {
-          if (StreamerUtil.fileExists(storage, entry.getValue().getPath())) {
+          if (exists.test(entry.getValue().getPath())) {
             uniqueIdToInfoMap.put(entry.getKey(), entry.getValue());
           } else if (!ignoreMissingFiles) {
             return null;
@@ -152,6 +168,88 @@ public class WriteProfiles {
       }
     }
     return new ArrayList<>(uniqueIdToInfoMap.values());
+  }
+
+  /**
+   * Returns all the incremental write file statuses with the given commits metadata.
+   *
+   * @param basePath                  Table base path
+   * @param hadoopConf                The hadoop conf
+   * @param metadataList              The commit metadata list (should in ascending order)
+   * @param tableType                 The table type
+   * @param ignoreMissingFiles        Whether to ignore the missing files from filesystem
+   * @param partitionFilter           Predicate accepting partitions to check
+   * @param listThreshold             Minimum distinct candidate paths per directory to trigger directory listing,
+   *                                  or {@code <= 0} to always check files individually
+   * @param existenceCheckParallelism Parallelism of directory-batched existence checks when {@code listThreshold > 0}
+   * @return the file status array or null if any file is missing with ignoreMissingFiles as false
+   */
+  @Nullable
+  public static List<StoragePathInfo> getFilesFromMetadata(
+      Path basePath,
+      Configuration hadoopConf,
+      List<HoodieCommitMetadata> metadataList,
+      HoodieTableType tableType,
+      boolean ignoreMissingFiles,
+      Predicate<String> partitionFilter,
+      int listThreshold,
+      int existenceCheckParallelism) {
+    if (listThreshold <= 0) {
+      return getFilesFromMetadata(basePath, hadoopConf, metadataList, tableType, ignoreMissingFiles, partitionFilter);
+    }
+
+    HoodieStorage storage = HoodieStorageUtils.getStorage(basePath.toString(), HadoopFSUtils.getStorageConf(hadoopConf));
+    long start = System.currentTimeMillis();
+    String tablePath = basePath.toString();
+    Map<StoragePath, List<String>> directories = planDirectoryListings(
+        tablePath, metadataList, tableType, partitionFilter, ignoreMissingFiles, listThreshold);
+    try (FileExistenceChecker checker = new FileExistenceChecker(storage, tablePath, directories, existenceCheckParallelism)) {
+      List<StoragePathInfo> files = resolveFiles(storage, tablePath, metadataList, tableType, ignoreMissingFiles,
+          partitionFilter, checker::exists);
+      log.info("Checked files from {} commits under {} in {} ms with {} directory listings and {} single file checks",
+          metadataList.size(), basePath, System.currentTimeMillis() - start, checker.getDirectoryListings(),
+          checker.getSingleFileChecks());
+      return files;
+    }
+  }
+
+  private static Map<StoragePath, List<String>> planDirectoryListings(
+      String basePath, List<HoodieCommitMetadata> commits, HoodieTableType tableType,
+      Predicate<String> partitionFilter, boolean ignoreMissingFiles, int threshold) {
+    boolean cow = tableType == HoodieTableType.COPY_ON_WRITE;
+    Set<String> seenKeys = new HashSet<>();
+    Map<StoragePath, Set<String>> newestNames = new LinkedHashMap<>();
+    Map<StoragePath, List<String>> pathsByDirectory = new LinkedHashMap<>();
+    for (int i = commits.size() - 1; i >= 0; i--) {
+      // Match the resolver's last write stat per key within a commit, before validating its size.
+      Map<String, HoodieWriteStat> writes = new HashMap<>();
+      commits.get(i).getPartitionToWriteStats().forEach((partition, stats) -> {
+        if (partitionFilter.test(partition)) {
+          for (HoodieWriteStat stat : stats) {
+            if (stat.getPath() != null) {
+              String key = cow ? stat.getFileId() : FSUtils.constructAbsolutePath(basePath, stat.getPath()).toString();
+              writes.put(key, stat);
+            }
+          }
+        }
+      });
+      writes.forEach((key, stat) -> {
+        StoragePath path = FSUtils.constructAbsolutePath(basePath, stat.getPath());
+        if (StreamerUtil.isValidFile(path, stat.getFileSizeInBytes())) {
+          boolean firstChoice = seenKeys.add(key);
+          StoragePath dir = path.getParent();
+          if (firstChoice) {
+            newestNames.computeIfAbsent(dir, unused -> new HashSet<>()).add(path.getName());
+          }
+          if (firstChoice || (cow && ignoreMissingFiles)) {
+            // Reuse metadata strings. Only directories that are actually listed need a filename filter.
+            pathsByDirectory.computeIfAbsent(dir, unused -> new ArrayList<>()).add(stat.getPath());
+          }
+        }
+      });
+    }
+    pathsByDirectory.keySet().removeIf(dir -> newestNames.getOrDefault(dir, Collections.emptySet()).size() < threshold);
+    return pathsByDirectory;
   }
 
   private static Map<String, StoragePathInfo> getFilesToRead(

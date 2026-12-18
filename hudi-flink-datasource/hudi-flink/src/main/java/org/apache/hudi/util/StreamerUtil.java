@@ -615,20 +615,24 @@ public class StreamerUtil {
    * For example, filtering out the empty or corrupt files.
    */
   public static boolean isValidFile(StoragePathInfo pathInfo) {
-    final String extension = FSUtils.getFileExtension(pathInfo.getPath().toString());
+    return isValidFile(pathInfo.getPath(), pathInfo.getLength());
+  }
+
+  public static boolean isValidFile(StoragePath path, long length) {
+    final String extension = FSUtils.getFileExtension(path.toString());
     if (PARQUET.getFileExtension().equals(extension)) {
-      return pathInfo.getLength() > ParquetFileWriter.MAGIC.length;
+      return length > ParquetFileWriter.MAGIC.length;
     }
 
     if (ORC.getFileExtension().equals(extension)) {
-      return pathInfo.getLength() > OrcFile.MAGIC.length();
+      return length > OrcFile.MAGIC.length();
     }
 
     if (HOODIE_LOG.getFileExtension().equals(extension)) {
-      return pathInfo.getLength() > HoodieLogFormat.MAGIC.length;
+      return length > HoodieLogFormat.MAGIC.length;
     }
 
-    return pathInfo.getLength() > 0;
+    return length > 0;
   }
 
   public static String getLastPendingInstant(HoodieTableMetaClient metaClient) {
