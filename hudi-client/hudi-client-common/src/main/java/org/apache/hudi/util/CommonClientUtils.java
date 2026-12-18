@@ -101,10 +101,19 @@ public class CommonClientUtils {
    * Returns the base file format.
    */
   public static HoodieFileFormat getBaseFileFormat(HoodieWriteConfig writeConfig, HoodieTableConfig tableConfig) {
+    HoodieFileFormat format;
     if (tableConfig.isMultipleBaseFileFormatsEnabled() && writeConfig.contains(HoodieWriteConfig.BASE_FILE_FORMAT)) {
-      return writeConfig.getBaseFileFormat();
+      format = writeConfig.getBaseFileFormat();
+    } else {
+      format = tableConfig.getBaseFileFormat();
     }
-    return tableConfig.getBaseFileFormat();
+    if (tableConfig.isMultipleBaseFileFormatsEnabled() && format == HoodieFileFormat.HFILE) {
+      throw new HoodieNotSupportedException(
+          "HFILE base file format is not supported when "
+              + HoodieTableConfig.MULTIPLE_BASE_FILE_FORMATS_ENABLE.key()
+              + " is enabled. Use PARQUET, ORC, LANCE, or VORTEX for data tables.");
+    }
+    return format;
   }
 
   /**
@@ -116,8 +125,9 @@ public class CommonClientUtils {
       return logBlockTypeOpt.get();
     }
     HoodieFileFormat baseFileFormat = getBaseFileFormat(writeConfig, tableConfig);
-    switch (getBaseFileFormat(writeConfig, tableConfig)) {
+    switch (baseFileFormat) {
       case LANCE:
+      case VORTEX:
       case PARQUET:
       case ORC:
         return HoodieLogBlock.HoodieLogBlockType.AVRO_DATA_BLOCK;

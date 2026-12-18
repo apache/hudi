@@ -512,9 +512,7 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       } else if (FSUtils.isLogFile(pathInfo.getPath())) {
         return false;
       } else if (isMultipleBaseFileFormatsEnabled) {
-        return pathName.contains(HoodieFileFormat.PARQUET.getFileExtension())
-            || pathName.contains(HoodieFileFormat.ORC.getFileExtension())
-            || pathName.contains(HoodieFileFormat.HFILE.getFileExtension());
+        return HoodieFileFormat.BASE_FILE_EXTENSIONS.stream().anyMatch(pathName::endsWith);
       } else {
         return pathName.contains(baseFileExtension);
       }
