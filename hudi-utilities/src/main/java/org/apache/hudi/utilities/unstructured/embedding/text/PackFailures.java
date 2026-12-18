@@ -18,8 +18,11 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.text;
 
+import org.apache.hudi.exception.HoodieException;
+
 /**
- * Builds the failure a {@link TokenBudget} or a {@link ChunkPacker} throws, so each caller keeps its own failure type.
+ * Builds the failure a {@link TokenBudget} or a {@link ChunkPacker} throws, so each caller keeps its own type of
+ * {@link HoodieException}.
  */
 @FunctionalInterface
 public interface PackFailures {
@@ -37,5 +40,5 @@ public interface PackFailures {
    *
    * @param cause the tokenizer's exception, or null
    */
-  RuntimeException failure(Kind kind, String message, Throwable cause);
+  HoodieException failure(Kind kind, String message, Throwable cause);
 }
