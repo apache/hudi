@@ -32,6 +32,7 @@ import org.apache.hudi.keygen.ComplexAvroKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.source.ExpressionPredicates;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
+import org.apache.hudi.source.stats.PartitionStatsIndex;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
 import org.apache.hudi.util.SerializableSchema;
@@ -71,6 +72,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedConstruction;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -95,8 +97,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 /**
  * Test cases for HoodieTableSource.
@@ -248,15 +253,30 @@ public class TestHoodieTableSource {
 
   @ParameterizedTest
   @MethodSource("filtersAndResults")
-  void testDataSkippingWithPartitionStatsPruning(List<ResolvedExpression> filters, List<String> expectedPartitions) throws Exception {
+  void testDataSkippingWithPartitionStatsPruning(List<ResolvedExpression> filters, List<String> expectedPartitions,
+                                                List<List<String>> expectedReadScopes, int expectedStatsRows) throws Exception {
     final String path = tempFile.getAbsolutePath();
     conf = TestConfigurations.getDefaultConf(path);
     conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
     conf.set(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true);
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
-    HoodieTableSource hoodieTableSource = createHoodieTableSource(conf);
-    hoodieTableSource.applyFilters(filters);
-    assertEquals(expectedPartitions, hoodieTableSource.getReadPartitions());
+    List<List<String>> readScopes = new ArrayList<>();
+    List<RowData> statsRows = new ArrayList<>();
+    try (PartitionStatsIndex index = new PartitionStatsIndex(path, TestConfigurations.ROW_TYPE, conf, StreamerUtil.createMetaClient(conf)) {
+      @Override
+      public List<RowData> readColumnStatsIndexByColumns(String[] columns, List<String> partitions) {
+        readScopes.add(partitions.stream().sorted().collect(Collectors.toList()));
+        List<RowData> rows = super.readColumnStatsIndexByColumns(columns, partitions);
+        statsRows.addAll(rows);
+        return rows;
+      }
+    }; MockedConstruction<PartitionStatsIndex> ignored = mockConstruction(PartitionStatsIndex.class, withSettings().defaultAnswer(delegatesTo(index)))) {
+      HoodieTableSource hoodieTableSource = createHoodieTableSource(conf);
+      hoodieTableSource.applyFilters(filters);
+      assertEquals(expectedPartitions, hoodieTableSource.getReadPartitions());
+      assertEquals(expectedReadScopes, readScopes);
+      assertEquals(expectedStatsRows, statsRows.size());
+    }
   }
 
   @ParameterizedTest
@@ -626,13 +646,19 @@ public class TestHoodieTableSource {
                 new ValueLiteralExpression("par4", DataTypes.STRING().notNull())),
             DataTypes.BOOLEAN());
 
+    CallExpression ageFilter = CallExpression.permanent(BuiltInFunctionDefinitions.IS_NOT_NULL,
+        Collections.singletonList(new FieldReferenceExpression("age", DataTypes.INT(), 0, 2)), DataTypes.BOOLEAN());
+    CallExpression allPartitions = CallExpression.permanent(BuiltInFunctionDefinitions.IS_NOT_NULL,
+        Collections.singletonList(new FieldReferenceExpression("partition", DataTypes.STRING(), 0, 4)), DataTypes.BOOLEAN());
+    CallExpression noPartitions = createLitEquivalenceExpr("partition", 4, DataTypes.STRING().notNull(), "unknown");
+    List<String> firstThree = Arrays.asList("par1", "par2", "par3");
+    List<List<String>> allFour = Collections.singletonList(Arrays.asList("par1", "par2", "par3", "par4"));
     Object[][] data = new Object[][] {
-        // pruned by partition stats pruner only.
-        {Arrays.asList(filter1), Arrays.asList("par3", "par4")},
-        // pruned by dynamic partition pruner only.
-        {Arrays.asList(filter2), Arrays.asList("par1", "par2", "par3")},
-        // pruned by dynamic pruner and stats pruner.
-        {Arrays.asList(filter1, filter2), Arrays.asList("par3")},
+        {Arrays.asList(filter1, ageFilter), Arrays.asList("par3", "par4"), allFour, 8},
+        {Arrays.asList(filter1, ageFilter, allPartitions), Arrays.asList("par3", "par4"), allFour, 8},
+        {Collections.singletonList(filter2), firstThree, Collections.emptyList(), 0},
+        {Arrays.asList(filter1, ageFilter, filter2), Collections.singletonList("par3"), Collections.singletonList(firstThree), 6},
+        {Arrays.asList(filter1, ageFilter, noPartitions), Collections.emptyList(), Collections.emptyList(), 0},
     };
     return Stream.of(data).map(Arguments::of);
   }
@@ -699,7 +725,7 @@ public class TestHoodieTableSource {
         conf);
   }
 
-  private ResolvedExpression createLitEquivalenceExpr(String fieldName, int fieldIdx, DataType dataType, Object val) {
+  private static CallExpression createLitEquivalenceExpr(String fieldName, int fieldIdx, DataType dataType, Object val) {
     FieldReferenceExpression ref = new FieldReferenceExpression(fieldName, dataType, fieldIdx, fieldIdx);
     ValueLiteralExpression literal = new ValueLiteralExpression(val, dataType);
     return CallExpression.permanent(
