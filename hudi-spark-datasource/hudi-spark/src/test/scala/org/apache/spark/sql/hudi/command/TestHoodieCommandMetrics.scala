@@ -47,6 +47,52 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
   }
 
 
+  test("DataFrame writer reports commit metrics and source plan") {
+    withTempDir { tmp =>
+      val path = s"${tmp.getCanonicalPath}/df_write_metrics"
+      spark.range(0, 100).selectExpr("id % 10 as id", "id as v").createOrReplaceTempView("df_write_src")
+      val opts = Map("hoodie.table.name" -> "df_write_metrics",
+        "hoodie.datasource.write.recordkey.field" -> "id",
+        "hoodie.datasource.write.precombine.field" -> "v")
+      spark.sql("select id, max(v) as v from df_write_src group by id")
+        .write.format("hudi").options(opts).mode("overwrite").save(path)
+
+      val (plan, metrics) = lastExecutionMetrics()
+      assert(plan.contains("HoodieSaveIntoDataSourceCommand"))
+      assert(plan.contains("Exchange"))
+      assertResult("10")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+    }
+  }
+
+  test("MERGE INTO reports commit metrics") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      spark.sql(
+        s"""create table $tableName (id int, name string, ts long) using hudi
+           |tblproperties (primaryKey = 'id', preCombineField = 'ts')
+           |location '${tmp.getCanonicalPath}/$tableName'""".stripMargin)
+      spark.sql(s"insert into $tableName values (1, 'a1', 1000)")
+      spark.sql(
+        s"""merge into $tableName t
+           |using (select 1 as id, 'a2' as name, 2000L as ts union all select 2, 'b1', 2000L) s
+           |on t.id = s.id
+           |when matched then update set * when not matched then insert *""".stripMargin)
+
+      val (plan, metrics) = lastExecutionMetrics()
+      assert(plan.contains("MergeIntoHoodieTableCommand"))
+      assertResult("2")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+    }
+  }
+
+  private def lastExecutionMetrics(): (String, Map[String, String]) = {
+    spark.sparkContext.listenerBus.waitUntilEmpty()
+    val store = spark.sharedState.statusStore
+    val exec = store.executionsList().maxBy(_.executionId)
+    val values = store.executionMetrics(exec.executionId)
+    val named = exec.metrics.flatMap(m => values.get(m.accumulatorId).map(m.name -> _)).toMap
+    (exec.physicalPlanDescription, named)
+  }
+
   private def mockedCommitMetadata(): HoodieCommitMetadata = {
     val metadata: HoodieCommitMetadata = mock(classOf[HoodieCommitMetadata])
     when(metadata.fetchTotalPartitionsWritten()).thenReturn(1L)

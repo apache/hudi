@@ -171,6 +171,17 @@ class DefaultSource extends RelationProvider
                               mode: SaveMode,
                               optParams: Map[String, String],
                               df: DataFrame): BaseRelation = {
+    writeDataFrame(sqlContext, mode, optParams, df)
+    new HoodieEmptyRelation(sqlContext, df.schema)
+  }
+
+  /**
+   * Writes the DataFrame, returning the (base path, commit instant) of the commit if one was made.
+   */
+  def writeDataFrame(sqlContext: SQLContext,
+                     mode: SaveMode,
+                     optParams: Map[String, String],
+                     df: DataFrame): Option[(String, String)] = {
     // Pull `spark.hoodie.*` from SparkConf, normalize to canonical `hoodie.*`, and merge
     // with explicit options (explicit options win), so configs like
     // `--conf spark.hoodie.datasource.hive_sync.use_spark_catalog=true` are honored on
@@ -183,18 +194,22 @@ class DefaultSource extends RelationProvider
     try {
       if (effectiveOpts.get(OPERATION.key).contains(BOOTSTRAP_OPERATION_OPT_VAL)) {
         HoodieSparkSqlWriter.bootstrap(sqlContext, mode, effectiveOpts, df)
+        None
       } else {
-        val (success, _, _, _, _, _) = HoodieSparkSqlWriter.write(sqlContext, mode, effectiveOpts, df)
+        val (success, commitInstantTime, _, _, writeClient, _) = HoodieSparkSqlWriter.write(sqlContext, mode, effectiveOpts, df)
         if (!success) {
           throw new HoodieException("Failed to write to Hudi")
+        }
+        if (commitInstantTime.isPresent && writeClient != null) {
+          Some((writeClient.getConfig.getBasePath, commitInstantTime.get))
+        } else {
+          None
         }
       }
     }
     finally {
       HoodieSparkSqlWriter.cleanup()
     }
-
-    new HoodieEmptyRelation(sqlContext, df.schema)
   }
 
   override def createSink(sqlContext: SQLContext,
