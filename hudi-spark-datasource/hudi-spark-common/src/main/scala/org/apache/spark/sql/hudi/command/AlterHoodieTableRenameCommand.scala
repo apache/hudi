@@ -39,7 +39,7 @@ case class AlterHoodieTableRenameCommand(
 
       // Init table with new name.
       HoodieTableMetaClient.newTableBuilder()
-        .fromProperties(hoodieCatalogTable.tableConfig.getProps)
+        .fromTableConfig(hoodieCatalogTable.tableConfig)
         .setTableName(newName.table)
         .initTable(
           hoodieCatalogTable.storage.getConf,
