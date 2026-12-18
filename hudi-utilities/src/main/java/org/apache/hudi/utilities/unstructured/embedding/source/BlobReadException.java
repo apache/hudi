@@ -25,7 +25,7 @@ import java.io.IOException;
 /**
  * A failure of the storage under an image (a connection reset, a timeout), as opposed to a property of the image's bytes.
  * A file shorter than its recorded range is NOT one: that EOF repeats on every attempt and reads as the file's bad input, in data
- * prep and in compute's stored inputs alike (SeekableBlobImageInputStream.openStoredInput, forStoredInput).
+ * prep and in compute's stored inputs alike (SeekableBlobImageInputStream.openStoredInput).
  * ImageIO readers wrap stream failures in their own {@link javax.imageio.IIOException}; this type survives in the cause
  * chain so {@link #isStorageFailure} can tell a transient read failure from corrupt pixel data.
  */
