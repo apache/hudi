@@ -18,11 +18,16 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.source;
 
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+
 import java.io.Serializable;
 
 /**
  * The source-row columns of one file a {@link org.apache.hudi.utilities.unstructured.embedding.prep.FilePreprocessor} may look at (the row minus its bytes).
  */
+@Getter
+@AllArgsConstructor
 public class SourceFileMetadata implements Serializable {
 
   private static final long serialVersionUID = 1L;
@@ -33,32 +38,9 @@ public class SourceFileMetadata implements Serializable {
   private final String fileExtension;
   private final long fileSize;
 
-  public SourceFileMetadata(String sourcePathSha, long sourceModificationTime, String fileExtension, long fileSize) {
-    this.sourcePathSha = sourcePathSha;
-    this.sourceModificationTime = sourceModificationTime;
-    this.fileExtension = fileExtension;
-    this.fileSize = fileSize;
-  }
-
   /** A file whose version tag is not known (preprocessor tests): modification time 0. */
   public SourceFileMetadata(String sourcePathSha, String fileExtension, long fileSize) {
     this(sourcePathSha, 0L, fileExtension, fileSize);
-  }
-
-  public String getSourcePathSha() {
-    return sourcePathSha;
-  }
-
-  public long getSourceModificationTime() {
-    return sourceModificationTime;
-  }
-
-  public String getFileExtension() {
-    return fileExtension;
-  }
-
-  public long getFileSize() {
-    return fileSize;
   }
 
   /**
