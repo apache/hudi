@@ -56,7 +56,7 @@ public class BlobParquetConfigInjector implements HoodieParquetConfigInjector {
 
   /** As {@link #injectConfig(StoragePath, StorageConfiguration, HoodieConfig)}, for a Parquet with or without the switch. */
   Pair<StorageConfiguration, HoodieConfig> injectConfig(StoragePath path, StorageConfiguration storageConf, HoodieConfig hoodieConfig,
-                                                        boolean statisticsSwitch) {
+                                                        boolean supportsColumnStatisticsSwitch) {
     Pair<StorageConfiguration, HoodieConfig> copies =
         BlobColumnParquetSettings.runDelegate(BlobParquetConfigInjector.class, DELEGATE_CLASS, path, storageConf, hoodieConfig);
     StorageConfiguration storageCopy = copies.getLeft();
@@ -73,19 +73,19 @@ public class BlobParquetConfigInjector implements HoodieParquetConfigInjector {
     configCopy.setValue(HoodieStorageConfig.PARQUET_COMPRESSION_CODEC_NAME,
         codec == null || codec.trim().isEmpty() ? BlobTableStorageProperties.DEFAULT_CODEC : codec.trim());
     checkLegacyStatisticsBudget(TypedProperties.copy(hoodieConfig.getProps()),
-        configCopy.getIntOrDefault(HoodieStorageConfig.PARQUET_BLOCK_SIZE), statisticsSwitch);
+        configCopy.getIntOrDefault(HoodieStorageConfig.PARQUET_BLOCK_SIZE), supportsColumnStatisticsSwitch);
     storageCopy.set(HoodieBaseParquetWriter.INTERNAL_MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK, "1");
     storageCopy.set(HoodieBaseParquetWriter.INTERNAL_MAX_ROW_COUNT_FOR_PAGE_SIZE_CHECK, "1");
-    BlobColumnParquetSettings.applyColumnDefaults(storageCopy, Collections.singletonList(BlobTableSchema.BLOB), statisticsSwitch);
-    if (statisticsSwitch) {
+    BlobColumnParquetSettings.applyColumnDefaults(storageCopy, Collections.singletonList(BlobTableSchema.BLOB), supportsColumnStatisticsSwitch);
+    if (supportsColumnStatisticsSwitch) {
       storageCopy.set(HoodieBaseParquetWriter.INTERNAL_SIZE_CHECK_EVERY_RECORD, "true");
     }
     return Pair.of(storageCopy, configCopy);
   }
 
   /** Checks the job's prepared inline threshold against the final caller/delegate row-group target. */
-  static void checkLegacyStatisticsBudget(TypedProperties props, int rowGroupTarget, boolean statisticsSwitch) {
-    if (!statisticsSwitch) {
+  static void checkLegacyStatisticsBudget(TypedProperties props, int rowGroupTarget, boolean supportsColumnStatisticsSwitch) {
+    if (!supportsColumnStatisticsSwitch) {
       long inline = BlobTableConfig.inlineMaxBytes(props, false);
       long budget = rowGroupTarget / (long) LEGACY_STATISTICS_BUDGET_DIVISOR;
       if (rowGroupTarget <= 0 || 2L * inline > budget) {

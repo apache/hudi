@@ -89,7 +89,7 @@ public final class InlineMemoryLimit {
   }
 
   /** The inline threshold a task uses: {@code inlineMaxBytes}, sized down to {@link #ceilingBytes()} when it is above it. */
-  public long limit(long inlineMaxBytes) {
+  public long clampToCeiling(long inlineMaxBytes) {
     return Math.min(inlineMaxBytes, ceilingBytes());
   }
 
@@ -111,7 +111,7 @@ public final class InlineMemoryLimit {
   }
 
   /**
-   * {@link #limit}, logging once per JVM at WARN, naming the configured threshold and the ceiling, when it sizes the threshold
+   * {@link #clampToCeiling}, logging once per JVM at WARN, naming the configured threshold and the ceiling, when it sizes the threshold
    * down. A file above the returned limit is stored out of line.
    *
    * @param where       where the ceiling is computed, for the message
@@ -125,7 +125,7 @@ public final class InlineMemoryLimit {
           + "that is stored out of line. Lower " + maxBytesKey + " to the ceiling or give each task more heap (executor memory, "
           + "fewer cores per executor or more " + SPARK_TASK_CPUS + ") to keep this warning away.");
     }
-    return limit(inlineMaxBytes);
+    return clampToCeiling(inlineMaxBytes);
   }
 
   /** Forgets the warnings logged so far, so a test (or its rerun in the same JVM) sees its warning logged. */

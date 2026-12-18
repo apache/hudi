@@ -60,7 +60,7 @@ public class BlobRowBuilder implements Serializable {
 
   public BlobRowBuilder(TypedProperties props, StorageConfiguration<?> storageConf) {
     this.storageConf = storageConf;
-    this.inlineMaxBytes = BlobTableConfig.roundInlineMaxBytes(props);
+    this.inlineMaxBytes = BlobTableConfig.getEffectiveInlineMaxBytes(props);
     this.inlineMaxHeapFraction = BlobInlineMemoryLimit.fraction(props);
     this.inlineCeilingEnforced = ConfigUtils.getBooleanWithAltKeys(props, BlobTableConfig.INLINE_CEILING_ENFORCE);
   }
@@ -139,7 +139,7 @@ public class BlobRowBuilder implements Serializable {
     if (taskInlineLimit == null) {
       taskInlineLimit = TaskContext.get() == null ? inlineMaxBytes
           : BlobInlineMemoryLimit.inTask(SparkEnv.get().conf(), inlineMaxHeapFraction)
-              .limit(inlineMaxBytes, inlineCeilingEnforced, "in the task before its first inline read");
+              .clampToCeiling(inlineMaxBytes, inlineCeilingEnforced, "in the task before its first inline read");
     }
     return taskInlineLimit;
   }

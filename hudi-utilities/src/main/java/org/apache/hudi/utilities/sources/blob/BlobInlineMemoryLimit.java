@@ -110,7 +110,7 @@ public final class BlobInlineMemoryLimit {
   /**
    * Sizes the job's inline threshold to the ceiling of the job described by {@code conf} ({@link #onDriver}): for a threshold
    * above the ceiling, {@code props} gets the ceiling under {@link BlobTableConfig#SIZED_INLINE_MAX_BYTES}, so every round reader
-   * of the job's properties after this ({@link BlobTableConfig#roundInlineMaxBytes}), the round's tasks among them, uses the
+   * of the job's properties after this ({@link BlobTableConfig#getEffectiveInlineMaxBytes}), the round's tasks among them, uses the
    * sized value; the configured {@link BlobTableConfig#INLINE_MAX_BYTES}, which the table pins, is left as the job set it.
    *
    * @return the threshold the round uses
@@ -121,9 +121,9 @@ public final class BlobInlineMemoryLimit {
   }
 
   /** As {@link #applyDriverInlineLimit(TypedProperties, SparkConf)}, for a Parquet with or without the per-column statistics switch. */
-  static long applyDriverInlineLimit(TypedProperties props, SparkConf conf, boolean statisticsSwitch) {
-    long configured = inlineMaxBytes(props, statisticsSwitch);
-    long limit = onDriver(conf, fraction(props)).limit(configured,
+  static long applyDriverInlineLimit(TypedProperties props, SparkConf conf, boolean supportsColumnStatisticsSwitch) {
+    long configured = inlineMaxBytes(props, supportsColumnStatisticsSwitch);
+    long limit = onDriver(conf, fraction(props)).clampToCeiling(configured,
         ConfigUtils.getBooleanWithAltKeys(props, BlobTableConfig.INLINE_CEILING_ENFORCE), "on the driver at job start");
     if (limit < configured) {
       props.setProperty(BlobTableConfig.SIZED_INLINE_MAX_BYTES, String.valueOf(limit));
@@ -144,7 +144,7 @@ public final class BlobInlineMemoryLimit {
   }
 
   /** As {@link #inlineMaxBytes(TypedProperties)}, for a Parquet with or without the per-column statistics switch. */
-  static long inlineMaxBytes(TypedProperties props, boolean statisticsSwitch) {
+  static long inlineMaxBytes(TypedProperties props, boolean supportsColumnStatisticsSwitch) {
     String raw = ConfigUtils.getStringWithAltKeys(props, BlobTableConfig.INLINE_MAX_BYTES,
         String.valueOf(BlobTableConfig.INLINE_MAX_BYTES.defaultValue()));
     try {
@@ -153,7 +153,7 @@ public final class BlobInlineMemoryLimit {
       throw new IllegalArgumentException(BlobTableConfig.INLINE_MAX_BYTES.key()
           + " must be a number of bytes, got '" + raw + "'", e);
     }
-    return BlobTableConfig.inlineMaxBytes(props, statisticsSwitch);
+    return BlobTableConfig.inlineMaxBytes(props, supportsColumnStatisticsSwitch);
   }
 
   /** The configured fraction, validated to lie in (0, 1]. */
@@ -199,7 +199,7 @@ public final class BlobInlineMemoryLimit {
    *
    * @param where where the ceiling is computed, for the message
    */
-  public long limit(long inlineMaxBytes, boolean enforce, String where) {
+  public long clampToCeiling(long inlineMaxBytes, boolean enforce, String where) {
     InlineMemoryLimit ceiling = inlineMemoryLimit();
     if (enforce) {
       return ceiling.sizeDown(inlineMaxBytes, where, BlobTableConfig.INLINE_MAX_BYTES.key(),

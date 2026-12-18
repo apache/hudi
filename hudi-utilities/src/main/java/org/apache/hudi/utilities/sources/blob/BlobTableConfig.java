@@ -63,7 +63,7 @@ public class BlobTableConfig extends HoodieConfig {
    * ({@link BlobTableStorageProperties#INLINE_MAX_BYTES}): a job whose effective value differs (for example a Spark 3.5-created table,
    * 10 KiB, written by a Spark 4 job that leaves this key unset, 1 MiB) is refused before anything is written.
    * Sized down to {@link BlobInlineMemoryLimit} when above it, for a round only: a round's readers read
-   * {@link #roundInlineMaxBytes(TypedProperties)}, which carries that sizing; the table pins read
+   * {@link #getEffectiveInlineMaxBytes(TypedProperties)}, which carries that sizing; the table pins read
    * {@link #inlineMaxBytes(TypedProperties)}, the configured value. Whether a file is stored inline can therefore depend on the
    * executor heap of the round that stores it.
    */
@@ -109,13 +109,13 @@ public class BlobTableConfig extends HoodieConfig {
    *
    * @throws IllegalArgumentException naming the key when the configured value is not in [0, 2^31-9]
    */
-  public static long inlineMaxBytes(TypedProperties props, boolean statisticsSwitch) {
+  public static long inlineMaxBytes(TypedProperties props, boolean supportsColumnStatisticsSwitch) {
     Long configured = ConfigUtils.containsConfigProperty(props, INLINE_MAX_BYTES)
         ? ConfigUtils.getLongWithAltKeys(props, INLINE_MAX_BYTES) : null;
     if (configured != null && (configured < 0 || configured > Integer.MAX_VALUE - 8)) {
       throw new IllegalArgumentException(INLINE_MAX_BYTES.key() + " must be in [0, 2^31-9]: " + configured);
     }
-    return ParquetInlineCap.effective(INLINE_MAX_BYTES.key(), configured, INLINE_MAX_BYTES.defaultValue(), statisticsSwitch);
+    return ParquetInlineCap.effective(INLINE_MAX_BYTES.key(), configured, INLINE_MAX_BYTES.defaultValue(), supportsColumnStatisticsSwitch);
   }
 
   /**
@@ -129,7 +129,7 @@ public class BlobTableConfig extends HoodieConfig {
    * The threshold a round's readers use: {@link #SIZED_INLINE_MAX_BYTES} when the driver sized the threshold down, else
    * {@link #inlineMaxBytes(TypedProperties)}.
    */
-  public static long roundInlineMaxBytes(TypedProperties props) {
+  public static long getEffectiveInlineMaxBytes(TypedProperties props) {
     String sized = props.getString(SIZED_INLINE_MAX_BYTES, null);
     return sized == null ? inlineMaxBytes(props) : Long.parseLong(sized);
   }

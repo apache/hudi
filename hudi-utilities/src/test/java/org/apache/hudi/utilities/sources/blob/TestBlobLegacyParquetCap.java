@@ -40,11 +40,11 @@ class TestBlobLegacyParquetCap {
 
   @Test
   void legacyParquetCapsConfiguredHundredThousandBytesAtEightyKibibytes() {
-    boolean statisticsSwitch = hasColumnStatisticsSwitch();
-    System.out.println("PARQUET_COLUMN_STATISTICS_SWITCH=" + statisticsSwitch);
+    boolean supportsColumnStatisticsSwitch = hasColumnStatisticsSwitch();
+    System.out.println("PARQUET_COLUMN_STATISTICS_SWITCH=" + supportsColumnStatisticsSwitch);
     TypedProperties props = new TypedProperties();
     props.setProperty(BlobTableConfig.INLINE_MAX_BYTES.key(), "100000");
-    assertEquals(statisticsSwitch ? 100000L : 81920L, BlobTableConfig.inlineMaxBytes(props));
+    assertEquals(supportsColumnStatisticsSwitch ? 100000L : 81920L, BlobTableConfig.inlineMaxBytes(props));
   }
 
   /** Independent runtime probe: expected byte counts never come from a production helper. */

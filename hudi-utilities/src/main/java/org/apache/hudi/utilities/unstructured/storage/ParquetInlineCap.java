@@ -51,10 +51,10 @@ public final class ParquetInlineCap {
    * @param key              the threshold's key, for the warning
    * @param configured       the value the job set, or null when it set none
    * @param defaultBytes     the key's default with the switch
-   * @param statisticsSwitch whether this Parquet has the per-column statistics switch
+   * @param supportsColumnStatisticsSwitch whether this Parquet has the per-column statistics switch
    */
-  public static long effective(String key, Long configured, long defaultBytes, boolean statisticsSwitch) {
-    return effective(key, configured, defaultBytes, DEFAULT_BYTES, statisticsSwitch);
+  public static long effective(String key, Long configured, long defaultBytes, boolean supportsColumnStatisticsSwitch) {
+    return effective(key, configured, defaultBytes, DEFAULT_BYTES, supportsColumnStatisticsSwitch);
   }
 
   /**
@@ -64,11 +64,11 @@ public final class ParquetInlineCap {
    * @param configured          the value the job set, or null when it set none
    * @param defaultBytes        the key's default with the switch
    * @param defaultWithoutSwitch the key's default without the switch, at most {@link #MAX_BYTES}
-   * @param statisticsSwitch    whether this Parquet has the per-column statistics switch
+   * @param supportsColumnStatisticsSwitch    whether this Parquet has the per-column statistics switch
    */
   public static long effective(String key, Long configured, long defaultBytes, long defaultWithoutSwitch,
-                               boolean statisticsSwitch) {
-    if (statisticsSwitch) {
+                               boolean supportsColumnStatisticsSwitch) {
+    if (supportsColumnStatisticsSwitch) {
       return configured == null ? defaultBytes : configured;
     }
     if (configured == null) {

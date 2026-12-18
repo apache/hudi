@@ -25,7 +25,7 @@ import java.io.IOException;
  * (an image header, which a TIFF may keep at its END) uses {@link #openSeekable()} and reads only what it needs; one that
  * streams the file uses {@link #open()}.
  */
-public interface SeekableBlobBytesSupplier extends BlobInputStreamSupplier {
+public interface SeekableBlobSupplier extends BlobInputStreamSupplier {
 
   /** Opens a fresh random-access view of the file's bytes; the caller closes it. */
   SeekableBlob openSeekable() throws IOException;

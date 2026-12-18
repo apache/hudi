@@ -52,14 +52,14 @@ public final class BlobColumnParquetSettings {
   }
 
   /**
-   * The per-column defaults on {@code storage}: dictionary off and, when {@code statisticsSwitch}, statistics off for each
+   * The per-column defaults on {@code storage}: dictionary off and, when {@code supportsColumnStatisticsSwitch}, statistics off for each
    * blob column's inline bytes.
    */
-  public static void applyColumnDefaults(StorageConfiguration<?> storage, Iterable<String> blobColumns, boolean statisticsSwitch) {
+  public static void applyColumnDefaults(StorageConfiguration<?> storage, Iterable<String> blobColumns, boolean supportsColumnStatisticsSwitch) {
     for (String column : blobColumns) {
       String data = inlineDataPath(column);
       storage.set(HoodieBaseParquetWriter.COLUMN_DICTIONARY_ENABLED + "#" + data, "false");
-      if (statisticsSwitch) {
+      if (supportsColumnStatisticsSwitch) {
         storage.set(HoodieBaseParquetWriter.COLUMN_STATISTICS_ENABLED + "#" + data, "false");
       }
     }
