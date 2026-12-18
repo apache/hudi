@@ -59,6 +59,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -68,6 +69,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -76,6 +78,47 @@ import static org.mockito.Mockito.when;
 public class TestColumnStatsIndex {
   @TempDir
   File tempFile;
+
+  @Test
+  void testEmptyPartitionCandidatesSkipMetadata() {
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    try (PartitionStatsIndex index = new PartitionStatsIndex(tempFile.getAbsolutePath(), TestConfigurations.ROW_TYPE, new Configuration(), metaClient)) {
+      assertEquals(Collections.emptySet(), index.computeCandidatePartitions(mock(ColumnStatsProbe.class), Collections.emptyList()));
+      verifyNoInteractions(metaClient);
+    }
+  }
+
+  @Test
+  void testPartitionStatsPrefixLookupThreshold() throws Exception {
+    String path = tempFile.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    conf.set(FlinkOptions.METADATA_ENABLED, true);
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), "true");
+    List<RowData> rows = IntStream.rangeClosed(1, 12).mapToObj(i -> TestData.insertRow(
+        StringData.fromString("id" + i), StringData.fromString("name"), i,
+        TimestampData.fromEpochMillis(i), StringData.fromString("par" + i))).collect(Collectors.toList());
+    TestData.writeData(rows, conf);
+
+    ColumnStatsProbe probe = ColumnStatsProbe.newInstance(Collections.singletonList(CallExpression.permanent(
+        BuiltInFunctionDefinitions.EQUALS,
+        Arrays.asList(new FieldReferenceExpression("age", DataTypes.INT(), 0, 2), new ValueLiteralExpression(5)), DataTypes.BOOLEAN())));
+    List<String> partitions = rows.stream().map(row -> row.getString(4).toString()).collect(Collectors.toList());
+    List<Integer> statsRowCounts = new ArrayList<>();
+    try (PartitionStatsIndex index = new PartitionStatsIndex(path, TestConfigurations.ROW_TYPE, conf, StreamerUtil.createMetaClient(conf)) {
+      @Override
+      public List<RowData> readColumnStatsIndexByColumns(String[] columns, List<String> scope) {
+        List<RowData> stats = super.readColumnStatsIndexByColumns(columns, scope);
+        statsRowCounts.add(stats.size());
+        return stats;
+      }
+    }) {
+      assertEquals(Collections.singleton("par5"), index.computeCandidatePartitions(probe, new ArrayList<>(partitions.subList(0, 10))));
+      // Even though one partition was filtered out, eleven candidates use a column-only prefix.
+      assertEquals(Collections.singleton("par5"), index.computeCandidatePartitions(probe, new ArrayList<>(partitions.subList(0, 11))));
+      assertEquals(Arrays.asList(10, 12), statsRowCounts);
+    }
+  }
 
   @Test
   void testReadPartitionStatsIndex() throws Exception {
