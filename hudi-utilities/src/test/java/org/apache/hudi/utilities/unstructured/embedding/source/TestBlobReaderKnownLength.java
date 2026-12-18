@@ -295,6 +295,26 @@ class TestBlobReaderKnownLength {
     }
   }
 
+  /** Two checks of one object that changed in between: the first open still verifies the version its check saw. */
+  @Test
+  void checksOfTwoVersionsOfOneObjectAreConsumedInOrder() throws IOException {
+    Row blob = outOfLine(object("versions.bin", new byte[] {1, 2, 3}), null, null);
+    BlobReader reader = reader();
+    reader.checkVersion(blob, 0L, 3L);
+    long before = Files.getLastModifiedTime(local("versions.bin")).toMillis();
+    Files.write(local("versions.bin"), new byte[] {4, 5, 6});
+    Files.setLastModifiedTime(local("versions.bin"), java.nio.file.attribute.FileTime.fromMillis(before + 2000));
+    reader.checkVersion(blob, 0L, 3L);
+    assertThrows(BlobSourceChangedException.class, () -> {
+      try (InputStream in = reader.open(blob, 3L)) {
+        readAll(in);
+      }
+    }, "the open after the first check");
+    try (InputStream in = reader.open(blob, 3L)) {
+      assertArrayEquals(new byte[] {4, 5, 6}, readAll(in));
+    }
+  }
+
   @Test
   void unchangedObjectAfterCheckedStatusKeepsItsBytes() throws IOException {
     String path = object("unchanged.bin", new byte[] {1, 2, 3});
