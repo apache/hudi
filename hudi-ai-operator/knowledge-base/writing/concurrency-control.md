@@ -84,7 +84,7 @@ Class names are under `org.apache.hudi.client.transaction.lock` unless shown.
 | `org.apache.hudi.hive.transaction.lock.HiveMetastoreBasedLockProvider` | Hive metastore locks (which use ZooKeeper) | Known for stale locks and `ALREADY_ACQUIRED` errors. Not a first choice |
 | `StorageBasedLockProvider` | Conditional writes on a lock file under `.hoodie` | No extra service. S3, GCS and Azure, with the matching cloud bundle. Settings `hoodie.write.lock.storage.validity.timeout.secs` (`300`), `.renew.interval.secs` (`30`), marked since 1.0.2 in code; confirm the user's release has it before recommending |
 | `FileSystemBasedLockProvider` | A lock file created atomically | Only for storage with atomic create and delete. Lock file can need manual removal after a crash; `hoodie.write.lock.filesystem.expire` (`0`, never) |
-| `NoopLockProvider` | Nothing | Internal use. Never for a production table |
+| `NoopLockProvider` | Nothing | Takes no lock. Never for a production table |
 
 On master (1.3.0) `InProcessLockProvider` and `NoopLockProvider` moved to
 `org.apache.hudi.core.transaction.lock`; the old names still resolve.

@@ -51,8 +51,8 @@ limitations under the License.
 | `insert_overwrite` | Replaces the partitions present in the incoming data | No | Reprocessing a partition |
 | `insert_overwrite_table` | Replaces the whole table's contents | No | Full refresh |
 
-Variants ending in `_prepped` are internal: the caller has already located the
-records. SQL statements map onto these: `MERGE INTO` and `UPDATE` to upsert,
+Variants ending in `_prepped` are for callers that have already located the
+records, such as Spark SQL commands; users do not set them directly. SQL statements map onto these: `MERGE INTO` and `UPDATE` to upsert,
 `DELETE` to delete, `INSERT OVERWRITE` to the overwrite operations.
 
 ## Default per writer

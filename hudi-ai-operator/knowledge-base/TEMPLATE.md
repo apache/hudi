@@ -52,7 +52,7 @@ States that are healthy and often mistaken for a problem.
 Symptom | usual cause | topic or failure pattern to read next.
 
 ## Choosing
-A few rules. Name the strategies that exist with one line each; do not explain their internals.
+A few rules. Name the strategies that exist with one line each; do not explain how each one works.
 
 ## Related
 
