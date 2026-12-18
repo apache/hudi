@@ -139,9 +139,8 @@
       <artifactId>pdfbox</artifactId>
       <version>${pdfbox.version}</version>
     </dependency>
-    <!-- jtokkit: pure-Java port of OpenAI's tiktoken BPE tokenizers (MIT, no dependencies), used to size chunks and validate
-         inputs for OpenAI embedding models. The utilities bundles do not include it: a job that uses the OpenAI BPE tokenizer
-         adds the jtokkit jar to its classpath at launch. -->
+    <!-- jtokkit: pure-Java port of OpenAI's tiktoken BPE tokenizers (MIT, no dependencies, vocabularies in its jar), used to
+         size chunks and validate inputs for OpenAI embedding models. The utilities bundles shade it. -->
     <dependency>
       <groupId>com.knuddels</groupId>
       <artifactId>jtokkit</artifactId>
