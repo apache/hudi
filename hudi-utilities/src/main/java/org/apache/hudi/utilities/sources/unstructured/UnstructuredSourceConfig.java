@@ -56,4 +56,16 @@ public class UnstructuredSourceConfig extends HoodieConfig {
       .withDocumentation("Which cloud's events table the unstructured data source reads: s3 (the table the S3 events source "
           + "builds) or gcs (the table the GCS events source builds). Required, no default. A key that belongs only to the other "
           + "cloud is refused at start, such as hoodie.streamer.source.s3incr.fs.prefix under gcs.");
+
+  /** Whether the files the embedding job writes under {@code .hoodie/.blob/} are marked, so a rollback of the write deletes them. */
+  public static final ConfigProperty<Boolean> BLOB_MARKERS_ENABLE = ConfigProperty
+      .key("hoodie.unstructured.blob.markers.enable")
+      .defaultValue(true)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Whether a rollback of a failed write deletes the prepared files the embedding job stored under "
+          + ".hoodie/.blob/. When true, each file gets a marker before it is created, which requires "
+          + "hoodie.write.markers.type=TIMELINE_SERVER_BASED, a timeline server, a base path that is not on HDFS, and "
+          + "hoodie.rollback.using.markers=true. When false, none of these is required, and the files of a failed write stay "
+          + "in the table, referenced by no row.");
 }
