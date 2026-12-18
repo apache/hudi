@@ -19,8 +19,6 @@
 package org.apache.hudi.table.format.mor;
 
 import org.apache.hudi.common.table.log.InstantRange;
-import org.apache.hudi.common.table.read.TableState;
-import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 
 import lombok.Getter;
@@ -55,16 +53,6 @@ public class MergeOnReadInputSplit implements InputSplit {
   // for streaming reader to record the consumed offset,
   // which is the start of next round reading.
   private long consumed = NUM_NO_CONSUMPTION;
-
-  // Decoded once when the first split of a batch is opened.
-  @Setter
-  @Nullable
-  private transient Lazy<TableState> tableState;
-
-  @Nullable
-  public TableState getTableState() {
-    return tableState == null ? null : tableState.get();
-  }
 
   public MergeOnReadInputSplit(
       int splitNum,

@@ -25,12 +25,11 @@ import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
-import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
 import org.apache.hudi.source.prune.PartitionPruners;
 import org.apache.hudi.source.split.assign.HoodieSplitAssigner;
 import org.apache.hudi.source.split.assign.HoodieSplitAssigners;
-import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
+import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 import org.apache.hudi.util.StreamerUtil;
 
@@ -59,7 +58,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -114,7 +112,6 @@ public class StreamReadMonitoringFunction
   private final int splitsLimit;
 
   private transient HoodieSplitAssigner splitAssigner;
-  private transient boolean batchByKeyGroup;
 
   private transient Object checkpointLock;
 
@@ -132,7 +129,7 @@ public class StreamReadMonitoringFunction
 
   private transient List<MergeOnReadInputSplit> remainingSplits = new ArrayList<>();
   // Shared across emissions of a throttled discovery and refreshed on restore.
-  private transient CompressedSerializedValue<TableState> pendingTableState;
+  private transient CompressedSerializedValue<TableState> discoveryTableState;
 
   private transient ListState<String> instantState;
 
@@ -145,17 +142,6 @@ public class StreamReadMonitoringFunction
   private final IncrementalInputSplits incrementalInputSplits;
 
   private transient FlinkStreamReadMetrics readMetrics;
-
-  public StreamReadMonitoringFunction(
-      String tableName,
-      Configuration conf,
-      Path path,
-      RowType rowType,
-      long maxCompactionMemoryInBytes,
-      @Nullable PartitionPruners.PartitionPruner partitionPruner) {
-    this(tableName, conf, path, rowType, maxCompactionMemoryInBytes, partitionPruner,
-        !conf.get(FlinkOptions.CDC_ENABLED) && OptionsResolver.isSchemaEvolutionEnabled(conf));
-  }
 
   public StreamReadMonitoringFunction(
       String tableName,
@@ -184,9 +170,8 @@ public class StreamReadMonitoringFunction
         .build();
   }
 
-  public void initializeSplitAssigner(int readerParallelism, int maxParallelism, boolean unalignedCheckpoints) {
+  public void initializeSplitAssigner(int readerParallelism, int maxParallelism) {
     this.splitAssigner = HoodieSplitAssigners.createHoodieSplitAssigner(conf, readerParallelism, maxParallelism);
-    this.batchByKeyGroup = unalignedCheckpoints && HoodieSplitAssigners.isFileIdRouting(conf);
   }
 
   @Override
@@ -264,29 +249,21 @@ public class StreamReadMonitoringFunction
     }
   }
 
-  @Nullable
-  private HoodieTableMetaClient getOrCreateMetaClient() {
-    if (metaClient == null) {
-      org.apache.hadoop.conf.Configuration hadoopConf = HadoopConfigurations.getHadoopConf(conf);
-      if (StreamerUtil.tableExists(path.toString(), hadoopConf)) {
-        metaClient = StreamerUtil.createMetaClient(path.toString(), hadoopConf);
-      }
-    } else if (remainingSplits.isEmpty()) {
-      // Reload before each new discovery because a table upgrade can change the timeline layout.
-      metaClient.reloadTableConfig();
-    }
-    return metaClient;
-  }
-
   @VisibleForTesting
   public void monitorDirAndForwardSplits(SourceContext<SplitBatch> context) throws IOException {
-    HoodieTableMetaClient metaClient = getOrCreateMetaClient();
+    boolean newDiscovery = remainingSplits.isEmpty();
     if (metaClient == null) {
-      // table does not exist
-      return;
+      org.apache.hadoop.conf.Configuration hadoopConf = HadoopConfigurations.getHadoopConf(conf);
+      if (!StreamerUtil.tableExists(path.toString(), hadoopConf)) {
+        return;
+      }
+      metaClient = StreamerUtil.createMetaClient(path.toString(), hadoopConf);
+    } else if (newDiscovery) {
+      // A table upgrade can change the timeline layout used by inputSplits.
+      metaClient.reloadTableConfig();
     }
 
-    IncrementalInputSplits.Result result = remainingSplits.isEmpty()
+    IncrementalInputSplits.Result result = newDiscovery
         ? incrementalInputSplits.inputSplits(metaClient, this.issuedOffset, this.cdcEnabled)
         : IncrementalInputSplits.Result.instance(remainingSplits, issuedInstant, issuedOffset);
 
@@ -301,7 +278,7 @@ public class StreamReadMonitoringFunction
     forwardSplits(context, metaClient, inputSplits.subList(0, endIndex));
     remainingSplits = inputSplits.stream().skip(endIndex).collect(Collectors.toList());
     if (remainingSplits.isEmpty()) {
-      pendingTableState = null;
+      discoveryTableState = null;
     }
     if (totalSplits < 0 || !result.getEndInstant().equals(issuedInstant)) {
       totalSplits = inputSplits.size();
@@ -329,42 +306,26 @@ public class StreamReadMonitoringFunction
     if (splits.isEmpty()) {
       return;
     }
-    CompressedSerializedValue<TableState> state = MergeOnReadInputFormat.canShareStreamingTableState(metaClient)
-        ? getOrCreateTableState(metaClient) : null;
-    boolean keyed = HoodieSplitAssigners.isFileIdRouting(conf);
+    CompressedSerializedValue<TableState> state = getOrCreateTableState(metaClient);
     Map<Integer, SplitBatch> batches = new LinkedHashMap<>();
-    String keyedCommit = null;
     for (MergeOnReadInputSplit split : splits) {
-      // Only unaligned checkpoints can replay in-flight batches after rescaling. Keep those
-      // batches within one key group and flush across groups in commit order for each reader.
-      if (batchByKeyGroup && !Objects.equals(keyedCommit, split.getLatestCommit())) {
-        flushBatches(context, batches);
-        keyedCommit = split.getLatestCommit();
-      }
-
-      int batchKey = splitAssigner.batchKey(split, batchByKeyGroup);
-      SplitBatch batch = batches.computeIfAbsent(batchKey,
-          key -> new SplitBatch(keyed ? null : key, new ArrayList<>(), state));
+      int readerId = splitAssigner.assign(split.getSplitNumber(), split.getPartitionPath(), split.getFileId());
+      SplitBatch batch = batches.computeIfAbsent(readerId, id -> new SplitBatch(id, new ArrayList<>(), state));
       batch.getSplits().add(split);
       if (batch.getSplits().size() == MAX_SPLITS_PER_BATCH) {
-        batches.remove(batchKey);
+        batches.remove(readerId);
         context.collect(batch);
       }
     }
-    flushBatches(context, batches);
+    batches.values().forEach(context::collect);
   }
 
   private CompressedSerializedValue<TableState> getOrCreateTableState(HoodieTableMetaClient metaClient) throws IOException {
-    if (pendingTableState == null) {
-      pendingTableState = CompressedSerializedValue.fromObject(
-          HoodieScanContext.captureReaderTableState(metaClient, cdcEnabled, resolvesSchemaVersions));
+    if (discoveryTableState == null) {
+      discoveryTableState = CompressedSerializedValue.fromObject(
+          FormatUtils.captureTableState(metaClient, cdcEnabled, resolvesSchemaVersions));
     }
-    return pendingTableState;
-  }
-
-  private static void flushBatches(SourceContext<SplitBatch> context, Map<Integer, SplitBatch> batches) {
-    batches.values().forEach(context::collect);
-    batches.clear();
+    return discoveryTableState;
   }
 
   @Override

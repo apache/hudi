@@ -27,22 +27,18 @@ import org.apache.flink.configuration.Configuration;
  */
 public class HoodieSplitAssigners {
 
-  public static boolean isFileIdRouting(Configuration config) {
-    return !OptionsResolver.isMorWithBucketIndexUpsert(config) && !OptionsResolver.isAppendMode(config);
-  }
-
   public static HoodieSplitAssigner createHoodieSplitAssigner(Configuration config, int parallelism) {
     return createHoodieSplitAssigner(config, parallelism, -1);
   }
 
   /** Legacy file-ID routing uses the reader's runtime key-group count. */
   public static HoodieSplitAssigner createHoodieSplitAssigner(Configuration config, int parallelism, int maxParallelism) {
-    if (isFileIdRouting(config)) {
-      return new DefaultHoodieSplitAssigner(parallelism, maxParallelism);
-    }
     if (OptionsResolver.isMorWithBucketIndexUpsert(config)) {
       return new HoodieSplitBucketAssigner(parallelism, config);
     }
-    return new HoodieSplitNumberAssigner(parallelism);
+    if (OptionsResolver.isAppendMode(config)) {
+      return new HoodieSplitNumberAssigner(parallelism);
+    }
+    return new DefaultHoodieSplitAssigner(parallelism, maxParallelism);
   }
 }

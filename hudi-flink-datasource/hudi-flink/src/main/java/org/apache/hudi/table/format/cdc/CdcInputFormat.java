@@ -39,7 +39,6 @@ import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 import org.apache.hudi.table.format.mor.MergeOnReadTableState;
-import org.apache.hudi.util.FlinkWriteClients;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.RowData;
@@ -73,10 +72,7 @@ public class CdcInputFormat extends MergeOnReadInputFormat {
   protected ClosableIterator<RowData> initIterator(MergeOnReadInputSplit split) throws IOException {
     if (split instanceof CdcInputSplit) {
       HoodieCDCSupplementalLoggingMode mode = OptionsResolver.getCDCSupplementalLoggingMode(conf);
-      CdcImageManager manager = new CdcImageManager(
-          tableState.getRowType(),
-          FlinkWriteClients.getHoodieClientConfig(conf),
-          this::getFileSliceIterator);
+      CdcImageManager manager = new CdcImageManager(tableState.getRowType(), writeConfig, this::getFileSliceIterator);
       Function<HoodieCDCFileSplit, ClosableIterator<RowData>> recordIteratorFunc =
           cdcFileSplit -> getRecordIteratorSafe(split.getTablePath(), split.getMaxCompactionMemoryInBytes(), cdcFileSplit, mode, manager);
       return new CdcIterators.CdcFileSplitsIterator(((CdcInputSplit) split).getChanges(), manager, recordIteratorFunc);

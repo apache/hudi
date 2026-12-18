@@ -46,10 +46,11 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.checkpoint.OperatorSubtaskState;
 import org.apache.flink.runtime.io.network.api.writer.ResultPartitionWriter;
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
-import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.util.AbstractStreamOperatorTestHarness;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.TimestampData;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -65,6 +66,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -73,7 +75,6 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -491,12 +492,16 @@ public class TestStreamReadMonitoringFunction {
     reader.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.FILE_IMPL_KEY, RecordingLocalFileSystem.class.getName());
     reader.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.DISABLE_CACHE_KEY, "true");
     StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(reader);
+    Predicate<Call> openTableConfig = Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"));
     try {
       assertTrue(pollBatches(monitor).isEmpty());
       TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+      RecordingLocalFileSystem.reset();
       List<SplitBatch> first = pollBatches(monitor);
       assertEquals(1, first.size());
-      assertNull(first.get(0).getSerializedTableState());
+      assertEquals(HoodieTableVersion.SIX, first.get(0).getSerializedTableState().deserializeValue(getClass().getClassLoader())
+          .getTableConfig().getTableVersion());
+      assertEquals(1, RecordingLocalFileSystem.count(openTableConfig));
 
       // The same monitor must switch to the new timeline layout before discovering the next commit.
       conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.EIGHT.versionCode());
@@ -508,9 +513,9 @@ public class TestStreamReadMonitoringFunction {
           .getTableConfig().getTableVersion());
       // Draining the second split uses the same discovery. The following idle poll starts a new one.
       assertEquals(1, pollBatches(monitor).size());
-      assertEquals(1, RecordingLocalFileSystem.count(Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"))));
+      assertEquals(1, RecordingLocalFileSystem.count(openTableConfig));
       assertTrue(pollBatches(monitor).isEmpty());
-      assertEquals(2, RecordingLocalFileSystem.count(Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"))));
+      assertEquals(2, RecordingLocalFileSystem.count(openTableConfig));
     } finally {
       RecordingLocalFileSystem.reset();
     }
@@ -543,7 +548,7 @@ public class TestStreamReadMonitoringFunction {
     assertNotNull(context.batches.get(0).getSerializedTableState());
     for (int reader : List.of(0, 1)) {
       List<SplitBatch> batches = context.batches.stream()
-          .filter(batch -> Objects.equals(batch.getReaderId(), reader)).collect(Collectors.toList());
+          .filter(batch -> batch.getReaderId() == reader).collect(Collectors.toList());
       assertEquals(List.of(limit, 1), batches.stream().map(batch -> batch.getSplits().size()).collect(Collectors.toList()));
       assertEquals(splits.stream().filter(split -> split.getSplitNumber() % 2 == reader).collect(Collectors.toList()),
           batches.stream().flatMap(batch -> batch.getSplits().stream()).collect(Collectors.toList()));
@@ -553,7 +558,7 @@ public class TestStreamReadMonitoringFunction {
 
   @ParameterizedTest
   @ValueSource(ints = {128, 256})
-  void testAlignedFileIdBatchesFillAcrossCommitsPerReader(int maxParallelism) throws Exception {
+  void testFileIdBatchesFillAcrossCommitsPerReader(int maxParallelism) throws Exception {
     int readers = 4;
     conf.set(FlinkOptions.READ_TASKS, 2);
     // A backlog of small commits used to send nearly one copy of the snapshot per split.
@@ -573,75 +578,41 @@ public class TestStreamReadMonitoringFunction {
           .filter(split -> KeyGroupRangeAssignment.assignKeyToParallelOperator(split.getFileId(), maxParallelism, readers) == reader)
           .collect(Collectors.toList());
       List<SplitBatch> batches = context.batches.stream()
-          .filter(batch -> KeyGroupRangeAssignment.assignKeyToParallelOperator(batch.getRoutingFileId(), maxParallelism, readers) == reader)
+          .filter(batch -> batch.getReaderId() == reader)
           .collect(Collectors.toList());
       assertEquals((expected.size() + limit - 1) / limit, batches.size());
       for (int i = 0; i < batches.size(); i++) {
         SplitBatch batch = batches.get(i);
-        assertNull(batch.getReaderId());
+        assertSame(context.batches.get(0).getSerializedTableState(), batch.getSerializedTableState());
         assertEquals(expected.subList(i * limit, Math.min((i + 1) * limit, expected.size())), batch.getSplits());
       }
     });
   }
 
-  @ParameterizedTest
-  @ValueSource(ints = {128, 256})
-  void testUnalignedFileIdBatchesUseRuntimeKeyGroups(int maxParallelism) throws Exception {
-    conf.set(FlinkOptions.READ_TASKS, 4);
-    List<MergeOnReadInputSplit> splits = IntStream.range(0, 512)
-        .mapToObj(i -> newSplit(i, Option.empty())).collect(Collectors.toList());
-    CollectingSourceContext context = new CollectingSourceContext();
-    StreamReadMonitoringFunction function = TestUtils.getMonitorFunc(conf);
-    // Two readers default to 128 key groups, but a restored checkpoint can retain 256.
-    try (AbstractStreamOperatorTestHarness<SplitBatch> harness = createHarness(function, 2, maxParallelism)) {
-      CheckpointConfig checkpoints = new CheckpointConfig();
-      checkpoints.setCheckpointInterval(1000);
-      checkpoints.enableUnalignedCheckpoints();
-      // Flink 2.2 moved this setting from the stream configuration to the job configuration.
-      harness.getStreamConfig().getConfiguration().addAll(checkpoints.toConfiguration());
-      harness.getEnvironment().getJobConfiguration().addAll(checkpoints.toConfiguration());
-      harness.open();
-      function.forwardSplits(context, StreamerUtil.createMetaClient(conf), splits);
-    }
-
-    assertEquals(splits.size(), context.splits.size());
-    assertTrue(context.batches.stream().anyMatch(batch -> batch.getSplits().size() > 1));
-    for (SplitBatch batch : context.batches) {
-      String key = batch.getRoutingFileId();
-      int group = KeyGroupRangeAssignment.assignToKeyGroup(key, maxParallelism);
-      assertNull(batch.getReaderId());
-      for (MergeOnReadInputSplit split : batch.getSplits()) {
-        assertEquals(group, KeyGroupRangeAssignment.assignToKeyGroup(split.getFileId(), maxParallelism));
-        for (int parallelism : new int[] {2, 8}) {
-          assertEquals(KeyGroupRangeAssignment.assignKeyToParallelOperator(split.getFileId(), maxParallelism, parallelism),
-              KeyGroupRangeAssignment.assignKeyToParallelOperator(key, maxParallelism, parallelism));
-        }
-      }
-    }
-  }
-
   @Test
-  void testUnalignedFileIdBatchesPreserveCommitOrderAcrossKeyGroups() throws IOException {
-    conf.set(FlinkOptions.READ_TASKS, 4);
-    // At max parallelism 128, file2 and file7 share group 112. Group 119 also belongs to reader 3.
-    List<MergeOnReadInputSplit> splits = List.of(
-        newSplit(2, Option.empty(), "001"),
-        newSplit(5, Option.empty(), "002"),
-        newSplit(7, Option.empty(), "003"));
-    CollectingSourceContext context = new CollectingSourceContext();
-    StreamReadMonitoringFunction function = TestUtils.getMonitorFunc(conf);
-    function.initializeSplitAssigner(4, 128, true);
-    function.forwardSplits(context, StreamerUtil.createMetaClient(conf), splits);
+  void testPollLimitIsIndependentOfBatchSize() throws Exception {
+    conf.set(FlinkOptions.READ_SPLITS_LIMIT, 100);
+    conf.set(FlinkOptions.READ_TASKS, 1);
+    // One split per partition. The first poll fills one batch and part of another.
+    List<RowData> rows = IntStream.range(0, 101)
+        .mapToObj(i -> (RowData) TestData.insertRow(StringData.fromString("id" + i), StringData.fromString("Danny"),
+            23, TimestampData.fromEpochMillis(i), StringData.fromString("par" + i)))
+        .collect(Collectors.toList());
+    TestData.writeData(rows, conf);
+    StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(conf);
 
-    assertEquals(splits, context.splits);
-    assertEquals(3, context.batches.size());
-    assertNotNull(context.batches.get(0).getSerializedTableState());
-    assertSame(context.batches.get(0).getSerializedTableState(), context.batches.get(2).getSerializedTableState());
+    List<SplitBatch> first = pollBatches(monitor);
+    assertEquals(List.of(64, 36), first.stream().map(batch -> batch.getSplits().size()).collect(Collectors.toList()));
+    List<SplitBatch> second = pollBatches(monitor);
+    assertEquals(1, second.size());
+    assertEquals(1, second.get(0).getSplits().size());
+    assertSame(first.get(0).getSerializedTableState(), second.get(0).getSerializedTableState());
+    assertTrue(pollBatches(monitor).isEmpty());
   }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void testPreV8BatchesWithoutTableState(boolean append) throws IOException {
+  void testPreV8BatchesShareDiscoveryTableState(boolean append) throws IOException {
     conf.set(FlinkOptions.PATH, new File(tempFile, "v6").getAbsolutePath());
     conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode());
     conf.set(FlinkOptions.OPERATION, append ? "insert" : "upsert");
@@ -652,13 +623,14 @@ public class TestStreamReadMonitoringFunction {
         .mapToObj(i -> newSplit(i, i % 2 == 0 ? Option.empty() : Option.of(List.of("log" + i))))
         .collect(Collectors.toList());
     CollectingSourceContext context = new CollectingSourceContext();
-    TestUtils.getMonitorFunc(conf, 1).forwardSplits(context, metaClient, splits);
+    TestUtils.getMonitorFunc(conf).forwardSplits(context, metaClient, splits);
 
     assertEquals(splits, context.splits);
     assertEquals(List.of(limit, 1), context.batches.stream().map(batch -> batch.getSplits().size()).collect(Collectors.toList()));
+    assertNotNull(context.batches.get(0).getSerializedTableState());
     context.batches.forEach(batch -> {
-      assertEquals(append ? 0 : null, batch.getReaderId());
-      assertNull(batch.getSerializedTableState());
+      assertEquals(0, batch.getReaderId());
+      assertSame(context.batches.get(0).getSerializedTableState(), batch.getSerializedTableState());
     });
   }
 
@@ -677,7 +649,7 @@ public class TestStreamReadMonitoringFunction {
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
     HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
     HoodieInstant firstCommit = metaClient.getCommitsTimeline().filterCompletedInstants().lastInstant().get();
-    // Use one key group so only read.splits.limit determines the batch boundaries.
+    // A single reader receives the two splits emitted by each poll.
     StreamReadMonitoringFunction function = TestUtils.getMonitorFunc(conf);
     List<SplitBatch> first;
     OperatorSubtaskState state;

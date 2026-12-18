@@ -31,6 +31,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.sink.utils.MockStreamingRuntimeContext;
 import org.apache.hudi.source.StreamReadMonitoringFunction;
@@ -145,14 +146,11 @@ public class TestUtils {
   }
 
   public static StreamReadMonitoringFunction getMonitorFunc(Configuration conf) {
-    return getMonitorFunc(conf, -1);
-  }
-
-  public static StreamReadMonitoringFunction getMonitorFunc(Configuration conf, int maxParallelism) {
     final String basePath = conf.get(FlinkOptions.PATH);
     StreamReadMonitoringFunction function = new StreamReadMonitoringFunction(
-        conf.get(FlinkOptions.TABLE_NAME), conf, new Path(basePath), TestConfigurations.ROW_TYPE, 1024 * 1024L, null);
-    function.initializeSplitAssigner(conf.getOptional(FlinkOptions.READ_TASKS).orElse(1), maxParallelism, false);
+        conf.get(FlinkOptions.TABLE_NAME), conf, new Path(basePath), TestConfigurations.ROW_TYPE, 1024 * 1024L, null,
+        !conf.get(FlinkOptions.CDC_ENABLED) && OptionsResolver.isSchemaEvolutionEnabled(conf));
+    function.initializeSplitAssigner(conf.getOptional(FlinkOptions.READ_TASKS).orElse(1), -1);
     return function;
   }
 

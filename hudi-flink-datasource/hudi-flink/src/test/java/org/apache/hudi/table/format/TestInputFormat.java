@@ -1002,9 +1002,15 @@ public class TestInputFormat {
     TestData.writeData(updates, conf);
 
     HoodieTableSource source = getTableSourceWithRecordingFileSystem();
-    InputFormat<RowData, ?> bounded = source.getInputFormat();
-    InputSplit[] splits = bounded.createInputSplits(1);
+    MergeOnReadInputFormat bounded = (MergeOnReadInputFormat) source.getInputFormat();
+    MergeOnReadInputSplit[] splits = bounded.createInputSplits(1);
     assertTrue(splits.length > 1);
+    assertTrue(bounded.isClosed());
+    bounded.open(splits[0]);
+    assertFalse(bounded.isClosed());
+    bounded.close();
+    assertTrue(bounded.isClosed());
+
     InputFormat<RowData, ?> streaming = tableSource.getInputFormat(true);
     TestData.assertRowDataEquals(readData(streaming, splits), updates);
 

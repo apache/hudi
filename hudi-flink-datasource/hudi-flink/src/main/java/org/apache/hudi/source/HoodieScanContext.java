@@ -18,19 +18,15 @@
 
 package org.apache.hudi.source;
 
-import org.apache.hudi.common.model.HoodieTableType;
-import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.HoodieTableVersion;
-import org.apache.hudi.common.table.read.CommittedInstants;
 import org.apache.hudi.common.table.read.TableState;
-import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionPruners;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.util.StreamerUtil;
 
 import lombok.AllArgsConstructor;
@@ -91,20 +87,6 @@ public class HoodieScanContext implements Serializable {
   }
 
   public TableState captureReaderTableState(HoodieTableMetaClient metaClient) {
-    return captureReaderTableState(metaClient, cdcEnabled, resolvesSchemaVersions && OptionsResolver.isSchemaEvolutionEnabled(conf));
+    return FormatUtils.captureTableState(metaClient, cdcEnabled, resolvesSchemaVersions && OptionsResolver.isSchemaEvolutionEnabled(conf));
   }
-
-  /** Captures the table metadata needed by the readers of a single planning round. */
-  public static TableState captureReaderTableState(HoodieTableMetaClient metaClient, boolean cdcEnabled, boolean captureSchemaHistory) {
-    // A refresh can serve earlier pending or restored log splits as well as the batch just discovered.
-    boolean needsCommittedInstants = metaClient.getTableConfig().getTableVersion().lesserThan(HoodieTableVersion.EIGHT)
-        && (metaClient.getTableType() == HoodieTableType.MERGE_ON_READ || cdcEnabled);
-    // Commit visibility is independent of the incremental range and skip filters on the splits.
-    Option<CommittedInstants> committed = needsCommittedInstants
-        ? Option.of(CommittedInstants.fromCommitsTimeline(metaClient.getCommitsTimeline())) : Option.empty();
-    Option<String> schemaHistory = captureSchemaHistory
-        ? Option.of(new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr()) : Option.empty();
-    return TableState.of(metaClient.getBasePath(), metaClient.getTableConfig(), committed, schemaHistory);
-  }
-
 }

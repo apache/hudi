@@ -18,8 +18,6 @@
 
 package org.apache.hudi.source.split.assign;
 
-import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
-
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 
 /**
@@ -51,11 +49,5 @@ public class DefaultHoodieSplitAssigner implements HoodieSplitAssigner {
   @Override
   public int assign(int splitNumber, String partitionPath, String fileId) {
     return KeyGroupRangeAssignment.assignKeyToParallelOperator(fileId, maxParallelism, parallelism);
-  }
-
-  @Override
-  public int batchKey(MergeOnReadInputSplit split, boolean byKeyGroup) {
-    return byKeyGroup ? KeyGroupRangeAssignment.assignToKeyGroup(split.getFileId(), maxParallelism)
-        : HoodieSplitAssigner.super.batchKey(split, false);
   }
 }

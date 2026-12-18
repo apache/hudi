@@ -21,6 +21,7 @@ package org.apache.hudi.source;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.TableState;
@@ -55,12 +56,12 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.CompressedSerializedValue;
-import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -79,12 +80,15 @@ import static org.apache.hudi.configuration.FlinkOptions.TABLE_TYPE_MERGE_ON_REA
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -94,8 +98,6 @@ public class TestStreamReadOperator {
   private static final Map<String, String> EXPECTED = new HashMap<>();
   private static final String TIME_CHARACTERISTIC = "timechar";
   private static final int MINI_BATCH_SIZE = 2048;
-  // Keep random file IDs in the same batch for tests that exercise multiple splits per batch.
-  private static final int SINGLE_KEY_GROUP = 1;
 
   static {
     EXPECTED.put("par1", "+I[id1, Danny, 23, 1970-01-01T00:00:00.001, par1], +I[id2, Stephen, 33, 1970-01-01T00:00:00.002, par1]");
@@ -126,7 +128,7 @@ public class TestStreamReadOperator {
       harness.open();
 
       SteppingMailboxProcessor processor = createLocalMailbox(harness);
-      StreamReadMonitoringFunction func = TestUtils.getMonitorFunc(conf, SINGLE_KEY_GROUP);
+      StreamReadMonitoringFunction func = TestUtils.getMonitorFunc(conf);
 
       SplitBatch batch = generateBatch(func);
       assertEquals(4, batch.getSplits().size());
@@ -159,7 +161,7 @@ public class TestStreamReadOperator {
       harness.open();
 
       SteppingMailboxProcessor processor = createLocalMailbox(harness);
-      StreamReadMonitoringFunction func = TestUtils.getMonitorFunc(conf, SINGLE_KEY_GROUP);
+      StreamReadMonitoringFunction func = TestUtils.getMonitorFunc(conf);
 
       SplitBatch batch = generateBatch(func);
       List<MergeOnReadInputSplit> splits = batch.getSplits();
@@ -200,13 +202,14 @@ public class TestStreamReadOperator {
       harness.setup();
       harness.open();
 
-      StreamReadMonitoringFunction func = TestUtils.getMonitorFunc(conf, SINGLE_KEY_GROUP);
+      StreamReadMonitoringFunction func = TestUtils.getMonitorFunc(conf);
 
-      splits = generateBatch(func).getSplits();
+      SplitBatch batch = generateBatch(func);
+      splits = batch.getSplits();
       assertEquals(4, splits.size());
 
-      // Older checkpoints stored the original splits directly in the operator's list state.
-      harness.processElement(new SplitBatch(null, splits, null), -1);
+      // Checkpoints still store the original splits directly in the operator's list state.
+      harness.processElement(batch, -1);
 
       // Read all records from the first 2 splits.
       SteppingMailboxProcessor localMailbox = createLocalMailbox(harness);
@@ -261,35 +264,40 @@ public class TestStreamReadOperator {
     }
 
     TestData.writeData(TestData.DATA_SET_INSERT, conf);
-    SplitBatch next = generateBatch(TestUtils.getMonitorFunc(conf, SINGLE_KEY_GROUP));
+    SplitBatch next = generateBatch(TestUtils.getMonitorFunc(conf));
     assertEquals(4, next.getSplits().size());
-    try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> restored = createReader()) {
+    MergeOnReadInputFormat format = spy(createInputFormat());
+    try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> restored = createReader(format, 1, 0)) {
       SteppingMailboxProcessor mailbox = restoreReader(restored, repartitionOperatorState(repackageState(states), 2, 2, 1, 0));
+      // Queue another discovery before the restored splits open.
+      SplitBatch delivered = wire.deserialize(wire.serialize(next));
+      assertEquals(0, delivered.getReaderId());
+      restored.processElement(delivered, -1);
       assertTrue(mailbox.runMailboxStep());
       assertTrue(mailbox.runMailboxStep());
       TestData.assertRowDataEquals(restored.extractOutputValues(), TestData.DATA_SET_INSERT_SEPARATE_PARTITION);
       restored.getOutput().clear();
 
-      SplitBatch delivered = wire.deserialize(wire.serialize(next));
-      assertNull(delivered.getReaderId());
-      restored.processElement(delivered, -1);
-      List<MergeOnReadInputSplit> accepted = delivered.getSplits();
-      for (int i = 0; i < accepted.size(); i++) {
+      for (int i = 0; i < delivered.getSplits().size(); i++) {
         assertTrue(mailbox.runMailboxStep());
       }
-      assertEquals(tempFile.getAbsolutePath(), accepted.get(0).getTableState().getBasePath().toString());
-      for (MergeOnReadInputSplit split : accepted) {
-        assertSame(accepted.get(0).getTableState(), split.getTableState());
-      }
-      assertNull(InstantiationUtil.clone(accepted.get(0)).getTableState());
       TestData.assertRowDataEquals(restored.extractOutputValues(), TestData.DATA_SET_INSERT);
+
+      ArgumentCaptor<TableState> snapshots = ArgumentCaptor.forClass(TableState.class);
+      verify(format, times(queued.size() + delivered.getSplits().size())).open(any(), snapshots.capture());
+      List<TableState> opened = snapshots.getAllValues();
+      assertNotNull(opened.get(0));
+      assertSame(opened.get(0), opened.get(1));
+      assertNotSame(opened.get(1), opened.get(2));
+      assertEquals(tempFile.getAbsolutePath(), opened.get(2).getBasePath().toString());
+      opened.subList(2, opened.size()).forEach(state -> assertSame(opened.get(2), state));
     }
   }
 
   @Test
   void testDecodeOnceWhenFirstSplitOfEachBatchOpens() throws Exception {
     conf.set(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST);
-    StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(conf, SINGLE_KEY_GROUP);
+    StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(conf);
     TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
     SplitBatch first = generateBatch(monitor);
     assertEquals(2, first.getSplits().size());
@@ -300,8 +308,9 @@ public class TestStreamReadOperator {
     try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> reader = createReader()) {
       reader.setup(TestConfigurations.SERIALIZER);
       reader.open();
-      reader.processElement(new SplitBatch(null, first.getSplits(), firstState), -1);
-      reader.processElement(new SplitBatch(null, next.getSplits(), nextState), -1);
+      reader.processElement(new SplitBatch(first.getReaderId(), first.getSplits(), firstState), -1);
+      reader.processElement(new SplitBatch(next.getReaderId(), next.getSplits(), nextState), -1);
+      assertEquals(1, reader.getTaskMailbox().size(), "Queued batches should share a single scheduled read");
       reader.snapshot(1, 1);
       verify(firstState, never()).deserializeValue(any());
 
@@ -312,11 +321,12 @@ public class TestStreamReadOperator {
       verify(nextState, never()).deserializeValue(any());
       assertTrue(mailbox.runMailboxStep());
       verify(nextState).deserializeValue(any());
+      assertFalse(reader.getTaskMailbox().hasMail(), "No read should remain scheduled after the last split");
     }
   }
 
-  private HoodieTableMetaClient writePreV8FullScan(List<RowData> rows) throws Exception {
-    conf.set(FlinkOptions.WRITE_TABLE_VERSION, 6);
+  private HoodieTableMetaClient writeFullScan(List<RowData> rows, HoodieTableVersion version) throws Exception {
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, version.versionCode());
     conf.set(FlinkOptions.READ_AS_STREAMING, true);
     conf.set(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST);
     conf.set(FlinkOptions.CHANGELOG_ENABLED, true);
@@ -327,21 +337,23 @@ public class TestStreamReadOperator {
     TestData.writeData(rows.subList(0, 1), conf);
     TestData.writeData(rows.subList(1, 2), conf);
     TestData.writeData(rows.subList(2, rows.size()), conf);
-    return StreamerUtil.createMetaClient(conf);
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    assertEquals(version, metaClient.getTableConfig().getTableVersion());
+    return metaClient;
   }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void testCommitCompletesBetweenSplitsInSameBatch(boolean restore) throws Exception {
+  void testPreV8BatchKeepsSnapshotWhenCommitCompletesBetweenSplits(boolean restore) throws Exception {
     List<RowData> rows = TestData.DATA_SET_INSERT.subList(0, 4);
-    HoodieTableMetaClient metaClient = writePreV8FullScan(rows);
+    HoodieTableMetaClient metaClient = writeFullScan(rows, HoodieTableVersion.SIX);
     HoodieInstant middle = metaClient.getCommitsTimeline().filterCompletedInstants().nthInstant(1).get();
     HoodieCommitMetadata metadata = TestUtils.deleteInstantFile(metaClient, middle);
 
     StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(conf);
     SplitBatch batch = generateBatch(monitor);
     assertEquals(2, batch.getSplits().size());
-    assertNull(batch.getSerializedTableState());
+    assertFalse(batch.getSerializedTableState().deserializeValue(getClass().getClassLoader()).isCommitted(middle.requestedTime()));
     // Read par2 first, while the second write to par1 is still inflight.
     batch.getSplits().sort(Comparator.comparing(MergeOnReadInputSplit::getPartitionPath).reversed());
     SplitBatch delivered = wire.deserialize(wire.serialize(batch));
@@ -357,6 +369,40 @@ public class TestStreamReadOperator {
       assertTrue(mailbox.runMailboxStep());
       TestUtils.saveInstantAsComplete(metaClient, middle, metadata);
       assertTrue(mailbox.runMailboxStep());
+      // Both splits use the same snapshot even though the middle write has since completed.
+      TestData.assertRowDataEquals(reader.extractOutputValues(), List.of(rows.get(0), rows.get(2), rows.get(3)));
+      // The v1 timeline filters by requested time, so it cannot rediscover this earlier write.
+      assertTrue(generateBatches(monitor).isEmpty());
+    }
+  }
+
+  @Test
+  void testV10DiscoversLateCommitOnNextPoll() throws Exception {
+    List<RowData> rows = TestData.DATA_SET_INSERT.subList(0, 4);
+    HoodieTableMetaClient metaClient = writeFullScan(rows, HoodieTableVersion.TEN);
+    HoodieInstant middle = metaClient.getCommitsTimeline().filterCompletedInstants().nthInstant(1).get();
+    HoodieCommitMetadata metadata = TestUtils.deleteInstantFile(metaClient, middle);
+
+    StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(conf);
+    SplitBatch first = generateBatch(monitor);
+    assertNotNull(first.getSerializedTableState());
+    TestUtils.saveInstantAsComplete(metaClient, middle, metadata);
+
+    try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> reader = createReader()) {
+      reader.open();
+      SteppingMailboxProcessor mailbox = createLocalMailbox(reader);
+      reader.processElement(wire.deserialize(wire.serialize(first)), -1);
+      for (int i = 0; i < first.getSplits().size(); i++) {
+        assertTrue(mailbox.runMailboxStep());
+      }
+      TestData.assertRowDataEquals(reader.extractOutputValues(), List.of(rows.get(0), rows.get(2), rows.get(3)));
+
+      // The write started before the discovery offset but completed after it.
+      SplitBatch next = generateBatch(monitor);
+      assertEquals(1, next.getSplits().size());
+      assertTrue(next.getSplits().get(0).getInstantRange().get().isInRange(middle.requestedTime()));
+      reader.processElement(wire.deserialize(wire.serialize(next)), -1);
+      assertTrue(mailbox.runMailboxStep());
       TestData.assertRowDataEquals(reader.extractOutputValues(), rows);
       assertTrue(generateBatches(monitor).isEmpty());
     }
@@ -371,26 +417,26 @@ public class TestStreamReadOperator {
   }
 
   @Test
-  void testRestoreFullScanAfterCommitCompletesBeforeFirstOpen() throws Exception {
+  void testRestoreFullScanUsesCurrentMetadataForRawSplits() throws Exception {
     List<RowData> expected = CollectionUtils.combine(TestData.dataSetInsert(1, 2), largeBatch());
-    HoodieTableMetaClient metaClient = writePreV8FullScan(expected);
+    HoodieTableMetaClient metaClient = writeFullScan(expected, HoodieTableVersion.SIX);
     HoodieInstant middle = metaClient.getCommitsTimeline().filterCompletedInstants().nthInstant(1).get();
     HoodieCommitMetadata metadata = TestUtils.deleteInstantFile(metaClient, middle);
 
     StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(conf);
     SplitBatch split = generateBatch(monitor);
-    assertNull(split.getSerializedTableState());
+    assertFalse(split.getSerializedTableState().deserializeValue(getClass().getClassLoader()).isCommitted(middle.requestedTime()));
+    assertTrue(split.getSplits().get(0).getInstantRange().isEmpty());
     assertPreV8RangePlanning(split.getSplits().get(0).getLatestCommit(), middle.requestedTime());
 
+    // Only raw splits are checkpointed. A restored batch captures the timeline again.
+    OperatorSubtaskState queued = snapshotQueuedBatch(wire.deserialize(wire.serialize(split)));
+    TestUtils.saveInstantAsComplete(metaClient, middle, metadata);
     OperatorSubtaskState checkpoint;
     List<RowData> rows;
     try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> reader = createReader()) {
-      reader.setup(TestConfigurations.SERIALIZER);
-      reader.open();
-      reader.processElement(wire.deserialize(wire.serialize(split)), -1);
-      // The split is already queued. Visibility must be decided when the mailbox opens it.
-      TestUtils.saveInstantAsComplete(metaClient, middle, metadata);
-      assertTrue(createLocalMailbox(reader).runMailboxStep());
+      SteppingMailboxProcessor mailbox = restoreReader(reader, queued);
+      assertTrue(mailbox.runMailboxStep());
       rows = reader.extractOutputValues();
       assertEquals(MINI_BATCH_SIZE, rows.size());
       checkpoint = reader.snapshot(1, 1);
@@ -409,16 +455,56 @@ public class TestStreamReadOperator {
     Configuration incremental = new Configuration(conf);
     incremental.set(FlinkOptions.READ_END_COMMIT, end);
     SplitBatch ranged = generateBatch(TestUtils.getMonitorFunc(incremental));
-    assertNull(ranged.getSerializedTableState());
+    assertFalse(ranged.getSerializedTableState().deserializeValue(getClass().getClassLoader()).isCommitted(pending));
     assertTrue(ranged.getSplits().get(0).getInstantRange().get().isInRange(pending));
-    incremental.set(FlinkOptions.READ_START_COMMIT, end);
+    // Start before the pending write so the numeric bounds still include it.
+    incremental.set(FlinkOptions.READ_START_COMMIT, "001");
     SplitBatch exact = generateBatch(TestUtils.getMonitorFunc(incremental));
     assertEquals(InstantRange.RangeType.EXACT_MATCH, exact.getSplits().get(0).getInstantRange().get().getRangeType());
-    assertNull(exact.getSerializedTableState());
+    assertFalse(exact.getSplits().get(0).getInstantRange().get().isInRange(pending));
+    assertFalse(exact.getSerializedTableState().deserializeValue(getClass().getClassLoader()).isCommitted(pending));
   }
 
   private static List<RowData> largeBatch() {
     return TestData.dataSetInsert(IntStream.range(100, 100 + MINI_BATCH_SIZE + 23).toArray());
+  }
+
+  @Test
+  void testCheckpointPartialSplitAndQueuedBatch() throws Exception {
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    List<RowData> rows = largeBatch();
+    TestData.writeData(rows, conf);
+    StreamReadMonitoringFunction monitor = TestUtils.getMonitorFunc(conf);
+    SplitBatch first = generateBatch(monitor);
+    TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
+    SplitBatch next = generateBatch(monitor);
+    CompressedSerializedValue<TableState> queuedState = spy(next.getSerializedTableState());
+
+    OperatorSubtaskState checkpoint;
+    List<RowData> consumed;
+    try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> reader = createReader()) {
+      reader.setup(TestConfigurations.SERIALIZER);
+      reader.open();
+      reader.processElement(first, -1);
+      assertTrue(createLocalMailbox(reader).runMailboxStep());
+      consumed = reader.extractOutputValues();
+      assertEquals(MINI_BATCH_SIZE, consumed.size());
+      reader.processElement(new SplitBatch(next.getReaderId(), next.getSplits(), queuedState), -1);
+      checkpoint = reader.snapshot(1, 1);
+      verify(queuedState, never()).deserializeValue(any());
+    }
+
+    try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> reader = createReader()) {
+      SteppingMailboxProcessor mailbox = restoreReader(reader, checkpoint);
+      assertTrue(mailbox.runMailboxStep());
+      consumed.addAll(reader.extractOutputValues());
+      TestData.assertRowDataEquals(consumed, rows);
+      reader.getOutput().clear();
+      assertTrue(mailbox.runMailboxStep());
+      assertTrue(mailbox.runMailboxStep());
+      TestData.assertRowDataEquals(reader.extractOutputValues(), TestData.DATA_SET_INSERT_SEPARATE_PARTITION);
+    }
   }
 
   @Test
@@ -454,7 +540,7 @@ public class TestStreamReadOperator {
     try (OneInputStreamOperatorTestHarness<SplitBatch, RowData> reader = createReader()) {
       SteppingMailboxProcessor mailbox = restoreReader(reader, checkpoint);
       SplitBatch next = generateBatch(monitor);
-      assertNull(next.getSerializedTableState());
+      assertNotNull(next.getSerializedTableState());
       reader.processElement(next, -1);
       RecordingLocalFileSystem.reset(); // Count only the metadata reads at split open.
       assertTrue(mailbox.runMailboxStep());
@@ -463,9 +549,9 @@ public class TestStreamReadOperator {
       assertTrue(mailbox.runMailboxStep());
       TestData.assertRowDataEquals(reader.extractOutputValues(), TestData.DATA_SET_INSERT_SEPARATE_PARTITION);
       assertTrue(RecordingLocalFileSystem.count(Call.operation("open").and(Call.underMetaFolder().negate())) > 0);
-      // Both restored splits and the newly delivered split load their own pre-v8 timeline.
-      assertEquals(3, RecordingLocalFileSystem.count(Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"))));
-      assertEquals(3, RecordingLocalFileSystem.count(Call.operation("listStatus", "listLocatedStatus").and(Call.pathEndsWith("/.hoodie"))));
+      // Restored splits share one metadata load. The new batch carries its discovery snapshot.
+      assertEquals(1, RecordingLocalFileSystem.count(Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"))));
+      assertEquals(1, RecordingLocalFileSystem.count(Call.operation("listStatus", "listLocatedStatus").and(Call.pathEndsWith("/.hoodie"))));
     } finally {
       RecordingLocalFileSystem.reset();
     }
@@ -505,6 +591,10 @@ public class TestStreamReadOperator {
   }
 
   private OneInputStreamOperatorTestHarness<SplitBatch, RowData> createReader(int parallelism, int subtask) throws Exception {
+    return createReader(createInputFormat(), parallelism, subtask);
+  }
+
+  private MergeOnReadInputFormat createInputFormat() {
     final HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
 
     // This input format is used to opening the emitted split.
@@ -523,13 +613,16 @@ public class TestStreamReadOperator {
         tableSchema.toString(),
         HoodieSchemaConverter.convertToSchema(TestConfigurations.ROW_TYPE).toString(),
         Collections.emptyList());
-    MergeOnReadInputFormat inputFormat = MergeOnReadInputFormat.builder()
+    return MergeOnReadInputFormat.builder()
         .config(conf)
         .tableState(hoodieTableState)
         .fieldTypes(rowDataType.getChildren())
         .emitDelete(true)
         .build();
+  }
 
+  private OneInputStreamOperatorTestHarness<SplitBatch, RowData> createReader(
+      MergeOnReadInputFormat inputFormat, int parallelism, int subtask) throws Exception {
     OneInputStreamOperatorFactory<SplitBatch, RowData> factory = StreamReadOperator.factory(inputFormat);
     OneInputStreamOperatorTestHarness<SplitBatch, RowData> harness = new OneInputStreamOperatorTestHarness<>(
             factory, 2, parallelism, subtask);

@@ -22,10 +22,9 @@ import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 
 import lombok.Getter;
+import lombok.NonNull;
 import lombok.RequiredArgsConstructor;
 import org.apache.flink.util.CompressedSerializedValue;
-
-import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.List;
@@ -36,16 +35,8 @@ import java.util.List;
 public final class SplitBatch implements Serializable {
   private static final long serialVersionUID = 1L;
 
-  // Only append and bucket routing need an explicit reader ID.
-  @Nullable
-  private final Integer readerId;
+  private final int readerId;
   private final List<MergeOnReadInputSplit> splits;
-  // Absent when the reader needs the current timeline at split open.
-  @Nullable
+  @NonNull
   private final CompressedSerializedValue<TableState> serializedTableState;
-
-  /** The first file ID routes the entire batch to its reader, or to its key group for unaligned checkpoints. */
-  public String getRoutingFileId() {
-    return splits.get(0).getFileId();
-  }
 }

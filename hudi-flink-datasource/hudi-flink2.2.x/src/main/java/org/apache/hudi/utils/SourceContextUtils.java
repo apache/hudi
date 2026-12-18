@@ -20,22 +20,16 @@ package org.apache.hudi.utils;
 
 import org.apache.hudi.adapter.SourceFunctionAdapter;
 
-import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.streaming.api.graph.StreamConfig;
 import org.apache.flink.streaming.api.operators.Output;
 import org.apache.flink.streaming.api.operators.StreamSourceContexts;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
-import org.apache.flink.streaming.runtime.tasks.StreamTask;
 
 /**
  * Adapter utils to get {@code SourceContext}.
  */
 public class SourceContextUtils {
-
-  public static boolean isUnalignedCheckpointsEnabled(StreamTask<?, ?> task) {
-    return CheckpointingOptions.isUnalignedCheckpointEnabled(task.getEnvironment().getJobConfiguration());
-  }
 
   public static <O> SourceFunctionAdapter.SourceContext<O> getSourceContext(
       StreamConfig streamConfig,
