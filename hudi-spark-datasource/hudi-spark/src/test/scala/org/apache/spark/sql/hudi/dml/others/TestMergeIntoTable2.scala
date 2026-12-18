@@ -3664,4 +3664,67 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
       }
     }
   }
+
+  // Expected values come from issue 20941: partitioned RLI scopes keys per partition, so a MERGE INTO
+  // touching the same key in multiple partitions must update/insert/delete each partition independently.
+  test("Test MergeInto with partitioned record level index updates same key across partitions") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             | create table $tableName (
+             |  id int,
+             |  name string,
+             |  dt string
+             | ) using hudi
+             | partitioned by (dt)
+             | location '${tmp.getCanonicalPath}/$tableName'
+             | tblproperties (
+             |  type = '$tableType',
+             |  primaryKey = 'id',
+             |  hoodie.index.type = 'RECORD_LEVEL_INDEX',
+             |  hoodie.metadata.record.level.index.enable = 'true',
+             |  hoodie.metadata.global.record.level.index.enable = 'false'
+             | )
+           """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'a1', 'p1'), (1, 'a2', 'p2')")
+
+        // Update the same key in both p1 and p2 in one statement: p1 must keep 'x' and p2 must keep 'y'.
+        spark.sql(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'x' as name, 'p1' as dt union all select 1, 'y', 'p2') s
+             | on t.id = s.id and t.dt = s.dt
+             | when matched then update set *
+           """.stripMargin)
+        checkAnswer(s"select id, name, dt from $tableName order by dt")(
+          Seq(1, "x", "p1"), Seq(1, "y", "p2"))
+
+        // Update key 1 in p1 while inserting key 1 into p3 (not yet holding key 1) in the same statement.
+        spark.sql(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'x2' as name, 'p1' as dt union all select 1, 'z', 'p3') s
+             | on t.id = s.id and t.dt = s.dt
+             | when matched then update set *
+             | when not matched then insert *
+           """.stripMargin)
+        checkAnswer(s"select id, name, dt from $tableName order by dt")(
+          Seq(1, "x2", "p1"), Seq(1, "y", "p2"), Seq(1, "z", "p3"))
+
+        // Update key 1 in p1 while deleting key 1 in p2 in the same statement.
+        spark.sql(
+          s"""
+             | merge into $tableName t
+             | using (select 1 as id, 'x3' as name, 'p1' as dt union all select 1, 'del', 'p2') s
+             | on t.id = s.id and t.dt = s.dt
+             | when matched and s.name = 'del' then delete
+             | when matched then update set *
+           """.stripMargin)
+        checkAnswer(s"select id, name, dt from $tableName order by dt")(
+          Seq(1, "x3", "p1"), Seq(1, "z", "p3"))
+      }
+    }
+  }
 }
