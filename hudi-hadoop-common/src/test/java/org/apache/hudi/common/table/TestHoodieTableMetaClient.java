@@ -72,6 +72,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -841,5 +842,28 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
           () -> HoodieTableMetaClient.newTableBuilder().setAdditionalProperties(defined), definedKey);
       assertTrue(refused.getMessage().contains(definedKey), refused.getMessage());
     }
+  }
+
+  @Test
+  void tableRebuiltFromItsConfigKeepsAdditionalProperties() throws IOException {
+    Properties additional = new Properties();
+    additional.setProperty("hoodie.test.additional.key", "carried");
+    String path = tempDir.toAbsolutePath() + Path.SEPARATOR + "rebuilt";
+    HoodieTableMetaClient created = HoodieTableMetaClient.newTableBuilder()
+        .setAdditionalProperties(additional)
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("before")
+        .initTable(this.metaClient.getStorageConf(), path);
+
+    HoodieTableConfig renamed = HoodieTableMetaClient.newTableBuilder()
+        .fromTableConfig(created.getTableConfig())
+        .setTableName("after")
+        .initTable(this.metaClient.getStorageConf(), path).getTableConfig();
+    assertEquals("after", renamed.getTableName());
+    assertEquals("carried", renamed.getProps().getProperty("hoodie.test.additional.key"));
+    assertEquals(HoodieTableType.COPY_ON_WRITE, renamed.getTableType());
+
+    Properties fromProperties = HoodieTableMetaClient.newTableBuilder().fromProperties(created.getTableConfig().getProps()).build();
+    assertNull(fromProperties.getProperty("hoodie.test.additional.key"), "a builder set from any properties keeps defined configs only");
   }
 }

@@ -83,6 +83,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.table.factories.FactoryUtil.CONNECTOR;
@@ -754,6 +755,14 @@ public class TestHoodieHiveCatalog extends BaseTestHoodieCatalog {
         HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
     CatalogTable originTable = CatalogUtils.createCatalogTable(schema, partitions, originOptions, "hudi table");
     hoodieCatalog.createTable(tablePath, originTable, false);
+    // a property the table config does not define is kept by the rename
+    Properties additional = new Properties();
+    additional.setProperty("hoodie.test.additional.key", "carried");
+    String location = hoodieCatalog.getHiveTable(tablePath).getSd().getLocation();
+    HoodieTableMetaClient.newTableBuilder()
+        .fromTableConfig(HoodieTestUtils.createMetaClient(createStorageConf(), location).getTableConfig())
+        .setAdditionalProperties(additional)
+        .initTable(createStorageConf(), location);
 
     hoodieCatalog.renameTable(tablePath, "test1", false);
 
@@ -763,6 +772,7 @@ public class TestHoodieHiveCatalog extends BaseTestHoodieCatalog {
 
     HoodieTableMetaClient renamedMetaClient = HoodieTestUtils.createMetaClient(
         createStorageConf(), renamedHiveTable.getSd().getLocation());
+    assertEquals("carried", renamedMetaClient.getTableConfig().getProps().getProperty("hoodie.test.additional.key"));
     assertEquals(HoodieTableConfig.TableStorageLayout.LSM_TREE,
         renamedMetaClient.getTableConfig().getTableStorageLayout());
 
