@@ -1363,6 +1363,22 @@ public class HoodieTableMetaClient implements Serializable {
       return this;
     }
 
+    /**
+     * Carries caller-owned properties into the new table, for keys {@link HoodieTableConfig} does not define. The builder does
+     * not interpret their keys or values.
+     *
+     * @throws IllegalArgumentException for a key (or alternative key) of a defined table config, which the builder sets itself
+     */
+    public TableBuilder setAdditionalProperties(Properties properties) {
+      Set<String> definedKeys = HoodieTableConfig.definedTableConfigs().stream()
+          .flatMap(config -> Stream.concat(Stream.of(config.key()), config.getAlternatives().stream()))
+          .collect(Collectors.toSet());
+      properties.stringPropertyNames().forEach(key -> checkArgument(!definedKeys.contains(key),
+          () -> "Additional table property " + key + " is a defined table config; set it through the table builder"));
+      this.others.putAll(properties);
+      return this;
+    }
+
     public TableBuilder fromMetaClient(HoodieTableMetaClient metaClient) {
       return setTableType(metaClient.getTableType())
           .setTableName(metaClient.getTableConfig().getTableName())
