@@ -98,10 +98,11 @@
                   <include>org.apache.hudi:hudi-spark-client</include>
                   <include>org.apache.hudi:hudi-utilities_${scala.binary.version}</include>
                   <include>org.apache.tika:tika-core</include>
-                  <!-- PDF chunker: PDFBox text extraction, relocated below -->
+                  <!-- PDF chunker: PDFBox text extraction and the OpenAI BPE tokenizer, relocated below -->
                   <include>org.apache.pdfbox:pdfbox</include>
                   <include>org.apache.pdfbox:pdfbox-io</include>
                   <include>org.apache.pdfbox:fontbox</include>
+                  <include>com.knuddels:jtokkit</include>
                   <!-- FFmpeg (org.bytedeco javacv / javacpp / ffmpeg, LGPL v3+ build) is NOT bundled: a job that prepares video with
                        FFmpeg adds those jars to the job classpath at launch. The root enforcer bans org.bytedeco at compile and
                        runtime scope; scripts/ci/check_no_ffmpeg_in_bundles.sh checks the built bundle jars in the bundle validation CI jobs. -->
@@ -196,6 +197,10 @@
                 <relocation>
                   <pattern>org.apache.fontbox.</pattern>
                   <shadedPattern>org.apache.hudi.org.apache.fontbox.</shadedPattern>
+                </relocation>
+                <relocation>
+                  <pattern>com.knuddels.jtokkit.</pattern>
+                  <shadedPattern>org.apache.hudi.com.knuddels.jtokkit.</shadedPattern>
                 </relocation>
                 <relocation>
                   <pattern>com.yammer.metrics.</pattern>
