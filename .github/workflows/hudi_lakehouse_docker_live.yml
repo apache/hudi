@@ -1,0 +1,70 @@
+name: Hudi Lakehouse Docker live acceptance
+
+# Explicit opt-in: builds containers and runs real Spark SQL, no API key required.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMPOSE_PROJECT_NAME: hudi-docker-ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and install with sample data
+        run: ./hudi-lakehouse/docker/lakehouse.sh up --build
+      - name: Recreate services without seeding and verify persistence
+        run: |
+          set -euo pipefail
+          ./hudi-lakehouse/docker/lakehouse.sh down
+          docker compose -f hudi-lakehouse/docker/compose.yaml up -d --wait --wait-timeout 300 spark-connect
+          docker compose -f hudi-lakehouse/docker/compose.yaml up -d --no-deps --wait gateway
+          ./hudi-lakehouse/docker/lakehouse.sh test
+      - name: Verify repeat installation does not duplicate sample data
+        run: |
+          ./hudi-lakehouse/docker/lakehouse.sh up
+          ./hudi-lakehouse/docker/lakehouse.sh test
+      - name: Compare standard and native scans on version 8 COW and MOR tables
+        run: |
+          set -euo pipefail
+          docker compose -f hudi-lakehouse/docker/compose.yaml exec -T spark-connect python3 - version < hudi-lakehouse/tests/docker_data_lifecycle.py
+          ./hudi-lakehouse/scripts/build-connect-image.sh --native-bundle
+          ./hudi-lakehouse/docker/lakehouse.sh up --native-bundle
+          compose=(docker compose -f hudi-lakehouse/docker/compose.yaml)
+          standard=$("${compose[@]}" run -d --rm --no-deps --name standard-connect spark-connect)
+          trap 'docker stop "$standard"' EXIT
+          for attempt in {1..6}; do
+            if docker exec "$standard" python3 /lakehouse/check-connect.py; then break; fi
+            if [[ $attempt == 6 ]]; then docker logs "$standard"; exit 1; fi
+            sleep 2
+          done
+          "${compose[@]}" exec -T spark-connect python3 - \
+            --standard sc://standard-connect:15002 --native sc://spark-connect:15002 \
+            --standard-root s3a://warehouse/probe --native-root s3a://warehouse/probe \
+            < hudi-lakehouse/scripts/validate-native-connect.py
+      - name: Preserve version 10 tables and user writes when switching back to standard
+        run: |
+          set -euo pipefail
+          docker compose -f hudi-lakehouse/docker/compose.yaml exec -T spark-connect python3 - modify < hudi-lakehouse/tests/docker_data_lifecycle.py
+          ./hudi-lakehouse/docker/lakehouse.sh down
+          ./hudi-lakehouse/docker/lakehouse.sh up
+          docker compose -f hudi-lakehouse/docker/compose.yaml exec -T spark-connect python3 - verify < hudi-lakehouse/tests/docker_data_lifecycle.py
+          if ./hudi-lakehouse/docker/lakehouse.sh test > /tmp/demo-validation.log 2>&1; then
+            echo 'Strict demo validation unexpectedly accepted modified data.' >&2
+            exit 1
+          fi
+          cat /tmp/demo-validation.log
+          grep -q 'no longer match' /tmp/demo-validation.log
+          docker compose -f hudi-lakehouse/docker/compose.yaml exec -T spark-connect python3 - verify < hudi-lakehouse/tests/docker_data_lifecycle.py
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          ./hudi-lakehouse/docker/lakehouse.sh status || true
+          ./hudi-lakehouse/docker/lakehouse.sh logs || true
+      - name: Remove disposable installation
+        if: always()
+        run: docker compose -f hudi-lakehouse/docker/compose.yaml --profile local-llm down --volumes

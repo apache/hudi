@@ -162,10 +162,9 @@ if [[ "$SPARK_CONNECT" == 1 && "$RUN_EXAMPLE" == 1 ]]; then
   fi
 fi
 
-# Build independently: Connect pins Spark 4.1/Hudi release artifacts and must
-# not replace the Spark 3.5 bundle used by the existing writer example.
+# Build the Spark 4.1 Connect bundle inside Docker, independently of the Spark 3.5 writer.
 if [[ "$SPARK_CONNECT" == 1 ]]; then
-  if [[ "$REBUILD_IMAGES" == 1 ]] || ! docker image inspect hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0 >/dev/null 2>&1; then
+  if [[ "$REBUILD_IMAGES" == 1 ]] || ! docker image inspect hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT >/dev/null 2>&1; then
     "$HERE/scripts/build-connect-image.sh"
   fi
 fi
