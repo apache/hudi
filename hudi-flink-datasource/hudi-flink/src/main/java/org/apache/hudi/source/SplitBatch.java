@@ -7,7 +7,7 @@
  * "License"); you may not use this file except in compliance
  * with the License.  You may obtain a copy of the License at
  *
- * http://www.apache.org/licenses/LICENSE-2.0
+ *      http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,16 +16,27 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.source.rebalance.selector;
+package org.apache.hudi.source;
 
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 
-import org.apache.flink.api.java.functions.KeySelector;
+import lombok.Getter;
+import lombok.NonNull;
+import lombok.RequiredArgsConstructor;
+import org.apache.flink.util.CompressedSerializedValue;
 
-public class StreamReadAppendKeySelector implements KeySelector<MergeOnReadInputSplit, Integer> {
+import java.io.Serializable;
+import java.util.List;
 
-  @Override
-  public Integer getKey(MergeOnReadInputSplit mergeOnReadInputSplit) throws Exception {
-    return mergeOnReadInputSplit.getSplitNumber();
-  }
+/** Ordered splits for one reader. Only the original splits enter operator state. */
+@Getter
+@RequiredArgsConstructor
+public final class SplitBatch implements Serializable {
+  private static final long serialVersionUID = 1L;
+
+  private final int readerId;
+  private final List<MergeOnReadInputSplit> splits;
+  @NonNull
+  private final CompressedSerializedValue<TableState> serializedTableState;
 }

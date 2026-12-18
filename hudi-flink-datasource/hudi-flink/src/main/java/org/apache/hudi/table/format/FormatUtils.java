@@ -22,12 +22,16 @@ import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.internal.io.FileBasedInternalSchemaStorageManager;
 import org.apache.hudi.common.serialization.DefaultSerializer;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.log.InstantRange;
+import org.apache.hudi.common.table.read.CommittedInstants;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
 import org.apache.hudi.common.table.read.TableState;
@@ -67,6 +71,18 @@ import java.util.List;
  */
 @NoArgsConstructor(access = AccessLevel.PRIVATE)
 public class FormatUtils {
+
+  /** Captures the reader metadata from the same timeline used to plan the splits. */
+  public static TableState captureTableState(HoodieTableMetaClient metaClient, boolean cdcEnabled, boolean captureSchemaHistory) {
+    // Commit visibility is independent of the incremental range and skip filters on the splits.
+    boolean needsCommittedInstants = metaClient.getTableConfig().getTableVersion().lesserThan(HoodieTableVersion.EIGHT)
+        && (metaClient.getTableType() == HoodieTableType.MERGE_ON_READ || cdcEnabled);
+    Option<CommittedInstants> committed = needsCommittedInstants
+        ? Option.of(CommittedInstants.fromCommitsTimeline(metaClient.getCommitsTimeline())) : Option.empty();
+    Option<String> schemaHistory = captureSchemaHistory
+        ? Option.of(new FileBasedInternalSchemaStorageManager(metaClient).getHistorySchemaStr()) : Option.empty();
+    return TableState.of(metaClient.getBasePath(), metaClient.getTableConfig(), committed, schemaHistory);
+  }
 
   public static GenericRecord buildAvroRecordBySchema(
       IndexedRecord record,
