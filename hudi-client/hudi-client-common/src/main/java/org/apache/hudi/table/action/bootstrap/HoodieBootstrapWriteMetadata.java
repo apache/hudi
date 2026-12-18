@@ -24,6 +24,9 @@ import org.apache.hudi.table.action.HoodieWriteMetadata;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 
+import java.util.Collections;
+import java.util.List;
+
 /**
  * Write Result for a bootstrap operation.
  */
@@ -33,4 +36,13 @@ public class HoodieBootstrapWriteMetadata<O> {
 
   private final Option<HoodieWriteMetadata<O>> metadataBootstrapResult;
   private final Option<HoodieWriteMetadata<O>> fullBootstrapResult;
+  /**
+   * Partitions selected for {@link org.apache.hudi.client.bootstrap.BootstrapMode#REGISTER_ONLY}, which the write client
+   * registers in place once the rest of the bootstrap completed.
+   */
+  private final List<String> registerOnlyPartitions;
+
+  public HoodieBootstrapWriteMetadata(Option<HoodieWriteMetadata<O>> metadataBootstrapResult, Option<HoodieWriteMetadata<O>> fullBootstrapResult) {
+    this(metadataBootstrapResult, fullBootstrapResult, Collections.emptyList());
+  }
 }

@@ -20,6 +20,7 @@ package org.apache.hudi
 import org.apache.hudi.DataSourceWriteOptions.{PARTITIONPATH_FIELD, RECORDKEY_FIELD}
 import org.apache.hudi.HoodieFileIndex.{collectReferencedColumns, convertFilterForTimestampKeyGenerator, getConfigProperties, DataSkippingFailureMode}
 import org.apache.hudi.HoodieSparkConfUtils.getConfigValue
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.config.{HoodieConfig, HoodieMetadataConfig, TypedProperties}
 import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT}
 import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieLogFile}
@@ -346,7 +347,7 @@ case class HoodieFileIndex(spark: SparkSession,
         // Both PARTITION_STATS and the expression index fallback use latest-snapshot partition statistics.
         val prunedPartitionPaths = pruneWithFailureMode("partition stats") {
           partitionStatsIndexSupport.prunePartitions(this, dataFilters)
-        }
+        }.map(_ ++ zeroCopyBootstrapPartitions)
         if (prunedPartitionPaths.nonEmpty) {
           try {
             (true, prunedPartitionPaths.get.map(e => convertToPartitionPath(e)).toSeq)
@@ -362,7 +363,7 @@ case class HoodieFileIndex(spark: SparkSession,
             expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
           }
           if (exprIndexPrunedPartitionsOpt.nonEmpty) {
-            (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
+            (true, (exprIndexPrunedPartitionsOpt.get ++ zeroCopyBootstrapPartitions).map(e => convertToPartitionPath(e)).toSeq)
           } else {
             // Cannot use expression index for pruning partitions,
             // fall back to listing all partitions
@@ -405,6 +406,13 @@ case class HoodieFileIndex(spark: SparkSession,
         }
     }
   }
+
+  /**
+   * Partitions registered by zero copy bootstrap have no stats, so pruning by partition stats or an expression index
+   * would drop them. They are always kept as candidates.
+   */
+  private def zeroCopyBootstrapPartitions: Set[String] =
+    ZeroCopyBootstrapRegistry.load(metaClient).getPartitionPaths.asScala.toSet
 
   private def getExpressionIndexSupport: ExpressionIndexSupport = {
     indicesSupport.find(indexSupport => indexSupport.isInstanceOf[ExpressionIndexSupport]).get.asInstanceOf[ExpressionIndexSupport]

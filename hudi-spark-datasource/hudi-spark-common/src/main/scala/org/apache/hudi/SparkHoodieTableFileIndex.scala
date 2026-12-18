@@ -516,7 +516,7 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
         // prefix to try to reduce the scope of the required file-listing
         val relativePartitionPathPrefix = composeRelativePartitionPath(staticPartitionColumnNameValuePairs)
 
-        if (!metaClient.getStorage.exists(new StoragePath(getBasePath, relativePartitionPathPrefix))) {
+        if (!partitionPathPrefixExists(relativePartitionPathPrefix)) {
           Seq()
         } else if (staticPartitionColumnNameValuePairs.length == partitionColumnNames.length) {
           // In case composed partition path is complete, we can return it directly avoiding extra listing operation
@@ -535,6 +535,18 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
             listPartitionPaths(Seq(relativePartitionPathPrefix).asJava).asScala.toSeq
           }
         }
+    }
+  }
+
+  /**
+   * Whether any partition lies under the given relative partition path prefix. A partition registered by zero copy
+   * bootstrap has no directory under the table, so for such tables the partitions are listed instead.
+   */
+  private def partitionPathPrefixExists(relativePartitionPathPrefix: String): Boolean = {
+    if (metaClient.getTableConfig.isZeroCopyBootstrapEnabled) {
+      !listPartitionPaths(Collections.singletonList(relativePartitionPathPrefix)).isEmpty
+    } else {
+      metaClient.getStorage.exists(new StoragePath(getBasePath, relativePartitionPathPrefix))
     }
   }
 

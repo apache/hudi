@@ -153,6 +153,7 @@ public class HoodieTableMetaClient implements Serializable {
       + StoragePath.SEPARATOR + ".partitions";
   public static final String BOOTSTRAP_INDEX_BY_FILE_ID_FOLDER_PATH =
       BOOTSTRAP_INDEX_ROOT_FOLDER_PATH + StoragePath.SEPARATOR + ".fileids";
+  public static final String ZERO_COPY_BOOTSTRAP_FOLDER_PATH = AUXILIARYFOLDER_NAME + StoragePath.SEPARATOR + ".zero_copy_bootstrap";
 
   public static final String LOCKS_FOLDER_NAME = METAFOLDER_NAME + StoragePath.SEPARATOR + ".locks";
 

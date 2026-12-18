@@ -41,5 +41,14 @@ public enum BootstrapMode {
   @EnumFieldDescription("In this mode, the full record data is not copied into Hudi therefore it avoids full cost of rewriting the dataset. "
       + "Instead, 'skeleton' files containing just the corresponding metadata columns are added to the Hudi table. Hudi relies on the data "
       + "in the original table and will face data-loss or corruption if files in the original table location are deleted or modified.")
-  METADATA_ONLY
+  METADATA_ONLY,
+
+  /**
+   * In this mode, the partition is registered in place: its files are recorded where they live and nothing is written for it.
+   */
+  @EnumFieldDescription("In this mode (zero copy bootstrap), the partition is registered in place: nothing is copied and no "
+      + "skeleton files are written. Its files are only listed, never read, until a query reads the partition. A registered "
+      + "partition is read-only: writes to it are rejected. Hudi relies on the files in the original table location, which "
+      + "must not be deleted or modified. Only the files partition of the metadata table is supported on such a table.")
+  REGISTER_ONLY
 }

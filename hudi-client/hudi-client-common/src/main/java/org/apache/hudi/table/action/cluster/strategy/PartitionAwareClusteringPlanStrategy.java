@@ -21,6 +21,7 @@ package org.apache.hudi.table.action.cluster.strategy;
 import org.apache.hudi.avro.model.HoodieClusteringGroup;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
 import org.apache.hudi.avro.model.HoodieClusteringStrategy;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.FileSlice;
@@ -182,6 +183,11 @@ public abstract class PartitionAwareClusteringPlanStrategy<T,I,K,O> extends Clus
 
     Pair<List<String>, List<String>> partitionsPair = filterPartitionPaths(getWriteConfig(), partitionPaths);
     partitionPaths = partitionsPair.getLeft();
+    if (metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+      // partitions registered by zero copy bootstrap are read-only, and their files must not be read to rewrite them
+      ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
+      partitionPaths = partitionPaths.stream().filter(partition -> !registry.contains(partition)).collect(Collectors.toList());
+    }
     missingPartitions.addAll(partitionsPair.getRight());
     log.info("Scheduling clustering partitionPaths: {}", partitionPaths);
     log.info("Missing Scheduled clustering partitionPaths: {}", missingPartitions);

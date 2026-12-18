@@ -27,6 +27,7 @@ import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.client.RunsTableService;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.EngineType;
@@ -69,6 +70,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieIndexException;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.exception.TableNotFoundException;
 import org.apache.hudi.metadata.index.EngineIndexerSupport;
 import org.apache.hudi.metadata.index.Indexer;
@@ -287,6 +289,10 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
             .forEach(e -> indexerMapForPartitionsToInit.put(e.getKey(), e.getValue()));
       }
 
+      if (dataMetaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+        validateOnlyFilesPartitionForZeroCopyBootstrap(indexerMapForPartitionsToInit.keySet());
+      }
+
       if (indexerMapForPartitionsToInit.isEmpty()) {
         // No partitions left to initialize, since all the metadata enabled partitions are either initialized before
         // or current in the process of initialization.
@@ -306,6 +312,20 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     } catch (IOException | HoodieIOException e) {
       log.error("Failed to initialize metadata table. Disabling the writer.", e);
       return false;
+    }
+  }
+
+  /**
+   * A table with partitions registered by zero copy bootstrap supports only the files partition of the metadata table:
+   * building any other index would read the registered files, which may sit in an archival storage tier.
+   */
+  private static void validateOnlyFilesPartitionForZeroCopyBootstrap(Set<MetadataPartitionType> partitionsToInit) {
+    List<String> unsupported = partitionsToInit.stream().filter(type -> type != FILES)
+        .map(MetadataPartitionType::getPartitionPath).sorted().collect(Collectors.toList());
+    if (!unsupported.isEmpty()) {
+      throw new HoodieNotSupportedException("The table has partitions registered by zero copy bootstrap, which supports only the "
+          + FILES.getPartitionPath() + " partition of the metadata table. Disable these metadata indexes: " + unsupported
+          + " (e.g. hoodie.metadata.index.column.stats.enable=false, hoodie.metadata.index.partition.stats.enable=false)");
     }
   }
 
@@ -670,6 +690,13 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     if (totalZeroSizeFiles > 0) {
       final long zeroSizeCount = totalZeroSizeFiles;
       metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.SKIPPED_ZERO_SIZE_FILES_ON_INITIALIZE_STR, zeroSizeCount));
+    }
+
+    // partitions registered by zero copy bootstrap have nothing under the table; their files are listed where they live
+    ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
+    for (String partition : zeroCopyBootstrapRegistry.getPartitionPaths()) {
+      partitionsToBootstrap.add(new DirectoryInfo(partition, zeroCopyBootstrapRegistry.listFiles(dataMetaClient.getStorage(), partition),
+          initializationTime, pendingDataInstants, false, skipZeroSizeFiles));
     }
     return partitionsToBootstrap;
   }
