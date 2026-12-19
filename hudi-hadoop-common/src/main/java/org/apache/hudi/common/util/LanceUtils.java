@@ -60,14 +60,16 @@ public class LanceUtils extends FileFormatUtils {
                                                            StoragePath filePath,
                                                            Option<BaseKeyGenerator> keyGeneratorOpt,
                                                            Option<String> partitionPath) {
+    HoodieFileReader reader = null;
     try {
       HoodieSchema keySchema = getKeyIteratorSchema(storage, filePath, keyGeneratorOpt, partitionPath);
-      HoodieFileReader reader = HoodieIOFactory.getIOFactory(storage)
+      reader = HoodieIOFactory.getIOFactory(storage)
           .getReaderFactory(HoodieRecord.HoodieRecordType.SPARK)
           .getFileReader(new HoodieReaderConfig(), filePath, HoodieFileFormat.LANCE);
       ClosableIterator<HoodieRecord> recordIterator = reader.getRecordIterator(keySchema);
+      HoodieFileReader openedReader = reader;
 
-      return new CloseableMappingIterator<>(
+      return new CloseableMappingIterator<HoodieRecord, HoodieKey>(
           recordIterator,
           record -> {
             String recordKey;
@@ -81,9 +83,30 @@ public class LanceUtils extends FileFormatUtils {
                     CollectionUtils.emptyProps()));
             return new HoodieKey(recordKey, partitionPathValue);
           }
-      );
+      ) {
+        private boolean closed;
+
+        @Override
+        public void close() {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          try {
+            super.close();
+          } catch (Throwable e) {
+            CloseableUtils.closeSuppressing(openedReader, e);
+            throw e;
+          }
+          openedReader.close();
+        }
+      };
     } catch (IOException e) {
+      CloseableUtils.closeSuppressing(reader, e);
       throw new HoodieIOException("Failed to read from Lance file" + filePath, e);
+    } catch (Throwable t) {
+      CloseableUtils.closeSuppressing(reader, t);
+      throw t;
     }
   }
 
