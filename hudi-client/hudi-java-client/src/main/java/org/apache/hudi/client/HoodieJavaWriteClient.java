@@ -247,6 +247,9 @@ public class HoodieJavaWriteClient<T> extends
       if (writer.isInitialized()) {
         if (writer.hasPartitionsStateChanged()) {
           metaClient.reloadTableConfig();
+          // the writer may have registered the definition of an index created through write options. The Java client
+          // has no streaming metadata writes, the reload keeps the meta client in line with the Spark client
+          metaClient.reloadIndexMetadata();
         }
         if (config.getMetadataConfig().isInlineTableServicesEnabled()) {
           writer.performTableServices(inFlightInstantTimestamp);

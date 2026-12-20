@@ -102,6 +102,11 @@ public class ITTestSchemaEvolution {
   @Test
   public void testCopyOnWriteInputFormat() throws Exception {
     testSchemaEvolution(defaultTableOptions(tempFile.getAbsolutePath()));
+
+    // These partitions were written before name was renamed to first_name and never rewritten.
+    tEnv.executeSql("alter table t1 set ('read.source-v2.enabled' = 'true')");
+    checkAnswer("select uuid, first_name from t1 where `partition` in ('par0', 'par4')",
+        "+I[id0, Indica]", "+I[id7, Bob]", "+I[id8, Han]");
   }
 
   @Test

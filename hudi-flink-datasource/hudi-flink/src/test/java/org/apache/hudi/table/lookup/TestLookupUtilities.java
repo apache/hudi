@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
@@ -36,6 +37,7 @@ class TestLookupUtilities {
   @Test
   void testHeapLookupCacheStoresDuplicateKeysAndClears() throws Exception {
     HeapLookupCache cache = new HeapLookupCache();
+    assertFalse(cache.supportsRowReuse());
     RowData key = GenericRowData.of(1);
     RowData first = GenericRowData.of("first");
     RowData second = GenericRowData.of("second");
@@ -60,8 +62,8 @@ class TestLookupUtilities {
     HoodieLookupFunction function = mock(HoodieLookupFunction.class);
 
     assertInstanceOf(LookupFunctionProvider.class,
-        LookupRuntimeProviderFactory.create(function, false, 1));
+        LookupRuntimeProviderFactory.create(function, false));
     assertInstanceOf(AsyncLookupFunctionProvider.class,
-        LookupRuntimeProviderFactory.create(function, true, 3));
+        LookupRuntimeProviderFactory.create(function, true));
   }
 }

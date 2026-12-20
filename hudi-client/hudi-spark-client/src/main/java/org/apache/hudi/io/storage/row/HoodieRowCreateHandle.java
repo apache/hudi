@@ -18,10 +18,12 @@
 
 package org.apache.hudi.io.storage.row;
 
+import org.apache.hudi.BaseSparkInternalRecordContext;
 import org.apache.hudi.SparkAdapterSupport$;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.model.HoodieInternalRow;
 import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordDelegate;
@@ -36,18 +38,24 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieInsertException;
+import org.apache.hudi.io.SecondaryIndexStreamingTracker;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.spark.sql.HoodieInternalRowUtils;
+import org.apache.spark.sql.HoodieUnsafeRowUtils;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.unsafe.types.UTF8String;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -80,6 +88,8 @@ public class HoodieRowCreateHandle implements Serializable {
   protected final HoodieInternalRowFileWriter fileWriter;
   protected final WriteStatus writeStatus;
   private final HoodieRecordLocation newRecordLocation;
+  // the secondary indexes whose stats the handle tracks, with the path of their source field in the rows
+  private final List<Pair<String, HoodieUnsafeRowUtils.NestedFieldPath>> secondaryIndexFields;
 
   public HoodieRowCreateHandle(HoodieTable table,
                                HoodieWriteConfig writeConfig,
@@ -132,6 +142,7 @@ public class HoodieRowCreateHandle implements Serializable {
     writeStatus.setPartitionPath(partitionPath);
     writeStatus.setFileId(fileId);
     writeStatus.setStat(new HoodieWriteStat());
+    this.secondaryIndexFields = initSecondaryIndexStats(structType);
     try {
       HoodiePartitionMetadata partitionMetadata =
           new HoodiePartitionMetadata(
@@ -228,6 +239,9 @@ public class HoodieRowCreateHandle implements Serializable {
       InternalRow updatedRow = SparkAdapterSupport$.MODULE$.sparkAdapter().createInternalRow(metaFields, row, true);
       try {
         fileWriter.writeRow(recordKey, updatedRow);
+        if (!secondaryIndexFields.isEmpty()) {
+          trackSecondaryIndexStats(recordKey.toString(), row);
+        }
         // NOTE: To avoid conversion on the hot-path we only convert [[UTF8String]] into [[String]]
         //       in cases when successful records' writes are being tracked
         HoodieRecordDelegate recordDelegate = writeStatus.isTrackingSuccessfulWrites()
@@ -256,6 +270,39 @@ public class HoodieRowCreateHandle implements Serializable {
     } catch (Exception e) {
       writeStatus.setGlobalError(e);
       throw new HoodieException("Exception thrown while writing spark InternalRows to file ", e);
+    }
+  }
+
+  /**
+   * Returns the secondary indexes whose stats the handle tracks for the streaming metadata update, with the path of
+   * their source field in the rows. Every row the handle writes is a new record of a new file group, so it adds one entry
+   * to each index. Rows written with their metadata preserved, as clustering does, keep their secondary keys and need
+   * no entry. Rows without a record key, or without their partition columns, are not tracked: the streaming update
+   * reads their entries from the file the handle wrote.
+   */
+  private List<Pair<String, HoodieUnsafeRowUtils.NestedFieldPath>> initSecondaryIndexStats(StructType structType) {
+    if (shouldPreserveHoodieMetadata) {
+      writeStatus.getIndexStats().setSecondaryKeysPreserved(true);
+      return Collections.emptyList();
+    }
+    if (metaFieldsMode != MetaFieldsMode.ALL || writeConfig.shouldDropPartitionColumns()
+        || !writeConfig.isMetadataStreamingWritesEnabled(table.getMetaClient().getTableConfig().getTableVersion())) {
+      return Collections.emptyList();
+    }
+    List<Pair<String, HoodieUnsafeRowUtils.NestedFieldPath>> indexFields = new ArrayList<>();
+    for (HoodieIndexDefinition indexDefinition : SecondaryIndexStreamingTracker.getSecondaryIndexDefinitions(table.getMetaClient())) {
+      writeStatus.getIndexStats().initSecondaryIndexStats(indexDefinition.getIndexName());
+      scala.Option<HoodieUnsafeRowUtils.NestedFieldPath> fieldPath = HoodieInternalRowUtils.getCachedPosList(structType, indexDefinition.getSourceFieldsKey());
+      indexFields.add(Pair.of(indexDefinition.getIndexName(), fieldPath.isDefined() ? fieldPath.get() : null));
+    }
+    return indexFields;
+  }
+
+  private void trackSecondaryIndexStats(String recordKey, InternalRow row) {
+    for (Pair<String, HoodieUnsafeRowUtils.NestedFieldPath> indexField : secondaryIndexFields) {
+      // the same value as the create handle takes from a Spark record, null when the row does not have the field
+      Object secondaryKey = indexField.getRight() == null ? null : BaseSparkInternalRecordContext.getFieldValueFromInternalRowAsJava(row, indexField.getRight());
+      writeStatus.getIndexStats().addSecondaryIndexStats(indexField.getLeft(), recordKey, secondaryKey == null ? null : secondaryKey.toString(), false);
     }
   }
 
