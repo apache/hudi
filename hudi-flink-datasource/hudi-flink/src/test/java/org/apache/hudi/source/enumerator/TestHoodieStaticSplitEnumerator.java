@@ -18,12 +18,18 @@
 
 package org.apache.hudi.source.enumerator;
 
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.split.DefaultHoodieSplitProvider;
 import org.apache.hudi.source.split.GlobalHoodieSplitProvider;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.SplitRequestEvent;
+import org.apache.hudi.source.split.TableStateEvent;
 import org.apache.hudi.source.split.assign.HoodieSplitNumberAssigner;
+import org.apache.hudi.storage.StoragePath;
 
 import lombok.Getter;
 import org.apache.flink.api.connector.source.ReaderInfo;
@@ -49,6 +55,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 /**
  * Test cases for {@link HoodieStaticSplitEnumerator}.
@@ -126,19 +135,24 @@ public class TestHoodieStaticSplitEnumerator {
 
   @Test
   public void testAddSplitsBack() {
-    splitProvider.onDiscoveredSplits(Arrays.asList(split1));
+    HoodieScanContext scanContext = mock(HoodieScanContext.class);
+    enumerator = new HoodieStaticSplitEnumerator("test-table", context, splitProvider, scanContext, false);
+    discover("first", split2);
     enumerator.start();
-
-    context.registerReader(new ReaderInfo(0, "localhost"));
+    ReaderInfo reader = new ReaderInfo(0, "localhost");
+    context.registerReader(reader);
+    enumerator.addReader(0);
     enumerator.handleSplitRequest(0, "localhost");
 
-    context.registerReader(new ReaderInfo(1, "localhost"));
-    enumerator.handleSplitRequest(1, "localhost");
-
-    // Simulate reader failure - add splits back
-    enumerator.addSplitsBack(Arrays.asList(split1), 0);
-
+    context.unregisterReader(0);
+    enumerator.addSplitsBack(List.of(split2), 0);
     assertEquals(1, splitProvider.pendingSplitCount(), "Split should be added back to provider");
+    context.registerReader(reader, 1);
+    enumerator.addReader(0);
+    assertEquals(List.of("first"), context.tableStateVersions.get(Pair.of(0, 1)));
+    verify(scanContext, never()).loadCurrentReaderTableState();
+    enumerator.handleSplitRequest(0, "localhost");
+    assertEquals(List.of(split2, split2), context.getAssignedSplits().get(0));
   }
 
   @Test
@@ -155,6 +169,55 @@ public class TestHoodieStaticSplitEnumerator {
     HoodieSplitEnumeratorState state = enumerator.snapshotState(1L);
 
     assertNotNull(state, "Snapshot state should not be null");
+  }
+
+  @Test
+  void testPushesCurrentTableStateOncePerReader() {
+    discover("first", split1, split2, split3);
+    enumerator.start();
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    context.registerReader(new ReaderInfo(1, "localhost"));
+    enumerator.addReader(0);
+    enumerator.addReader(1);
+    context.registerReader(new ReaderInfo(1, "other-host"), 1);
+    assertTrue(context.tableStateVersions.isEmpty());
+
+    enumerator.handleSplitRequest(1, "localhost");
+    enumerator.handleSplitRequest(1, "localhost");
+    assertEquals(2, context.getAssignedSplits().get(1).size());
+    assertEquals(Map.of(Pair.of(1, 0), List.of("first"), Pair.of(1, 1), List.of("first")), context.tableStateVersions);
+
+    discover("second", createTestSplit(5, "file5"));
+    // Reader 0 claims a split discovered with the previous state.
+    enumerator.handleSplitRequest(0, "localhost");
+    assertEquals(List.of(split2), context.getAssignedSplits().get(0));
+    assertEquals(List.of("second"), context.tableStateVersions.get(Pair.of(0, 0)));
+    assertEquals(List.of("first"), context.tableStateVersions.get(Pair.of(1, 0)));
+    enumerator.handleSplitRequest(1, "localhost");
+    assertEquals(List.of("first", "second"), context.tableStateVersions.get(Pair.of(1, 0)));
+    assertEquals(List.of("first", "second"), context.tableStateVersions.get(Pair.of(1, 1)));
+  }
+
+  @Test
+  void testLateAttemptReceivesTableStateForReplayedSplit() {
+    discover("first", split2);
+    enumerator.start();
+    ReaderInfo reader = new ReaderInfo(0, "localhost");
+    context.registerReader(reader, 2);
+    enumerator.addReader(0);
+    enumerator.handleSplitRequest(0, "localhost");
+
+    // Flink replays the first attempt's assignment without calling addReader for the speculative attempt.
+    context.registerReader(reader, 3);
+    enumerator.handleSourceEvent(0, 3, new SplitRequestEvent(Collections.emptyList(), "localhost"));
+    assertEquals(List.of(split2), context.getAssignedSplits().get(0));
+    assertEquals(Map.of(Pair.of(0, 2), List.of("first"), Pair.of(0, 3), List.of("first")), context.tableStateVersions);
+  }
+
+  private void discover(String version, HoodieSourceSplit... splits) {
+    HoodieTableConfig config = new HoodieTableConfig();
+    config.getProps().setProperty("version", version);
+    enumerator.addDiscoveredSplits(Arrays.asList(splits), TableState.of(new StoragePath("/table"), config, Option.empty(), Option.empty()));
   }
 
   @Test
@@ -215,7 +278,7 @@ public class TestHoodieStaticSplitEnumerator {
     splitProvider.onDiscoveredSplits(Arrays.asList(split1));
     enumerator.start();
 
-    context.registerReader(new ReaderInfo(1, "localhost"));
+    context.registerReader(new ReaderInfo(1, "localhost"), 1);
 
     SplitRequestEvent event = new SplitRequestEvent(Collections.emptyList(), "localhost");
     enumerator.handleSourceEvent(1, 1, event);
@@ -301,12 +364,42 @@ public class TestHoodieStaticSplitEnumerator {
 
   @Test
   public void testGlobalProviderAddSplitsBackAfterOtherReadersGotNoMoreSplits() {
-    // Failure recovery once the pool has already been drained and some readers have finished:
-    // the split a failed reader hands back must land in the shared pool and stay claimable by a
-    // subtask that is neither the failed one nor an already-finished one. Under per-subtask
-    // pinning it would instead be re-pinned to hash(fileId), possibly a reader that is already
-    // done, and never be read.
     GlobalHoodieSplitProvider globalProvider = new GlobalHoodieSplitProvider();
+    HoodieStaticSplitEnumerator globalEnumerator = returnSplitFromFailedReader(globalProvider);
+
+    // Reader 2, which has neither failed nor finished, claims it.
+    globalEnumerator.handleSplitRequest(2, "localhost");
+
+    assertEquals(Collections.singletonList(split1), context.getAssignedSplits().get(2),
+        "A different, still-running subtask should claim the returned split");
+    assertFalse(context.getNoMoreSplitsSignaled().contains(2),
+        "Reader 2 got the returned split, so it should not be told no-more-splits");
+    assertEquals(0, globalProvider.pendingSplitCount(), "Pool should be drained again");
+  }
+
+  @Test
+  public void testPinningGlobalProviderAddSplitsBackServedToRestartedSubtask() {
+    GlobalHoodieSplitProvider globalProvider = new GlobalHoodieSplitProvider(true);
+    HoodieStaticSplitEnumerator globalEnumerator = returnSplitFromFailedReader(globalProvider);
+
+    // Reader 2, which has neither failed nor finished, does not get it.
+    globalEnumerator.handleSplitRequest(2, "localhost");
+    assertFalse(context.getAssignedSplits().containsKey(2),
+        "A surviving subtask should not claim the returned split");
+    assertTrue(context.getNoMoreSplitsSignaled().contains(2),
+        "Reader 2 should be told no-more-splits");
+
+    // The restarted reader 0 asks again and gets its split back.
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    globalEnumerator.handleSplitRequest(0, "localhost");
+    assertEquals(Arrays.asList(split1, split1), context.getAssignedSplits().get(0),
+        "The restarted subtask should get the returned split again");
+    assertFalse(context.getNoMoreSplitsSignaled().contains(0),
+        "Reader 0 got the returned split, so it should not be told no-more-splits");
+    assertEquals(0, globalProvider.pendingSplitCount(), "Pool should be drained again");
+  }
+
+  private HoodieStaticSplitEnumerator returnSplitFromFailedReader(GlobalHoodieSplitProvider globalProvider) {
     HoodieStaticSplitEnumerator globalEnumerator =
         new HoodieStaticSplitEnumerator("test-table", context, globalProvider);
     globalProvider.onDiscoveredSplits(Collections.singletonList(split1));
@@ -324,17 +417,8 @@ public class TestHoodieStaticSplitEnumerator {
     // Reader 0 fails mid-split and its split is returned.
     context.unregisterReader(0);
     globalEnumerator.addSplitsBack(Collections.singletonList(split1), 0);
-    assertEquals(1, globalProvider.pendingSplitCount(),
-        "Returned split should be back in the shared pool");
-
-    // Reader 2, which has neither failed nor finished, claims it.
-    globalEnumerator.handleSplitRequest(2, "localhost");
-
-    assertEquals(Collections.singletonList(split1), context.getAssignedSplits().get(2),
-        "A different, still-running subtask should claim the returned split");
-    assertFalse(context.getNoMoreSplitsSignaled().contains(2),
-        "Reader 2 got the returned split, so it should not be told no-more-splits");
-    assertEquals(0, globalProvider.pendingSplitCount(), "Pool should be drained again");
+    assertEquals(1, globalProvider.pendingSplitCount(), "Returned split should be pending");
+    return globalEnumerator;
   }
 
   private HoodieSourceSplit createTestSplit(int splitNum, String fileId) {
@@ -356,6 +440,8 @@ public class TestHoodieStaticSplitEnumerator {
    */
   private static class MockSplitEnumeratorContext implements SplitEnumeratorContext<HoodieSourceSplit> {
     private final Map<Integer, ReaderInfo> registeredReaders = new HashMap<>();
+    private final Map<Integer, Map<Integer, ReaderInfo>> readerAttempts = new HashMap<>();
+    private final Map<Pair<Integer, Integer>, List<String>> tableStateVersions = new HashMap<>();
     @Getter
     private final Map<Integer, List<HoodieSourceSplit>> assignedSplits = new HashMap<>();
     @Getter
@@ -372,11 +458,23 @@ public class TestHoodieStaticSplitEnumerator {
     }
 
     public void registerReader(ReaderInfo readerInfo) {
-      registeredReaders.put(readerInfo.getSubtaskId(), readerInfo);
+      registerReader(readerInfo, 0);
+    }
+
+    public void registerReader(ReaderInfo readerInfo, int attemptNumber) {
+      int subtaskId = readerInfo.getSubtaskId();
+      registeredReaders.putIfAbsent(subtaskId, readerInfo);
+      readerAttempts.computeIfAbsent(subtaskId, ignored -> new HashMap<>()).put(attemptNumber, readerInfo);
     }
 
     public void unregisterReader(int subtaskId) {
       registeredReaders.remove(subtaskId);
+      readerAttempts.remove(subtaskId);
+    }
+
+    @Override
+    public Map<Integer, Map<Integer, ReaderInfo>> registeredReadersOfAttempts() {
+      return readerAttempts;
     }
 
     @Override
@@ -385,8 +483,15 @@ public class TestHoodieStaticSplitEnumerator {
     }
 
     @Override
-    public void sendEventToSourceReader(int subtaskId, org.apache.flink.api.connector.source.SourceEvent event) {
-      // No-op for testing
+    public void sendEventToSourceReader(int subtaskId, SourceEvent event) {
+      throw new UnsupportedOperationException("Concurrent reader attempts require an attempt number");
+    }
+
+    @Override
+    public void sendEventToSourceReader(int subtaskId, int attemptNumber, SourceEvent event) {
+      assertTrue(readerAttempts.get(subtaskId).containsKey(attemptNumber));
+      String version = ((TableStateEvent) event).getTableState().getTableConfig().getProps().getProperty("version");
+      tableStateVersions.computeIfAbsent(Pair.of(subtaskId, attemptNumber), ignored -> new ArrayList<>()).add(version);
     }
 
     @Override

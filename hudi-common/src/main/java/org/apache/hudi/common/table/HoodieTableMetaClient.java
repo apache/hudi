@@ -303,12 +303,16 @@ public class HoodieTableMetaClient implements Serializable {
   }
 
   /**
-   * Reloads the index definitions from storage before they are changed. The definitions are written as one file, so a
-   * change applied to the definitions this meta client loaded earlier would drop the definitions that another meta
-   * client of the table wrote since, for example the secondary index definition that the metadata writer registers
-   * during a commit before the commit updates the column stats index definition.
+   * Reloads the index definitions from storage, to see the definitions that another meta client of the table wrote
+   * since this one loaded them. For example the metadata writer registers a secondary index created through write
+   * options with its own meta client, and the write that creates the index must see it to index its own records.
+   *
+   * <p>The definitions are also reloaded before they are changed. They are written as one file, so a change applied
+   * to the definitions this meta client loaded earlier would drop the definitions that another meta client of the
+   * table wrote since, for example the secondary index definition that the metadata writer registers during a commit
+   * before the commit updates the column stats index definition.
    */
-  private void reloadIndexMetadata() {
+  public void reloadIndexMetadata() {
     StoragePath indexDefinitionPath = new StoragePath(getIndexDefinitionPath());
     try {
       Option<byte[]> bytesOpt = FileIOUtils.readDataFromPath(storage, indexDefinitionPath, true);
@@ -1356,6 +1360,22 @@ public class HoodieTableMetaClient implements Serializable {
           this.others.put(key, String.valueOf(value));
         }
       });
+      return this;
+    }
+
+    /**
+     * Carries caller-owned properties into the new table, for keys {@link HoodieTableConfig} does not define. The builder does
+     * not interpret their keys or values.
+     *
+     * @throws IllegalArgumentException for a key (or alternative key) of a defined table config, which the builder sets itself
+     */
+    public TableBuilder setAdditionalProperties(Properties properties) {
+      Set<String> definedKeys = HoodieTableConfig.definedTableConfigs().stream()
+          .flatMap(config -> Stream.concat(Stream.of(config.key()), config.getAlternatives().stream()))
+          .collect(Collectors.toSet());
+      properties.stringPropertyNames().forEach(key -> checkArgument(!definedKeys.contains(key),
+          () -> "Additional table property " + key + " is a defined table config; set it through the table builder"));
+      this.others.putAll(properties);
       return this;
     }
 

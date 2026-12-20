@@ -59,6 +59,9 @@ import static org.apache.hudi.common.util.CommitUtils.getPartitionAndFileIdWitho
 @ToString(onlyExplicitlyIncluded = true)
 public class ConcurrentOperation {
 
+  /** Extra-metadata key marking an inflight whose write has not yet replaced it with its workload profile. */
+  public static final String WORKLOAD_PROFILE_PENDING_KEY = "hoodie.write.workload.profile.pending";
+
   @Getter
   private WriteOperationType operationType;
   private final HoodieMetadataWrapper metadataWrapper;
@@ -75,6 +78,8 @@ public class ConcurrentOperation {
   private Set<Pair<String, String>> mutatedPartitionAndFileIds = Collections.emptySet();
   @Getter
   private String rolledbackCommit;
+  @Getter
+  private boolean workloadProfilePending;
 
   public ConcurrentOperation(HoodieInstant instant, HoodieTableMetaClient metaClient) throws IOException {
     // Replace inflight compaction and clustering to requested since inflight does not contain the plan.
@@ -104,6 +109,14 @@ public class ConcurrentOperation {
       // This should never happen since we are initializing with commit metadata
       throw new RuntimeException("Failed to initialize ConcurrentOperation for instant: " + instant, e);
     }
+  }
+
+  /** Marked inflight metadata; {@code operation} must not be UNKNOWN, since the timeline reads such an inflight as empty. */
+  public static HoodieCommitMetadata pendingWorkloadProfileMetadata(WriteOperationType operation) {
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    metadata.setOperationType(operation);
+    metadata.addMetadata(WORKLOAD_PROFILE_PENDING_KEY, Boolean.TRUE.toString());
+    return metadata;
   }
 
   public String getInstantActionState() {
@@ -138,6 +151,8 @@ public class ConcurrentOperation {
           if (avroCommitMeta != null) {
             this.mutatedPartitionAndFileIds = getPartitionAndFileIdWithoutSuffixFromSpecificRecord(avroCommitMeta.getPartitionToWriteStats());
             this.operationType = WriteOperationType.fromValue(avroCommitMeta.getOperationType());
+            this.workloadProfilePending = avroCommitMeta.getExtraMetadata() != null
+                && Boolean.parseBoolean(avroCommitMeta.getExtraMetadata().get(WORKLOAD_PROFILE_PENDING_KEY));
           }
           break;
         case ROLLBACK_ACTION:
@@ -200,6 +215,7 @@ public class ConcurrentOperation {
         case LOG_COMPACTION_ACTION:
           this.mutatedPartitionAndFileIds = CommitUtils.getPartitionAndFileIdWithoutSuffix(this.metadataWrapper.getCommitMetadata().getPartitionToWriteStats());
           this.operationType = this.metadataWrapper.getCommitMetadata().getOperationType();
+          this.workloadProfilePending = Boolean.parseBoolean(this.metadataWrapper.getCommitMetadata().getMetadata(WORKLOAD_PROFILE_PENDING_KEY));
           if (this.operationType.equals(WriteOperationType.CLUSTER) || WriteOperationType.isOverwrite(this.operationType)) {
             HoodieReplaceCommitMetadata replaceCommitMetadata = (HoodieReplaceCommitMetadata) this.metadataWrapper.getCommitMetadata();
             mutatedPartitionAndFileIds.addAll(CommitUtils.flattenPartitionToReplaceFileIds(replaceCommitMetadata.getPartitionToReplaceFileIds()));

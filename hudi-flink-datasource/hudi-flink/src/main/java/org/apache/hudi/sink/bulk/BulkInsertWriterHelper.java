@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
@@ -183,6 +184,12 @@ public class BulkInsertWriterHelper implements AutoCloseable {
     if (handles.isEmpty()) {
       return;
     }
+    if (handles.size() == 1) {
+      // Avoid a worker for a serial close while preserving the asynchronous path's exception contract.
+      writeStatusList.add(closeAsync(handles.values().iterator().next(), Runnable::run).join());
+      clearHandles();
+      return;
+    }
     ExecutorService executorService = Executors.newFixedThreadPool(Math.min(handles.size(), 10));
     try {
       List<CompletableFuture<WriteStatus>> futures = handles.values().stream()
@@ -192,14 +199,18 @@ public class BulkInsertWriterHelper implements AutoCloseable {
       // Cancelling queued close tasks can leave handles unclosed and leak resources; wait for every close attempt instead.
       CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0])).join();
       futures.forEach(future -> writeStatusList.add(future.join()));
-      handles.clear();
-      handle = null;
+      clearHandles();
     } finally {
       executorService.shutdown();
     }
   }
 
-  private CompletableFuture<WriteStatus> closeAsync(HoodieRowDataCreateHandle rowCreateHandle, ExecutorService executorService) {
+  private void clearHandles() {
+    handles.clear();
+    handle = null;
+  }
+
+  private CompletableFuture<WriteStatus> closeAsync(HoodieRowDataCreateHandle rowCreateHandle, Executor executor) {
     return CompletableFuture.supplyAsync(() -> {
       try {
         log.info("Closing bulk insert file {}", rowCreateHandle.getFileName());
@@ -207,7 +218,7 @@ public class BulkInsertWriterHelper implements AutoCloseable {
       } catch (IOException e) {
         throw new HoodieIOException("IOE during rowCreateHandle.close()", e);
       }
-    }, executorService);
+    }, executor);
   }
 
   private String getNextFileId() {

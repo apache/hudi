@@ -18,9 +18,12 @@
 
 package org.apache.hudi.source.split;
 
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.table.log.InstantRange;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 
+import lombok.AccessLevel;
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
@@ -69,6 +72,18 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
   // which is the start of next round reading.
   private long consumed = NUM_NO_CONSUMPTION;
 
+  // Attached by the reader for this attempt and omitted from split checkpoints.
+  @Setter
+  @Nullable
+  @ToString.Exclude
+  private transient TableState readerTableState;
+
+  // Derived lazily from basePath for split ordering and omitted from identity and checkpoints.
+  @Getter(AccessLevel.NONE)
+  @EqualsAndHashCode.Exclude
+  @ToString.Exclude
+  private transient volatile String baseFileInstant;
+
   // for failure recovering
   private int fileOffset;
 
@@ -115,5 +130,16 @@ public class HoodieSourceSplit implements SourceSplit, Serializable {
   public void updatePosition(int newFileOffset, long newRecordOffset) {
     fileOffset = newFileOffset;
     consumed = newRecordOffset;
+  }
+
+  String baseFileInstant() {
+    String instant = baseFileInstant;
+    if (instant == null) {
+      String parsed = basePath.isPresent() ? FSUtils.getCommitTime(basePath.get()) : "";
+      // Base-file-only snapshots already hold the same instant in latestCommit.
+      instant = parsed.equals(latestCommit) ? latestCommit : parsed;
+      baseFileInstant = instant;
+    }
+    return instant;
   }
 }

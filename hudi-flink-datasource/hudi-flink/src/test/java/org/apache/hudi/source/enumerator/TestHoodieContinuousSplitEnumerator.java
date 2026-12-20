@@ -26,9 +26,12 @@ import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.split.DefaultHoodieSplitProvider;
 import org.apache.hudi.source.split.HoodieContinuousSplitBatch;
 import org.apache.hudi.source.split.HoodieContinuousSplitDiscover;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.SplitLagInfo;
+import org.apache.hudi.source.split.HoodieContinuousSplitDiscover.UndiscoveredCommits;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSourceSplitStatus;
+import org.apache.hudi.source.split.RestoredSplitsEvent;
 import org.apache.hudi.source.split.SplitRequestEvent;
 import org.apache.hudi.source.split.assign.HoodieSplitNumberAssigner;
 import org.apache.hudi.storage.StoragePath;
@@ -61,6 +64,7 @@ import java.util.function.BiFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -250,6 +254,104 @@ public class TestHoodieContinuousSplitEnumerator {
 
     assertTrue(context.getAssignedSplits().containsKey(0),
         "Should assign splits to requesting reader");
+  }
+
+  @Test
+  public void testSkewedRequestsOnlyPollTheRequestingReader() {
+    splitProvider = Mockito.spy(new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(3)));
+    context = Mockito.spy(context);
+    for (int reader = 0; reader < 3; reader++) {
+      context.registerReader(new ReaderInfo(reader, "localhost"));
+    }
+    splitProvider.onDiscoveredSplits(Collections.singletonList(split2));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    enumerator.handleSplitRequest(0, "localhost");
+    Mockito.clearInvocations(splitProvider);
+    enumerator.handleSourceEvent(1,
+        new SplitRequestEvent(Collections.emptyList(), Collections.emptyList(), "localhost"));
+    Mockito.verify(splitProvider, Mockito.never()).getNext(0, "localhost");
+    Mockito.verify(splitProvider).getNext(1, "localhost");
+    Mockito.verify(context, Mockito.never()).registeredReaders();
+
+    enumerator.handleSplitRequest(2, "localhost");
+    assertEquals(Collections.singletonMap(2, Collections.singletonList(split2)), context.getAssignedSplits());
+  }
+
+  @Test
+  public void testSplitDiscoveredWhileSubscribing() {
+    splitProvider = Mockito.spy(splitProvider);
+    Mockito.doAnswer(invocation -> {
+      splitProvider.onDiscoveredSplits(Collections.singletonList(split1));
+      return invocation.callRealMethod();
+    }).when(splitProvider).isAvailable();
+    context.registerReader(new ReaderInfo(0, "localhost"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    enumerator.handleSplitRequest(0, "localhost");
+    assertEquals(Collections.singletonMap(0, Collections.singletonList(split1)), context.getAssignedSplits());
+  }
+
+  @Test
+  public void testUnregisteredRequesterLeavesSplitForReplacement() {
+    splitProvider.onDiscoveredSplits(Collections.singletonList(split1));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    enumerator.handleSplitRequest(0, "old-host");
+    assertTrue(context.getAssignedSplits().isEmpty());
+    assertEquals(1, splitProvider.pendingSplitCount());
+
+    context.registerReader(new ReaderInfo(0, "replacement"));
+    enumerator.addReader(0);
+    enumerator.handleSplitRequest(0, "replacement");
+    assertEquals(Collections.singletonMap(0, Collections.singletonList(split1)), context.getAssignedSplits());
+  }
+
+  @Test
+  public void testCopyReaderRegistryOnlyWhenWorkIsAvailable() {
+    splitProvider = new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(3));
+    HoodieSourceSplit split0 = createTestSplit(0, "file0");
+    splitProvider.onDiscoveredSplits(Arrays.asList(split0, split1, split2));
+    for (int reader = 0; reader < 3; reader++) {
+      assertTrue(splitProvider.getNext(reader, null).isPresent());
+    }
+    assertEquals(0, splitProvider.pendingSplitCount());
+
+    List<Runnable> coordinatorCallbacks = new ArrayList<>();
+    context = Mockito.spy(new MockSplitEnumeratorContext() {
+      @Override
+      public void runInCoordinatorThread(Runnable runnable) {
+        coordinatorCallbacks.add(runnable);
+      }
+    });
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+
+    for (int reader = 0; reader < 3; reader++) {
+      context.registerReader(new ReaderInfo(reader, "localhost"));
+      enumerator.handleSourceEvent(reader,
+          new SplitRequestEvent(Collections.emptyList(), Collections.emptyList(), "localhost"));
+    }
+    context.unregisterReader(0);
+    enumerator.handleSplitRequest(2, "localhost");
+    Mockito.verify(context, Mockito.never()).registeredReaders();
+    assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
+
+    context.registerReader(new ReaderInfo(0, "replacement"));
+    enumerator.addReader(0);
+    context.unregisterReader(1);
+    splitProvider.onDiscoveredSplits(Collections.singletonList(split0));
+    assertEquals(1, coordinatorCallbacks.size());
+    coordinatorCallbacks.get(0).run();
+
+    Mockito.verify(context).registeredReaders();
+    assertTrue(context.getAssignedSplits().isEmpty());
+    enumerator.handleSplitRequest(0, "replacement");
+    assertEquals(Collections.singletonMap(0, Collections.singletonList(split0)), context.getAssignedSplits());
+    assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
   }
 
   @Test
@@ -476,14 +578,16 @@ public class TestHoodieContinuousSplitEnumerator {
 
   @Test
   public void testLagMetricsTrackDiscoveredSplitsUntilFinished() {
-    splitDiscover.setSplitCompletionTime(split1, Instant.parse("2023-12-01T10:00:00Z"));
-    splitDiscover.setSplitCompletionTime(split2, Instant.parse("2023-12-01T10:00:00Z"));
+    splitDiscover.setSplitLagInfo(split1, new SplitLagInfo(Collections.singleton("c1"), Instant.parse("2023-12-01T10:00:00Z")));
+    splitDiscover.setSplitLagInfo(split2, new SplitLagInfo(Collections.singleton("c1"), Instant.parse("2023-12-01T10:00:00Z")));
     splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Arrays.asList(split1, split2), "20231201000000000", "20231201120000000"));
     enumerator = new HoodieContinuousSplitEnumerator(
         TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.empty());
     enumerator.start();
     metricContext.executeAsyncCallbacks();
+    assertEquals(2L, lagMetricGroup.gauge("pendingSplits"));
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
 
     enumerator.handleSourceEvent(0, new SplitRequestEvent(
         Collections.singletonList(split1.splitId()),
@@ -491,13 +595,22 @@ public class TestHoodieContinuousSplitEnumerator {
         null));
 
     assertEquals(1L, lagMetricGroup.gauge("pendingSplits"));
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
+
+    enumerator.handleSourceEvent(0, new SplitRequestEvent(
+        Collections.singletonList(split2.splitId()),
+        Collections.singletonList(split2.trackingKey()),
+        null));
+
+    assertEquals(0L, lagMetricGroup.gauge("pendingSplits"));
+    assertEquals(0L, lagMetricGroup.gauge("pendingCommits"));
   }
 
   @Test
   public void testDiscoveredSplitsArePublishedBeforeTheirLagInfoIsResolved() {
-    splitDiscover.setSplitCompletionTime(split1, Instant.parse("2023-12-01T10:00:00Z"));
+    splitDiscover.setSplitLagInfo(split1, new SplitLagInfo(Collections.singleton("c1"), Instant.parse("2023-12-01T10:00:00Z")));
     List<Integer> publishedSplitsOnLagInfo = new ArrayList<>();
-    splitDiscover.setOnSplitTimeLookup(() -> publishedSplitsOnLagInfo.add(splitProvider.pendingSplitCount()));
+    splitDiscover.setOnSplitLagInfoLookup(() -> publishedSplitsOnLagInfo.add(splitProvider.pendingSplitCount()));
     splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Arrays.asList(split1, split2), "20231201000000000", "20231201120000000"));
     enumerator = new HoodieContinuousSplitEnumerator(
@@ -508,19 +621,21 @@ public class TestHoodieContinuousSplitEnumerator {
 
     assertEquals(Collections.singletonList(2), publishedSplitsOnLagInfo, "the lag info is resolved after the splits are published");
     assertEquals(2L, lagMetricGroup.gauge("pendingSplits"));
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
   }
 
   @Test
   public void testLagMetricsReportUndiscoveredCommits() {
     splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Collections.singletonList(split1), "20231201000000000", "20231201120000000"));
-    splitDiscover.setUndiscoveredTime(Instant.parse("2023-12-01T13:00:00Z"));
+    splitDiscover.setUndiscoveredCommits(new UndiscoveredCommits(2, Instant.parse("2023-12-01T13:00:00Z")));
     enumerator = new HoodieContinuousSplitEnumerator(
         TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.empty());
     enumerator.start();
 
     metricContext.executeAsyncCallbacks();
 
+    assertEquals(2L, lagMetricGroup.gauge("pendingCommits"));
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
   }
 
@@ -577,7 +692,7 @@ public class TestHoodieContinuousSplitEnumerator {
 
   @Test
   public void testLagInfoOfRestoredSplitsIsResolvedWhenTheEnumeratorStarts() {
-    splitDiscover.setSplitCompletionTime(split1, Instant.parse("2023-12-01T10:00:00Z"));
+    splitDiscover.setSplitLagInfo(split1, new SplitLagInfo(Collections.singleton("c1"), Instant.parse("2023-12-01T10:00:00Z")));
     HoodieSplitEnumeratorState state = new HoodieSplitEnumeratorState(
         Collections.singletonList(new HoodieSourceSplitState(split1, HoodieSourceSplitStatus.UNASSIGNED)),
         Option.of("20231201000000000"), Option.of("20231201120000000"));
@@ -587,12 +702,38 @@ public class TestHoodieContinuousSplitEnumerator {
     enumerator.start();
 
     metricContext.executeAsyncCallbacks();
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
   }
 
   @Test
+  public void testRestoreResolvesPendingAndReaderSplitsTogether() {
+    for (int i = 0; i < 3; i++) {
+      metricContext.registerReader(new ReaderInfo(i, "localhost"));
+    }
+    AtomicInteger lookups = new AtomicInteger();
+    splitDiscover.setOnSplitLagInfoLookup(lookups::incrementAndGet);
+    HoodieSourceSplit queued = createTestSplit(3, "file3");
+    splitProvider.onDiscoveredSplits(Collections.singletonList(queued));
+    for (HoodieSourceSplit split : Arrays.asList(split1, split2, queued)) {
+      splitDiscover.setSplitLagInfo(split, new SplitLagInfo(Collections.singleton(split.getFileId()), Instant.EPOCH));
+    }
+    HoodieSplitEnumeratorState state = new HoodieSplitEnumeratorState(
+        splitProvider.state(), Option.of("20231201000000000"), Option.of("20231201120000000"));
+    enumerator = new HoodieContinuousSplitEnumerator(TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.of(state));
+    enumerator.start();
+    enumerator.handleSourceEvent(0, new RestoredSplitsEvent(Collections.singletonList(split1)));
+    enumerator.handleSourceEvent(1, new RestoredSplitsEvent(Collections.singletonList(split2)));
+    assertEquals(3L, lagMetricGroup.gauge("pendingSplits"));
+    enumerator.handleSourceEvent(2, new SplitRequestEvent());
+    metricContext.executeAsyncCallbacks();
+    assertEquals(1, lookups.get());
+    assertEquals(3L, lagMetricGroup.gauge("pendingCommits"));
+  }
+
+  @Test
   public void testRestoredSplitFinishedBeforeItsLagInfoIsResolvedIsNotCounted() {
-    splitDiscover.setSplitCompletionTime(split1, Instant.parse("2023-12-01T10:00:00Z"));
+    splitDiscover.setSplitLagInfo(split1, new SplitLagInfo(Collections.singleton("c1"), Instant.parse("2023-12-01T10:00:00Z")));
     HoodieSplitEnumeratorState state = new HoodieSplitEnumeratorState(
         Collections.singletonList(new HoodieSourceSplitState(split1, HoodieSourceSplitStatus.UNASSIGNED)),
         Option.of("20231201000000000"), Option.of("20231201120000000"));
@@ -608,11 +749,12 @@ public class TestHoodieContinuousSplitEnumerator {
     metricContext.executeAsyncCallbacks();
 
     assertEquals(0L, lagMetricGroup.gauge("pendingSplits"));
+    assertEquals(0L, lagMetricGroup.gauge("pendingCommits"));
   }
 
   @Test
   public void testDiscoveryProceedsWhenTheLagInfoFailsToResolve() {
-    splitDiscover.setThrowOnSplitTimeLookup(true);
+    splitDiscover.setThrowOnSplitLagInfoLookup(true);
     splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Arrays.asList(split1, split2), "20231201000000000", "20231201120000000"));
     enumerator = new HoodieContinuousSplitEnumerator(
@@ -628,7 +770,7 @@ public class TestHoodieContinuousSplitEnumerator {
   public void testUndiscoveredCommitsAreRefreshedAfterSplitsArePublished() {
     AtomicInteger pendingSplitsWhenUndiscoveredRefreshed = new AtomicInteger(-1);
     splitDiscover.setOnUndiscoveredCommits(() -> pendingSplitsWhenUndiscoveredRefreshed.set(splitProvider.pendingSplitCount()));
-    splitDiscover.setUndiscoveredTime(Instant.parse("2023-12-01T13:00:00Z"));
+    splitDiscover.setUndiscoveredCommits(new UndiscoveredCommits(1, Instant.parse("2023-12-01T13:00:00Z")));
     splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Arrays.asList(split1, split2), "20231201000000000", "20231201120000000"));
     enumerator = new HoodieContinuousSplitEnumerator(
@@ -638,6 +780,7 @@ public class TestHoodieContinuousSplitEnumerator {
     metricContext.executeAsyncCallbacks();
 
     assertEquals(2, pendingSplitsWhenUndiscoveredRefreshed.get());
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
   }
 
@@ -668,8 +811,8 @@ public class TestHoodieContinuousSplitEnumerator {
   @Test
   public void testSplitsAddedBackAfterFinishResolveLagInfo() {
     AtomicInteger lagInfoCalls = new AtomicInteger(0);
-    splitDiscover.setOnSplitTimeLookup(lagInfoCalls::incrementAndGet);
-    splitDiscover.setSplitCompletionTime(split1, Instant.parse("2023-12-01T10:00:00Z"));
+    splitDiscover.setOnSplitLagInfoLookup(lagInfoCalls::incrementAndGet);
+    splitDiscover.setSplitLagInfo(split1, new SplitLagInfo(Collections.singleton("c1"), Instant.parse("2023-12-01T10:00:00Z")));
     splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Collections.singletonList(split1), "20231201000000000", "20231201120000000"));
     enumerator = new HoodieContinuousSplitEnumerator(
@@ -677,18 +820,21 @@ public class TestHoodieContinuousSplitEnumerator {
     enumerator.start();
     metricContext.executeAsyncCallbacks();
     assertEquals(1, lagInfoCalls.get());
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
     int asyncTasksAfterDiscovery = metricContext.getAsyncCallCount();
 
     // Adding an already-tracked split back must not schedule a redundant lag-info lookup.
     enumerator.addSplitsBack(Collections.singletonList(split1), 0);
     assertEquals(asyncTasksAfterDiscovery, metricContext.getAsyncCallCount());
 
-    // Finish the split, then simulate reader rollback returning it for replay.
+    // The replacement registers before it reports the replayed split as finished.
+    enumerator.addReader(0);
     enumerator.handleSourceEvent(0, new SplitRequestEvent(
         Collections.singletonList(split1.splitId()),
         Collections.singletonList(split1.trackingKey()),
         null));
     assertEquals(0L, lagMetricGroup.gauge("pendingSplits"));
+    assertEquals(0L, lagMetricGroup.gauge("pendingCommits"));
     assertEquals(0L, lagMetricGroup.gauge("readLagSeconds"));
 
     enumerator.addSplitsBack(Collections.singletonList(split1), 0);
@@ -697,6 +843,7 @@ public class TestHoodieContinuousSplitEnumerator {
 
     assertEquals(2, lagInfoCalls.get());
     assertEquals(1L, lagMetricGroup.gauge("pendingSplits"));
+    assertEquals(1L, lagMetricGroup.gauge("pendingCommits"));
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
   }
 
@@ -711,28 +858,35 @@ public class TestHoodieContinuousSplitEnumerator {
         TABLE_NAME, firstContext, splitProvider, splitDiscover, scanContext, Option.empty());
     firstEnumerator.start();
     firstContext.executeAsyncCallbacks();
+    firstContext.registerReader(new ReaderInfo(0, "localhost"));
+    firstEnumerator.handleSplitRequest(0, "localhost");
 
     HoodieEnumeratorStateSerializer serializer = new HoodieEnumeratorStateSerializer();
     byte[] serialized = serializer.serialize(firstEnumerator.snapshotState(1L));
     HoodieSplitEnumeratorState restoredState = serializer.deserialize(serializer.getVersion(), serialized);
+    assertTrue(restoredState.getPendingSplitStates().isEmpty());
 
     // Simulate a JobManager restart where the split-number generator resets and emits 0:file-1 again for a new commit.
     CapturingMetricGroup restoredMetrics = new CapturingMetricGroup();
     MockSplitEnumeratorContext restoredContext = new MockSplitEnumeratorContext(mockMetricGroup(restoredMetrics));
     DefaultHoodieSplitProvider restoredProvider = new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(2));
-    restoredProvider.onDiscoveredSplits(Collections.singletonList(firstSplit));
     MockContinuousSplitDiscover restoredDiscover = new MockContinuousSplitDiscover();
     HoodieSourceSplit secondSplit = createTestSplit(0, "file-1", "20231201110000000");
     assertEquals(firstSplit.splitId(), secondSplit.splitId());
+    restoredDiscover.setSplitLagInfo(firstSplit, new SplitLagInfo(Collections.singleton("20231201100000000"), Instant.parse("2023-12-01T10:00:00Z")));
+    restoredDiscover.setSplitLagInfo(secondSplit, new SplitLagInfo(Collections.singleton("20231201110000000"), Instant.parse("2023-12-01T11:00:00Z")));
     restoredDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Collections.singletonList(secondSplit), "20231201110000000", "20231201110000001"));
 
     HoodieContinuousSplitEnumerator restoredEnumerator = new HoodieContinuousSplitEnumerator(
         TABLE_NAME, restoredContext, restoredProvider, restoredDiscover, scanContext, Option.of(restoredState));
     restoredEnumerator.start();
+    restoredEnumerator.handleSourceEvent(0, new RestoredSplitsEvent(firstContext.getAssignedSplits().get(0)));
+    assertEquals(0, restoredProvider.pendingSplitCount());
     assertEquals(1L, restoredMetrics.gauge("pendingSplits"));
     restoredContext.executeAsyncCallbacks();
     assertEquals(2L, restoredMetrics.gauge("pendingSplits"));
+    assertEquals(2L, restoredMetrics.gauge("pendingCommits"));
 
     // Completing the restored split must leave the newly discovered split still tracked.
     restoredEnumerator.handleSourceEvent(0, new SplitRequestEvent(
@@ -740,19 +894,47 @@ public class TestHoodieContinuousSplitEnumerator {
         Collections.singletonList(firstSplit.trackingKey()),
         null));
     assertEquals(1L, restoredMetrics.gauge("pendingSplits"));
+    assertEquals(1L, restoredMetrics.gauge("pendingCommits"));
 
     restoredEnumerator.handleSourceEvent(0, new SplitRequestEvent(
         Collections.singletonList(secondSplit.splitId()),
         Collections.singletonList(secondSplit.trackingKey()),
         null));
     assertEquals(0L, restoredMetrics.gauge("pendingSplits"));
+    assertEquals(0L, restoredMetrics.gauge("pendingCommits"));
+  }
+
+  @Test
+  public void testAdvancingOffsetKeepsRemainingUndiscoveredCommitsWhenRefreshFails() {
+    Instant completion = Instant.parse("2023-12-01T13:00:00Z");
+    splitDiscover.setUndiscoveredCommits(new UndiscoveredCommits(3, completion));
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(Collections.emptyList(), "a", "a1"));
+    enumerator = new HoodieContinuousSplitEnumerator(TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+    metricContext.executeAsyncCallbacks();
+    assertEquals(3L, lagMetricGroup.gauge("pendingCommits"));
+
+    metricContext.executeAsyncTask(0);
+    Runnable staleRefresh = metricContext.startAsyncTask(2);
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(Collections.singletonList(split1), "b", "b1"));
+    splitDiscover.setSplitLagInfo(split1, new SplitLagInfo(Collections.singleton("b"), completion));
+    splitDiscover.setThrowOnUndiscoveredCommits(true);
+    metricContext.executeAsyncTask(0);
+    metricContext.executeAsyncTask(4); // Split lookup completes before the new refresh.
+    assertEquals(3L, lagMetricGroup.gauge("pendingCommits"));
+    staleRefresh.run();
+    metricContext.executeAsyncTask(3);
+    assertEquals(3L, lagMetricGroup.gauge("pendingCommits"));
+    enumerator.handleSourceEvent(0, new SplitRequestEvent(
+        Collections.singletonList(split1.splitId()), Collections.singletonList(split1.trackingKey()), null));
+    assertEquals(2L, lagMetricGroup.gauge("pendingCommits"));
   }
 
   @Test
   public void testOutOfOrderUndiscoveredCommitsRefreshesIgnoreStaleCallback() {
-    splitDiscover.setUndiscoveredTimeProvider((offset, reload) -> "20231201120000000".equals(offset)
-        ? Instant.parse("2023-12-01T13:00:00Z")
-        : null);
+    splitDiscover.setUndiscoveredCommitsProvider((offset, reload) -> "20231201120000000".equals(offset)
+        ? new UndiscoveredCommits(2, Instant.parse("2023-12-01T13:00:00Z"))
+        : UndiscoveredCommits.EMPTY);
     splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
         Collections.singletonList(split1), "20231201120000000", "20231201120000000"));
     enumerator = new HoodieContinuousSplitEnumerator(
@@ -771,20 +953,23 @@ public class TestHoodieContinuousSplitEnumerator {
 
     // Complete refresh 2 first, then stale refresh 1 in reverse order.
     metricContext.executeAsyncTask(refresh2Task);
+    assertEquals(0L, lagMetricGroup.gauge("pendingCommits"));
     assertEquals(0L, lagMetricGroup.gauge("readLagSeconds"));
 
     metricContext.executeAsyncTask(refresh1Task);
+    assertEquals(0L, lagMetricGroup.gauge("pendingCommits"));
     assertEquals(0L, lagMetricGroup.gauge("readLagSeconds"));
   }
 
   @Test
   public void testCompletedRefreshReportsLagWhileANewerPollIsPending() {
-    splitDiscover.setUndiscoveredTime(Instant.parse("2023-12-01T13:00:00Z"));
+    splitDiscover.setUndiscoveredCommits(new UndiscoveredCommits(3, Instant.parse("2023-12-01T13:00:00Z")));
     enumerator = new HoodieContinuousSplitEnumerator(TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.empty());
     enumerator.start();
     metricContext.executeAsyncTask(0);
     metricContext.executeAsyncTask(0);
     metricContext.executeAsyncTask(1);
+    assertEquals(3L, lagMetricGroup.gauge("pendingCommits"));
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
   }
 
@@ -801,9 +986,9 @@ public class TestHoodieContinuousSplitEnumerator {
         Collections.emptyList(), Option.of("20231201000000000"), Option.of("20231201120000000"));
     splitProvider.onDiscoveredSplits(Arrays.asList(split1, split2));
     AtomicInteger pollCall = new AtomicInteger(0);
-    splitDiscover.setUndiscoveredTimeProvider((offset, reload) -> pollCall.incrementAndGet() == 1
-        ? Instant.parse("2023-12-01T13:00:00Z")
-        : null);
+    splitDiscover.setUndiscoveredCommitsProvider((offset, reload) -> pollCall.incrementAndGet() == 1
+        ? new UndiscoveredCommits(2, Instant.parse("2023-12-01T13:00:00Z"))
+        : UndiscoveredCommits.EMPTY);
     enumerator = new HoodieContinuousSplitEnumerator(
         TABLE_NAME, metricContext, splitProvider, splitDiscover, limitedScanContext, Option.of(state));
     enumerator.start();
@@ -814,10 +999,131 @@ public class TestHoodieContinuousSplitEnumerator {
 
     // Run the newer refresh before the older one.
     metricContext.executeAsyncTask(3);
+    assertEquals(2L, lagMetricGroup.gauge("pendingCommits"));
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
 
     metricContext.executeAsyncTask(2);
+    assertEquals(2L, lagMetricGroup.gauge("pendingCommits"));
     assertTrue(lagMetricGroup.gauge("readLagSeconds") > 0L);
+  }
+
+  @Test
+  public void testSkipsOverlappingDiscoveryUntilCallbackAppliesResult() throws Exception {
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split1), "20231201120000000", "20231201120000000"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, metricContext, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    // Tick 1 completes async discovery, but its coordinator callback has not run yet.
+    Runnable tick1Callback = metricContext.startAsyncTask(0);
+    assertEquals(Collections.singletonList((String) null), splitDiscover.getDiscoveredInstants());
+    assertEquals(0, splitProvider.pendingSplitCount());
+
+    // Tick 2 fires while tick 1's callback is still pending -> skipped without reading stale position.
+    Runnable tick2Callback = metricContext.startAsyncTask(0);
+    assertEquals(Collections.singletonList((String) null), splitDiscover.getDiscoveredInstants());
+
+    // Tick 1 callback applies splits and advances position.
+    tick1Callback.run();
+    assertEquals(1, splitProvider.pendingSplitCount());
+    HoodieSplitEnumeratorState stateAfterTick1 = enumerator.snapshotState(1L);
+    assertEquals(Option.of("20231201120000000"), stateAfterTick1.getLastEnumeratedInstantOffset());
+    int asyncTasksAfterTick1 = metricContext.getAsyncCallCount();
+
+    // Tick 2 callback is a no-op and does not add duplicate splits or schedule extra refreshes.
+    tick2Callback.run();
+    assertEquals(1, splitProvider.pendingSplitCount());
+    assertEquals(asyncTasksAfterTick1, metricContext.getAsyncCallCount());
+
+    // Tick 3 starts after tick 1 callback completed and discovers from the advanced position.
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split2), "20231201130000000", "20231201130000000"));
+    metricContext.executeAsyncTask(0);
+    assertEquals(Arrays.asList(null, "20231201120000000"), splitDiscover.getDiscoveredInstants());
+    assertEquals(2, splitProvider.pendingSplitCount());
+  }
+
+  @Test
+  public void testSkippedCallbackDoesNotReleaseNewerDiscoveryGuard() {
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split1), "20231201120000000", "20231201120000000"));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    Runnable tick1Callback = context.startAsyncTask(0);
+    Runnable tick2SkippedCallback = context.startAsyncTask(0);
+
+    // Tick 1 finishes and releases the guard; tick 3 immediately acquires it before tick 2's callback drains.
+    tick1Callback.run();
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split2), "20231201130000000", "20231201130000000"));
+    Runnable tick3Callback = context.startAsyncTask(0);
+
+    // Draining tick 2's SKIPPED callback must not release tick 3's in-flight guard.
+    tick2SkippedCallback.run();
+    Runnable tick4SkippedCallback = context.startAsyncTask(0);
+    assertEquals(Arrays.asList(null, "20231201120000000"), splitDiscover.getDiscoveredInstants());
+
+    tick3Callback.run();
+    tick4SkippedCallback.run();
+    assertEquals(2, splitProvider.pendingSplitCount());
+  }
+
+  @Test
+  public void testSkipsOverlappingDiscoveryWhilePausedCallbackIsPending() {
+    HoodieScanContext limitedScanContext = HoodieScanContext.builder()
+        .conf(scanContext.getConf())
+        .path(new StoragePath("/tmp/test"))
+        .rowType(TestConfigurations.ROW_TYPE)
+        .startInstant("20231201000000000")
+        .maxPendingSplits(1)
+        .build();
+    splitProvider.onDiscoveredSplits(Arrays.asList(split1, split2));
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, metricContext, splitProvider, splitDiscover, limitedScanContext, Option.empty());
+    enumerator.start();
+
+    // Task 0 is trackSplits for initial splits; task 1 is the periodic discovery task.
+    int asyncCountBeforePolls = metricContext.getAsyncCallCount();
+    Runnable pausedCallback = metricContext.startAsyncTask(1);
+    Runnable skippedCallback = metricContext.startAsyncTask(1);
+
+    pausedCallback.run();
+    // Only the paused tick schedules refreshUndiscovered(true).
+    assertEquals(asyncCountBeforePolls + 1, metricContext.getAsyncCallCount());
+
+    skippedCallback.run();
+    assertEquals(asyncCountBeforePolls + 1, metricContext.getAsyncCallCount());
+    assertTrue(splitDiscover.getDiscoveredInstants().isEmpty());
+
+    // Next tick runs normally once the paused callback has released the guard.
+    metricContext.executeAsyncTask(1);
+    assertEquals(asyncCountBeforePolls + 2, metricContext.getAsyncCallCount());
+  }
+
+  @Test
+  public void testDiscoveryExceptionReleasesGuardForSubsequentDiscovery() {
+    splitDiscover.setThrowException(true);
+    enumerator = new HoodieContinuousSplitEnumerator(
+        TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
+    enumerator.start();
+
+    Runnable failedCallback = context.startAsyncTask(0);
+    Runnable skippedCallback = context.startAsyncTask(0);
+    assertEquals(Collections.singletonList((String) null), splitDiscover.getDiscoveredInstants());
+
+    assertThrows(RuntimeException.class, failedCallback::run);
+    skippedCallback.run();
+
+    // Subsequent discovery succeeds after the failed callback released the guard.
+    splitDiscover.setThrowException(false);
+    splitDiscover.setNextBatch(new HoodieContinuousSplitBatch(
+        Collections.singletonList(split1), "20231201120000000", "20231201120000000"));
+    context.executeAsyncTask(0);
+    assertEquals(Arrays.asList(null, null), splitDiscover.getDiscoveredInstants());
+    assertEquals(1, splitProvider.pendingSplitCount());
   }
 
   private static SplitEnumeratorMetricGroup mockMetricGroup(CapturingMetricGroup tableMetricGroup) {
@@ -873,12 +1179,13 @@ public class TestHoodieContinuousSplitEnumerator {
     private HoodieContinuousSplitBatch nextBatch = HoodieContinuousSplitBatch.EMPTY;
     private boolean throwException = false;
     private String lastDiscoveredInstant;
-    private Instant undiscoveredTime;
-    private BiFunction<String, Boolean, Instant> undiscoveredTimeProvider;
+    private final List<String> discoveredInstants = new ArrayList<>();
+    private UndiscoveredCommits undiscoveredCommits = UndiscoveredCommits.EMPTY;
+    private BiFunction<String, Boolean, UndiscoveredCommits> undiscoveredCommitsProvider;
     private final List<Pair<String, Boolean>> undiscoveredCommitsQueries = new ArrayList<>();
-    private final Map<String, Instant> splitTimes = new HashMap<>();
-    private boolean throwOnSplitTimeLookup = false;
-    private Runnable onSplitTimeLookup = () -> { };
+    private final Map<String, SplitLagInfo> splitLagInfos = new HashMap<>();
+    private boolean throwOnSplitLagInfoLookup = false;
+    private Runnable onSplitLagInfoLookup = () -> { };
     private boolean throwOnUndiscoveredCommits = false;
     private Runnable onUndiscoveredCommits = () -> { };
 
@@ -886,12 +1193,12 @@ public class TestHoodieContinuousSplitEnumerator {
       this.nextBatch = batch;
     }
 
-    public void setUndiscoveredTime(Instant undiscoveredTime) {
-      this.undiscoveredTime = undiscoveredTime;
+    public void setUndiscoveredCommits(UndiscoveredCommits undiscoveredCommits) {
+      this.undiscoveredCommits = undiscoveredCommits;
     }
 
-    public void setUndiscoveredTimeProvider(BiFunction<String, Boolean, Instant> provider) {
-      this.undiscoveredTimeProvider = provider;
+    public void setUndiscoveredCommitsProvider(BiFunction<String, Boolean, UndiscoveredCommits> provider) {
+      this.undiscoveredCommitsProvider = provider;
     }
 
     public void setThrowOnUndiscoveredCommits(boolean throwOnUndiscoveredCommits) {
@@ -906,29 +1213,29 @@ public class TestHoodieContinuousSplitEnumerator {
       return undiscoveredCommitsQueries;
     }
 
-    public void setSplitCompletionTime(HoodieSourceSplit split, Instant lagInfo) {
-      splitTimes.put(split.trackingKey(), lagInfo);
+    public void setSplitLagInfo(HoodieSourceSplit split, SplitLagInfo lagInfo) {
+      splitLagInfos.put(split.trackingKey(), lagInfo);
     }
 
-    public void setThrowOnSplitTimeLookup(boolean throwOnSplitTimeLookup) {
-      this.throwOnSplitTimeLookup = throwOnSplitTimeLookup;
+    public void setThrowOnSplitLagInfoLookup(boolean throwOnSplitLagInfoLookup) {
+      this.throwOnSplitLagInfoLookup = throwOnSplitLagInfoLookup;
     }
 
-    public void setOnSplitTimeLookup(Runnable onSplitTimeLookup) {
-      this.onSplitTimeLookup = onSplitTimeLookup;
+    public void setOnSplitLagInfoLookup(Runnable onSplitLagInfoLookup) {
+      this.onSplitLagInfoLookup = onSplitLagInfoLookup;
     }
 
     @Override
-    public Map<String, Instant> getSplitCompletionTimes(Collection<HoodieSourceSplit> splits) {
-      onSplitTimeLookup.run();
-      if (throwOnSplitTimeLookup) {
+    public Map<String, SplitLagInfo> getSplitLagInfo(Collection<HoodieSourceSplit> splits) {
+      onSplitLagInfoLookup.run();
+      if (throwOnSplitLagInfoLookup) {
         throw new RuntimeException("Mock exception while resolving the lag info");
       }
-      Map<String, Instant> result = new HashMap<>();
+      Map<String, SplitLagInfo> result = new HashMap<>();
       splits.forEach(split -> {
         String key = split.trackingKey();
-        if (splitTimes.containsKey(key)) {
-          result.put(key, splitTimes.get(key));
+        if (splitLagInfos.containsKey(key)) {
+          result.put(key, splitLagInfos.get(key));
         }
       });
       return result;
@@ -942,9 +1249,14 @@ public class TestHoodieContinuousSplitEnumerator {
       return lastDiscoveredInstant;
     }
 
+    public List<String> getDiscoveredInstants() {
+      return discoveredInstants;
+    }
+
     @Override
     public HoodieContinuousSplitBatch discoverSplits(String lastInstant) {
       this.lastDiscoveredInstant = lastInstant;
+      this.discoveredInstants.add(lastInstant);
       if (throwException) {
         throw new RuntimeException("Mock exception during split discovery");
       }
@@ -952,13 +1264,13 @@ public class TestHoodieContinuousSplitEnumerator {
     }
 
     @Override
-    public Instant getOldestUndiscovered(String offset, boolean reloadTimeline) {
+    public UndiscoveredCommits getUndiscoveredCommits(String offset, boolean reloadTimeline) {
       onUndiscoveredCommits.run();
       if (throwOnUndiscoveredCommits) {
         throw new RuntimeException("Mock exception while querying undiscovered commits");
       }
       undiscoveredCommitsQueries.add(Pair.of(offset, reloadTimeline));
-      return undiscoveredTimeProvider != null ? undiscoveredTimeProvider.apply(offset, reloadTimeline) : undiscoveredTime;
+      return undiscoveredCommitsProvider != null ? undiscoveredCommitsProvider.apply(offset, reloadTimeline) : undiscoveredCommits;
     }
   }
 
@@ -1016,14 +1328,18 @@ public class TestHoodieContinuousSplitEnumerator {
       }
     }
 
-    @SuppressWarnings("unchecked")
     public void executeAsyncTask(int index) {
+      startAsyncTask(index).run();
+    }
+
+    @SuppressWarnings("unchecked")
+    public Runnable startAsyncTask(int index) {
       AsyncTask<?> task = asyncTasks.get(index);
       try {
         Object result = task.callable.call();
-        ((BiConsumer<Object, Throwable>) task.handler).accept(result, null);
+        return () -> ((BiConsumer<Object, Throwable>) task.handler).accept(result, null);
       } catch (Exception e) {
-        ((BiConsumer<Object, Throwable>) task.handler).accept(null, e);
+        return () -> ((BiConsumer<Object, Throwable>) task.handler).accept(null, e);
       }
     }
 

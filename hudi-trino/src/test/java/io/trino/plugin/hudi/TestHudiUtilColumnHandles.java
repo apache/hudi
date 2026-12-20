@@ -17,9 +17,15 @@ import io.trino.metastore.HiveType;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hudi.testing.MaxRankRecordMerger;
 import io.trino.plugin.hudi.testing.NonProjectionCompatibleRankMerger;
+import io.trino.plugin.hudi.util.TrinoTypeMapper;
 import io.trino.spi.TrinoException;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.UuidType;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
@@ -27,6 +33,7 @@ import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.util.collection.Pair;
 import org.junit.jupiter.api.Test;
@@ -36,13 +43,20 @@ import java.util.Optional;
 
 import static io.trino.plugin.hudi.HudiUtil.appendMissingSchemaColumns;
 import static io.trino.plugin.hudi.HudiUtil.resolveMergeModeAndStrategyId;
+import static io.trino.plugin.hudi.HudiUtil.toMetadataHiveType;
+import static io.trino.plugin.hudi.HudiUtil.toSchemaTypedColumnHandle;
 import static io.trino.plugin.hudi.HudiUtil.usesNonProjectionCompatibleMerger;
 import static io.trino.plugin.hudi.HudiUtil.validateCustomMergeStrategyId;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.TimeType.TIME_MICROS;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.apache.hudi.common.model.HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -326,6 +340,46 @@ class TestHudiUtilColumnHandles
         assertThat(resolved.getLeft()).isEqualTo(RecordMergeMode.CUSTOM);
         assertThat(resolved.getRight()).isNull();
         assertThat(usesNonProjectionCompatibleMerger(resolved.getLeft(), resolved.getRight(), "")).isFalse();
+    }
+
+    @Test
+    public void testSchemaTypedColumnHandle()
+    {
+        TrinoTypeMapper typeMapper = new TrinoTypeMapper(new TypeOperators());
+        // Types Hive can declare carry their own Hive type
+        assertSchemaTypedColumnHandle(typeMapper, HoodieSchema.create(HoodieSchemaType.STRING), VARCHAR, HiveType.HIVE_STRING);
+        assertSchemaTypedColumnHandle(typeMapper, HoodieSchema.createLocalTimestampMicros(), TIMESTAMP_MICROS, HiveType.HIVE_TIMESTAMP);
+        // Types it cannot declare carry the Hive type of toMetadataHiveType
+        assertSchemaTypedColumnHandle(typeMapper, HoodieSchema.createTimestampMicros(), TIMESTAMP_TZ_MICROS, HiveType.HIVE_TIMESTAMP);
+        assertSchemaTypedColumnHandle(typeMapper, HoodieSchema.createTimeMillis(), TIME_MILLIS, HiveType.HIVE_INT);
+        assertSchemaTypedColumnHandle(typeMapper, HoodieSchema.createUUID(), UuidType.UUID, HiveType.HIVE_STRING);
+    }
+
+    @Test
+    public void testMetadataHiveTypeFallbacks()
+    {
+        // Types Hive can declare translate as they are
+        assertThat(toMetadataHiveType(BIGINT)).isEqualTo(HiveType.HIVE_LONG);
+        assertThat(toMetadataHiveType(new ArrayType(REAL))).isEqualTo(HiveType.valueOf("array<float>"));
+        // Types it cannot fall back to what a Hive sync declares for them, at any depth
+        assertThat(toMetadataHiveType(TIMESTAMP_TZ_MILLIS)).isEqualTo(HiveType.HIVE_TIMESTAMP);
+        assertThat(toMetadataHiveType(TIMESTAMP_TZ_MICROS)).isEqualTo(HiveType.HIVE_TIMESTAMP);
+        assertThat(toMetadataHiveType(TIME_MILLIS)).isEqualTo(HiveType.HIVE_INT);
+        assertThat(toMetadataHiveType(TIME_MICROS)).isEqualTo(HiveType.HIVE_LONG);
+        assertThat(toMetadataHiveType(UuidType.UUID)).isEqualTo(HiveType.HIVE_STRING);
+        assertThat(toMetadataHiveType(RowType.from(List.of(
+                RowType.field("id", UuidType.UUID),
+                RowType.field("at", new ArrayType(TIME_MICROS)),
+                RowType.field("tags", new MapType(VARCHAR, TIMESTAMP_TZ_MICROS, new TypeOperators()))))))
+                .isEqualTo(HiveType.valueOf("struct<id:string,at:array<bigint>,tags:map<string,timestamp>>"));
+    }
+
+    private static void assertSchemaTypedColumnHandle(TrinoTypeMapper typeMapper, HoodieSchema schema, Type expectedType, HiveType expectedHiveType)
+    {
+        HiveColumnHandle handle = toSchemaTypedColumnHandle(HoodieSchemaField.of("col", schema), typeMapper);
+        assertThat(handle.getType()).isEqualTo(expectedType);
+        assertThat(handle.getHiveType()).isEqualTo(expectedHiveType);
+        assertThat(handle.getColumnType()).isEqualTo(HiveColumnHandle.ColumnType.REGULAR);
     }
 
     private static void assertColumnHandle(Schema avroSchema, Type expectedType, HiveType expectedHiveType)

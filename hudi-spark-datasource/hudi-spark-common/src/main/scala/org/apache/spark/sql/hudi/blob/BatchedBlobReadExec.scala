@@ -21,7 +21,6 @@ package org.apache.spark.sql.hudi.blob
 
 import org.apache.hudi.storage.StorageConfiguration
 
-import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -33,7 +32,7 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
  * Reads blob data from storage using [[BatchedBlobReader]] to batch
  * reads efficiently when data is sorted by file and position.
  *
- * Holds pre-extracted `blobAttrName` and `output` rather than the originating
+ * Holds pre-extracted `blobAttr` and `output` rather than the originating
  * [[BatchedBlobRead]]: the logical tree reaches `HoodieFileIndex`, which
  * isn't Serializable and would fail task dispatch on executor send.
  *
@@ -41,33 +40,62 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
  * @param maxGapBytes Maximum gap between reads to batch (from config)
  * @param storageConf Storage configuration for file access
  * @param lookaheadSize Number of rows to buffer for batch detection
- * @param blobAttrName Name of the blob column resolved from the logical plan
+ * @param blobAttr Blob column attribute, located in the child's output by exprId
+ * @param tableBasePath Base path of the Hudi table the blob column comes from, if known
  * @param output Output attributes resolved from the logical plan
  */
 case class BatchedBlobReadExec(child: SparkPlan,
                                 maxGapBytes: Int,
                                 storageConf: StorageConfiguration[_],
                                 lookaheadSize: Int,
-                                blobAttrName: String,
+                                blobAttr: Attribute,
+                                tableBasePath: Option[String],
                                 override val output: Seq[Attribute])
   extends UnaryExecNode {
 
+  def this(child: SparkPlan,
+           maxGapBytes: Int,
+           storageConf: StorageConfiguration[_],
+           lookaheadSize: Int,
+           blobAttrName: String,
+           output: Seq[Attribute]) =
+    this(child, maxGapBytes, storageConf, lookaheadSize, BatchedBlobReadExec.attributeNamed(child, blobAttrName), None, output)
+
   override protected def doExecute(): RDD[InternalRow] = {
+    val ordinal = child.output.indexWhere(_.exprId == blobAttr.exprId)
+    require(ordinal >= 0, s"Blob column $blobAttr is not in the child output ${child.output.mkString("[", ", ", "]")}")
     val childRDD = child.execute()
     // Broadcast storageConf to avoid per-task serialization
-    val broadcastConf: Broadcast[StorageConfiguration[_]] = childRDD.sparkContext.broadcast(storageConf)
+    val broadcastConf = BatchedBlobReader.broadcastStorageConf(childRDD.sparkContext, storageConf)
     // Use direct RDD processing - no DataFrame conversion!
-    BatchedBlobReader.processRDD(
+    BatchedBlobReader.processRDDAtOrdinal(
       childRDD,
       child.schema,
       broadcastConf,
       maxGapBytes,
       lookaheadSize,
-      blobAttrName
+      ordinal,
+      tableBasePath
     )
   }
 
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan = {
     copy(child = newChild)
+  }
+}
+
+object BatchedBlobReadExec {
+  def apply(child: SparkPlan,
+            maxGapBytes: Int,
+            storageConf: StorageConfiguration[_],
+            lookaheadSize: Int,
+            blobAttrName: String,
+            output: Seq[Attribute]): BatchedBlobReadExec =
+    new BatchedBlobReadExec(child, maxGapBytes, storageConf, lookaheadSize, blobAttrName, output)
+
+  private def attributeNamed(child: SparkPlan, name: String): Attribute = {
+    val matches = child.output.filter(_.name == name)
+    require(matches.size == 1, s"Blob column $name must name exactly one child output attribute, found ${matches.size}")
+    matches.head
   }
 }

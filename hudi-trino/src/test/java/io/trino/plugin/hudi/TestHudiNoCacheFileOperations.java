@@ -107,9 +107,10 @@ public class TestHudiNoCacheFileOperations
                 "INNER JOIN " + HUDI_MULTI_FG_PT_V8_MOR + " t2 ON t1.id = t2.id " +
                 "WHERE t2.price <= 102";
 
+        // Both sides read all 4 base files: the stats of DOUBLE columns are not trusted below table version 10
         assertFileSystemAccesses(query,
                 ImmutableMultiset.<FileOperationUtils.FileOperation>builder()
-                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 6)
+                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 8)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 4)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES), 2)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 4)
@@ -119,7 +120,7 @@ public class TestHudiNoCacheFileOperations
 
         assertFileSystemAccesses(query,
                 ImmutableMultiset.<FileOperationUtils.FileOperation>builder()
-                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 6)
+                        .addCopies(new FileOperationUtils.FileOperation("Input.readTail", DATA), 8)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", INDEX_DEFINITION), 4)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", METADATA_TABLE_PROPERTIES), 2)
                         .addCopies(new FileOperationUtils.FileOperation("InputFile.newStream", TABLE_PROPERTIES), 4)

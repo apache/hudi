@@ -552,7 +552,9 @@ public class FlinkOptions extends HoodieConfig {
       .key("read.source-v2.enabled")
       .booleanType()
       .defaultValue(false)
-      .withDescription("Whether to use Flink FLIP27 new source to consume data files.");
+      .withDescription("Whether to use the Flink FLIP-27 source to consume data files. "
+          + "When upgrading a legacy streaming source from individual splits to split batches, restore from a savepoint "
+          + "or an aligned checkpoint. Unaligned checkpoints can contain in-flight splits in the old format.");
 
   @AdvancedConfig
   public static final ConfigOption<Boolean> READ_CDC_FROM_CHANGELOG = ConfigOptions

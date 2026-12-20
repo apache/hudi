@@ -123,6 +123,24 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
 
   def getRequiredFilters: Seq[Filter] = requiredFilters
 
+  /** The instant a scan reads up to: the time travel instant, else the latest completed instant of `metaClient`. */
+  def getQueryTimestamp(metaClient: HoodieTableMetaClient): String = specifiedQueryTimestamp.getOrElse(
+    toScalaOption(metaClient.getCommitsAndCompactionTimeline.filterCompletedInstants.lastInstant)
+      .map(_.requestedTime).getOrElse(HoodieTimeline.INIT_INSTANT_TS))
+
+  def isMORTable: Boolean = isMOR
+
+  def isIncrementalQuery: Boolean = isIncremental
+
+  def isBootstrapTable: Boolean = isBootstrap
+
+  def isMultipleBaseFileFormats: Boolean = isMultipleBaseFileFormatsEnabled
+
+  /** Whether this read merges log records into the base file by row position. */
+  def usesRecordPositions: Boolean = shouldUseRecordPosition
+
+  def hasTimestampMillisField: Boolean = hasTimestampMillisFieldInTableSchema
+
   private val sanitizedTableName = HoodieSchemaUtils.getRecordQualifiedName(tableName)
 
   private def evaluateRequiredFiltersPerRow: Boolean = requiredFilters.nonEmpty && !requiredFiltersAppliedInPlan
@@ -425,9 +443,7 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     // Only a MOR scan is given log files, the only files checked against the committed instants or resolved
     // through schema versions; base files resolve their schema-on-read versions in the parquet reader.
     val tableState = TableState.snapshotOf(metaClient, isMOR, isMOR && internalSchemaOpt.isPresent)
-    val queryTimestamp = specifiedQueryTimestamp.getOrElse(
-      toScalaOption(metaClient.getCommitsAndCompactionTimeline.filterCompletedInstants.lastInstant)
-        .map(_.requestedTime).getOrElse(HoodieTimeline.INIT_INSTANT_TS))
+    val queryTimestamp = getQueryTimestamp(metaClient)
     val readerProps = TypedProperties.copy(metaClient.getTableConfig.getProps)
     options.foreach(kv => readerProps.setProperty(kv._1, kv._2))
     readerProps.put(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), String.valueOf(maxMemoryPerCompaction))

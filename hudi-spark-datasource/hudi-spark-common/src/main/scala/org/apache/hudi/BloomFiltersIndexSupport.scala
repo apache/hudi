@@ -58,9 +58,8 @@ class BloomFiltersIndexSupport(spark: SparkSession,
           }
         }
       }
-      // Each retained slice contributes one filename. Let the next index try if all slices survived.
-      val sliceCount = prunedPartitionsAndFileSlices.iterator.map(_._2.size).sum
-      if (candidateFileNames.size < sliceCount) Some(candidateFileNames.toSet) else None
+      // Each retained slice contributes one filename. If all slices survived, the lookup lets the next index try.
+      Some(candidateFileNames.toSet)
     }
   }
 

@@ -215,7 +215,8 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase with ExclusiveSuite {
       val indexDefs = metaClient.getIndexMetadata.get().getIndexDefinitions
       indexDefs.forEach((indexName, idxDef) => {
         if (indexName == "column_stats") {
-          assertEquals(idxDef.getVersion, HoodieIndexVersion.V1)
+          // The upgrade to version 10 rebuilds the column stats index
+          assertEquals(if (tblVersion < 10) HoodieIndexVersion.V1 else HoodieIndexVersion.V2, idxDef.getVersion)
         } else if (indexName.startsWith("secondary_index_")) {
           assertEquals(idxDef.getVersion.versionCode(), idxVersion)
         }

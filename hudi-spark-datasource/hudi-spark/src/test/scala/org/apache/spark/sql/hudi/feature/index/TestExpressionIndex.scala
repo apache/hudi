@@ -40,7 +40,7 @@ import org.apache.hudi.hive.{HiveSyncTool, HoodieHiveSyncClient}
 import org.apache.hudi.hive.testutils.HiveTestUtil
 import org.apache.hudi.index.HoodieIndex
 import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieIndexVersion, HoodieMetadataPayload, MetadataPartitionType}
-import org.apache.hudi.metadata.HoodieTableMetadataUtil.getPartitionStatsIndexKey
+import org.apache.hudi.metadata.HoodieTableMetadataUtil.{getPartitionStatsIndexKey, PARTITION_NAME_COLUMN_STATS}
 import org.apache.hudi.metadata.stats.{SparkValueMetadataUtils, ValueType}
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.sync.common.HoodieSyncConfig.{META_SYNC_BASE_PATH, META_SYNC_DATABASE_NAME, META_SYNC_NO_PARTITION_METADATA, META_SYNC_TABLE_NAME}
@@ -53,7 +53,7 @@ import org.apache.spark.sql.HoodieCatalystExpressionUtils.resolveExpr
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.Analyzer
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal, Upper}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, InSet, IsNotNull, Literal, Upper}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.execution.FileSourceScanExec
@@ -1630,12 +1630,15 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
         // A query on san_francisco scans one of its two files only if the file stats are read as well
         assertScan(tableName, "hour(ts) = 16", Seq("rider-E"), expectedFiles = 1)
         assertScan(tableName, "hour(ts) IN (2, 16)", Seq("rider-E", "rider-I"), expectedFiles = 2)
+        // So does a range: the partition stats keep san_francisco, hours [16, 23], and the file stats drop its 16
+        assertScan(tableName, "hour(ts) > 20", Seq("rider-A"), expectedFiles = 1)
         assertScan(tableName, "date_format(ts, 'yyyy-MM-dd') = '2023-09-21'", Seq("rider-E"), expectedFiles = 1)
         assertScan(tableName, "to_date(day) = DATE'2023-09-21'", Seq("rider-E"), expectedFiles = 1)
         assertScan(tableName, "to_timestamp(day) = TIMESTAMP'2023-09-21 00:00:00'", Seq("rider-E"), expectedFiles = 1)
 
         // The file lookup alone gives the file counts above, so the partition lookup is checked on its own
         assertPrunedPartitions(tableName, "hour(ts) = 16", Set("city=san_francisco"))
+        assertPrunedPartitions(tableName, "hour(ts) > 20", Set("city=san_francisco"))
         assertPrunedPartitions(tableName, "to_date(day) = DATE'2023-09-23'", Set("city=sao_paulo"))
         assertPrunedPartitions(tableName, "to_timestamp(day) = TIMESTAMP'2023-09-19 00:00:00'", Set("city=chennai", "city=san_francisco"))
       }
@@ -1927,7 +1930,7 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
     }
   }
 
-  test("Test Expression Index Reads Only Filters On Its Own Expression") {
+  test("Test Expression Index Reads Filters On Its Own Expression") {
     withTempDir { tmp =>
       val tableName = generateTableName
       spark.sql(
@@ -1952,6 +1955,7 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
            |""".stripMargin)
       spark.sql(s"CREATE INDEX ts_hour ON $tableName USING column_stats(ts) options(expr='hour')")
       spark.sql(s"CREATE INDEX rider_upper ON $tableName USING column_stats(rider) options(expr='upper')")
+      spark.sql(s"CREATE INDEX driver_lower ON $tableName USING bloom_filters(driver) options(expr='lower')")
 
       withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true",
         "spark.sql.adaptive.enabled" -> "false") {
@@ -1963,8 +1967,25 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
         // Another function of ts, or ts itself, does not read the hour stats
         assertScan(tableName, "minute(ts) = 34", Seq("rider-E"), expectedFiles = 3)
         assertScan(tableName, "ts = '2023-09-21 16:34:26'", Seq("rider-E"), expectedFiles = 3)
-        // Ranges do not read an expression index yet (#20537)
-        assertScan(tableName, "hour(ts) > 12", Seq("rider-A", "rider-C", "rider-D", "rider-E"), expectedFiles = 3)
+        // Ranges read the column stats expression index
+        val afternoon = Seq("rider-A", "rider-C", "rider-D", "rider-E")
+        assertScan(tableName, "hour(ts) > 12", afternoon, expectedFiles = 1)
+        assertScan(tableName, "hour(ts) < 5", Seq("rider-I", "rider-J"), expectedFiles = 1)
+        // Both bounds prune: chennai ends before 3, san_francisco starts after 10
+        assertScan(tableName, "hour(ts) BETWEEN 3 AND 10", Seq("rider-F", "rider-G"), expectedFiles = 1)
+        // The + 1 is what keeps sao_paulo, hours [9, 9]
+        assertScan(tableName, "hour(ts) + 1 >= 10", afternoon ++ Seq("rider-F", "rider-G"), expectedFiles = 2)
+        // An OR of two ranges keeps the files either side may match: chennai and san_francisco
+        assertScan(tableName, "hour(ts) < 5 OR hour(ts) > 20", Seq("rider-A", "rider-C", "rider-I", "rider-J"), expectedFiles = 2)
+        // != drops only a file holding nothing but the value: sao_paulo, hours [9, 9]
+        assertScan(tableName, "hour(ts) != 9", afternoon ++ Seq("rider-I", "rider-J"), expectedFiles = 2)
+        // A LIKE on a prefix reads the bounds too
+        assertScan(tableName, "upper(rider) LIKE 'RIDER-A%'", Seq("rider-A"), expectedFiles = 1)
+        // A bloom filter answers = and IN only: a range is not a key lookup
+        assertScan(tableName, "lower(driver) > 'driver-p'", Seq("rider-G", "rider-I", "rider-J"), expectedFiles = 3)
+
+        // The file lookup alone gives the file counts above, so the partition lookup is checked on its own
+        assertPrunedPartitions(tableName, "hour(ts) > 12", Set("city=san_francisco"))
       }
 
       spark.sql(s"CREATE INDEX ts_date ON $tableName USING column_stats(ts) options(expr='to_date')")
@@ -1974,9 +1995,94 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
         "spark.sql.adaptive.enabled" -> "false") {
         // The optimizer turns a format-less to_date(ts) into CAST(ts AS DATE)
         assertScan(tableName, "to_date(ts) = DATE'2023-09-21'", Seq("rider-E"), expectedFiles = 1)
-        // More than 10 values become an InSet, which does not read an expression index: its DATE values are ints
-        val days = (1 to 11).map(day => f"DATE'2023-09-$day%02d'").mkString(", ")
-        assertScan(tableName, s"date_add(ts, 1) IN ($days)", Seq.empty, expectedFiles = 3)
+        // More than 10 values become an InSet, whose values are internal ones, for ex a DATE is an INT of days. They
+        // compare with the DATE stats: sao_paulo, next days [09-23, 09-24], is dropped
+        val days = (10 to 20).map(day => s"DATE'2023-09-$day'").mkString(", ")
+        val inDays = spark.sql(s"SELECT rider FROM $tableName WHERE date_add(ts, 1) IN ($days)")
+        assertTrue(inDays.queryExecution.optimizedPlan.find(_.expressions.exists(_.find(_.isInstanceOf[InSet]).isDefined)).isDefined)
+        assertScan(tableName, s"date_add(ts, 1) IN ($days)", Seq("rider-A", "rider-C", "rider-D", "rider-I", "rider-J"), expectedFiles = 2)
+        // Under an OR, the to_date index ranges both sides, the InSet one through the constant days of date_add. No
+        // file holds one of the earlier days, and only sao_paulo holds the 23rd
+        val earlierDays = (1 to 11).map(day => f"DATE'2023-09-$day%02d'").mkString(", ")
+        assertScan(tableName, s"date_add(ts, 1) IN ($earlierDays) OR to_date(ts) = DATE'2023-09-23'", Seq("rider-F"), expectedFiles = 1)
+      }
+    }
+  }
+
+  test("Test Identity Expression Index Keeps A File Holding More NULLs Than Values") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      // CREATE INDEX refuses a column stats index without an expression: an identity one comes from the write configs
+      withSQLConf(HoodieMetadataConfig.EXPRESSION_INDEX_ENABLE_PROP.key -> "true",
+        HoodieMetadataConfig.EXPRESSION_INDEX_COLUMN.key -> "fare",
+        HoodieMetadataConfig.EXPRESSION_INDEX_TYPE.key -> PARTITION_NAME_COLUMN_STATS,
+        HoodieMetadataConfig.EXPRESSION_INDEX_OPTIONS.key -> s"expr=${HoodieExpressionIndex.IDENTITY_TRANSFORM}") {
+        spark.sql(
+          s"""CREATE TABLE $tableName (ts STRING, uuid STRING, rider STRING, fare DOUBLE, city STRING) USING HUDI
+             |PARTITIONED BY (city)
+             |LOCATION '${tmp.getCanonicalPath}/$tableName'
+             |TBLPROPERTIES (primaryKey = 'uuid', preCombineField = 'ts')
+             |""".stripMargin)
+        // One base file per partition. The fares of chennai hold three NULLs for one value, those of delhi only NULLs
+        spark.sql(
+          s"""INSERT INTO $tableName VALUES
+             |('2023-09-19 01:33:19','u1','rider-A',CAST(NULL AS DOUBLE),'chennai'),
+             |('2023-09-19 02:38:07','u2','rider-B',CAST(NULL AS DOUBLE),'chennai'),
+             |('2023-09-19 03:40:11','u3','rider-C',CAST(NULL AS DOUBLE),'chennai'),
+             |('2023-09-19 04:45:54','u4','rider-D',10.0,'chennai'),
+             |('2023-09-23 09:42:17','u5','rider-E',100.0,'sao_paulo'),
+             |('2023-09-24 10:15:00','u6','rider-F',CAST(NULL AS DOUBLE),'delhi'),
+             |('2023-09-24 11:20:00','u7','rider-G',CAST(NULL AS DOUBLE),'delhi')
+             |""".stripMargin)
+      }
+      val definitions = createMetaClient(spark, s"${tmp.getCanonicalPath}/$tableName").getIndexMetadata.get.getIndexDefinitions
+      assertEquals(Set("expr_index_fare"), JavaConverters.asScalaSet(definitions.keySet()).toSet)
+      assertEquals(HoodieExpressionIndex.IDENTITY_TRANSFORM, definitions.get("expr_index_fare").getIndexFunction)
+
+      withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true",
+        "spark.sql.adaptive.enabled" -> "false") {
+        // Spark adds `fare IS NOT NULL` to a comparison on fare
+        val comparison = spark.sql(s"SELECT rider FROM $tableName WHERE fare = 10")
+        assertTrue(comparison.queryExecution.optimizedPlan.find(_.expressions.exists(_.find {
+          case IsNotNull(fare: AttributeReference) => fare.name == "fare"
+          case _ => false
+        }.isDefined)).isDefined)
+        assertScan(tableName, "fare = 10", Seq("rider-D"), expectedFiles = 1)
+        assertScan(tableName, "fare < 50", Seq("rider-D"), expectedFiles = 1)
+        assertScan(tableName, "fare IS NOT NULL", Seq("rider-D", "rider-E"), expectedFiles = 2)
+        // The partition lookup is given the filter as written, so the IS NOT NULL is spelled out
+        assertPrunedPartitions(tableName, "fare = 10.0D AND fare IS NOT NULL", Set("city=chennai"))
+        // The row count of the index is its null count plus its value count: only delhi, all NULLs, is dropped
+        assertPrunedPartitions(tableName, "fare IS NOT NULL", Set("city=chennai", "city=sao_paulo"))
+      }
+    }
+  }
+
+  test("Test Expression Index Keeping Every File Slice Leaves The Pruning To Column Stats") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      // One file slice per insert
+      withSQLConf("hoodie.metadata.index.column.stats.enable" -> "true", "hoodie.parquet.small.file.limit" -> "0") {
+        spark.sql(
+          s"""CREATE TABLE $tableName (ts STRING, uuid STRING, rider STRING, fare DOUBLE, city STRING) USING HUDI
+             |PARTITIONED BY (city)
+             |LOCATION '${tmp.getCanonicalPath}/$tableName'
+             |TBLPROPERTIES (type = 'mor', primaryKey = 'uuid', preCombineField = 'ts')
+             |""".stripMargin)
+        spark.sql(s"INSERT INTO $tableName VALUES ('2023-09-23 09:42:17','u1','rider-A',1.0,'sao_paulo')")
+        spark.sql(s"INSERT INTO $tableName VALUES ('2023-09-24 09:00:00','u2','rider-B',2.0,'sao_paulo')")
+        spark.sql(s"CREATE INDEX rider_upper ON $tableName USING column_stats(rider) options(expr='upper')")
+        // The update goes to a log file of the first slice, whose stats, [RIDER-Z], are apart from its base file's
+        spark.sql(s"UPDATE $tableName SET rider = 'rider-Z' WHERE uuid = 'u1'")
+
+        withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true", HoodieMetadataConfig.ENABLE.key -> "true",
+          "spark.sql.adaptive.enabled" -> "false") {
+          // The index drops the log file of the first slice but keeps its base file, hence the slice: it prunes no
+          // slice, and column stats still prune on the fare
+          assertScan(tableName, "upper(rider) < 'RIDER-C' AND fare = 2.0", Seq("rider-B"), expectedFiles = 1)
+          // The log file alone keeps the first slice
+          assertScan(tableName, "upper(rider) > 'RIDER-C'", Seq("rider-Z"), expectedFiles = 1)
+        }
       }
     }
   }
@@ -2001,6 +2107,9 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
           "spark.sql.adaptive.enabled" -> "false") {
           // Spark casts the indexed string to INT here, which no rule ranges: the index cannot prune this filter
           assertScan(tableName, "date_format(ts, 'yyyy') = 2023 AND fare = 12.5", Seq("rider-Z"), expectedFiles = 1)
+          // The index reads these filters, but both files hold 2023: it prunes nothing, and column stats still prune
+          assertScan(tableName, "date_format(ts, 'yyyy') = '2023' AND fare = 12.5", Seq("rider-Z"), expectedFiles = 1)
+          assertScan(tableName, "date_format(ts, 'yyyy') >= '2023' AND fare = 12.5", Seq("rider-Z"), expectedFiles = 1)
         }
 
         // Year 0 prints as 0001 in a java.sql.Date and as 0000 in a LocalDate; 2011-12-30 is a day Pacific/Apia skipped

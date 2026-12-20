@@ -186,6 +186,33 @@ public class TestHoodieMetadataTableValidator extends HoodieSparkClientTestBase 
   }
 
   @Test
+  public void testColumnStatsOfNullOnlyColumn() {
+    // Older writers stored 0 / 0 for a numeric column with only nulls, the file footer has no min / max
+    HoodieColumnRangeMetadata<Comparable> stored = HoodieColumnRangeMetadata.<Comparable>create(
+        "file1", "col1", 0, 0, 10, 10, 100, 200, ValueMetadata.V1EmptyMetadata.get());
+    HoodieColumnRangeMetadata<Comparable> footer = HoodieColumnRangeMetadata.<Comparable>create(
+        "file1", "col1", null, null, 10, 10, 100, 200, ValueMetadata.V1EmptyMetadata.get());
+    HoodieColumnRangeMetadata<Comparable> bounded = HoodieColumnRangeMetadata.<Comparable>create(
+        "file1", "col2", 0, 0, 9, 10, 100, 200, ValueMetadata.V1EmptyMetadata.get());
+    assertEquals(Arrays.asList(footer, bounded),
+        HoodieMetadataTableValidator.withoutBoundsOfNullOnlyChunks(Arrays.asList(stored, bounded)));
+    assertEquals(Collections.singletonList(footer),
+        HoodieMetadataTableValidator.withoutBoundsOfNullOnlyChunks(Collections.singletonList(footer)));
+
+    HoodieMetadataTableValidator.Config config = new HoodieMetadataTableValidator.Config();
+    config.basePath = basePath;
+    config.validateAllColumnStats = true;
+    HoodieMetadataTableValidator validator = new HoodieMetadataTableValidator(jsc, config);
+    assertDoesNotThrow(() -> validator.validateColumnStats(
+        Arrays.asList(stored, bounded), Arrays.asList(footer, bounded), "p1"));
+    // the bounds of a column that is not null only are still compared
+    HoodieColumnRangeMetadata<Comparable> otherBounds = HoodieColumnRangeMetadata.<Comparable>create(
+        "file1", "col2", 0, 1, 9, 10, 100, 200, ValueMetadata.V1EmptyMetadata.get());
+    assertThrows(HoodieValidationException.class, () -> validator.validateColumnStats(
+        Arrays.asList(stored, bounded), Arrays.asList(footer, otherBounds), "p1"));
+  }
+
+  @Test
   public void testAggregateColumnStats() {
     HoodieColumnRangeMetadata<Comparable> fileColumn1Range1 = HoodieColumnRangeMetadata.<Comparable>create(
         "path/to/file1", "col1", 1, 5, 0, 10, 100, 200, ValueMetadata.V1EmptyMetadata.get());

@@ -20,6 +20,7 @@ package org.apache.hudi.table;
 
 import org.apache.hudi.adapter.DataStreamScanProviderAdapter;
 import org.apache.hudi.adapter.InputFormatSourceFunctionAdapter;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
@@ -28,6 +29,7 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.Option;
@@ -47,7 +49,10 @@ import org.apache.hudi.source.FileIndex;
 import org.apache.hudi.source.HoodieScanContext;
 import org.apache.hudi.source.HoodieSource;
 import org.apache.hudi.source.IncrementalInputSplits;
+import org.apache.hudi.source.SplitBatch;
+import org.apache.hudi.source.SplitBatchPartitioner;
 import org.apache.hudi.source.StreamReadMonitoringFunction;
+import org.apache.hudi.source.StreamReadMonitoringOperator;
 import org.apache.hudi.source.StreamReadOperator;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
 import org.apache.hudi.source.prune.PartitionBucketIdFunc;
@@ -57,16 +62,13 @@ import org.apache.hudi.source.reader.HoodieRecordEmitter;
 import org.apache.hudi.source.reader.function.HoodieCdcSplitReaderFunction;
 import org.apache.hudi.source.reader.function.HoodieSplitReaderFunction;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
-import org.apache.hudi.source.rebalance.partitioner.StreamReadAppendPartitioner;
-import org.apache.hudi.source.rebalance.partitioner.StreamReadBucketIndexPartitioner;
-import org.apache.hudi.source.rebalance.selector.StreamReadAppendKeySelector;
-import org.apache.hudi.source.rebalance.selector.StreamReadBucketIndexKeySelector;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import org.apache.hudi.table.format.FilePathUtils;
+import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.table.format.cdc.CdcInputFormat;
 import org.apache.hudi.table.format.cow.CopyOnWriteInputFormat;
@@ -90,16 +92,15 @@ import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
-import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSource;
-import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
+import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
@@ -146,6 +147,7 @@ public class HoodieTableSource extends FileIndexReader implements
     SupportsFilterPushDown,
     LookupTableSource,
     SupportsReadingMetadata,
+    HoodieVectorSearchSupport,
     Serializable {
   private static final long serialVersionUID = 1L;
   private static final long NO_LIMIT_CONSTANT = -1;
@@ -208,7 +210,12 @@ public class HoodieTableSource extends FileIndexReader implements
     this.hadoopConf = new HadoopStorageConfiguration(HadoopConfigurations.getHadoopConf(conf));
     this.metaClient = Option.ofNullable(metaClient).orElseGet(() -> StreamerUtil.metaClientForReader(conf, this.hadoopConf.unwrap()));
     this.maxCompactionMemoryInBytes = StreamerUtil.getMaxCompactionMemoryInBytes(conf);
-    this.internalSchemaManager = Option.ofNullable(internalSchemaManager).orElseGet(() -> InternalSchemaManager.get(this.hadoopConf, this.metaClient));
+    this.internalSchemaManager = Option.ofNullable(internalSchemaManager).orElseGet(() -> {
+      ValidationUtils.checkState(!OptionsResolver.isSchemaEvolutionEnabled(conf) || this.metaClient != null,
+          "Hudi table does not exist at " + conf.get(FlinkOptions.PATH) + ". Create the table before starting a reader with "
+              + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + "=true.");
+      return InternalSchemaManager.get(this.hadoopConf, this.metaClient);
+    });
   }
 
   @Override
@@ -244,11 +251,7 @@ public class HoodieTableSource extends FileIndexReader implements
    */
   private DataStream<RowData> produceNewSourceDataStream(StreamExecutionEnvironment execEnv) {
     if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
-      String queryType = conf.get(FlinkOptions.QUERY_TYPE);
-      if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(queryType) && !FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(queryType)) {
-        throw new HoodieException(String.format("Invalid query type : '%s', options ['%s', '%s'] are supported now", queryType,
-            FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_INCREMENTAL));
-      }
+      validateStreamingQueryType();
     }
     HoodieSource<RowData> hoodieSource = createHoodieSource();
     DataStreamSource<RowData> source = execEnv.fromSource(
@@ -266,29 +269,33 @@ public class HoodieTableSource extends FileIndexReader implements
   private DataStream<RowData> produceLegacySourceDataStream(
       StreamExecutionEnvironment execEnv,
       TypeInformation<RowData> typeInfo) {
-    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
-      StreamReadMonitoringFunction monitoringFunction = new StreamReadMonitoringFunction(
-              metaClient == null ? "" : metaClient.getTableConfig().getTableName(),
-          conf, FilePathUtils.toFlinkPath(path), tableRowType, maxCompactionMemoryInBytes, partitionPruner);
-      InputFormat<RowData, ?> inputFormat = getInputFormat(true);
-      OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData> factory = StreamReadOperator.factory((MergeOnReadInputFormat) inputFormat);
-      SingleOutputStreamOperator<MergeOnReadInputSplit> monitorOperatorStream = execEnv.addSource(monitoringFunction, getSourceOperatorName("split_monitor"))
-          .uid(Pipelines.opUID("split_monitor", conf))
-          .setParallelism(1)
-          .setMaxParallelism(1);
-
-      DataStream<MergeOnReadInputSplit> sourceWithKey = addFileDistributionStrategy(monitorOperatorStream);
-
-      SingleOutputStreamOperator<RowData> streamReadSource = sourceWithKey
-          .transform("split_reader", typeInfo, factory)
-          .uid(Pipelines.opUID("split_reader", conf))
-          .setParallelism(conf.get(FlinkOptions.READ_TASKS));
-      return new DataStreamSource<>(streamReadSource);
-    } else {
+    if (!conf.get(FlinkOptions.READ_AS_STREAMING)) {
       InputFormatSourceFunctionAdapter<RowData> func = new InputFormatSourceFunctionAdapter<>(getInputFormat(), typeInfo);
-      DataStreamSource<RowData> source = execEnv.addSource(func, asSummaryString(), typeInfo);
-      return source.name(getSourceOperatorName("bounded_source")).setParallelism(conf.get(FlinkOptions.READ_TASKS));
+      return execEnv.addSource(func, asSummaryString(), typeInfo)
+          .name(getSourceOperatorName("bounded_source"))
+          .setParallelism(conf.get(FlinkOptions.READ_TASKS));
     }
+
+    MergeOnReadInputFormat inputFormat = getStreamInputFormat();
+    return createSplitStream(execEnv, inputFormat.resolvesSchemaVersions())
+        .transform("split_reader", typeInfo, StreamReadOperator.factory(inputFormat))
+        .uid(Pipelines.opUID("split_reader", conf))
+        .setParallelism(conf.get(FlinkOptions.READ_TASKS));
+  }
+
+  private DataStream<SplitBatch> createSplitStream(StreamExecutionEnvironment execEnv, boolean resolvesSchemaVersions) {
+    StreamReadMonitoringFunction monitoringFunction = new StreamReadMonitoringFunction(
+        metaClient == null ? "" : metaClient.getTableConfig().getTableName(),
+        conf, FilePathUtils.toFlinkPath(path), tableRowType, maxCompactionMemoryInBytes, partitionPruner,
+        resolvesSchemaVersions);
+    DataStream<SplitBatch> batches = new DataStreamSource<>(
+        execEnv, TypeInformation.of(SplitBatch.class), new StreamReadMonitoringOperator(execEnv.clean(monitoringFunction)),
+        false, getSourceOperatorName("split_monitor"))
+        .uid(Pipelines.opUID("split_monitor", conf))
+        .setParallelism(1)
+        .setMaxParallelism(1);
+    return new DataStream<>(execEnv,
+        new PartitionTransformation<>(batches.getTransformation(), new SplitBatchPartitioner()));
   }
 
   /**
@@ -344,6 +351,7 @@ public class HoodieTableSource extends FileIndexReader implements
         .conf(conf)
         .path(path)
         .cdcEnabled(conf.get(FlinkOptions.CDC_ENABLED))
+        .resolvesSchemaVersions(!internalSchemaManager.getQuerySchema().isEmptySchema())
         .rowType(rowType)
         .startInstant(conf.get(FlinkOptions.READ_START_COMMIT))
         .endInstant(conf.get(FlinkOptions.READ_END_COMMIT))
@@ -359,25 +367,6 @@ public class HoodieTableSource extends FileIndexReader implements
         .isStreaming(streaming)
         .limit(limit)
         .build();
-  }
-
-  /**
-   * Specify the file distribution strategy based on different upstream writing mechanisms,
-   *  to prevent hot spot issues during stream reading.
-   */
-  private DataStream<MergeOnReadInputSplit> addFileDistributionStrategy(SingleOutputStreamOperator<MergeOnReadInputSplit> source) {
-    if (OptionsResolver.isMorWithBucketIndexUpsert(conf)) {
-      return source.partitionCustom(new StreamReadBucketIndexPartitioner(conf), new StreamReadBucketIndexKeySelector());
-    } else if (OptionsResolver.isAppendMode(conf)) {
-      return source.partitionCustom(new StreamReadAppendPartitioner(conf.get(FlinkOptions.READ_TASKS)), new StreamReadAppendKeySelector());
-    } else {
-      return source.keyBy(new KeySelector<MergeOnReadInputSplit, String>() {
-        @Override
-        public String getKey(MergeOnReadInputSplit split) throws Exception {
-          return split.getFileId();
-        }
-      });
-    }
   }
 
   @Override
@@ -436,12 +425,36 @@ public class HoodieTableSource extends FileIndexReader implements
     boolean asyncEnabled = conf.get(LOOKUP_ASYNC);
     return LookupRuntimeProviderFactory.create(
         new HoodieLookupFunction(
-            new HoodieLookupTableReader(this::getBatchInputFormat, conf),
+            // Lookup joins refresh their table metadata on each reload.
+            new HoodieLookupTableReader(() -> getBatchInputFormat(false), conf),
             (RowType) getProducedDataType().notNull().getLogicalType(),
             getLookupKeys(context.getKeys()),
             duration,
             conf
         ), asyncEnabled);
+  }
+
+  @Override
+  public VectorSearchRuntimeProvider getSearchRuntimeProvider(VectorSearchContext context) {
+    if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table requires query.type=snapshot");
+    }
+    if (conf.get(FlinkOptions.READ_AS_STREAMING)) {
+      throw new TableException("VECTOR_SEARCH on a Hudi table does not support read.streaming.enabled=true");
+    }
+    if (OptionsResolver.isMorTable(conf) && FlinkOptions.REALTIME_SKIP_MERGE.equals(conf.get(FlinkOptions.MERGE_TYPE))) {
+      throw new TableException("VECTOR_SEARCH on a MERGE_ON_READ table does not support "
+          + FlinkOptions.MERGE_TYPE.key() + "=" + FlinkOptions.REALTIME_SKIP_MERGE);
+    }
+
+    return createVectorSearchFunction(context.getSearchColumns()[0][0]).asRuntimeProvider();
+  }
+
+  HoodieVectorSearchFunction createVectorSearchFunction(int searchColumnIndex) {
+    // Resolve CoW file paths or MoR splits once so all subtasks and retries search the same snapshot.
+    InputFormat<RowData, ?> snapshot = getInputFormat();
+    return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(() -> snapshot, conf),
+        (RowType) getProducedDataType().notNull().getLogicalType(), searchColumnIndex);
   }
 
   private DataType getProducedDataType() {
@@ -508,91 +521,78 @@ public class HoodieTableSource extends FileIndexReader implements
   }
 
   public InputFormat<RowData, ?> getInputFormat() {
-    return getInputFormat(false);
+    return getBatchInputFormat(true);
   }
 
   @VisibleForTesting
   public InputFormat<RowData, ?> getInputFormat(boolean isStreaming) {
-    return isStreaming ? getStreamInputFormat() : getBatchInputFormat();
+    return isStreaming ? getStreamInputFormat() : getInputFormat();
   }
 
-  private InputFormat<RowData, ?> getBatchInputFormat() {
+  private InputFormat<RowData, ?> getBatchInputFormat(boolean pinTableState) {
     final HoodieSchema tableSchema = getTableSchema();
-    final DataType rowDataType = HoodieSchemaConverter.convertToDataType(tableSchema);
-    final RowType rowType = (RowType) rowDataType.getLogicalType();
-    final RowType requiredRowType = (RowType) getProducedDataType().notNull().getLogicalType();
-
-    final String queryType = this.conf.get(FlinkOptions.QUERY_TYPE);
+    final String queryType = conf.get(FlinkOptions.QUERY_TYPE);
+    final boolean cdcEnabled;
+    final List<MergeOnReadInputSplit> inputSplits;
     switch (queryType) {
       case FlinkOptions.QUERY_TYPE_SNAPSHOT:
-        final HoodieTableType tableType = HoodieTableType.valueOf(this.conf.get(FlinkOptions.TABLE_TYPE));
-        switch (tableType) {
-          case MERGE_ON_READ:
-            final List<MergeOnReadInputSplit> inputSplits = buildInputSplits(metaClient, conf);
-            if (inputSplits.isEmpty()) {
-              // When there is no input splits, just return an empty source.
-              log.info("No input splits generate for MERGE_ON_READ input format. Returning empty collection");
-              return InputFormats.EMPTY_INPUT_FORMAT;
-            }
-            return mergeOnReadInputFormat(rowType, requiredRowType, tableSchema,
-                rowDataType, inputSplits, false);
-          case COPY_ON_WRITE:
-            return baseFileOnlyInputFormat(tableSchema);
-          default:
-            throw new HoodieException("Unexpected table type: " + this.conf.get(FlinkOptions.TABLE_TYPE));
+        if (HoodieTableType.valueOf(conf.get(FlinkOptions.TABLE_TYPE)) == HoodieTableType.COPY_ON_WRITE) {
+          return baseFileOnlyInputFormat(tableSchema);
         }
+        cdcEnabled = false;
+        inputSplits = buildInputSplits(metaClient, conf);
+        break;
       case FlinkOptions.QUERY_TYPE_READ_OPTIMIZED:
         return baseFileOnlyInputFormat(tableSchema);
       case FlinkOptions.QUERY_TYPE_INCREMENTAL:
-        IncrementalInputSplits incrementalInputSplits = IncrementalInputSplits.builder()
-            .conf(conf)
-            .path(FilePathUtils.toFlinkPath(path))
-            .rowType(this.tableRowType)
-            .maxCompactionMemoryInBytes(maxCompactionMemoryInBytes)
-            .partitionPruner(partitionPruner)
-            .build();
-        final boolean cdcEnabled = this.conf.get(FlinkOptions.CDC_ENABLED);
-        final IncrementalInputSplits.Result result = incrementalInputSplits.inputSplits(metaClient, cdcEnabled);
-        if (result.isEmpty()) {
-          // When there is no input splits, just return an empty source.
-          log.info("No input splits generated for incremental read. Returning empty collection");
-          return InputFormats.EMPTY_INPUT_FORMAT;
-        } else if (cdcEnabled) {
-          return cdcInputFormat(rowType, requiredRowType, tableSchema, rowDataType, result.getInputSplits());
-        } else {
-          return mergeOnReadInputFormat(rowType, requiredRowType, tableSchema,
-              rowDataType, result.getInputSplits(), false);
-        }
+        cdcEnabled = conf.get(FlinkOptions.CDC_ENABLED);
+        inputSplits = buildIncrementalInputSplits(cdcEnabled);
+        break;
       default:
         String errMsg = String.format("Invalid query type : '%s', options ['%s', '%s', '%s'] are supported now", queryType,
             FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_READ_OPTIMIZED, FlinkOptions.QUERY_TYPE_INCREMENTAL);
         throw new HoodieException(errMsg);
     }
+    if (inputSplits.isEmpty()) {
+      log.info("No input splits generated for {} read. Returning empty collection", queryType);
+      return InputFormats.EMPTY_INPUT_FORMAT;
+    }
+
+    // Bounded scans and vector searches use the timeline that produced these splits.
+    boolean captureSchemaHistory = !cdcEnabled && !internalSchemaManager.getQuerySchema().isEmptySchema();
+    TableState planningSnapshot = pinTableState
+        ? FormatUtils.captureTableState(metaClient, cdcEnabled, captureSchemaHistory) : null;
+    return inputFormatBuilder(tableSchema, inputSplits, cdcEnabled, planningSnapshot).build();
   }
 
-  private InputFormat<RowData, ?> getStreamInputFormat() {
-    // if table does not exist or table data does not exist, use schema from the DDL
-    HoodieSchema tableSchema = tableDataExists() ? getTableSchema() : inferSchemaFromDdl();
-    final DataType rowDataType = HoodieSchemaConverter.convertToDataType(tableSchema);
-    final RowType rowType = (RowType) rowDataType.getLogicalType();
-    final RowType requiredRowType = (RowType) getProducedDataType().notNull().getLogicalType();
+  private List<MergeOnReadInputSplit> buildIncrementalInputSplits(boolean cdcEnabled) {
+    return IncrementalInputSplits.builder()
+        .conf(conf)
+        .path(FilePathUtils.toFlinkPath(path))
+        .rowType(tableRowType)
+        .maxCompactionMemoryInBytes(maxCompactionMemoryInBytes)
+        .partitionPruner(partitionPruner)
+        .build()
+        .inputSplits(metaClient, cdcEnabled)
+        .getInputSplits();
+  }
 
-    final String queryType = this.conf.get(FlinkOptions.QUERY_TYPE);
-    switch (queryType) {
-      case FlinkOptions.QUERY_TYPE_SNAPSHOT:
-      case FlinkOptions.QUERY_TYPE_INCREMENTAL:
-        final HoodieTableType tableType = HoodieTableType.valueOf(this.conf.get(FlinkOptions.TABLE_TYPE));
-        boolean emitDelete = tableType == HoodieTableType.MERGE_ON_READ;
-        if (this.conf.get(FlinkOptions.CDC_ENABLED)) {
-          return cdcInputFormat(rowType, requiredRowType, tableSchema, rowDataType, Collections.emptyList());
-        } else {
-          return mergeOnReadInputFormat(rowType, requiredRowType, tableSchema,
-              rowDataType, Collections.emptyList(), emitDelete);
-        }
-      default:
-        String errMsg = String.format("Invalid query type : '%s', options ['%s', '%s'] are supported now", queryType,
-            FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_INCREMENTAL);
-        throw new HoodieException(errMsg);
+  private MergeOnReadInputFormat getStreamInputFormat() {
+    validateStreamingQueryType();
+    HoodieSchema tableSchema = tableDataExists() ? getTableSchema() : inferSchemaFromDdl();
+    HoodieTableType tableType = HoodieTableType.valueOf(conf.get(FlinkOptions.TABLE_TYPE));
+    boolean cdcEnabled = conf.get(FlinkOptions.CDC_ENABLED);
+    // The CDC iterator handles deletes itself.
+    return inputFormatBuilder(tableSchema, Collections.emptyList(), cdcEnabled, null)
+        .emitDelete(!cdcEnabled && tableType == HoodieTableType.MERGE_ON_READ)
+        .build();
+  }
+
+  private void validateStreamingQueryType() {
+    String queryType = conf.get(FlinkOptions.QUERY_TYPE);
+    if (!FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(queryType) && !FlinkOptions.QUERY_TYPE_INCREMENTAL.equals(queryType)) {
+      throw new HoodieException(String.format("Invalid query type : '%s', options ['%s', '%s'] are supported now", queryType,
+          FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_INCREMENTAL));
     }
   }
 
@@ -608,54 +608,29 @@ public class HoodieTableSource extends FileIndexReader implements
     return instantAndCommitMetadata.isPresent();
   }
 
-  private MergeOnReadInputFormat cdcInputFormat(
-      RowType rowType,
-      RowType requiredRowType,
+  private MergeOnReadInputFormat.Builder inputFormatBuilder(
       HoodieSchema tableSchema,
-      DataType rowDataType,
-      List<MergeOnReadInputSplit> inputSplits) {
-    final MergeOnReadTableState<MergeOnReadInputSplit> hoodieTableState = new MergeOnReadTableState(
-        rowType,
+      List<MergeOnReadInputSplit> inputSplits,
+      boolean cdcEnabled,
+      @Nullable TableState planningSnapshot) {
+    final DataType rowDataType = HoodieSchemaConverter.convertToDataType(tableSchema);
+    final RowType requiredRowType = (RowType) getProducedDataType().notNull().getLogicalType();
+    final MergeOnReadTableState<MergeOnReadInputSplit> hoodieTableState = new MergeOnReadTableState<>(
+        (RowType) rowDataType.getLogicalType(),
         requiredRowType,
         tableSchema.toString(),
         DataTypeUtils.toHoodieSchema(requiredRowType, tableSchema).toString(),
-        inputSplits);
-    return CdcInputFormat.builder()
-        .config(this.conf)
+        inputSplits,
+        planningSnapshot);
+    MergeOnReadInputFormat.Builder builder = cdcEnabled
+        ? CdcInputFormat.builder()
+        : MergeOnReadInputFormat.builder().internalSchemaManager(internalSchemaManager);
+    return builder.config(conf)
         .tableState(hoodieTableState)
-        // use the explicit fields' data type because the HoodieSchemaConverter
-        // is not very stable.
+        // Use the explicit field types because the HoodieSchemaConverter is not very stable.
         .fieldTypes(rowDataType.getChildren())
-        .predicates(this.predicates)
-        .limit(this.limit)
-        .emitDelete(false) // the change logs iterator can handle the DELETE records
-        .build();
-  }
-
-  private MergeOnReadInputFormat mergeOnReadInputFormat(
-      RowType rowType,
-      RowType requiredRowType,
-      HoodieSchema tableAvroSchema,
-      DataType rowDataType,
-      List<MergeOnReadInputSplit> inputSplits,
-      boolean emitDelete) {
-    final MergeOnReadTableState<MergeOnReadInputSplit> hoodieTableState = new MergeOnReadTableState(
-        rowType,
-        requiredRowType,
-        tableAvroSchema.toString(),
-        DataTypeUtils.toHoodieSchema(requiredRowType, tableAvroSchema).toString(),
-        inputSplits);
-    return MergeOnReadInputFormat.builder()
-        .config(this.conf)
-        .tableState(hoodieTableState)
-        // use the explicit fields' data type because the HoodieSchemaConverter
-        // is not very stable.
-        .fieldTypes(rowDataType.getChildren())
-        .predicates(this.predicates)
-        .limit(this.limit)
-        .emitDelete(emitDelete)
-        .internalSchemaManager(internalSchemaManager)
-        .build();
+        .predicates(predicates)
+        .limit(limit);
   }
 
   private InputFormat<RowData, ?> baseFileOnlyInputFormat(HoodieSchema tableSchema) {

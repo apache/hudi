@@ -71,6 +71,7 @@ import org.apache.hudi.common.table.view.TableFileSystemView.SliceView;
 import org.apache.hudi.common.util.Functions;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
+import org.apache.hudi.common.util.TablePathUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
@@ -777,9 +778,12 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
 
   /**
    * Returns the possible invalid data file name with given marker files.
+   * A marked file under the meta folder is never one: its writer owns it once the instant commits.
    */
   protected Set<String> getInvalidDataPaths(WriteMarkers markers) throws IOException {
-    return markers.createdAndMergedDataPaths(context, config.getFinalizeWriteParallelism());
+    return markers.createdAndMergedDataPaths(context, config.getFinalizeWriteParallelism()).stream()
+        .filter(path -> !TablePathUtils.isRelativePathUnderMetaFolder(path))
+        .collect(Collectors.toSet());
   }
 
   /**
