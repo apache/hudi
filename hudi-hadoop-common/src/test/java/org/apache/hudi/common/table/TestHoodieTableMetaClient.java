@@ -32,14 +32,18 @@ import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.keygen.constant.KeyGeneratorType;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.storage.HoodieInstantWriter;
+import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,9 +65,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
@@ -89,6 +95,41 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
   @AfterEach
   public void tearDown() throws Exception {
     cleanMetaClient();
+  }
+
+  @Test
+  void testInitTableCreatesLayoutWithoutExistenceProbes() throws IOException {
+    StoragePath tableBasePath = new StoragePath(tempDir.toUri().toString(), "layout_table");
+    StorageConfiguration<?> storageConf = HoodieTestUtils.getDefaultStorageConf();
+    RecordingLocalFileSystem.register(storageConf.unwrapAs(Configuration.class));
+    Properties props = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("layout_table")
+        .build();
+    List<String> layoutDirs = Arrays.asList(".hoodie", ".hoodie/.schema", ".hoodie/timeline", ".hoodie/timeline/history",
+        ".hoodie/.temp", ".hoodie/.aux", ".hoodie/.aux/.bootstrap/.partitions", ".hoodie/.aux/.bootstrap/.fileids");
+    Predicate<Call> onLayout = call -> call.getPath().endsWith("/layout_table")
+        || layoutDirs.stream().anyMatch(dir -> call.getPath().endsWith("/layout_table/" + dir));
+    Predicate<Call> layoutProbe = Call.operation("exists", "getFileStatus").and(onLayout);
+    Predicate<Call> layoutMkdirs = Call.operation("mkdirs").and(onLayout);
+
+    RecordingLocalFileSystem.reset();
+    HoodieTableMetaClient.createTableLayoutOnStorage(storageConf, tableBasePath, props, null, true);
+    assertEquals(layoutDirs.size() + 1, RecordingLocalFileSystem.count(layoutMkdirs), () -> RecordingLocalFileSystem.describe(layoutMkdirs));
+    // Only the table config creation checks .hoodie
+    assertEquals(1, RecordingLocalFileSystem.count(layoutProbe), () -> RecordingLocalFileSystem.describe(layoutProbe));
+    for (String dir : layoutDirs) {
+      assertTrue(metaClient.getStorage().getPathInfo(new StoragePath(tableBasePath, dir)).isDirectory(), dir);
+    }
+    assertTrue(metaClient.getStorage().exists(new StoragePath(tableBasePath, ".hoodie/" + HoodieTableConfig.HOODIE_PROPERTIES_FILE)));
+
+    // The layout is created again over an existing table without probes or failures.
+    RecordingLocalFileSystem.reset();
+    HoodieTableMetaClient.createTableLayoutOnStorage(storageConf, tableBasePath, props, null, false);
+    assertEquals(layoutDirs.size() + 1, RecordingLocalFileSystem.count(layoutMkdirs), () -> RecordingLocalFileSystem.describe(layoutMkdirs));
+    assertEquals(0, RecordingLocalFileSystem.count(layoutProbe), () -> RecordingLocalFileSystem.describe(layoutProbe));
+    assertEquals("layout_table", HoodieTableMetaClient.builder().setConf(HoodieTestUtils.getDefaultStorageConf())
+        .setBasePath(tableBasePath).build().getTableConfig().getTableName());
   }
 
   @Test
