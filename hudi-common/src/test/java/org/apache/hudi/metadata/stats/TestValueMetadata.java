@@ -24,6 +24,8 @@ import org.apache.hudi.common.util.collection.Pair;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TestValueMetadata {
 
@@ -56,5 +58,45 @@ public class TestValueMetadata {
     p = ValueMetadata.DecimalValueMetadata.decodeData("12,14");
     assertEquals(12, p.getLeft());
     assertEquals(14, p.getRight());
+  }
+
+  @Test
+  public void testCanBound() {
+    ValueMetadata intType = new ValueMetadata(ValueType.INT);
+    ValueMetadata stringType = new ValueMetadata(ValueType.STRING);
+    ValueMetadata decimalType = ValueMetadata.DecimalMetadata.create(10, 2);
+    // the type did not change, or was widened
+    assertTrue(stringType.canBound(stringType));
+    assertTrue(intType.canBound(new ValueMetadata(ValueType.LONG)));
+    assertTrue(new ValueMetadata(ValueType.FLOAT).canBound(new ValueMetadata(ValueType.DOUBLE)));
+    assertTrue(new ValueMetadata(ValueType.LONG).canBound(new ValueMetadata(ValueType.DOUBLE)));
+    assertTrue(intType.canBound(new ValueMetadata(ValueType.FLOAT)));
+    assertTrue(intType.canBound(new ValueMetadata(ValueType.DOUBLE)));
+    assertTrue(new ValueMetadata(ValueType.LONG).canBound(new ValueMetadata(ValueType.FLOAT)));
+    assertTrue(new ValueMetadata(ValueType.TIMESTAMP_MILLIS).canBound(new ValueMetadata(ValueType.TIMESTAMP_MICROS)));
+    assertTrue(new ValueMetadata(ValueType.TIMESTAMP_MILLIS).canBound(new ValueMetadata(ValueType.TIMESTAMP_NANOS)));
+    assertTrue(new ValueMetadata(ValueType.TIMESTAMP_MICROS).canBound(new ValueMetadata(ValueType.TIMESTAMP_NANOS)));
+    assertTrue(new ValueMetadata(ValueType.LOCAL_TIMESTAMP_MILLIS).canBound(new ValueMetadata(ValueType.LOCAL_TIMESTAMP_MICROS)));
+    assertTrue(new ValueMetadata(ValueType.LOCAL_TIMESTAMP_MILLIS).canBound(new ValueMetadata(ValueType.LOCAL_TIMESTAMP_NANOS)));
+    assertTrue(new ValueMetadata(ValueType.LOCAL_TIMESTAMP_MICROS).canBound(new ValueMetadata(ValueType.LOCAL_TIMESTAMP_NANOS)));
+    assertTrue(ValueMetadata.NULL_METADATA.canBound(intType));
+    assertTrue(decimalType.canBound(ValueMetadata.DecimalMetadata.create(14, 4)));
+    assertTrue(ValueMetadata.V1EmptyMetadata.get().canBound(stringType));
+    // the values have another order, or no conversion
+    assertFalse(intType.canBound(stringType));
+    assertFalse(new ValueMetadata(ValueType.DATE).canBound(stringType));
+    assertFalse(decimalType.canBound(stringType));
+    assertFalse(intType.canBound(decimalType));
+    assertFalse(stringType.canBound(decimalType));
+    assertFalse(stringType.canBound(new ValueMetadata(ValueType.DATE)));
+    assertFalse(ValueMetadata.DecimalMetadata.create(14, 4).canBound(decimalType));
+    // a column dropped and added again with another type, or a narrowed one
+    assertFalse(stringType.canBound(intType));
+    assertFalse(new ValueMetadata(ValueType.DATE).canBound(new ValueMetadata(ValueType.LONG)));
+    assertFalse(new ValueMetadata(ValueType.DOUBLE).canBound(intType));
+    assertFalse(new ValueMetadata(ValueType.LONG).canBound(intType));
+    assertFalse(new ValueMetadata(ValueType.BOOLEAN).canBound(intType));
+    assertFalse(new ValueMetadata(ValueType.TIMESTAMP_MICROS).canBound(new ValueMetadata(ValueType.TIMESTAMP_MILLIS)));
+    assertFalse(new ValueMetadata(ValueType.TIMESTAMP_MILLIS).canBound(new ValueMetadata(ValueType.LOCAL_TIMESTAMP_MICROS)));
   }
 }

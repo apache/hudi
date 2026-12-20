@@ -18,8 +18,6 @@
 
 package org.apache.hudi.source.split.assign;
 
-import org.apache.hudi.source.split.HoodieSourceSplit;
-
 import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 
 /**
@@ -37,15 +35,19 @@ public class DefaultHoodieSplitAssigner implements HoodieSplitAssigner {
    * @throws IllegalArgumentException if parallelism is less than or equal to 0
    */
   public DefaultHoodieSplitAssigner(int parallelism) {
+    this(parallelism, -1);
+  }
+
+  DefaultHoodieSplitAssigner(int parallelism, int maxParallelism) {
     if (parallelism <= 0) {
       throw new IllegalArgumentException("Parallelism must be positive, but was: " + parallelism);
     }
     this.parallelism = parallelism;
-    this.maxParallelism = KeyGroupRangeAssignment.computeDefaultMaxParallelism(parallelism);
+    this.maxParallelism = maxParallelism > 0 ? maxParallelism : KeyGroupRangeAssignment.computeDefaultMaxParallelism(parallelism);
   }
 
   @Override
-  public int assign(HoodieSourceSplit split) {
-    return KeyGroupRangeAssignment.assignKeyToParallelOperator(split.getFileId(), maxParallelism, parallelism);
+  public int assign(int splitNumber, String partitionPath, String fileId) {
+    return KeyGroupRangeAssignment.assignKeyToParallelOperator(fileId, maxParallelism, parallelism);
   }
 }

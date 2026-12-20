@@ -28,6 +28,7 @@ import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.metadata.TableMetadataFactory;
 
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.function.Supplier;
@@ -158,6 +159,25 @@ public interface HoodieTableFormat extends Serializable {
       HoodieEngineContext engineContext,
       HoodieTableMetaClient metaClient,
       FileSystemViewManager viewManager) {
+  }
+
+  /**
+   * Returns the per-row metadata columns this table format declares for base files, see {@link FormatMetaColumn},
+   * or an empty list, the default. A rewrite of a base file stores them after the columns of the table, in this
+   * order, and fails if it cannot carry them over.
+   *
+   * <p>The names of the columns are reserved: a rewrite fails if the table has a column with one of them. The Flink
+   * writers refuse to rewrite the base files of a table whose format declares columns. The write mode
+   * {@code hoodie.write.updates.as.deletes.and.inserts} gives the new version of an updated row, which it inserts into
+   * another file group, the values on update of the columns for the row it replaces; with an index that reads only
+   * base files, a row deleted and written again before compaction counts as such an update. A row that a partition
+   * path update under a global index moves to another partition is written as a new row, with the values on write of
+   * the columns.
+   * A table format that declares columns should verify at {@link #commit} that the base files the commit adds carry
+   * them, which also covers a custom merge handle or clustering strategy that does not.
+   */
+  default List<FormatMetaColumn> getFormatMetaColumns() {
+    return Collections.emptyList();
   }
 
   /**

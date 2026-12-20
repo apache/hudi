@@ -166,6 +166,12 @@ public abstract class HoodieRecord<T> implements HoodieRecordCompatibilityInterf
 
   protected Boolean isDelete;
 
+  /**
+   * The values of the format meta columns of the table format for the record this record replaces in another file
+   * group, as the table format resolves them, see {@link org.apache.hudi.common.FormatMetaColumn}, or null.
+   */
+  protected Object[] replacedFormatMetaColumnValues;
+
   public HoodieRecord(HoodieKey key, T data) {
     this(key, data, null, Option.empty());
   }
@@ -212,6 +218,7 @@ public abstract class HoodieRecord<T> implements HoodieRecordCompatibilityInterf
     this.newLocation = record.newLocation;
     this.sealed = record.sealed;
     this.ignoreIndexUpdate = record.ignoreIndexUpdate;
+    this.replacedFormatMetaColumnValues = record.replacedFormatMetaColumnValues;
   }
 
   public abstract HoodieRecord<T> newInstance();
@@ -318,6 +325,20 @@ public abstract class HoodieRecord<T> implements HoodieRecordCompatibilityInterf
     return this.ignoreIndexUpdate;
   }
 
+  public Object[] getReplacedFormatMetaColumnValues() {
+    return replacedFormatMetaColumnValues;
+  }
+
+  /**
+   * Sets the values of the format meta columns for the record this record replaces in another file group, so that
+   * the base file this record is written to gives it the values on update for them, see
+   * {@link org.apache.hudi.common.FormatMetaColumn#valueOnUpdate}.
+   */
+  public void setReplacedFormatMetaColumnValues(Object[] values) {
+    checkState();
+    this.replacedFormatMetaColumnValues = values;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -408,6 +429,7 @@ public abstract class HoodieRecord<T> implements HoodieRecordCompatibilityInterf
     kryo.writeObjectOrNull(output, isDelete, Boolean.class);
     kryo.writeClassAndObject(output, orderingValue);
     kryo.writeClassAndObject(output, metaData == null ? null : metaData.orElse(null));
+    kryo.writeClassAndObject(output, replacedFormatMetaColumnValues);
   }
 
   /**
@@ -427,6 +449,7 @@ public abstract class HoodieRecord<T> implements HoodieRecordCompatibilityInterf
     this.isDelete = kryo.readObjectOrNull(input, Boolean.class);
     this.orderingValue = (Comparable<?>) kryo.readClassAndObject(input);
     this.metaData = Option.ofNullable((Map<String, String>) kryo.readClassAndObject(input));
+    this.replacedFormatMetaColumnValues = (Object[]) kryo.readClassAndObject(input);
 
     // NOTE: We're always seal object after deserialization
     this.sealed = true;

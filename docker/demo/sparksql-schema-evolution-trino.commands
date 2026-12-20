@@ -1,0 +1,101 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import org.apache.spark.sql.types._
+import org.apache.spark.sql.{Row, SaveMode}
+
+// Schema-on-write type evolution: metric is written as FLOAT into dt='2024-01-01',
+// then widened to DOUBLE by a DataFrame append into dt='2024-01-02'. The append
+// must leave the dt='2024-01-01' base file unrewritten (still physically FLOAT)
+// while hive sync reports DOUBLE for the whole table, which is the state the
+// Trino connector's evolved-column predicate handling has to read.
+val basePath = "/user/hive/warehouse/schema_evolution_trino"
+
+val schemaV1 = StructType(Seq(
+  StructField("id", LongType, nullable = false),
+  StructField("ts", LongType, nullable = false),
+  StructField("metric", FloatType, nullable = true),
+  StructField("dt", StringType)
+))
+
+val schemaV2 = StructType(Seq(
+  StructField("id", LongType, nullable = false),
+  StructField("ts", LongType, nullable = false),
+  StructField("metric", DoubleType, nullable = true),
+  StructField("dt", StringType)
+))
+
+// Shared Hive-sync + write options so both writes sync the table identically.
+// Body is wrapped in { } so the spark-shell REPL keeps the chained .option(...)
+// calls attached to the def (see sparksql-blob-type-df.commands).
+def applyWriteOpts(writer: org.apache.spark.sql.DataFrameWriter[Row]): org.apache.spark.sql.DataFrameWriter[Row] = {
+  writer.format("hudi")
+    .option("hoodie.table.name", "schema_evolution_trino")
+    .option("hoodie.datasource.write.recordkey.field", "id")
+    .option("hoodie.datasource.write.precombine.field", "ts")
+    .option("hoodie.datasource.write.partitionpath.field", "dt")
+    .option("hoodie.datasource.hive_sync.enable", "true")
+    .option("hoodie.datasource.hive_sync.database", "default")
+    .option("hoodie.datasource.hive_sync.table", "schema_evolution_trino")
+    .option("hoodie.datasource.hive_sync.jdbcurl", "jdbc:hive2://hiveserver:10000/")
+    .option("hoodie.datasource.hive_sync.mode", "jdbc")
+    .option("hoodie.datasource.hive_sync.partition_fields", "dt")
+    .option("hoodie.datasource.hive_sync.partition_extractor_class",
+      "org.apache.hudi.hive.MultiPartKeysValueExtractor")
+    .option("hoodie.datasource.hive_sync.username", "hive")
+    .option("hoodie.datasource.hive_sync.password", "hive")
+}
+
+// v1: metric FLOAT. Values are exact binary fractions so FLOAT -> DOUBLE widening
+// introduces no rounding noise into the predicate boundaries.
+val v1Rows = Seq(
+  Row(1L, 1L, 0.5f, "2024-01-01"),
+  Row(2L, 1L, 2.5f, "2024-01-01"),
+  Row(3L, 1L, 1.0f, "2024-01-01")
+)
+val v1Df = spark.createDataFrame(spark.sparkContext.parallelize(v1Rows), schemaV1)
+applyWriteOpts(v1Df.write).mode(SaveMode.Overwrite).save(basePath)
+spark.sql("select id, metric, dt from schema_evolution_trino order by id").show(10, false)
+println("SCHEMA_EVOLUTION_V1_SUCCESS")
+
+// v2: metric widened to DOUBLE, appended into a new partition only.
+val v2Rows = Seq(
+  Row(4L, 2L, 3.5d, "2024-01-02"),
+  Row(5L, 2L, 1.25d, "2024-01-02"),
+  Row(6L, 2L, 4.5d, "2024-01-02")
+)
+val v2Df = spark.createDataFrame(spark.sparkContext.parallelize(v2Rows), schemaV2)
+applyWriteOpts(v2Df.write)
+  .option("hoodie.datasource.write.operation", "upsert")
+  .mode(SaveMode.Append)
+  .save(basePath)
+// The session catalog cached the v1 relation; drop it so the reads below see
+// the schema hive sync just wrote.
+spark.catalog.refreshTable("schema_evolution_trino")
+spark.sql("select id, metric, dt from schema_evolution_trino order by id").show(10, false)
+println("SCHEMA_EVOLUTION_V2_SUCCESS")
+
+// Write-side preconditions the connector fix rests on, printed so the IT can
+// assert them: the dt='2024-01-01' base file was not rewritten by the append
+// (its physical type is still FLOAT), and the table schema is now DOUBLE.
+val v1PhysicalType = spark.read.parquet(basePath + "/2024-01-01").schema("metric").dataType
+println("V1_BASE_FILE_METRIC_TYPE=" + v1PhysicalType)
+val tableType = spark.table("schema_evolution_trino").schema("metric").dataType
+println("TABLE_METRIC_TYPE=" + tableType)
+
+println("SCHEMA_EVOLUTION_TEST_SUCCESS")

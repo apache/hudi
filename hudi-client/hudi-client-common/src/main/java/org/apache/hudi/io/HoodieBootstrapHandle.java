@@ -55,6 +55,14 @@ public class HoodieBootstrapHandle<T, I, K, O> extends HoodieCreateHandle<T, I, 
     return true;
   }
 
+  /**
+   * A skeleton file stores only the meta fields.
+   */
+  @Override
+  protected boolean mayWriteReplacingRecords() {
+    return false;
+  }
+
   private static HoodieSchema createMetadataBootstrapRecordSchema() {
     List<HoodieSchemaField> fields =
         HoodieRecord.HOODIE_META_COLUMNS.stream()

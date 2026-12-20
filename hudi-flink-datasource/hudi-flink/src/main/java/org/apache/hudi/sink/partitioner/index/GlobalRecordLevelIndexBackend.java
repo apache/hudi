@@ -38,6 +38,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.metrics.MetricGroup;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -83,8 +85,7 @@ public class GlobalRecordLevelIndexBackend implements MinibatchIndexBackend {
 
   @Override
   public HoodieRecordGlobalLocation get(String recordKey) throws IOException {
-    // note: always fetch record location from the cache, since this backend is only used for minibatch mode,
-    // and the cache has been warmed up by calling `get(List<String> recordKeys)` previously.
+    // Read the live cache so updates by earlier records in the same minibatch are visible.
     return recordIndexCache.get(recordKey);
   }
 
@@ -96,6 +97,16 @@ public class GlobalRecordLevelIndexBackend implements MinibatchIndexBackend {
   @Override
   public Map<String, HoodieRecordGlobalLocation> get(List<String> recordKeys) throws IOException {
     Map<String, HoodieRecordGlobalLocation> keysAndLocations = new HashMap<>();
+    lookupLocations(recordKeys, keysAndLocations);
+    return keysAndLocations;
+  }
+
+  @Override
+  public void warmup(List<String> recordKeys) {
+    lookupLocations(recordKeys, null);
+  }
+
+  private void lookupLocations(List<String> recordKeys, @Nullable Map<String, HoodieRecordGlobalLocation> keysAndLocations) {
     List<String> missedKeys = new ArrayList<>();
 
     metrics.startLocalIndexLookup();
@@ -103,7 +114,7 @@ public class GlobalRecordLevelIndexBackend implements MinibatchIndexBackend {
       HoodieRecordGlobalLocation location = recordIndexCache.get(key);
       if (location == null) {
         missedKeys.add(key);
-      } else {
+      } else if (keysAndLocations != null) {
         keysAndLocations.put(key, location);
       }
     }
@@ -118,13 +129,14 @@ public class GlobalRecordLevelIndexBackend implements MinibatchIndexBackend {
       HoodiePairData<String, HoodieRecordGlobalLocation> recordIndexData = lookupLocationsForMissedKeys(missedKeys);
       recordIndexData.forEach(keyAndLocation -> {
         recordIndexCache.update(keyAndLocation.getKey(), keyAndLocation.getValue());
-        keysAndLocations.put(keyAndLocation.getKey(), keyAndLocation.getValue());
+        if (keysAndLocations != null) {
+          keysAndLocations.put(keyAndLocation.getKey(), keyAndLocation.getValue());
+        }
       });
 
       metrics.endRemoteIndexLookup();
       metrics.updateRemoteLookupKeysCount(missedKeys.size());
     }
-    return keysAndLocations;
   }
 
   private HoodiePairData<String, HoodieRecordGlobalLocation> lookupLocationsForMissedKeys(List<String> missedKeys) {

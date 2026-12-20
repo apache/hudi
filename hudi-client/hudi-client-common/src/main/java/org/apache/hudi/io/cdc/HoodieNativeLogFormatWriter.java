@@ -18,6 +18,7 @@
 
 package org.apache.hudi.io.cdc;
 
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
@@ -41,6 +42,7 @@ import org.apache.hudi.common.util.collection.ArrayComparable;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileWriter;
 import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
+import org.apache.hudi.exception.HoodieAppendException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -62,6 +64,8 @@ import static org.apache.hudi.common.model.LogExtensions.DELETE_LOG_EXTENSION;
 public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
 
   private final HoodieWriteConfig writeConfig;
+  // The config of the file writers, which may name the table format of the table where the write config does not
+  private final HoodieConfig fileWriterConfig;
   private final HoodieFileFormat nativeFileFormat;
   private final HoodieSchema tableSchema;
   private final TaskContextSupplier taskContextSupplier;
@@ -97,9 +101,33 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
                                      RecordContext recordContext,
                                      List<String> orderingFieldNames,
                                      Option<String> baseFileInstantTimeOfPositions) throws IOException {
+    this(bufferSize, storage, parentPath, logFileId, instantTime, logVersion, logWriteToken, sizeThreshold,
+        fileCreationCallback, tableVersion, writeConfig, writeConfig, nativeFileFormat, tableSchema, taskContextSupplier,
+        recordContext, orderingFieldNames, baseFileInstantTimeOfPositions);
+  }
+
+  public HoodieNativeLogFormatWriter(Integer bufferSize,
+                                     HoodieStorage storage,
+                                     StoragePath parentPath,
+                                     String logFileId,
+                                     String instantTime,
+                                     Integer logVersion,
+                                     String logWriteToken,
+                                     Long sizeThreshold,
+                                     LogFileCreationCallback fileCreationCallback,
+                                     HoodieTableVersion tableVersion,
+                                     HoodieWriteConfig writeConfig,
+                                     HoodieConfig fileWriterConfig,
+                                     HoodieFileFormat nativeFileFormat,
+                                     HoodieSchema tableSchema,
+                                     TaskContextSupplier taskContextSupplier,
+                                     RecordContext recordContext,
+                                     List<String> orderingFieldNames,
+                                     Option<String> baseFileInstantTimeOfPositions) throws IOException {
     super(bufferSize, storage, parentPath, logFileId, DATA_LOG_EXTENSION, instantTime, logVersion, logWriteToken,
         null, 0L, sizeThreshold, fileCreationCallback, tableVersion);
     this.writeConfig = writeConfig;
+    this.fileWriterConfig = fileWriterConfig;
     this.nativeFileFormat = nativeFileFormat;
     this.tableSchema = tableSchema;
     this.taskContextSupplier = taskContextSupplier;
@@ -161,7 +189,11 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
   }
 
   public void appendRecord(HoodieRecord record, HoodieSchema recordSchema) throws IOException {
-    ensureDataFileWriter(recordSchema);
+    try {
+      ensureDataFileWriter(recordSchema);
+    } catch (Exception e) {
+      throw new HoodieAppendException("Failed to initialize native data log for file group " + logFileId, e);
+    }
     dataFileWriter.write(record.getRecordKey(),
         record, recordSchema, recordProperties);
     if (baseFileInstantTimeOfPositions.isPresent()) {
@@ -170,7 +202,11 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
   }
 
   public void appendDeleteRecord(HoodieRecord record, HoodieSchema recordSchema) throws IOException {
-    ensureDeleteFileWriter();
+    try {
+      ensureDeleteFileWriter();
+    } catch (Exception e) {
+      throw new HoodieAppendException("Failed to initialize native delete log for file group " + logFileId, e);
+    }
     String recordKey = record.getRecordKey();
     Comparable orderingValue = getDeleteOrderingValue(record, recordSchema);
     Object deleteEngineRecord = recordContext.constructEngineRecord(
@@ -257,7 +293,7 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
     if (dataFileWriter == null) {
       dataLogFile = createNativeLogFile(currentAppendVersion, DATA_LOG_EXTENSION);
       dataFileWriter = HoodieFileWriterFactory.getFileWriter(
-          instantTime, dataLogFile.getPath(), storage, writeConfig, recordSchema, taskContextSupplier,
+          instantTime, dataLogFile.getPath(), storage, fileWriterConfig, recordSchema, taskContextSupplier,
           writeConfig.getRecordMerger().getRecordType());
     }
   }
@@ -265,14 +301,14 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
   private void ensureDeleteFileWriter() throws IOException {
     ensureAppendVersion();
     if (deleteFileWriter == null) {
-      deleteLogFile = createNativeLogFile(currentAppendVersion, DELETE_LOG_EXTENSION);
       deleteLogSchema = HoodieSchemaUtils.createDeleteLogSchema(tableSchema, orderingFieldNames);
+      deleteLogFile = createNativeLogFile(currentAppendVersion, DELETE_LOG_EXTENSION);
       // The delete records are built through recordContext#constructEngineRecord (see #appendDeleteRecord), so the
       // writer must match the record context's engine type rather than the merger's record type: on Spark executors
       // the reader context for write degrades to Avro (no engine context available), and using the merger record
       // type here (e.g. SPARK) would create an engine-native writer that fails on the Avro delete records.
       deleteFileWriter = HoodieFileWriterFactory.getFileWriter(
-          instantTime, deleteLogFile.getPath(), storage, writeConfig, deleteLogSchema, taskContextSupplier,
+          instantTime, deleteLogFile.getPath(), storage, fileWriterConfig, deleteLogSchema, taskContextSupplier,
           recordContext.getEngineRecordType());
     }
   }

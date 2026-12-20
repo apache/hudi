@@ -19,8 +19,8 @@
 package org.apache.hudi.sink.partitioner.index;
 
 import org.apache.hudi.client.HoodieFlinkWriteClient;
-import org.apache.hudi.sink.buffer.StableSortBuffer;
-import org.apache.hudi.sink.utils.BufferUtils;
+import org.apache.hudi.sink.buffer.RowDataBinaryBuffer;
+import org.apache.hudi.sink.buffer.SequentialRowDataBuffer;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.memory.MemoryManager;
@@ -69,7 +69,7 @@ class TestIndexWriteFunction {
   void testCloseContinuesAfterCleanupFailure(boolean bufferFails) throws Exception {
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
     IndexWriteFunction function = new TestFunction(writeClient);
-    StableSortBuffer buffer = mock(StableSortBuffer.class);
+    RowDataBinaryBuffer buffer = mock(RowDataBinaryBuffer.class);
     CloseableMemorySegmentPool pool = mock(CloseableMemorySegmentPool.class);
     setField(function, "indexDataBuffer", buffer);
     setField(function, "memorySegmentPool", pool);
@@ -99,7 +99,7 @@ class TestIndexWriteFunction {
     MemoryManager memoryManager = MemoryManager.create(8L * pageSize, pageSize);
     try {
       LazyMemorySegmentPool pool = new LazyMemorySegmentPool(new Object(), memoryManager, 8);
-      StableSortBuffer buffer = BufferUtils.createStableSortBuffer(IndexRowUtils.INDEX_ROW_TYPE, pool);
+      SequentialRowDataBuffer buffer = new SequentialRowDataBuffer(IndexRowUtils.INDEX_ROW_TYPE, pool);
       HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
       IndexWriteFunction function = new TestFunction(writeClient);
       setField(function, "indexDataBuffer", buffer);
