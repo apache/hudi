@@ -93,19 +93,21 @@ class TestEmbeddingSourceContract extends EmbeddingRoundTestBase {
     Round result = round(prepOnly(EmbeddingTableConfig.PREPROCESSOR_CLASS_PREFIX + TEXT_EXTENSION
         + EmbeddingTableConfig.PREPROCESSOR_CLASS_SUFFIX, CountingValidationPreprocessor.class.getName()));
     assertTrue(result.getCommit().isPresent(), result.toString());
-    assertEquals(2, CountingValidationPreprocessor.VALIDATIONS.get(), "startup and round entry each validate the properties");
+    assertEquals(4, CountingValidationPreprocessor.VALIDATIONS.get(),
+        "the streamer service's and the sync's contracts, the source and the round entry each validate the properties");
   }
 
   @Test
-  void existingTableStartupValidatesTheJobAndTableOnce() throws Exception {
+  void existingTableStartupValidatesTheJobPerContractAndSource() throws Exception {
     announce(text("a", "alpha"));
     Round control = round(prepOnly());
     assertTrue(control.getCommit().isPresent(), control.toString());
     try (MockedStatic<BlobSourceSetup> jobs = mockStatic(BlobSourceSetup.class, CALLS_REAL_METHODS);
          MockedStatic<UnstructuredDataSource> tables = mockStatic(UnstructuredDataSource.class, CALLS_REAL_METHODS)) {
       round(prepOnly());
-      jobs.verify(() -> BlobSourceSetup.validate(any(TypedProperties.class), eq(UnstructuredMode.EMBEDDING), anyString()), times(1));
-      tables.verify(() -> UnstructuredDataSource.validate(eq(UnstructuredMode.EMBEDDING), anyString(), any(HoodieTableConfig.class)), times(1));
+      jobs.verify(() -> BlobSourceSetup.validate(any(TypedProperties.class), eq(UnstructuredMode.EMBEDDING), anyString()), times(3));
+      // the streamer service and its sync each build their own contract, which checks the existing table
+      tables.verify(() -> UnstructuredDataSource.validate(eq(UnstructuredMode.EMBEDDING), anyString(), any(HoodieTableConfig.class)), times(2));
     }
   }
 
