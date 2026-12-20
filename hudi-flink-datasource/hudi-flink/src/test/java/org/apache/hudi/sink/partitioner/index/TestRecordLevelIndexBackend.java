@@ -30,6 +30,8 @@ import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.File;
@@ -172,18 +174,149 @@ public class TestRecordLevelIndexBackend {
     }
   }
 
-  @Test
-  public void testNewPartitionUsesAverageExistingCacheSize() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testHotPartitionStaysInMemoryRegardlessOfInsertionOrder(boolean coldPartitionFirst) throws Exception {
+    conf.set(FlinkOptions.INDEX_RLI_CACHE_SIZE, 256L);
     try (RecordLevelIndexBackend backend = createBackend()) {
-      backend.registerMetrics(new UnregisteredMetricsGroup());
-      backend.getPartitionBucketCaches().put(
-          "existing", cacheWithHeapSize(backend, ONE_MB / 2, 1L));
+      if (coldPartitionFirst) {
+        backend.update("cold", "only-key", "cold-file");
+      }
+      int numKeys = 10_000;
+      for (int i = 0; i < numKeys; i++) {
+        backend.update("hot", "key-" + i, "hot-file");
+      }
+      if (!coldPartitionFirst) {
+        backend.update("cold", "only-key", "cold-file");
+      }
 
-      assertEquals(ONE_MB / 2, backend.inferMemorySizeForCache());
-      assertNull(backend.get("new-partition", "new-key"));
+      ExternalSpillableMap<String, Integer> hotMap =
+          backend.getPartitionBucketCaches().get("hot").getRecordKeyToFileGroupIdCode();
+      assertEquals(numKeys, hotMap.getInMemoryMapNumEntries());
+      assertEquals(0, hotMap.getDiskBasedMapNumEntries());
+      assertEquals("cold-file", backend.get("cold", "only-key"));
+      for (int i = 0; i < numKeys; i++) {
+        assertEquals("hot-file", backend.get("hot", "key-" + i));
+      }
+    }
+  }
 
-      assertTrue(backend.getPartitionBucketCaches().containsKey("existing"));
-      assertTrue(backend.getPartitionBucketCaches().containsKey("new-partition"));
+  @Test
+  public void testInterleavedPartitionsShareTaskMemory() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.onCheckpoint(1L);
+      int numPartitions = 8;
+      int keysPerPartition = 512;
+      String keyPrefix = "x".repeat(1024);
+      for (int i = 0; i < keysPerPartition; i++) {
+        for (int p = 0; p < numPartitions; p++) {
+          backend.update("p" + p, keyPrefix + i, "initial-file");
+        }
+      }
+
+      long estimatedBytes = 0;
+      int inMemoryKeys = 0;
+      for (RecordLevelIndexBackend.BucketCache cache : backend.getPartitionBucketCaches().values()) {
+        ExternalSpillableMap<String, Integer> map = cache.getRecordKeyToFileGroupIdCode();
+        estimatedBytes += map.getCurrentInMemoryMapSize() + 40L; // One file ID per partition.
+        inMemoryKeys += map.getInMemoryMapNumEntries();
+        assertEquals(keysPerPartition, map.size());
+      }
+      // The map estimates payload sizes after insertion, so the last entry can cross the budget.
+      assertTrue(estimatedBytes <= ONE_MB + 4 * 1024, "Estimated cache usage: " + estimatedBytes);
+      assertTrue(inMemoryKeys > 0 && inMemoryKeys < numPartitions * keysPerPartition);
+
+      for (int p = 0; p < numPartitions; p++) {
+        for (int i = 0; i < keysPerPartition; i++) {
+          String key = keyPrefix + i;
+          backend.update("p" + p, key, "updated-file");
+          assertEquals("updated-file", backend.get("p" + p, key));
+        }
+        assertEquals(keysPerPartition, backend.getPartitionBucketCaches().get("p" + p).size());
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testActivePartitionCanClaimMemoryAfterCheckpoint(boolean bootstrapNewKey) throws Exception {
+    conf.set(FlinkOptions.INDEX_RLI_CACHE_CONCURRENT_PARTITIONS_NUM, 1);
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.onCheckpoint(1L);
+      backend.update("A", "key", "file-a");
+      backend.onCheckpoint(2L);
+      backend.update("B", "spilled", "file-b");
+      RecordLevelIndexBackend.BucketCache cache = backend.getPartitionBucketCaches().get("B");
+      ExternalSpillableMap<String, Integer> diskOnlyMap = cache.getRecordKeyToFileGroupIdCode();
+      assertEquals(1, diskOnlyMap.getDiskBasedMapNumEntries());
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.singletonMap(1L, "001")), 1L);
+      backend.update("B", "also-spilled", "file-b");
+      assertEquals(2, cache.getRecordKeyToFileGroupIdCode().getDiskBasedMapNumEntries());
+      assertEquals("file-a", backend.get("A", "key"));
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.emptyMap()), 2L);
+      if (bootstrapNewKey) {
+        backend.bootstrap("B", "resident", "file-c");
+      } else {
+        backend.update("B", "resident", "file-c");
+      }
+      assertEquals(1, cache.getRecordKeyToFileGroupIdCode().getInMemoryMapNumEntries());
+      assertFalse(backend.getPartitionBucketCaches().containsKey("A"));
+      assertEquals("file-b", backend.get("B", "also-spilled"));
+      assertEquals("file-c", backend.get("B", "resident"));
+
+      backend.update("B", "spilled", "file-c");
+      assertEquals("file-c", backend.get("B", "spilled"));
+      assertEquals(3, cache.size());
+      assertEquals(2, diskOnlyMap.getDiskBasedMapNumEntries());
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.emptyMap()), 3L);
+      backend.update("C", "other", "file-d");
+      assertFalse(backend.getPartitionBucketCaches().containsKey("B"));
+      assertEquals(0, diskOnlyMap.getDiskBasedMapNumEntries());
+      assertEquals(0, cache.getRecordKeyToFileGroupIdCode().getInMemoryMapNumEntries());
+    }
+  }
+
+  @Test
+  public void testSpillWhenFileIdDictionaryConsumesTaskBudgetUntilCheckpointAllowsEviction() throws Exception {
+    try (RecordLevelIndexBackend backend = createBackend()) {
+      backend.onCheckpoint(1L);
+      // At 40 bytes per file ID, the dictionary alone exceeds the 1 MiB task budget.
+      int numFileIds = 30_000;
+      for (int i = 0; i < numFileIds; i++) {
+        backend.update("many-files", "key-" + i, "file-" + i);
+      }
+      ExternalSpillableMap<String, Integer> map =
+          backend.getPartitionBucketCaches().get("many-files").getRecordKeyToFileGroupIdCode();
+      assertTrue(map.getInMemoryMapNumEntries() > 0);
+      assertTrue(map.getDiskBasedMapNumEntries() > 0);
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.singletonMap(1L, "001")), 1L);
+      backend.onCheckpoint(2L);
+      backend.update("recent", "key", "recent-file");
+
+      ExternalSpillableMap<String, Integer> recent =
+          backend.getPartitionBucketCaches().get("recent").getRecordKeyToFileGroupIdCode();
+      assertEquals(1, recent.getDiskBasedMapNumEntries());
+      for (int i = 0; i < numFileIds; i++) {
+        assertEquals("file-" + i, backend.get("many-files", "key-" + i));
+      }
+
+      backend.onCheckpointComplete(new TestCorrespondent(Collections.emptyMap()), 2L);
+      backend.update("next", "key", "next-file");
+
+      assertFalse(backend.getPartitionBucketCaches().containsKey("many-files"));
+      assertEquals("recent-file", backend.get("recent", "key"));
+      assertEquals(1, backend.getPartitionBucketCaches().get("next")
+          .getRecordKeyToFileGroupIdCode().getInMemoryMapNumEntries());
+      assertEquals("next-file", backend.get("next", "key"));
+
+      backend.update("recent", "key", "updated-file");
+      assertEquals("updated-file", backend.get("recent", "key"));
+      assertEquals(0, recent.getInMemoryMapNumEntries());
+      assertEquals(1, recent.getDiskBasedMapNumEntries());
     }
   }
 

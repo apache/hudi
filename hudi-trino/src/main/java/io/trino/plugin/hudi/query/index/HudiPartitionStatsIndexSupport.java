@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static io.trino.plugin.hudi.util.TupleDomainUtils.hasSimpleNullCheck;
@@ -73,6 +74,9 @@ public class HudiPartitionStatsIndexSupport
         Map<String, Type> columnTypes = regularColumnPredicates.getDomains().get().entrySet().stream()
                 .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().getType()));
 
+        Set<String> unreliableStatsColumns = getUnreliableStatsColumns(log, schemaTableName,
+                lazyMetaClient.get().getTableConfig().getTableVersion(), columnTypes, HoodieTableMetadataUtil.PARTITION_NAME_PARTITION_STATS);
+
         // Map of domains with partition stats keyed by partition name and column name
         Map<String, Map<String, Domain>> domainsWithStats = lazyMetadataTable.get().getRecordsByKeyPrefixes(
                         HoodieListData.eager(columnStatsIndexPrefixRawKeys),
@@ -81,6 +85,8 @@ public class HudiPartitionStatsIndexSupport
                 .stream()
                 .filter(f -> f.getData().getColumnStatMetadata().isPresent())
                 .map(f -> f.getData().getColumnStatMetadata().get())
+                // Statistics that can be wrong are left out, so the partition has none for the column
+                .filter(stats -> !unreliableStatsColumns.contains(stats.getColumnName()))
                 .collect(Collectors.groupingBy(
                         HoodieMetadataColumnStats::getFileName,
                         Collectors.toMap(

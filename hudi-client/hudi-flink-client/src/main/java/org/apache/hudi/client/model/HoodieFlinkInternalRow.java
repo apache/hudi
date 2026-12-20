@@ -21,11 +21,14 @@ package org.apache.hudi.client.model;
 import org.apache.hudi.common.model.HoodieOperation;
 
 import lombok.Getter;
+import org.apache.flink.core.memory.DataOutputView;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.table.runtime.typeutils.StringDataSerializer;
 import org.apache.flink.types.BooleanValue;
 
+import java.io.IOException;
 import java.io.Serializable;
 
 /**
@@ -79,13 +82,38 @@ public class HoodieFlinkInternalRow implements Serializable {
                                 String operationType,
                                 boolean isIndexRecord,
                                 RowData rowData) {
-    this.recordKey = StringData.fromString(recordKey);
-    this.partitionPath = StringData.fromString(partitionPath);
-    this.fileId = StringData.fromString(fileId);
-    this.instantTime = StringData.fromString(instantTime);
-    this.operationType = StringData.fromString(operationType);
+    this(isIndexRecord, StringData.fromString(recordKey), StringData.fromString(partitionPath),
+        StringData.fromString(fileId), StringData.fromString(instantTime), StringData.fromString(operationType), rowData);
+  }
+
+  // Non-empty strings from StringDataSerializer.deserialize own their bytes.
+  HoodieFlinkInternalRow(boolean isIndexRecord,
+                         StringData recordKey,
+                         StringData partitionPath,
+                         StringData fileId,
+                         StringData instantTime,
+                         StringData operationType,
+                         RowData rowData) {
+    this.recordKey = recordKey;
+    this.partitionPath = partitionPath;
+    this.fileId = fileId;
+    this.instantTime = instantTime;
+    this.operationType = operationType;
     this.isIndexRecord = new BooleanValue(isIndexRecord);
     this.rowData = rowData;
+  }
+
+  void writeMetadata(StringDataSerializer serializer, DataOutputView target) throws IOException {
+    serializer.serialize(metadataForWrite(recordKey), target);
+    serializer.serialize(metadataForWrite(partitionPath), target);
+    serializer.serialize(metadataForWrite(fileId), target);
+    serializer.serialize(metadataForWrite(instantTime), target);
+    serializer.serialize(metadataForWrite(operationType), target);
+  }
+
+  private static StringData metadataForWrite(StringData value) {
+    // The legacy String getters wrote Java null as the four-character string "null".
+    return value == null ? StringData.fromString("null") : value;
   }
 
   public String getRecordKey() {
@@ -125,13 +153,14 @@ public class HoodieFlinkInternalRow implements Serializable {
   }
 
   public HoodieFlinkInternalRow copy(RowDataSerializer rowDataSerializer) {
+    boolean indexRecord = this.isIndexRecord.getValue();
     return new HoodieFlinkInternalRow(
-        this.recordKey.toString(),
-        this.partitionPath.toString(),
-        this.fileId.toString(),
-        this.instantTime.toString(),
-        this.operationType.toString(),
-        this.isIndexRecord.getValue(),
-        rowDataSerializer.copy(this.rowData));
+        getRecordKey(),
+        getPartitionPath(),
+        getFileId(),
+        getInstantTime(),
+        getOperationType(),
+        indexRecord,
+        indexRecord ? null : rowDataSerializer.copy(this.rowData));
   }
 }

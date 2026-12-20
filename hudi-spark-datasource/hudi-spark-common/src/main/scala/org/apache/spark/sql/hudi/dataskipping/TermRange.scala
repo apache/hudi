@@ -20,7 +20,7 @@ package org.apache.spark.sql.hudi.dataskipping
 import org.apache.hudi.ColumnStatsIndexSupport.{getMaxColumnNameFor, getMinColumnNameFor, getNullCountColumnNameFor, getValueCountColumnNameFor}
 import org.apache.hudi.SparkAdapterSupport.sparkAdapter
 
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.hudi.DataSkippingUtils.getTargetIndexedColumnName
@@ -68,10 +68,20 @@ case class ColumnStatsSource(indexedCols: Seq[String]) extends RangeSource {
  * Expression index: the stats of one `f(col)`, stored under the source column's name. Only a term that is
  * that `f(col)` has a range; any other term, including the bare column of a non-identity index, has none.
  * A rule step may still reach the indexed `f(col)` as its child, for ex `CAST(hour(ts) AS BIGINT)`.
+ *
+ * NOTE: `rows` is the null count plus the value count. The value count of an expression index is the number of
+ *       non-null values of `f(col)`, while the one of a column stats index counts every row. IS NOT NULL keeps a file
+ *       whose null count is below its row count, so against the value count alone it would drop a file holding at
+ *       least as many NULLs as values, matching rows included.
  */
 case class ExpressionIndexSource(indexed: IndexedExpression) extends RangeSource {
   override def rangeOf(term: Expression): Option[TermRange] =
-    if (indexed.matches(term)) Some(TermRange.ofStatsColumns(indexed.sourceColumn)) else None
+    if (indexed.matches(term)) {
+      val range = TermRange.ofStatsColumns(indexed.sourceColumn)
+      Some(range.copy(rows = for (nulls <- range.nulls; values <- range.rows) yield Add(nulls, values)))
+    } else {
+      None
+    }
 }
 
 object TermRange {
@@ -115,7 +125,7 @@ object TermRange {
 
   /**
    * The source first; otherwise the first rule step whose child derives a range. Several steps
-   * only arise for operators accepted on either side (for ex, `BitwiseOr`), tried in today's order.
+   * only arise for operators accepted on either side (for ex, `Add`), tried in today's order.
    */
   private def viaRules(term: Expression, source: RangeSource, rules: Seq[RangeRule]): Option[Chain] =
     source.rangeOf(term).map(r => Chain(r, hasDecreasingStep = false)).orElse(
@@ -143,9 +153,11 @@ object TermRange {
 
   /**
    * Re-binds EVERY reference to the column, including ones in operands off the rule chain (for ex,
-   * the days operand of `date_add(d, dayofmonth(d))`), matching the pre-stage translator. A [[Step]]
+   * the length operand of `left(s, length(s) - 1)`), matching the pre-stage translator. A [[Step]]
    * only rebuilds its chain slot, so the leftover references are re-bound to the same bound here.
-   * Such terms are not order-preserving in general; kept as is so the output stays identical.
+   * Such terms are not order-preserving in general (that one maps 'ab' to 'a', but the larger 'b' to
+   * ''), so the rules need such an operand to be constant, unless the term ignores it (for ex, the
+   * format of `to_unix_timestamp` on a timestamp). Kept as is so the output stays identical.
    *
    * No range when the source holds no stats for the bare column (an expression index holds only its
    * `f(col)`): the bound would otherwise keep a column the stats table does not have.

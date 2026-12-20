@@ -20,12 +20,14 @@ package org.apache.hudi.sink.clustering;
 
 import org.apache.hudi.adapter.Utils;
 import org.apache.hudi.client.HoodieFlinkWriteClient;
+import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.model.ClusteringGroupInfo;
 import org.apache.hudi.common.model.ClusteringOperation;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
@@ -50,6 +52,7 @@ import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
+import org.apache.flink.table.runtime.generated.RecordComparator;
 import org.apache.flink.table.runtime.operators.sort.BinaryExternalSorter;
 import org.apache.flink.util.MutableObjectIterator;
 import org.apache.flink.util.function.ThrowingRunnable;
@@ -63,9 +66,12 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -96,7 +102,7 @@ class TestClusteringOperator {
     Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
     conf.set(FlinkOptions.CLUSTERING_PLAN_STRATEGY_SMALL_FILE_LIMIT, 2048L);
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
-    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieFlinkTable table = mockNativeTable();
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     when(writeClient.getHoodieTable()).thenReturn(table);
 
@@ -139,7 +145,7 @@ class TestClusteringOperator {
     conf.set(FlinkOptions.OPERATION, WriteOperationType.INSERT.value());
     conf.set(FlinkOptions.CLUSTERING_ASYNC_ENABLED, true);
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
-    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieFlinkTable table = mockNativeTable();
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     when(writeClient.getHoodieTable()).thenReturn(table);
 
@@ -183,7 +189,7 @@ class TestClusteringOperator {
   void testReadAndWriteRecordsFromBaseFiles() throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
-    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieFlinkTable table = mockNativeTable();
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     HoodieStorage storage = mock(HoodieStorage.class);
     HoodieIOFactory ioFactory = mock(HoodieIOFactory.class);
@@ -239,7 +245,7 @@ class TestClusteringOperator {
   void testCloseReaderAndWriterWhenWritingFails() throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
-    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieFlinkTable table = mockNativeTable();
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     HoodieStorage storage = mock(HoodieStorage.class);
     HoodieIOFactory ioFactory = mock(HoodieIOFactory.class);
@@ -295,13 +301,14 @@ class TestClusteringOperator {
   void testReadAndWriteRecordsFromFileSliceWithLogs() throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
-    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieFlinkTable table = mockNativeTable();
     HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     org.apache.hudi.common.table.read.HoodieRecordReader<RowData> recordReader =
         mock(org.apache.hudi.common.table.read.HoodieRecordReader.class);
     RowData row = mock(RowData.class);
     when(writeClient.getHoodieTable()).thenReturn(table);
+    when(metaClient.getTableFormat()).thenReturn(new NativeTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
     when(table.getMetaClient()).thenReturn(metaClient);
     when(recordReader.getClosableIterator()).thenReturn(
         ClosableIterator.wrap(Collections.singletonList(row).iterator()));
@@ -358,7 +365,7 @@ class TestClusteringOperator {
     // that rolls the clustering instant back.
     conf.set(FlinkOptions.CLUSTERING_SORT_COLUMNS, "f_map");
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
-    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieFlinkTable table = mockNativeTable();
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     when(writeClient.getHoodieTable()).thenReturn(table);
     Throwable[] failure = new Throwable[1];
@@ -413,7 +420,7 @@ class TestClusteringOperator {
     // Padded on purpose: the config list is user-written ("a, b"), and the operator trims each name before lookup.
     conf.set(FlinkOptions.CLUSTERING_SORT_COLUMNS, " " + TestConfigurations.ROW_TYPE.getFieldNames().get(0) + " ");
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
-    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieFlinkTable table = mockNativeTable();
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     HoodieStorage storage = mock(HoodieStorage.class);
     HoodieIOFactory ioFactory = mock(HoodieIOFactory.class);
@@ -425,6 +432,7 @@ class TestClusteringOperator {
     BinaryExternalSorter sorter = mock(BinaryExternalSorter.class);
     MutableObjectIterator<BinaryRowData> iterator = mock(MutableObjectIterator.class);
     BinaryRowData sortedRow = mock(BinaryRowData.class);
+    AtomicReference<Supplier<RecordComparator>> comparatorFactory = new AtomicReference<>();
     when(writeClient.getHoodieTable()).thenReturn(table);
     when(table.getStorage()).thenReturn(storage);
     when(table.getConfig()).thenReturn(writeConfig);
@@ -459,12 +467,17 @@ class TestClusteringOperator {
           any(Configuration.class), any(RuntimeContext.class))).thenReturn(writeClient);
       utils.when(() -> Utils.getBinaryExternalSorter(
           any(), any(), anyLong(), any(), any(), any(), any(), any(), any(Configuration.class)))
-          .thenReturn(sorter);
+          .thenAnswer(invocation -> {
+            comparatorFactory.set(invocation.getArgument(7));
+            return sorter;
+          });
       ioFactories.when(() -> HoodieIOFactory.getIOFactory(storage)).thenReturn(ioFactory);
 
       harness.open();
       harness.processElement(new StreamRecord<>(event("005", Collections.singletonList(operation))));
 
+      // the sorter asks for one comparator to sort with and another one to merge with
+      assertNotSame(comparatorFactory.get().get(), comparatorFactory.get().get());
       verify(sorter).startThreads();
       verify(sorter).write(any(BinaryRowData.class));
       verify(writerHelpers.constructed().get(0)).write(same(sortedRow));
@@ -483,5 +496,16 @@ class TestClusteringOperator {
     groupInfo.setOperations(operations);
     groupInfo.setNumOutputGroups(1);
     return new ClusteringPlanEvent(instant, groupInfo, Map.of());
+  }
+
+  /**
+   * A mocked table whose meta client loads the native table format, which the operator checks when it opens.
+   */
+  private static HoodieFlinkTable mockNativeTable() {
+    HoodieFlinkTable table = mock(HoodieFlinkTable.class);
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    when(metaClient.getTableFormat()).thenReturn(new NativeTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
+    when(table.getMetaClient()).thenReturn(metaClient);
+    return table;
   }
 }

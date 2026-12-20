@@ -87,8 +87,9 @@ jobs:
       - name: Purge Trino artifacts from the local m2
         # Artifacts an older pin left behind carry the same SNAPSHOT coordinates as the current ones.
         run: rm -rf ~/.m2/repository/io/trino
-      # No actions/cache for io.trino: scheduled_workflow.yml deletes every cache every
-      # 5 minutes, so a nightly run would never hit it.
+      # No actions/cache restore for io.trino here yet: this workflow builds
+      # the same pin with the same bootstrap script as hudi_trino_ci.yml, so
+      # the trino-m2 key kept by scheduled_workflow.yml would hit here.
       - name: Checkout trinodb/trino at the pinned commit
         uses: actions/checkout@v5
         with:

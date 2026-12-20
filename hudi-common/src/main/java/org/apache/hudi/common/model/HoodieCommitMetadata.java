@@ -44,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.timeline.TimelineMetadataUtils.deserializeAvroMetadata;
@@ -169,10 +170,20 @@ public class HoodieCommitMetadata implements Serializable {
    */
   public Map<String, StoragePathInfo> getFullPathToInfo(HoodieStorage storage,
                                                         String basePath) {
+    return getFullPathToInfo(storage, basePath, partition -> true);
+  }
+
+  /**
+   * Returns file statuses for the selected partitions, keyed by full path.
+   */
+  public Map<String, StoragePathInfo> getFullPathToInfo(HoodieStorage storage, String basePath,
+                                                        Predicate<String> partitionFilter) {
     Map<String, StoragePathInfo> fullPathToInfoMap = new HashMap<>();
-    for (List<HoodieWriteStat> stats : getPartitionToWriteStats().values()) {
-      // Iterate through all the written files.
-      for (HoodieWriteStat stat : stats) {
+    for (Map.Entry<String, List<HoodieWriteStat>> partition : getPartitionToWriteStats().entrySet()) {
+      if (!partitionFilter.test(partition.getKey())) {
+        continue;
+      }
+      for (HoodieWriteStat stat : partition.getValue()) {
         String relativeFilePath = stat.getPath();
         StoragePath fullPath = relativeFilePath != null
             ? FSUtils.constructAbsolutePath(basePath, relativeFilePath) : null;
@@ -200,10 +211,19 @@ public class HoodieCommitMetadata implements Serializable {
    * @return the file ID to file status mapping
    */
   public Map<String, StoragePathInfo> getFileIdToInfo(String basePath) {
+    return getFileIdToInfo(basePath, partition -> true);
+  }
+
+  /**
+   * Returns file statuses for the selected partitions, keyed by file ID.
+   */
+  public Map<String, StoragePathInfo> getFileIdToInfo(String basePath, Predicate<String> partitionFilter) {
     Map<String, StoragePathInfo> fileIdToInfoMap = new HashMap<>();
-    for (List<HoodieWriteStat> stats : getPartitionToWriteStats().values()) {
-      // Iterate through all the written files.
-      for (HoodieWriteStat stat : stats) {
+    for (Map.Entry<String, List<HoodieWriteStat>> partition : getPartitionToWriteStats().entrySet()) {
+      if (!partitionFilter.test(partition.getKey())) {
+        continue;
+      }
+      for (HoodieWriteStat stat : partition.getValue()) {
         String relativeFilePath = stat.getPath();
         StoragePath fullPath =
             relativeFilePath != null ? FSUtils.constructAbsolutePath(basePath,

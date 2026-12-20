@@ -1,0 +1,40 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+diff --git a/native/core/src/execution/planner.rs b/native/core/src/execution/planner.rs
+index 268f35570..b6fc0d9e2 100644
+--- a/native/core/src/execution/planner.rs
++++ b/native/core/src/execution/planner.rs
+@@ -41,6 +41,9 @@ mod delta_scan;
+ mod delta_spark_scan;
+ #[cfg(feature = "contrib-lance")]
+ mod lance_scan;
++// Native Hudi scan for the JVM-planned Hudi contrib; see hudi_scan.rs.
++#[cfg(feature = "contrib-hudi")]
++mod hudi_scan;
+ 
+ use crate::execution::operators::init_csv_datasource_exec;
+ use crate::execution::operators::IcebergScanExec;
+@@ -2014,6 +2017,10 @@ impl PhysicalPlanner {
+                 if let Some(result) = lance_scan::try_plan_contrib_scan(self, spark_plan, contrib) {
+                     return result;
+                 }
++                #[cfg(feature = "contrib-hudi")]
++                if let Some(result) = hudi_scan::try_plan_contrib_scan(self, spark_plan, contrib) {
++                    return result;
++                }
+                 Err(GeneralError(format!(
+                     "Received a contrib_scan operator (type_url: {}) but core was built without a \
+                      contrib that handles it. Rebuild with the matching Maven profile and Cargo \

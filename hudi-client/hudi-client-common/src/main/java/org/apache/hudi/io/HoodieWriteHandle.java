@@ -19,6 +19,8 @@
 package org.apache.hudi.io;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.FormatMetaColumn;
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
@@ -47,12 +49,12 @@ import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
-import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.marker.WriteMarkers;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
+import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -65,7 +67,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
-import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.model.DefaultHoodieRecordPayload.METADATA_EVENT_TIME_KEY;
 import static org.apache.hudi.common.util.StringUtils.isNullOrEmpty;
@@ -81,6 +82,8 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
    */
   protected final HoodieSchema writeSchema;
   protected final HoodieSchema writeSchemaWithMetaFields;
+  // The format meta columns that follow the columns of the table in writeSchemaWithMetaFields
+  protected final List<FormatMetaColumn> formatMetaColumns;
   protected final HoodieRecordMerger recordMerger;
   protected final DeleteContext deleteContext;
 
@@ -101,6 +104,8 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
    */
   protected final boolean isSecondaryIndexStatsStreamingWritesEnabled;
   protected List<HoodieIndexDefinition> secondaryIndexDefns = Collections.emptyList();
+  // The write config with the table format of the table, see getFileWriterConfig
+  private HoodieConfig fileWriterConfig;
 
   @Getter(AccessLevel.PROTECTED)
   private boolean closed = false;
@@ -121,13 +126,15 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
     this.partitionPath = partitionPath;
     this.fileId = fileId;
     this.writeSchema = HoodieSchemaCache.intern(overriddenSchema.orElseGet(() -> getWriteSchema(config)));
-    this.writeSchemaWithMetaFields = HoodieSchemaCache.intern(HoodieSchemaUtils.addMetadataFields(writeSchema, config.allowOperationMetadataField()));
+    this.preserveMetadata = preserveMetadata;
+    this.formatMetaColumns = getFormatMetaColumns();
+    this.writeSchemaWithMetaFields = HoodieSchemaCache.intern(HoodieSchemaUtils.addMetadataFields(
+        HoodieSchemaUtils.appendFormatMetaColumns(writeSchema, formatMetaColumns), config.allowOperationMetadataField()));
     this.timer = HoodieTimer.start();
     this.newRecordLocation = new HoodieRecordLocation(instantTime, fileId);
     this.taskContextSupplier = taskContextSupplier;
     this.writeToken = makeWriteToken();
     this.schemaOnReadEnabled = !isNullOrEmpty(hoodieTable.getConfig().getInternalSchema());
-    this.preserveMetadata = preserveMetadata;
     this.recordMerger = config.getRecordMerger();
     this.writeStatus = (WriteStatus) ReflectionUtils.loadClass(config.getWriteStatusClassName(),
         hoodieTable.shouldTrackSuccessRecords(), config.getWriteStatusFailureFraction(), hoodieTable.isMetadataTable());
@@ -156,14 +163,20 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
     // Secondary index should not be updated for clustering and compaction
     // Since for clustering and compaction preserveMetadata is true, we are checking for it before enabling secondary index update
     if (!preserveMetadata) {
-      secondaryIndexDefns = hoodieTable.getMetaClient().getIndexMetadata()
-          .map(indexMetadata -> indexMetadata.getIndexDefinitions().values())
-          .orElse(Collections.emptyList())
-          .stream()
-          .filter(indexDef -> indexDef.getIndexName().startsWith(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX_PREFIX))
-          .collect(Collectors.toList());
+      secondaryIndexDefns = SecondaryIndexStreamingTracker.getSecondaryIndexDefinitions(hoodieTable.getMetaClient());
       secondaryIndexDefns.forEach(def -> writeStatus.getIndexStats().initSecondaryIndexStats(def.getIndexName()));
+    } else {
+      writeStatus.getIndexStats().setSecondaryKeysPreserved(true);
     }
+  }
+
+  /**
+   * Returns the format meta columns this handle stores in the file it writes, after the columns of the table,
+   * see {@link org.apache.hudi.common.HoodieTableFormat#getFormatMetaColumns()}. There are none unless the
+   * handle carries them over from an existing base file to that file. Called from the constructor.
+   */
+  protected List<FormatMetaColumn> getFormatMetaColumns() {
+    return Collections.emptyList();
   }
 
   /**
@@ -185,6 +198,16 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
 
     return new StoragePath(path,
         FSUtils.makeBaseFileName(instantTime, writeToken, fileId, hoodieTable.getBaseFileExtension()));
+  }
+
+  /**
+   * Returns the config of the file writers of the handle, see {@link CommonClientUtils#getFileWriterConfig}.
+   */
+  protected HoodieConfig getFileWriterConfig() {
+    if (fileWriterConfig == null) {
+      fileWriterConfig = CommonClientUtils.getFileWriterConfig(config, hoodieTable.getMetaClient().getTableConfig());
+    }
+    return fileWriterConfig;
   }
 
   /**
