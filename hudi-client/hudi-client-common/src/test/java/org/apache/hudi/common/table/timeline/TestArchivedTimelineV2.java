@@ -25,15 +25,21 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.engine.LocalTaskContextSupplier;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieLSMTimelineManifest;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestTable;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.storage.StorageConfiguration;
 
+import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Predicate;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.TIMELINE_FACTORY;
@@ -50,6 +57,7 @@ import static org.apache.hudi.common.testutils.HoodieTestUtils.getDefaultStorage
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -128,6 +136,32 @@ public class TestArchivedTimelineV2 extends HoodieCommonTestHarness {
     archivedTimeline.loadCompletedInstantDetailsInMemory(instantTime, instantTime);
 
     assertArrayEquals(commitMetadata, archivedTimeline.getInstantDetails(archivedInstant).get());
+  }
+
+  /**
+   * Loading the archived timeline opens every LSM file once, with the length from the manifest and the known instant
+   * schema: no status lookup and no footer read for the schema.
+   */
+  @Test
+  void testLoadOpensEachLsmFileOnceWithoutStatusLookup() throws Exception {
+    writeArchivedTimeline(10, 10000000);
+    StorageConfiguration<Configuration> storageConf = HoodieTestUtils.getDefaultStorageConf();
+    RecordingLocalFileSystem.register(storageConf.unwrap());
+    HoodieTableMetaClient countingMetaClient = HoodieTestUtils.createMetaClient(storageConf, basePath);
+    List<HoodieLSMTimelineManifest.LSMFileEntry> files =
+        LSMTimeline.latestSnapshotManifest(countingMetaClient, countingMetaClient.getArchivePath()).getFiles();
+    assertFalse(files.isEmpty());
+
+    RecordingLocalFileSystem.reset();
+    HoodieArchivedTimeline archivedTimeline = countingMetaClient.getArchivedTimeline();
+
+    assertEquals(50, archivedTimeline.countInstants());
+    for (HoodieLSMTimelineManifest.LSMFileEntry file : files) {
+      Predicate<Call> onFile = Call.pathEndsWith("/" + file.getFileName());
+      String calls = RecordingLocalFileSystem.describe(onFile);
+      assertEquals(1, RecordingLocalFileSystem.count(onFile.and(Call.operation("open"))), calls);
+      assertEquals(0, RecordingLocalFileSystem.count(onFile.and(Call.operation("getFileStatus", "exists"))), calls);
+    }
   }
 
   @Test

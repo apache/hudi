@@ -20,7 +20,9 @@ package org.apache.hudi.table.action.commit;
 
 import org.apache.hudi.common.avro.VariantSchemaUtils;
 import org.apache.hudi.common.config.HoodieCommonConfig;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCompatibility;
@@ -39,12 +41,14 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.queue.HoodieExecutor;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileReader;
+import org.apache.hudi.core.io.storage.HoodieFileReaderFactory;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.execution.ExecutorFactory;
 import org.apache.hudi.io.HoodieWriteMergeHandle;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.HoodieTable;
 
 import lombok.AccessLevel;
@@ -77,10 +81,9 @@ public class HoodieMergeHelper<T> extends BaseMergeHelper {
     HoodieBaseFile baseFile = mergeHandle.baseFileForMerge();
 
     HoodieRecord.HoodieRecordType recordType = table.getConfig().getRecordMerger().getRecordType();
-    HoodieFileReader baseFileReader = HoodieIOFactory.getIOFactory(
+    HoodieFileReader baseFileReader = getBaseFileReader(HoodieIOFactory.getIOFactory(
             table.getStorage().newInstance(mergeHandle.getOldFilePath(), table.getStorageConf().newInstance()))
-        .getReaderFactory(recordType)
-        .getFileReader(writeConfig, mergeHandle.getOldFilePath());
+        .getReaderFactory(recordType), writeConfig, mergeHandle.getOldFilePath(), baseFile);
     HoodieFileReader bootstrapFileReader = null;
 
     HoodieSchema writerSchema = mergeHandle.getWriterSchemaWithMetaFields();
@@ -170,6 +173,19 @@ public class HoodieMergeHelper<T> extends BaseMergeHelper {
         mergeHandle.close();
       }
     }
+  }
+
+  /**
+   * Opens the base file to merge with its {@link StoragePathInfo} when the file-system view supplied one, so that
+   * reading the parquet file needs no status lookup.
+   */
+  private static HoodieFileReader getBaseFileReader(HoodieFileReaderFactory readerFactory, HoodieWriteConfig writeConfig,
+                                                    StoragePath oldFilePath, HoodieBaseFile baseFile) throws IOException {
+    StoragePathInfo pathInfo = baseFile.getPathInfo();
+    if (pathInfo != null && HoodieFileFormat.PARQUET.getFileExtension().equals(FSUtils.getFileExtension(oldFilePath.getName()))) {
+      return readerFactory.getFileReader(writeConfig, pathInfo, HoodieFileFormat.PARQUET, Option.empty());
+    }
+    return readerFactory.getFileReader(writeConfig, oldFilePath);
   }
 
   private Option<Function<HoodieRecord, HoodieRecord>> composeSchemaEvolutionTransformer(HoodieSchema recordSchema,

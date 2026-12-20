@@ -19,6 +19,8 @@
 package org.apache.hudi.common.table.timeline.versioning.v2;
 
 import org.apache.hudi.avro.model.HoodieLSMTimelineInstant;
+import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieLSMTimelineManifest.LSMFileEntry;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -32,6 +34,7 @@ import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
@@ -74,24 +77,24 @@ public class ArchivedTimelineLoaderV2 implements ArchivedTimelineLoader {
     try {
       boolean hasLimit = limit.isPresent() && limit.get() > 0;
       AtomicInteger loadedCount = new AtomicInteger(0);
-      List<String> filteredFiles = getFilteredFiles(metaClient, filter);
+      List<LSMFileEntry> filteredFiles = getFilteredFiles(metaClient, filter);
 
       // Sort files in reverse chronological order if limit is specified (newest first for limit queries)
       if (hasLimit) {
-        filteredFiles.sort(Comparator.comparing(LSMTimeline::getMaxInstantTime).reversed());
+        filteredFiles.sort(Comparator.comparing((LSMFileEntry file) -> LSMTimeline.getMaxInstantTime(file.getFileName())).reversed());
       }
 
       Schema readSchema = LSMTimeline.getReadSchema(loadMode);
       // Use serial stream when limit is involved to guarantee order
-      Stream<String> fileStream = hasLimit
+      Stream<LSMFileEntry> fileStream = hasLimit
           ? filteredFiles.stream()
           : filteredFiles.parallelStream();
-      fileStream.forEach(fileName -> {
+      fileStream.forEach(file -> {
         if (hasLimit && loadedCount.get() >= limit.get()) {
           return;
         }
         // Read the archived file
-        try (ClosableIterator<IndexedRecord> iterator = getArchivedInstantIterator(metaClient, fileName, readSchema)) {
+        try (ClosableIterator<IndexedRecord> iterator = getArchivedInstantIterator(metaClient, file, readSchema)) {
           while (iterator.hasNext() && (!hasLimit || loadedCount.get() < limit.get())) {
             GenericRecord record = (GenericRecord) iterator.next();
             String instantTime = record.get(INSTANT_TIME_ARCHIVED_META_FIELD).toString();
@@ -105,7 +108,7 @@ public class ArchivedTimelineLoaderV2 implements ArchivedTimelineLoader {
           }
         } catch (IOException ioException) {
           throw new HoodieIOException("Error open file reader for path: "
-              + new StoragePath(metaClient.getArchivePath(), fileName));
+              + new StoragePath(metaClient.getArchivePath(), file.getFileName()));
         }
       });
     } catch (IOException e) {
@@ -118,11 +121,11 @@ public class ArchivedTimelineLoaderV2 implements ArchivedTimelineLoader {
   public Option<String> loadAllInstantsFromFilesInRange(HoodieTableMetaClient metaClient, HoodieArchivedTimeline.TimeRangeFilter fileFilter, HoodieArchivedTimeline.LoadMode loadMode,
                                               BiConsumer<String, GenericRecord> recordConsumer) {
     try {
-      List<String> filteredFiles = getFilteredFiles(metaClient, fileFilter);
+      List<LSMFileEntry> filteredFiles = getFilteredFiles(metaClient, fileFilter);
       Schema readSchema = LSMTimeline.getReadSchema(loadMode);
-      return Option.fromJavaOptional(filteredFiles.parallelStream().map(fileName -> {
+      return Option.fromJavaOptional(filteredFiles.parallelStream().map(file -> {
         // Read the archived file
-        try (ClosableIterator<IndexedRecord> iterator = getArchivedInstantIterator(metaClient, fileName, readSchema)) {
+        try (ClosableIterator<IndexedRecord> iterator = getArchivedInstantIterator(metaClient, file, readSchema)) {
           while (iterator.hasNext()) {
             GenericRecord record = (GenericRecord) iterator.next();
             String instantTime = record.get(INSTANT_TIME_ARCHIVED_META_FIELD).toString();
@@ -130,9 +133,9 @@ public class ArchivedTimelineLoaderV2 implements ArchivedTimelineLoader {
           }
         } catch (IOException ioException) {
           throw new HoodieIOException("Error open file reader for path: "
-              + new StoragePath(metaClient.getArchivePath(), fileName));
+              + new StoragePath(metaClient.getArchivePath(), file.getFileName()));
         }
-        return LSMTimeline.getMinInstantTime(fileName);
+        return LSMTimeline.getMinInstantTime(file.getFileName());
       }).filter(Objects::nonNull).reduce(InstantComparison::minTimestamp));
     } catch (IOException e) {
       throw new HoodieIOException(
@@ -140,18 +143,22 @@ public class ArchivedTimelineLoaderV2 implements ArchivedTimelineLoader {
     }
   }
 
-  private List<String> getFilteredFiles(HoodieTableMetaClient metaClient, HoodieArchivedTimeline.TimeRangeFilter fileFilter) throws IOException {
+  private List<LSMFileEntry> getFilteredFiles(HoodieTableMetaClient metaClient, HoodieArchivedTimeline.TimeRangeFilter fileFilter) throws IOException {
     // List all files
-    List<String> fileNames = LSMTimeline.latestSnapshotManifest(metaClient, metaClient.getArchivePath()).getFileNames();
-    return fileNames.stream().filter(fileName -> fileFilter == null || LSMTimeline.isFileInRange(fileFilter, fileName)).collect(Collectors.toList());
+    List<LSMFileEntry> files = LSMTimeline.latestSnapshotManifest(metaClient, metaClient.getArchivePath()).getFiles();
+    return files.stream().filter(file -> fileFilter == null || LSMTimeline.isFileInRange(fileFilter, file.getFileName())).collect(Collectors.toList());
   }
 
-  private ClosableIterator<IndexedRecord> getArchivedInstantIterator(HoodieTableMetaClient metaClient, String fileName, Schema readSchema) throws IOException {
+  private ClosableIterator<IndexedRecord> getArchivedInstantIterator(HoodieTableMetaClient metaClient, LSMFileEntry file, Schema readSchema) throws IOException {
+    // The manifest records each file's length, and every LSM timeline file is written with the
+    // HoodieLSMTimelineInstant schema, so the reader needs neither a status lookup nor a schema read from the footer.
+    StoragePathInfo pathInfo = new StoragePathInfo(
+        new StoragePath(metaClient.getArchivePath(), file.getFileName()), file.getFileLen(), false, (short) 0, 0, 0);
+    //TODO boundary to revisit in later pr to use HoodieSchema directly
+    HoodieSchema fileSchema = HoodieSchema.fromAvroSchema(HoodieLSMTimelineInstant.getClassSchema());
     HoodieAvroFileReader reader = (HoodieAvroFileReader) HoodieIOFactory.getIOFactory(metaClient.getStorage())
         .getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
-        .getFileReader(DEFAULT_HUDI_CONFIG_FOR_READER, new StoragePath(metaClient.getArchivePath(), fileName));
-    //TODO boundary to revisit in later pr to use HoodieSchema directly
-    return reader.getIndexedRecordIterator(HoodieSchema.fromAvroSchema(HoodieLSMTimelineInstant.getClassSchema()),
-        HoodieSchema.fromAvroSchema(readSchema));
+        .getFileReader(DEFAULT_HUDI_CONFIG_FOR_READER, pathInfo, HoodieFileFormat.PARQUET, Option.of(fileSchema));
+    return reader.getIndexedRecordIterator(fileSchema, HoodieSchema.fromAvroSchema(readSchema));
   }
 }
