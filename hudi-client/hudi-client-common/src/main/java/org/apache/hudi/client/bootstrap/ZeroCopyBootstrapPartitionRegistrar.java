@@ -44,6 +44,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
+import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.constant.KeyGeneratorType;
 import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -66,30 +67,16 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Registers partitions by zero copy bootstrap, unregisters them, and keeps writers out of them.
+ * Registers and unregisters partitions for zero copy bootstrap, and rejects writes to registered partitions.
  * <p>
- * A registered partition lives under the table's bootstrap base path ({@code hoodie.bootstrap.base.path}) and is
- * read in place: nothing is copied or written under the table for it, and its files are only listed, never opened.
- * Registering records the partitions in {@link ZeroCopyBootstrapRegistry} and completes a replace commit. With the
- * metadata table enabled, the commit's write stats name the files the way the table records externally created files,
- * which adds them to the metadata table; without it, the commit only names the partitions and the files are listed
- * where they live at read time.
- * <p>
- * The registry snapshot is written in the pre-commit step, on top of the latest completed one. That step runs under
- * the commit lock when the table is set up for multiple writers (a lock provider and optimistic concurrency control),
- * so concurrent registrations and unregistrations do not lose each other's changes; without that setup, as for any
- * other write, only one of them may run at a time.
+ * Registering lists the partition's files under the bootstrap base path, without opening them, and completes a replace
+ * commit whose write stats add them to the metadata table, if enabled. The registry snapshot is written in the
+ * pre-commit step, which holds the commit lock in multi-writer mode.
  */
 public class ZeroCopyBootstrapPartitionRegistrar {
 
-  /**
-   * Marks the commit that registers partitions, the only commit allowed to write to them.
-   */
   public static final String REGISTRATION_KEY = ZeroCopyBootstrapRegistry.REGISTRATION_KEY;
 
-  /**
-   * Marks the commit that unregisters partitions, which replaces their files without deleting them.
-   */
   public static final String UNREGISTRATION_KEY = ZeroCopyBootstrapRegistry.UNREGISTRATION_KEY;
 
   private static final int DEFAULT_PARALLELISM = 200;
@@ -98,8 +85,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Whether the bootstrap mode selector registers every partition in place, the only bootstrap allowed on a table
-   * that has data.
+   * Whether bootstrap only registers partitions, the one bootstrap allowed on a table that has data.
    */
   public static boolean isRegisterOnlySelector(HoodieWriteConfig config) {
     return RegisterOnlyBootstrapModeSelector.class.isAssignableFrom(ReflectionUtils.getClass(config.getBootstrapModeSelectorClass()));
@@ -115,8 +101,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Registers the given partitions of {@code sourceBasePath}. The table's bootstrap base path is set to it when the
-   * table has none; otherwise it must be the same.
+   * Registers the given partitions of {@code sourceBasePath}, which must equal the table's bootstrap base path if it
+   * has one.
    *
    * @return the instant that registered them
    */
@@ -128,7 +114,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
     resolveSourceBasePath(metaClient, sourceBasePath);
     validateTable(metaClient);
-    validateMetadataConfig(writeClient.getConfig(), metaClient);
+    validateWriteConfig(writeClient.getConfig(), metaClient);
     validateOnlyFilesMetadataPartition(metaClient);
     validateRegistrable(writeClient.getEngineContext(), metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
     metaClient = enableZeroCopyBootstrap(metaClient, sourceBasePath);
@@ -138,7 +124,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
         metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
 
-    // The metadata table records the files; without it nothing reads them from the commit, so they are not listed.
+    // without the metadata table, files are listed at read time, so the commit only names the partitions
     boolean recordFiles = writeClient.getConfig().isMetadataTableEnabled() || metaClient.getTableConfig().isMetadataTableAvailable();
     if (!recordFiles && !writeClient.getConfig().allowEmptyCommit()) {
       throw new HoodieException("Registering partitions without the metadata table completes a commit without files; "
@@ -167,8 +153,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Unregisters the given registered partitions: they leave the table, while their files stay where they are. The
-   * commit replaces the partitions' file groups; the cleaner later drops them from the table without deleting files.
+   * Unregisters the given partitions: the commit replaces their file groups, and their files stay where they are.
    *
    * @return the instant that unregistered them
    */
@@ -213,8 +198,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects a commit that writes to, overwrites or deletes a registered partition, other than the commits that register
-   * or unregister partitions. Registered partitions are read-only.
+   * Rejects a commit that writes to, overwrites or deletes a registered partition, other than (un)registration.
    */
   public static void validateWrite(HoodieTableMetaClient metaClient, HoodieCommitMetadata metadata) {
     if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()
@@ -229,8 +213,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects a write to registered partitions before any of its records are routed to file groups. Otherwise an insert
-   * would be sized into a registered file as an update, and the file read to merge it.
+   * Rejects a write to registered partitions before its records are assigned to file groups.
    */
   public static void validateWritePartitions(HoodieTableMetaClient metaClient, Collection<String> partitionPaths, WriteOperationType operationType) {
     if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
@@ -247,9 +230,12 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects registering when the writer would build a metadata table partition other than files.
+   * Rejects a bucket index, and any metadata table partition other than files.
    */
-  public static void validateMetadataConfig(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
+  public static void validateWriteConfig(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
+    if (writeConfig.getIndexType() == HoodieIndex.IndexType.BUCKET) {
+      throw new HoodieNotSupportedException("Zero copy bootstrap does not support the bucket index");
+    }
     List<String> unsupported = MetadataPartitionType.getEnabledPartitions(writeConfig.getMetadataConfig(), metaClient).stream()
         .filter(type -> type != MetadataPartitionType.FILES)
         .map(MetadataPartitionType::getPartitionPath).sorted().collect(Collectors.toList());
@@ -274,8 +260,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * A partition lives in one place only: it cannot be registered when it is already registered, already in Hudi format
-   * under the table, or bootstrapped with skeleton files. Its path must match the table's partitioning.
+   * A partition cannot be registered if it is already registered, under the table, or bootstrapped with skeleton files.
    */
   static void validateRegistrable(HoodieEngineContext engineContext, HoodieTableMetaClient metaClient, ZeroCopyBootstrapRegistry registry,
                                   List<String> partitions) {
@@ -318,8 +303,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Only copy-on-write tables whose partition values are the partition path values are supported: the values of a
-   * registered partition come from its path, since its files may not hold the partition columns.
+   * Requires a copy-on-write table whose partition values equal the path values: registered files may lack the
+   * partition columns.
    */
   public static void validateTable(HoodieTableMetaClient metaClient) {
     HoodieTableConfig tableConfig = metaClient.getTableConfig();
@@ -336,8 +321,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * The path of each partition must have one level per partition field, named {@code <field>=<value>} exactly when
-   * the table uses hive-style partitioning. Otherwise its partition values would silently not match filters.
+   * Requires one path level per partition field, as {@code <field>=<value>} exactly when the table is hive-style.
    */
   static void validatePartitionLayout(HoodieTableConfig tableConfig, List<String> partitions) {
     String[] fields = tableConfig.getPartitionFields().orElse(new String[0]);
@@ -356,8 +340,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * A partition unregistered by an instant still in the active timeline cannot be registered again: its files would get
-   * the same file ids as the file groups that instant replaced, so they would stay hidden as replaced.
+   * Re-registering while the unregistration is active would reuse the file ids it replaced, hiding the files.
    */
   private static void validateNotUnregisteredInActiveTimeline(HoodieTableMetaClient metaClient, ZeroCopyBootstrapRegistry registry,
                                                               List<String> partitions) {
@@ -378,10 +361,6 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     }
   }
 
-  /**
-   * Returns the source base path to register from: the table's bootstrap base path, which {@code sourceBasePath}, if
-   * given, must equal; or {@code sourceBasePath} when the table has none.
-   */
   private static String resolveSourceBasePath(HoodieTableMetaClient metaClient, Option<String> sourceBasePath) {
     Option<String> tableSourceBasePath = metaClient.getTableConfig().getBootstrapBasePath();
     if (tableSourceBasePath.isPresent()) {
@@ -397,9 +376,6 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     return sourceBasePath.get();
   }
 
-  /**
-   * Turns zero copy bootstrap on for the table and sets its bootstrap base path if it has none.
-   */
   private static HoodieTableMetaClient enableZeroCopyBootstrap(HoodieTableMetaClient metaClient, Option<String> sourceBasePath) {
     Properties props = new Properties();
     if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {

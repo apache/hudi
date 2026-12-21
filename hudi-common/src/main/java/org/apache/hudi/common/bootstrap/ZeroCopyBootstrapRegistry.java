@@ -57,28 +57,17 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * Partitions registered by zero copy bootstrap.
+ * Partitions registered by zero copy bootstrap, read in place under the table's bootstrap base path.
  * <p>
- * A registered partition is read in place from the table's bootstrap base path ({@code hoodie.bootstrap.base.path}).
- * Its files are recorded as externally created files, {@code <originalFileName>_<instantTime>_hudiext}, where the
- * instant is the one that registered the partition.
- * <p>
- * Each registration or unregistration writes a full snapshot to {@code .hoodie/.aux/.zero_copy_bootstrap/<instant>.json}
- * before its instant completes. Readers use the snapshot of the latest completed instant, so a failed one is never seen.
- * A loaded registry is cached on the meta client for the life of its active timeline: one load per operation.
+ * Their files are recorded as {@code <originalFileName>_<instantTime>_hudiext}. Each (un)registration writes a full
+ * snapshot to {@code .hoodie/.aux/.zero_copy_bootstrap/<instant>.json}; readers use the latest completed one.
  */
 public class ZeroCopyBootstrapRegistry implements Serializable {
 
   private static final long serialVersionUID = 1L;
 
-  /**
-   * Extra metadata key marking the commit that registers partitions.
-   */
   public static final String REGISTRATION_KEY = "zeroCopyBootstrapRegistration";
 
-  /**
-   * Extra metadata key marking the commit that unregisters partitions.
-   */
   public static final String UNREGISTRATION_KEY = "zeroCopyBootstrapUnregistration";
 
   private static final int VERSION = 1;
@@ -115,8 +104,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Returns the registered partitions as of the meta client's active timeline. Does no I/O unless the table has
-   * zero copy bootstrap enabled.
+   * Returns the registry as of the meta client's active timeline, loaded once per timeline. No I/O on other tables.
    */
   public static ZeroCopyBootstrapRegistry load(HoodieTableMetaClient metaClient) {
     if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
@@ -126,24 +114,22 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Whether the commit registered partitions. It adds no new records, only files read in place, so incremental and CDC
-   * queries skip it.
+   * Whether the commit registered partitions; it adds no new records, so incremental queries skip it.
    */
   public static boolean isRegistrationCommit(HoodieCommitMetadata metadata) {
     return "true".equals(metadata.getMetadata(REGISTRATION_KEY));
   }
 
   /**
-   * Whether the commit registered or unregistered partitions. Neither changes a record: CDC queries skip them.
+   * Whether the commit registered or unregistered partitions; CDC queries skip both.
    */
   public static boolean changesRegistration(HoodieCommitMetadata metadata) {
     return isRegistrationCommit(metadata) || "true".equals(metadata.getMetadata(UNREGISTRATION_KEY));
   }
 
   /**
-   * Whether reads take the bootstrap read path, which stitches skeleton files to source files and is neither
-   * vectorized nor split. Setting the bootstrap base path for zero copy bootstrap alone does not need it: registered
-   * files are plain files read in place, which only take their partition values from their paths.
+   * Whether reads need the bootstrap read path (skeleton stitching, not vectorized or split). Registered files are
+   * plain files and do not.
    */
   public static boolean needsBootstrapReadPath(HoodieTableMetaClient metaClient) {
     if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {
@@ -153,7 +139,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Reads the registry as of the given timeline. Callers go through {@link #load}, which caches the result.
+   * Reads the registry as of the given timeline; use {@link #load}, which caches it.
    */
   public static ZeroCopyBootstrapRegistry read(HoodieTableMetaClient metaClient, HoodieTimeline activeTimeline) {
     String sourceBasePath = metaClient.getTableConfig().getBootstrapBasePath().orElse(null);
@@ -167,9 +153,6 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
         sourceBasePath, metaClient.getStorageConf(), snapshot.get());
   }
 
-  /**
-   * Returns the registry with the given partitions registered by the given instant.
-   */
   public ZeroCopyBootstrapRegistry withPartitions(Collection<String> relativePartitionPaths, String instantTime) {
     Map<String, String> updated = new HashMap<>(partitions);
     Map<String, String> updatedUnregistered = new HashMap<>(unregistered);
@@ -180,9 +163,6 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     return new ZeroCopyBootstrapRegistry(updated, updatedUnregistered, sourceBasePath, storageConf, snapshotInstant);
   }
 
-  /**
-   * Returns the registry with the given partitions unregistered by the given instant. Their files stay where they are.
-   */
   public ZeroCopyBootstrapRegistry withoutPartitions(Collection<String> relativePartitionPaths, String instantTime) {
     Map<String, String> updated = new HashMap<>(partitions);
     Map<String, String> updatedUnregistered = new HashMap<>(unregistered);
@@ -194,8 +174,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Writes the registry as the snapshot of the given instant; readers see it once the instant completes. Snapshots of
-   * archived instants older than the one this registry was loaded from are deleted: no reader picks them any more.
+   * Writes the snapshot of the given instant, and deletes snapshots of archived instants older than this one's base.
    */
   public void write(HoodieTableMetaClient metaClient, String instantTime) {
     Map<String, Object> content = new HashMap<>();
@@ -250,23 +229,17 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     return Option.ofNullable(partitions.get(relativePartitionPath));
   }
 
-  /**
-   * Returns the instant that unregistered the partition, if it was unregistered and not registered again since.
-   */
   public Option<String> getUnregisteringInstantTime(String relativePartitionPath) {
     return Option.ofNullable(unregistered.get(relativePartitionPath));
   }
 
   /**
-   * Whether the table recorded the partition's files outside the table, now or before it was unregistered.
+   * Whether the partition's recorded files live outside the table, now or before it was unregistered.
    */
   public boolean hasExternalFiles(String relativePartitionPath) {
     return partitions.containsKey(relativePartitionPath) || unregistered.containsKey(relativePartitionPath);
   }
 
-  /**
-   * Whether any registered partition is the given relative path or lies under it.
-   */
   public boolean hasPartitionUnder(String relativePathPrefix) {
     return partitions.keySet().stream().anyMatch(partition -> relativePathPrefix.isEmpty() || partition.equals(relativePathPrefix)
         || partition.startsWith(relativePathPrefix + StoragePath.SEPARATOR));
@@ -285,7 +258,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Resolves the files the table records for a partition, named as if they lived under the table, to where they live.
+   * Maps recorded files of a registered partition to where they live.
    */
   public List<StoragePathInfo> resolveFiles(String relativePartitionPath, List<StoragePathInfo> files) {
     if (!partitions.containsKey(relativePartitionPath)) {
@@ -301,9 +274,8 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Lists the files of a registered partition where they live, named the way the table records them. Every file not
-   * hidden ({@code _} or {@code .} prefix) is a data file, whatever its name; a subdirectory is rejected, since its files
-   * would otherwise be silently left out.
+   * Lists a registered partition, naming files as the table records them. Every non-hidden file is data, whatever its
+   * name; a subdirectory is rejected rather than silently skipped.
    */
   public List<StoragePathInfo> listFiles(String relativePartitionPath) {
     StoragePath directory = getFilesDirectory(relativePartitionPath).get();
@@ -329,9 +301,6 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     return files;
   }
 
-  /**
-   * Lists the files of the given registered partitions where they live, in parallel.
-   */
   public Map<String, List<StoragePathInfo>> listFiles(HoodieEngineContext engineContext, Collection<String> relativePartitionPaths,
                                                       int maxParallelism) {
     if (relativePartitionPaths.isEmpty()) {
@@ -347,7 +316,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
 
   private HoodieStorage getSourceStorage() {
     if (sourceStorage == null) {
-      // The source may be on another bucket or file system than the table.
+      // the source may be on another bucket or file system
       sourceStorage = HoodieStorageUtils.getStorage(sourceBasePath, storageConf);
     }
     return sourceStorage;
@@ -376,9 +345,8 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * The snapshot of the latest completed instant. A snapshot builds on the one completed before it, so with overlapping
-   * instants the latest is the one that completed last. A snapshot of an instant still pending, or rolled back, is
-   * skipped; one of an instant older than the active timeline was archived, so it completed.
+   * The snapshot of the instant that completed last. Pending or rolled back instants are skipped; one older than the
+   * active timeline was archived, so it completed.
    */
   private static Option<String> latestCompletedSnapshot(HoodieStorage storage, StoragePath folder, HoodieTimeline activeTimeline) {
     HoodieTimeline commits = activeTimeline.getCommitsTimeline();

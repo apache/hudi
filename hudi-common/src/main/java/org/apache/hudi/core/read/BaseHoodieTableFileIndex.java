@@ -323,8 +323,7 @@ public abstract class BaseHoodieTableFileIndex implements AutoCloseable {
 
     for (Map.Entry<String, List<StoragePathInfo>> partitionFiles : filesByPartition.entrySet()) {
       for (StoragePathInfo pathInfo : partitionFiles.getValue()) {
-        // Create FileSlice obj from StoragePathInfo. The partition is taken from the listing, not from the file's
-        // parent: the files of an external partition do not live under the table.
+        // the partition comes from the listing: registered files do not live under the table
         String relPartitionPath = partitionFiles.getKey();
         HoodieBaseFile baseFile = new HoodieBaseFile(pathInfo);
         // Use relative partition path for FileSlice - consistent with HoodieTableFileSystemView

@@ -127,7 +127,7 @@ public class SparkBootstrapCommitActionExecutor<T>
       HoodieTableMetaClient metaClient = table.getMetaClient();
       Option<HoodieInstant> completedInstant =
           metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
-      // Registering more partitions in place rewrites nothing, so only it may run on a table that has data.
+      // only registering more partitions may run on a table that has data
       checkArgument(!completedInstant.isPresent() || ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config),
           "Active Timeline is expected to be empty for bootstrap to be performed. "
               + "If you want to re-bootstrap, please rollback bootstrap first !!");
@@ -138,9 +138,9 @@ public class SparkBootstrapCommitActionExecutor<T>
         return new HoodieBootstrapWriteMetadata(Option.empty(), Option.empty(), Collections.emptyList());
       }
       if (partitionSelections.containsKey(REGISTER_ONLY)) {
-        // fail before anything is rewritten, rather than once the other partitions are bootstrapped
+        // fail before anything is rewritten
         ZeroCopyBootstrapPartitionRegistrar.validateTable(metaClient);
-        ZeroCopyBootstrapPartitionRegistrar.validateMetadataConfig(config, metaClient);
+        ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, metaClient);
         ZeroCopyBootstrapPartitionRegistrar.validateOnlyFilesMetadataPartition(metaClient);
       }
 
@@ -148,7 +148,6 @@ public class SparkBootstrapCommitActionExecutor<T>
       Option<HoodieWriteMetadata<HoodieData<WriteStatus>>> metadataResult = metadataBootstrap(partitionSelections.get(METADATA_ONLY));
       // if there are full bootstrap to be performed, perform that too
       Option<HoodieWriteMetadata<HoodieData<WriteStatus>>> fullBootstrapResult = fullBootstrap(partitionSelections.get(FULL_RECORD));
-      // partitions registered in place (zero copy bootstrap) are registered by the write client, once the above completed
       List<String> registerOnlyPartitions = partitionSelections.getOrDefault(REGISTER_ONLY, Collections.emptyList()).stream()
           .map(Pair::getKey).collect(Collectors.toList());
 
@@ -300,8 +299,7 @@ public class SparkBootstrapCommitActionExecutor<T>
     List<Pair<String, List<HoodieFileStatus>>> folders = BootstrapUtils.getAllLeafFoldersWithFiles(
         table.getBaseFileFormat(), bootstrapSourceStorage, config.getBootstrapSourceBasePath(), context);
     if (tableHasData) {
-      // Bootstrapping a table that has data only registers more partitions in place: those already registered or
-      // already under the table are left out.
+      // leave out partitions already registered or under the table
       HoodieTableMetaClient metaClient = table.getMetaClient();
       ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
       List<String> candidates = folders.stream().map(Pair::getKey).filter(partition -> !registry.contains(partition)).collect(Collectors.toList());
@@ -324,8 +322,7 @@ public class SparkBootstrapCommitActionExecutor<T>
 
     Map<BootstrapMode, List<String>> result = selector.select(folders);
 
-    // The files of partitions registered in place are only listed, never read: they may sit in an archival storage tier.
-    // So the schema comes from the partitions that are rewritten, or else from the write config.
+    // registered files are never read, so the schema comes from rewritten partitions or the write config
     Set<String> registerOnlyPartitions = new HashSet<>(result.getOrDefault(REGISTER_ONLY, Collections.emptyList()));
     if (!registerOnlyPartitions.isEmpty() && !IdentityBootstrapPartitionPathTranslator.class.getName().equals(config.getBootstrapPartitionPathTranslatorClass())) {
       throw new HoodieNotSupportedException("Bootstrap mode " + REGISTER_ONLY + " does not support a partition path translator: "

@@ -33,8 +33,7 @@ import java.util.function.Supplier
 import scala.collection.JavaConverters._
 
 /**
- * Unregisters partitions registered by zero copy bootstrap: they leave the table, while their files stay where they are
- * under the bootstrap base path. Nothing is deleted.
+ * Unregisters partitions registered by zero copy bootstrap. Their files are not deleted.
  *
  * {{{
  *   call unregister_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01')

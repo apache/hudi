@@ -45,6 +45,7 @@ import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieTTLConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.SimpleKeyGenerator;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.storage.StoragePath;
@@ -71,7 +72,6 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.index.HoodieIndex.IndexType.INMEMORY;
@@ -211,6 +211,26 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     for (String partition : Arrays.asList("2022-01-01", "datestr=2022-01-02/hh=01", "dt=2022-01-02")) {
       Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, partition));
       assertTrue(rootCauseMessage(e).contains("does not match the table's partitioning"), partition + ": " + rootCauseMessage(e));
+    }
+  }
+
+  @Test
+  public void testBucketIndexIsRejected() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createTable(tablePath);
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withProperties(writeConfig(tablePath, AVRO_SCHEMA, true, false).getProps())
+        .withProps(Collections.singletonMap("hoodie.datasource.write.recordkey.field", "id"))
+        .withProps(Collections.singletonMap("hoodie.index.type", HoodieIndex.IndexType.BUCKET.name()))
+        .withProps(Collections.singletonMap("hoodie.bucket.index.num.buckets", "2"))
+        .build();
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, config)) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Collections.singletonList(REGISTERED_PARTITION)));
+      assertTrue(rootCauseMessage(e).contains("does not support the bucket index"), rootCauseMessage(e));
     }
   }
 

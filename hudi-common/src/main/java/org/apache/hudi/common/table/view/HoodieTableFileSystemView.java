@@ -194,9 +194,7 @@ public class HoodieTableFileSystemView extends IncrementalTimelineSyncFileSystem
   }
 
   /**
-   * Create a file system view, as of the given timeline, with the provided file statuses of each relative partition path.
-   * Use this over {@link #HoodieTableFileSystemView(HoodieTableMetaClient, HoodieTimeline, List)} when files may live
-   * outside the table, as those of an external partition do, since their parent directory does not name their partition.
+   * Create a file system view with the given files of each relative partition path, for files that may live outside the table.
    */
   public HoodieTableFileSystemView(HoodieTableMetaClient metaClient, HoodieTimeline visibleActiveTimeline,
                                    Map<String, List<StoragePathInfo>> partitionToPathInfos) {

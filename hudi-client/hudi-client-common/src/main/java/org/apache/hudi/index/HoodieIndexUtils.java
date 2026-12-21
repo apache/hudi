@@ -192,6 +192,11 @@ public class HoodieIndexUtils {
   public static List<FileSlice> getLatestFileSlicesForPartition(
       final String partition,
       final HoodieTable hoodieTable) {
+    if (hoodieTable.getMetaClient().getTableConfig().isZeroCopyBootstrapEnabled()
+        && ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient()).contains(partition)) {
+      // as for the other indexes: registered files are never indexed, and writes to them are rejected
+      return Collections.emptyList();
+    }
     Option<HoodieInstant> latestCommitTime = hoodieTable.getMetaClient().getCommitsTimeline()
         .filterCompletedInstants().lastInstant();
     if (latestCommitTime.isPresent()) {

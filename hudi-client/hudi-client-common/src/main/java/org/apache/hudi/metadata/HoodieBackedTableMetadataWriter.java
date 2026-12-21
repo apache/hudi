@@ -317,8 +317,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
   }
 
   /**
-   * A table with partitions registered by zero copy bootstrap supports only the files partition of the metadata table:
-   * building any other index would read the registered files, which may sit in an archival storage tier.
+   * Zero copy bootstrap supports only the files partition: other indexes would read the registered files.
    */
   private static void validateOnlyFilesPartitionForZeroCopyBootstrap(Collection<MetadataPartitionType> partitionsToInit) {
     List<String> unsupported = partitionsToInit.stream().filter(type -> type != FILES)
@@ -693,7 +692,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.SKIPPED_ZERO_SIZE_FILES_ON_INITIALIZE_STR, zeroSizeCount));
     }
 
-    // partitions registered by zero copy bootstrap have nothing under the table; their files are listed where they live
+    // registered partitions are listed where they live
     ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
     registry.listFiles(engineContext, registry.getPartitionPaths(), fileListingParallelism).forEach((partition, files) ->
         partitionsToBootstrap.add(new DirectoryInfo(partition, files, initializationTime, pendingDataInstants, false, skipZeroSizeFiles)));

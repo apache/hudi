@@ -37,8 +37,7 @@ public class HoodieBootstrapWriteMetadata<O> {
   private final Option<HoodieWriteMetadata<O>> metadataBootstrapResult;
   private final Option<HoodieWriteMetadata<O>> fullBootstrapResult;
   /**
-   * Partitions selected for {@link org.apache.hudi.client.bootstrap.BootstrapMode#REGISTER_ONLY}, which the write client
-   * registers in place once the rest of the bootstrap completed.
+   * Partitions selected for {@link org.apache.hudi.client.bootstrap.BootstrapMode#REGISTER_ONLY}, registered by the write client.
    */
   private final List<String> registerOnlyPartitions;
 

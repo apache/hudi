@@ -33,9 +33,8 @@ import java.util.function.Supplier
 import scala.collection.JavaConverters._
 
 /**
- * Registers partitions of the table's bootstrap base path (hoodie.bootstrap.base.path) in place, by zero copy bootstrap:
- * nothing is copied and the files are only listed, never read. The partitions become read-only partitions of the table.
- * A table without a bootstrap base path takes it from `source_base_path`.
+ * Registers partitions of the bootstrap base path in place (zero copy bootstrap): files are listed, never read, and
+ * the partitions are read-only. A table without a bootstrap base path takes `source_base_path`.
  *
  * {{{
  *   call register_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01,datestr=2022-01-02')
