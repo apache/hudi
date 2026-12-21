@@ -21,6 +21,7 @@ import org.apache.hudi.DataSourceReadOptions._
 import org.apache.hudi.HoodieConversionUtils.toJavaOption
 import org.apache.hudi.SparkHoodieTableFileIndex.{deduceQueryType, extractEqualityPredicatesLiteralValues, generateFieldMap, haveProperPartitionValues, isEqualityWithDefaultPartitionValue, shouldListLazily, shouldUsePartitionPathPrefixAnalysis, shouldValidatePartitionColumns}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.config.{HoodieCommonConfig, TypedProperties}
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.model.{FileSlice, HoodieTableQueryType}
@@ -516,7 +517,7 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
         // prefix to try to reduce the scope of the required file-listing
         val relativePartitionPathPrefix = composeRelativePartitionPath(staticPartitionColumnNameValuePairs)
 
-        if (!metaClient.getStorage.exists(new StoragePath(getBasePath, relativePartitionPathPrefix))) {
+        if (!partitionPathPrefixExists(relativePartitionPathPrefix)) {
           Seq()
         } else if (staticPartitionColumnNameValuePairs.length == partitionColumnNames.length) {
           // In case composed partition path is complete, we can return it directly avoiding extra listing operation
@@ -536,6 +537,15 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
           }
         }
     }
+  }
+
+  /**
+   * Whether any partition lies under the given relative partition path prefix. A partition registered by zero copy
+   * bootstrap has no directory under the table, so for such tables the partitions are listed instead.
+   */
+  private def partitionPathPrefixExists(relativePartitionPathPrefix: String): Boolean = {
+    metaClient.getStorage.exists(new StoragePath(getBasePath, relativePartitionPathPrefix)) ||
+      ZeroCopyBootstrapRegistry.load(metaClient).hasPartitionUnder(relativePartitionPathPrefix)
   }
 
   /**
