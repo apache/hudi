@@ -19,11 +19,15 @@
 package org.apache.hudi.common.table.view;
 
 import org.apache.hudi.common.config.HoodieCommonConfig;
+import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.CompactionTestUtils;
+import org.apache.hudi.common.util.CompactionUtils;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metadata.FileSystemBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -32,7 +36,12 @@ import org.junit.jupiter.api.Test;
 import org.rocksdb.RocksDB;
 
 import java.lang.reflect.Field;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.stream.Stream;
 
+import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -46,6 +55,30 @@ import static org.mockito.Mockito.verify;
  * Tests spillable map based file system view {@link SpillableMapBasedFileSystemView}.
  */
 public class TestSpillableMapBasedFileSystemView extends TestHoodieTableFileSystemView {
+
+  @Test
+  void testFullSyncInterruptsPendingCompactionScan() {
+    metaClient.getActiveTimeline().saveToCompactionRequested(INSTANT_GENERATOR.getCompactionRequestedInstant("002"),
+        CompactionUtils.buildFromFileSlices(Arrays.asList(
+            Pair.of("p", new FileSlice("p", "001", "file1")),
+            Pair.of("p", new FileSlice("p", "001", "file2"))), Option.empty(), Option.empty()));
+    HoodieTableMetadata metadata = new FileSystemBackedTableMetadata(getEngineContext(), metaClient.getTableConfig(),
+        metaClient.getStorage(), metaClient.getBasePath().toString());
+    FileSystemViewStorageConfig config = FileSystemViewStorageConfig.newBuilder()
+        .withMaxMemoryForView(0L).withIncrementalTimelineSync(false).build();
+    HoodieCommonConfig commonConfig = HoodieCommonConfig.newBuilder()
+        .withSpillableDiskMapType(ExternalSpillableMap.DiskMapType.ROCKS_DB).build();
+    try (SpillableMapBasedFileSystemView view = new SpillableMapBasedFileSystemView(metadata, metaClient,
+        metaClient.reloadActiveTimeline().filterCompletedAndCompactionInstants(), config, commonConfig);
+         Stream<?> scan = view.getPendingCompactionOperations()) {
+      Iterator<?> iterator = scan.iterator();
+      iterator.next();
+      // Rebuild the view between reads without changing the timeline.
+      view.sync();
+      assertThrows(HoodieException.class, iterator::hasNext);
+      assertEquals(2, view.getPendingCompactionOperations().count());
+    }
+  }
 
   @Override
   protected SyncableFileSystemView getFileSystemView(HoodieTimeline timeline) {

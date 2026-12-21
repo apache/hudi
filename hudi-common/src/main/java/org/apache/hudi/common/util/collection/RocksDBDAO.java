@@ -631,7 +631,7 @@ public class RocksDBDAO {
     if (!closed) {
       closed = true;
       // A scan may have stopped early. RocksDB JNI can only free its cursor while the DB is open.
-      openIterators.forEach(IteratorWrapper::close);
+      openIterators.forEach(IteratorWrapper::closeFromDao);
       managedHandlesMap.values().forEach(AbstractImmutableNativeReference::close);
       managedHandlesMap.clear();
       closeColumnFamilyDescriptors();
@@ -756,6 +756,7 @@ public class RocksDBDAO {
 
     private RocksIterator iterator;
     private final CustomSerializer<R> deserializer;
+    private HoodieException shutdownFailure;
 
     public IteratorWrapper(final RocksIterator iterator, final CustomSerializer<R> deserializer) {
       this.iterator = iterator;
@@ -770,7 +771,14 @@ public class RocksDBDAO {
 
     @Override
     public synchronized boolean hasNext() {
+      return hasNextLocked();
+    }
+
+    private boolean hasNextLocked() {
       if (iterator == null) {
+        if (shutdownFailure != null) {
+          throw shutdownFailure;
+        }
         return false;
       }
       if (iterator.isValid()) {
@@ -793,7 +801,7 @@ public class RocksDBDAO {
         byte[] key;
         byte[] value;
         synchronized (this) {
-          ValidationUtils.checkState(hasNext(), "next() called on rocksDB with no more valid entries");
+          ValidationUtils.checkState(hasNextLocked(), "next() called on rocksDB with no more valid entries");
           key = iterator.key();
           value = iterator.value();
           iterator.next();
@@ -803,6 +811,19 @@ public class RocksDBDAO {
       } catch (RuntimeException | Error e) {
         close();
         throw e;
+      }
+    }
+
+    // A view sync can close the DAO while a reader is still consuming a lazy stream.
+    private synchronized void closeFromDao() {
+      try {
+        if (hasNextLocked()) {
+          shutdownFailure = new HoodieException("RocksDB closed before the scan completed");
+          close();
+        }
+      } catch (HoodieException e) {
+        // Preserve a failed advance for the reader without interrupting DAO cleanup.
+        shutdownFailure = e;
       }
     }
 

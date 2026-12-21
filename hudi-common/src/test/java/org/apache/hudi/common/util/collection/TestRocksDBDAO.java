@@ -618,9 +618,24 @@ public class TestRocksDBDAO {
 
     dbManager.close();
     assertFalse(cursor.isOwningHandle());
+    if (stopEarly) {
+      assertThrows(HoodieException.class, iterator::hasNext);
+      assertThrows(HoodieException.class, iterator::next);
+    } else {
+      assertFalse(iterator.hasNext());
+      assertThrows(IllegalStateException.class, iterator::next);
+    }
+    assertThrows(IllegalArgumentException.class, () -> dbManager.iterator("default"));
+  }
+
+  @Test
+  void testExplicitIteratorCloseDoesNotReportInterruption() {
+    dbManager.put("default", 1, "one");
+    ClosableIterator<?> iterator = dbManager.closableIterator("default");
+    iterator.close();
+    dbManager.close();
     assertFalse(iterator.hasNext());
     assertThrows(IllegalStateException.class, iterator::next);
-    assertThrows(IllegalArgumentException.class, () -> dbManager.iterator("default"));
   }
 
   @Test
@@ -728,6 +743,26 @@ public class TestRocksDBDAO {
   }
 
   @Test
+  void testDaoClosePreservesPendingReadFailure() throws IOException, RocksDBException {
+    RocksIterator cursor = mock(RocksIterator.class);
+    when(cursor.isValid()).thenReturn(true);
+    when(cursor.key()).thenReturn(SerializationUtils.serialize(1));
+    when(cursor.value()).thenReturn(SerializationUtils.serialize("one"));
+    Iterator<?> iterator = iteratorWithCursor(cursor);
+    assertEquals(Pair.of(1, "one"), iterator.next());
+    RocksDBException failure = new RocksDBException("advance failed");
+    when(cursor.isValid()).thenReturn(false);
+    doThrow(failure).when(cursor).status();
+
+    dbManager.close();
+    verify(cursor).close();
+    assertFalse(dbManager.getRocksDB().isOwningHandle());
+    assertSame(failure, assertThrows(HoodieException.class, iterator::next).getCause());
+    assertSame(failure, assertThrows(HoodieException.class, iterator::hasNext).getCause());
+    verify(cursor).status();
+  }
+
+  @Test
   void testIteratorClosesOnDeserializationFailure() {
     RocksIterator cursor = mock(RocksIterator.class);
     when(cursor.isValid()).thenReturn(true);
@@ -739,11 +774,12 @@ public class TestRocksDBDAO {
   }
 
   private Iterator<?> iteratorWithCursor(RocksIterator cursor) {
-    RocksDBDAO dao = spy(dbManager);
+    dbManager = spy(dbManager);
     RocksDB db = mock(RocksDB.class);
-    doReturn(db).when(dao).getRocksDB();
+    // Only mock iterator creation, so DAO shutdown still closes the real database.
+    doReturn(db).doCallRealMethod().when(dbManager).getRocksDB();
     when(db.newIterator(any(ColumnFamilyHandle.class))).thenReturn(cursor);
-    return dao.iterator("default");
+    return dbManager.iterator("default");
   }
 
   @Test
