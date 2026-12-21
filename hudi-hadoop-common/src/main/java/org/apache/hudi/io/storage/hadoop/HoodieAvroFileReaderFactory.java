@@ -46,6 +46,11 @@ public class HoodieAvroFileReaderFactory extends HoodieFileReaderFactory {
   }
 
   @Override
+  protected HoodieFileReader newParquetFileReader(StoragePathInfo pathInfo, Option<HoodieSchema> schemaOption) {
+    return new HoodieAvroParquetReader(storage, pathInfo, schemaOption);
+  }
+
+  @Override
   protected HoodieFileReader newHFileFileReader(HoodieConfig hoodieConfig,
                                                 StoragePath path,
                                                 Option<HoodieSchema> schemaOption) throws IOException {

@@ -20,6 +20,7 @@ package org.apache.hudi.client.functional;
 
 import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.client.HoodieJavaWriteClient;
+import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy;
 import org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionStrategy;
@@ -35,6 +36,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.InstantGenerator;
 import org.apache.hudi.common.table.timeline.TimelineFactory;
 import org.apache.hudi.common.testutils.HoodieMetadataTestTable;
+import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieClusteringConfig;
@@ -42,9 +44,13 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieCorruptedDataException;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieUpsertException;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
+import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.io.HoodieWriteMergeHandle;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.keygen.factory.HoodieAvroKeyGeneratorFactory;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.upgrade.JavaUpgradeDowngradeHelper;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
@@ -58,14 +64,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.fail;
 
 @SuppressWarnings("unchecked")
@@ -251,6 +262,39 @@ public class TestHoodieJavaClientOnCopyOnWriteStorage extends HoodieJavaClientTe
   @Test
   public void testUpsertsPrepped() throws Exception {
     testUpsertsInternal((writeClient, recordRDD, instantTime) -> writeClient.upsertPreppedRecords(recordRDD, instantTime), true, true, JavaUpgradeDowngradeHelper.getInstance());
+  }
+
+  /**
+   * An upsert opens each base file it merges with the status from the file system view: the footer and the data are
+   * read with no status lookup, through the default merge handle and through {@link HoodieWriteMergeHandle}.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testUpsertOpensMergedBaseFilesWithoutStatusLookup(boolean writeMergeHandle) throws Exception {
+    RecordingLocalFileSystem.register(storageConf.unwrap());
+    HoodieWriteConfig.Builder builder = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.INMEMORY);
+    if (writeMergeHandle) {
+      builder.withProps(Collections.singletonMap(HoodieWriteConfig.MERGE_HANDLE_CLASS_NAME.key(), HoodieWriteMergeHandle.class.getName()));
+    }
+    HoodieWriteConfig config = builder.build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    List<WriteStatus> inserts = insertBatch(config, client, insertTime, "000", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 100, 1, Option.empty(), INSTANT_GENERATOR);
+    RecordingLocalFileSystem.reset();
+    List<WriteStatus> upserts = updateBatch(config, client, WriteClientTestUtils.createNewInstantTime(), insertTime,
+        Option.of(Collections.singletonList(insertTime)), "000", 50, HoodieJavaWriteClient::upsert,
+        false, false, 50, 100, 2, INSTANT_GENERATOR);
+
+    Set<String> mergedFileIds = upserts.stream().map(WriteStatus::getFileId).collect(Collectors.toSet());
+    List<String> mergedBaseFiles = inserts.stream().filter(status -> mergedFileIds.contains(status.getFileId()))
+        .map(status -> new StoragePath(status.getStat().getPath()).getName()).collect(Collectors.toList());
+    assertFalse(mergedBaseFiles.isEmpty());
+    for (String fileName : mergedBaseFiles) {
+      Predicate<Call> onFile = Call.pathEndsWith("/" + fileName);
+      assertEquals(2, RecordingLocalFileSystem.count(onFile.and(Call.operation("open"))), RecordingLocalFileSystem.describe(onFile));
+      assertEquals(0, RecordingLocalFileSystem.count(onFile.and(Call.operation("getFileStatus", "exists"))), RecordingLocalFileSystem.describe(onFile));
+    }
   }
 
   @Override

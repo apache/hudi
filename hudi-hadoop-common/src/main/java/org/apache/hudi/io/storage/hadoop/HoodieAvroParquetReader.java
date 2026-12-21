@@ -41,6 +41,7 @@ import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
@@ -49,10 +50,13 @@ import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroReadSupport;
 import org.apache.parquet.avro.AvroSchemaConverter;
 import org.apache.parquet.avro.HoodieAvroParquetReaderBuilder;
+import org.apache.parquet.avro.HoodieAvroParquetSchemaConverter;
 import org.apache.parquet.hadoop.ParquetInputFormat;
 import org.apache.parquet.hadoop.ParquetReader;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.schema.MessageType;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -70,6 +74,9 @@ import static org.apache.parquet.avro.HoodieAvroParquetSchemaConverter.getAvroSc
 public class HoodieAvroParquetReader extends HoodieAvroFileReader {
 
   private final StoragePath path;
+  // Status of the file when the caller knows it, so that opening the file needs no status lookup
+  @Nullable
+  private final StoragePathInfo pathInfo;
   private final HoodieStorage storage;
   private final FileFormatUtils parquetUtils;
   private final List<ParquetReaderIterator> readerIterators = new ArrayList<>();
@@ -77,10 +84,34 @@ public class HoodieAvroParquetReader extends HoodieAvroFileReader {
   private Option<HoodieSchema> fileSchema = Option.empty();
 
   public HoodieAvroParquetReader(HoodieStorage storage, StoragePath path) {
+    this(storage, path, null, Option.empty());
+  }
+
+  /**
+   * @param pathInfo   status of the file, used to open it without a file status lookup.
+   * @param fileSchema Avro schema the file was written with, when the caller knows it, so that the file schema is
+   *                   not read from the footer. The file must hold the parquet conversion of this schema as is.
+   */
+  public HoodieAvroParquetReader(HoodieStorage storage, StoragePathInfo pathInfo, Option<HoodieSchema> fileSchema) {
+    this(storage, pathInfo.getPath(), pathInfo, fileSchema);
+  }
+
+  private HoodieAvroParquetReader(HoodieStorage storage, StoragePath path, @Nullable StoragePathInfo pathInfo,
+                                  Option<HoodieSchema> fileSchema) {
     // We have to clone the Hadoop Config as it might be subsequently modified
     // by the Reader (for proper config propagation to Parquet components)
     this.storage = storage.newInstance(path, tryOverrideDefaultConfigs(storage.getConf().newInstance()));
     this.path = path;
+    this.pathInfo = pathInfo != null && !pathInfo.isDirectory() && pathInfo.getLength() > 0 ? pathInfo : null;
+    if (fileSchema.isPresent()) {
+      // The footer holds the parquet conversion of the writer schema, which drops Avro properties such as
+      // avro.java.string; converting the same way keeps the type-promotion check, and so the column projection,
+      // identical to a read of the footer.
+      HoodieAvroParquetSchemaConverter converter = getAvroSchemaConverter(this.storage.getConf().unwrapAs(Configuration.class));
+      MessageType parquetSchema = converter.convert(fileSchema.get());
+      this.fileParquetSchema = Option.of(parquetSchema);
+      this.fileSchema = Option.of(converter.convert(parquetSchema));
+    }
     this.parquetUtils = HoodieIOFactory.getIOFactory(storage)
         .getFileFormatUtils(HoodieFileFormat.PARQUET);
   }
@@ -139,7 +170,9 @@ public class HoodieAvroParquetReader extends HoodieAvroFileReader {
 
   private MessageType getParquetSchema() {
     return fileParquetSchema.orElseGet(() -> {
-      MessageType messageType = ParquetUtils.readFileMetadataOnly(storage, path).getFileMetaData().getSchema();
+      MessageType messageType = (pathInfo == null
+          ? ParquetUtils.readFileMetadataOnly(storage, path)
+          : ParquetUtils.readFileMetadataOnly(storage, pathInfo)).getFileMetaData().getSchema();
       fileParquetSchema = Option.of(messageType);
       return messageType;
     });
@@ -214,7 +247,9 @@ public class HoodieAvroParquetReader extends HoodieAvroFileReader {
       AvroReadSupport.setAvroReadSchema(hadoopConf, readSchema.toAvroSchema());
       AvroReadSupport.setRequestedProjection(hadoopConf, readSchema.toAvroSchema());
     }
-    HadoopInputFile inputFile = HadoopInputFile.fromPath(new Path(path.toUri()), hadoopConf);
+    HadoopInputFile inputFile = pathInfo == null
+        ? HadoopInputFile.fromPath(new Path(path.toUri()), hadoopConf)
+        : ParquetUtils.toInputFile(pathInfo, hadoopConf);
     ParquetReader<IndexedRecord> reader =
         ParquetUtils.withHadoopReadOptions(new HoodieAvroParquetReaderBuilder<IndexedRecord>(inputFile)
                 .withTableSchema(getAvroSchemaConverter(hadoopConf).convert(readSchema)), inputFile)

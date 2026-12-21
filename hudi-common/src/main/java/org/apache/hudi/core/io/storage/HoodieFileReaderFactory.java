@@ -92,7 +92,7 @@ public class HoodieFileReaderFactory {
                                         Option<HoodieSchema> schemaOption) throws IOException {
     switch (format) {
       case PARQUET:
-        return newParquetFileReader(pathInfo.getPath());
+        return newParquetFileReader(pathInfo, schemaOption);
       case HFILE:
         return newHFileFileReader(hoodieConfig, pathInfo, schemaOption);
       case ORC:
@@ -117,6 +117,15 @@ public class HoodieFileReaderFactory {
 
   protected HoodieFileReader newParquetFileReader(StoragePath path) {
     throw new UnsupportedOperationException();
+  }
+
+  /**
+   * @param pathInfo     status of the parquet file, which a reader can use to open the file without a status lookup.
+   * @param schemaOption exact writer schema of the file when the caller knows it; a table schema would lose shredded
+   *                     variant values.
+   */
+  protected HoodieFileReader newParquetFileReader(StoragePathInfo pathInfo, Option<HoodieSchema> schemaOption) {
+    return newParquetFileReader(pathInfo.getPath());
   }
 
   protected HoodieFileReader newHFileFileReader(HoodieConfig hoodieConfig, StoragePath path,

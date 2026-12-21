@@ -47,6 +47,7 @@ import org.apache.hudi.metadata.stats.ValueType;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.GenericData;
@@ -96,6 +97,7 @@ import java.util.stream.Stream;
 import static org.apache.hudi.common.config.HoodieStorageConfig.PARQUET_BLOCK_SIZE;
 import static org.apache.hudi.common.config.HoodieStorageConfig.PARQUET_MAX_FILE_SIZE;
 import static org.apache.hudi.common.config.HoodieStorageConfig.PARQUET_PAGE_SIZE;
+import static org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToHadoopFileStatus;
 import static org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToStoragePath;
 import static org.apache.parquet.avro.HoodieAvroParquetSchemaConverter.getAvroSchemaConverter;
 import static org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER;
@@ -268,6 +270,25 @@ public class ParquetUtils extends FileFormatUtils {
       throw new HoodieIOException("Failed to read footer for parquet " + parquetFileHadoopPath, e);
     }
     return footer;
+  }
+
+  /**
+   * Reads the footer without the row groups of a parquet file whose {@link StoragePathInfo} is known, so the
+   * file is opened without a file status lookup.
+   */
+  public static ParquetMetadata readFileMetadataOnly(HoodieStorage storage, StoragePathInfo pathInfo) {
+    try {
+      return ParquetFileReader.readFooter(toInputFile(pathInfo, storage.getConf().unwrapAs(Configuration.class)), SKIP_ROW_GROUPS);
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to read footer for parquet " + pathInfo.getPath(), e);
+    }
+  }
+
+  /**
+   * Returns the {@link HadoopInputFile} of a file whose {@link StoragePathInfo} is known, without a file status lookup.
+   */
+  public static HadoopInputFile toInputFile(StoragePathInfo pathInfo, Configuration conf) throws IOException {
+    return HadoopInputFile.fromStatus(convertToHadoopFileStatus(pathInfo), conf);
   }
 
   /**
