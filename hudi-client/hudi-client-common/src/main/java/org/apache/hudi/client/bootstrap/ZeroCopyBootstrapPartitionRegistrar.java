@@ -19,6 +19,7 @@
 package org.apache.hudi.client.bootstrap;
 
 import org.apache.hudi.client.BaseHoodieWriteClient;
+import org.apache.hudi.client.bootstrap.selector.RegisterOnlyBootstrapModeSelector;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
@@ -45,6 +46,7 @@ import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.PartitionPathEncodeUtils;
+import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieWriteConfig;
@@ -92,6 +94,13 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       KeyGeneratorType.SIMPLE, KeyGeneratorType.SIMPLE_AVRO, KeyGeneratorType.COMPLEX, KeyGeneratorType.COMPLEX_AVRO);
 
   private ZeroCopyBootstrapPartitionRegistrar() {
+  }
+
+  /**
+   * Whether bootstrap only registers partitions, the one bootstrap allowed on a table that has data.
+   */
+  public static boolean isRegisterOnlySelector(HoodieWriteConfig config) {
+    return RegisterOnlyBootstrapModeSelector.class.isAssignableFrom(ReflectionUtils.getClass(config.getBootstrapModeSelectorClass()));
   }
 
   /**
