@@ -25,6 +25,7 @@ import org.apache.hudi.avro.model.HoodieRestoreMetadata;
 import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.callback.common.WriteStatusValidator;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.client.embedded.EmbeddedTimelineService;
 import org.apache.hudi.client.heartbeat.WriterHeartbeatUtils;
 import org.apache.hudi.client.transaction.TransactionManager;
@@ -451,6 +452,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
         commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty());
     HoodieTable table = readsTimeline ? createTable(config) : commitTable;
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
+    ZeroCopyBootstrapPartitionRegistrar.validateWrite(table.getMetaClient(), metadata);
 
     // Merge rolling metadata after conflict resolution, still within the lock
     mergeRollingMetadata(table, metadata);

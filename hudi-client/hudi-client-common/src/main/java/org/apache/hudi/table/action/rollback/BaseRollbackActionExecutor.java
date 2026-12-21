@@ -24,6 +24,7 @@ import org.apache.hudi.client.heartbeat.HoodieHeartbeatClient;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.HoodieRollbackStat;
 import org.apache.hudi.common.NativeTableFormat;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -278,6 +279,8 @@ public abstract class BaseRollbackActionExecutor<T, I, K, O> extends BaseActionE
       if (!skipTimelinePublish) {
         writeTableMetadata(rollbackMetadata);
       }
+
+      ZeroCopyBootstrapRegistry.deleteSnapshot(table.getMetaClient(), resolvedInstant.requestedTime());
 
       // Then we delete the inflight instant in the data table timeline if enabled
       deleteInflightAndRequestedInstant(deleteInstants, table.getActiveTimeline(), resolvedInstant);
