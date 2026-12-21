@@ -98,6 +98,72 @@ Spark SQL can be used within ForeachBatch sink to do INSERT, UPDATE, DELETE and 
 Target table must exist before write.
 :::
 
+### Limit commits per micro-batch
+
+Starting with Hudi 1.3.0, set `hoodie.datasource.read.streaming.max.commits.per.trigger`
+to a positive integer to limit the completed write commits admitted in each
+incremental micro-batch. The option is unset by default, which leaves reads
+unbounded. Invalid values fail when loading the streaming source.
+
+```python
+source = (spark.readStream.format("hudi")
+    .option("hoodie.datasource.read.streaming.max.commits.per.trigger", "5")
+    .load(basePath))
+
+query = (source.writeStream
+    .format("console")
+    .option("checkpointLocation", checkpointPath)
+    .trigger(availableNow=True)
+    .start())
+```
+
+You can also set `hoodie.datasource.read.streaming.max.commits.per.trigger` or
+`spark.hoodie.datasource.read.streaming.max.commits.per.trigger` in Spark SQLConf.
+An explicit reader option takes precedence. Restart the stream to pick up a new limit.
+
+The limit applies to Copy-on-Write and Merge-on-Read tables with either Hudi
+streaming offset version. Spark uses V1 when the table version is below 8 and
+V2 for version 8 or later. If you set `hoodie.datasource.read.streaming.table.version`,
+Spark uses that value to select the offset version.
+
+The source counts completed writes from active and archived timelines.
+Clean and rollback actions do not consume the limit. With
+`hoodie.datasource.read.incr.skip_compact=true`, MOR compactions are excluded before
+counting. Clustering remains included, matching Spark incremental read support.
+
+Processing-time triggers consume the backlog in capped batches.
+`Trigger.AvailableNow` captures the end offset when the query starts and drains
+that backlog in capped batches; writes arriving afterward wait for the next run.
+Restarting with the same checkpoint resumes from the last processed offset.
+`Trigger.Once` requests all available data and ignores the cap, following Spark's
+contract. Use AvailableNow for capped triggered reads.
+
+A commit can contain arbitrarily many rows or bytes, so this is not a memory,
+row-count, or file-size bound. When offsets use completion time, commits sharing
+the same completion timestamp cannot be split and may exceed the configured
+count. Snapshot fallback and recovery reads are not divided into capped reads.
+
+A capped stream can fall behind while new commits arrive. Size the writer's
+active timeline (`hoodie.keep.min.commits` and `hoodie.keep.max.commits`) for
+the longest expected consumer lag. Retain data files for the same period. For
+the default cleaner policy, set `hoodie.clean.commits.retained` to cover the
+number of commits the writer can make during that time. See
+[Cleaning Retention Policies](cleaning.md#cleaning-retention-policies).
+For latest-state streams, `hoodie.datasource.read.streaming.recovery.strategy`
+defaults to `FAIL`. The query stops if it can no longer resume incrementally
+from its checkpoint.
+
+### Resuming a V1 streaming checkpoint after upgrading
+
+When a V1 stream uses `BLOCK` for `hoodie.read.timeline.holes.resolution.policy`,
+Hudi 1.3.0 resumes from the last checkpointed instant's requested time.
+Older readers used that instant's completion time by default. They used its
+requested time only when `hoodie.write.table.version` was explicitly set to 6.
+If the older reader used completion time, the first catch-up after upgrading
+may replay records from commits requested after the checkpointed instant's
+requested time and at or before its completion time. This can happen with
+asynchronous compaction or concurrent writers, even when the commit cap is unset.
+
 ## Flink Streaming Read
 
 Flink can continuously consume new commits from a Hudi table as a streaming source. Enable this by setting `read.streaming.enabled=true` and optionally a `read.start-commit`.
