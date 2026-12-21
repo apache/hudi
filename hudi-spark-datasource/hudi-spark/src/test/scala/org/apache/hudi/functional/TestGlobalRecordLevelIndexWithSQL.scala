@@ -17,7 +17,7 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex, RecordLevelIndexSupport}
+import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex, HoodieSparkUtils, RecordLevelIndexSupport}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.model.{FileSlice, HoodieTableType}
@@ -32,11 +32,13 @@ import org.apache.hudi.util.JFunction
 
 import org.apache.spark.sql.{DataFrame, HoodieCatalystExpressionUtils, SaveMode}
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, Literal, Or}
+import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.junit.jupiter.api.{Tag, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.ValueSource
+import org.junit.jupiter.params.provider.{CsvSource, ValueSource}
 
 import java.util.Properties
 
@@ -380,6 +382,8 @@ class TestGlobalRecordLevelIndexWithSQL extends RecordLevelIndexTestBase {
     verifyInQuery(hudiOpts, Array("record_key_col", "name"), latestSnapshotDf, tableName, "partition_key_col", Seq("p2", "p3"), true)
     verifyInQuery(hudiOpts, Array("name", "record_key_col"), latestSnapshotDf, tableName, "partition_key_col", Seq("p2", "p3"), true)
     verifyInQuery(hudiOpts, Array("record_key_col"), latestSnapshotDf, tableName, "partition_key_col", Seq("p2", "p3"), false)
+    // the meta field has the whole record key, which can not be matched with the individual record key fields
+    assertEquals(1, spark.sql(s"select * from $tableName where _hoodie_record_key = 'record_key_col:row1,name:name1'").count())
   }
 
   @Test
@@ -455,6 +459,81 @@ class TestGlobalRecordLevelIndexWithSQL extends RecordLevelIndexTestBase {
     // There is only one valid record key combination, so only one file will be scanned
     verifyPruningFileCount(hudiOpts, HoodieCatalystExpressionUtils.resolveExpr(spark, "record_key_col2 in ('name1', 'name2')" +
       " AND record_key_col1 in ('row2') AND record_key_col3 in ('a', 'b', 'c')", tableSchema), 1, metaClient, true)
+  }
+
+  /**
+   * Given a table whose rows are written by bulk_insert and by an upsert, which can store different keys for one value
+   * When it is queried by the record key
+   * Then data skipping returns the same rows as a full scan, and still prunes if the key type allows it
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', quoteCharacter = '"', value = Array(
+    "string        | 'a'                                  | 'b'                                  | true",
+    "bigint        | 1                                    | 2                                    | true",
+    "decimal(10,7) | cast(0.0000001 as decimal(10,7))     | cast(1.5 as decimal(10,7))           | true",
+    "date          | date'2024-01-01'                     | date'2024-01-02'                     | true",
+    "timestamp     | timestamp'2024-01-01 10:00:00.123Z'  | timestamp'2024-01-02 10:00:00.123Z'  | false",
+    "timestamp_ntz | timestamp_ntz'2024-01-01 10:00:00.1' | timestamp_ntz'2024-01-02 10:00:00.1' | false"))
+  def testRLIWithRecordKeyType(keyType: String, key1: String, key2: String, shouldPrune: Boolean): Unit = {
+    assumeTrue(keyType != "timestamp_ntz" || HoodieSparkUtils.gteqSpark3_4, "timestamp_ntz requires Spark 3.4 or higher")
+    Seq("k", "k,name").foreach { recordKeyFields =>
+      val tableName = "rli_" + keyType.replaceAll("\\W", "_") + recordKeyFields.split(",").length
+      val tablePath = tempDir.resolve(tableName).toAbsolutePath.toString
+      spark.sql(
+        s"""
+           |create table $tableName (k $keyType, name string, p string) using hudi
+           | options (
+           |  primaryKey = '$recordKeyFields',
+           |  hoodie.metadata.enable = 'true',
+           |  $rliEnableDDLOpts,
+           |  hoodie.metadata.index.column.stats.enable = 'false'
+           | )
+           | partitioned by (p)
+           | location '$tablePath'
+         """.stripMargin)
+      withSparkConf(DataSourceWriteOptions.SPARK_SQL_INSERT_INTO_OPERATION.key -> DataSourceWriteOptions.BULK_INSERT_OPERATION_OPT_VAL) {
+        spark.sql(s"insert into $tableName values ($key1, 'n1', 'p1')")
+      }
+      withSparkConf(DataSourceWriteOptions.SPARK_SQL_INSERT_INTO_OPERATION.key -> DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL) {
+        spark.sql(s"insert into $tableName values ($key2, 'n2', 'p2')")
+      }
+
+      val nameFilter = if (recordKeyFields == "k") "" else " and name in ('n1', 'n2')"
+      val filters = Seq(
+        s"k = $key1$nameFilter" -> Seq("n1"),
+        s"k = $key2$nameFilter" -> Seq("n2"),
+        s"$key2 = k$nameFilter" -> Seq("n2"),
+        s"k in ($key1, null)$nameFilter" -> Seq("n1"),
+        s"k in ($key1, $key2)$nameFilter" -> Seq("n1", "n2"),
+        s"cast(k as string) = cast($key2 as string)$nameFilter" -> Seq("n2"))
+      for ((filter, names) <- filters; timeZone <- Seq("UTC", "America/Los_Angeles"); dataSkipping <- Seq("true", "false")) {
+        withSparkConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> dataSkipping, "spark.sql.session.timeZone" -> timeZone) {
+          val result = spark.sql(s"select name from $tableName where $filter order by name").collect().map(_.getString(0)).toSeq
+          assertEquals(names, result, s"$filter, session time zone $timeZone, data skipping $dataSkipping")
+        }
+      }
+
+      metaClient = HoodieTableMetaClient.builder().setBasePath(tablePath).setConf(HoodieTestUtils.getDefaultStorageConf).build()
+      val hudiOpts = metadataOpts ++ rliEnableOpts + (DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true")
+      // the filters as the optimizer hands them to the file index
+      val dataFilters = spark.sql(s"select * from $tableName where k = $key1$nameFilter").queryExecution.optimizedPlan
+        .collectFirst { case filter: Filter => splitConjuncts(filter.condition) }.get
+      verifyPruningFileCount(hudiOpts, dataFilters, Seq.empty, 1, metaClient, shouldPrune)
+    }
+  }
+
+  private def splitConjuncts(condition: Expression): Seq[Expression] = condition match {
+    case And(left, right) => splitConjuncts(left) ++ splitConjuncts(right)
+    case other => Seq(other)
+  }
+
+  private def withSparkConf(confs: (String, String)*)(f: => Unit): Unit = {
+    val previous = confs.map { case (key, _) => key -> spark.conf.getOption(key) }
+    confs.foreach { case (key, value) => spark.conf.set(key, value) }
+    try f finally previous.foreach {
+      case (key, Some(value)) => spark.conf.set(key, value)
+      case (key, None) => spark.conf.unset(key)
+    }
   }
 
   def verifyEqualToQuery(hudiOpts: Map[String, String], colNames: Seq[String], tableName: String, latestSnapshotDf: DataFrame, metaClient: HoodieTableMetaClient): Unit = {
