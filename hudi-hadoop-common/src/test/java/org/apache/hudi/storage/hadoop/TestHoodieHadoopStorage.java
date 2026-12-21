@@ -23,6 +23,8 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.io.storage.TestHoodieStorageBase;
 import org.apache.hudi.storage.HoodieInstantWriter;
 import org.apache.hudi.storage.HoodieStorage;
@@ -30,11 +32,21 @@ import org.apache.hudi.storage.StoragePath;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Test;
 
+import java.io.FileNotFoundException;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -80,6 +92,44 @@ public class TestHoodieHadoopStorage extends TestHoodieStorageBase {
     // which can be caught here.
     assertSame(fileSystem, storage.getFileSystem());
     assertSame(fileSystem, HadoopFSUtils.getFs(getTempDir(), conf, true));
+  }
+
+  @Test
+  void testListFilesOnLocalFileSystemListsEachDirectoryOnce() throws IOException {
+    Configuration conf = new Configuration();
+    RecordingLocalFileSystem.register(conf);
+    try {
+      HoodieStorage storage = new HoodieHadoopStorage(new Path(getTempDir()), conf);
+      StoragePath directory = new StoragePath(getTempDir(), "testListFilesOnLocalFileSystem");
+      List<StoragePath> files = Arrays.asList(new StoragePath(directory, "1.file"), new StoragePath(directory, "y/1.file"),
+          new StoragePath(directory, "y/z/1.file"), new StoragePath(directory, "w/2.file"));
+      for (StoragePath file : files) {
+        storage.create(file).close();
+      }
+      RecordingLocalFileSystem.reset();
+
+      assertEquals(files.stream().map(StoragePath::toUri).map(URI::getPath).sorted().collect(Collectors.toList()),
+          storage.listFiles(directory).stream().map(info -> info.getPath().toUri().getPath()).sorted().collect(Collectors.toList()));
+      assertEquals(4, RecordingLocalFileSystem.count(Call.operation("listStatus")), () -> RecordingLocalFileSystem.describe(c -> true));
+      assertEquals(0, RecordingLocalFileSystem.count(Call.operation("listLocatedStatus")), () -> RecordingLocalFileSystem.describe(c -> true));
+
+      assertEquals(Collections.singletonList(files.get(0).toUri().getPath()),
+          storage.listFiles(files.get(0)).stream().map(info -> info.getPath().toUri().getPath()).collect(Collectors.toList()));
+      assertThrows(FileNotFoundException.class, () -> storage.listFiles(new StoragePath(directory, "missing")));
+
+      java.nio.file.Path unreadable = Paths.get(new StoragePath(directory, "y").toUri());
+      Files.setPosixFilePermissions(unreadable, PosixFilePermissions.fromString("---------"));
+      try {
+        // a process running as root can still read the directory
+        if (!Files.isReadable(unreadable)) {
+          assertThrows(IOException.class, () -> storage.listFiles(directory));
+        }
+      } finally {
+        Files.setPosixFilePermissions(unreadable, PosixFilePermissions.fromString("rwxr-xr-x"));
+      }
+    } finally {
+      RecordingLocalFileSystem.unregister(conf);
+    }
   }
 
   @Test

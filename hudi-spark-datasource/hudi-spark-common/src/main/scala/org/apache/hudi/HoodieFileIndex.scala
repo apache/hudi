@@ -299,21 +299,8 @@ case class HoodieFileIndex(spark: SparkSession,
       val prunedPartitionsAndFilteredFileSlices = prunedPartitionsAndFileSlices.map {
         case (partitionOpt, fileSlices) =>
           // Filter in candidate files based on the col-stats or record level index lookup
-          val candidateFileSlices: Seq[FileSlice] = {
-            fileSlices.filter(fs => {
-              val fileSliceFiles = fs.getLogFiles.map[String](JFunction.toJavaFunction[HoodieLogFile, String](lf => lf.getPath.getName))
-                .collect(Collectors.toSet[String])
-              val baseFileStatusOpt = getBaseFileInfo(Option.apply(fs.getBaseFile.orElse(null)))
-              baseFileStatusOpt.exists(f => fileSliceFiles.add(f.getPath.getName))
-              if (candidateFilesNamesOpt.isDefined) {
-                // if any file in the file slice is part of candidate file names, we need to inclue the file slice.
-                // in other words, if all files in the file slice is not present in candidate file names, we can filter out the file slice.
-                fileSliceFiles.stream().filter(fileSliceFile => candidateFilesNamesOpt.get.contains(fileSliceFile)).findAny().isPresent
-              } else {
-                true
-              }
-            })
-          }
+          val candidateFileSlices: Seq[FileSlice] =
+            fileSlices.filter(fs => candidateFilesNamesOpt.forall(isCandidateFileSlice(fs, _)))
 
           totalFileSliceSize += fileSlices.size
           candidateFileSliceSize += candidateFileSlices.size
@@ -473,7 +460,9 @@ case class HoodieFileIndex(spark: SparkSession,
         if (indexSupport.isIndexAvailable && indexSupport.supportsQueryType(options)) {
           val prunedFileNames = indexSupport.computeCandidateIsStrict(spark, this, queryFilters, queryReferencedColumns,
             prunedPartitionsAndFileSlices, shouldPushDownFilesFilter)
-          if (prunedFileNames.nonEmpty) {
+          // The lookup ends at the first index that answers. An answer that keeps every file slice prunes nothing, so
+          // it is passed over: the indexes after this one, for ex column stats on the other conjuncts, still get to prune
+          if (prunedFileNames.exists(!keepsEveryFileSlice(_, prunedPartitionsAndFileSlices))) {
             return Try(prunedFileNames)
           }
         }
@@ -482,6 +471,24 @@ case class HoodieFileIndex(spark: SparkSession,
     validateConfig()
     Option.empty
   }
+
+  /**
+   * A file slice is kept when any of its files is a candidate. In other words, it is filtered out when none of its
+   * files, base file or log file, is a candidate: a slice whose log file is dropped but whose base file is kept is not
+   * pruned.
+   */
+  private def isCandidateFileSlice(fileSlice: FileSlice, candidateFileNames: Set[String]): Boolean = {
+    val baseFileName = getBaseFileInfo(Option.apply(fileSlice.getBaseFile.orElse(null))).map(_.getPath.getName)
+    baseFileName.exists(candidateFileNames.contains) ||
+      fileSlice.getLogFiles.iterator().asScala.exists(logFile => candidateFileNames.contains(logFile.getPath.getName))
+  }
+
+  /** Whether the candidate files keep every file slice, that is whether they prune nothing. */
+  private def keepsEveryFileSlice(candidateFileNames: Set[String],
+                                  prunedPartitionsAndFileSlices: Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])]): Boolean =
+    prunedPartitionsAndFileSlices.forall { case (_, fileSlices) =>
+      fileSlices.forall(fileSlice => fileSlice.isEmpty || isCandidateFileSlice(fileSlice, candidateFileNames))
+    }
 
   override def refresh(): Unit = {
     super.refresh()

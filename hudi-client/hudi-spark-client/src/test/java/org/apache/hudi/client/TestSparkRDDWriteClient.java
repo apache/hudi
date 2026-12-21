@@ -25,6 +25,7 @@ import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.data.HoodieData.HoodieDataCacheKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.WriteConcurrencyMode;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.InstantComparison;
@@ -34,8 +35,11 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.data.HoodieJavaRDD;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
 import org.apache.hudi.metadata.HoodieTableMetadata;
+import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.metrics.Metrics;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness;
 
@@ -43,6 +47,7 @@ import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.MetricRegistry;
 import org.apache.avro.generic.GenericRecord;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.api.java.JavaRDD;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -52,17 +57,23 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.getCommitTimeAtUTC;
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS;
 import static org.apache.hudi.metrics.HoodieMetrics.DURATION_STR;
 import static org.apache.hudi.metrics.HoodieMetrics.FAILURE_COUNTER;
 import static org.apache.hudi.metrics.HoodieMetrics.POST_COMMIT_STR;
 import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -248,7 +259,85 @@ class TestSparkRDDWriteClient extends SparkClientFunctionalTestHarness {
   }
 
   /**
-   * Test that initializeMetadataTable invokes reloadTableConfig when hasPartitionsStateChanged returns true.
+   * Committing a write reads the table config and lists the timeline of the data table and the metadata table only for
+   * the tables it needs: the commit reuses the table the write was prepared with, and builds a new one in the
+   * transaction only to resolve write conflicts.
+   */
+  @ParameterizedTest
+  @CsvSource({"SINGLE_WRITER,true,7,3,5,5", "SINGLE_WRITER,false,3,3,0,0",
+      "OPTIMISTIC_CONCURRENCY_CONTROL,true,8,4,5,5", "OPTIMISTIC_CONCURRENCY_CONTROL,false,4,4,0,0"})
+  void testCommitTableConfigReadsOnDriver(WriteConcurrencyMode concurrencyMode, boolean metadataEnabled, long dataTableConfigReads,
+                                         long dataTimelineListings, long metadataTableConfigReads, long metadataTimelineListings) throws IOException {
+    HoodieTableMetaClient metaClient = getHoodieMetaClient(storageConf(), URI.create(basePath()).getPath(), new Properties());
+    HoodieWriteConfig config = getConfigBuilder(true).withPath(metaClient.getBasePath()).withWriteConcurrencyMode(concurrencyMode)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(metadataEnabled).withMetadataIndexColumnStats(metadataEnabled).build()).build();
+    HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator();
+    Configuration hadoopConf = jsc().hadoopConfiguration();
+    RecordingLocalFileSystem.register(hadoopConf);
+    try (SparkRDDWriteClient client = new SparkRDDWriteClient(new HoodieSparkEngineContext(jsc(), sqlContext()), config)) {
+      String firstInstant = client.startCommit();
+      assertTrue(client.commit(firstInstant, client.insert(jsc().parallelize(dataGen.generateInserts(firstInstant, 20), 1), firstInstant)));
+      String instantTime = client.startCommit();
+      JavaRDD<WriteStatus> statuses = client.upsert(jsc().parallelize(dataGen.generateUniqueUpdates(instantTime, 10), 1), instantTime);
+      Thread driver = Thread.currentThread();
+      RecordingLocalFileSystem.reset();
+      try (RecordingLocalFileSystem.Scope ignored = RecordingLocalFileSystem.withScope(() -> Thread.currentThread() == driver)) {
+        assertTrue(client.commit(instantTime, statuses));
+      }
+    } finally {
+      RecordingLocalFileSystem.unregister(hadoopConf);
+    }
+    assertCommitDriverCalls(metaClient, dataTableConfigReads, dataTimelineListings, metadataTableConfigReads, metadataTimelineListings);
+  }
+
+  /**
+   * A commit that indexes other columns with column stats than the registered index definition updates the definition.
+   */
+  @Test
+  void testCommitUpdatesChangedColumnStatsIndexDefinition() throws IOException {
+    HoodieTableMetaClient metaClient = getHoodieMetaClient(storageConf(), URI.create(basePath()).getPath(), new Properties());
+    HoodieWriteConfig.Builder configBuilder = getConfigBuilder(true).withPath(metaClient.getBasePath());
+    HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(configBuilder
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(true).withMetadataIndexColumnStats(true).build()).build())) {
+      String instantTime = client.startCommit();
+      assertTrue(client.commit(instantTime, client.insert(jsc().parallelize(dataGen.generateInserts(instantTime, 20), 1), instantTime)));
+    }
+    List<String> columns = Arrays.asList("rider", "driver");
+    try (SparkRDDWriteClient client = getHoodieWriteClient(configBuilder.withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(true)
+        .withMetadataIndexColumnStats(true).withColumnStatsIndexForColumns(String.join(",", columns)).build()).build())) {
+      String instantTime = client.startCommit();
+      assertTrue(client.commit(instantTime, client.upsert(jsc().parallelize(dataGen.generateUniqueUpdates(instantTime, 10), 1), instantTime)));
+    }
+    HoodieTableMetaClient reloaded = HoodieTableMetaClient.reload(metaClient);
+    Set<String> indexedColumns = new HashSet<>(columns);
+    indexedColumns.addAll(Arrays.asList(HoodieRecord.COMMIT_TIME_METADATA_FIELD, HoodieRecord.RECORD_KEY_METADATA_FIELD,
+        HoodieRecord.PARTITION_PATH_METADATA_FIELD));
+    assertEquals(indexedColumns, new HashSet<>(reloaded.getIndexForMetadataPartition(PARTITION_NAME_COLUMN_STATS).get().getSourceFields()));
+    assertTrue(reloaded.getTableConfig().isMetadataPartitionAvailable(MetadataPartitionType.COLUMN_STATS));
+  }
+
+  private static void assertCommitDriverCalls(HoodieTableMetaClient metaClient, long dataTableConfigReads, long dataTimelineListings,
+                                              long metadataTableConfigReads, long metadataTimelineListings) {
+    String metadataBasePath = HoodieTableMetadata.getMetadataTableBasePath(metaClient.getBasePath().toString());
+    StoragePath metadataMetaPath = new StoragePath(metadataBasePath, HoodieTableMetaClient.METAFOLDER_NAME);
+    assertAll(
+        () -> assertDriverCalls(dataTableConfigReads, "open", new StoragePath(metaClient.getMetaPath(), HoodieTableConfig.HOODIE_PROPERTIES_FILE)),
+        () -> assertDriverCalls(dataTimelineListings, "listStatus", metaClient.getTimelinePath()),
+        () -> assertDriverCalls(metadataTableConfigReads, "open", new StoragePath(metadataMetaPath, HoodieTableConfig.HOODIE_PROPERTIES_FILE)),
+        () -> assertDriverCalls(metadataTimelineListings, "listStatus", new StoragePath(metadataMetaPath, HoodieTableMetaClient.TIMELINEFOLDER_NAME)));
+  }
+
+  private static void assertDriverCalls(long expected, String operation, StoragePath path) {
+    Predicate<RecordingLocalFileSystem.Call> calls = RecordingLocalFileSystem.Call.inScope()
+        .and(RecordingLocalFileSystem.Call.operation(operation))
+        .and(RecordingLocalFileSystem.Call.pathEndsWith(path.toUri().getPath()));
+    assertEquals(expected, RecordingLocalFileSystem.count(calls), () -> RecordingLocalFileSystem.describe(calls));
+  }
+
+  /**
+   * Test that initializeMetadataTable invokes reloadTableConfig and reloadIndexMetadata when hasPartitionsStateChanged
+   * returns true.
    */
   @Test
   public void testInitializeMetadataTableReloadsConfigWhenPartitionsStateChanged() throws Exception {
@@ -283,10 +372,10 @@ class TestSparkRDDWriteClient extends SparkClientFunctionalTestHarness {
       HoodieTableMetaClient reloadedMetaClient = HoodieTableMetaClient.reload(metaClient);
       int finalPartitionCount = reloadedMetaClient.getTableConfig().getMetadataPartitions().size();
 
-      // If partitions were bootstrapped (count increased), verify reloadTableConfig was called
-      if (finalPartitionCount > initialPartitionCount) {
-        org.mockito.Mockito.verify(spyMetaClient, org.mockito.Mockito.atLeastOnce()).reloadTableConfig();
-      }
+      // the partitions were bootstrapped (count increased), so reloadTableConfig and reloadIndexMetadata were called
+      assertTrue(finalPartitionCount > initialPartitionCount, "metadata partitions should be bootstrapped");
+      org.mockito.Mockito.verify(spyMetaClient, org.mockito.Mockito.atLeastOnce()).reloadTableConfig();
+      org.mockito.Mockito.verify(spyMetaClient, org.mockito.Mockito.atLeastOnce()).reloadIndexMetadata();
     }
   }
 

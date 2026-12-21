@@ -24,6 +24,7 @@ import org.apache.hudi.common.avro.VariantShreddingSchemaInferrer.VariantSample;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.core.io.storage.VariantShreddingInferenceFileWriter;
 
 import lombok.extern.slf4j.Slf4j;
@@ -154,6 +155,11 @@ public class VariantShreddingInferenceInternalRowFileWriter implements HoodieInt
       }
       throw e;
     }
+  }
+
+  @Override
+  public Option<Long> getWrittenFileSize() {
+    return delegate == null ? Option.empty() : delegate.getWrittenFileSize();
   }
 
   private void buffer(UTF8String key, boolean withKey, InternalRow row) throws IOException {

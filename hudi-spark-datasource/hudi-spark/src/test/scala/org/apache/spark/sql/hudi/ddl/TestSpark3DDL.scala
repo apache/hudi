@@ -710,6 +710,47 @@ class TestSpark3DDL extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test alter column type of an ordering field") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        withSparkSqlSessionConfig("hoodie.schema.on.read.enable" -> "true") {
+          val tableName = generateTableName
+          val tablePath = s"${new Path(tmp.getCanonicalPath, tableName).toUri.toString}"
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  name string,
+               |  price float,
+               |  ts int
+               |) using hudi
+               | location '$tablePath'
+               | options (
+               |  type = '$tableType',
+               |  primaryKey = 'id',
+               |  orderingFields = 'ts'
+               | )
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', 10.0, 1000)")
+          val instantCount = createMetaClient(spark, tablePath).getActiveTimeline.countInstants()
+
+          checkExceptionContain(s"alter table $tableName alter column ts type bigint")(
+            "Ordering field 'ts' cannot change type from 'int' to 'long'. "
+              + "The type of an ordering field cannot be changed after the table is created.")
+          // The rejected change leaves no instant on the timeline
+          assertEquals(instantCount, createMetaClient(spark, tablePath).getActiveTimeline.countInstants())
+
+          // Other columns can still change type
+          spark.sql(s"alter table $tableName alter column price type double")
+          spark.sql(s"insert into $tableName values (2, 'a2', 20.0, 2000)")
+          assertEquals(IntegerType, spark.table(tableName).schema("ts").dataType)
+          assertEquals(DoubleType, spark.table(tableName).schema("price").dataType)
+          checkAnswer(createTestResult(tableName))(Seq(1, "a1", 10.0, 1000), Seq(2, "a2", 20.0, 2000))
+        }
+      }
+    }
+  }
+
   test("Test data skipping ignores stale column stats after a column name is reused") {
     withTempDir { tmp =>
       Seq("cow", "mor").foreach { tableType =>

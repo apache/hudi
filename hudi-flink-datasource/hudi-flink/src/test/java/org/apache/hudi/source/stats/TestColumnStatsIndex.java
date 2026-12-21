@@ -41,6 +41,7 @@ import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
 import org.apache.flink.table.types.DataType;
+import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -58,6 +59,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -67,6 +69,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -75,6 +78,47 @@ import static org.mockito.Mockito.when;
 public class TestColumnStatsIndex {
   @TempDir
   File tempFile;
+
+  @Test
+  void testEmptyPartitionCandidatesSkipMetadata() {
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    try (PartitionStatsIndex index = new PartitionStatsIndex(tempFile.getAbsolutePath(), TestConfigurations.ROW_TYPE, new Configuration(), metaClient)) {
+      assertEquals(Collections.emptySet(), index.computeCandidatePartitions(mock(ColumnStatsProbe.class), Collections.emptyList()));
+      verifyNoInteractions(metaClient);
+    }
+  }
+
+  @Test
+  void testPartitionStatsPrefixLookupThreshold() throws Exception {
+    String path = tempFile.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    conf.set(FlinkOptions.METADATA_ENABLED, true);
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), "true");
+    List<RowData> rows = IntStream.rangeClosed(1, 12).mapToObj(i -> TestData.insertRow(
+        StringData.fromString("id" + i), StringData.fromString("name"), i,
+        TimestampData.fromEpochMillis(i), StringData.fromString("par" + i))).collect(Collectors.toList());
+    TestData.writeData(rows, conf);
+
+    ColumnStatsProbe probe = ColumnStatsProbe.newInstance(Collections.singletonList(CallExpression.permanent(
+        BuiltInFunctionDefinitions.EQUALS,
+        Arrays.asList(new FieldReferenceExpression("age", DataTypes.INT(), 0, 2), new ValueLiteralExpression(5)), DataTypes.BOOLEAN())));
+    List<String> partitions = rows.stream().map(row -> row.getString(4).toString()).collect(Collectors.toList());
+    List<Integer> statsRowCounts = new ArrayList<>();
+    try (PartitionStatsIndex index = new PartitionStatsIndex(path, TestConfigurations.ROW_TYPE, conf, StreamerUtil.createMetaClient(conf)) {
+      @Override
+      public List<RowData> readColumnStatsIndexByColumns(String[] columns, List<String> scope) {
+        List<RowData> stats = super.readColumnStatsIndexByColumns(columns, scope);
+        statsRowCounts.add(stats.size());
+        return stats;
+      }
+    }) {
+      assertEquals(Collections.singleton("par5"), index.computeCandidatePartitions(probe, new ArrayList<>(partitions.subList(0, 10))));
+      // Even though one partition was filtered out, eleven candidates use a column-only prefix.
+      assertEquals(Collections.singleton("par5"), index.computeCandidatePartitions(probe, new ArrayList<>(partitions.subList(0, 11))));
+      assertEquals(Arrays.asList(10, 12), statsRowCounts);
+    }
+  }
 
   @Test
   void testReadPartitionStatsIndex() throws Exception {
@@ -303,11 +347,49 @@ public class TestColumnStatsIndex {
     }
   }
 
+  @Test
+  void testTransposeAlignsSparseAndOutOfOrderStats() {
+    String path = tempFile.getAbsolutePath();
+    RowType rowType = (RowType) DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT()), DataTypes.FIELD("b", DataTypes.INT())).getLogicalType();
+    List<RowData> stats = Arrays.asList(
+        statsRow("dense", "b", GenericRowData.of(10), GenericRowData.of(20), 1L, 3L),
+        statsRow("sparse", "b", GenericRowData.of(10), GenericRowData.of(20), 0L, 2L),
+        statsRow("dense", "a", GenericRowData.of(1), GenericRowData.of(5), 0L, 3L),
+        statsRow("all-null", "a", null, null, 2L, 2L),
+        statsRow("unknown", "a", null, null, null, 2L));
+    try (FileStatsIndex index = new FileStatsIndex(path, rowType, TestConfigurations.getDefaultConf(path), null)) {
+      Pair<List<RowData>, String[]> result = index.transposeColumnStatsIndex(stats, new String[] {"b", "a", "b", "unindexed"});
+      assertArrayEquals(new String[] {"a", "b"}, result.getRight());
+      assertEquals(Arrays.asList(
+          "+I(all-null,2,null,null,2,null,null,null)",
+          "+I(dense,3,1,5,0,10,20,1)",
+          "+I(sparse,2,null,null,null,10,20,0)",
+          "+I(unknown,2,null,null,null,null,null,null)"),
+          result.getLeft().stream().map(Object::toString).sorted().collect(Collectors.toList()));
+
+      ColumnStatsProbe probe = ColumnStatsProbe.newInstance(Arrays.asList(
+          equalTo("b", DataTypes.INT(), 1, 15), equalTo("a", DataTypes.INT(), 0, 8)));
+      List<String> files = new ArrayList<>(Arrays.asList("dense", "sparse", "all-null", "unknown"));
+      assertEquals(new HashSet<>(Arrays.asList("sparse", "unknown")), index.candidatesInMetadataTable(probe, stats, files));
+    }
+  }
+
+  @Test
+  void testDuplicateStatsRejectedEvenWithMissingNullCount() {
+    String path = tempFile.getAbsolutePath();
+    List<RowData> stats = Arrays.asList(
+        statsRow("file", "age", null, null, null, 2L),
+        statsRow("file", "age", GenericRowData.of(20), GenericRowData.of(25), 0L, 2L));
+    try (FileStatsIndex index = new FileStatsIndex(path, TestConfigurations.ROW_TYPE, TestConfigurations.getDefaultConf(path), null)) {
+      assertThrows(IllegalStateException.class, () -> index.transposeColumnStatsIndex(stats, new String[] {"age"}));
+    }
+  }
+
   private static RowData statsRow(String fileName, RowData min, RowData max, long nullCount, long valueCount) {
     return statsRow(fileName, "age", min, max, nullCount, valueCount);
   }
 
-  private static RowData statsRow(String fileName, String column, RowData min, RowData max, long nullCount, long valueCount) {
+  private static RowData statsRow(String fileName, String column, RowData min, RowData max, Long nullCount, long valueCount) {
     return GenericRowData.of(StringData.fromString(fileName), min, max, nullCount, valueCount, StringData.fromString(column));
   }
 

@@ -77,6 +77,8 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
   private HoodieFileWriter deleteFileWriter;
   private HoodieLogFile dataLogFile;
   private HoodieLogFile deleteLogFile;
+  private Option<Long> closedDataFileSize = Option.empty();
+  private Option<Long> closedDeleteFileSize = Option.empty();
   private HoodieSchema deleteLogSchema;
   private int currentAppendVersion = -1;
   private final List<Long> dataRecordPositions = new ArrayList<>();
@@ -247,13 +249,15 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
     int appendVersion = currentAppendVersion;
     lastAppendResults = new ArrayList<>();
     lastDataFileFormatMetadata = Option.empty();
+    closedDataFileSize = Option.empty();
+    closedDeleteFileSize = Option.empty();
     addFooterMetadata(header);
     closeFileWriters();
     if (dataLogFile != null) {
-      lastAppendResults.add(toAppendResult(dataLogFile));
+      lastAppendResults.add(toAppendResult(dataLogFile, closedDataFileSize));
     }
     if (deleteLogFile != null) {
-      lastAppendResults.add(toAppendResult(deleteLogFile));
+      lastAppendResults.add(toAppendResult(deleteLogFile, closedDeleteFileSize));
     }
     dataLogFile = null;
     deleteLogFile = null;
@@ -336,6 +340,7 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
   private void closeDataFileWriter() throws IOException {
     if (dataFileWriter != null) {
       dataFileWriter.close();
+      closedDataFileSize = dataFileWriter.getWrittenFileSize();
       if (writeConfig.isMetadataColumnStatsIndexEnabled()) {
         try {
           lastDataFileFormatMetadata = Option.ofNullable(dataFileWriter.getFileFormatMetadata());
@@ -354,6 +359,7 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
     try {
       if (deleteFileWriter != null) {
         deleteFileWriter.close();
+        closedDeleteFileSize = deleteFileWriter.getWrittenFileSize();
       }
     } finally {
       deleteFileWriter = null;
@@ -367,8 +373,8 @@ public class HoodieNativeLogFormatWriter extends HoodieLogFormat.Writer {
     return nativeLogFile;
   }
 
-  private AppendResult toAppendResult(HoodieLogFile nativeLogFile) throws IOException {
-    long fileSize = storage.getPathInfo(nativeLogFile.getPath()).getLength();
+  private AppendResult toAppendResult(HoodieLogFile nativeLogFile, Option<Long> sizeFromWriter) throws IOException {
+    long fileSize = sizeFromWriter.isPresent() ? sizeFromWriter.get() : storage.getPathInfo(nativeLogFile.getPath()).getLength();
     nativeLogFile.setFileSize(fileSize);
     return new AppendResult(nativeLogFile, 0, fileSize);
   }

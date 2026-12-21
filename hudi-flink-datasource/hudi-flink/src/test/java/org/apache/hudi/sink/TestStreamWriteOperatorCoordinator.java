@@ -23,6 +23,7 @@ import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
 import org.apache.hudi.client.heartbeat.HoodieHeartbeatClient;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
@@ -47,6 +48,7 @@ import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.MissingSchemaFieldException;
+import org.apache.hudi.exception.SchemaCompatibilityException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hive.HiveSyncConfigHolder;
 import org.apache.hudi.hive.HoodieHiveSyncException;
@@ -218,6 +220,35 @@ public class TestStreamWriteOperatorCoordinator {
     writeConfig.setSchema(StreamerUtil.getSourceSchema(conf).toString());
 
     assertInstantCreationFails(conf, MissingSchemaFieldException.class, "age");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"upsert", "insert", "insert_overwrite", "insert_overwrite_table"})
+  void testOrderingFieldTypeChangeFailsBeforeInstantIsPublished(String operation) throws Exception {
+    coordinator.close();
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.OPERATION, operation);
+    coordinator = startCoordinator(conf, 2);
+    HoodieTableConfig tableConfig = StreamerUtil.createMetaClient(conf).getTableConfig();
+    assertEquals(RecordMergeMode.EVENT_TIME_ORDERING, tableConfig.getRecordMergeMode());
+    assertEquals(Collections.singletonList("ts"), tableConfig.getOrderingFields());
+
+    // Complete an instant using the original schema, then change the type of the ordering field for the next instant.
+    HoodieWriteConfig writeConfig = coordinator.getWriteClient().getConfig();
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    metadata.addMetadata(HoodieCommitMetadata.SCHEMA_KEY, writeConfig.getSchema());
+    HoodieTestTable.of(StreamerUtil.createMetaClient(conf)).addCommit("001", Option.of(metadata));
+    assertTrue(writeConfig.getSchema().contains("timestamp-millis"));
+    writeConfig.setSchema(writeConfig.getSchema().replace("timestamp-millis", "timestamp-micros"));
+
+    if (WriteOperationType.fromValue(operation) == WriteOperationType.INSERT_OVERWRITE_TABLE) {
+      // insert_overwrite_table replaces every file group
+      assertNotNull(requestInstantTime(1));
+      assertFalse(((MockOperatorCoordinatorContext) coordinator.getContext()).isJobFailed());
+    } else {
+      assertInstantCreationFails(conf, SchemaCompatibilityException.class,
+          "Ordering field 'ts' cannot change type from 'timestamp-millis' to 'timestamp-micros'.");
+    }
   }
 
   @Test

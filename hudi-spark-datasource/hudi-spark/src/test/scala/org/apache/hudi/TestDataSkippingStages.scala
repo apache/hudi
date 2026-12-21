@@ -19,7 +19,7 @@ package org.apache.hudi
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Abs, Add, And, AttributeReference, Cast, Coalesce, DateFormatClass, EqualNullSafe, EqualTo, Expression, FromUnixTime, GreaterThan, GreaterThanOrEqual, Hour, If, In, InSet, IsNull, LeafExpression, Length, LessThan, LessThanOrEqual, Literal, Log, Minute, Not, Or, StartsWith, TryEval, UnaryMinus, UnixTimestamp, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Add, And, AttributeReference, Cast, Coalesce, DateFormatClass, EqualNullSafe, EqualTo, Expression, FromUnixTime, GreaterThan, GreaterThanOrEqual, Hour, If, In, InSet, IsNotNull, IsNull, LeafExpression, Length, LessThan, LessThanOrEqual, Literal, Log, Minute, Not, Or, StartsWith, TryEval, UnaryMinus, UnixTimestamp, Upper}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, Decreasing, ExpressionIndexSource, Increasing, IndexedExpression, Leaf, Op, RangeRule, StatsFilterCompiler, Step, TermRange, TimeZones, Verdict}
 import org.apache.spark.sql.hudi.dataskipping.rules.DateTimeOrdering
@@ -300,8 +300,10 @@ class TestDataSkippingStages {
 
   @Test
   def testExpressionIndexHoldsOnlyItsOwnExpression(): Unit = {
-    // The stats sit under the source column's name, like a column stats index on ts
-    assertEquals(ColumnStatsSource(Seq("ts")).rangeOf(ts), hourIndex.rangeOf(hourOfTs))
+    // The stats sit under the source column's name, like a column stats index on ts, but for the row count: the
+    // value count of an expression index leaves the NULLs out, so the null count is added to it
+    assertEquals(ColumnStatsSource(Seq("ts")).rangeOf(ts).map(r => r.copy(rows = Some(Add(r.nulls.get, r.rows.get)))),
+      hourIndex.rangeOf(hourOfTs))
     // The bare column, another function of it, or the function over another column
     assertEquals(None, hourIndex.rangeOf(ts))
     assertEquals(None, hourIndex.rangeOf(Minute(Cast(ts, TimestampType, Some("UTC")), Some("UTC"))))
@@ -375,6 +377,29 @@ class TestDataSkippingStages {
     // Another function of the column, or the bare column: every file is kept
     assertEquals(TrueLiteral, compile(EqualTo(Minute(Cast(ts, TimestampType, Some("UTC")), Some("UTC")), sixteen)))
     assertEquals(TrueLiteral, compile(EqualTo(ts, Literal("2023-09-21 16:34:26"))))
+  }
+
+  @Test
+  def testExpressionIndexIsNotNullComparesTheNullCountWithTheRowCount(): Unit = {
+    val identityIndex = ExpressionIndexSource(IndexedExpression("identity", "ts", Map.empty))
+    val nullCountColumn = ColumnStatsSource(Seq("ts")).rangeOf(ts).get.nulls.get
+    // Spark adds `ts IS NOT NULL` to a comparison on ts
+    val isNotNull = StatsFilterCompiler.compile(IsNotNull(ts), identityIndex)
+    def keeps(nullCount: Any, valueCount: Any): Boolean = isNotNull.transform {
+      case column: UnresolvedAttribute =>
+        Literal.create(if (column == nullCountColumn) nullCount else valueCount, LongType)
+    }.eval().asInstanceOf[Boolean]
+
+    // The index's value count leaves the NULLs out: compared with it alone, the null count would drop a file holding
+    // at least as many NULLs as values
+    assertTrue(keeps(nullCount = 3L, valueCount = 1L))
+    assertTrue(keeps(nullCount = 1L, valueCount = 1L))
+    assertTrue(keeps(nullCount = 0L, valueCount = 4L))
+    // Only a file holding nothing but NULLs is dropped
+    assertFalse(keeps(nullCount = 3L, valueCount = 0L))
+    // No stats for the file: kept
+    assertTrue(keeps(nullCount = null, valueCount = null))
+    assertFalse(StatsFilterCompiler.compile(IsNull(ts), identityIndex).equals(TrueLiteral))
   }
 
   @Test

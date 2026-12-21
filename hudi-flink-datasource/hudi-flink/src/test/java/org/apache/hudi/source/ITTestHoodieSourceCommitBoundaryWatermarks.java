@@ -23,10 +23,12 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.source.reader.BatchRecords;
 import org.apache.hudi.source.reader.HoodieRecordEmitter;
 import org.apache.hudi.source.reader.RecordLimiter;
 import org.apache.hudi.source.reader.function.HoodieSplitReaderFunction;
 import org.apache.hudi.source.reader.function.SplitReaderFunction;
+import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitComparator;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
@@ -42,8 +44,10 @@ import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.state.MapState;
 import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.api.java.tuple.Tuple3;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.base.source.hybrid.HybridSource;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
@@ -54,12 +58,15 @@ import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.Collector;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -67,8 +74,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -126,6 +136,78 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
     }
   }
 
+  @Test
+  @Timeout(120)
+  void testBoundedHudiStagesInHybridSource() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_COPY_ON_WRITE);
+    TestData.writeData(TestData.DATA_SET_INSERT.subList(0, 1), conf);
+    RowType rowType = TestConfigurations.ROW_TYPE;
+    HoodieSource<RowData> source = createSource(conf, rowType, null);
+    HybridSource<RowData> hybrid = HybridSource.builder(source).addSource(source).build();
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setRuntimeMode(RuntimeExecutionMode.STREAMING);
+    env.setParallelism(1);
+    List<String> ids = env.fromSource(hybrid, WatermarkStrategy.noWatermarks(), "hybrid", InternalTypeInfo.of(rowType))
+        .map(row -> row.getString(0).toString()).returns(Types.STRING).executeAndCollect(3);
+    assertEquals(List.of("id1", "id1"), ids);
+  }
+
+  @Test
+  @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void testReplaysHudiSplitsAfterHybridSourceSwitch() throws Exception {
+    File checkpoint = new File(tempDir, "checkpoint-in-a");
+    File failed = new File(tempDir, "failed-in-b");
+    Configuration conf = TestConfigurations.getDefaultConf(new File(tempDir, "a").getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_COPY_ON_WRITE);
+    // Two file groups: the checkpoint contains the first split, and Flink returns the second to HybridSource on failover.
+    TestData.writeData(TestData.DATA_SET_INSERT.subList(0, 3), conf);
+    RowType type = TestConfigurations.ROW_TYPE;
+    HoodieSource<RowData> first = createSource(conf, type, null, checkpoint);
+    Configuration secondConf = TestConfigurations.getDefaultConf(new File(tempDir, "b").getAbsolutePath());
+    secondConf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_COPY_ON_WRITE);
+    TestData.writeData(TestData.DATA_SET_INSERT.subList(3, 4), secondConf);
+    HoodieSource<RowData> second = createSource(secondConf, type, null);
+
+    Configuration execution = new Configuration();
+    execution.setString("restart-strategy.type", "fixed-delay");
+    execution.setString("restart-strategy.fixed-delay.attempts", "1");
+    execution.setString("restart-strategy.fixed-delay.delay", "1 ms");
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.configure(execution);
+    env.setRuntimeMode(RuntimeExecutionMode.STREAMING);
+    env.setParallelism(1);
+    env.enableCheckpointing(250);
+    env.getCheckpointConfig().setMinPauseBetweenCheckpoints(5000);
+    HybridSource<RowData> hybrid = HybridSource.builder(first).addSource(context -> {
+      assertFalse(failed.exists(), "The coordinator must stay in stage B across reader failover");
+      return second;
+    }, second.getBoundedness()).build();
+    DataStream<Tuple2<String, Boolean>> rows = env.fromSource(hybrid, WatermarkStrategy.noWatermarks(), "hybrid", InternalTypeInfo.of(type))
+        .map(row -> {
+          String id = row.getString(0).toString();
+          if ("id4".equals(id) && failed.createNewFile()) {
+            throw new IOException("Fail the reader after the coordinator switched to stage B");
+          }
+          return Tuple2.of(id, failed.exists());
+        }).returns(Types.TUPLE(Types.STRING, Types.BOOLEAN));
+    List<String> ids = new ArrayList<>();
+    try (CloseableIterator<Tuple2<String, Boolean>> it = rows.executeAndCollect()) {
+      // Exactly-once collect exposes the first A row only after its checkpoint completes.
+      Tuple2<String, Boolean> firstRow = it.next();
+      assertFalse(firstRow.f1);
+      ids.add(firstRow.f0);
+      assertTrue(checkpoint.createNewFile());
+      it.forEachRemaining(row -> {
+        assertTrue(row.f1, "Every remaining row must be emitted by the replacement reader");
+        ids.add(row.f0);
+      });
+    }
+    assertEquals("id4", ids.get(ids.size() - 1), "The reader must finish replaying A before it returns to B");
+    Collections.sort(ids);
+    assertEquals(List.of("id1", "id2", "id3", "id4"), ids);
+  }
+
   private Configuration writeTable() throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
     conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_COPY_ON_WRITE);
@@ -180,6 +262,10 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
   }
 
   private static HoodieSource<RowData> createSource(Configuration conf, RowType rowType, WatermarkStrategy<RowData> strategy) {
+    return createSource(conf, rowType, strategy, null);
+  }
+
+  private static HoodieSource<RowData> createSource(Configuration conf, RowType rowType, WatermarkStrategy<RowData> strategy, File checkpoint) {
     HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
     HoodieScanContext scanContext = HoodieScanContext.builder()
         .conf(conf)
@@ -196,6 +282,22 @@ public class ITTestHoodieSourceCommitBoundaryWatermarks {
     String mergeType = conf.get(FlinkOptions.MERGE_TYPE);
     SerializableSupplier<SplitReaderFunction<RowData>> readerFunction = () -> new HoodieSplitReaderFunction(
         conf, schema, schema, internalSchemaManager, mergeType, Collections.emptyList(), false);
+    if (checkpoint != null) {
+      readerFunction = () -> new HoodieSplitReaderFunction(conf, schema, schema, internalSchemaManager, mergeType, Collections.emptyList(), false) {
+        private boolean readFirstRow;
+
+        @Override
+        public BatchRecords<RowData> readBatch(HoodieSourceSplit split, int size, BooleanSupplier wakeup) {
+          // Keep the first split at offset one until the test collects its checkpointed row.
+          while (readFirstRow && !checkpoint.exists() && !wakeup.getAsBoolean()) {
+            LockSupport.parkNanos(Duration.ofMillis(10).toNanos());
+          }
+          BatchRecords<RowData> records = super.readBatch(split, 1, wakeup);
+          readFirstRow |= records != null;
+          return records;
+        }
+      };
+    }
     return new HoodieSource<>(
         scanContext, readerFunction, new HoodieSourceSplitComparator(), metaClient, new HoodieRecordEmitter<>(), strategy);
   }

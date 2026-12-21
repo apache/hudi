@@ -2901,6 +2901,9 @@ public class HoodieSchema implements Serializable {
 
   /**
    * Blob types represent raw binary data. The data can be stored in-line as a byte array or out-of-line as a reference to a file or offset and length within that file.
+   *
+   * <p>An {@code external_path} with a URI scheme or a leading slash is read as given; any other path is relative to the
+   * table base path.
    */
   public static class Blob extends HoodieSchema {
     public static final String TYPE_DESCRIPTOR = "BLOB";

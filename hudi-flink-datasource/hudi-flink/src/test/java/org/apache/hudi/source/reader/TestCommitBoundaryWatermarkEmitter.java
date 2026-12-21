@@ -18,6 +18,7 @@
 
 package org.apache.hudi.source.reader;
 
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
@@ -32,6 +33,7 @@ import org.apache.flink.api.connector.source.SourceOutput;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -41,7 +43,11 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
 
 /**
  * Test cases for {@link CommitBoundaryWatermarkEmitter}.
@@ -264,6 +270,30 @@ public class TestCommitBoundaryWatermarkEmitter {
         () -> emitter.emitRecord(new HoodieRecordWithPosition<>("a@100", 0, 1L), output, cdcSplit));
   }
 
+  @Test
+  public void testSharedLatestCommitReleasesWatermarksByBaseFileInstant() throws Exception {
+    HoodieSourceSplit firstA = split(1, COMMIT_3, COMMIT_1);
+    HoodieSourceSplit firstB = split(2, COMMIT_3, COMMIT_1);
+    HoodieSourceSplit second = split(3, COMMIT_3, COMMIT_2);
+    HoodieSourceSplit third = split(4, COMMIT_3, COMMIT_3);
+
+    try (MockedStatic<FSUtils> fsUtils = mockStatic(FSUtils.class, CALLS_REAL_METHODS)) {
+      emitter.observeInitialSplits(Arrays.asList(firstA, firstB));
+      emit(firstA, "a@100");
+      emit(firstB, "b@120");
+      assertEquals(Long.MIN_VALUE, emitter.getReleasedWatermark());
+
+      emit(second, "c@200");
+      emit(third, "d@300");
+
+      assertEquals(
+          Arrays.asList("a@100 ts=100", "b@120 ts=120", "watermark=109", "c@200 ts=200", "watermark=189", "d@300 ts=300"),
+          output.events);
+      assertEquals(189L, emitter.getReleasedWatermark());
+      fsUtils.verify(() -> FSUtils.getCommitTime(anyString()), times(4));
+    }
+  }
+
   private void emit(HoodieSourceSplit split, String... records) throws Exception {
     emit(emitter, output, split, records);
   }
@@ -287,9 +317,13 @@ public class TestCommitBoundaryWatermarkEmitter {
   }
 
   private static HoodieSourceSplit split(int splitNum, String commit) {
+    return split(splitNum, commit, commit);
+  }
+
+  private static HoodieSourceSplit split(int splitNum, String latestCommit, String baseFileCommit) {
     String fileId = "file" + splitNum;
     return new HoodieSourceSplit(
-        splitNum, basePath(fileId, commit), Option.empty(), "/table", "par1", "read_optimized", commit, fileId, Option.empty());
+        splitNum, basePath(fileId, baseFileCommit), Option.empty(), "/table", "par1", "read_optimized", latestCommit, fileId, Option.empty());
   }
 
   private static String commit(int hour) {

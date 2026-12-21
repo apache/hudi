@@ -20,16 +20,24 @@ package org.apache.hudi.source;
 
 import org.apache.hudi.adapter.SourceFunctionAdapter;
 import org.apache.hudi.adapter.YieldingOperatorFactoryAdapter;
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.util.Lazy;
+import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metrics.FlinkStreamReadMetrics;
+import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
+import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.RuntimeContextUtils;
 import org.apache.hudi.utils.SourceContextUtils;
 
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.state.JavaSerializer;
 import org.apache.flink.runtime.state.StateInitializationContext;
@@ -44,26 +52,26 @@ import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.util.CompressedSerializedValue;
 import org.apache.flink.util.Preconditions;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Queue;
-import java.util.concurrent.LinkedBlockingDeque;
 
 /**
  * The operator that reads the {@link MergeOnReadInputSplit splits} received from the preceding {@link
  * StreamReadMonitoringFunction}. Contrary to the {@link StreamReadMonitoringFunction} which has a parallelism of 1,
  * this operator can have multiple parallelism.
  *
- * <p>As soon as an input split {@link MergeOnReadInputSplit} is received, it is put into a queue,
- * the {@code MailboxExecutor} read the actual data of the split.
- * This architecture allows the separation of split reading from processing the checkpoint barriers,
- * thus removing any potential back-pressure.
+ * <p>The mailbox reads queued batches in order, yielding between chunks so checkpoints
+ * can record progress even while a split is open.
  */
 @Slf4j
 public class StreamReadOperator extends AbstractStreamOperator<RowData>
-    implements OneInputStreamOperator<MergeOnReadInputSplit, RowData> {
+    implements OneInputStreamOperator<SplitBatch, RowData> {
 
   private static final int MINI_BATCH_SIZE = 2048;
 
@@ -78,13 +86,10 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
 
   private transient ListState<MergeOnReadInputSplit> inputSplitsState;
 
-  private transient Queue<MergeOnReadInputSplit> splits;
+  private transient Queue<PendingBatch> pendingBatches;
 
-  // Splits are read by the same thread that calls #processElement. Each read task is submitted to that thread by adding
-  // them to the executor. This state is used to ensure that only one read task is in that splits queue at a time, so that
-  // read tasks do not accumulate ahead of checkpoint tasks. When there is a read task in the queue, this is set to RUNNING.
-  // When there are no more files to read, this will be set to IDLE.
-  private transient volatile SplitState currentSplitState;
+  // Keep at most one read task in the mailbox so reads cannot accumulate ahead of checkpoints.
+  private transient boolean readScheduled;
 
   private transient FlinkStreamReadMetrics readMetrics;
 
@@ -105,17 +110,16 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
     inputSplitsState = context.getOperatorStateStore().getListState(
         new ListStateDescriptor<>("splits", new JavaSerializer<>()));
 
-    // Initialize the current split state to IDLE.
-    currentSplitState = SplitState.IDLE;
-
-    // Recover splits state from flink state backend if possible.
-    splits = new LinkedBlockingDeque<>();
+    pendingBatches = new ArrayDeque<>();
     if (context.isRestored()) {
       int subtaskIdx = RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext());
       log.info("Restoring state for operator {} (task ID: {}).", getClass().getSimpleName(), subtaskIdx);
 
-      for (MergeOnReadInputSplit split : inputSplitsState.get()) {
-        splits.add(split);
+      // Operator state stores only splits and offsets. Restore them as one batch with current metadata.
+      Queue<MergeOnReadInputSplit> restored = new ArrayDeque<>();
+      inputSplitsState.get().forEach(restored::add);
+      if (!restored.isEmpty()) {
+        pendingBatches.add(new PendingBatch(restored, Lazy.lazily(this::loadCurrentTableState)));
       }
     }
 
@@ -129,79 +133,86 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
     enqueueProcessSplits();
   }
 
+  private TableState loadCurrentTableState() {
+    Configuration conf = format.getConf();
+    return FormatUtils.captureTableState(
+        StreamerUtil.createMetaClient(conf), conf.get(FlinkOptions.CDC_ENABLED), format.resolvesSchemaVersions());
+  }
+
   @Override
   public void snapshotState(StateSnapshotContext context) throws Exception {
     super.snapshotState(context);
 
-    inputSplitsState.clear();
-    inputSplitsState.addAll(new ArrayList<>(splits));
+    // The partially consumed split stays at the head until its last record has been read.
+    List<MergeOnReadInputSplit> remaining = new ArrayList<>();
+    for (PendingBatch batch : pendingBatches) {
+      remaining.addAll(batch.splits);
+    }
+    inputSplitsState.update(remaining);
   }
 
   @Override
-  public void processElement(StreamRecord<MergeOnReadInputSplit> element) {
-    splits.add(element.getValue());
+  public void processElement(StreamRecord<SplitBatch> element) {
+    SplitBatch batch = element.getValue();
+    if (batch.getSplits().isEmpty()) {
+      return;
+    }
+    CompressedSerializedValue<TableState> serialized = batch.getSerializedTableState();
+    Lazy<TableState> tableState = Lazy.lazily(() -> deserializeTableState(serialized));
+    pendingBatches.add(new PendingBatch(new ArrayDeque<>(batch.getSplits()), tableState));
     enqueueProcessSplits();
   }
 
+  private TableState deserializeTableState(CompressedSerializedValue<TableState> serialized) {
+    try {
+      return serialized.deserializeValue(getRuntimeContext().getUserCodeClassLoader());
+    } catch (IOException | ClassNotFoundException e) {
+      throw new HoodieException("Cannot deserialize reader table state", e);
+    }
+  }
+
   private void enqueueProcessSplits() {
-    if (currentSplitState == SplitState.IDLE && !splits.isEmpty()) {
-      currentSplitState = SplitState.RUNNING;
+    if (!readScheduled && !pendingBatches.isEmpty()) {
+      readScheduled = true;
       executor.execute(this::processSplits, "process input split");
     }
   }
 
   private void processSplits() throws IOException {
-    MergeOnReadInputSplit split = splits.peek();
-    if (split == null) {
-      currentSplitState = SplitState.IDLE;
-      return;
-    }
-
-    // 1. open a fresh new input split and start reading as mini-batch
-    // 2. if the input split has remaining records to read, switches to another runnable to handle
-    // 3. if the input split reads to the end, close the format and remove the split from the queue #splits
-    // 4. for each runnable, reads at most #MINI_BATCH_SIZE number of records
-    if (format.isClosed()) {
-      // This log is important to indicate the consuming process,
-      // there is only one log message for one data bucket.
-      log.info("Processing input split : {}", split);
-      readMetrics.startSplit(String.valueOf(split.getSplitNumber()), split.getLatestCommit());
-      format.open(split);
-    }
-
+    PendingBatch batch = pendingBatches.element();
+    MergeOnReadInputSplit split = batch.splits.element();
     try {
-      consumeAsMiniBatch(split);
+      if (format.isClosed()) {
+        log.info("Processing input split : {}", split);
+        readMetrics.startSplit(String.valueOf(split.getSplitNumber()), split.getLatestCommit());
+        format.open(split, batch.tableState.get());
+      }
+      if (consumeAsMiniBatch(split)) {
+        batch.splits.remove();
+        if (batch.splits.isEmpty()) {
+          pendingBatches.remove();
+        }
+      }
     } finally {
-      currentSplitState = SplitState.IDLE;
+      readScheduled = false;
     }
 
     // Re-schedule to process the next split.
     enqueueProcessSplits();
   }
 
-  /**
-   * Consumes at most {@link #MINI_BATCH_SIZE} number of records
-   * for the given input split {@code split}.
-   *
-   * <p>Note: close the input format and remove the input split for the queue {@link #splits}
-   * if the split reads to the end.
-   *
-   * @param split The input split
-   */
-  private void consumeAsMiniBatch(MergeOnReadInputSplit split) throws IOException {
+  /** Reads up to {@link #MINI_BATCH_SIZE} records and returns whether the split is exhausted. */
+  private boolean consumeAsMiniBatch(MergeOnReadInputSplit split) throws IOException {
     for (int i = 0; i < MINI_BATCH_SIZE; i++) {
-      if (!format.reachedEnd()) {
-        sourceContext.collect(format.nextRecord(null));
-        split.consume();
-      } else {
-        // close the input format
+      if (format.reachedEnd()) {
         format.close();
         readMetrics.finishSplit(String.valueOf(split.getSplitNumber()));
-        // remove the split
-        splits.poll();
-        break;
+        return true;
       }
+      sourceContext.collect(format.nextRecord(null));
+      split.consume();
     }
+    return false;
   }
 
   @Override
@@ -239,16 +250,19 @@ public class StreamReadOperator extends AbstractStreamOperator<RowData>
     readMetrics.registerMetrics();
   }
 
-  public static OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData> factory(MergeOnReadInputFormat format) {
+  public static OneInputStreamOperatorFactory<SplitBatch, RowData> factory(MergeOnReadInputFormat format) {
     return new OperatorFactory(format);
   }
 
-  private enum SplitState {
-    IDLE, RUNNING
+  /** Reader-local work. Only the first split opened in a batch decodes the snapshot. */
+  @RequiredArgsConstructor
+  private static final class PendingBatch {
+    private final Queue<MergeOnReadInputSplit> splits;
+    private final Lazy<TableState> tableState;
   }
 
   private static class OperatorFactory extends AbstractStreamOperatorFactory<RowData>
-      implements OneInputStreamOperatorFactory<MergeOnReadInputSplit, RowData>, YieldingOperatorFactoryAdapter<RowData> {
+      implements OneInputStreamOperatorFactory<SplitBatch, RowData>, YieldingOperatorFactoryAdapter<RowData> {
 
     private final MergeOnReadInputFormat format;
 
