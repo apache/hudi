@@ -515,6 +515,82 @@
         <groupId>org.jacoco</groupId>
         <artifactId>jacoco-maven-plugin</artifactId>
         <version>${jacoco.version}</version>
+        <executions>
+          <!-- Merged into the prepare-agent execution of each test profile, which has the default id. The agent
+               instruments only Hudi's classes: unrestricted, it instruments every class a test loads, Spark's and
+               Hadoop's included, which slows the Spark tests by about a third and adds nothing to the report. A
+               Hudi class in a package of another project needs Hoodie or Hudi in its name, or an entry here. -->
+          <execution>
+            <id>default</id>
+            <configuration>
+              <includes>
+                <include>org.apache.hudi.*</include>
+                <include>*.hudi.*</include>
+                <include>*Hoodie*</include>
+                <include>*Hudi*</include>
+                <include>org.apache.flink.types.variant.Variant*</include>
+                <include>org.apache.parquet.avro.AvroSchemaConverterWithTimestampNTZ*</include>
+                <include>org.apache.parquet.avro.NativeAvroSchemaConverter*</include>
+                <include>org.apache.parquet.conf.ParquetConfiguration*</include>
+                <include>org.apache.parquet.schema.SchemaRepair*</include>
+                <include>org.apache.spark.sql.BucketPartitionUtils*</include>
+                <include>org.apache.spark.sql.DataFrameUtil*</include>
+                <include>org.apache.spark.sql.ExpressionColumnNodeWrapper*</include>
+                <include>org.apache.spark.sql.FileFormatUtilsForFileGroupReader*</include>
+                <include>org.apache.spark.sql.ResolveInsertionBase*</include>
+                <include>org.apache.spark.sql.Spark3DataFrameUtil*</include>
+                <include>org.apache.spark.sql.Spark4DataFrameUtil*</include>
+                <include>org.apache.spark.sql.adapter.BaseSpark3Adapter*</include>
+                <include>org.apache.spark.sql.adapter.BaseSpark4Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark3_3Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark3_4Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark3_5Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark4_0Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark4_1Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark4_2Adapter*</include>
+                <include>org.apache.spark.sql.avro.AvroDeserializer*</include>
+                <include>org.apache.spark.sql.avro.AvroSerializer*</include>
+                <include>org.apache.spark.sql.avro.IncompatibleSchemaException*</include>
+                <include>org.apache.spark.sql.catalyst.expressions.AttributeEq*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.Call*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.Compaction*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.CreateIndex*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.DropIndex*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.Index*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.NamedArgument*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.PositionalArgument*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.RefreshIndex*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.TimeTravelRelation*</include>
+                <include>org.apache.spark.sql.execution.SQLConfInjectingRDD*</include>
+                <include>org.apache.spark.sql.execution.datasources.SparkColumnarFileReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.SparkParsePartitionUtil*</include>
+                <include>org.apache.spark.sql.execution.datasources.SparkSchemaTransformUtils*</include>
+                <include>org.apache.spark.sql.execution.datasources.lance.SparkLanceReaderBase*</include>
+                <include>org.apache.spark.sql.execution.datasources.orc.SparkOrcReaderBase*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.BaseFileReadSchemas*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.JavaSerializedValue*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.ParquetSchemaEvolutionUtils*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark33ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark34ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark35ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark40ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark41ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark42ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkBasicSchemaEvolution*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkColumnarBatchSupport*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkParquetReaderBase*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkParquetReaderBuilder*</include>
+                <include>org.apache.spark.sql.execution.datasources.vortex.SparkVortexReaderBase*</include>
+                <include>org.apache.spark.sql.hive.HiveClientUtils*</include>
+                <include>org.apache.spark.sql.hive.SparkCatalogMetaStoreClient*</include>
+                <include>org.apache.spark.sql.parser.PostProcessor*</include>
+                <include>org.apache.spark.sql.parser.UpperCaseCharStream*</include>
+                <include>org.apache.spark.sql.types.BlobType*</include>
+                <include>org.apache.spark.sql.vectorized.ColumnarBatchUtils*</include>
+              </includes>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>io.fabric8</groupId>
