@@ -65,6 +65,8 @@ object HoodieProcedures {
       ,(StatsFileSizeProcedure.NAME, StatsFileSizeProcedure.builder)
       ,(HdfsParquetImportProcedure.NAME, HdfsParquetImportProcedure.builder)
       ,(RunBootstrapProcedure.NAME, RunBootstrapProcedure.builder)
+      ,(RegisterZeroCopyBootstrapPartitionsProcedure.NAME, RegisterZeroCopyBootstrapPartitionsProcedure.builder)
+      ,(UnregisterZeroCopyBootstrapPartitionsProcedure.NAME, UnregisterZeroCopyBootstrapPartitionsProcedure.builder)
       ,(ShowBootstrapMappingProcedure.NAME, ShowBootstrapMappingProcedure.builder)
       ,(ShowBootstrapPartitionsProcedure.NAME, ShowBootstrapPartitionsProcedure.builder)
       ,(UpgradeTableProcedure.NAME, UpgradeTableProcedure.builder)
