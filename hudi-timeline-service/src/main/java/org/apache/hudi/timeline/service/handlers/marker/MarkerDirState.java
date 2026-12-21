@@ -21,7 +21,6 @@ package org.apache.hudi.timeline.service.handlers.marker;
 import org.apache.hudi.common.conflict.detection.TimelineServerBasedDetectionStrategy;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
-import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.metrics.Registry;
 import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.common.util.HoodieTimer;
@@ -278,10 +277,29 @@ public class MarkerDirState implements Serializable {
    * @return {@code true} if successful; {@code false} otherwise.
    */
   public boolean deleteAllMarkers() {
-    boolean result = FSUtils.deleteDir(hoodieEngineContext, storage, markerDirPath, parallelism);
+    boolean result = deleteMarkerDir(storage, markerDirPath);
     allMarkers.clear();
     fileMarkersMap.clear();
     return result;
+  }
+
+  /**
+   * Deletes a marker directory with a single recursive delete.
+   *
+   * @param storage       {@link HoodieStorage} to use.
+   * @param markerDirPath marker directory path.
+   * @return {@code true} if the directory existed and is deleted; {@code false} otherwise.
+   */
+  public static boolean deleteMarkerDir(HoodieStorage storage, StoragePath markerDirPath) {
+    try {
+      boolean result = storage.deleteDirectory(markerDirPath);
+      if (result) {
+        log.info("Removed directory at {}", markerDirPath);
+      }
+      return result;
+    } catch (IOException ioe) {
+      throw new HoodieIOException(ioe.getMessage(), ioe);
+    }
   }
 
   /**
@@ -302,7 +320,7 @@ public class MarkerDirState implements Serializable {
     }
 
     try {
-      if (MarkerUtils.doesMarkerTypeFileExist(storage, markerDirPath)) {
+      if (!fileMarkersSetMap.isEmpty() && MarkerUtils.doesMarkerTypeFileExist(storage, markerDirPath)) {
         isMarkerTypeWritten = true;
       }
     } catch (IOException e) {
