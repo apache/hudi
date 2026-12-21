@@ -224,6 +224,8 @@ object DataSourceReadOptions {
       + "in the incremental window with its full file slice (base file plus log files up to the window end) and "
       + "then keep the merged records whose commit time is in the window. Enable it to return the same records as "
       + "a copy-on-write table for the same window when the table uses partial updates or EVENT_TIME_ORDERING. "
+      + "Enabling it makes each touched file group read its whole base file and log files without pushing down the "
+      + "commit time filter, which costs more for wide windows on tables with large base files. "
       + "When disabled, only the files written within the window are merged.")
 
   val INCREMENTAL_SIZE_ESTIMATION_ENABLE: ConfigProperty[Boolean] = ConfigProperty
