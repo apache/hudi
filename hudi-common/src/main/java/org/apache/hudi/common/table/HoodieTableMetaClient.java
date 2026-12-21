@@ -20,6 +20,7 @@ package org.apache.hudi.common.table;
 
 import org.apache.hudi.common.HoodieTableFormat;
 import org.apache.hudi.common.NativeTableFormat;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.HoodieMetaserverConfig;
@@ -197,6 +198,9 @@ public class HoodieTableMetaClient implements Serializable {
   @Getter(AccessLevel.NONE)
   private Option<HoodieIndexMetadata> indexMetadataOpt;
   private HoodieTableFormat tableFormat;
+  // zero copy bootstrap registry, with the active timeline it was loaded as of
+  @Getter(AccessLevel.NONE)
+  private transient Pair<HoodieActiveTimeline, ZeroCopyBootstrapRegistry> zeroCopyBootstrapRegistry;
 
   /**
    * Instantiate HoodieTableMetaClient.
@@ -545,6 +549,18 @@ public class HoodieTableMetaClient implements Serializable {
       activeTimeline = tableFormat.getTimelineFactory().createActiveTimeline(this);
     }
     return activeTimeline;
+  }
+
+  /**
+   * Returns the zero copy bootstrap registry as of the active timeline, loading it at most once per timeline load.
+   * Use {@link ZeroCopyBootstrapRegistry#load}, which skips this for tables without zero copy bootstrap.
+   */
+  public synchronized ZeroCopyBootstrapRegistry getZeroCopyBootstrapRegistry() {
+    HoodieActiveTimeline timeline = getActiveTimeline();
+    if (zeroCopyBootstrapRegistry == null || zeroCopyBootstrapRegistry.getKey() != timeline) {
+      zeroCopyBootstrapRegistry = Pair.of(timeline, ZeroCopyBootstrapRegistry.read(this, timeline));
+    }
+    return zeroCopyBootstrapRegistry.getValue();
   }
 
   /**

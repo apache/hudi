@@ -59,6 +59,7 @@ import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.keygen.KeyGeneratorInterface;
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
@@ -73,7 +74,6 @@ import org.apache.spark.api.java.JavaRDD;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -127,19 +127,19 @@ public class SparkBootstrapCommitActionExecutor<T>
       HoodieTableMetaClient metaClient = table.getMetaClient();
       Option<HoodieInstant> completedInstant =
           metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
-      Map<BootstrapMode, List<Pair<String, List<HoodieFileStatus>>>> partitionSelections = listAndProcessSourcePartitions(completedInstant.isPresent());
-      partitionSelections.values().removeIf(List::isEmpty);
-      boolean registerOnly = !partitionSelections.isEmpty() && partitionSelections.keySet().stream().allMatch(REGISTER_ONLY::equals);
-      // Registering more partitions in place does not rewrite anything, so it may run on a table that has data.
-      checkArgument(!completedInstant.isPresent() || registerOnly || partitionSelections.isEmpty(),
+      // Registering more partitions in place rewrites nothing, so only it may run on a table that has data.
+      checkArgument(!completedInstant.isPresent() || ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config),
           "Active Timeline is expected to be empty for bootstrap to be performed. "
               + "If you want to re-bootstrap, please rollback bootstrap first !!");
+      Map<BootstrapMode, List<Pair<String, List<HoodieFileStatus>>>> partitionSelections = listAndProcessSourcePartitions(completedInstant.isPresent());
+      partitionSelections.values().removeIf(List::isEmpty);
       if (partitionSelections.isEmpty()) {
         log.info("No partitions of {} left to bootstrap into {}", config.getBootstrapSourceBasePath(), config.getBasePath());
         return new HoodieBootstrapWriteMetadata(Option.empty(), Option.empty(), Collections.emptyList());
       }
       if (partitionSelections.containsKey(REGISTER_ONLY)) {
         // fail before anything is rewritten, rather than once the other partitions are bootstrapped
+        ZeroCopyBootstrapPartitionRegistrar.validateTable(metaClient);
         ZeroCopyBootstrapPartitionRegistrar.validateMetadataConfig(config, metaClient);
         ZeroCopyBootstrapPartitionRegistrar.validateOnlyFilesMetadataPartition(metaClient);
       }
@@ -304,13 +304,16 @@ public class SparkBootstrapCommitActionExecutor<T>
       // already under the table are left out.
       HoodieTableMetaClient metaClient = table.getMetaClient();
       ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
-      List<Pair<String, List<HoodieFileStatus>>> remaining = new ArrayList<>();
-      for (Pair<String, List<HoodieFileStatus>> folder : folders) {
-        if (!registry.contains(folder.getKey()) && !metaClient.getStorage().exists(new StoragePath(metaClient.getBasePath(), folder.getKey()))) {
-          remaining.add(folder);
-        }
-      }
-      folders = remaining;
+      List<String> candidates = folders.stream().map(Pair::getKey).filter(partition -> !registry.contains(partition)).collect(Collectors.toList());
+      String basePath = metaClient.getBasePath().toString();
+      StorageConfiguration<?> conf = storageConf;
+      context.setJobStatus(getClass().getSimpleName(), "Finding source partitions not yet in " + basePath);
+      Set<String> remaining = new HashSet<>(context.map(candidates, partition -> {
+        StoragePath partitionPath = new StoragePath(basePath, partition);
+        return HoodieStorageUtils.getStorage(partitionPath, conf).exists(partitionPath) ? null : partition;
+      }, Math.max(1, Math.min(config.getBootstrapParallelism(), candidates.size()))));
+      context.clearJobStatus();
+      folders = folders.stream().filter(folder -> remaining.contains(folder.getKey())).collect(Collectors.toList());
       if (folders.isEmpty()) {
         return Collections.emptyMap();
       }

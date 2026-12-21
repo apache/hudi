@@ -21,6 +21,7 @@ import org.apache.hudi.DataSourceReadOptions._
 import org.apache.hudi.HoodieConversionUtils.toJavaOption
 import org.apache.hudi.SparkHoodieTableFileIndex.{deduceQueryType, extractEqualityPredicatesLiteralValues, generateFieldMap, haveProperPartitionValues, isEqualityWithDefaultPartitionValue, shouldListLazily, shouldUsePartitionPathPrefixAnalysis, shouldValidatePartitionColumns}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.config.{HoodieCommonConfig, TypedProperties}
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.model.{FileSlice, HoodieTableQueryType}
@@ -543,11 +544,8 @@ class SparkHoodieTableFileIndex(spark: SparkSession,
    * bootstrap has no directory under the table, so for such tables the partitions are listed instead.
    */
   private def partitionPathPrefixExists(relativePartitionPathPrefix: String): Boolean = {
-    if (metaClient.getTableConfig.isZeroCopyBootstrapEnabled) {
-      !listPartitionPaths(Collections.singletonList(relativePartitionPathPrefix)).isEmpty
-    } else {
-      metaClient.getStorage.exists(new StoragePath(getBasePath, relativePartitionPathPrefix))
-    }
+    metaClient.getStorage.exists(new StoragePath(getBasePath, relativePartitionPathPrefix)) ||
+      ZeroCopyBootstrapRegistry.load(metaClient).hasPartitionUnder(relativePartitionPathPrefix)
   }
 
   /**

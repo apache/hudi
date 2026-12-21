@@ -43,11 +43,14 @@ import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieBootstrapConfig;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
+import org.apache.hudi.config.HoodieTTLConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.keygen.SimpleKeyGenerator;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
+import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.ttl.strategy.PartitionTTLStrategy;
 import org.apache.hudi.testutils.HoodieClientTestBase;
 
 import org.apache.spark.sql.Dataset;
@@ -153,6 +156,174 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertIds(readTable(tablePath, metadataEnabled).where("datestr = '2022-01-01'"), 101, 102, 103);
     assertIds(readTable(tablePath, metadataEnabled).where("datestr >= '2026-10-01'"), 1, 2, 3);
     assertMetaColumnsNullForRegisteredRows(readTable(tablePath, metadataEnabled));
+  }
+
+  /**
+   * Hive names its files without an extension, e.g. {@code 000000_0}: such files are registered and read too.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testFilesWithoutExtensionAreRegistered(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101, 102, 103);
+    StoragePath partitionPath = new StoragePath(hivePath, REGISTERED_PARTITION);
+    int renamed = 0;
+    for (StoragePathInfo file : storage.listDirectEntries(partitionPath)) {
+      if (file.getPath().getName().endsWith(".parquet")) {
+        assertTrue(storage.rename(file.getPath(), new StoragePath(partitionPath, String.format("%06d_0", renamed++))));
+      }
+    }
+    assertTrue(renamed > 0);
+    createTable(tablePath);
+
+    register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, REGISTERED_PARTITION);
+
+    assertIds(readTable(tablePath, metadataEnabled), 101, 102, 103);
+  }
+
+  /**
+   * Files in a subdirectory of a registered partition would be silently left out, so registering it is rejected.
+   */
+  @Test
+  public void testPartitionWithSubdirectoryIsRejected() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    writeHivePartition(hivePath, REGISTERED_PARTITION + "/HIVE_UNION_SUBDIR_1", 102);
+    createTable(tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("has a subdirectory"), rootCauseMessage(e));
+  }
+
+  /**
+   * A partition path that does not match the table's partitioning would read wrong partition values.
+   */
+  @Test
+  public void testPartitionLayoutMismatchIsRejected() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "2022-01-01", 101);
+    writeHivePartition(hivePath, "datestr=2022-01-02/hh=01", 102);
+    createTable(tablePath);
+
+    for (String partition : Arrays.asList("2022-01-01", "datestr=2022-01-02/hh=01", "dt=2022-01-02")) {
+      Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, partition));
+      assertTrue(rootCauseMessage(e).contains("does not match the table's partitioning"), partition + ": " + rootCauseMessage(e));
+    }
+  }
+
+  @Test
+  public void testMergeOnReadTableIsRejected() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.MERGE_ON_READ)
+        .setTableName(TABLE_NAME)
+        .setRecordKeyFields("id")
+        .setPartitionFields("datestr")
+        .setHiveStylePartitioningEnable(true)
+        .initTable(storageConf, tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("supports only COPY_ON_WRITE"), rootCauseMessage(e));
+  }
+
+  /**
+   * Indexes never read registered files: here a registered file is not parquet at all, so reading it would fail.
+   * Upserts into native partitions succeed with every index type, including global ones; an upsert into the registered
+   * partition is rejected by the write check, not by a failed read.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"BLOOM", "GLOBAL_BLOOM", "SIMPLE", "GLOBAL_SIMPLE"})
+  public void testIndexesNeverReadRegisteredFiles(String indexType) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    try (OutputStream out = storage.create(new StoragePath(new StoragePath(hivePath, REGISTERED_PARTITION), "not-parquet-0"))) {
+      out.write("not a parquet file".getBytes(StandardCharsets.UTF_8));
+    }
+    Map<String, String> index = Collections.singletonMap("hoodie.index.type", indexType);
+    writeRows(tablePath, true, false, "upsert", SaveMode.Overwrite, index, RowFactory.create(1, "alice", "2026-10-01"));
+    register(tablePath, tableSchema(tablePath), true, false, hivePath, REGISTERED_PARTITION);
+
+    writeRows(tablePath, true, false, "upsert", SaveMode.Append, index, RowFactory.create(1, "alice2", "2026-10-01"),
+        RowFactory.create(2, "bob", "2026-10-02"));
+    assertIds(readTable(tablePath, true).where("datestr >= '2026-10-01'"), 1, 2);
+    assertEquals("alice2", readTable(tablePath, true).where("datestr = '2026-10-01' and id = 1").collectAsList().get(0).getAs("name"));
+
+    Exception e = assertThrows(Exception.class,
+        () -> writeRows(tablePath, true, false, "upsert", SaveMode.Append, index, RowFactory.create(3, "carol", "2022-01-01")));
+    assertTrue(rootCauseMessage(e).contains("registered by zero copy bootstrap"), rootCauseMessage(e));
+  }
+
+  /**
+   * Partition TTL never expires a registered partition: it stays registered and readable.
+   */
+  @Test
+  public void testPartitionTtlSkipsRegisteredPartitions() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withProperties(writeConfig(tablePath, tableSchema(tablePath), true, false).getProps())
+        .withTTLConfig(HoodieTTLConfig.newBuilder().withTTLStrategyClass(ExpireAllPartitionsStrategy.class.getName()).build())
+        .build();
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, config)) {
+      HoodieWriteResult result = client.managePartitionTTL(client.startDeletePartitionCommit());
+      assertEquals(Collections.singleton("datestr=2026-10-01"), result.getPartitionToReplaceFileIds().keySet());
+    }
+
+    assertTrue(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
+    assertIds(readTable(tablePath, true), 101, 102, 103);
+  }
+
+  /**
+   * An incremental query skips the registration: it adds no new records.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testIncrementalQuerySkipsRegistration(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, metadataEnabled, false);
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+
+    Dataset<Row> incremental = sparkSession.read().format("hudi")
+        .option("hoodie.datasource.query.type", "incremental")
+        .option("hoodie.datasource.read.begin.instanttime", "0")
+        .option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
+        .load(tablePath);
+    assertIds(incremental, 1, 2);
+  }
+
+  /**
+   * Registering partitions does not put the table on the bootstrap read path, which is neither vectorized nor split:
+   * native partitions read as fast as before.
+   */
+  @Test
+  public void testRegistrationKeepsNativeReadPath() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+
+    assertFalse(ZeroCopyBootstrapRegistry.needsBootstrapReadPath(reloadMetaClient(tablePath)));
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+  }
+
+  /**
+   * Tables without zero copy bootstrap never look for a registry.
+   */
+  @Test
+  public void testRegularTableNeverListsRegistry() throws Exception {
+    String tablePath = tablePath();
+    writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertTrue(ZeroCopyBootstrapRegistry.load(metaClient) == ZeroCopyBootstrapRegistry.empty());
+    assertFalse(storage.exists(new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH)));
   }
 
   /**
@@ -316,7 +487,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     }
     // its files would get the file ids of the replaced file groups, and stay hidden
     Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, REGISTERED_PARTITION));
-    assertTrue(rootCauseMessage(e).contains("were unregistered at"), rootCauseMessage(e));
+    assertTrue(rootCauseMessage(e).contains("was unregistered at"), rootCauseMessage(e));
   }
 
   /**
@@ -346,7 +517,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-01"));
     assertTrue(rootCauseMessage(e).contains("already registered"), rootCauseMessage(e));
     e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2026-10-01"));
-    assertTrue(rootCauseMessage(e).contains("already exists under the table"), rootCauseMessage(e));
+    assertTrue(rootCauseMessage(e).contains("already exist under the table"), rootCauseMessage(e));
     e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), metadataEnabled, false, basePath + "/other_source", "datestr=2021-01-01"));
     assertTrue(rootCauseMessage(e).contains("bootstrap base path"), rootCauseMessage(e));
     assertIds(readTable(tablePath, metadataEnabled), 1, 2, 101, 102, 103);
@@ -474,7 +645,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
       HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
       metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
           metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
-      ZeroCopyBootstrapRegistry.load(metaClient).withoutPartitions(Collections.singletonList(REGISTERED_PARTITION)).write(metaClient, instantTime);
+      ZeroCopyBootstrapRegistry.load(metaClient).withoutPartitions(Collections.singletonList(REGISTERED_PARTITION), instantTime).write(metaClient, instantTime);
       StoragePath snapshot = new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH + "/" + instantTime + ".json");
       assertTrue(storage.exists(snapshot));
 
@@ -589,8 +760,8 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   private static void assertIds(Dataset<Row> rows, Integer... expectedIds) {
-    Set<Integer> ids = rows.collectAsList().stream().map(row -> row.<Integer>getAs("id")).collect(Collectors.toSet());
-    assertEquals(new HashSet<>(Arrays.asList(expectedIds)), ids);
+    List<Integer> ids = rows.collectAsList().stream().map(row -> row.<Integer>getAs("id")).sorted().collect(Collectors.toList());
+    assertEquals(Arrays.stream(expectedIds).sorted().collect(Collectors.toList()), ids);
   }
 
   private static void assertMetaColumnsNullForRegisteredRows(Dataset<Row> table) {
@@ -629,7 +800,13 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   private void writeRows(String tablePath, boolean metadataEnabled, boolean statsEnabled, String operation, SaveMode saveMode, Row... rows) {
+    writeRows(tablePath, metadataEnabled, statsEnabled, operation, saveMode, Collections.emptyMap(), rows);
+  }
+
+  private void writeRows(String tablePath, boolean metadataEnabled, boolean statsEnabled, String operation, SaveMode saveMode,
+                         Map<String, String> options, Row... rows) {
     sparkSession.createDataFrame(Arrays.asList(rows), TABLE_SCHEMA).write().format("hudi")
+        .options(options)
         .option("hoodie.table.name", TABLE_NAME)
         .option("hoodie.datasource.write.recordkey.field", "id")
         .option("hoodie.datasource.write.partitionpath.field", "datestr")
@@ -673,5 +850,19 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
 
   private String hivePath() {
     return basePath + "/hive_table";
+  }
+
+  /**
+   * Expires every partition the TTL considers.
+   */
+  public static class ExpireAllPartitionsStrategy extends PartitionTTLStrategy {
+    public ExpireAllPartitionsStrategy(HoodieTable hoodieTable, String instantTime) {
+      super(hoodieTable, instantTime);
+    }
+
+    @Override
+    public List<String> getExpiredPartitionPaths() {
+      return getPartitionPathsForTTL();
+    }
   }
 }

@@ -100,6 +100,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -319,7 +320,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    * A table with partitions registered by zero copy bootstrap supports only the files partition of the metadata table:
    * building any other index would read the registered files, which may sit in an archival storage tier.
    */
-  private static void validateOnlyFilesPartitionForZeroCopyBootstrap(Set<MetadataPartitionType> partitionsToInit) {
+  private static void validateOnlyFilesPartitionForZeroCopyBootstrap(Collection<MetadataPartitionType> partitionsToInit) {
     List<String> unsupported = partitionsToInit.stream().filter(type -> type != FILES)
         .map(MetadataPartitionType::getPartitionPath).sorted().collect(Collectors.toList());
     if (!unsupported.isEmpty()) {
@@ -693,11 +694,9 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     }
 
     // partitions registered by zero copy bootstrap have nothing under the table; their files are listed where they live
-    ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
-    for (String partition : zeroCopyBootstrapRegistry.getPartitionPaths()) {
-      partitionsToBootstrap.add(new DirectoryInfo(partition, zeroCopyBootstrapRegistry.listFiles(dataMetaClient.getStorage(), partition),
-          initializationTime, pendingDataInstants, false, skipZeroSizeFiles));
-    }
+    ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
+    registry.listFiles(engineContext, registry.getPartitionPaths(), fileListingParallelism).forEach((partition, files) ->
+        partitionsToBootstrap.add(new DirectoryInfo(partition, files, initializationTime, pendingDataInstants, false, skipZeroSizeFiles)));
     return partitionsToBootstrap;
   }
 
@@ -880,6 +879,9 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       partitionPaths.add(relativePartitionPath);
     });
 
+    if (dataMetaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+      validateOnlyFilesPartitionForZeroCopyBootstrap(partitionTypes);
+    }
     // before initialization set these  partitions as inflight in table config
     dataMetaClient.getTableConfig().setMetadataPartitionsInflight(dataMetaClient, partitionPaths);
 

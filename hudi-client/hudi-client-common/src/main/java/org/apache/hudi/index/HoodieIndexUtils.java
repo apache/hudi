@@ -18,6 +18,7 @@
 
 package org.apache.hudi.index;
 
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.data.HoodieData;
@@ -213,14 +214,21 @@ public class HoodieIndexUtils {
                                                                                       final HoodieEngineContext context,
                                                                                       final HoodieTable hoodieTable) {
     context.setJobStatus(HoodieIndexUtils.class.getSimpleName(), "Load latest base files from all partitions: " + hoodieTable.getConfig().getTableName());
-    return context.flatMap(partitions, partitionPath -> {
+    List<String> partitionsToLoad = partitions;
+    if (hoodieTable.getMetaClient().getTableConfig().isZeroCopyBootstrapEnabled()) {
+      // Files registered by zero copy bootstrap are never read by an index. Writes to their partitions are rejected,
+      // so their records are never updated: a global index does not see them.
+      ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient());
+      partitionsToLoad = partitions.stream().filter(partition -> !registry.contains(partition)).collect(toList());
+    }
+    return context.flatMap(partitionsToLoad, partitionPath -> {
       List<Pair<String, HoodieBaseFile>> filteredFiles =
           getLatestBaseFilesForPartition(partitionPath, hoodieTable).stream()
               .map(baseFile -> Pair.of(partitionPath, baseFile))
               .collect(toList());
 
       return filteredFiles.stream();
-    }, Math.max(partitions.size(), 1));
+    }, Math.max(partitionsToLoad.size(), 1));
   }
 
   /**

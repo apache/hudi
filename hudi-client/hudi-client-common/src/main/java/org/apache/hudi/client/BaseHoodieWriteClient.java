@@ -471,10 +471,9 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
       throw new HoodieException("Cannot bootstrap the table in multi-writer mode");
     }
     HoodieTable<T, I, K, O> table = initTable(WriteOperationType.UPSERT, Option.ofNullable(HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS));
-    if (table.getMetaClient().getCommitsTimeline().filterCompletedInstants()
-        .findInstantsAfter(HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS).empty()) {
-      // Only a failed bootstrap is rolled back. A table with data written after its bootstrap may only register more
-      // partitions in place, and its metadata table must be kept.
+    if (!(ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config)
+        && !table.getMetaClient().getCommitsTimeline().filterCompletedInstants().findInstantsAfter(HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS).empty())) {
+      // Registering more partitions into a table with data keeps its metadata table.
       tableServiceClient.rollbackFailedBootstrap();
     }
     registerOnlyBootstrapPartitions(table.bootstrap(context, extraMetadata));

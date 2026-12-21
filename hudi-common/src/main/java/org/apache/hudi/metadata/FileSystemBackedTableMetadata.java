@@ -76,7 +76,7 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
   private final boolean hiveStylePartitioningEnabled;
   private final boolean urlEncodePartitioningEnabled;
   private final boolean zeroCopyBootstrapEnabled;
-  private transient volatile ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry;
+  private transient HoodieTableMetaClient zeroCopyBootstrapMetaClient;
 
   public FileSystemBackedTableMetadata(HoodieEngineContext engineContext, HoodieTableConfig tableConfig,
                                        HoodieStorage storage, String datasetBasePath) {
@@ -107,15 +107,13 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
 
   @Override
   public List<StoragePathInfo> getAllFilesInPartition(StoragePath partitionPath) throws IOException {
-    String relativePartitionPath = FSUtils.getRelativePartitionPath(dataBasePath, partitionPath);
-    List<StoragePathInfo> files = FSUtils.getAllDataFilesInPartition(getStorage(), partitionPath);
-    if (getZeroCopyBootstrapRegistry().contains(relativePartitionPath)) {
-      // registered files live under the bootstrap base path; files written under the table, if any, are listed too
-      List<StoragePathInfo> allFiles = new ArrayList<>(getZeroCopyBootstrapRegistry().listFiles(getStorage(), relativePartitionPath));
-      allFiles.addAll(files);
-      return allFiles;
+    if (zeroCopyBootstrapEnabled) {
+      String relativePartitionPath = FSUtils.getRelativePartitionPath(dataBasePath, partitionPath);
+      if (getZeroCopyBootstrapRegistry().contains(relativePartitionPath)) {
+        return getZeroCopyBootstrapRegistry().listFiles(relativePartitionPath);
+      }
     }
-    return files;
+    return FSUtils.getAllDataFilesInPartition(getStorage(), partitionPath);
   }
 
   @Override
@@ -269,17 +267,17 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
             .collect(Collectors.toList()));
       }
     }
-    // A registered partition may also have a folder under the table; it is listed once.
-    Set<String> partitionsUnderTable = new HashSet<>(partitionPaths);
-    getRegisteredPartitionPaths(relativePathPrefix, partitionFields, fullBoundExpr).stream()
-        .filter(partition -> !partitionsUnderTable.contains(partition))
-        .forEach(partitionPaths::add);
+    if (zeroCopyBootstrapEnabled) {
+      // Registered partitions have no data under the table, so the listing above does not find them, unless a failed
+      // write left a partition metafile there.
+      Set<String> listed = new HashSet<>(partitionPaths);
+      getRegisteredPartitionPaths(relativePathPrefix, partitionFields, fullBoundExpr).stream()
+          .filter(partition -> !listed.contains(partition))
+          .forEach(partitionPaths::add);
+    }
     return partitionPaths;
   }
 
-  /**
-   * Partitions registered by zero copy bootstrap have nothing under the table, so the listing above does not find them.
-   */
   private List<String> getRegisteredPartitionPaths(String relativePathPrefix, Types.RecordType partitionFields, Expression fullBoundExpr) {
     return getZeroCopyBootstrapRegistry().getPartitionPaths().stream()
         .filter(partition -> StringUtils.isNullOrEmpty(relativePathPrefix) || partition.equals(relativePathPrefix)
@@ -290,12 +288,13 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
   }
 
   private ZeroCopyBootstrapRegistry getZeroCopyBootstrapRegistry() {
-    if (zeroCopyBootstrapRegistry == null) {
-      zeroCopyBootstrapRegistry = zeroCopyBootstrapEnabled
-          ? ZeroCopyBootstrapRegistry.load(HoodieTableMetaClient.builder().setStorage(getStorage()).setBasePath(dataBasePath).build())
-          : ZeroCopyBootstrapRegistry.empty();
+    if (!zeroCopyBootstrapEnabled) {
+      return ZeroCopyBootstrapRegistry.empty();
     }
-    return zeroCopyBootstrapRegistry;
+    if (zeroCopyBootstrapMetaClient == null) {
+      zeroCopyBootstrapMetaClient = HoodieTableMetaClient.builder().setStorage(getStorage()).setBasePath(dataBasePath).build();
+    }
+    return ZeroCopyBootstrapRegistry.load(zeroCopyBootstrapMetaClient);
   }
 
   @Override
@@ -306,39 +305,32 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
       return Collections.emptyMap();
     }
 
-    Map<String, List<StoragePathInfo>> registeredPartitionToFiles = new HashMap<>();
-    List<String> partitionPathsUnderTable = new ArrayList<>();
-    for (String partitionPathStr : partitionPaths) {
-      String relativePartitionPath = FSUtils.getRelativePartitionPath(dataBasePath, new StoragePath(partitionPathStr));
-      if (getZeroCopyBootstrapRegistry().contains(relativePartitionPath)) {
-        registeredPartitionToFiles.put(partitionPathStr, getZeroCopyBootstrapRegistry().listFiles(getStorage(), relativePartitionPath));
-      }
-      // a registered partition may also hold files written under the table
-      partitionPathsUnderTable.add(partitionPathStr);
-    }
-    int parallelism = Math.min(DEFAULT_LISTING_PARALLELISM, partitionPathsUnderTable.size());
+    int parallelism = Math.min(DEFAULT_LISTING_PARALLELISM, partitionPaths.size());
+    // a registered partition is listed where it lives, in the same distributed listing
+    ZeroCopyBootstrapRegistry registry = getZeroCopyBootstrapRegistry();
+    String basePath = dataBasePath.toString();
 
     engineContext.setJobStatus(this.getClass().getSimpleName(),
-        "Listing all files in " + partitionPathsUnderTable.size() + " partitions from "
+        "Listing all files in " + partitionPaths.size() + " partitions from "
             + this.tableName);
     // Need to use serializable file status here, see HUDI-5936
     List<Pair<String, List<StoragePathInfo>>> partitionToFiles =
-        engineContext.map(partitionPathsUnderTable,
+        engineContext.map(new ArrayList<>(partitionPaths),
             partitionPathStr -> {
               StoragePath partitionPath = new StoragePath(partitionPathStr);
+              if (!registry.isEmpty()) {
+                String relativePartitionPath = FSUtils.getRelativePartitionPath(new StoragePath(basePath), partitionPath);
+                if (registry.contains(relativePartitionPath)) {
+                  return Pair.of(partitionPathStr, registry.listFiles(relativePartitionPath));
+                }
+              }
               return Pair.of(partitionPathStr,
                   FSUtils.getAllDataFilesInPartitionByPathFilter(getStorage(), partitionPath, pathFilterOption));
             }, parallelism);
     engineContext.clearJobStatus();
 
-    Map<String, List<StoragePathInfo>> result = partitionToFiles.stream().collect(Collectors.toMap(pair -> pair.getLeft(),
+    return partitionToFiles.stream().collect(Collectors.toMap(pair -> pair.getLeft(),
         pair -> pair.getRight()));
-    registeredPartitionToFiles.forEach((partition, files) -> {
-      List<StoragePathInfo> allFiles = new ArrayList<>(files);
-      allFiles.addAll(result.getOrDefault(partition, Collections.emptyList()));
-      result.put(partition, allFiles);
-    });
-    return result;
   }
 
   @Override

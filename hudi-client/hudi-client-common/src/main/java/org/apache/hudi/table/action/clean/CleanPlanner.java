@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.clean;
 
 import org.apache.hudi.avro.model.HoodieCleanMetadata;
 import org.apache.hudi.avro.model.HoodieSavepointMetadata;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.CleanFileInfo;
@@ -91,6 +92,7 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
   private final Map<HoodieFileGroupId, CompactionOperation> fgIdToPendingCompactionOperations;
   private final Map<HoodieFileGroupId, CompactionOperation> fgIdToPendingLogCompactionOperations;
   private final HoodieTable<T, I, K, O> hoodieTable;
+  private final ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry;
   private final HoodieWriteConfig config;
   private final transient HoodieEngineContext context;
   @Getter(AccessLevel.PACKAGE)
@@ -103,6 +105,7 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
     this.context = context;
     this.hoodieTable = hoodieTable;
     this.config = config;
+    this.zeroCopyBootstrapRegistry = ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient());
     SyncableFileSystemView fileSystemView = (SyncableFileSystemView) hoodieTable.getSliceView();
     this.fgIdToPendingCompactionOperations = fileSystemView
         .getPendingCompactionOperations()
@@ -595,12 +598,11 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
   }
 
   /**
-   * A file registered by zero copy bootstrap lives under another table's base path and is never deleted. It is
-   * cleaned by the name the table records for it, under the table: that removes it from the metadata table, and
-   * finds nothing to delete in storage.
+   * A file registered by zero copy bootstrap lives outside the table and is never deleted. It is cleaned by the name
+   * the table records for it, under the table: that removes it from the metadata table and deletes nothing.
    */
   private CleanFileInfo cleanFileInfo(String partitionPath, HoodieBaseFile baseFile) {
-    if (hoodieTable.getMetaClient().getTableConfig().isZeroCopyBootstrapEnabled() && isExternallyCreated(baseFile)) {
+    if (zeroCopyBootstrapRegistry.hasExternalFiles(partitionPath) && isExternallyCreated(baseFile)) {
       String recordedFileName = ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(baseFile.getFileName(), baseFile.getCommitTime());
       StoragePath partitionPathUnderTable = FSUtils.constructAbsolutePath(hoodieTable.getMetaClient().getBasePath(), partitionPath);
       return new CleanFileInfo(new StoragePath(partitionPathUnderTable, recordedFileName).toString(), false);
@@ -608,10 +610,6 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
     return new CleanFileInfo(baseFile.getPath(), false);
   }
 
-  /**
-   * An externally created file keeps its own name, which is also its file ID; a Hudi file name is the file ID followed
-   * by the write token and instant.
-   */
   private static boolean isExternallyCreated(HoodieBaseFile baseFile) {
     return baseFile.getFileName().equals(baseFile.getFileId());
   }

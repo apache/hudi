@@ -76,7 +76,6 @@ public abstract class BaseTableMetadata extends AbstractHoodieTableMetadata {
   protected boolean isMetadataTableInitialized;
   protected final boolean hiveStylePartitioningEnabled;
   protected final boolean urlEncodePartitioningEnabled;
-  private transient volatile ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry;
 
   protected BaseTableMetadata(HoodieEngineContext engineContext,
                               HoodieStorage storage,
@@ -370,10 +369,7 @@ public abstract class BaseTableMetadata extends AbstractHoodieTableMetadata {
     if (!dataMetaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
       return files;
     }
-    if (zeroCopyBootstrapRegistry == null) {
-      zeroCopyBootstrapRegistry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
-    }
-    return zeroCopyBootstrapRegistry.resolveFiles(relativePartitionPath, files);
+    return ZeroCopyBootstrapRegistry.load(dataMetaClient).resolveFiles(relativePartitionPath, files);
   }
 
   /**
