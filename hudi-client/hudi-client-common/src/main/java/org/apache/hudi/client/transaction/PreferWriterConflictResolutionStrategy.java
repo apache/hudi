@@ -36,6 +36,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.io.IOException;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -53,6 +54,7 @@ public class PreferWriterConflictResolutionStrategy
     extends SimpleConcurrentFileWritesConflictResolutionStrategy {
 
   private boolean isClusteringBlockForPendingIngestion;
+  private Predicate<String> isWriterHeartbeatActive = instantTime -> true;
 
   /**
    * For tableservices like replacecommit and compaction commits this method also returns ingestion inflight commits.
@@ -135,6 +137,7 @@ public class PreferWriterConflictResolutionStrategy
       HoodieWriteConfig writeConfig = writeConfigOpt.get();
       long maxHeartbeatIntervalMs = writeConfig.getHoodieClientHeartbeatIntervalInMs()
           * (writeConfig.getHoodieClientHeartbeatTolerableMisses() + 1);
+      this.isWriterHeartbeatActive = instantTime -> isHeartbeatActive(metaClient, instantTime, maxHeartbeatIntervalMs);
       inflightIngestionCommitsStream = activeTimeline
           .getTimelineOfActions(CollectionUtils.createSet(COMMIT_ACTION, DELTA_COMMIT_ACTION, REPLACE_COMMIT_ACTION))
           .filterInflightsAndRequested()
@@ -142,12 +145,7 @@ public class PreferWriterConflictResolutionStrategy
           .filter(i -> !ClusteringUtils.isClusteringInstant(activeTimeline, i, metaClient.getInstantGenerator()))
           .filter(i -> {
             if (i.isRequested()) {
-              try {
-                return !HoodieHeartbeatUtils.isHeartbeatExpired(i.requestedTime(), maxHeartbeatIntervalMs,
-                    metaClient.getStorage(), metaClient.getBasePath().toString());
-              } catch (IOException e) {
-                throw new RuntimeException(e);
-              }
+              return isHeartbeatActive(metaClient, i.requestedTime(), maxHeartbeatIntervalMs);
             }
             return i.isInflight();
           });
@@ -165,11 +163,20 @@ public class PreferWriterConflictResolutionStrategy
     return instantsToConsider.stream();
   }
 
+  private static boolean isHeartbeatActive(HoodieTableMetaClient metaClient, String instantTime, long maxHeartbeatIntervalMs) {
+    try {
+      return !HoodieHeartbeatUtils.isHeartbeatExpired(instantTime, maxHeartbeatIntervalMs,
+          metaClient.getStorage(), metaClient.getBasePath().toString());
+    } catch (IOException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
   @Override
   public boolean hasConflict(ConcurrentOperation thisOperation, ConcurrentOperation otherOperation) {
     if (isClusteringBlockForPendingIngestion
         && WriteOperationType.CLUSTER.equals(thisOperation.getOperationType())
-        && isRequestedIngestionInstant(otherOperation)) {
+        && isPendingIngestionWithoutWorkloadProfile(otherOperation)) {
       log.info("Clustering operation {} conflicts with pending ingestion instant {} "
           + "that has an active heartbeat", thisOperation, otherOperation);
       return true;
@@ -182,22 +189,36 @@ public class PreferWriterConflictResolutionStrategy
       ConcurrentOperation thisOperation, ConcurrentOperation otherOperation) {
     if (isClusteringBlockForPendingIngestion
         && WriteOperationType.CLUSTER.equals(thisOperation.getOperationType())
-        && isRequestedIngestionInstant(otherOperation)) {
+        && isPendingIngestionWithoutWorkloadProfile(otherOperation)) {
       throw new HoodieWriteConflictException(
           HoodieWriteConflictException.ConflictCategory.TABLE_SERVICE_VS_INGESTION,
-          String.format("Pending ingestion instant %s with active heartbeat has not transitioned to "
-              + "inflight yet but may potentially conflict with current clustering operation %s",
+          String.format("Pending ingestion instant %s with active heartbeat has not written its workload profile "
+              + "yet but may potentially conflict with current clustering operation %s",
               otherOperation, thisOperation));
     }
     return super.resolveConflict(table, thisOperation, otherOperation);
   }
 
-  private boolean isRequestedIngestionInstant(ConcurrentOperation operation) {
+  /**
+   * Whether {@code operation} is ingestion that names no file group yet: a .requested instant, or an INFLIGHT commit or delta
+   * commit marked pending its workload profile whose writer's heartbeat is active.
+   */
+  private boolean isPendingIngestionWithoutWorkloadProfile(ConcurrentOperation operation) {
     String state = operation.getInstantActionState();
     String actionType = operation.getInstantActionType();
-    return HoodieInstant.State.REQUESTED.name().equals(state)
-        && (COMMIT_ACTION.equals(actionType) || DELTA_COMMIT_ACTION.equals(actionType)
-            || (REPLACE_COMMIT_ACTION.equals(actionType) && !WriteOperationType.CLUSTER.equals(operation.getOperationType())));
+    boolean ingestionAction = COMMIT_ACTION.equals(actionType) || DELTA_COMMIT_ACTION.equals(actionType)
+        || (REPLACE_COMMIT_ACTION.equals(actionType) && !WriteOperationType.CLUSTER.equals(operation.getOperationType()));
+    if (!ingestionAction) {
+      return false;
+    }
+    if (HoodieInstant.State.REQUESTED.name().equals(state)) {
+      return true;
+    }
+    return HoodieInstant.State.INFLIGHT.name().equals(state)
+        && (COMMIT_ACTION.equals(actionType) || DELTA_COMMIT_ACTION.equals(actionType))
+        && operation.isWorkloadProfilePending()
+        && operation.getMutatedPartitionAndFileIds().isEmpty()
+        && isWriterHeartbeatActive.test(operation.getInstantTimestamp());
   }
 
   @Override

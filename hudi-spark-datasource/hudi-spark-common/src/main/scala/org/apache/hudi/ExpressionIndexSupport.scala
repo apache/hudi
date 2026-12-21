@@ -208,10 +208,10 @@ class ExpressionIndexSupport(spark: SparkSession,
    *
    * @param colStatsRecords [[HoodieData[HoodieMetadataColumnStats]]] bearing raw Column Stats Index records
    * @param queryColumns target columns to be included into the final table
+   * @param statsType type of the stored min / max values: the indexed expression's type, for ex INT for `hour(ts)`
    * @return reshaped table according to the format outlined above
    */
   private def transpose(colStatsRecords: HoodieData[HoodieMetadataColumnStats], queryColumns: Seq[String], statsType: DataType): (HoodieData[Row], StructType) = {
-    val tableSchemaFieldMap = tableSchema.fields.map(f => (f.name, f)).toMap
     // NOTE: We're sorting the columns to make sure final index schema matches layout
     //       of the transposed table
     val sortedTargetColumnsSet = TreeSet(queryColumns:_*)
@@ -245,12 +245,11 @@ class ExpressionIndexSupport(spark: SparkSession,
 
           checkState(minValueWrapper != null && maxValueWrapper != null, "Invalid Column Stats record: either both min/max have to be null, or both have to be non-null")
 
-          val colName = r.getColumnName
-          val colType = tableSchemaFieldMap(colName).dataType
-
+          // NOTE: A V1 value records only its physical type, for ex an INT for a DATE, so it is decoded with the type of
+          //       the expression the writer applied, not the source column's: INT for `hour(ts)` on a TIMESTAMP column
           val valueMetadata = getValueMetadata(r.getValueType)
-          val minValue = extractExpressionIndexValue(minValueWrapper, colType, valueMetadata, useJava8api)
-          val maxValue = extractExpressionIndexValue(maxValueWrapper, colType, valueMetadata, useJava8api)
+          val minValue = extractExpressionIndexValue(minValueWrapper, statsType, valueMetadata, useJava8api)
+          val maxValue = extractExpressionIndexValue(maxValueWrapper, statsType, valueMetadata, useJava8api)
 
           // Update min-/max-value structs w/ unwrapped values in-place
           r.setMinValue(minValue)
@@ -368,13 +367,11 @@ class ExpressionIndexSupport(spark: SparkSession,
   /**
    * Each expression index some query conjunct reads, with those conjuncts. A conjunct reads an index when it compiles
    * to a filter on the index's stats, that is when its term is the index's `f(col)` ([[IndexedExpression.matches]]) or
-   * a rule derives a range from it. Any other conjunct cannot prune, and reading the index for it would return every
-   * file and end the lookup before the indexes after this one.
-   *
-   * Only `=` and `IN` conjuncts read an expression index for now, as before; ranges follow with #20537.
+   * a rule derives a range from it: comparisons, IN, AND / OR / NOT, as for column stats. Any other conjunct cannot
+   * prune, so the index is not read for it.
    */
   private def findIndexUses(queryFilters: Seq[Expression]): Seq[IndexUse] = {
-    val conjuncts = queryFilters.flatMap(SparkBaseIndexSupport.splitConjuncts).filter(isEqualityOrIn)
+    val conjuncts = queryFilters.flatMap(SparkBaseIndexSupport.splitConjuncts)
     metaClient.getIndexMetadata.get().getIndexDefinitions.values().asScala.toSeq
       .filter(definition => MetadataPartitionType.fromPartitionPath(definition.getIndexName).equals(MetadataPartitionType.EXPRESSION_INDEX))
       .flatMap { definition =>
@@ -385,20 +382,20 @@ class ExpressionIndexSupport(spark: SparkSession,
       }
   }
 
-  // NOTE: Not `InSet`: its values are internal ones, for ex a DATE is an INT, which do not compare with the stats
-  private def isEqualityOrIn(conjunct: Expression): Boolean = Leaf.parse(conjunct).exists(_.op match {
+  /** A bloom filter answers only membership: `=` and `IN`. */
+  private def isEqualityOrIn(op: Op): Boolean = op match {
     case Op.Eq | Op.In => true
     case _ => false
-  })
+  }
 
   /**
    * Bloom filter keys: the values of `f(col) = v` and `f(col) IN (...)`, as strings like the writer added them. A file
-   * passes if it may hold any key, which is conservative across conjuncts. A conjunct with a value that is not a
-   * non-null literal gives no keys, and is skipped. So does a term whose keys cannot be rebuilt here, see
-   * [[hasWriterKeys]].
+   * passes if it may hold any key, which is conservative across conjuncts. Any other conjunct, such as a range or
+   * an IN list long enough for Spark to turn it into an `InSet`, or one with a value that is not a non-null literal,
+   * gives no keys and is skipped. So does a term whose keys cannot be rebuilt here, see [[hasWriterKeys]].
    */
   private def bloomFilterKeys(use: IndexUse): List[String] =
-    use.conjuncts.flatMap(Leaf.parse).filter(leaf => use.indexed.matches(leaf.term) && hasWriterKeys(leaf.term.dataType)).flatMap { leaf =>
+    use.conjuncts.flatMap(Leaf.parse).filter(leaf => isEqualityOrIn(leaf.op) && use.indexed.matches(leaf.term) && hasWriterKeys(leaf.term.dataType)).flatMap { leaf =>
       val values: Seq[Any] = leaf.values.map {
         case Literal(value, _) => value
         case _ => null

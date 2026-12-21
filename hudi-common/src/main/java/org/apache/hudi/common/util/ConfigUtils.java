@@ -41,6 +41,7 @@ import lombok.extern.slf4j.Slf4j;
 import javax.annotation.Nullable;
 
 import java.io.ByteArrayInputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -724,6 +725,10 @@ public class ConfigUtils {
         }
       }
 
+      // Without a meta folder there is no table, so retrying cannot help.
+      if (!found && !isDirectory(storage, metaPath)) {
+        throw new TableNotFoundException(metaPath.toString());
+      }
       // Failed to read all files so wait before retrying. This can happen in cases of parallel updates to the properties.
       try {
         Thread.sleep(maxReadRetryDelayInMs);
@@ -740,6 +745,18 @@ public class ConfigUtils {
       throw new TableNotFoundException(metaPath.toString());
     } else {
       throw new HoodieIOException("Could not load Hoodie properties from " + cfgPath);
+    }
+  }
+
+  /**
+   * Uses {@link HoodieStorage#getPathInfo} rather than {@link HoodieStorage#exists}, which some storages implement
+   * as a file check that does not find a folder on an object store.
+   */
+  private static boolean isDirectory(HoodieStorage storage, StoragePath path) throws IOException {
+    try {
+      return storage.getPathInfo(path).isDirectory();
+    } catch (FileNotFoundException e) {
+      return false;
     }
   }
 

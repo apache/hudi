@@ -28,7 +28,6 @@ import org.apache.hudi.common.util.collection.MappingIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -250,16 +249,13 @@ public class HoodieListPairData<K, V> extends HoodieBaseListData<Pair<K, V>> imp
               HashMap::new,
               Collectors.mapping(Pair::getValue, Collectors.toList())));
 
-      List<Pair<K, Pair<V, W>>> joinResult = new ArrayList<>();
-      asStream().forEach(pair -> {
+      // The stream can be parallel, so the joined pairs are collected rather than added to a shared list
+      List<Pair<K, Pair<V, W>>> joinResult = asStream().flatMap(pair -> {
         K key = pair.getKey();
         V leftValue = pair.getValue();
         List<W> rightValues = rightStreamMap.getOrDefault(key, Collections.emptyList());
-
-        for (W rightValue : rightValues) {
-          joinResult.add(Pair.of(key, Pair.of(leftValue, rightValue)));
-        }
-      });
+        return rightValues.stream().map(rightValue -> Pair.of(key, Pair.of(leftValue, rightValue)));
+      }).collect(Collectors.toList());
 
       return new HoodieListPairData<>(joinResult, lazy);
     }

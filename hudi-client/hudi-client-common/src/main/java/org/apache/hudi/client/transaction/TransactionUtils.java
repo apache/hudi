@@ -47,6 +47,30 @@ import static org.apache.hudi.config.HoodieWriteConfig.ENABLE_SCHEMA_CONFLICT_RE
 public class TransactionUtils {
 
   /**
+   * Transitions {@code requested} to inflight with {@code metadata}. With {@link HoodieWriteConfig#shouldAllowMultiWriteOnSameInstant()}
+   * the inflight file is written in place, new or overwritten, so a reader can see it empty; when a lock is required the write
+   * holds the table lock, under which conflict resolution reads pending instants.
+   */
+  public static void transitionRequestedToInflight(HoodieWriteConfig config, HoodieTableMetaClient metaClient,
+                                                   HoodieInstant requested, Option<HoodieCommitMetadata> metadata) {
+    boolean allowOverwrite = config.shouldAllowMultiWriteOnSameInstant();
+    if (!allowOverwrite || !config.isLockRequired()) {
+      metaClient.getActiveTimeline().transitionRequestedToInflight(requested, metadata, allowOverwrite);
+      return;
+    }
+    Option<HoodieInstant> inflight = Option.of(
+        metaClient.createNewInstant(HoodieInstant.State.INFLIGHT, requested.getAction(), requested.requestedTime()));
+    try (TransactionManager txnManager = new TransactionManager(config, metaClient.getStorage())) {
+      txnManager.beginStateChange(inflight, Option.empty());
+      try {
+        metaClient.getActiveTimeline().transitionRequestedToInflight(requested, metadata, true);
+      } finally {
+        txnManager.endStateChange(inflight);
+      }
+    }
+  }
+
+  /**
    * Resolve any write conflicts when committing data.
    *
    * @param table

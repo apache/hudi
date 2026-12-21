@@ -53,7 +53,8 @@ public interface UpdateProcessor<T> {
 
   /**
    * Counts a base record that a delete removes after an earlier base record with the same key was processed. The change
-   * of the key was already processed with that record, so this one is neither returned nor reported to a callback.
+   * of the key was already processed with that record, so this one is neither returned nor reported to a callback as
+   * a delete, see {@link BaseFileUpdateCallback#onDeletedDuplicate()}.
    */
   default void processDeletedDuplicate() {
   }
@@ -212,6 +213,7 @@ public interface UpdateProcessor<T> {
     @Override
     public void processDeletedDuplicate() {
       delegate.processDeletedDuplicate();
+      callback.onDeletedDuplicate();
     }
   }
 }

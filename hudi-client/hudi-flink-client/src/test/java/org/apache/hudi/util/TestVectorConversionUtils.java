@@ -46,6 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class TestVectorConversionUtils {
 
@@ -100,6 +102,17 @@ class TestVectorConversionUtils {
     DataType[] mismatchedPhysicalTypes =
         VectorConversionUtils.getParquetReadFieldTypes(mismatchedNames, fieldTypes, schema);
     assertEquals(LogicalTypeRoot.ARRAY, mismatchedPhysicalTypes[1].getLogicalType().getTypeRoot());
+  }
+
+  @Test
+  void testRejectsWrongDimensionBeforeSizingBuffer() {
+    // Sizing this buffer would overflow, so the test needs no large heap allocation.
+    HoodieSchema.Vector schema = mock(HoodieSchema.Vector.class);
+    when(schema.getDimension()).thenReturn(Integer.MAX_VALUE);
+    when(schema.getVectorElementType()).thenReturn(HoodieSchema.Vector.VectorElementType.FLOAT);
+
+    assertThrows(IllegalArgumentException.class, () -> VectorConversionUtils.encodeVectorArrayData(
+        new GenericArrayData(new float[] {1.0f}), schema));
   }
 
   @Test

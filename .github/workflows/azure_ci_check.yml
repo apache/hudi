@@ -31,7 +31,8 @@ jobs:
     if: |
       github.event.issue.pull_request != null &&
       github.event.comment.user.login == 'hudi-bot'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

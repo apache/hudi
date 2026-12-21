@@ -24,6 +24,7 @@ import org.apache.hudi.DataSourceWriteOptions;
 import org.apache.hudi.SparkAdapterSupport$;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -380,9 +381,10 @@ class TestSparkReadExecutorFootprint extends SparkClientFunctionalTestHarness {
    * With data skipping, file pruning consults the column stats in the metadata table on the driver.
    * The tasks of the scan must still not access {@code .hoodie} of either table. Every partition holds
    * the keys {@code i} with the same {@code i % NUM_PARTITIONS}, so a lookup of the first key prunes the
-   * files of all partitions but the first by their key ranges; strict mode fails the read if data
-   * skipping cannot be applied. A column stats lookup forced onto the engine reads the metadata table
-   * from the executors by design and is not covered.
+   * files of all partitions but the first; strict mode fails the read if data
+   * skipping cannot be applied. The lookup also filters on the partition path meta column, since the stats
+   * of the key are only used from table version 10 on. A column stats lookup forced onto the engine reads
+   * the metadata table from the executors by design and is not covered.
    */
   @ParameterizedTest(name = "[{index}] version={0}, type={1}")
   @MethodSource("tableVersionsAndTypes")
@@ -395,7 +397,7 @@ class TestSparkReadExecutorFootprint extends SparkClientFunctionalTestHarness {
     try {
       rows = SparkExecutorGuards.assertNoExecutorMetaFolderAccess(
           table.name + " snapshot read with data skipping",
-          () -> read(table, ReadQuery.SNAPSHOT, options).filter("key = '" + key(0) + "'").collectAsList());
+          () -> read(table, ReadQuery.SNAPSHOT, options).filter(HoodieRecord.PARTITION_PATH_METADATA_FIELD + " = 'p0' and key = '" + key(0) + "'").collectAsList());
     } finally {
       spark().conf().unset(DATA_SKIPPING_FAILURE_MODE);
     }

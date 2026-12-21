@@ -38,9 +38,11 @@ import org.rocksdb.ColumnFamilyOptions;
 import org.rocksdb.DBOptions;
 import org.rocksdb.InfoLogLevel;
 import org.rocksdb.Options;
+import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
+import org.rocksdb.Slice;
 import org.rocksdb.Statistics;
 import org.rocksdb.TickerType;
 import org.rocksdb.WriteBatch;
@@ -51,6 +53,7 @@ import java.io.IOException;
 import java.io.Serializable;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
@@ -265,6 +268,17 @@ public class RocksDBDAO {
   }
 
   /**
+   * Adds a pre-encoded key to the batch. The column family's serializer still encodes the value.
+   */
+  public <T> void putRawKeyInBatch(WriteBatch batch, String columnFamilyName, byte[] key, T value) {
+    try {
+      batch.put(managedHandlesMap.get(columnFamilyName), key, serializePayload(columnFamilyName, value));
+    } catch (Exception e) {
+      throw new HoodieException(e);
+    }
+  }
+
+  /**
    * Perform single PUT on a column-family.
    *
    * @param columnFamilyName Column family name
@@ -441,6 +455,41 @@ public class RocksDBDAO {
       log.debug("Prefix Search for (query={}) on {}. Total Time Taken (msec)={}, num entries={}",
           prefix, columnFamilyName, timer.endTimer(), count);
     }
+  }
+
+  /**
+   * Visits values in bytewise key order for raw keys starting with the supplied prefix.
+   * Bounding the native iterator avoids copying each visited key into the JVM.
+   */
+  public <T, E extends Exception> void prefixSearchValues(
+      String columnFamilyName, byte[] prefix, PrefixValueHandler<T, E> handler) throws E {
+    ValidationUtils.checkArgument(!closed);
+    try (Slice upperBound = exclusivePrefixUpperBound(prefix);
+         ReadOptions options = new ReadOptions().setIterateUpperBound(upperBound);
+         RocksIterator it = getRocksDB().newIterator(managedHandlesMap.get(columnFamilyName), options)) {
+      CustomSerializer<T> serializer = getSerializerForColumnFamily(columnFamilyName);
+      for (it.seek(prefix); it.isValid(); it.next()) {
+        handler.accept(serializer.deserialize(it.value()));
+      }
+      try {
+        it.status();
+      } catch (RocksDBException e) {
+        throw new HoodieException(e);
+      }
+    }
+  }
+
+  private static Slice exclusivePrefixUpperBound(byte[] prefix) {
+    // Drop trailing 0xff bytes and increment the preceding byte to skip every key with this prefix.
+    for (int i = prefix.length - 1; i >= 0; i--) {
+      if (prefix[i] != (byte) 0xff) {
+        byte[] bound = Arrays.copyOf(prefix, i + 1);
+        bound[i]++;
+        return new Slice(bound);
+      }
+    }
+    // The empty prefix and all-0xff prefixes extend to the end of the keyspace.
+    return null;
   }
 
   /**
@@ -724,6 +773,13 @@ public class RocksDBDAO {
   public interface BatchHandler {
 
     void apply(WriteBatch batch);
+  }
+
+  /** A value-only handler for a binary prefix scan. */
+  @FunctionalInterface
+  public interface PrefixValueHandler<T, E extends Exception> {
+
+    void accept(T value) throws E;
   }
 
   /**

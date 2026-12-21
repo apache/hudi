@@ -29,6 +29,8 @@ import org.apache.hudi.common.table.log.block.HoodieDeleteBlock
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
+import org.apache.spark.sql.catalyst.expressions.InSet
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 
 import scala.collection.JavaConverters._
@@ -688,6 +690,50 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
             )
             checkAnswer(s"select id from $tableName where s like 'abd%'")()
           }
+        }
+      }
+    }
+  }
+
+  test("Test data skipping on an IN list of more than 10 DATE and TIMESTAMP values") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      withSQLConf(
+        "hoodie.metadata.enable" -> "true",
+        "hoodie.metadata.index.column.stats.enable" -> "true",
+        "hoodie.enable.data.skipping" -> "true",
+        "hoodie.fileIndex.dataSkippingFailureMode" -> "strict",
+        // keep every commit in its own base file so column stats have files to skip
+        "hoodie.parquet.small.file.limit" -> "0",
+        "spark.sql.adaptive.enabled" -> "false"
+      ) {
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  d date,
+             |  inst timestamp,
+             |  ts long
+             |) using hudi
+             | tblproperties (primaryKey = 'id', orderingFields = 'ts')
+             | location '${tmp.getCanonicalPath}'
+             |""".stripMargin)
+        spark.sql(s"insert into $tableName values (1, date'2023-09-01', timestamp'2023-09-01 12:00:00', 1)")
+        spark.sql(s"insert into $tableName values (2, date'2023-09-19', timestamp'2023-09-19 12:00:00', 1)")
+        spark.sql(s"insert into $tableName values (3, date'2023-09-30', timestamp'2023-09-30 12:00:00', 1)")
+
+        // More than spark.sql.optimizer.inSetConversionThreshold (10) values: Spark turns the IN into an InSet,
+        // whose values are internal ones (a DATE is an INT of days, a TIMESTAMP a LONG of micros)
+        val days = 15 to 25
+        val dates = days.map(day => s"date'2023-09-$day'").mkString(", ")
+        val instants = days.map(day => s"timestamp'2023-09-$day 12:00:00'").mkString(", ")
+        Seq(s"d in ($dates)", s"inst in ($instants)").foreach { predicate =>
+          val df = spark.sql(s"select id from $tableName where $predicate")
+          assert(df.queryExecution.optimizedPlan.find(_.expressions.exists(_.find(_.isInstanceOf[InSet]).isDefined)).isDefined,
+            s"$predicate should be an InSet")
+          assertResult(Seq(2), predicate)(df.collect().map(_.getInt(0)).toSeq)
+          val scannedFiles = df.queryExecution.executedPlan.collect { case scan: FileSourceScanExec => scan.metrics("numFiles").value }.sum
+          assertResult(1, predicate)(scannedFiles)
         }
       }
     }

@@ -33,6 +33,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -64,6 +65,10 @@ import java.util.regex.Pattern;
  *
  * <p>Retaining the mode on a version 9 table is safe mechanically: the property carries no
  * {@code sinceVersion}, so {@code dropInvalidConfigs} does not strip it on load.
+ *
+ * <p>The column stats and partition stats indexes are dropped: version 10 writers store a null null count for a
+ * column a file holds no statistics for, which version 9 writers fail on. A version 9 writer with them enabled, or the
+ * indexer with async indexing, builds them again.
  */
 @Slf4j
 public class TenToNineDowngradeHandler implements DowngradeHandler {
@@ -141,6 +146,12 @@ public class TenToNineDowngradeHandler implements DowngradeHandler {
             HoodieTableConfig.META_FIELDS_MODE.key(),
             HoodieTableConfig.POPULATE_META_FIELDS.key(),
             MetaFieldsMode.ALL, MetaFieldsMode.NONE));
+      }
+      List<String> statsPartitions = UpgradeDowngradeUtils.getColumnStatsAndPartitionStats(metaClient);
+      if (!statsPartitions.isEmpty()) {
+        UpgradeDowngradeUtils.dropMetadataPartitions(context, metaClient, statsPartitions);
+        log.info("Dropped {} of {} while downgrading to version 9: version 9 writers cannot read their records. "
+            + "The next write that still enables these indexes, or the indexer with async indexing, rebuilds them.", statsPartitions, metaClient.getBasePath());
       }
     } else {
       // No helper means the table config is unreachable, so the mode cannot be read. Deleting the

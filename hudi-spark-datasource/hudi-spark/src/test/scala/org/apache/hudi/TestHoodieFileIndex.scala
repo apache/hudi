@@ -54,6 +54,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.{BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{Arguments, CsvSource, EnumSource, MethodSource, ValueSource}
 
@@ -905,6 +906,94 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
         }
       }
     }
+
+    // Index stats are byte-ordered, so a filter on a string of a non-binary collation (Spark 4) keeps every
+    // partition and file group, while the other conjuncts still prune
+    if (HoodieSparkUtils.gteqSpark4_0) {
+      val collated = DataType.fromDDL("STRING COLLATE UTF8_LCASE")
+      val fileIndex = HoodieFileIndex(spark, metaClient, Option.empty, queryOpts ++ Map(
+        HoodieMetadataConfig.ENABLE.key -> "true",
+        DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true"), NoopCache,
+        includeLogFiles = tableType == HoodieTableType.MERGE_ON_READ)
+      def candidates(filters: Seq[Expression]): (Set[String], Set[String]) = {
+        val slices = fileIndex.filterFileSlices(filters, Seq.empty)
+        (slices.map(_._1.get.getPath).toSet, slices.flatMap(_._2).map(_.getFileId).toSet)
+      }
+      val collatedName = EqualTo(AttributeReference("name", collated)(), Literal.create(UTF8String.fromString("0120"), collated))
+      val idAbove350 = HoodieCatalystExpressionUtils.resolveExpr(spark, "id > 350", fileIndex.schema)
+      assertEquals((Set("a", "b"), allFileGroups), candidates(Seq(collatedName)))
+      assertEquals((Set("b"), Set(fileGroupOfId(399))), candidates(Seq(collatedName, idAbove350)))
+    }
+  }
+
+  /**
+   * Partition paths are matched by their bytes, so a partition predicate on a string of a non-binary collation must
+   * not narrow the listing to the partition path its literal spells: under UNICODE_AI, 'cafe' also matches 'cafe'
+   * with an accent
+   */
+  @Test
+  def testPartitionListingIgnoresPredicatesOnNonBinaryCollations(): Unit = {
+    assumeTrue(HoodieSparkUtils.gteqSpark4_0, "Collations only exist on Spark 4")
+    val _spark = spark
+    import _spark.implicits._
+    Seq((1, "cafe"), (2, "caf\u00e9"), (3, "tea")).toDF("id", "p")
+      .write.format("hudi")
+      .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test")
+      .option(RECORDKEY_FIELD.key, "id")
+      .option(PARTITIONPATH_FIELD.key, "p")
+      .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val collated = DataType.fromDDL("STRING COLLATE UNICODE_AI")
+    // NOTE: The literal comes first so that the comparison takes its collation: the table's partition column is a
+    //       plain string, since Hudi does not write collated columns yet
+    val filter = EqualTo(Literal.create(UTF8String.fromString("cafe"), collated), AttributeReference("p", collated)())
+    val fileIndex = HoodieFileIndex(spark, metaClient, None,
+      queryOpts + (DataSourceReadOptions.FILE_INDEX_LISTING_MODE_OVERRIDE.key -> FILE_INDEX_LISTING_MODE_LAZY))
+    assertEquals(Set("cafe", "caf\u00e9"), fileIndex.listFiles(Seq(filter), Seq.empty).map(_.values.getString(0)).toSet)
+  }
+
+  /**
+   * The partition filters of a table with the timestamp key generator are rewritten into its output format, and the
+   * rewritten literals keep their collation: under UTF8_LCASE, '2021-jan-01' matches the partition '2021-Jan-01'
+   */
+  @Test
+  def testTimestampKeyGeneratorFilterKeepsCollation(): Unit = {
+    assumeTrue(HoodieSparkUtils.gteqSpark4_0, "Collations only exist on Spark 4")
+    val _spark = spark
+    import _spark.implicits._
+    Seq((1, "2021-01-01"), (2, "2021-02-01")).toDF("id", "dt")
+      .write.format("hudi")
+      .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test")
+      .option(RECORDKEY_FIELD.key, "id")
+      .option(PARTITIONPATH_FIELD.key, "dt")
+      .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+      .option(KEYGENERATOR_CLASS_NAME.key, "org.apache.hudi.keygen.TimestampBasedKeyGenerator")
+      .option(TIMESTAMP_TYPE_FIELD.key, TimestampType.DATE_STRING.name())
+      .option(TIMESTAMP_INPUT_DATE_FORMAT.key, "yyyy-MM-dd")
+      .option(TIMESTAMP_OUTPUT_DATE_FORMAT.key, "yyyy-MMM-dd")
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val collated = DataType.fromDDL("STRING COLLATE UTF8_LCASE")
+    def filterOn(value: String): Expression =
+      EqualTo(Literal.create(UTF8String.fromString(value), collated), AttributeReference("dt", collated)())
+    // '2021-01-01' is converted from the input format, '2021-jan-01' only parses in the output format and is kept
+    Seq("2021-01-01" -> "2021-Jan-01", "2021-jan-01" -> "2021-jan-01").foreach { case (value, converted) =>
+      val literals = HoodieFileIndex.convertFilterForTimestampKeyGenerator(metaClient, Seq(filterOn(value)))
+        .flatMap(_.collect { case literal: Literal => literal })
+      assertEquals(Seq((UTF8String.fromString(converted), collated)), literals.map(l => (l.value, l.dataType)))
+    }
+
+    // NOTE: The literal comes first so that the comparison takes its collation. Filters are only converted for a file
+    //       index that embeds file slices, as the one of a Spark query does
+    val fileIndex = HoodieFileIndex(spark, metaClient, None,
+      queryOpts + (DataSourceReadOptions.FILE_INDEX_LISTING_MODE_OVERRIDE.key -> FILE_INDEX_LISTING_MODE_LAZY),
+      shouldEmbedFileSlices = true)
+    assertEquals(Set("2021-Jan-01"), fileIndex.listFiles(Seq(filterOn("2021-jan-01")), Seq.empty).map(_.values.getString(0)).toSet)
   }
 
   /**

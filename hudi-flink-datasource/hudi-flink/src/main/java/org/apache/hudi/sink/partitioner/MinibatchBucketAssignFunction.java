@@ -158,8 +158,7 @@ public class MinibatchBucketAssignFunction
         public void process(List<HoodieFlinkInternalRow> records, Collector<HoodieFlinkInternalRow> out) throws Exception {
           List<String> recordKeys = records.stream().map(HoodieFlinkInternalRow::getRecordKey).collect(Collectors.toList());
           MinibatchIndexBackend minibatchIndexBackend = (MinibatchIndexBackend) delegateFunction.getIndexBackend();
-          // warm up the in-memory cache for record level index
-          minibatchIndexBackend.get(recordKeys);
+          minibatchIndexBackend.warmup(recordKeys);
           for (HoodieFlinkInternalRow record: records) {
             String recordKey = record.getRecordKey();
             delegateFunction.processChangingRecord(record, recordKey, out);

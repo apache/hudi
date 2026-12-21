@@ -37,11 +37,13 @@ import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.CollectionUtils;
+import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Triple;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.TableNotFoundException;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.storage.HoodieStorage;
@@ -101,6 +103,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /**
  * Tests {@link HoodieTableConfig}.
@@ -245,6 +251,27 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
     assertThrows(HoodieIOException.class, () -> {
       new HoodieTableConfig(storage, metaPath);
     });
+  }
+
+  @Test
+  void testReadsWithoutMetaFolderFailWithoutRetrying() throws IOException {
+    HoodieStorage spiedStorage = spy(storage);
+    StoragePath missingMetaPath = new StoragePath(basePath, "missing/" + HoodieTableMetaClient.METAFOLDER_NAME);
+    assertThrows(TableNotFoundException.class, () -> ConfigUtils.fetchConfigs(spiedStorage, missingMetaPath,
+        HoodieTableConfig.HOODIE_PROPERTIES_FILE, HoodieTableConfig.HOODIE_PROPERTIES_FILE_BACKUP, 3, 1));
+    // a single attempt: the properties file and its backup
+    verify(spiedStorage, times(2)).open(any());
+  }
+
+  @Test
+  void testReadsWithoutPropertiesRetryWhileMetaFolderExists() throws IOException {
+    HoodieStorage spiedStorage = spy(storage);
+    StoragePath emptyMetaPath = new StoragePath(basePath, "empty/" + HoodieTableMetaClient.METAFOLDER_NAME);
+    storage.createDirectory(emptyMetaPath);
+    assertThrows(HoodieIOException.class, () -> ConfigUtils.fetchConfigs(spiedStorage, emptyMetaPath,
+        HoodieTableConfig.HOODIE_PROPERTIES_FILE, HoodieTableConfig.HOODIE_PROPERTIES_FILE_BACKUP, 3, 1));
+    // three attempts, as a concurrent update of the properties may still complete
+    verify(spiedStorage, times(6)).open(any());
   }
 
   @Test

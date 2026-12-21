@@ -163,7 +163,9 @@ public class HudiTableHandle
         }
 
         try {
-            Lazy<HoodieSchema> lazySchema = Lazy.lazily(() -> HoodieSchema.parse(tableSchemaStr));
+            // Defaults are not validated: the coordinator may have resolved the schema from a log block header, which
+            // HoodieLogBlock.getSchemaFromHeader parses without that validation, as older writers wrote invalid defaults
+            Lazy<HoodieSchema> lazySchema = Lazy.lazily(() -> HoodieSchema.parse(tableSchemaStr, false));
             return Optional.of(lazySchema);
         }
         catch (Exception e) {
