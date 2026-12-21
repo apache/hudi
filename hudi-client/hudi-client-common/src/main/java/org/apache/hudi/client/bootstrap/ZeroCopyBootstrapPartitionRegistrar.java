@@ -24,9 +24,11 @@ import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.config.HoodieCommonConfig;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieFileGroup;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -39,6 +41,8 @@ import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
@@ -199,6 +203,52 @@ public class ZeroCopyBootstrapPartitionRegistrar {
    */
   private static boolean recordsFiles(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
     return writeConfig.isMetadataTableEnabled() || metaClient.getTableConfig().isMetadataTableAvailable();
+  }
+
+  /**
+   * Unregisters the given partitions: the commit replaces their file groups, and their files stay where they are.
+   *
+   * @return the instant that unregistered them
+   */
+  public static String unregister(BaseHoodieWriteClient<?, ?, ?, ?> writeClient, List<String> relativePartitionPaths) {
+    List<String> partitions = distinct(relativePartitionPaths);
+    if (!writeClient.getConfig().allowEmptyCommit()) {
+      throw new HoodieException("Unregistering partitions completes a commit without files; set hoodie.allow.empty.commit=true");
+    }
+    HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
+        .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
+    ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
+    List<String> notRegistered = partitions.stream().filter(partition -> !registry.contains(partition)).collect(Collectors.toList());
+    if (!notRegistered.isEmpty()) {
+      throw new HoodieException("Partitions " + notRegistered + " are not registered by zero copy bootstrap in " + metaClient.getBasePath());
+    }
+
+    Map<String, List<String>> partitionToReplaceFileIds = new HashMap<>();
+    HoodieMetadataConfig metadataConfig = writeClient.getConfig().getMetadataConfig();
+    try (HoodieTableFileSystemView view = FileSystemViewManager.createInMemoryFileSystemView(writeClient.getEngineContext(), metaClient, metadataConfig)) {
+      view.loadPartitions(partitions);
+      for (String partition : partitions) {
+        partitionToReplaceFileIds.put(partition,
+            view.getAllFileGroups(partition).map(HoodieFileGroup::getFileGroupId).map(id -> id.getFileId()).collect(Collectors.toList()));
+      }
+    }
+
+    writeClient.setOperationType(WriteOperationType.DELETE_PARTITION);
+    String instantTime = writeClient.startCommit(HoodieTimeline.REPLACE_COMMIT_ACTION, metaClient);
+    metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
+        metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
+    writeClient.commitStats(instantTime, Collections.emptyList(), Option.of(Collections.singletonMap(UNREGISTRATION_KEY, "true")),
+        HoodieTimeline.REPLACE_COMMIT_ACTION, partitionToReplaceFileIds, Option.of((lockedMetaClient, metadata) -> {
+          HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(lockedMetaClient);
+          ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
+          ZeroCopyBootstrapRegistry latest = ZeroCopyBootstrapRegistry.load(latestMetaClient);
+          List<String> gone = partitions.stream().filter(partition -> !latest.contains(partition)).collect(Collectors.toList());
+          if (!gone.isEmpty()) {
+            throw new HoodieException("Partitions " + gone + " were unregistered concurrently");
+          }
+          latest.withoutPartitions(partitions, instantTime).write(latestMetaClient, instantTime);
+        }));
+    return instantTime;
   }
 
   /**
