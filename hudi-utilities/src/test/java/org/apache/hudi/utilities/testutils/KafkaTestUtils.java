@@ -26,9 +26,12 @@ import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.Config;
 import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -37,7 +40,9 @@ import org.testcontainers.utility.DockerImageName;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Collectors;
 
@@ -99,6 +104,25 @@ public class KafkaTestUtils {
     Properties adminProps = new Properties();
     adminProps.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaContainer.getBootstrapServers());
     return adminProps;
+  }
+
+  /**
+   * Deletes every record now in the first {@code numPartitions} partitions of the topic, as retention would, by
+   * moving each partition's log start offset to its end offset.
+   */
+  public void deleteAllRecords(String topic, int numPartitions) {
+    try (AdminClient adminClient = AdminClient.create(getAdminProps())) {
+      Map<TopicPartition, OffsetSpec> latest = new HashMap<>();
+      for (int partition = 0; partition < numPartitions; partition++) {
+        latest.put(new TopicPartition(topic, partition), OffsetSpec.latest());
+      }
+      Map<TopicPartition, RecordsToDelete> recordsToDelete = new HashMap<>();
+      adminClient.listOffsets(latest).all().get()
+          .forEach((topicPartition, offsetInfo) -> recordsToDelete.put(topicPartition, RecordsToDelete.beforeOffset(offsetInfo.offset())));
+      adminClient.deleteRecords(recordsToDelete).all().get();
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
   }
 
   public void deleteTopics() {
