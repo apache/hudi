@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d">
+  <title id="t">PLACEHOLDER: write cost of shredding by keys per object</title>
+  <desc id="d">Placeholder with no data. The chart will plot shredded over unshredded write time for 8, 64, 128, 160 and 256 keys per object, against a reference line at 1.0 for no overhead, with Spark's limit of 300 shredded fields per file marked.</desc>
+  <style>
+    .viz-root { --surface:#ffffff; --ink:#191919; --ink2:#666666; --grid:#e7e7e7; --axis:#c2c2c2; --blue:#257de0; }
+    .bg { fill: var(--surface); }
+    .h { font: 600 16px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .sub { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink2); }
+    .tick { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink2); }
+    .pending { font: 600 20px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink2); }
+    .grid { stroke: var(--grid); stroke-width: 1; }
+    .axis { stroke: var(--axis); stroke-width: 1.5; }
+    .ref { stroke: var(--ink2); stroke-width: 1.5; stroke-dasharray: 6 4; }
+    .cap { stroke: var(--blue); stroke-width: 1.5; stroke-dasharray: 2 4; }
+  </style>
+  <g class="viz-root">
+    <rect class="bg" width="960" height="400" rx="8"/>
+    <text class="h" x="32" y="36">Write time, shredded / unshredded, by keys per object</text>
+    <text class="sub" x="32" y="56">PLACEHOLDER, no data yet. COW base cell, median of 3 runs per arm.</text>
+
+    <!-- plot area x 96..904, y 88..320 ; y range 0.5..2.5 -->
+    <line class="grid" x1="96" y1="88" x2="904" y2="88"/>
+    <line class="grid" x1="96" y1="146" x2="904" y2="146"/>
+    <line class="grid" x1="96" y1="204" x2="904" y2="204"/>
+    <line class="grid" x1="96" y1="262" x2="904" y2="262"/>
+    <line class="axis" x1="96" y1="320" x2="904" y2="320"/>
+    <text class="tick" x="84" y="92" text-anchor="end">2.5x</text>
+    <text class="tick" x="84" y="150" text-anchor="end">2.0x</text>
+    <text class="tick" x="84" y="208" text-anchor="end">1.5x</text>
+    <text class="tick" x="84" y="266" text-anchor="end">1.0x</text>
+    <text class="tick" x="84" y="324" text-anchor="end">0.5x</text>
+
+    <line class="ref" x1="96" y1="262" x2="904" y2="262"/>
+    <text class="sub" x="900" y="254" text-anchor="end">1.0x = no overhead</text>
+
+    <!-- x positions: 8,64,128,160,256 on a linear 0..300 scale -->
+    <text class="tick" x="117" y="342" text-anchor="middle">8</text>
+    <text class="tick" x="268" y="342" text-anchor="middle">64</text>
+    <text class="tick" x="441" y="342" text-anchor="middle">128</text>
+    <text class="tick" x="527" y="342" text-anchor="middle">160</text>
+    <text class="tick" x="786" y="342" text-anchor="middle">256</text>
+    <text class="sub" x="500" y="368" text-anchor="middle">keys per object (2 VARIANT columns)</text>
+
+    <line class="cap" x1="500" y1="88" x2="500" y2="320"/>
+    <text class="sub" x="508" y="104">Spark's cap: 300 shredded fields per file</text>
+    <text class="sub" x="508" y="120">(150 keys x 2 columns)</text>
+
+    <text class="pending" x="298" y="196" text-anchor="middle">Results pending</text>
+    <text class="sub" x="298" y="218" text-anchor="middle">fill in from stage 5 (sweeps)</text>
+    <text class="sub" x="298" y="236" text-anchor="middle">of the write benchmark</text>
+  </g>
+</svg>
