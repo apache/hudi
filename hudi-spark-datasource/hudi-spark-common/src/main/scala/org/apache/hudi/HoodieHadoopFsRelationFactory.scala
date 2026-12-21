@@ -206,7 +206,8 @@ abstract class HoodieBaseHadoopFsRelationFactory(val sqlContext: SQLContext,
     val shouldExtractPartitionValueFromPath =
       optParams.getOrElse(DataSourceReadOptions.EXTRACT_PARTITION_VALUES_FROM_PARTITION_PATH.key,
         DataSourceReadOptions.EXTRACT_PARTITION_VALUES_FROM_PARTITION_PATH.defaultValue.toString).toBoolean
-    shouldOmitPartitionColumns || shouldExtractPartitionValueFromPath || isBootstrap
+    // files registered by zero copy bootstrap may not hold the partition columns
+    shouldOmitPartitionColumns || shouldExtractPartitionValueFromPath || isBootstrap || metaClient.getTableConfig.isZeroCopyBootstrapEnabled
   }
 
   private lazy val shouldUseRecordPosition: Boolean = checkIfPositionalMergingEnabled()

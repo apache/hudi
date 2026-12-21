@@ -20,6 +20,7 @@ package org.apache.hudi.metadata;
 
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.common.bloom.BloomFilter;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -53,8 +54,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -72,6 +75,8 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
   private final String tableName;
   private final boolean hiveStylePartitioningEnabled;
   private final boolean urlEncodePartitioningEnabled;
+  private final boolean zeroCopyBootstrapEnabled;
+  private transient HoodieTableMetaClient zeroCopyBootstrapMetaClient;
 
   public FileSystemBackedTableMetadata(HoodieEngineContext engineContext, HoodieTableConfig tableConfig,
                                        HoodieStorage storage, String datasetBasePath) {
@@ -80,6 +85,7 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
     this.tableName = tableConfig.getTableName();
     this.hiveStylePartitioningEnabled = Boolean.parseBoolean(tableConfig.getHiveStylePartitioningEnable());
     this.urlEncodePartitioningEnabled = Boolean.parseBoolean(tableConfig.getUrlEncodePartitioning());
+    this.zeroCopyBootstrapEnabled = tableConfig.isZeroCopyBootstrapEnabled();
   }
 
   public FileSystemBackedTableMetadata(HoodieEngineContext engineContext,
@@ -96,10 +102,17 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
         Boolean.parseBoolean(tableConfig.getHiveStylePartitioningEnable());
     this.urlEncodePartitioningEnabled =
         Boolean.parseBoolean(tableConfig.getUrlEncodePartitioning());
+    this.zeroCopyBootstrapEnabled = tableConfig.isZeroCopyBootstrapEnabled();
   }
 
   @Override
   public List<StoragePathInfo> getAllFilesInPartition(StoragePath partitionPath) throws IOException {
+    if (zeroCopyBootstrapEnabled) {
+      String relativePartitionPath = FSUtils.getRelativePartitionPath(dataBasePath, partitionPath);
+      if (getZeroCopyBootstrapRegistry().contains(relativePartitionPath)) {
+        return getZeroCopyBootstrapRegistry().listFiles(relativePartitionPath);
+      }
+    }
     return FSUtils.getAllDataFilesInPartition(getStorage(), partitionPath);
   }
 
@@ -254,7 +267,34 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
             .collect(Collectors.toList()));
       }
     }
+    if (zeroCopyBootstrapEnabled) {
+      // Registered partitions have no data under the table, so the listing above does not find them, unless a failed
+      // write left a partition metafile there.
+      Set<String> listed = new HashSet<>(partitionPaths);
+      getRegisteredPartitionPaths(relativePathPrefix, partitionFields, fullBoundExpr).stream()
+          .filter(partition -> !listed.contains(partition))
+          .forEach(partitionPaths::add);
+    }
     return partitionPaths;
+  }
+
+  private List<String> getRegisteredPartitionPaths(String relativePathPrefix, Types.RecordType partitionFields, Expression fullBoundExpr) {
+    return getZeroCopyBootstrapRegistry().getPartitionPaths().stream()
+        .filter(partition -> StringUtils.isNullOrEmpty(relativePathPrefix) || partition.equals(relativePathPrefix)
+            || partition.startsWith(relativePathPrefix + StoragePath.SEPARATOR))
+        .filter(partition -> fullBoundExpr instanceof Predicates.TrueExpression
+            || (Boolean) fullBoundExpr.eval(extractPartitionValues(partitionFields, partition, urlEncodePartitioningEnabled)))
+        .collect(Collectors.toList());
+  }
+
+  private ZeroCopyBootstrapRegistry getZeroCopyBootstrapRegistry() {
+    if (!zeroCopyBootstrapEnabled) {
+      return ZeroCopyBootstrapRegistry.empty();
+    }
+    if (zeroCopyBootstrapMetaClient == null) {
+      zeroCopyBootstrapMetaClient = HoodieTableMetaClient.builder().setStorage(getStorage()).setBasePath(dataBasePath).build();
+    }
+    return ZeroCopyBootstrapRegistry.load(zeroCopyBootstrapMetaClient);
   }
 
   @Override
@@ -266,6 +306,9 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
     }
 
     int parallelism = Math.min(DEFAULT_LISTING_PARALLELISM, partitionPaths.size());
+    // a registered partition is listed where it lives, in the same distributed listing
+    ZeroCopyBootstrapRegistry registry = getZeroCopyBootstrapRegistry();
+    String basePath = dataBasePath.toString();
 
     engineContext.setJobStatus(this.getClass().getSimpleName(),
         "Listing all files in " + partitionPaths.size() + " partitions from "
@@ -275,6 +318,12 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
         engineContext.map(new ArrayList<>(partitionPaths),
             partitionPathStr -> {
               StoragePath partitionPath = new StoragePath(partitionPathStr);
+              if (!registry.isEmpty()) {
+                String relativePartitionPath = FSUtils.getRelativePartitionPath(new StoragePath(basePath), partitionPath);
+                if (registry.contains(relativePartitionPath)) {
+                  return Pair.of(partitionPathStr, registry.listFiles(relativePartitionPath));
+                }
+              }
               return Pair.of(partitionPathStr,
                   FSUtils.getAllDataFilesInPartitionByPathFilter(getStorage(), partitionPath, pathFilterOption));
             }, parallelism);
