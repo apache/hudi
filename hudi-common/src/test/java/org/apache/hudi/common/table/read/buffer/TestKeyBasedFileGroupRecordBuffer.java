@@ -70,7 +70,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
@@ -354,10 +355,12 @@ class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
     mockDeleteRecords(deleteBlock, DeleteRecord.create("2", "", 5L));
     buffer.processDeleteBlock(deleteBlock);
 
-    // Key 2 stays, so neither a delete row nor a delete callback is given for it
+    // Key 2 stays, so neither a delete row nor a delete callback is given for it, and the callback only counts the
+    // removed base record
     assertEquals(Collections.singletonList(laterCopy), getActualRecords(buffer));
     assertEquals(1, readStats.getNumDeletes());
-    verifyNoInteractions(callback);
+    verify(callback).onDeletedDuplicate();
+    verifyNoMoreInteractions(callback);
     buffer.close();
   }
 

@@ -53,6 +53,7 @@ import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
@@ -75,6 +76,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -506,7 +508,100 @@ public class TestHoodieSource {
     assertInstanceOf(HoodieStaticSplitEnumerator.class, restored);
   }
 
+  @Test
+  public void testCommitBoundaryWatermarksAcceptBaseFileOnlyBoundedReads() {
+    conf.set(FlinkOptions.READ_AS_STREAMING, false);
+    createHoodieSourceWithWatermarks(conf, HoodieTableType.COPY_ON_WRITE, new HoodieSourceSplitComparator());
+    conf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_INCREMENTAL);
+    createHoodieSourceWithWatermarks(conf, HoodieTableType.COPY_ON_WRITE, new HoodieSourceSplitComparator());
+
+    conf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_READ_OPTIMIZED);
+    createHoodieSourceWithWatermarks(conf, HoodieTableType.MERGE_ON_READ, new HoodieSourceSplitComparator());
+  }
+
+  @Test
+  public void testCommitBoundaryWatermarksRejectStreamingReads() {
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    assertThrows(IllegalArgumentException.class,
+        () -> createHoodieSourceWithWatermarks(conf, HoodieTableType.COPY_ON_WRITE, new HoodieSourceSplitComparator()));
+  }
+
+  @Test
+  public void testCommitBoundaryWatermarksRejectCdcReads() {
+    conf.set(FlinkOptions.READ_AS_STREAMING, false);
+    conf.set(FlinkOptions.CDC_ENABLED, true);
+    assertThrows(IllegalArgumentException.class,
+        () -> createHoodieSourceWithWatermarks(conf, HoodieTableType.COPY_ON_WRITE, new HoodieSourceSplitComparator()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {FlinkOptions.QUERY_TYPE_SNAPSHOT, FlinkOptions.QUERY_TYPE_INCREMENTAL})
+  public void testCommitBoundaryWatermarksRejectSplitsWithLogFiles(String queryType) {
+    conf.set(FlinkOptions.READ_AS_STREAMING, false);
+    conf.set(FlinkOptions.QUERY_TYPE, queryType);
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.MERGE_ON_READ.name());
+    assertThrows(IllegalArgumentException.class,
+        () -> createHoodieSourceWithWatermarks(conf, HoodieTableType.MERGE_ON_READ, new HoodieSourceSplitComparator()));
+
+    // The table type of the meta client decides: a DataStream caller can leave the table.type
+    // option at its copy-on-write default for a merge-on-read table.
+    conf.removeConfig(FlinkOptions.TABLE_TYPE);
+    assertThrows(IllegalArgumentException.class,
+        () -> createHoodieSourceWithWatermarks(conf, HoodieTableType.MERGE_ON_READ, new HoodieSourceSplitComparator()));
+  }
+
+  @Test
+  public void testCommitBoundaryWatermarksRequireCommitOrder() {
+    conf.set(FlinkOptions.READ_AS_STREAMING, false);
+    SerializableComparator<HoodieSourceSplit> byPartition =
+        (s1, s2) -> s1.getPartitionPath().compareTo(s2.getPartitionPath());
+    assertThrows(IllegalArgumentException.class,
+        () -> createHoodieSourceWithWatermarks(conf, HoodieTableType.COPY_ON_WRITE, byPartition));
+  }
+
+  @Test
+  public void testCommitBoundaryWatermarksRejectWatermarkAlignment() {
+    // Flink reads the alignment parameters from the strategy passed to fromSource only, so an
+    // aligned strategy here would silently run unaligned.
+    conf.set(FlinkOptions.READ_AS_STREAMING, false);
+    WatermarkStrategy<RowData> aligned = WatermarkStrategy.<RowData>forMonotonousTimestamps()
+        .withTimestampAssigner((row, ts) -> 0L)
+        .withWatermarkAlignment("hudi", Duration.ofMinutes(1));
+    assertThrows(IllegalArgumentException.class,
+        () -> createHoodieSourceWithWatermarks(conf, HoodieTableType.COPY_ON_WRITE, new HoodieSourceSplitComparator(), aligned));
+  }
+
   // Helper methods
+
+  private HoodieSource<RowData> createHoodieSourceWithWatermarks(
+      Configuration conf, HoodieTableType tableType, SerializableComparator<HoodieSourceSplit> comparator) {
+    return createHoodieSourceWithWatermarks(conf, tableType, comparator,
+        WatermarkStrategy.<RowData>forMonotonousTimestamps().withTimestampAssigner((row, ts) -> 0L));
+  }
+
+  private HoodieSource<RowData> createHoodieSourceWithWatermarks(
+      Configuration conf,
+      HoodieTableType tableType,
+      SerializableComparator<HoodieSourceSplit> comparator,
+      WatermarkStrategy<RowData> strategy) {
+    HoodieScanContext scanContext = HoodieScanContext.builder()
+        .conf(conf)
+        .path(tablePath)
+        .rowType(TestConfigurations.ROW_TYPE)
+        .maxPendingSplits(1000)
+        .cdcEnabled(conf.get(FlinkOptions.CDC_ENABLED))
+        .isStreaming(conf.get(FlinkOptions.READ_AS_STREAMING))
+        .build();
+    HoodieTableMetaClient client = mock(HoodieTableMetaClient.class);
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(client.getTableType()).thenReturn(tableType);
+    when(client.getTableConfig()).thenReturn(tableConfig);
+    when(tableConfig.getTableName()).thenReturn("test_table");
+    SerializableSupplier<SplitReaderFunction<RowData>> readerSupplier = () -> {
+      throw new UnsupportedOperationException("not read in this test");
+    };
+    return new HoodieSource<>(scanContext, readerSupplier, comparator, client, new HoodieRecordEmitter<>(), strategy);
+  }
 
   private HoodieSource<RowData> createHoodieSource(Configuration conf, HoodieTableMetaClient metaClient) {
     return createHoodieSourceWithPruner(conf, metaClient, null);

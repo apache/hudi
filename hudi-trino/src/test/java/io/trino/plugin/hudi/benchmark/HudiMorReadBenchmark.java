@@ -215,8 +215,6 @@ final class HudiMorReadBenchmark
     enum Variant
     {
         DEFAULT(Map.of()),
-        /** Resolves the table schema once on the coordinator, which removes the per-split {@code TableSchemaResolver}. */
-        SCHEMA_IN_HANDLE(Map.of("resolve_column_name_casing_enabled", "true")),
         /** Waits long enough for the dimension's dynamic filter, isolating the pruning-timing effect. */
         DF_WAIT_10S(Map.of("dynamic_filtering_wait_timeout", "10s"));
 

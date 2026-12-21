@@ -19,13 +19,16 @@ package org.apache.spark.sql.hudi.dataskipping
 
 import org.apache.spark.sql.catalyst.expressions.{And, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, IsNull, LessThan, LessThanOrEqual, Literal, Not, Or, PredicateHelper, StartsWith}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
-import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Stage 4 (Verdict): given the term's range in a file, could any row of the file pass `term OP value`?
  *
  * Invariant: TRUE whenever unsure. A negated op (NotEq / NotIn / NotStartsWith) only drops a file
  * whose every value fails, which is NOT the negation of the positive verdict.
+ *
+ * NOTE: The values of an [[Op.InSet]] are Catalyst internal ones, typed by the term: a DATE is an INT
+ *       of days, a TIMESTAMP a LONG of microseconds, a STRING a UTF8String. Their literals take the
+ *       term's type, as [[Literal#apply]] would infer INT / BIGINT, which do not compare with the stats.
  */
 object Verdict extends PredicateHelper {
 
@@ -40,7 +43,7 @@ object Verdict extends PredicateHelper {
     case Op.GtEq => GreaterThanOrEqual(r.hi, single(leaf))
 
     case Op.In => anyOf(leaf.values.map(v => mayContain(r, v)))
-    case Op.InSet(values) => anyOf(values.toSeq.map(toLiteral).map(v => mayContain(r, v)))
+    case Op.InSet(values) => anyOf(values.toSeq.map(v => mayContain(r, Literal(v, leaf.term.dataType))))
     case Op.NotIn => Not(anyOf(leaf.values.map(v => onlyContains(r, v))))
 
     case Op.StartsWith => mayStartWith(r, single(leaf))
@@ -80,10 +83,4 @@ object Verdict extends PredicateHelper {
     And(EqualTo(r.lo, v), EqualTo(r.hi, v))
 
   private def single(leaf: Leaf): Expression = leaf.values.head
-
-  // NOTE: [[Literal#apply]] does not accept [[UTF8String]], so strings are converted first
-  private def toLiteral(value: Any): Literal = value match {
-    case str: UTF8String => Literal(str.toString)
-    case _ => Literal(value)
-  }
 }

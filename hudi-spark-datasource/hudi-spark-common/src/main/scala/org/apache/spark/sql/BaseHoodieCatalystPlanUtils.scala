@@ -145,8 +145,8 @@ trait BaseHoodieCatalystPlanUtils extends HoodieCatalystPlansUtils {
                                           isInsert: Boolean,
                                           applyStoreAssignmentPolicy: Boolean): Seq[Assignment] = {
     val nested = assignments.find(!_.key.isInstanceOf[Attribute])
-    // A key that references none of the attributes, as in a MERGE INTO of a table into itself, would
-    // be dropped by the alignment, so such assignments are left to the command as they are
+    // A key that references none of the attributes would be dropped by the alignment, so such
+    // assignments are left to the command as they are
     val alignable = assignments.forall(_.key.references.exists(ref => attrs.exists(_.semanticEquals(ref))))
     if (!alignable) {
       assignments.flatMap(_.value.collectFirst { case uncast: UncastAssignmentValue => uncast }).foreach { uncast =>

@@ -28,6 +28,7 @@ import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
@@ -48,6 +49,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileReader;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.index.HoodieIndexUtils;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.testutils.GenericRecordValidationTestUtils;
@@ -57,6 +59,7 @@ import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.spark.api.java.JavaRDD;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -65,6 +68,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -292,6 +297,116 @@ public class TestSparkUpdatesAsDeletesAndInserts extends SparkClientFunctionalTe
       assertEquals(updatesAsDeletesAndInserts ? 50 : 20, deletesAndDataRecords[0]);
       assertEquals(updatesAsDeletesAndInserts ? 0 : 30, deletesAndDataRecords[1]);
       assertEquals(80, GenericRecordValidationTestUtils.getRecordsMap(config, storageConf(), dataGen).size());
+    }
+  }
+
+  /**
+   * A prepped upsert and a prepped delete, which locate records by file group without a position the way the meta
+   * fields of a Spark SQL update or delete do, write each located update as a positional delete plus an insert, and
+   * each delete as a positional delete.
+   */
+  @Test
+  void testPreppedUpsertAndDeleteWriteDeletesAndInserts() throws IOException {
+    Properties tableProperties = new Properties();
+    tableProperties.setProperty(HoodieTableConfig.PARTITION_FIELDS.key(), "partition_path");
+    HoodieTableMetaClient metaClient = getHoodieMetaClient(HoodieTableType.MERGE_ON_READ, tableProperties);
+    HoodieWriteConfig config = getConfigBuilder(true, HoodieIndex.IndexType.SIMPLE).withProperties(keyGenProps())
+        .withWriteUpdatesAsDeletesAndInserts(true).build();
+    HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
+      String insertTime = client.startCommit();
+      List<HoodieRecord> inserts = dataGen.generateInserts(insertTime, 100);
+      writeAndCommit(client, insertTime, client.insert(jsc().parallelize(inserts, 1), insertTime));
+      Map<String, HoodieRecordLocation> locations = new HashMap<>();
+      HoodieTableFileSystemView fsView = HoodieTableFileSystemView.fileListingBasedFileSystemView(
+          context(), HoodieTableMetaClient.reload(metaClient), metaClient.reloadActiveTimeline().filterCompletedInstants());
+      try {
+        for (HoodieBaseFile baseFile : Arrays.stream(HoodieTestDataGenerator.DEFAULT_PARTITION_PATHS)
+            .flatMap(fsView::getLatestBaseFiles).collect(Collectors.toList())) {
+          readRecordKeys(config, baseFile).forEach(key -> locations.put(key, new HoodieRecordLocation(baseFile.getCommitTime(), baseFile.getFileId())));
+        }
+      } finally {
+        fsView.close();
+      }
+
+      String upsertTime = client.startCommit();
+      List<HoodieRecord> updates = dataGen.generateUpdates(upsertTime, inserts.subList(10, 40)).stream()
+          .map(record -> HoodieIndexUtils.tagRecord(record, locations.get(record.getRecordKey()))).collect(Collectors.toList());
+      assertDeletesAndInserts(30, 30,
+          writeAndCommit(client, upsertTime, client.upsertPreppedRecords(jsc().parallelize(updates, 1), upsertTime)));
+
+      String deleteTime = client.startCommit();
+      List<HoodieRecord> deletes = dataGen.generateDeletesFromExistingRecords(inserts.subList(0, 10)).stream()
+          .map(record -> HoodieIndexUtils.tagRecord(record, locations.get(record.getRecordKey()))).collect(Collectors.toList());
+      assertDeletesAndInserts(10, 0, writeAndCommit(client, deleteTime, client.deletePrepped(jsc().parallelize(deletes, 1), deleteTime)));
+
+      metaClient = HoodieTableMetaClient.reload(metaClient);
+      assertEquals(40, assertOnlyPositionalDeletes(config, metaClient, metaClient.getTableConfig().getTableVersion()),
+          "every prepped update and delete must produce exactly one positional delete");
+      Map<String, GenericRecord> records = GenericRecordValidationTestUtils.getRecordsMap(config, storageConf(), dataGen);
+      assertEquals(inserts.subList(10, 100).stream().map(HoodieRecord::getRecordKey).collect(Collectors.toSet()), records.keySet());
+      assertEquals(updates.stream().map(HoodieRecord::getRecordKey).collect(Collectors.toSet()),
+          records.values().stream().filter(record -> upsertTime.equals(record.get(HoodieRecord.COMMIT_TIME_METADATA_FIELD).toString()))
+              .map(record -> record.get(HoodieRecord.RECORD_KEY_METADATA_FIELD).toString()).collect(Collectors.toSet()));
+    }
+  }
+
+  /**
+   * A key can have two rows in a base file, as an insert that does not combine its records leaves it. A prepped
+   * upsert of another key of the file group is written as usual, a prepped upsert of the key fails, since it would
+   * insert the new version of the record once per row, and a prepped delete of the key deletes both rows.
+   */
+  @Test
+  void testPreppedWritesToFileGroupWithKeyInTwoRows() throws IOException {
+    Properties tableProperties = new Properties();
+    tableProperties.setProperty(HoodieTableConfig.PARTITION_FIELDS.key(), "partition_path");
+    HoodieTableMetaClient metaClient = getHoodieMetaClient(HoodieTableType.MERGE_ON_READ, tableProperties);
+    HoodieWriteConfig config = getConfigBuilder(true, HoodieIndex.IndexType.SIMPLE).withProperties(keyGenProps())
+        .withWriteUpdatesAsDeletesAndInserts(true).build();
+    String partition = HoodieTestDataGenerator.DEFAULT_FIRST_PARTITION_PATH;
+    HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator(new String[] {partition});
+    try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
+      String insertTime = client.startCommit();
+      List<HoodieRecord> inserts = dataGen.generateInserts(insertTime, 10);
+      HoodieRecord duplicated = inserts.get(0);
+      List<HoodieRecord> insertsWithDuplicate = new ArrayList<>(inserts);
+      insertsWithDuplicate.addAll(dataGen.generateUpdates(insertTime, Collections.singletonList(duplicated)));
+      writeAndCommit(client, insertTime, client.insert(jsc().parallelize(insertsWithDuplicate, 1), insertTime));
+      HoodieTableFileSystemView fsView = HoodieTableFileSystemView.fileListingBasedFileSystemView(
+          context(), HoodieTableMetaClient.reload(metaClient), metaClient.reloadActiveTimeline().filterCompletedInstants());
+      List<HoodieBaseFile> baseFiles;
+      try {
+        baseFiles = fsView.getLatestBaseFiles(partition).collect(Collectors.toList());
+      } finally {
+        fsView.close();
+      }
+      assertEquals(1, baseFiles.size());
+      HoodieBaseFile baseFile = baseFiles.get(0);
+      assertEquals(2, readRecordKeys(config, baseFile).stream().filter(duplicated.getRecordKey()::equals).count());
+      HoodieRecordLocation location = new HoodieRecordLocation(baseFile.getCommitTime(), baseFile.getFileId());
+
+      String upsertTime = client.startCommit();
+      HoodieRecord updated = inserts.get(1);
+      List<HoodieRecord> updates = dataGen.generateUpdates(upsertTime, Collections.singletonList(updated)).stream()
+          .map(record -> HoodieIndexUtils.tagRecord(record, location)).collect(Collectors.toList());
+      assertDeletesAndInserts(1, 1, writeAndCommit(client, upsertTime, client.upsertPreppedRecords(jsc().parallelize(updates, 1), upsertTime)));
+
+      String refusedTime = client.startCommit();
+      List<HoodieRecord> refusedUpdates = dataGen.generateUpdates(refusedTime, Collections.singletonList(duplicated)).stream()
+          .map(record -> HoodieIndexUtils.tagRecord(record, location)).collect(Collectors.toList());
+      Exception exception = assertThrows(Exception.class,
+          () -> client.upsertPreppedRecords(jsc().parallelize(refusedUpdates, 1), refusedTime).collect());
+      assertTrue(exceptionChainContains(exception, "Record key " + duplicated.getKey() + " has more than one row in the base file of file group "
+          + baseFile.getFileId()), "an update of a key with two rows must be refused but got: " + exception);
+
+      String deleteTime = client.startCommit();
+      List<HoodieRecord> deletes = dataGen.generateDeletesFromExistingRecords(Collections.singletonList(duplicated)).stream()
+          .map(record -> HoodieIndexUtils.tagRecord(record, location)).collect(Collectors.toList());
+      assertDeletesAndInserts(2, 0, writeAndCommit(client, deleteTime, client.deletePrepped(jsc().parallelize(deletes, 1), deleteTime)));
+
+      Map<String, GenericRecord> records = GenericRecordValidationTestUtils.getRecordsMap(config, storageConf(), dataGen);
+      assertEquals(inserts.subList(1, 10).stream().map(HoodieRecord::getRecordKey).collect(Collectors.toSet()), records.keySet());
+      assertEquals(upsertTime, records.get(updated.getRecordKey()).get(HoodieRecord.COMMIT_TIME_METADATA_FIELD).toString());
     }
   }
 

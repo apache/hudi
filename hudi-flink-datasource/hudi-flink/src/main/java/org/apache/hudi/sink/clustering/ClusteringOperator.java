@@ -75,8 +75,8 @@ import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
 import org.apache.flink.streaming.runtime.tasks.StreamTask;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
+import org.apache.flink.table.runtime.generated.GeneratedRecordComparator;
 import org.apache.flink.table.runtime.generated.NormalizedKeyComputer;
-import org.apache.flink.table.runtime.generated.RecordComparator;
 import org.apache.flink.table.runtime.operators.TableStreamOperator;
 import org.apache.flink.table.runtime.operators.sort.BinaryExternalSorter;
 import org.apache.flink.table.runtime.typeutils.AbstractRowDataSerializer;
@@ -339,7 +339,7 @@ public class ClusteringOperator extends TableStreamOperator<ClusteringCommitEven
   private BinaryExternalSorter initSorter(SortOperatorGen sortOperatorGen) {
     ClassLoader cl = getContainingTask().getUserCodeClassLoader();
     NormalizedKeyComputer computer = sortOperatorGen.generateNormalizedKeyComputer("SortComputer").newInstance(cl);
-    RecordComparator comparator = sortOperatorGen.generateRecordComparator("SortComparator").newInstance(cl);
+    GeneratedRecordComparator genComparator = sortOperatorGen.generateRecordComparator("SortComparator");
 
     MemoryManager memManager = getContainingTask().getEnvironment().getMemoryManager();
     BinaryExternalSorter sorter = Utils.getBinaryExternalSorter(
@@ -350,7 +350,7 @@ public class ClusteringOperator extends TableStreamOperator<ClusteringCommitEven
             (AbstractRowDataSerializer) binarySerializer,
             binarySerializer,
             computer,
-            comparator,
+            () -> genComparator.newInstance(cl),
             this.conf);
     sorter.startThreads();
 

@@ -79,6 +79,17 @@ public interface HoodieSplitProvider extends Closeable {
   void onUnassignedSplits(Collection<HoodieSourceSplit> splits);
 
   /**
+   * Forward addSplitsBack event (for failed reader) to assigner, together with the subtask the
+   * splits were assigned to. Defaults to {@link #onUnassignedSplits(Collection)}.
+   *
+   * @param splits    the splits the failed reader had not finished
+   * @param subtaskId the subtask of the failed reader
+   */
+  default void onUnassignedSplits(Collection<HoodieSourceSplit> splits, int subtaskId) {
+    onUnassignedSplits(splits);
+  }
+
+  /**
    * Some assigner (like event time alignment) may track in-progress splits to advance watermark upon
    * completed splits
    */

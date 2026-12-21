@@ -52,7 +52,6 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 
 import static org.apache.hudi.utilities.config.KafkaSourceConfig.ENABLE_KAFKA_COMMIT_OFFSET;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -276,11 +275,8 @@ public abstract class BaseTestKafkaSource extends SparkClientFunctionalTestHarne
 
   @Test
   public void testFailOnDataLoss() throws Exception {
-    // create a topic with very short retention
     final String topic = TEST_TOPIC_PREFIX + "testFailOnDataLoss";
-    Properties topicConfig = new Properties();
-    topicConfig.setProperty("retention.ms", "8000");
-    testUtils.createTopic(topic, 2, topicConfig);
+    testUtils.createTopic(topic, 2);
 
     TypedProperties failOnDataLossProps = createPropsForKafkaSource(topic, null, "earliest");
     failOnDataLossProps.setProperty(KafkaSourceConfig.ENABLE_FAIL_ON_DATA_LOSS.key(), Boolean.toString(true));
@@ -290,8 +286,8 @@ public abstract class BaseTestKafkaSource extends SparkClientFunctionalTestHarne
     InputBatch<JavaRDD<GenericRecord>> fetch1 = kafkaSource.fetchNewDataInAvroFormat(Option.empty(), 2);
     assertEquals(2, fetch1.getBatch().get().count());
 
-    // wait for the checkpoint to expire
-    Thread.sleep(30000);
+    // age the checkpointed offsets out of the topic
+    testUtils.deleteAllRecords(topic, 2);
     Throwable t = assertThrows(HoodieStreamerException.class, () -> {
       kafkaSource.fetchNewDataInAvroFormat(Option.of(fetch1.getCheckpointForNextBatch()), Long.MAX_VALUE);
     });

@@ -23,11 +23,11 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.RecordContext;
+import org.apache.hudi.common.function.SerializableBiFunction;
 import org.apache.hudi.common.function.SerializableFunctionUnchecked;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
-import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -54,6 +54,7 @@ import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieMultipleMatchesException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.exception.HoodieWriteConflictException;
@@ -88,21 +89,31 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
                                       WriteOperationType operationType) {
     try {
       HoodieTimer sourceReadAndIndexTimer = HoodieTimer.start();
+      // Records matching the same existing record are only told apart after tagging, so they are combined then
+      boolean failOnMultipleMatches = shouldFailOnMultipleMatches(table, operationType);
       // De-dupe/merge if needed
       I dedupedRecords =
-          combineOnCondition(shouldCombine, inputRecords, configuredShuffleParallelism, table);
+          combineOnCondition(shouldCombine && !failOnMultipleMatches, inputRecords, configuredShuffleParallelism, table);
 
       I taggedRecords = dedupedRecords;
       if (table.getIndex().requiresTagging(operationType)) {
         // perform index loop up to get existing location of records
         context.setJobStatus(this.getClass().getSimpleName(), "Tagging: " + table.getConfig().getTableName());
         taggedRecords = tag(dedupedRecords, context, table);
+        // Before the located records are merged, which in the update-as-delete-insert mode keeps one record per key,
+        // and before the cardinality check combines the records of a key the table does not hold
+        if (table.getConfig().isSparkSqlMergeIntoFailingOnDuplicateInserts()) {
+          taggedRecords = failOnDuplicateSqlMergeIntoInserts(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
+        }
+        if (failOnMultipleMatches) {
+          taggedRecords = failOnMultipleMatches(taggedRecords, shouldCombine, table);
+        }
         if (table.getMetaClient().getTableType() == HoodieTableType.MERGE_ON_READ
             && table.getConfig().isSparkSqlMergeIntoReadingTarget()) {
           taggedRecords = mergeLocatedSqlMergeIntoRecords(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
         }
         if (shouldWriteUpdatesAsDeletesAndInserts(table, operationType)) {
-          taggedRecords = updatesAsDeletesAndInserts(taggedRecords, table, configuredShuffleParallelism);
+          taggedRecords = updatesAsDeletesAndInserts(taggedRecords, instantTime, context, table, configuredShuffleParallelism);
         }
       }
 
@@ -139,6 +150,17 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
                                               HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
     throw new HoodieNotSupportedException(
         HoodieWriteConfig.SPARK_SQL_MERGE_INTO_READS_TARGET_KEY + " is not supported by " + this.getClass().getName());
+  }
+
+  /**
+   * Fails a Spark SQL MERGE INTO when more than one record that the index does not locate and that a not-matched
+   * clause accepts has a record key. A record the index locates matches a record of the table, so no not-matched
+   * clause applies to it. See {@link HoodieWriteConfig#SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY}.
+   */
+  protected I failOnDuplicateSqlMergeIntoInserts(I taggedRecords, String instantTime, HoodieEngineContext context,
+                                                 HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
+    throw new HoodieNotSupportedException(
+        HoodieWriteConfig.SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY + " is not supported by " + this.getClass().getName());
   }
 
   private boolean shouldWriteUpdatesAsDeletesAndInserts(HoodieTable<T, I, K, O> table, WriteOperationType operationType) {
@@ -212,9 +234,12 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
           HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " does not support partial updates but "
               + HoodieWriteConfig.WRITE_PARTIAL_UPDATE_SCHEMA.key() + " is set");
     }
-    if (operationType != WriteOperationType.INSERT && !hasRecordKeyFields(metaClient.getTableConfig())
-        && KeyGenUtils.isAutoGeneratedRecordKeysEnabled(config.getProps())) {
-      // An insert locates no existing row, so only updates and deletes need the record key
+    if ((operationType == WriteOperationType.UPSERT || operationType == WriteOperationType.DELETE)
+        && !hasRecordKeyFields(metaClient.getTableConfig())
+        && KeyGenUtils.isAutoGeneratedRecordKeysEnabled(config.getProps())
+        && !config.getProps().getBoolean(HoodieWriteConfig.SPARK_SQL_MERGE_INTO_PREPPED_KEY, false)) {
+      // An insert locates no existing row, and a prepped write or a Spark SQL MERGE INTO brings the record key and
+      // the location of each row it read, so only an upsert or delete that looks rows up needs the record key
       throw keylessTableNotSupported();
     }
   }
@@ -275,17 +300,19 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
   }
 
   /**
-   * The refusal of {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS} for an update or delete of a table
-   * without a primary key. The writer keys its rows with generated record keys, so an update or delete cannot
-   * locate the current version of a row by its key and would leave it in place next to the new version.
+   * The refusal of {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS} for a write that updates or deletes
+   * rows of a table without a primary key other than through Spark SQL UPDATE, DELETE and MERGE INTO, which write
+   * each row they read once, with its location. The writer keys the rows with generated record keys, so an upsert
+   * or delete by record key cannot locate the current version of a row and would leave it in place next to the new
+   * version.
    */
   public static HoodieNotSupportedException keylessTableNotSupported() {
     return new HoodieNotSupportedException(
-        HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " requires a table with a primary key to update "
-            + "or delete rows, but the table declares no " + HoodieTableConfig.RECORDKEY_FIELDS.key() + " and its rows "
-            + "carry generated record keys, so an update or delete cannot locate the current version of a row and would "
-            + "leave it next to the new one. Create the table with a primary key, or set "
-            + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " to false.");
+        HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " requires a table with a primary key to upsert "
+            + "or delete rows by record key, but the table declares no " + HoodieTableConfig.RECORDKEY_FIELDS.key()
+            + " and its rows carry generated record keys, so the write cannot locate the current version of a row and "
+            + "would leave it next to the new one. Use Spark SQL UPDATE, DELETE or MERGE INTO, create the table with a "
+            + "primary key, or set " + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " to false.");
   }
 
   /**
@@ -293,7 +320,19 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
    * untagged insert of the new version, so the insert partitioner routes the new version to a file
    * group chosen for inserts. See {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS}.
    */
-  protected I updatesAsDeletesAndInserts(I taggedRecords, HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
+  protected I updatesAsDeletesAndInserts(I taggedRecords, String instantTime, HoodieEngineContext context,
+                                         HoodieTable<T, I, K, O> table, int configuredShuffleParallelism) {
+    throw new HoodieNotSupportedException(
+        HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " is not supported by " + this.getClass().getName());
+  }
+
+  /**
+   * Rewrites the updates of a prepped upsert the way {@link #updatesAsDeletesAndInserts} rewrites the updates the
+   * index locates. The caller located each prepped record at the row it read, with its position, so the records are
+   * not reduced to one per key first.
+   */
+  public I preppedUpdatesAsDeletesAndInserts(I positionedRecords, String instantTime, HoodieEngineContext context,
+                                             HoodieTable<T, I, K, O> table) {
     throw new HoodieNotSupportedException(
         HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " is not supported by " + this.getClass().getName());
   }
@@ -312,6 +351,34 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
     return leftInstant.compareTo(rightInstant) >= 0 ? left : right;
   }
 
+  private static boolean shouldFailOnMultipleMatches(HoodieTable<?, ?, ?, ?> table, WriteOperationType operationType) {
+    return operationType == WriteOperationType.UPSERT
+        && table.getConfig().shouldFailUpsertOnMultipleMatches()
+        && table.getIndex().requiresTagging(operationType)
+        && table.getIndex().locatesOnlyMatchingRecords();
+  }
+
+  /**
+   * Fails with a {@link HoodieMultipleMatchesException} when more than one tagged record matches the same existing
+   * record, that is, when two records with the same key are located at the same row of a file group. Combines the
+   * records of a key the table does not hold yet when {@code combineNewKeys} is set. See
+   * {@link HoodieWriteConfig#UPSERT_FAIL_ON_MULTIPLE_MATCHES}.
+   */
+  protected I failOnMultipleMatches(I taggedRecords, boolean combineNewKeys, HoodieTable<T, I, K, O> table) {
+    throw new HoodieNotSupportedException(
+        HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key() + " is not supported by " + this.getClass().getName());
+  }
+
+  /**
+   * The exception for more than one incoming record matching the existing record with the given key and location.
+   */
+  public static HoodieMultipleMatchesException multipleMatchesException(String recordKey, String partitionPath, String fileId) {
+    return new HoodieMultipleMatchesException(recordKey, "More than one incoming record matches the existing record with key "
+        + recordKey + " in partition " + partitionPath + " and file group " + fileId
+        + ", so the upsert cannot apply them as one update. Set " + HoodieWriteConfig.UPSERT_FAIL_ON_MULTIPLE_MATCHES.key()
+        + " to false to combine them instead.");
+  }
+
   public I combineOnCondition(
       boolean condition, I records, int configuredParallelism, HoodieTable<T, I, K, O> table) {
     int targetParallelism = deduceShuffleParallelism(records, configuredParallelism);
@@ -326,38 +393,68 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
    * @return Collection of HoodieRecord already be deduplicated
    */
   public I deduplicateRecords(I records, HoodieTable<T, I, K, O> table, int parallelism) {
-    HoodieReaderContext<T> readerContext =
-        (HoodieReaderContext<T>) table.getContext().<T>getReaderContextFactoryForWrite(table.getMetaClient(), table.getConfig().getRecordMerger().getRecordType(), table.getConfig().getProps())
-            .getContext();
-    HoodieTableConfig tableConfig = table.getMetaClient().getTableConfig();
-    readerContext.initRecordMergerForIngestion(table.getConfig().getProps());
-    List<String> orderingFieldNames = HoodieRecordUtils.getOrderingFieldNames(readerContext.getMergeMode(), table.getMetaClient());
-    HoodieSchema recordSchema;
-    if (StringUtils.nonEmpty(table.getConfig().getPartialUpdateSchema())) {
-      recordSchema = HoodieSchema.parse(table.getConfig().getPartialUpdateSchema());
-    } else {
-      recordSchema = HoodieSchema.parse(table.getConfig().getWriteSchema());
-    }
-    recordSchema = HoodieSchemaCache.intern(recordSchema);
-    TypedProperties mergedProperties = readerContext.getMergeProps(table.getConfig().getProps());
-    BufferedRecordMerger<T> bufferedRecordMerger = BufferedRecordMergerFactory.create(
-        readerContext,
-        readerContext.getMergeMode(),
-        false,
-        readerContext.getRecordMerger().map(HoodieRecordUtils::mergerToPreCombineMode),
-        Option.ofNullable(table.getConfig().getPayloadClass()),
-        recordSchema,
-        mergedProperties,
-        tableConfig.getPartialUpdateMode());
+    RecordMergerSetup<T> setup = new RecordMergerSetup<>(table);
     return deduplicateRecords(
         records,
         table.getIndex(),
         parallelism,
         table.getConfig().getSchema(),
-        mergedProperties,
-        bufferedRecordMerger,
-        readerContext,
-        orderingFieldNames.toArray(new String[0]));
+        setup.props,
+        setup.merger,
+        setup.readerContext,
+        setup.orderingFieldNames);
+  }
+
+  /**
+   * The function {@link #deduplicateRecords} combines two records with the same key with.
+   */
+  protected static <T> SerializableBiFunction<HoodieRecord<T>, HoodieRecord<T>, HoodieRecord<T>> recordCombiner(
+      HoodieTable<T, ?, ?, ?> table) {
+    RecordMergerSetup<T> setup = new RecordMergerSetup<>(table);
+    TypedProperties props = setup.props;
+    BufferedRecordMerger<T> merger = setup.merger;
+    String[] orderingFieldNames = setup.orderingFieldNames;
+    HoodieSchema schema = HoodieSchema.parse(table.getConfig().getSchema());
+    RecordContext<T> recordContext = setup.readerContext.getRecordContext();
+    DeleteContext deleteContext = DeleteContext.fromRecordSchema(props, schema);
+    return (previous, next) -> reduceRecords(props, merger, orderingFieldNames, previous, next, schema, recordContext, deleteContext);
+  }
+
+  /**
+   * The record merger of the table for combining incoming records with the same key, and its inputs.
+   */
+  private static class RecordMergerSetup<T> {
+    private final HoodieReaderContext<T> readerContext;
+    private final TypedProperties props;
+    private final BufferedRecordMerger<T> merger;
+    private final String[] orderingFieldNames;
+
+    private RecordMergerSetup(HoodieTable<T, ?, ?, ?> table) {
+      this.readerContext =
+          (HoodieReaderContext<T>) table.getContext().<T>getReaderContextFactoryForWrite(table.getMetaClient(), table.getConfig().getRecordMerger().getRecordType(), table.getConfig().getProps())
+              .getContext();
+      HoodieTableConfig tableConfig = table.getMetaClient().getTableConfig();
+      readerContext.initRecordMergerForIngestion(table.getConfig().getProps());
+      List<String> orderingFields = HoodieRecordUtils.getOrderingFieldNames(readerContext.getMergeMode(), table.getMetaClient());
+      HoodieSchema recordSchema;
+      if (StringUtils.nonEmpty(table.getConfig().getPartialUpdateSchema())) {
+        recordSchema = HoodieSchema.parse(table.getConfig().getPartialUpdateSchema());
+      } else {
+        recordSchema = HoodieSchema.parse(table.getConfig().getWriteSchema());
+      }
+      recordSchema = HoodieSchemaCache.intern(recordSchema);
+      this.props = readerContext.getMergeProps(table.getConfig().getProps());
+      this.merger = BufferedRecordMergerFactory.create(
+          readerContext,
+          readerContext.getMergeMode(),
+          false,
+          readerContext.getRecordMerger().map(HoodieRecordUtils::mergerToPreCombineMode),
+          Option.ofNullable(table.getConfig().getPayloadClass()),
+          recordSchema,
+          props,
+          tableConfig.getPartialUpdateMode());
+      this.orderingFieldNames = orderingFields.toArray(new String[0]);
+    }
   }
 
   public abstract I deduplicateRecords(I records,
@@ -382,9 +479,14 @@ public abstract class BaseWriteHelper<T, I, K, O, R> extends ParallelismHelper<I
       // NOTE: For merge mode based merging, it returns non-null.
       //       For mergers / payloads based merging, it may return null.
       HoodieRecord<T> reducedRecord = merged.map(bufferedRecord -> recordContext.constructHoodieRecord(bufferedRecord, next.getPartitionPath())).orElse(previous);
-      boolean choosePrevious = merged.isEmpty();
-      HoodieKey reducedKey = choosePrevious ? previous.getKey() : next.getKey();
-      return reducedRecord.newInstance(reducedKey);
+      HoodieRecord<T> chosenRecord = merged.isEmpty() ? previous : next;
+      HoodieRecord<T> result = reducedRecord.newInstance(chosenRecord.getKey());
+      if (chosenRecord.isCurrentLocationKnown()) {
+        // A record the writer located before the write, as a Spark SQL MERGE INTO does on a table without a record
+        // key, shares its record key and location with the records it is combined with
+        result.setCurrentLocation(chosenRecord.getCurrentLocation());
+      }
+      return result;
     } catch (IOException e) {
       throw new HoodieException(String.format("Error to merge two records, %s, %s", previous, next), e);
     }
