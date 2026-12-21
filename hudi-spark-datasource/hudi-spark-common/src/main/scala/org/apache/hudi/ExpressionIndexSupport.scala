@@ -539,19 +539,8 @@ class ExpressionIndexSupport(spark: SparkSession,
   }
 
   private def getCandidateFilesForKeys(indexPartition: String, prunedPartitionAndFileNames: Map[String, Set[String]], keys: List[String]): Set[String] = {
-    val candidateFiles = prunedPartitionAndFileNames.flatMap { case (partition, fileNames) =>
-      fileNames.filter { fileName =>
-        val bloomFilterOpt = toScalaOption(metadataTable.getBloomFilter(partition, fileName, indexPartition))
-        bloomFilterOpt match {
-          case Some(bloomFilter) =>
-            keys.exists(bloomFilter.mightContain)
-          case None =>
-            true // If bloom filter is empty or undefined, assume the file might contain the record key
-        }
-      }
-    }.toSet
-
-    candidateFiles
+    getCandidateFilesFromBloomFilters(indexPartition,
+      prunedPartitionAndFileNames.toSeq.flatMap { case (partition, fileNames) => fileNames.map(fileName => (partition, fileName)) }, keys)
   }
 }
 

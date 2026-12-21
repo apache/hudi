@@ -24,6 +24,7 @@ import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy;
 import org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionStrategy;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -33,13 +34,19 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestTable;
+import org.apache.hudi.common.util.CompactionUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieWriteCommitCallbackConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieJavaTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.testutils.GenericRecordValidationTestUtils;
@@ -47,6 +54,7 @@ import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 import org.apache.hudi.testutils.RecordingCommitCallback;
 
 import org.apache.avro.generic.GenericRecord;
+import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -55,12 +63,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.TIMELINE_FACTORY;
 import static org.apache.hudi.testutils.GenericRecordValidationTestUtils.assertDataInMORTable;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -140,6 +150,54 @@ public class TestHoodieJavaClientOnMergeOnReadStorage extends HoodieJavaClientTe
     // Verify all the records.
     metaClient.reloadActiveTimeline();
     assertDataInMORTable(config, commitTime, timeStamp.get(), storageConf, Arrays.asList(dataGen.getPartitionPaths()));
+  }
+
+  /**
+   * Compaction reads native log files with the sizes recorded in the compaction plan instead of looking them up.
+   */
+  @Test
+  void testCompactionTakesNativeLogFileSizesFromPlan() throws Exception {
+    HoodieWriteConfig config = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA,
+        HoodieIndex.IndexType.INMEMORY)
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().withMaxNumDeltaCommitsBeforeCompaction(2).build())
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+    String commitTime = WriteClientTestUtils.createNewInstantTime();
+    insertBatch(config, client, commitTime, "000", 100, HoodieJavaWriteClient::insert,
+        false, false, 100, 100, 1, Option.empty(), INSTANT_GENERATOR);
+    String prevCommitTime = commitTime;
+    commitTime = WriteClientTestUtils.createNewInstantTime();
+    updateBatch(config, client, commitTime, prevCommitTime,
+        Option.of(Arrays.asList(prevCommitTime)), "000", 50, HoodieJavaWriteClient::upsert,
+        false, false, 5, 100, 2, config.populateMetaFields(), INSTANT_GENERATOR);
+    Option<String> compactionTime = client.scheduleCompaction(Option.empty());
+    assertTrue(compactionTime.isPresent());
+    List<StoragePath> logPaths = CompactionUtils.getCompactionPlan(metaClient, compactionTime.get()).getOperations().stream()
+        .flatMap(op -> op.getDeltaFilePaths().stream()
+            .map(name -> new StoragePath(FSUtils.constructAbsolutePath(basePath, op.getPartitionPath()), name)))
+        .collect(Collectors.toList());
+    assertFalse(logPaths.isEmpty());
+    assertTrue(logPaths.stream().allMatch(path -> FSUtils.isNativeLogFile(path.getName())), "native log files expected: " + logPaths);
+
+    StorageConfiguration<Configuration> recordingConf = HadoopFSUtils.getStorageConfWithCopy(storageConf.unwrapAs(Configuration.class));
+    RecordingLocalFileSystem.register(recordingConf.unwrap());
+    HoodieTableMetaClient recordingMetaClient = HoodieTableMetaClient.builder().setConf(recordingConf).setBasePath(basePath).build();
+    RecordingLocalFileSystem.reset();
+    HoodieWriteMetadata<List<WriteStatus>> writeMetadata;
+    try (RecordingLocalFileSystem.Scope ignored = RecordingLocalFileSystem.withScope(() -> true)) {
+      writeMetadata = HoodieJavaTable.create(config, context, recordingMetaClient).compact(context, compactionTime.get());
+    }
+    client.commitCompaction(compactionTime.get(), writeMetadata, Option.empty());
+    for (StoragePath logPath : logPaths) {
+      Predicate<Call> onLogFile = Call.pathEndsWith("/" + logPath.getName());
+      assertTrue(RecordingLocalFileSystem.count(onLogFile.and(Call.operation("open"))) > 0,
+          "compaction must read " + logPath + " through the recording file system");
+      // Only the two Parquet footer reads (block header, schema) and the Parquet record reader look up the status.
+      Predicate<Call> statusLookup = onLogFile.and(Call.operation("getFileStatus", "exists"));
+      assertEquals(3, RecordingLocalFileSystem.count(statusLookup), () -> RecordingLocalFileSystem.describe(statusLookup));
+    }
+    metaClient.reloadActiveTimeline();
+    assertDataInMORTable(config, commitTime, compactionTime.get(), storageConf, Arrays.asList(dataGen.getPartitionPaths()));
   }
 
   @Test

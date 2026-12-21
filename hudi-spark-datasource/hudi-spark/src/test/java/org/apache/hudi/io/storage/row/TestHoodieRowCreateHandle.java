@@ -34,6 +34,8 @@ import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.MetadataPartitionType;
+import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.HoodieSparkClientTestHarness;
@@ -63,6 +65,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Unit tests {@link HoodieRowCreateHandle}.
@@ -140,6 +147,25 @@ public class TestHoodieRowCreateHandle extends HoodieSparkClientTestHarness {
       // verify output
       assertOutput(writeStatus, size, fileId, partitionPath, instantTime, totalInputRows, fileNames, fileAbsPaths, populateMetaFields);
     }
+  }
+
+  @Test
+  void testCloseTakesFileSizeFromWriter() throws Exception {
+    HoodieWriteConfig config = SparkDatasetTestUtils.getConfigBuilder(basePath, timelineServicePort).build();
+    HoodieTable table = spy(HoodieSparkTable.create(config, context, metaClient));
+    HoodieStorage storage = spy(table.getStorage());
+    doReturn(storage).when(table).getStorage();
+    String partitionPath = HoodieTestDataGenerator.DEFAULT_PARTITION_PATHS[0];
+    HoodieRowCreateHandle handle = new HoodieRowCreateHandle(table, config, partitionPath, UUID.randomUUID().toString(),
+        "000", RANDOM.nextInt(100000), RANDOM.nextLong(), RANDOM.nextLong(), SparkDatasetTestUtils.STRUCT_TYPE);
+
+    WriteStatus writeStatus = writeAndGetWriteStatus(SparkDatasetTestUtils.getRandomRows(sqlContext, 100, partitionPath, false), handle);
+
+    verify(storage, never()).getPathInfo(argThat(path -> path.getName().equals(handle.getFileName())));
+    StoragePath filePath = new StoragePath(basePath, writeStatus.getStat().getPath());
+    long fileLength = metaClient.getStorage().getPathInfo(filePath).getLength();
+    assertEquals(fileLength, writeStatus.getStat().getFileSizeInBytes());
+    assertEquals(fileLength, writeStatus.getStat().getTotalWriteBytes());
   }
 
   /**

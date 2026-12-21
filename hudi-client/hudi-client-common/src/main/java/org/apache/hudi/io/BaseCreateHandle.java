@@ -59,6 +59,7 @@ import java.util.Properties;
 public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, I, K, O> {
 
   protected HoodieFileWriter fileWriter;
+  private Option<Long> closedFileSize = Option.empty();
   protected final StoragePath path;
   protected long recordsWritten = 0;
   protected long insertRecordsWritten = 0;
@@ -300,6 +301,7 @@ public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, 
 
       if (fileWriter != null) {
         fileWriter.close();
+        closedFileSize = fileWriter.getWrittenFileSize();
         fileWriter = null;
       }
 
@@ -331,7 +333,7 @@ public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, 
     stat.setPath(new StoragePath(config.getBasePath()), path);
     stat.setTotalWriteErrors(writeStatus.getTotalErrorRecords());
 
-    long fileSize = storage.getPathInfo(path).getLength();
+    long fileSize = getWrittenFileSize(closedFileSize, path);
     stat.setTotalWriteBytes(fileSize);
     stat.setFileSizeInBytes(fileSize);
 

@@ -276,7 +276,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     extraMetadata = updateExtraMetadata(extraMetadata);
     log.info("Committing {} action {}", instantTime, commitActionType);
     // Create a Hoodie table which encapsulated the commits and files visible
-    HoodieTable table = hoodieTableOpt.orElse(createTable(config));
+    HoodieTable table = hoodieTableOpt.orElseGet(() -> createTable(config));
     HoodieCommitMetadata metadata = CommitMetadataResolverFactory.get(
             table.getMetaClient().getTableConfig().getTableVersion(), config.getEngineType(),
             table.getMetaClient().getTableType(), commitActionType)
@@ -288,7 +288,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     this.txnManager.beginStateChange(Option.of(inflightInstant),
         lastCompletedTxnAndMetadata.isPresent() ? Option.of(lastCompletedTxnAndMetadata.get().getLeft()) : Option.empty());
     try {
-      preCommit(metadata);
+      preCommit(table, metadata);
       if (config.shouldWriteUpdatesAsDeletesAndInserts() && HoodieTimeline.DELTA_COMMIT_ACTION.equals(commitActionType)) {
         BaseWriteHelper.validateNoCompactionRequestedAfterDeletes(createMetaClient(true), instantTime, metadata);
       }
@@ -440,12 +440,16 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
 
   /**
    * Any pre-commit actions like conflict resolution goes here.
+   * @param commitTable the table the commit was prepared with, created before the transaction started.
    * @param metadata commit metadata for which pre commit is being invoked.
    */
-  protected void preCommit(HoodieCommitMetadata metadata) {
+  protected void preCommit(HoodieTable commitTable, HoodieCommitMetadata metadata) {
     // Create a Hoodie table after startTxn which encapsulated the commits and files visible.
-    // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload
-    HoodieTable table = createTable(config);
+    // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload.
+    // Only conflict resolution and rolling metadata read the timeline of this table.
+    boolean readsTimeline = config.needResolveWriteConflict(metadata.getOperationType(), commitTable.isMetadataTable(), config,
+        commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty());
+    HoodieTable table = readsTimeline ? createTable(config) : commitTable;
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
 
     // Merge rolling metadata after conflict resolution, still within the lock
@@ -1945,6 +1949,8 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     String historySchemaStr = schemaUtil.getTableHistorySchemaStrFromCommitMetadata().orElseGet(
         () -> SerDeHelper.inheritSchemas(getInternalSchema(schemaUtil), ""));
     HoodieSchema schema = InternalSchemaConverter.convert(newSchema, HoodieSchemaUtils.getRecordQualifiedName(config.getTableName()));
+    // Validate before the commit starts, so that a rejected change leaves no instant on the timeline
+    createTable(config, metaClient).validateAlterSchema(schema);
     String commitActionType = CommitUtils.getCommitActionType(WriteOperationType.ALTER_SCHEMA, metaClient.getTableType());
     String instantTime = startCommit(commitActionType, metaClient);
     config.setSchema(schema.toString());

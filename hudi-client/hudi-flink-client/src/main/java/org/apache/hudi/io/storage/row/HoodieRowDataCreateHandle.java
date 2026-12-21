@@ -53,11 +53,8 @@ import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.util.Collections;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
-import static org.apache.hudi.common.model.DefaultHoodieRecordPayload.METADATA_EVENT_TIME_KEY;
 import static org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToStoragePath;
 
 /**
@@ -112,7 +109,8 @@ public class HoodieRowDataCreateHandle implements Serializable {
     this.currTimer = HoodieTimer.start();
     this.storage = table.getStorage();
     this.path = makeNewPath(partitionPath);
-    this.eventTimeFieldGetter = initEventTimeFieldGetter(writeConfig, HoodieSchemaConverter.convertToRowType(writerSchema));
+    this.eventTimeFieldGetter = skipMetadataWrite ? null
+        : initEventTimeFieldGetter(writeConfig, HoodieSchemaConverter.convertToRowType(writerSchema));
 
     this.writeStatus = new WriteStatus(table.shouldTrackSuccessRecords(),
         writeConfig.getWriteStatusFailureFraction());
@@ -175,15 +173,12 @@ public class HoodieRowDataCreateHandle implements Serializable {
       } else {
         rowData = record;
       }
-      // Extract event time metadata when metadata is written (rowData matches rowType with event time field)
-      Option<Map<String, String>> recordMetadata = !skipMetadataWrite
-          ? extractEventTimeMetadata(rowData)
-          : Option.empty();
       try {
         fileWriter.writeRow(recordKey, rowData);
         HoodieRecordDelegate recordDelegate = writeStatus.isTrackingSuccessfulWrites()
             ? HoodieRecordDelegate.create(recordKey, partitionPath, null, newRecordLocation) : null;
-        writeStatus.markSuccess(recordDelegate, recordMetadata);
+        writeStatus.markSuccess(recordDelegate, Option.empty());
+        updateEventTimeStats(rowData);
       } catch (Throwable t) {
         log.error("Error writing record {}", record, t);
         if (!writeConfig.getIgnoreWriteFailed()) {
@@ -224,23 +219,45 @@ public class HoodieRowDataCreateHandle implements Serializable {
     return null;
   }
 
-  /**
-   * Extracts event time from rowData using the event time field getter.
-   * Value is converted to long then string (no unit interpretation); WriteStatus infers unit by string length.
-   */
-  private Option<Map<String, String>> extractEventTimeMetadata(RowData rowData) {
+  private void updateEventTimeStats(RowData rowData) {
     if (eventTimeFieldGetter == null) {
-      return Option.empty();
+      return;
     }
+
+    long eventTime;
     try {
-      Object val = eventTimeFieldGetter.getFieldOrNull(rowData);
-      if (val instanceof Number) {
-        return Option.of(Collections.singletonMap(METADATA_EVENT_TIME_KEY, String.valueOf(((Number) val).longValue())));
+      Object value = eventTimeFieldGetter.getFieldOrNull(rowData);
+      if (!(value instanceof Number)) {
+        return;
       }
+      eventTime = ((Number) value).longValue();
     } catch (Exception e) {
       log.debug("Failed to extract event time", e);
+      return;
     }
-    return Option.empty();
+
+    // Use the same unit inference as WriteStatus without converting the value to a string.
+    int length = signedDecimalLength(eventTime);
+    Long millis;
+    if (length == 10) {
+      millis = eventTime * 1000;
+    } else if (length == 13) {
+      millis = eventTime;
+    } else {
+      return;
+    }
+    HoodieWriteStat stat = writeStatus.getStat();
+    stat.setMinEventTime(millis);
+    stat.setMaxEventTime(millis);
+  }
+
+  private static int signedDecimalLength(long value) {
+    int length = value < 0 ? 1 : 0;
+    do {
+      length++;
+      value /= 10;
+    } while (value != 0);
+    return length;
   }
 
   /**
@@ -268,7 +285,8 @@ public class HoodieRowDataCreateHandle implements Serializable {
     stat.setFileId(fileId);
     StoragePath storagePath = convertToStoragePath(path);
     stat.setPath(new StoragePath(writeConfig.getBasePath()), storagePath);
-    long fileSizeInBytes = FSUtils.getFileSize(table.getStorage(), storagePath);
+    Option<Long> writtenFileSize = fileWriter.getWrittenFileSize();
+    long fileSizeInBytes = writtenFileSize.isPresent() ? writtenFileSize.get() : FSUtils.getFileSize(table.getStorage(), storagePath);
     stat.setTotalWriteBytes(fileSizeInBytes);
     stat.setFileSizeInBytes(fileSizeInBytes);
     stat.setTotalWriteErrors(writeStatus.getTotalErrorRecords());

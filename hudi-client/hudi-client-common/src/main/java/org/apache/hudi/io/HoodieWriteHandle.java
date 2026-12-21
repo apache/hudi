@@ -286,6 +286,14 @@ public abstract class HoodieWriteHandle<T, I, K, O> extends HoodieIOHandle<T, I,
     return hoodieTable.getStorage();
   }
 
+  /**
+   * Returns the length of a file this handle wrote, reading it from storage only when the closed writer did not
+   * report it.
+   */
+  protected long getWrittenFileSize(Option<Long> sizeFromWriter, StoragePath filePath) throws IOException {
+    return sizeFromWriter.isPresent() ? sizeFromWriter.get() : storage.getPathInfo(filePath).getLength();
+  }
+
   public HoodieWriteConfig getConfig() {
     return this.config;
   }

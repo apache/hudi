@@ -164,7 +164,7 @@ public class HoodieBinaryCopyHandle<T, I, K, O> extends HoodieWriteHandle<T, I, 
       stat.setPath(new StoragePath(config.getBasePath()), path);
       stat.setTotalWriteErrors(writeStatus.getTotalErrorRecords());
 
-      long fileSize = storage.getPathInfo(path).getLength();
+      long fileSize = getWrittenFileSize(writer.getWrittenFileSize(), path);
       stat.setTotalWriteBytes(fileSize);
       stat.setFileSizeInBytes(fileSize);
 
