@@ -29,16 +29,14 @@ import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 
 import lombok.Getter;
 import org.apache.flink.core.memory.DataInputView;
-import org.apache.flink.core.memory.DataOutputView;
+import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.util.Map;
@@ -54,21 +52,25 @@ import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.HOODIE_RECORD_
  * <p>At most two versions (before and after) are kept in memory at once; older entries are
  * evicted and spilled to disk via {@link ExternalSpillableMap}.
  *
- * <p>Also owns the I/O-view adapters ({@link BytesArrayInputView} / {@link BytesArrayOutputView})
- * used for serialising {@link RowData} records into byte arrays.
+ * <p>The split reader uses the manager on one thread, so it can reuse the serialization buffer.
  */
 public class CdcImageManager implements AutoCloseable {
+  private static final int INITIAL_BUFFER_SIZE = 4096;
+  private static final int MAX_RETAINED_BUFFER_SIZE = 1024 * 1024;
+
   @Getter
   private final HoodieWriteConfig writeConfig;
-  private final RowDataSerializer serializer;
+  private final RowType rowType;
   private final Function<MergeOnReadInputSplit, ClosableIterator<RowData>> splitIteratorFunc;
   private final Map<String, ExternalSpillableMap<String, byte[]>> cache;
+  private RowDataSerializer serializer;
+  private DataOutputSerializer imageBuffer;
 
   public CdcImageManager(
       RowType rowType,
       HoodieWriteConfig writeConfig,
       Function<MergeOnReadInputSplit, ClosableIterator<RowData>> splitIteratorFunc) {
-    this.serializer = new RowDataSerializer(rowType);
+    this.rowType = rowType;
     this.writeConfig = writeConfig;
     this.splitIteratorFunc = splitIteratorFunc;
     this.cache = new TreeMap<>();
@@ -102,9 +104,7 @@ public class CdcImageManager implements AutoCloseable {
       while (itr.hasNext()) {
         RowData row = itr.next();
         String recordKey = row.getString(HOODIE_RECORD_KEY_COL_POS).toString();
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
-        serializer.serialize(row, new BytesArrayOutputView(baos));
-        imageRecordsMap.put(recordKey, baos.toByteArray());
+        imageRecordsMap.put(recordKey, serializeImageRecord(row));
       }
     } catch (IOException | RuntimeException | Error e) {
       closeSuppressing(imageRecordsMap, e);
@@ -121,7 +121,7 @@ public class CdcImageManager implements AutoCloseable {
     ValidationUtils.checkState(bytes != null,
         () -> "Key " + recordKey + " does not exist in current file group image");
     try {
-      RowData row = serializer.deserialize(new BytesArrayInputView(bytes));
+      RowData row = getSerializer().deserialize(new BytesArrayInputView(bytes));
       row.setRowKind(rowKind);
       return row;
     } catch (IOException e) {
@@ -133,13 +133,42 @@ public class CdcImageManager implements AutoCloseable {
       String recordKey,
       Map<String, byte[]> imageCache,
       RowData row) {
-    ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
     try {
-      serializer.serialize(row, new BytesArrayOutputView(baos));
+      imageCache.put(recordKey, serializeImageRecord(row));
     } catch (IOException e) {
       throw new HoodieException("Failed to serialize image record for key: " + recordKey, e);
     }
-    imageCache.put(recordKey, baos.toByteArray());
+  }
+
+  private byte[] serializeImageRecord(RowData row) throws IOException {
+    if (imageBuffer == null) {
+      imageBuffer = new DataOutputSerializer(INITIAL_BUFFER_SIZE);
+    }
+    byte[] bytes = null;
+    try {
+      getSerializer().serialize(row, imageBuffer);
+      // Each cache entry must own its bytes across subsequent writes.
+      bytes = imageBuffer.getCopyOfBuffer();
+      return bytes;
+    } finally {
+      if (bytes == null || bytes.length > MAX_RETAINED_BUFFER_SIZE) {
+        // Flink's binary row writer can grow even if conversion fails before writing to imageBuffer.
+        imageBuffer = null;
+        serializer = null;
+      } else if (imageBuffer.getSharedBuffer().length > MAX_RETAINED_BUFFER_SIZE) {
+        // Flink can double the capacity past the limit even when the image itself fits.
+        imageBuffer = new DataOutputSerializer(bytes.length);
+      } else {
+        imageBuffer.clear();
+      }
+    }
+  }
+
+  private RowDataSerializer getSerializer() {
+    if (serializer == null) {
+      serializer = new RowDataSerializer(rowType);
+    }
+    return serializer;
   }
 
   public RowData removeImageRecord(
@@ -150,7 +179,7 @@ public class CdcImageManager implements AutoCloseable {
       return null;
     }
     try {
-      return serializer.deserialize(new BytesArrayInputView(bytes));
+      return getSerializer().deserialize(new BytesArrayInputView(bytes));
     } catch (IOException e) {
       throw new HoodieException("Failed to deserialize image record for key: " + recordKey, e);
     }
@@ -173,15 +202,13 @@ public class CdcImageManager implements AutoCloseable {
       }
     } finally {
       cache.clear();
+      imageBuffer = null;
+      serializer = null;
     }
     if (failure != null) {
       throw failure;
     }
   }
-
-  // -------------------------------------------------------------------------
-  //  I/O view adapters for RowDataSerializer
-  // -------------------------------------------------------------------------
 
   static final class BytesArrayInputView extends DataInputStream implements DataInputView {
     BytesArrayInputView(byte[] data) {
@@ -197,26 +224,6 @@ public class CdcImageManager implements AutoCloseable {
         }
         numBytes -= skipped;
       }
-    }
-  }
-
-  static final class BytesArrayOutputView extends DataOutputStream implements DataOutputView {
-    BytesArrayOutputView(ByteArrayOutputStream baos) {
-      super(baos);
-    }
-
-    @Override
-    public void skipBytesToWrite(int numBytes) throws IOException {
-      for (int i = 0; i < numBytes; i++) {
-        write(0);
-      }
-    }
-
-    @Override
-    public void write(DataInputView source, int numBytes) throws IOException {
-      byte[] buffer = new byte[numBytes];
-      source.readFully(buffer);
-      write(buffer);
     }
   }
 }
