@@ -209,7 +209,8 @@ public class SparkRDDWriteClient<T> extends
    */
   @Override
   public void bootstrap(Option<Map<String, String>> extraMetadata) {
-    initTable(WriteOperationType.UPSERT, Option.ofNullable(HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS)).bootstrap(context, extraMetadata);
+    registerOnlyBootstrapPartitions(
+        initTable(WriteOperationType.UPSERT, Option.ofNullable(HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS)).bootstrap(context, extraMetadata));
   }
 
   @Override
