@@ -18,6 +18,7 @@
 
 package org.apache.hudi.client.functional;
 
+import org.apache.hudi.avro.model.HoodieCleanMetadata;
 import org.apache.hudi.avro.model.HoodieFileStatus;
 import org.apache.hudi.bootstrap.SparkParquetBootstrapDataProvider;
 import org.apache.hudi.client.HoodieWriteResult;
@@ -33,8 +34,10 @@ import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieBootstrapConfig;
@@ -74,6 +77,7 @@ import java.util.stream.Collectors;
 import static org.apache.hudi.index.HoodieIndex.IndexType.INMEMORY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -467,6 +471,46 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * Unregistering a partition takes it out of the table without deleting its files. The cleaner then removes its
+   * replaced file groups from the metadata table, again without deleting the files where they live.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testUnregisterPartition(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    List<StoragePathInfo> hiveFiles = givenRegisteredAndNativePartition(tablePath, hivePath, metadataEnabled, false);
+
+    HoodieCleanMetadata cleanMetadata;
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, false))) {
+      ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION));
+      assertFalse(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
+      assertIds(readTable(tablePath, metadataEnabled), 1);
+      cleanMetadata = client.clean();
+    }
+
+    if (metadataEnabled) {
+      // The metadata table still lists the replaced files until they are cleaned; without it nothing lists them.
+      assertNotNull(cleanMetadata, "the replaced registered file groups are eligible to clean");
+      List<String> cleaned = cleanMetadata.getPartitionMetadata().get(REGISTERED_PARTITION).getSuccessDeleteFiles();
+      assertEquals(parquetFileCount(hiveFiles), cleaned.size(), cleaned.toString());
+      assertTrue(cleaned.stream().allMatch(ExternalFilePathUtil::isExternallyCreatedFile), cleaned.toString());
+      assertTrue(metadataTableFiles(tablePath, REGISTERED_PARTITION).isEmpty());
+    }
+    assertHiveFilesExist(hiveFiles);
+    assertIds(readTable(tablePath, metadataEnabled), 1);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, false))) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION)));
+      assertTrue(rootCauseMessage(e).contains("not registered"), rootCauseMessage(e));
+    }
+    // its files would get the file ids of the replaced file groups, and stay hidden
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("was unregistered at"), rootCauseMessage(e));
+  }
+
+  /**
    * Registration is repeatable with other partitions at other times; a partition already registered, or already under
    * the table, cannot be registered, and neither can a partition of another source base path.
    */
@@ -606,6 +650,33 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     }
   }
 
+  /**
+   * An unregistration that fails after writing its registry snapshot leaves the snapshot for a pending instant. Rolling
+   * it back deletes the snapshot, so the partition stays registered even once the instant is older than the timeline.
+   */
+  @Test
+  public void testRollbackOfUnregisteringCommitDeletesItsSnapshot() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, true, false))) {
+      String instantTime = client.startCommit(HoodieTimeline.REPLACE_COMMIT_ACTION);
+      HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+      metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
+          metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
+      ZeroCopyBootstrapRegistry.load(metaClient).withoutPartitions(Collections.singletonList(REGISTERED_PARTITION), instantTime).write(metaClient, instantTime);
+      StoragePath snapshot = new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH + "/" + instantTime + ".json");
+      assertTrue(storage.exists(snapshot));
+
+      client.rollback(instantTime);
+
+      assertFalse(storage.exists(snapshot));
+    }
+    assertTrue(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+  }
+
   private List<StoragePathInfo> givenRegisteredAndNativePartition(String tablePath, String hivePath, boolean metadataEnabled, boolean statsEnabled)
       throws Exception {
     writeHivePartition(hivePath, REGISTERED_PARTITION, 101, 102, 103);
@@ -621,10 +692,20 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
         .build();
   }
 
+  private List<StoragePathInfo> metadataTableFiles(String tablePath, String partition) throws Exception {
+    try (HoodieBackedTableMetadata tableMetadata = new HoodieBackedTableMetadata(context, storage, metadataConfig(true, false), tablePath, true)) {
+      return tableMetadata.getAllFilesInPartition(new StoragePath(tablePath, partition));
+    }
+  }
+
   private void assertHiveFilesExist(List<StoragePathInfo> hiveFiles) throws IOException {
     for (StoragePathInfo hiveFile : hiveFiles) {
       assertTrue(storage.exists(hiveFile.getPath()), "registered file must not be deleted: " + hiveFile.getPath());
     }
+  }
+
+  private static long parquetFileCount(List<StoragePathInfo> files) {
+    return files.stream().filter(file -> file.getPath().getName().endsWith(".parquet")).count();
   }
 
   private void register(String tablePath, String schema, boolean metadataEnabled, boolean statsEnabled, String externalBasePath, String... partitions) {
