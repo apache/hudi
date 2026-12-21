@@ -1,0 +1,109 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements.  See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License.  You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+# Zero-Copy Bootstrap Runbook
+
+How to register partitions of an existing parquet (Hive-style) table into a Hudi table in place, check the result, and
+take partitions out again. Design: [rfc-120.md](rfc-120.md).
+
+## 1. Before you start
+
+- The table is copy-on-write and partitioned; the source partitions use the same partition path layout
+  (for example `datestr=2022-01-01`).
+- All partitions to register live under one source root. It becomes the table's `hoodie.bootstrap.base.path`.
+- Turn off metadata indexes other than `files` for every writer of the table:
+  `hoodie.metadata.index.column.stats.enable=false`, `hoodie.metadata.index.partition.stats.enable=false`
+  (and the record-level, bloom filter, secondary and expression indexes if enabled).
+- Registering never reads the files, so the table schema must come from somewhere else: an earlier commit, the table's
+  create schema, or `hoodie.avro.schema` in the write config.
+- Do not delete or modify files under the source root while they are registered.
+
+## 2. Register partitions
+
+**At bootstrap (new table):**
+
+```properties
+hoodie.bootstrap.base.path=s3://bucket/source_table
+hoodie.bootstrap.mode.selector=org.apache.hudi.client.bootstrap.selector.RegisterOnlyBootstrapModeSelector
+hoodie.avro.schema=<table schema>
+```
+
+Run the bootstrap as usual (datasource `operation=bootstrap`, `call run_bootstrap(...)`, or HoodieStreamer
+`--run-bootstrap`). A custom selector can rewrite some partitions and register the rest in the same run.
+
+**Later (table with data):**
+
+```sql
+call register_zero_copy_bootstrap_partitions(
+  table => 'db.t',
+  partitions => 'datestr=2022-01-01,datestr=2022-01-02',
+  source_base_path => 's3://bucket/source_table',   -- only if the table has no bootstrap base path yet
+  options => 'hoodie.metadata.index.column.stats.enable=false,hoodie.metadata.index.partition.stats.enable=false');
+```
+
+To register by partition values instead of names, give a filter. Partitions already in the table are skipped, so
+the same call can run on a schedule (for example, register everything older than 90 days):
+
+```sql
+call register_zero_copy_bootstrap_partitions(table => 'db.t', partition_filter => "datestr <= '2021-12-31'", dry_run => true);
+```
+
+`dry_run => true` returns the matching partitions without registering them.
+
+Use `path => '<table path>'` instead of `table =>` for a table not in the catalog. Registration is rejected for a
+partition that is already registered, already exists under the table, or was unregistered recently (while the
+unregistering instant is still in the active timeline).
+
+Concurrent registrations need the usual multi-writer setup (a lock provider and optimistic concurrency control).
+
+## 3. Check the result
+
+- `.hoodie/.aux/.zero_copy_bootstrap/` holds one snapshot per registering instant; the latest completed lists every
+  registered partition.
+- `hoodie.properties` has `hoodie.bootstrap.zero.copy.enable=true` and `hoodie.bootstrap.base.path`.
+- Nothing appears under `<table>/<partition>` for a registered partition.
+- `select count(*) from db.t where datestr = '2022-01-01'` reads the source files. Hudi meta columns are null for
+  these rows.
+- Meta sync: the first sync adds all partitions; set `hoodie.meta.sync.incremental=false` to always sync the full list.
+
+## 4. Writing
+
+Registered partitions are read-only. Inserts, upserts, deletes, insert overwrite and drop partition that touch one fail
+with "registered by zero copy bootstrap and are read-only". Native partitions take writes as usual.
+
+## 5. Take a partition out
+
+```sql
+call unregister_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01');
+```
+
+The partition leaves the table; its files stay under the source root. With the metadata table, the next clean removes
+its entries. Nothing under the source root is ever deleted.
+
+## 6. Troubleshooting
+
+| Error | Cause | Fix |
+|---|---|---|
+| "supports only the files partition of the metadata table" | A metadata index other than `files` is enabled or exists | Turn the index off for every writer (section 1) |
+| "the schema must be provided in the write config" | Register-only bootstrap with no schema | Set `hoodie.avro.schema` |
+| "already registered" / "already exists under the table" | The partition is in the table already | Leave it out |
+| "can only be registered from the table's bootstrap base path" | Another source root | Move or register from the configured root |
+| "set hoodie.allow.empty.commit=true" | Empty commits disabled | Enable them for the registering writer |
+
+## Limits
+
+Copy-on-write, partitioned tables, Spark only; read-only registered partitions; metadata table `files` partition only;
+one source root per table; readers from earlier Hudi releases and other engines do not see registered partitions.
