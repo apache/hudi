@@ -989,7 +989,7 @@ class TestHoodieTableMetadataUtil {
     Method method = HoodieTableMetadataUtil.class.getDeclaredMethod(
         "getRollbackedCommits",
         HoodieInstant.class,
-        HoodieActiveTimeline.class,
+        HoodieTimeline.class,
         InstantGenerator.class);
     method.setAccessible(true);
 
