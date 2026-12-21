@@ -23,11 +23,14 @@ import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.io.storage.HoodieSparkParquetReader.ENABLE_LOGICAL_TIMESTAMP_REPAIR
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.FileStatus
 import org.apache.hadoop.mapred.FileSplit
 import org.apache.hadoop.mapreduce.{JobID, TaskAttemptID, TaskID, TaskType}
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
+import org.apache.parquet.HadoopReadOptions
 import org.apache.parquet.filter2.compat.FilterCompat
 import org.apache.parquet.filter2.predicate.FilterApi
+import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.{ParquetInputFormat, ParquetRecordReader}
 import org.apache.parquet.hadoop.metadata.{FileMetaData, ParquetMetadata}
 import org.apache.parquet.schema.SchemaRepair
@@ -37,10 +40,16 @@ import org.apache.spark.sql.catalyst.expressions.JoinedRow
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FileFormat, PartitionedFile, RecordReaderIterator, SparkColumnarFileReader}
-import org.apache.spark.sql.execution.datasources.parquet.Spark35ParquetReader.repairFooterSchema
+import org.apache.spark.sql.execution.datasources.parquet.Spark35ParquetReader.{readFooter, repairFooterSchema}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types.StructType
+import org.slf4j.LoggerFactory
+
+import java.io.{FileNotFoundException, InterruptedIOException}
+import java.nio.channels.ClosedByInterruptException
+
+import scala.util.control.NonFatal
 
 class Spark35ParquetReader(enableVectorizedReader: Boolean,
                            datetimeRebaseModeInRead: String,
@@ -93,6 +102,17 @@ class Spark35ParquetReader(enableVectorizedReader: Boolean,
                                 filters: scala.Seq[Filter],
                                 sharedConf: Configuration,
                                 tableSchemaOpt: org.apache.hudi.common.util.Option[org.apache.parquet.schema.MessageType]): Iterator[InternalRow] = {
+    doRead(file, None, requiredSchema, partitionSchema, internalSchemaOpt, filters, sharedConf, tableSchemaOpt)
+  }
+
+  override protected def doRead(file: PartitionedFile,
+                                fileLength: Option[Long],
+                                requiredSchema: StructType,
+                                partitionSchema: StructType,
+                                internalSchemaOpt: org.apache.hudi.common.util.Option[InternalSchema],
+                                filters: scala.Seq[Filter],
+                                sharedConf: Configuration,
+                                tableSchemaOpt: org.apache.hudi.common.util.Option[org.apache.parquet.schema.MessageType]): Iterator[InternalRow] = {
     assert(file.partitionValues.numFields == partitionSchema.size)
 
     val filePath = file.toPath
@@ -105,9 +125,9 @@ class Spark35ParquetReader(enableVectorizedReader: Boolean,
       // When there are vectorized reads, we can avoid reading the footer twice by reading
       // all row groups in advance and filter row groups according to filters that require
       // push down (no need to read the footer metadata again).
-      ParquetFooterReader.readFooter(sharedConf, file, ParquetFooterReader.WITH_ROW_GROUPS)
+      readFooter(sharedConf, file, fileLength, ParquetFooterReader.WITH_ROW_GROUPS)
     } else {
-      ParquetFooterReader.readFooter(sharedConf, file, ParquetFooterReader.SKIP_ROW_GROUPS)
+      readFooter(sharedConf, file, fileLength, ParquetFooterReader.SKIP_ROW_GROUPS)
     }
 
     val fileFooter = if (enableLogicalTimestampRepair) {
@@ -246,6 +266,42 @@ class Spark35ParquetReader(enableVectorizedReader: Boolean,
 }
 
 object Spark35ParquetReader extends SparkParquetReaderBuilder {
+  private val LOG = LoggerFactory.getLogger(classOf[Spark35ParquetReader])
+
+  /**
+   * Reads the footer of a parquet file. Given the file's length, the file is opened without
+   * looking up its status; if the footer cannot be read at that length, the status is looked up.
+   */
+  private[parquet] def readFooter(conf: Configuration,
+                                  file: PartitionedFile,
+                                  fileLength: Option[Long],
+                                  skipRowGroups: Boolean): ParquetMetadata = {
+    fileLength match {
+      case Some(length) =>
+        val filePath = file.toPath
+        val filter = if (skipRowGroups) {
+          ParquetMetadataConverter.SKIP_ROW_GROUPS
+        } else {
+          HadoopReadOptions.builder(conf, filePath)
+            .withRange(file.start, file.start + file.length)
+            .build()
+            .getMetadataFilter
+        }
+        try {
+          ParquetFooterReader.readFooter(conf, new FileStatus(length, false, 0, 0, 0, filePath), filter)
+        } catch {
+          // A missing file, a timeout or a killed task, not a wrong length
+          case e@(_: FileNotFoundException | _: InterruptedIOException | _: ClosedByInterruptException) => throw e
+          case NonFatal(e) =>
+            // A listed length that does not match the file reads past its end or finds no parquet tail there.
+            LOG.warn(s"Failed to read the footer of $filePath with the listed length $length, looking up the file status", e)
+            ParquetFooterReader.readFooter(conf, file, skipRowGroups)
+        }
+      case None =>
+        ParquetFooterReader.readFooter(conf, file, skipRowGroups)
+    }
+  }
+
   /**
    * Get parquet file reader
    *
