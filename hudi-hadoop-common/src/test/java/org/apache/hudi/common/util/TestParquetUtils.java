@@ -60,6 +60,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Paths;
@@ -188,10 +189,12 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
   }
 
   /**
-   * The reads given the file length return what the reads given only the file path return.
+   * The reads given the file length return what the reads given only the file path return, also when the recorded
+   * length is wrong.
    */
-  @Test
-  void testReadsWithKnownFileLength() throws Exception {
+  @ParameterizedTest
+  @ValueSource(doubles = {1.0, 2.0, 0.9})
+  void testReadsWithKnownFileLength(double recordedLengthRatio) throws Exception {
     List<String> rowKeys = new ArrayList<>();
     Set<String> filter = new HashSet<>();
     for (int i = 0; i < 100; i++) {
@@ -206,7 +209,9 @@ public class TestParquetUtils extends HoodieCommonTestHarness {
     writeParquetFile(BloomFilterTypeCode.DYNAMIC_V0.name(), filePath, rowKeys);
     HoodieStorage storage = HoodieTestUtils.getStorage(filePath);
     StoragePath path = new StoragePath(filePath);
-    StoragePathInfo pathInfo = storage.getPathInfo(path);
+    StoragePathInfo actualPathInfo = storage.getPathInfo(path);
+    StoragePathInfo pathInfo = new StoragePathInfo(path, (long) (actualPathInfo.getLength() * recordedLengthRatio),
+        false, (short) 0, 0, 0);
 
     assertEquals(parquetUtils.readBloomFilterFromMetadata(storage, path).serializeToString(),
         parquetUtils.readBloomFilterFromMetadata(storage, pathInfo).serializeToString());

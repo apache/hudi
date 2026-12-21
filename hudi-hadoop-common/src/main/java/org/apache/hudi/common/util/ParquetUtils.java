@@ -39,6 +39,7 @@ import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.MetadataNotFoundException;
+import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
@@ -91,6 +92,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -108,6 +110,8 @@ import static org.apache.parquet.format.converter.ParquetMetadataConverter.SKIP_
  */
 @Slf4j
 public class ParquetUtils extends FileFormatUtils {
+
+  private static final AtomicBoolean KNOWN_LENGTH_FAILURE_LOGGED = new AtomicBoolean(false);
 
   /**
    * Whether the write config asks for the legacy two-level Parquet list layout, through
@@ -271,8 +275,43 @@ public class ParquetUtils extends FileFormatUtils {
     try {
       Configuration conf = storage.newInstance(parquetFileInfo.getPath(), storage.getConf()).getConf().unwrapAs(Configuration.class);
       return ParquetFileReader.readFooter(toInputFile(parquetFileHadoopPath, parquetFileInfo.getLength(), conf), metadataFilter);
-    } catch (IOException e) {
-      throw new HoodieIOException("Failed to read footer for parquet " + parquetFileHadoopPath, e);
+    } catch (IOException | RuntimeException e) {
+      logKnownLengthReadFailure(parquetFileHadoopPath, parquetFileInfo.getLength(), e);
+      return readMetadata(storage, parquetFileInfo.getPath(), metadataFilter);
+    }
+  }
+
+  /**
+   * Logs a failed open of a parquet file given its length, which the caller then opens by path: the size an older
+   * writer recorded for a base file can be wrong. Only the first failure in the JVM is a warning.
+   */
+  private static void logKnownLengthReadFailure(Object filePath, long fileLength, Exception e) {
+    if (KNOWN_LENGTH_FAILURE_LOGGED.compareAndSet(false, true)) {
+      log.warn("Failed to open parquet file {} with the recorded length {}, opening it by path; later such failures "
+          + "are logged at debug level", filePath, fileLength, e);
+    } else {
+      log.debug("Failed to open parquet file {} with the recorded length {}, opening it by path: {}", filePath,
+          fileLength, e.toString());
+    }
+  }
+
+  /**
+   * Opens the file and reads its first record, given its length when known and by path when that open fails.
+   *
+   * @return the reader and its first record, null when the file has none
+   */
+  private static Pair<ParquetReader<GenericRecord>, GenericRecord> openAvroReader(Path filePath, Option<Long> fileLength,
+                                                                                  Configuration conf) throws IOException {
+    ParquetReader<GenericRecord> reader = buildAvroReader(filePath, fileLength, conf);
+    try {
+      return Pair.of(reader, reader.read());
+    } catch (IOException | RuntimeException e) {
+      FileIOUtils.closeQuietly(reader);
+      if (!fileLength.isPresent()) {
+        throw e;
+      }
+      logKnownLengthReadFailure(filePath, fileLength.get(), e);
+      return openAvroReader(filePath, Option.empty(), conf);
     }
   }
 
@@ -330,8 +369,14 @@ public class ParquetUtils extends FileFormatUtils {
     AvroReadSupport.setRequestedProjection(conf, readSchema.toAvroSchema());
     Set<Pair<String, Long>> rowKeys = new HashSet<>();
     long rowPosition = 0;
-    try (ParquetReader reader = buildAvroReader(filePath, fileLength, conf)) {
-      Object obj = reader.read();
+    Pair<ParquetReader<GenericRecord>, GenericRecord> opened;
+    try {
+      opened = openAvroReader(filePath, fileLength, conf);
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to read row keys from Parquet " + filePath, e);
+    }
+    try (ParquetReader reader = opened.getLeft()) {
+      Object obj = opened.getRight();
       while (obj != null) {
         if (obj instanceof GenericRecord) {
           Object recordKeyValue = ((GenericRecord) obj).get(HoodieRecord.RECORD_KEY_METADATA_FIELD);
@@ -379,7 +424,23 @@ public class ParquetUtils extends FileFormatUtils {
   @Override
   public ClosableIterator<HoodieKey> getHoodieKeyIterator(HoodieStorage storage, StoragePathInfo fileInfo,
                                                           Option<BaseKeyGenerator> keyGeneratorOpt, Option<String> partitionPath) {
-    return getHoodieKeyIterator(storage, fileInfo.getPath(), Option.of(fileInfo.getLength()), keyGeneratorOpt, partitionPath);
+    ClosableIterator<HoodieKey> keys = null;
+    try {
+      keys = getHoodieKeyIterator(storage, fileInfo.getPath(), Option.of(fileInfo.getLength()), keyGeneratorOpt, partitionPath);
+      // opens the file, which is where a wrong length fails
+      keys.hasNext();
+      return keys;
+    } catch (RuntimeException e) {
+      if (keys != null) {
+        try {
+          keys.close();
+        } catch (RuntimeException closeFailure) {
+          e.addSuppressed(closeFailure);
+        }
+      }
+      logKnownLengthReadFailure(fileInfo.getPath(), fileInfo.getLength(), e);
+      return getHoodieKeyIterator(storage, fileInfo.getPath(), Option.empty(), keyGeneratorOpt, partitionPath);
+    }
   }
 
   private ClosableIterator<HoodieKey> getHoodieKeyIterator(HoodieStorage storage, StoragePath filePath, Option<Long> fileLength,
