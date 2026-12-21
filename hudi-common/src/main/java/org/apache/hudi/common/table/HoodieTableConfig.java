@@ -331,6 +331,14 @@ public class HoodieTableConfig extends HoodieConfig {
       .noDefaultValue()
       .withDocumentation("Base path of the dataset that needs to be bootstrapped as a Hudi table");
 
+  public static final ConfigProperty<Boolean> ZERO_COPY_BOOTSTRAP_ENABLE = ConfigProperty
+      .key("hoodie.bootstrap.zero.copy.enable")
+      .defaultValue(false)
+      .sinceVersion("1.3.0")
+      .withDocumentation("Whether the table has partitions registered by zero copy bootstrap. Such a partition is read in "
+          + "place from another base path: nothing is copied or written under the table for it, and its files are recorded "
+          + "under .hoodie/.aux/.zero_copy_bootstrap.");
+
   /**
    * @deprecated since 1.3.0, use {@link #META_FIELDS_MODE} instead. {@code true} maps to
    * {@link MetaFieldsMode#ALL} and {@code false} maps to {@link MetaFieldsMode#NONE}. This property
@@ -1218,6 +1226,10 @@ public class HoodieTableConfig extends HoodieConfig {
 
   public Option<String> getBootstrapBasePath() {
     return Option.ofNullable(getString(BOOTSTRAP_BASE_PATH));
+  }
+
+  public boolean isZeroCopyBootstrapEnabled() {
+    return getBooleanOrDefault(ZERO_COPY_BOOTSTRAP_ENABLE);
   }
 
   public Option<HoodieSchema> getTableCreateSchema() {

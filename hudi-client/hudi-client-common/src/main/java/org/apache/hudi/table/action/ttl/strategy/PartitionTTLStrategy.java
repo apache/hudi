@@ -18,6 +18,7 @@
 
 package org.apache.hudi.table.action.ttl.strategy;
 
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.StringUtils;
@@ -29,6 +30,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Strategy for partition-level ttl management.
@@ -67,6 +69,11 @@ public abstract class PartitionTTLStrategy implements TTLStrategy, Serializable 
       partitionsForTTL = FSUtils.getAllPartitionPaths(hoodieTable.getContext(), hoodieTable.getMetaClient(), writeConfig.getMetadataConfig());
     } else {
       partitionsForTTL = Arrays.asList(partitionSelected.split(","));
+    }
+    if (hoodieTable.getMetaClient().getTableConfig().isZeroCopyBootstrapEnabled()) {
+      // partitions registered by zero copy bootstrap are read-only: they are unregistered, never expired
+      ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient());
+      partitionsForTTL = partitionsForTTL.stream().filter(partition -> !registry.contains(partition)).collect(Collectors.toList());
     }
     log.info("Get partitions for ttl cost {} ms", timer.endTimer());
     return partitionsForTTL;
