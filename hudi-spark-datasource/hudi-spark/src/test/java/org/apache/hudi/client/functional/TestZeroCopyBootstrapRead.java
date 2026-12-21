@@ -18,10 +18,15 @@
 
 package org.apache.hudi.client.functional;
 
+import org.apache.hudi.avro.model.HoodieFileStatus;
 import org.apache.hudi.avro.model.HoodieRollbackRequest;
+import org.apache.hudi.bootstrap.SparkParquetBootstrapDataProvider;
 import org.apache.hudi.client.HoodieWriteResult;
 import org.apache.hudi.client.SparkRDDWriteClient;
+import org.apache.hudi.client.bootstrap.BootstrapMode;
 import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
+import org.apache.hudi.client.bootstrap.selector.BootstrapModeSelector;
+import org.apache.hudi.client.bootstrap.selector.RegisterOnlyBootstrapModeSelector;
 import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -41,12 +46,15 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.testutils.InProcessTimeGenerator;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.config.HoodieBootstrapConfig;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieTTLConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.hadoop.HoodieParquetInputFormat;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.keygen.SimpleKeyGenerator;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -1024,6 +1032,91 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     return reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
   }
 
+  /**
+   * Bootstrap with {@link RegisterOnlyBootstrapModeSelector} registers every partition of the bootstrap base path. Their
+   * files are never opened, so the schema comes from the write config.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRegisterOnlyBootstrap(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 103);
+    createBootstrapTable(tablePath, hivePath);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, metadataEnabled, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      client.bootstrap(Option.empty());
+    }
+
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02")),
+        ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+    assertFalse(storage.exists(new StoragePath(tablePath, "datestr=2022-01-01")));
+    assertIds(readTable(tablePath, metadataEnabled), 101, 102, 103);
+    assertIds(readTable(tablePath, metadataEnabled).where("datestr = '2022-01-02'"), 103);
+
+    // bootstrapping again registers only the partitions not registered yet; their files are never read for a schema
+    writeHivePartition(hivePath, "datestr=2022-01-03", 104);
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, null, metadataEnabled, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      Exception e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
+      assertTrue(rootCauseMessage(e).contains("schema must be provided"), rootCauseMessage(e));
+    }
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, metadataEnabled, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      client.bootstrap(Option.empty());
+      // nothing left to register: a no-op
+      client.bootstrap(Option.empty());
+    }
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02", "datestr=2022-01-03")),
+        ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+    assertIds(readTable(tablePath, metadataEnabled), 101, 102, 103, 104);
+  }
+
+  /**
+   * One bootstrap rewrites some partitions and registers others. The schema is read from a rewritten partition only:
+   * the registered partition holds a file that is not parquet at all, standing in for an archived object.
+   */
+  @Test
+  public void testBootstrapMixingFullRecordAndRegisterOnly() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    sparkSession.createDataFrame(Arrays.asList(RowFactory.create(1, "alice", "2026-10-01"), RowFactory.create(2, "bob", "2026-10-01")), TABLE_SCHEMA)
+        .write().mode(SaveMode.Overwrite).parquet(new StoragePath(hivePath, "datestr=2026-10-01").toString());
+    StoragePath unreadable = new StoragePath(hivePath, "datestr=2021-01-01/part-00000-archived.parquet");
+    try (OutputStream out = storage.create(unreadable, true)) {
+      out.write("not a parquet file".getBytes(StandardCharsets.UTF_8));
+    }
+    createBootstrapTable(tablePath, hivePath);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, null, true, FullRecordUnlessColdSelector.class.getName()))) {
+      client.bootstrap(Option.empty());
+    }
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertEquals(Collections.singleton("datestr=2021-01-01"), ZeroCopyBootstrapRegistry.load(metaClient).getPartitionPaths());
+    assertTrue(storage.exists(new StoragePath(tablePath, "datestr=2026-10-01")), "the full record partition is rewritten under the table");
+    assertMetadataTableFilesUnder(tablePath, "datestr=2021-01-01", new StoragePath(hivePath, "datestr=2021-01-01"));
+    assertIds(readTable(tablePath, true).where("datestr = '2026-10-01'"), 1, 2);
+  }
+
+  /**
+   * Rewrites every partition except the cold ones of 2021, which it registers in place.
+   */
+  public static class FullRecordUnlessColdSelector extends BootstrapModeSelector {
+    public FullRecordUnlessColdSelector(HoodieWriteConfig writeConfig) {
+      super(writeConfig);
+    }
+
+    @Override
+    public Map<BootstrapMode, List<String>> select(List<Pair<String, List<HoodieFileStatus>>> partitions) {
+      return partitions.stream().map(Pair::getKey).collect(Collectors.groupingBy(
+          partition -> partition.startsWith("datestr=2021") ? BootstrapMode.REGISTER_ONLY : BootstrapMode.FULL_RECORD));
+    }
+  }
+
   private List<StoragePathInfo> givenRegisteredAndNativePartition(String tablePath, String hivePath, boolean metadataEnabled, boolean statsEnabled)
       throws Exception {
     writeHivePartition(hivePath, REGISTERED_PARTITION, 101, 102, 103);
@@ -1070,6 +1163,42 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
         .setPartitionFields("datestr")
         .setHiveStylePartitioningEnable(true)
         .initTable(storageConf, tablePath);
+  }
+
+  private void createBootstrapTable(String tablePath, String hivePath) throws IOException {
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName(TABLE_NAME)
+        .setRecordKeyFields("id")
+        .setPartitionFields("datestr")
+        .setHiveStylePartitioningEnable(true)
+        .setBootstrapBasePath(hivePath)
+        .initTable(storageConf, tablePath);
+  }
+
+  private HoodieWriteConfig bootstrapConfig(String tablePath, String hivePath, String schema, boolean metadataEnabled, String selector) {
+    HoodieWriteConfig.Builder builder = HoodieWriteConfig.newBuilder()
+        .withPath(tablePath)
+        .forTable(TABLE_NAME)
+        .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(INMEMORY).build())
+        .withEmbeddedTimelineServerEnabled(false)
+        .withMetadataConfig(metadataConfig(metadataEnabled, false))
+        .withBootstrapConfig(HoodieBootstrapConfig.newBuilder()
+            .withBootstrapBasePath(hivePath)
+            .withBootstrapModeSelector(selector)
+            .withFullBootstrapInputProvider(SparkParquetBootstrapDataProvider.class.getName())
+            .withBootstrapParallelism(2)
+            .build());
+    if (schema != null) {
+      builder.withSchema(schema);
+    }
+    builder.withProps(Collections.singletonMap("hoodie.datasource.write.recordkey.field", "id"));
+    builder.withProps(Collections.singletonMap("hoodie.datasource.write.partitionpath.field", "datestr"));
+    builder.withProps(Collections.singletonMap("hoodie.datasource.write.hive_style_partitioning", "true"));
+    builder.withProps(Collections.singletonMap("hoodie.datasource.write.keygenerator.class", SimpleKeyGenerator.class.getName()));
+    builder.withProps(Collections.singletonMap("hoodie.datasource.write.precombine.field", "id"));
+    builder.withProps(Collections.singletonMap("hoodie.table.ordering.fields", "id"));
+    return builder.build();
   }
 
   private void assertMetadataTableFilesUnder(String tablePath, String partition, StoragePath expectedDirectory) throws Exception {
