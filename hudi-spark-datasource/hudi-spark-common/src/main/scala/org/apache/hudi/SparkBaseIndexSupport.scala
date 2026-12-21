@@ -24,6 +24,7 @@ import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.model.{FileSlice, HoodieIndexDefinition}
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.util.collection.Pair
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
 import org.apache.hudi.keygen.{KeyGenerator, KeyGenUtils}
 import org.apache.hudi.metadata.{HoodieMetadataPayload, HoodieTableMetadata}
@@ -146,6 +147,23 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
     val rows = indexDf.select(indexDf.col(HoodieMetadataPayload.COLUMN_STATS_FIELD_FILE_NAME), candidateFilter).collect()
     // A NULL verdict excludes the row, as it would in a WHERE clause
     (rows.map(_.getString(0)).toSet, rows.filter(row => !row.isNullAt(1) && row.getBoolean(1)).map(_.getString(0)).toSet)
+  }
+
+  /**
+   * Returns the names of the files whose bloom filter in the given metadata partition might contain any of the keys.
+   * A file without a bloom filter is kept. The bloom filters are fetched in batches of files, and each batch is one
+   * lookup that reads each index file group once however many files of the batch it holds.
+   */
+  protected def getCandidateFilesFromBloomFilters(bloomFilterPartition: String,
+                                                  partitionAndFileNames: Seq[(String, String)],
+                                                  keys: Seq[String]): Set[String] = {
+    partitionAndFileNames.grouped(SparkBaseIndexSupport.BLOOM_FILTER_LOOKUP_MAX_FILES_PER_BATCH).flatMap { batch =>
+      val bloomFilters = metadataTable.getBloomFilters(
+        batch.map { case (partition, fileName) => Pair.of(partition, fileName) }.asJava, bloomFilterPartition)
+      batch.filter { case (partition, fileName) =>
+        Option(bloomFilters.get(Pair.of(partition, fileName))).forall(bloomFilter => keys.exists(bloomFilter.mightContain))
+      }.map(_._2)
+    }.toSet
   }
 
   /**
@@ -296,4 +314,8 @@ abstract class SparkBaseIndexSupport(spark: SparkSession,
 // Keep PredicateHelper's Logging trait out of the index support class hierarchy.
 private object SparkBaseIndexSupport extends PredicateHelper {
   def splitConjuncts(expression: Expression): Seq[Expression] = splitConjunctivePredicates(expression)
+
+  // Bounds the bloom filters held on the driver at once: one per file, about 300 KB each with the default
+  // hoodie.index.bloom.num_entries and more for a larger setting or a dynamic filter that grew.
+  private val BLOOM_FILTER_LOOKUP_MAX_FILES_PER_BATCH = 64
 }
