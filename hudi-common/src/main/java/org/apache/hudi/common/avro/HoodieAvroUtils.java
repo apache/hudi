@@ -1526,7 +1526,9 @@ public class HoodieAvroUtils {
     }
     if (readerSchema.getLogicalType() != null) {
       // check if logical types are equal
-      return !readerSchema.getLogicalType().equals(writerSchema.getLogicalType());
+      // A decimal of the same precision and scale still needs a rewrite when it is stored differently
+      return !readerSchema.getLogicalType().equals(writerSchema.getLogicalType())
+          || needsDecimalRewrite(writerSchema, readerSchema);
     }
     switch (readerSchema.getType()) {
       case RECORD:
