@@ -19,6 +19,7 @@
 package org.apache.hudi.table.action.commit;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -56,6 +57,7 @@ public class SparkDeletePartitionCommitActionExecutor<T>
   @Override
   public HoodieWriteMetadata<HoodieData<WriteStatus>> execute() {
     DeletePartitionUtils.checkForPendingTableServiceActions(table, partitions);
+    ZeroCopyBootstrapPartitionRegistrar.validateWritePartitions(table.getMetaClient(), partitions, WriteOperationType.DELETE_PARTITION);
 
     try {
       HoodieTimer timer = HoodieTimer.start();

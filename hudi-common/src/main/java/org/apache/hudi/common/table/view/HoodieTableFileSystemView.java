@@ -194,6 +194,15 @@ public class HoodieTableFileSystemView extends IncrementalTimelineSyncFileSystem
   }
 
   /**
+   * Create a file system view with the given files of each relative partition path, for files that may live outside the table.
+   */
+  public HoodieTableFileSystemView(HoodieTableMetaClient metaClient, HoodieTimeline visibleActiveTimeline,
+                                   Map<String, List<StoragePathInfo>> partitionToPathInfos) {
+    this(new NoOpTableMetadata(), metaClient, visibleActiveTimeline);
+    partitionToPathInfos.forEach(this::addFilesToView);
+  }
+
+  /**
    * This method is only used when this object is deserialized in a spark executor.
    *
    * @deprecated

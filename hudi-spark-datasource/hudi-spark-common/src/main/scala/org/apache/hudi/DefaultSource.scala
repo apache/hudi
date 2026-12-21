@@ -20,6 +20,7 @@ package org.apache.hudi
 import org.apache.hudi.DataSourceReadOptions._
 import org.apache.hudi.DataSourceWriteOptions.{BOOTSTRAP_OPERATION_OPT_VAL, OPERATION, STREAMING_CHECKPOINT_IDENTIFIER}
 import org.apache.hudi.cdc.HoodieCDCFileIndex
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.config.HoodieStorageConfig
 import org.apache.hudi.common.model.HoodieTableType.{COPY_ON_WRITE, MERGE_ON_READ}
 import org.apache.hudi.common.model.WriteConcurrencyMode
@@ -308,7 +309,7 @@ object DefaultSource {
                      schema: StructType,
                      parameters: Map[String, String]): BaseRelation = {
     val tableType = metaClient.getTableType
-    val isBootstrappedTable = metaClient.getTableConfig.getBootstrapBasePath.isPresent
+    val isBootstrappedTable = ZeroCopyBootstrapRegistry.needsBootstrapReadPath(metaClient)
     val queryType = SparkConfigUtils.getStringWithAltKeys(parameters, QUERY_TYPE)
     val isCdcQuery = queryType == QUERY_TYPE_INCREMENTAL_OPT_VAL &&
       parameters.get(INCREMENTAL_FORMAT.key).contains(INCREMENTAL_FORMAT_CDC_VAL)
