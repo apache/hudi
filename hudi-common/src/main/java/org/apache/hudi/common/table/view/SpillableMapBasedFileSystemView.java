@@ -29,7 +29,6 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
-import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -41,7 +40,6 @@ import java.io.File;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -206,20 +204,6 @@ public class SpillableMapBasedFileSystemView extends HoodieTableFileSystemView {
   @Override
   public Stream<HoodieFileGroup> fetchAllStoredFileGroups() {
     return ((ExternalSpillableMap) partitionToFileGroupsMap).valueStream().flatMap(fg -> ((List<HoodieFileGroup>) fg).stream());
-  }
-
-  @Override
-  protected void removeReplacedFileIdsAtInstants(Set<String> instants) {
-    //TODO should we make this more efficient by having reverse mapping of instant to file group id?
-    Stream<HoodieFileGroupId> fileIdsToRemove = fgIdToReplaceInstants.entrySet().stream().map(entry -> {
-      if (instants.contains(entry.getValue().requestedTime())) {
-        return Option.of(entry.getKey());
-      } else {
-        return Option.ofNullable((HoodieFileGroupId) null);
-      }
-    }).filter(Option::isPresent).map(Option::get);
-
-    fileIdsToRemove.forEach(fileGroupId -> fgIdToReplaceInstants.remove(fileGroupId));
   }
 
   @Override
