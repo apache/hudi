@@ -30,6 +30,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.testutils.InProcessTimeGenerator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
@@ -489,6 +490,47 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), metadataEnabled, false, basePath + "/other_source", "datestr=2021-01-01"));
     assertTrue(rootCauseMessage(e).contains("bootstrap base path"), rootCauseMessage(e));
     assertIds(readTable(tablePath, metadataEnabled), 1, 2, 101, 102, 103);
+  }
+
+  /**
+   * A registration fails at commit when one requested after it has completed, so registry snapshots always complete in
+   * the order their instants were requested.
+   */
+  @Test
+  public void testRegistrationFailsWhenALaterOneCompletedFirst() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createTable(tablePath);
+    String earlierInstant = InProcessTimeGenerator.createNewInstantTime();
+
+    register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION);
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    String registeringInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
+    Exception e = assertThrows(Exception.class,
+        () -> ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(metaClient, earlierInstant));
+    assertTrue(rootCauseMessage(e).contains("registered or unregistered concurrently"), rootCauseMessage(e));
+    ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(metaClient, registeringInstant);
+  }
+
+  /**
+   * A partition written by a commit that completed after it was checked cannot be registered: the commit is checked
+   * again under the lock.
+   */
+  @Test
+  public void testRegistrationFailsWhenPartitionWrittenSinceChecked() throws Exception {
+    String tablePath = tablePath();
+    writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    HoodieTimeline checked = reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+
+    writeRows(tablePath, true, false, SaveMode.Append, RowFactory.create(2, "bob", "2022-01-01"));
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    Exception e = assertThrows(Exception.class, () -> ZeroCopyBootstrapPartitionRegistrar.validateNotWrittenSince(
+        metaClient, checked, Collections.singletonList(REGISTERED_PARTITION)));
+    assertTrue(rootCauseMessage(e).contains("while being registered"), rootCauseMessage(e));
+    ZeroCopyBootstrapPartitionRegistrar.validateNotWrittenSince(metaClient, checked, Collections.singletonList("datestr=2022-01-02"));
   }
 
   /**

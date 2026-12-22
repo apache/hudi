@@ -31,9 +31,11 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
@@ -101,6 +103,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     validateTable(metaClient);
     validateWriteConfig(writeClient.getConfig(), metaClient);
     validateOnlyFilesMetadataPartition(metaClient);
+    // commits completed by now are covered by the checks below; later ones are checked at commit, under the lock
+    HoodieTimeline checkedCommits = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
     validateRegistrable(writeClient.getEngineContext(), metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
     metaClient = enableZeroCopyBootstrap(metaClient, sourceBasePath);
 
@@ -128,6 +132,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     writeClient.commitStats(instantTime, writeStats, Option.of(Collections.singletonMap(REGISTRATION_KEY, "true")),
         HoodieTimeline.REPLACE_COMMIT_ACTION, Collections.emptyMap(), Option.of((lockedMetaClient, metadata) -> {
           HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(lockedMetaClient);
+          ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
+          validateNotWrittenSince(latestMetaClient, checkedCommits, partitions);
           ZeroCopyBootstrapRegistry latest = ZeroCopyBootstrapRegistry.load(latestMetaClient);
           validateNotRegistered(latest, partitions);
           // name the partitions even without files, so that incremental meta sync adds them
@@ -292,6 +298,29 @@ public class ZeroCopyBootstrapPartitionRegistrar {
             + "; it cannot be registered again while that instant is in the active timeline");
       }
     }
+  }
+
+  /**
+   * Fails when a commit completed after the partitions were checked wrote to one of them: it would be hidden once the
+   * partition is read from the source.
+   */
+  @VisibleForTesting
+  public static void validateNotWrittenSince(HoodieTableMetaClient metaClient, HoodieTimeline checkedCommits, List<String> partitions) {
+    Set<String> registering = new HashSet<>(partitions);
+    HoodieTimeline completed = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+    completed.getInstantsAsStream().filter(instant -> !checkedCommits.containsInstant(instant.requestedTime())).forEach(instant -> {
+      HoodieCommitMetadata metadata;
+      try {
+        metadata = TimelineUtils.getCommitMetadata(instant, completed);
+      } catch (IOException e) {
+        throw new HoodieIOException("Failed to read " + instant, e);
+      }
+      List<String> written = metadata.getPartitionToWriteStats().keySet().stream().filter(registering::contains).collect(Collectors.toList());
+      if (!written.isEmpty()) {
+        throw new HoodieException("Partitions " + written + " were written by instant " + instant.requestedTime()
+            + " while being registered; they already exist under the table");
+      }
+    });
   }
 
   private static void validateNotRegistered(ZeroCopyBootstrapRegistry registry, List<String> partitions) {

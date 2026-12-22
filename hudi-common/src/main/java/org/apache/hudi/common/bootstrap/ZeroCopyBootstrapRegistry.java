@@ -22,7 +22,6 @@ import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantComparison;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
@@ -125,6 +124,29 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    */
   public static boolean changesRegistration(HoodieCommitMetadata metadata) {
     return isRegistrationCommit(metadata) || "true".equals(metadata.getMetadata(UNREGISTRATION_KEY));
+  }
+
+  /**
+   * Fails when a registration or unregistration requested after the given instant has already completed. Snapshots
+   * then complete in the order their instants were requested, so the latest one by instant time holds the full
+   * registry, also once instants are archived. Call under the commit lock, with a reloaded timeline.
+   */
+  public static void validateNoLaterRegistrationCompleted(HoodieTableMetaClient metaClient, String instantTime) {
+    metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().findInstantsAfter(instantTime)
+        .getInstantsAsStream()
+        .filter(instant -> HoodieTimeline.REPLACE_COMMIT_ACTION.equals(instant.getAction()))
+        .forEach(instant -> {
+          HoodieCommitMetadata metadata;
+          try {
+            metadata = metaClient.getActiveTimeline().readReplaceCommitMetadata(instant);
+          } catch (IOException e) {
+            throw new HoodieIOException("Failed to read " + instant, e);
+          }
+          if (changesRegistration(metadata)) {
+            throw new HoodieException("Partitions were registered or unregistered concurrently by instant " + instant.requestedTime()
+                + ", which started after instant " + instantTime + "; retry");
+          }
+        });
   }
 
   /**
@@ -345,37 +367,16 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * The snapshot of the instant that completed last. Pending or rolled back instants are skipped; one older than the
-   * active timeline was archived, so it completed.
+   * The snapshot of the latest instant that completed, or was archived, which means it completed. Snapshots of pending
+   * or rolled back instants are skipped. A registration fails rather than complete after a later one (see
+   * {@link #validateNoLaterRegistrationCompleted}), so the latest instant holds the full registry.
    */
   private static Option<String> latestCompletedSnapshot(HoodieStorage storage, StoragePath folder, HoodieTimeline activeTimeline) {
     HoodieTimeline commits = activeTimeline.getCommitsTimeline();
     HoodieTimeline completed = commits.filterCompletedInstants();
-    Map<String, String> completionTimes = new HashMap<>();
-    completed.getInstantsAsStream().forEach(instant -> completionTimes.put(instant.requestedTime(), completionTime(instant)));
-    String latestActive = null;
-    String latestArchived = null;
-    for (String instant : listSnapshotInstants(storage, folder)) {
-      if (completionTimes.containsKey(instant)) {
-        if (latestActive == null || compareCompletion(completionTimes, instant, latestActive) > 0) {
-          latestActive = instant;
-        }
-      } else if (!commits.containsInstant(instant) && completed.isBeforeTimelineStarts(instant)) {
-        if (latestArchived == null || instant.compareTo(latestArchived) > 0) {
-          latestArchived = instant;
-        }
-      }
-    }
-    return Option.ofNullable(latestActive != null ? latestActive : latestArchived);
-  }
-
-  private static String completionTime(HoodieInstant instant) {
-    return instant.getCompletionTime() == null ? instant.requestedTime() : instant.getCompletionTime();
-  }
-
-  private static int compareCompletion(Map<String, String> completionTimes, String a, String b) {
-    int byCompletion = completionTimes.get(a).compareTo(completionTimes.get(b));
-    return byCompletion != 0 ? byCompletion : a.compareTo(b);
+    return Option.fromJavaOptional(listSnapshotInstants(storage, folder).stream()
+        .filter(instant -> completed.containsInstant(instant) || (!commits.containsInstant(instant) && completed.isBeforeTimelineStarts(instant)))
+        .max(String::compareTo));
   }
 
   private static Map<String, Map<String, Map<String, String>>> readSnapshot(HoodieStorage storage, StoragePath snapshot) {
