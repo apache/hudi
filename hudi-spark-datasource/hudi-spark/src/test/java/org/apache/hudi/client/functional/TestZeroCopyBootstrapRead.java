@@ -29,6 +29,7 @@ import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -69,6 +70,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -288,6 +290,45 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
     assertFalse(metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled(), "a rejected registration leaves the table config alone");
     assertFalse(metaClient.getTableConfig().getBootstrapBasePath().isPresent());
+  }
+
+  /**
+   * Zero copy bootstrap works on tables at version 6, which stay at version 6: registering, writing native partitions
+   * and reading, with and without the metadata table.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testTableVersionSix(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 103);
+    Map<String, String> versionSix = new HashMap<>();
+    versionSix.put(HoodieWriteConfig.WRITE_TABLE_VERSION.key(), "6");
+    versionSix.put(HoodieWriteConfig.AUTO_UPGRADE_VERSION.key(), "false");
+    writeRows(tablePath, metadataEnabled, false, "upsert", SaveMode.Overwrite, versionSix, RowFactory.create(1, "alice", "2026-10-01"));
+    assertEquals(HoodieTableVersion.SIX, reloadMetaClient(tablePath).getTableConfig().getTableVersion());
+
+    registerWith(tablePath, metadataEnabled, versionSix, hivePath, "datestr=2022-01-01");
+    writeRows(tablePath, metadataEnabled, false, "upsert", SaveMode.Append, versionSix, RowFactory.create(2, "bob", "2026-10-02"));
+    registerWith(tablePath, metadataEnabled, versionSix, hivePath, "datestr=2022-01-02");
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertEquals(HoodieTableVersion.SIX, metaClient.getTableConfig().getTableVersion());
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02")),
+        ZeroCopyBootstrapRegistry.load(metaClient).getPartitionPaths());
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2, 101, 102, 103);
+  }
+
+  private void registerWith(String tablePath, boolean metadataEnabled, Map<String, String> props, String hivePath, String... partitions)
+      throws Exception {
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withProperties(writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false).getProps())
+        .withProps(props)
+        .build();
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, config)) {
+      ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Arrays.asList(partitions));
+    }
   }
 
   /**
