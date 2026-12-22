@@ -425,7 +425,8 @@ public class HoodieTableSource extends FileIndexReader implements
     boolean asyncEnabled = conf.get(LOOKUP_ASYNC);
     return LookupRuntimeProviderFactory.create(
         new HoodieLookupFunction(
-            // Lookup joins refresh their table metadata on each reload.
+            // Detect commits on the same timeline that the reader uses to plan the snapshot.
+            metaClient,
             new HoodieLookupTableReader(() -> getBatchInputFormat(false), conf),
             (RowType) getProducedDataType().notNull().getLogicalType(),
             getLookupKeys(context.getKeys()),

@@ -38,6 +38,8 @@ import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import javax.annotation.Nullable;
+
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
@@ -79,7 +81,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   // timestamp when cache expires
   private transient long nextLoadTime;
 
-  private transient HoodieTableMetaClient metaClient;
+  private HoodieTableMetaClient metaClient;
   private transient HoodieInstant currentCommit;
   private final Configuration conf;
   protected FunctionContext functionContext;
@@ -90,6 +92,17 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       int[] lookupKeys,
       Duration reloadInterval,
       Configuration conf) {
+    this(null, partitionReader, rowType, lookupKeys, reloadInterval, conf);
+  }
+
+  public HoodieLookupFunction(
+      @Nullable HoodieTableMetaClient metaClient,
+      HoodieLookupTableReader partitionReader,
+      RowType rowType,
+      int[] lookupKeys,
+      Duration reloadInterval,
+      Configuration conf) {
+    this.metaClient = metaClient;
     this.partitionReader = partitionReader;
     this.rowType = rowType;
     this.lookupKeys = lookupKeys;
@@ -108,8 +121,9 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
     functionContext = context;
     cache = createCache();
     nextLoadTime = -1L;
-    org.apache.hadoop.conf.Configuration hadoopConf = HadoopConfigurations.getHadoopConf(conf);
-    metaClient = StreamerUtil.metaClientForReader(conf, hadoopConf);
+    if (metaClient == null) {
+      metaClient = StreamerUtil.metaClientForReader(conf, HadoopConfigurations.getHadoopConf(conf));
+    }
   }
 
   @Override

@@ -64,14 +64,18 @@ import org.apache.flink.table.connector.source.LookupTableSource;
 import org.apache.flink.table.connector.source.ScanTableSource;
 import org.apache.flink.table.connector.source.lookup.AsyncLookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
+import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
+import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.util.CompressedSerializedValue;
+import org.apache.flink.util.InstantiationUtil;
 import org.apache.hadoop.fs.Path;
 import org.hamcrest.CoreMatchers;
 import org.junit.jupiter.api.Test;
@@ -87,12 +91,14 @@ import org.mockito.MockedConstruction;
 
 import java.io.File;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -102,6 +108,7 @@ import static org.apache.hudi.keygen.constant.KeyGeneratorOptions.KEYGENERATOR_C
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.core.Is.is;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -304,6 +311,44 @@ public class TestHoodieTableSource {
     assertThrows(
         UnsupportedOperationException.class,
         () -> tableSource.getLookupRuntimeProvider(nestedLookupContext));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"COPY_ON_WRITE, heap", "COPY_ON_WRITE, rocksdb", "MERGE_ON_READ, heap", "MERGE_ON_READ, rocksdb"})
+  void testLookupCacheRefreshAfterCommit(String tableType, String cacheType) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(new File(tempFile, "table").getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, tableType);
+    conf.set(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true);
+    conf.set(FlinkOptions.LOOKUP_JOIN_CACHE_TTL, Duration.ZERO);
+    conf.set(FlinkOptions.LOOKUP_JOIN_CACHE_TYPE, cacheType);
+    conf.set(FlinkOptions.LOOKUP_JOIN_ROCKSDB_PATH, new File(tempFile, "rocksdb").getAbsolutePath());
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+
+    HoodieTableSource tableSource = createHoodieTableSource(conf);
+    LookupTableSource.LookupContext context = mock(LookupTableSource.LookupContext.class);
+    when(context.getKeys()).thenReturn(new int[][] {{0}});
+    LookupFunctionProvider provider = (LookupFunctionProvider) tableSource.getLookupRuntimeProvider(context);
+    LookupFunction function = InstantiationUtil.clone(provider.createLookupFunction());
+    RowData existingKey = GenericRowData.of(StringData.fromString("id1"));
+    RowData newKey = GenericRowData.of(StringData.fromString("id9"));
+    function.open(null);
+    try {
+      assertLookupAge(function.lookup(existingKey), 23);
+      assertNull(function.lookup(newKey));
+
+      TestData.writeData(TestData.DATA_SET_UPDATE_INSERT, conf);
+      assertAll(
+          () -> assertLookupAge(function.lookup(existingKey), 24),
+          () -> assertLookupAge(function.lookup(newKey), 19));
+    } finally {
+      function.close();
+    }
+  }
+
+  private static void assertLookupAge(Collection<RowData> rows, int expectedAge) {
+    assertNotNull(rows);
+    assertEquals(1, rows.size());
+    assertEquals(expectedAge, rows.iterator().next().getInt(2));
   }
 
   @ParameterizedTest
