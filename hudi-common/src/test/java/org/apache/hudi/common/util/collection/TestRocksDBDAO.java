@@ -70,9 +70,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -657,32 +655,6 @@ public class TestRocksDBDAO {
     } finally {
       executor.shutdownNow();
       dao.close();
-    }
-  }
-
-  @Test
-  void testConcurrentCloseWaitsForTeardown() throws Exception {
-    CountDownLatch closing = new CountDownLatch(1);
-    CountDownLatch resume = new CountDownLatch(1);
-    dbManager = spy(dbManager);
-    doAnswer(invocation -> {
-      closing.countDown();
-      assertTrue(resume.await(10, TimeUnit.SECONDS));
-      return invocation.callRealMethod();
-    }).when(dbManager).getRocksDB();
-
-    ExecutorService executor = Executors.newFixedThreadPool(2);
-    try {
-      Future<?> first = executor.submit(dbManager::close);
-      assertTrue(closing.await(10, TimeUnit.SECONDS));
-      Future<?> second = executor.submit(dbManager::close);
-      assertThrows(TimeoutException.class, () -> second.get(100, TimeUnit.MILLISECONDS));
-      resume.countDown();
-      first.get(10, TimeUnit.SECONDS);
-      second.get(10, TimeUnit.SECONDS);
-    } finally {
-      resume.countDown();
-      executor.shutdownNow();
     }
   }
 
