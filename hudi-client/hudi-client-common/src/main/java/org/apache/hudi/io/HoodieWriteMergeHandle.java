@@ -560,9 +560,7 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
       try (Closeable records = keyToNewRecords instanceof Closeable ? (Closeable) keyToNewRecords : null) {
         writeIncomingRecords();
       }
-      closeFileWriter();
-
-      long fileSizeInBytes = storage.getPathInfo(newFilePath).getLength();
+      long fileSizeInBytes = getWrittenFileSize(closeFileWriter(), newFilePath);
       HoodieWriteStat stat = writeStatus.getStat();
 
       stat.setTotalWriteBytes(fileSizeInBytes);
@@ -594,11 +592,13 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
     }
   }
 
-  private void closeFileWriter() throws IOException {
+  private Option<Long> closeFileWriter() throws IOException {
     try {
       if (fileWriter != null) {
         fileWriter.close();
+        return fileWriter.getWrittenFileSize();
       }
+      return Option.empty();
     } finally {
       fileWriter = null;
     }

@@ -164,6 +164,48 @@ class TestAvroSchemaResolutionSupport extends HoodieClientTestBase with ScalaAss
   }
 
   @ParameterizedTest
+  @CsvSource(value = Array(
+    // the fixed size of the decimal grows from 5 to 6 bytes
+    "10,2,12,4",
+    // the fixed size of the decimal stays at 5 bytes
+    "10,2,11,3"
+  ))
+  def testDecimalScaleWideningWithAvroLogBlock(precision: Int, scale: Int, widenedPrecision: Int, widenedScale: Int): Unit = {
+    // an Avro log block written before the scale of a decimal column is widened must keep its values
+    val tempRecordPath = basePath + "/record_tbl/"
+    val _spark = spark
+    import _spark.implicits._
+
+    // table version 9 writes updates into Avro log blocks
+    val opts = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> "MERGE_ON_READ",
+      HoodieWriteConfig.WRITE_TABLE_VERSION.key -> "9",
+      HoodieWriteConfig.AUTO_UPGRADE_VERSION.key -> "false")
+
+    def write(df: DataFrame, decimalType: DecimalType, mode: String): Unit = {
+      df.withColumn("amount", df.col("amount").cast(decimalType))
+        .write.format("hudi").options(opts).mode(mode).save(tempRecordPath)
+    }
+
+    val decimalType = DecimalType(precision, scale)
+    val widenedDecimalType = DecimalType(widenedPrecision, widenedScale)
+    write(Seq((1, "1.25", "aaa")).toDF("id", "amount", "name"), decimalType, "overwrite")
+    // update of the record, written into a log block
+    write(Seq((1, "11.25", "aaa")).toDF("id", "amount", "name"), decimalType, "append")
+    // widen the decimal with a record of another file group, so that the log block is still read
+    write(Seq((2, "22.25", "bbb")).toDF("id", "amount", "name"), widenedDecimalType, "append")
+
+    val readDf = spark.read.format("hudi").load(tempRecordPath)
+    Assertions.assertEquals(widenedDecimalType, readDf.schema("amount").dataType)
+    val amounts = readDf.select("id", "amount").orderBy("id").collect()
+      .map(row => (row.getInt(0), row.getDecimal(1).toPlainString))
+    Assertions.assertEquals(
+      Seq((1, new java.math.BigDecimal("11.25").setScale(widenedScale).toPlainString),
+        (2, new java.math.BigDecimal("22.25").setScale(widenedScale).toPlainString)),
+      amounts.toSeq)
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = Array("COPY_ON_WRITE", "MERGE_ON_READ"))
   def testAddNewColumn(tableType: String): Unit = {
     // test to add a column

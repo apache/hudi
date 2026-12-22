@@ -123,7 +123,7 @@ public class TestFlinkWriteClient extends HoodieFlinkClientTestHarness {
 
     writeClient.preTxn(operationType, metaClient);
     verify(writeClient).validateAgainstTableProperties(metaClient, writeConfig, operationType);
-    verify(table).validateSchema();
+    verify(table).validateSchema(operationType);
 
     clearInvocations(table, writeClient);
     if (operationType == WriteOperationType.UPSERT_PREPPED) {
@@ -131,7 +131,7 @@ public class TestFlinkWriteClient extends HoodieFlinkClientTestHarness {
     } else {
       writeClient.bulkInsertPreppedRecords(Collections.emptyList(), "001", Option.empty());
     }
-    verify(table, never()).validateSchema();
+    verify(table, never()).validateSchema(any());
     verify(writeClient, never()).validateAgainstTableProperties(any(), any(), any());
   }
 

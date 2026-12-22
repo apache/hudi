@@ -668,19 +668,13 @@ public class HoodieTableMetaClient implements Serializable {
                                                 boolean shouldCreateTableConfig) throws IOException {
     log.info("Initializing {} as hoodie table", basePath);
     final HoodieStorage storage = HoodieStorageUtils.getStorage(basePath, storageConf);
-    if (!storage.exists(basePath)) {
-      storage.createDirectory(basePath);
-    }
+    storage.createDirectory(basePath);
     StoragePath metaPathDir = new StoragePath(basePath, METAFOLDER_NAME);
-    if (!storage.exists(metaPathDir)) {
-      storage.createDirectory(metaPathDir);
-    }
+    storage.createDirectory(metaPathDir);
 
     // create schema folder
     StoragePath schemaPathDir = new StoragePath(metaPathDir, SCHEMA_FOLDER_NAME);
-    if (!storage.exists(schemaPathDir)) {
-      storage.createDirectory(schemaPathDir);
-    }
+    storage.createDirectory(schemaPathDir);
 
     // if anything other than default timeline path is specified, create that too
     String timelinePropVal = ConfigUtils.getStringWithAltKeys(props, TIMELINE_PATH, true);
@@ -688,31 +682,23 @@ public class HoodieTableMetaClient implements Serializable {
     timelineLayout = timelineLayout == null ? TimelineLayoutVersion.CURR_VERSION : timelineLayout;
     if (!StringUtils.isNullOrEmpty(timelinePropVal) && TimelineLayoutVersion.VERSION_2.equals(timelineLayout)) {
       timelineDir = new StoragePath(metaPathDir, timelinePropVal);
-      if (!storage.exists(timelineDir)) {
-        storage.createDirectory(timelineDir);
-      }
+      storage.createDirectory(timelineDir);
     }
 
     // if anything other than default timeline history path is specified, create that too
     String archiveLogPropVal = ConfigUtils.getStringWithAltKeys(props, HoodieTableConfig.TIMELINE_HISTORY_PATH, true);
     if (!StringUtils.isNullOrEmpty(archiveLogPropVal) && TimelineLayoutVersion.VERSION_2.equals(timelineLayout)) {
       StoragePath archiveLogDir = new StoragePath(timelineDir, archiveLogPropVal);
-      if (!storage.exists(archiveLogDir)) {
-        storage.createDirectory(archiveLogDir);
-      }
+      storage.createDirectory(archiveLogDir);
     }
 
     // Always create temporaryFolder which is needed for finalizeWrite for Hoodie tables
     final StoragePath temporaryFolder = new StoragePath(basePath, HoodieTableMetaClient.TEMPFOLDER_NAME);
-    if (!storage.exists(temporaryFolder)) {
-      storage.createDirectory(temporaryFolder);
-    }
+    storage.createDirectory(temporaryFolder);
 
     // Always create auxiliary folder which is needed to track compaction workloads (stats and any metadata in future)
     final StoragePath auxiliaryFolder = new StoragePath(basePath, HoodieTableMetaClient.AUXILIARYFOLDER_NAME);
-    if (!storage.exists(auxiliaryFolder)) {
-      storage.createDirectory(auxiliaryFolder);
-    }
+    storage.createDirectory(auxiliaryFolder);
 
     initializeBootstrapDirsIfNotExists(basePath, storage);
     if (shouldCreateTableConfig) {
@@ -725,17 +711,13 @@ public class HoodieTableMetaClient implements Serializable {
     // Create bootstrap index by partition folder if it does not exist
     final StoragePath bootstrap_index_folder_by_partition =
         new StoragePath(basePath, HoodieTableMetaClient.BOOTSTRAP_INDEX_BY_PARTITION_FOLDER_PATH);
-    if (!storage.exists(bootstrap_index_folder_by_partition)) {
-      storage.createDirectory(bootstrap_index_folder_by_partition);
-    }
+    storage.createDirectory(bootstrap_index_folder_by_partition);
 
 
     // Create bootstrap index by file-id folder if it does not exist
     final StoragePath bootstrap_index_folder_by_fileids =
         new StoragePath(basePath, HoodieTableMetaClient.BOOTSTRAP_INDEX_BY_FILE_ID_FOLDER_PATH);
-    if (!storage.exists(bootstrap_index_folder_by_fileids)) {
-      storage.createDirectory(bootstrap_index_folder_by_fileids);
-    }
+    storage.createDirectory(bootstrap_index_folder_by_fileids);
   }
 
   /**

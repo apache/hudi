@@ -47,6 +47,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Map;
@@ -77,6 +78,8 @@ public class HoodieAvroHFileWriter
   private final boolean populateMetaFields;
   private final Option<HoodieSchemaField> keyFieldSchema;
   private HFileWriter writer;
+  private ByteCountingOutputStream outputStream;
+  private Option<Long> writtenFileSize = Option.empty();
   private String minRecordKey;
   private String maxRecordKey;
   private String prevRecordKey;
@@ -107,8 +110,9 @@ public class HoodieAvroHFileWriter
     StorageConfiguration<Configuration> storageConf = new HadoopStorageConfiguration(conf);
     StoragePath filePath = new StoragePath(this.file.toUri());
     OutputStream outputStream = HoodieStorageUtils.getStorage(filePath, storageConf).create(filePath);
+    this.outputStream = new ByteCountingOutputStream(outputStream);
     try {
-      this.writer = new HFileWriterImpl(context, outputStream);
+      this.writer = new HFileWriterImpl(context, this.outputStream);
       this.prevRecordKey = "";
       writer.appendFileInfo(
           HoodieAvroHFileReaderImplBase.SCHEMA_KEY, getUTF8Bytes(schema.toString()));
@@ -185,5 +189,35 @@ public class HoodieAvroHFileWriter
     }
     writer.close();
     writer = null;
+    writtenFileSize = Option.of(outputStream.getCount());
+  }
+
+  @Override
+  public Option<Long> getWrittenFileSize() {
+    return writtenFileSize;
+  }
+
+  private static class ByteCountingOutputStream extends FilterOutputStream {
+    private long count;
+
+    ByteCountingOutputStream(OutputStream out) {
+      super(out);
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      out.write(b);
+      count++;
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) throws IOException {
+      out.write(b, off, len);
+      count += len;
+    }
+
+    long getCount() {
+      return count;
+    }
   }
 }

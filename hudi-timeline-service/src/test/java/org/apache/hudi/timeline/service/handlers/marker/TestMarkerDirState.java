@@ -22,12 +22,15 @@ import org.apache.hudi.common.metrics.Registry;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HoodieHadoopStorage;
 
 import io.javalin.http.Context;
 import org.apache.hadoop.conf.Configuration;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -36,9 +39,11 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.util.MarkerUtils.MARKERS_FILENAME_PREFIX;
 import static org.apache.hudi.common.util.MarkerUtils.MARKER_TYPE_FILENAME;
@@ -59,14 +64,24 @@ public class TestMarkerDirState extends HoodieCommonTestHarness {
       "2016/0b8f4c52-3f7e-4a63-9a43-6c2d1e5b7a90-0_2-0-1_00000000000001.parquet.marker.CREATE";
   private static final String REQUEST_ID = "request-1";
 
+  private static final String INSTANT_TIME = "00000000000001";
+
   private CloseFailingHoodieStorage storage;
   private String markerDir;
 
   @BeforeEach
   void setUp() throws IOException {
     initPath();
-    storage = new CloseFailingHoodieStorage(basePath, new Configuration());
-    markerDir = basePath + "/.hoodie/.temp/00000000000001";
+    Configuration conf = new Configuration();
+    RecordingLocalFileSystem.register(conf);
+    storage = new CloseFailingHoodieStorage(basePath, conf);
+    markerDir = basePath + "/.hoodie/.temp/" + INSTANT_TIME;
+    RecordingLocalFileSystem.reset();
+  }
+
+  @AfterEach
+  void tearDown() {
+    RecordingLocalFileSystem.reset();
   }
 
   @Test
@@ -239,6 +254,46 @@ public class TestMarkerDirState extends HoodieCommonTestHarness {
     assertEquals(Collections.singleton(MARKER_NAME), dirState.getAllMarkers());
   }
 
+  @Test
+  void testNewMarkerDirStateProbesStorageOnce() {
+    createMarkerDirState();
+
+    assertEquals(Collections.singletonList("exists " + INSTANT_TIME), markerDirCalls());
+  }
+
+  @Test
+  void testMarkerDirStateSyncsMarkersFromExistingDir() throws Exception {
+    MarkerDirState dirState = createMarkerDirState();
+    dirState.processMarkerCreationRequests(Collections.singletonList(createFuture()), 0);
+    RecordingLocalFileSystem.reset();
+
+    MarkerDirState syncedDirState = createMarkerDirState();
+    assertEquals(Collections.singleton(MARKER_NAME), syncedDirState.getAllMarkers());
+    assertEquals(Arrays.asList("exists " + INSTANT_TIME, "listStatus " + INSTANT_TIME,
+        "open " + INSTANT_TIME + "/" + MARKERS_FILENAME_PREFIX + "0", "exists " + INSTANT_TIME + "/" + MARKER_TYPE_FILENAME),
+        markerDirCalls());
+    MarkerCreationFuture future = createFuture();
+    syncedDirState.processMarkerCreationRequests(Collections.singletonList(future), 0);
+    assertFalse(future.isSuccessful());
+    assertEquals("false", future.get());
+  }
+
+  @Test
+  void testDeleteAllMarkersDeletesDirectoryWithOneCall() throws Exception {
+    MarkerDirState dirState = createMarkerDirState();
+    dirState.processMarkerCreationRequests(Collections.singletonList(createFuture()), 0);
+    RecordingLocalFileSystem.reset();
+
+    assertTrue(dirState.deleteAllMarkers());
+    assertEquals(Collections.singletonList("delete " + INSTANT_TIME), markerDirCalls());
+    assertTrue(dirState.getAllMarkers().isEmpty());
+
+    // the delete of a missing directory returns false, and the storage then checks that it does not exist
+    RecordingLocalFileSystem.reset();
+    assertFalse(dirState.deleteAllMarkers());
+    assertEquals(Arrays.asList("delete " + INSTANT_TIME, "exists " + INSTANT_TIME), markerDirCalls());
+  }
+
   private MarkerDirState createMarkerDirState() {
     return createMarkerDirState(1);
   }
@@ -246,6 +301,15 @@ public class TestMarkerDirState extends HoodieCommonTestHarness {
   private MarkerDirState createMarkerDirState(int markerBatchNumThreads) {
     return new MarkerDirState(
         markerDir, markerBatchNumThreads, Option.empty(), storage, Registry.getRegistry("TestMarkerDirState"), 1);
+  }
+
+  /**
+   * The file system calls on the marker directory and its files, as "operation relative-path".
+   */
+  private static List<String> markerDirCalls() {
+    return RecordingLocalFileSystem.getCalls(Call.pathContains("/.temp/" + INSTANT_TIME)).stream()
+        .map(call -> call.getOperation() + " " + call.getPath().substring(call.getPath().indexOf(INSTANT_TIME)))
+        .collect(Collectors.toList());
   }
 
   private MarkerCreationFuture createFuture() {

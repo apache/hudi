@@ -19,22 +19,28 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{BloomFiltersIndexSupport, DataSourceReadOptions, DataSourceWriteOptions, HoodieFileIndex}
+import org.apache.hudi.{BloomFiltersIndexSupport, DataSourceReadOptions, DataSourceWriteOptions, ExpressionIndexSupport, HoodieFileIndex, SparkBaseIndexSupport}
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.HoodieConversionUtils.toScalaOption
-import org.apache.hudi.common.bloom.BloomFilter
+import org.apache.hudi.common.bloom.{BloomFilter, BloomFilterFactory, BloomFilterTypeCode}
 import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieStorageConfig, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{FileSlice, HoodieTableType}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.recordsToStrings
+import org.apache.hudi.common.util.collection.Pair
 import org.apache.hudi.common.util.hash.{FileIndexID, PartitionIndexID}
-import org.apache.hudi.config.{HoodieIndexConfig, HoodieWriteConfig}
-import org.apache.hudi.metadata.{HoodieMetadataPayload, HoodieTableMetadata}
+import org.apache.hudi.config.{HoodieIndexConfig, HoodieLockConfig, HoodieWriteConfig}
+import org.apache.hudi.core.read.BaseHoodieTableFileIndex.PartitionPath
+import org.apache.hudi.core.transaction.lock.InProcessLockProvider
+import org.apache.hudi.hadoop.fs.{HadoopFSUtils, RecordingLocalFileSystem}
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call
+import org.apache.hudi.metadata.{HoodieMetadataPayload, HoodieTableMetadata, HoodieTableMetadataUtil}
 import org.apache.hudi.testutils.HoodieSparkClientTestBase
 import org.apache.hudi.util.{JavaConversions, JFunction}
 
+import org.apache.hadoop.conf.Configuration
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal}
 import org.apache.spark.sql.functions.{col, not}
@@ -43,6 +49,11 @@ import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
+import org.mockito.ArgumentMatchers
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.{mock, times, verify, when}
+import org.mockito.invocation.InvocationOnMock
+import org.mockito.stubbing.Answer
 
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.stream.Collectors
@@ -128,6 +139,156 @@ class TestBloomFiltersIndexSupport extends HoodieSparkClientTestBase {
 
     createTempTable(hudiOpts)
     verifyQueryPredicate(hudiOpts, "_row_key")
+  }
+
+  /**
+   * The bloom index lookup for all candidate files reads each index file no more often than the lookup for a
+   * single candidate file does, so the cost does not grow with the number of candidate files sharing an index
+   * file group.
+   */
+  @Test
+  def testBloomFilterLookupReadsEachIndexFileOnce(): Unit = {
+    val hudiOpts = writeFilesForBloomLookup(Map(
+      DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true",
+      HoodieMetadataConfig.METADATA_INDEX_BLOOM_FILTER_FILE_GROUP_COUNT.key -> "2"))
+    val recordKey = mergedDfList.head.select("_row_key").head().getString(0)
+    val recordingMetaClient = createRecordingMetaClient()
+    val support = new BloomFiltersIndexSupport(spark, metadataConfig(hudiOpts), recordingMetaClient)
+
+    assertBloomLookupReadsEachIndexFileOnce(support, recordingMetaClient, hudiOpts,
+      HoodieTableMetadataUtil.PARTITION_NAME_BLOOM_FILTERS, EqualTo(attribute("_row_key"), Literal(recordKey)), Seq(recordKey))
+  }
+
+  /**
+   * Same as [[testBloomFilterLookupReadsEachIndexFileOnce]] for a bloom filter expression index.
+   */
+  @Test
+  def testExpressionBloomFilterLookupReadsEachIndexFileOnce(): Unit = {
+    val hudiOpts = writeFilesForBloomLookup(Map(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true"))
+    val tableName = "hudi_tbl_bloom_expr"
+    spark.sql(s"create table $tableName using hudi location '$basePath'")
+    try {
+      spark.conf.set(HoodieLockConfig.LOCK_PROVIDER_CLASS_NAME.key, classOf[InProcessLockProvider].getName)
+      spark.sql(s"create index idx_rider on $tableName using bloom_filters(rider)")
+    } finally {
+      spark.conf.unset(HoodieLockConfig.LOCK_PROVIDER_CLASS_NAME.key)
+    }
+    val rider = mergedDfList.head.select("rider").head().getString(0)
+    val recordingMetaClient = createRecordingMetaClient()
+    val support = new ExpressionIndexSupport(spark, spark.read.format("hudi").load(basePath).schema,
+      metadataConfig(hudiOpts), recordingMetaClient)
+
+    assertBloomLookupReadsEachIndexFileOnce(support, recordingMetaClient, hudiOpts,
+      "expr_index_idx_rider", EqualTo(attribute("rider"), Literal(rider)), Seq(rider))
+  }
+
+  /**
+   * Candidate files are looked up in batches of at most 64 files; a file without a bloom filter stays a candidate.
+   */
+  @Test
+  def testBloomFilterLookupBatchesCandidateFiles(): Unit = {
+    val metadata = mock(classOf[HoodieTableMetadata])
+    val bloomFilterWithKey = BloomFilterFactory.createBloomFilter(10, 0.0001, 10, BloomFilterTypeCode.SIMPLE.name)
+    bloomFilterWithKey.add("key1")
+    val bloomFilterWithoutKey = BloomFilterFactory.createBloomFilter(10, 0.0001, 10, BloomFilterTypeCode.SIMPLE.name)
+    val batchSizes = mutable.Buffer[Int]()
+    when(metadata.getBloomFilters(any[java.util.List[Pair[String, String]]](), any[String]()))
+      .thenAnswer(new Answer[java.util.Map[Pair[String, String], BloomFilter]] {
+        override def answer(invocation: InvocationOnMock): java.util.Map[Pair[String, String], BloomFilter] = {
+          val requested = invocation.getArgument[java.util.List[Pair[String, String]]](0).asScala
+          batchSizes += requested.size
+          requested.filter(_.getRight != "f2").map { partitionAndFile =>
+            partitionAndFile -> (if (partitionAndFile.getRight == "f1") bloomFilterWithoutKey else bloomFilterWithKey)
+          }.toMap.asJava
+        }
+      })
+    class SupportWithMetadata extends BloomFiltersIndexSupport(spark, HoodieMetadataConfig.newBuilder().enable(true).build(), metaClient) {
+      override protected lazy val metadataTable: HoodieTableMetadata = metadata
+
+      def candidates(partitionAndFileNames: Seq[(String, String)]): Set[String] =
+        getCandidateFilesFromBloomFilters(HoodieTableMetadataUtil.PARTITION_NAME_BLOOM_FILTERS, partitionAndFileNames, Seq("key1"))
+    }
+    val fileNames = (0 until 300).map(i => s"f$i")
+
+    assertEquals(fileNames.toSet - "f1", new SupportWithMetadata().candidates(fileNames.map(fileName => ("p1", fileName))))
+    assertEquals(Seq(64, 64, 64, 64, 44), batchSizes)
+    verify(metadata, times(5)).getBloomFilters(
+      any[java.util.List[Pair[String, String]]](), ArgumentMatchers.eq(HoodieTableMetadataUtil.PARTITION_NAME_BLOOM_FILTERS))
+  }
+
+  /**
+   * Inserts two batches into new files only, so that there are more base files than index file groups.
+   */
+  private def writeFilesForBloomLookup(extraOpts: Map[String, String]): Map[String, String] = {
+    val hudiOpts = commonOpts ++ extraOpts + ("hoodie.parquet.small.file.limit" -> "0")
+    Seq(SaveMode.Overwrite, SaveMode.Append).foreach { saveMode =>
+      val batch = recordsToStrings(dataGen.generateInserts(getInstantTime(), 20)).asScala.toSeq
+      val batchDf = spark.read.json(spark.sparkContext.parallelize(batch, 2))
+      batchDf.cache()
+      batchDf.write.format("hudi").options(hudiOpts)
+        .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL)
+        .mode(saveMode)
+        .save(basePath)
+      mergedDfList = mergedDfList :+ batchDf
+    }
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+    hudiOpts
+  }
+
+  private def createRecordingMetaClient(): HoodieTableMetaClient = {
+    val conf = new Configuration(spark.sparkContext.hadoopConfiguration)
+    RecordingLocalFileSystem.register(conf)
+    HoodieTableMetaClient.builder().setConf(HadoopFSUtils.getStorageConfWithCopy(conf)).setBasePath(basePath).build()
+  }
+
+  private def opensUnder(dir: String): Map[String, Int] =
+    RecordingLocalFileSystem.getCalls(Call.operation("open").and(Call.pathContains(dir))).asScala
+      .groupBy(_.getPath).map { case (path, calls) => path -> calls.size }
+
+  private def metadataConfig(hudiOpts: Map[String, String]): HoodieMetadataConfig =
+    HoodieMetadataConfig.newBuilder().fromProperties(TypedProperties.fromMap(hudiOpts.asJava)).build()
+
+  private def assertBloomLookupReadsEachIndexFileOnce(support: SparkBaseIndexSupport,
+                                                      recordingMetaClient: HoodieTableMetaClient,
+                                                      hudiOpts: Map[String, String],
+                                                      bloomFilterPartition: String,
+                                                      dataFilter: Expression,
+                                                      keys: Seq[String]): Unit = {
+    val indexDir = s"/.hoodie/metadata/$bloomFilterPartition/"
+    val fileSlices: Seq[(Option[PartitionPath], Seq[FileSlice])] =
+      HoodieFileIndex(spark, metaClient, None, hudiOpts + ("path" -> basePath)).filterFileSlices(Seq.empty, Seq.empty)
+    val partitionAndFileNames = fileSlices.flatMap { case (partition, slices) =>
+      slices.map(slice => (partition.map(_.getPath).getOrElse(""), slice.getBaseFile.get.getFileName))
+    }
+
+    // Look up one file at a time to get the expected candidates and the opens a single-file lookup needs per index file
+    val singleLookupOpens = mutable.Map[String, Int]().withDefaultValue(0)
+    val summedOpens = mutable.Map[String, Int]().withDefaultValue(0)
+    val metadata = recordingMetaClient.getTableFormat.getMetadataFactory.create(
+      context, recordingMetaClient.getStorage, metadataConfig(hudiOpts), basePath)
+    val expectedCandidates = partitionAndFileNames.filter { case (partition, fileName) =>
+      RecordingLocalFileSystem.reset()
+      val bloomFilter = metadata.getBloomFilter(partition, fileName, bloomFilterPartition)
+      opensUnder(indexDir).foreach { case (path, opens) =>
+        singleLookupOpens(path) = math.max(singleLookupOpens(path), opens)
+        summedOpens(path) += opens
+      }
+      !bloomFilter.isPresent || keys.exists(bloomFilter.get.mightContain)
+    }.map(_._2).toSet
+    metadata.close()
+    assertTrue(summedOpens.exists { case (path, opens) => opens > singleLookupOpens(path) },
+      s"some index file must serve more than one of the ${partitionAndFileNames.size} candidate files")
+
+    RecordingLocalFileSystem.reset()
+    val candidates = support.computeCandidateFileNames(null, Seq(dataFilter), Seq.empty, fileSlices, shouldPushDownFilesFilter = false)
+    val lookupOpens = opensUnder(indexDir)
+    assertTrue(lookupOpens.nonEmpty, s"the lookup must read $indexDir")
+    lookupOpens.foreach { case (path, opens) =>
+      assertTrue(opens <= singleLookupOpens(path),
+        s"$path opened $opens times, a single-file lookup opens it ${singleLookupOpens(path)} times")
+    }
+    assertEquals(Some(expectedCandidates), candidates)
+    assertTrue(expectedCandidates.nonEmpty && expectedCandidates.size < partitionAndFileNames.size)
   }
 
   /**
