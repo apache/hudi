@@ -18,6 +18,7 @@
 
 package org.apache.hudi.core.read;
 
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMemoryConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
@@ -275,6 +276,7 @@ public abstract class BaseHoodieTableFileIndex implements AutoCloseable {
 
     if (specifiedQueryInstant.isPresent() && !shouldIncludePendingCommits) {
       validateTimestampAsOf(metaClient, specifiedQueryInstant.get());
+      ZeroCopyBootstrapRegistry.validateTimeTravel(metaClient, specifiedQueryInstant.get());
     }
 
     HoodieTimeline activeTimeline = getActiveTimeline();

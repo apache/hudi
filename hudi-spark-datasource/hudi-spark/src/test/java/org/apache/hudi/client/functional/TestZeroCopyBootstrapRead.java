@@ -625,14 +625,24 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     String tablePath = tablePath();
     String hivePath = hivePath();
     List<StoragePathInfo> hiveFiles = givenRegisteredAndNativePartition(tablePath, hivePath, metadataEnabled, false);
+    String beforeUnregistration = reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants()
+        .lastInstant().get().requestedTime();
 
     HoodieCleanMetadata cleanMetadata;
+    String unregistration;
     try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, false))) {
-      ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION));
+      unregistration = ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION));
       assertFalse(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
       assertIds(readTable(tablePath, metadataEnabled), 1);
       cleanMetadata = client.clean();
     }
+    // time travel to before the unregistration fails cleanly; to after it, it reads as usual
+    Exception timeTravel = assertThrows(Exception.class, () -> readTable(tablePath, metadataEnabled)
+        .sparkSession().read().format("hudi").option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
+        .option("as.of.instant", beforeUnregistration).load(tablePath).collectAsList());
+    assertTrue(rootCauseMessage(timeTravel).contains("Time travel to " + beforeUnregistration + " is not supported"), rootCauseMessage(timeTravel));
+    assertIds(sparkSession.read().format("hudi").option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
+        .option("as.of.instant", unregistration).load(tablePath), 1);
 
     if (metadataEnabled) {
       // The metadata table still lists the replaced files until they are cleaned; without it nothing lists them.
@@ -1369,7 +1379,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
       metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
           metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
       ZeroCopyBootstrapRegistry.load(metaClient).withoutPartitions(Collections.singletonList(REGISTERED_PARTITION), instantTime).write(metaClient, instantTime);
-      StoragePath snapshot = new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH + "/" + instantTime + ".json");
+      StoragePath snapshot = new StoragePath(tablePath, HoodieTableMetaClient.REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH + "/" + instantTime + ".json");
       assertTrue(storage.exists(snapshot));
 
       client.rollback(instantTime);

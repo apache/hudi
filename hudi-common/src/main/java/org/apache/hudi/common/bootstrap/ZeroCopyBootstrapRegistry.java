@@ -24,6 +24,7 @@ import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.table.timeline.InstantComparison;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.JsonUtils;
@@ -158,6 +159,22 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
       throw new HoodieNotSupportedException("Table " + tableConfig.getTableName() + " has partitions registered by zero copy bootstrap ("
           + HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key() + "), which " + engine + " cannot read yet; read it with Spark");
     }
+  }
+
+  /**
+   * Fails time travel to an instant before the latest unregistration: reads resolve files against the latest registry,
+   * which no longer has the unregistered partitions.
+   */
+  public static void validateTimeTravel(HoodieTableMetaClient metaClient, String queryInstant) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+      return;
+    }
+    load(metaClient).unregistered.values().stream().max(String::compareTo)
+        .filter(unregistering -> InstantComparison.compareTimestamps(queryInstant, InstantComparison.LESSER_THAN, unregistering))
+        .ifPresent(unregistering -> {
+          throw new HoodieNotSupportedException("Time travel to " + queryInstant + " is not supported: partitions registered by zero copy "
+              + "bootstrap were unregistered at " + unregistering + ", after it");
+        });
   }
 
   /**
