@@ -1103,6 +1103,62 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * Register-only bootstrap finds partitions whose files have no extension, as Hive writes them (000000_0).
+   */
+  @Test
+  public void testRegisterOnlyBootstrapFindsFilesWithoutExtension() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 103);
+    StoragePath partitionPath = new StoragePath(hivePath, "datestr=2022-01-02");
+    int renamed = 0;
+    for (StoragePathInfo file : storage.listDirectEntries(partitionPath)) {
+      if (file.getPath().getName().endsWith(".parquet")) {
+        assertTrue(storage.rename(file.getPath(), new StoragePath(partitionPath, String.format("%06d_0", renamed++))));
+      }
+    }
+    assertTrue(renamed > 0);
+    createBootstrapTable(tablePath, hivePath);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, true, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      client.bootstrap(Option.empty());
+    }
+
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02")),
+        ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+    assertIds(readTable(tablePath, true), 101, 102, 103);
+  }
+
+  /**
+   * The partitions to register are checked and listed before any partition is rewritten, so a bad one fails the
+   * bootstrap with nothing completed, and the same bootstrap can run again once it is fixed.
+   */
+  @Test
+  public void testBootstrapChecksRegisteredPartitionsBeforeRewriting() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    sparkSession.createDataFrame(Arrays.asList(RowFactory.create(1, "alice", "2026-10-01")), TABLE_SCHEMA)
+        .write().mode(SaveMode.Overwrite).parquet(new StoragePath(hivePath, "datestr=2026-10-01").toString());
+    writeHivePartition(hivePath, "datestr=2021-01-01", 101);
+    StoragePath nested = new StoragePath(hivePath, "datestr=2021-01-01/HIVE_UNION_SUBDIR_1/000000_0");
+    try (OutputStream out = storage.create(nested, true)) {
+      out.write("nested".getBytes(StandardCharsets.UTF_8));
+    }
+    createBootstrapTable(tablePath, hivePath);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, null, true, FullRecordUnlessColdSelector.class.getName()))) {
+      Exception e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
+      assertTrue(rootCauseMessage(e).contains("has a subdirectory"), rootCauseMessage(e));
+    }
+    assertFalse(reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().isPresent(),
+        "nothing is rewritten before the partitions to register are checked");
+    assertFalse(storage.exists(new StoragePath(tablePath, "datestr=2026-10-01")));
+  }
+
+  /**
    * Rewrites every partition except the cold ones of 2021, which it registers in place.
    */
   public static class FullRecordUnlessColdSelector extends BootstrapModeSelector {

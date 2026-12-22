@@ -137,19 +137,18 @@ public class SparkBootstrapCommitActionExecutor<T>
         log.info("No partitions of {} left to bootstrap into {}", config.getBootstrapSourceBasePath(), config.getBasePath());
         return new HoodieBootstrapWriteMetadata(Option.empty(), Option.empty(), Collections.emptyList());
       }
-      if (partitionSelections.containsKey(REGISTER_ONLY)) {
-        // fail before anything is rewritten
-        ZeroCopyBootstrapPartitionRegistrar.validateTable(metaClient);
-        ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, metaClient);
-        ZeroCopyBootstrapPartitionRegistrar.validateOnlyFilesMetadataPartition(metaClient);
+      List<String> registerOnlyPartitions = partitionSelections.getOrDefault(REGISTER_ONLY, Collections.emptyList()).stream()
+          .map(Pair::getKey).collect(Collectors.toList());
+      if (!registerOnlyPartitions.isEmpty()) {
+        // check and list the partitions to register before anything is rewritten
+        ZeroCopyBootstrapPartitionRegistrar.validateRegistration(context, config, metaClient,
+            Option.ofNullable(config.getBootstrapSourceBasePath()), registerOnlyPartitions);
       }
 
       // First run metadata bootstrap which will auto commit
       Option<HoodieWriteMetadata<HoodieData<WriteStatus>>> metadataResult = metadataBootstrap(partitionSelections.get(METADATA_ONLY));
       // if there are full bootstrap to be performed, perform that too
       Option<HoodieWriteMetadata<HoodieData<WriteStatus>>> fullBootstrapResult = fullBootstrap(partitionSelections.get(FULL_RECORD));
-      List<String> registerOnlyPartitions = partitionSelections.getOrDefault(REGISTER_ONLY, Collections.emptyList()).stream()
-          .map(Pair::getKey).collect(Collectors.toList());
 
       return new HoodieBootstrapWriteMetadata(metadataResult, fullBootstrapResult, registerOnlyPartitions);
     } catch (IOException ioe) {
@@ -296,8 +295,10 @@ public class SparkBootstrapCommitActionExecutor<T>
    * @throws IOException
    */
   private Map<BootstrapMode, List<Pair<String, List<HoodieFileStatus>>>> listAndProcessSourcePartitions(boolean tableHasData) throws IOException {
-    List<Pair<String, List<HoodieFileStatus>>> folders = BootstrapUtils.getAllLeafFoldersWithFiles(
-        table.getBaseFileFormat(), bootstrapSourceStorage, config.getBootstrapSourceBasePath(), context);
+    // registering takes every non-hidden file as data, as Hive writes files such as 000000_0 without an extension
+    List<Pair<String, List<HoodieFileStatus>>> folders = ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config)
+        ? BootstrapUtils.getAllLeafFoldersWithDataFiles(bootstrapSourceStorage, config.getBootstrapSourceBasePath(), context)
+        : BootstrapUtils.getAllLeafFoldersWithFiles(table.getBaseFileFormat(), bootstrapSourceStorage, config.getBootstrapSourceBasePath(), context);
     if (tableHasData) {
       // leave out partitions already registered or under the table
       HoodieTableMetaClient metaClient = table.getMetaClient();

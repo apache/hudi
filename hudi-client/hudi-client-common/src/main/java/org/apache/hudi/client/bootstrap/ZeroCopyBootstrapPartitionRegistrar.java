@@ -116,16 +116,11 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     // validate everything before the table config is changed
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
-    String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
-    validateTable(metaClient);
-    validateWriteConfig(writeClient.getConfig(), metaClient);
-    validateOnlyFilesMetadataPartition(metaClient);
     // commits completed by now are covered by the checks below; later ones are checked at commit, under the lock
     HoodieTimeline checkedCommits = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
-    validateRegistrable(writeClient.getEngineContext(), metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
-    // always listed, even when the files are not recorded, so that a mistyped partition or source path fails here
-    Map<String, List<StoragePathInfo>> sourceFiles = ZeroCopyBootstrapRegistry.listSourcePartitions(writeClient.getEngineContext(),
-        resolvedSourceBasePath, partitions, writeClient.getConfig().getMetadataConfig().getFileListingParallelism());
+    String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
+    Map<String, List<StoragePathInfo>> sourceFiles = validateRegistration(writeClient.getEngineContext(), writeClient.getConfig(), metaClient,
+        Option.of(resolvedSourceBasePath), partitions);
     metaClient = enableZeroCopyBootstrap(writeClient.getTransactionManager(), metaClient, resolvedSourceBasePath);
 
     writeClient.setOperationType(WriteOperationType.INSERT_OVERWRITE);
@@ -162,6 +157,25 @@ public class ZeroCopyBootstrapPartitionRegistrar {
           latest.withPartitions(partitions, instantTime).write(latestMetaClient, instantTime);
         }));
     return instantTime;
+  }
+
+  /**
+   * Runs every check of a registration without changing the table, and lists the partitions, which fails on a missing
+   * partition or a subdirectory. Bootstrap runs it before it rewrites any partition.
+   *
+   * @return the files of each partition as listed under the source base path
+   */
+  public static Map<String, List<StoragePathInfo>> validateRegistration(HoodieEngineContext engineContext, HoodieWriteConfig writeConfig,
+                                                                        HoodieTableMetaClient metaClient, Option<String> sourceBasePath,
+                                                                        List<String> partitions) {
+    String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
+    validateTable(metaClient);
+    validateWriteConfig(writeConfig, metaClient);
+    validateOnlyFilesMetadataPartition(metaClient);
+    validateRegistrable(engineContext, metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
+    // always listed, even when the files are not recorded, so that a mistyped partition or source path fails here
+    return ZeroCopyBootstrapRegistry.listSourcePartitions(engineContext, resolvedSourceBasePath, partitions,
+        writeConfig.getMetadataConfig().getFileListingParallelism());
   }
 
   /**
