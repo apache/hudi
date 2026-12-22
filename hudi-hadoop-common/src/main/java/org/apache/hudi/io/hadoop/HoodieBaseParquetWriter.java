@@ -26,6 +26,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hadoop.fs.HoodieWrapperFileSystem;
+import org.apache.hudi.parquet.io.SizeTrackingOutputFile;
 import org.apache.hudi.storage.StoragePath;
 
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +35,7 @@ import org.apache.parquet.column.ParquetProperties;
 import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.api.WriteSupport;
+import org.apache.parquet.hadoop.util.HadoopOutputFile;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -57,6 +59,7 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
   private final boolean sizeCheckEveryRecord;
   private long recordCountForNextSizeCheck;
   private final ParquetWriter parquetWriter;
+  private final SizeTrackingOutputFile outputFile;
   public static final String BLOOM_FILTER_EXPECTED_NDV = "parquet.bloom.filter.expected.ndv";
   public static final String BLOOM_FILTER_ENABLED = "parquet.bloom.filter.enabled";
   /**
@@ -83,8 +86,10 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
                                  HoodieParquetConfig<? extends WriteSupport<R>> parquetConfig) throws IOException {
     Configuration hadoopConf = parquetConfig.getStorageConf().unwrapAs(Configuration.class);
     this.sizeCheckEveryRecord = hadoopConf.getBoolean(INTERNAL_SIZE_CHECK_EVERY_RECORD, false);
-    ParquetWriter.Builder parquetWriterbuilder = new ParquetWriter.Builder(
-        HoodieWrapperFileSystem.convertToHoodiePath(file, hadoopConf)) {
+    Configuration writerConf = HadoopFSUtils.registerFileSystem(file, hadoopConf);
+    this.outputFile = new SizeTrackingOutputFile(
+        HadoopOutputFile.fromPath(HoodieWrapperFileSystem.convertToHoodiePath(file, hadoopConf), writerConf));
+    ParquetWriter.Builder parquetWriterbuilder = new ParquetWriter.Builder(outputFile) {
       @Override
       protected ParquetWriter.Builder self() {
         return this;
@@ -104,7 +109,7 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
     parquetWriterbuilder.withDictionaryEncoding(parquetConfig.isDictionaryEnabled());
     parquetWriterbuilder.withValidation(ParquetWriter.DEFAULT_IS_VALIDATING_ENABLED);
     parquetWriterbuilder.withWriterVersion(ParquetWriter.DEFAULT_WRITER_VERSION);
-    parquetWriterbuilder.withConf(HadoopFSUtils.registerFileSystem(file, hadoopConf));
+    parquetWriterbuilder.withConf(writerConf);
     // withConf does not populate the builder's encoding properties.
     applyPageSizeCheckRowCount(parquetWriterbuilder, hadoopConf, INTERNAL_MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK,
         MIN_ROW_COUNT_FOR_PAGE_SIZE_CHECK_SETTER, MIN_ROW_COUNT_SKIP_WARNED, ParquetProperties.DEFAULT_MINIMUM_RECORD_COUNT_FOR_CHECK);
@@ -270,5 +275,9 @@ public abstract class HoodieBaseParquetWriter<R> implements Closeable {
 
   public Object getFileFormatMetadata() {
     return this.parquetWriter.getFooter();
+  }
+
+  public Option<Long> getWrittenFileSize() {
+    return outputFile.getClosedLength();
   }
 }

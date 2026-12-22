@@ -45,18 +45,19 @@ class BloomFiltersIndexSupport(spark: SparkSession,
     if (recordKeys.isEmpty) {
       None
     } else {
-      val candidateFileNames = prunedPartitionsAndFileSlices.flatMap { case (partition, fileSlices) =>
-        val partitionPath = partition.map(_.getPath).getOrElse("")
-        fileSlices.flatMap { slice =>
-          // Logs may introduce keys absent from the base bloom. One log filename retains the entire slice.
-          toScalaOption(slice.getLatestLogFile).map(_.getFileName).orElse {
-            toScalaOption(slice.getBaseFile).filter { baseFile =>
-              // A missing bloom cannot rule out a match.
-              toScalaOption(metadataTable.getBloomFilter(partitionPath, baseFile.getFileName))
-                .forall(bloom => recordKeys.exists(bloom.mightContain))
-            }.map(_.getFileName)
-          }
-        }
+      val partitionsAndFileSlices = prunedPartitionsAndFileSlices.flatMap { case (partition, fileSlices) =>
+        fileSlices.map(slice => (partition.map(_.getPath).getOrElse(""), slice))
+      }
+      // Logs may introduce keys absent from the base bloom, so only the base files of slices without logs are checked.
+      // A missing bloom cannot rule out a match.
+      val keptBaseFileNames = getCandidateFilesFromBloomFilters(HoodieTableMetadataUtil.PARTITION_NAME_BLOOM_FILTERS,
+        partitionsAndFileSlices.collect { case (partitionPath, slice) if !slice.getLatestLogFile.isPresent && slice.getBaseFile.isPresent =>
+          (partitionPath, slice.getBaseFile.get.getFileName)
+        }, recordKeys)
+      // One log filename retains the entire slice.
+      val candidateFileNames = partitionsAndFileSlices.flatMap { case (_, slice) =>
+        toScalaOption(slice.getLatestLogFile).map(_.getFileName)
+          .orElse(toScalaOption(slice.getBaseFile).map(_.getFileName).filter(keptBaseFileNames.contains))
       }
       // Each retained slice contributes one filename. If all slices survived, the lookup lets the next index try.
       Some(candidateFileNames.toSet)

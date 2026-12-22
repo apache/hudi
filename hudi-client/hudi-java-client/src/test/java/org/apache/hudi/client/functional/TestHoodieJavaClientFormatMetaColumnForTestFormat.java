@@ -145,6 +145,20 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
   }
 
   @Test
+  void testReinitializationRejectsReservedColumnWithoutChangingTableProperties() throws IOException {
+    Map<String, String> formatConfigs = Collections.singletonMap(TestTableFormat.INSTANT_TIME_COLUMN_ENABLED, "true");
+    HoodieTableMetaClient table = newTestTable(HoodieSchema.parse(TRIP_EXAMPLE_SCHEMA))
+        .setTableFormatConfigs(formatConfigs)
+        .initTable(storageConf.newInstance(), basePath);
+
+    assertThrows(SchemaCompatibilityException.class,
+        () -> newTestTable(schemaWithColumn(INSTANT_TIME_COLUMN))
+            .setTableFormatConfigs(formatConfigs)
+            .initTable(storageConf.newInstance(), basePath));
+    assertEquals(table.getTableConfig().getProps(), HoodieTableMetaClient.reload(table).getTableConfig().getProps());
+  }
+
+  @Test
   void testNewWriterRejectsNameThatAnOlderFormatDidNotReserve() throws IOException {
     HoodieSchema schema = schemaWithColumn(INSTANT_TIME_COLUMN);
     HoodieTableMetaClient reader = newTestTable(schema).initTable(storageConf.newInstance(), basePath);

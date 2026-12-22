@@ -26,6 +26,7 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.SizeEstimator;
 import org.apache.hudi.exception.HoodieIOException;
 
@@ -233,6 +234,11 @@ public class VariantShreddingInferenceFileWriter<T> implements HoodieFileWriter<
       throw new HoodieIOException("Failed to materialize the parquet writer for format metadata", e);
     }
     return delegate.getFileFormatMetadata();
+  }
+
+  @Override
+  public Option<Long> getWrittenFileSize() {
+    return delegate == null ? Option.empty() : delegate.getWrittenFileSize();
   }
 
   private void buffer(boolean withMetadata, HoodieKey key, String recordKey, HoodieRecord record,

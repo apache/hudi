@@ -597,6 +597,22 @@ class TestBaseHoodieTableServiceClient extends HoodieCommonTestHarness {
 
   // --- End clustering expiration tests ---
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void preCommitBuildsTableOnlyToResolveConflictsOrMergeRollingMetadata(boolean executeConflictResolution) throws IOException {
+    initMetaClient();
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath(basePath).build();
+    HoodieTable<String, String, String, String> table = mock(HoodieTable.class, RETURNS_DEEP_STUBS);
+    Iterator<HoodieTable<String, String, String, String>> tables = Collections.singletonList(table).iterator();
+    TestTableServiceClient tableServiceClient = new TestTableServiceClient(writeConfig, tables, Option.empty(),
+        Collections.emptyMap(), Collections.emptyIterator());
+
+    tableServiceClient.preCommit(new HoodieCommitMetadata(), executeConflictResolution);
+
+    // Without conflict resolution and rolling metadata keys, committing a table service builds no table in the transaction.
+    assertEquals(!executeConflictResolution, tables.hasNext());
+  }
+
   private static class TestTableServiceClient extends BaseHoodieTableServiceClient<String, String, String> {
     private final Iterator<HoodieTable<String, String, String, String>> tables;
     // specify the expected rollback map
