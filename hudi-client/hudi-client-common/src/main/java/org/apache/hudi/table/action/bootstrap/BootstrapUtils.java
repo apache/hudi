@@ -33,6 +33,7 @@ import org.apache.hudi.storage.StoragePathInfo;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,11 +55,35 @@ public class BootstrapUtils {
       HoodieStorage storage,
       String basePathStr,
       HoodieEngineContext context) throws IOException {
+    return getAllLeafFoldersWithFiles(getFilePathFilter(baseFileFormat.getFileExtension()), storage, basePathStr, context);
+  }
+
+  /**
+   * Returns leaf folders with data files under a path, where every file not hidden ({@code _} or {@code .} prefix,
+   * also on a folder) is a data file, whatever its name.
+   */
+  public static List<Pair<String, List<HoodieFileStatus>>> getAllLeafFoldersWithDataFiles(
+      HoodieStorage storage,
+      String basePathStr,
+      HoodieEngineContext context) throws IOException {
+    String basePathPrefix = new StoragePath(basePathStr).toString() + StoragePath.SEPARATOR;
+    StoragePathFilter dataFileFilter = path -> {
+      String fullPath = path.toString();
+      String relativePath = fullPath.startsWith(basePathPrefix) ? fullPath.substring(basePathPrefix.length()) : path.getName();
+      return Arrays.stream(relativePath.split(StoragePath.SEPARATOR)).noneMatch(name -> name.startsWith("_") || name.startsWith("."));
+    };
+    return getAllLeafFoldersWithFiles(dataFileFilter, storage, basePathStr, context);
+  }
+
+  private static List<Pair<String, List<HoodieFileStatus>>> getAllLeafFoldersWithFiles(
+      StoragePathFilter fileFilter,
+      HoodieStorage storage,
+      String basePathStr,
+      HoodieEngineContext context) throws IOException {
     final StoragePath basePath = new StoragePath(basePathStr);
-    final String baseFileExtension = baseFileFormat.getFileExtension();
     final Map<Integer, List<String>> levelToPartitions = new HashMap<>();
     final Map<String, List<HoodieFileStatus>> partitionToFiles = new HashMap<>();
-    StoragePathFilter filePathFilter = getFilePathFilter(baseFileExtension);
+    StoragePathFilter filePathFilter = fileFilter;
     StoragePathFilter metaPathFilter = getExcludeMetaPathFilter();
 
     List<StoragePathInfo> topLevelPathInfos = storage.listDirectEntries(basePath);
@@ -79,7 +104,7 @@ public class BootstrapUtils {
 
     if (!subDirectories.isEmpty()) {
       result.addAll(context.flatMap(subDirectories, directory -> {
-        StoragePathFilter pathFilter = getFilePathFilter(baseFileExtension);
+        StoragePathFilter pathFilter = fileFilter;
         StoragePath path = new StoragePath(directory);
         HoodieStorage tmpStorage = HoodieStorageUtils.getStorage(path, HadoopFSUtils.getStorageConf());
         return tmpStorage.listFiles(path).stream()
