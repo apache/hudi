@@ -157,6 +157,44 @@ final class TestParquetReadConversions
     }
 
     @Test
+    void testTypesThatCanNeedAConversion()
+    {
+        RowType plainRow = RowType.from(List.of(RowType.field("a", BIGINT), RowType.field("b", VARCHAR)));
+        RowType rowWithUuid = RowType.from(List.of(RowType.field("a", BIGINT), RowType.field("id", UuidType.UUID)));
+        // The types forColumn converts, and containers that hold one at any depth
+        for (Type type : List.of(
+                UuidType.UUID,
+                TIME_MILLIS,
+                TIME_MICROS,
+                TIMESTAMP_MILLIS,
+                TIMESTAMP_TZ_MICROS,
+                // A vector reads as an array of its element type
+                new ArrayType(REAL),
+                new ArrayType(DOUBLE),
+                new ArrayType(TINYINT),
+                new ArrayType(UuidType.UUID),
+                new MapType(VARCHAR, TIMESTAMP_TZ_MILLIS, TYPE_OPERATORS),
+                rowWithUuid,
+                new ArrayType(new MapType(VARCHAR, rowWithUuid, TYPE_OPERATORS)))) {
+            assertThat(ParquetReadConversions.canNeedConversion(type)).as("%s", type).isTrue();
+        }
+        // No file column gives these a conversion, so a read skips resolving theirs
+        for (Type type : List.of(
+                BIGINT,
+                INTEGER,
+                REAL,
+                DOUBLE,
+                VARCHAR,
+                VARBINARY,
+                new ArrayType(BIGINT),
+                new MapType(VARCHAR, BIGINT, TYPE_OPERATORS),
+                plainRow,
+                new ArrayType(plainRow))) {
+            assertThat(ParquetReadConversions.canNeedConversion(type)).as("%s", type).isFalse();
+        }
+    }
+
+    @Test
     void testColumnsTheReaderDecodesNeedNoConversion()
     {
         // A real parquet list of floats, as a metastore array<float> column has, and a uuid column the reader cannot

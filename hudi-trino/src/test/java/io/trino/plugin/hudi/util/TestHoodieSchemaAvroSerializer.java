@@ -23,6 +23,7 @@ import io.trino.spi.PageBuilder;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlockBuilder;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
@@ -34,6 +35,8 @@ import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.SqlDecimal;
+import io.trino.spi.type.SqlTimestamp;
+import io.trino.spi.type.SqlTimestampWithTimeZone;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.UuidType;
@@ -50,10 +53,13 @@ import org.apache.hudi.common.avro.AvroRecordContext;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -64,14 +70,19 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.ObjLongConsumer;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
@@ -98,6 +109,8 @@ import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.time.ZoneOffset.UTC;
 import static org.apache.hudi.common.avro.HoodieAvroUtils.avroToBytes;
 import static org.apache.hudi.common.avro.HoodieAvroUtils.bytesToAvro;
@@ -354,6 +367,144 @@ final class TestHoodieSchemaAvroSerializer
                             }),
                             mapOf("k", typeCase.expectedAvro())));
         });
+    }
+
+    /**
+     * A timestamp kind under the column type {@link TrinoTypeMapper} gives it, and how to write a value counted in the
+     * field's own unit (epoch micros or millis) to that column.
+     */
+    record TimestampKind(String description, HoodieSchema fieldSchema, ChronoUnit unit, ObjLongConsumer<BlockBuilder> writer)
+    {
+        long fromEpochMicros(long epochMicros)
+        {
+            return floorDiv(epochMicros, unit.getDuration().toNanos() / 1000);
+        }
+
+        String fieldName()
+        {
+            return description.replace('-', '_');
+        }
+
+        @Override
+        public String toString()
+        {
+            return description;
+        }
+    }
+
+    private static final List<TimestampKind> TIMESTAMP_KINDS = List.of(
+            new TimestampKind("local-timestamp-micros", HoodieSchema.createLocalTimestampMicros(), ChronoUnit.MICROS,
+                    (output, micros) -> TIMESTAMP_MICROS.writeLong(output, micros)),
+            new TimestampKind("timestamp-micros", HoodieSchema.createTimestampMicros(), ChronoUnit.MICROS,
+                    (output, micros) -> TIMESTAMP_TZ_MICROS.writeObject(output,
+                            LongTimestampWithTimeZone.fromEpochMillisAndFraction(floorDiv(micros, 1000), floorMod(micros, 1000) * 1_000_000, UTC_KEY))),
+            new TimestampKind("local-timestamp-millis", HoodieSchema.createLocalTimestampMillis(), ChronoUnit.MILLIS,
+                    (output, millis) -> TIMESTAMP_MILLIS.writeLong(output, millis * 1000)),
+            new TimestampKind("timestamp-millis", HoodieSchema.createTimestampMillis(), ChronoUnit.MILLIS,
+                    (output, millis) -> TIMESTAMP_TZ_MILLIS.writeLong(output, packDateTimeWithZone(millis, UTC_KEY))));
+
+    /**
+     * Values just before and after the epoch, where flooring and truncating division part ways, keep their value
+     * through the same cycle as {@link #testRoundTrip}. Each value counts the field's own unit, so the millis kinds see
+     * the same pattern in whole millis.
+     */
+    @ParameterizedTest
+    @MethodSource("timestampsAroundEpoch")
+    void testTimestampAroundEpoch(TypeCase typeCase)
+            throws IOException
+    {
+        assertRoundTrip(typeCase, typeCase.fieldSchema(), false);
+        assertRoundTrip(typeCase, HoodieSchema.createNullable(typeCase.fieldSchema()), true);
+    }
+
+    static Stream<TypeCase> timestampsAroundEpoch()
+    {
+        return TIMESTAMP_KINDS.stream().flatMap(kind -> LongStream.of(-1, -999_999, -1_000_000, -1_000_001, 0, 1)
+                .mapToObj(value -> new TypeCase(kind + " " + value, kind.fieldSchema(), output -> kind.writer().accept(output, value), value)));
+    }
+
+    /**
+     * Timestamps must not pass through the JVM default time zone (apache/hudi#20640). Changing it is global, so these
+     * tests run isolated; JUnit applies the lock to the whole top-level class.
+     */
+    @Nested
+    @Isolated("Changes the JVM default time zone")
+    class JvmDefaultTimeZone
+    {
+        /**
+         * Winter and summer values, DST gaps and overlaps (Europe/Belgrade and America/Los_Angeles) and values just
+         * before and after the epoch keep their value from page to record to page, and a raw Long, as an Avro log block
+         * carries it, reads as the same timestamp, whatever the default zone.
+         */
+        @ParameterizedTest
+        @ValueSource(strings = {"UTC", "Europe/Belgrade", "America/Los_Angeles", "Asia/Kathmandu"})
+        void testTimestampRoundTripIgnoresJvmTimeZone(String timeZone)
+        {
+            TimeZone original = TimeZone.getDefault();
+            try {
+                TimeZone.setDefault(TimeZone.getTimeZone(timeZone));
+                assertThat(ZoneId.systemDefault()).isEqualTo(ZoneId.of(timeZone));
+                Schema recordSchema = HoodieSchema.createRecord("rec", null, null, TIMESTAMP_KINDS.stream()
+                        .map(kind -> HoodieSchemaField.of(kind.fieldName(), kind.fieldSchema()))
+                        .toList()).toAvroSchema();
+                List<HiveColumnHandle> columns = TIMESTAMP_KINDS.stream()
+                        .map(kind -> dataColumn(kind.fieldName(), TYPE_MAPPER.toTypeSystem(kind.fieldSchema())))
+                        .toList();
+                List<Type> types = columns.stream().map(HiveColumnHandle::getType).toList();
+                HoodieSchemaAvroSerializer serializer = new HoodieSchemaAvroSerializer(columns, prefilledValues(), recordSchema);
+
+                for (String value : List.of(
+                        "1969-12-31T23:59:59", "1970-01-01T00:00:01",
+                        "2026-01-15T12:00:00", "2026-07-15T12:00:00",
+                        "2026-03-29T02:30:00", "2026-10-25T02:30:00",
+                        "2026-03-08T02:30:00", "2026-11-01T01:30:00")) {
+                    // A fraction, so the sub-second part is checked too
+                    LocalDateTime wallClock = LocalDateTime.parse(value).plusNanos(123_456_000);
+                    long epochMicros = wallClock.toEpochSecond(UTC) * 1_000_000 + wallClock.getNano() / 1000;
+
+                    PageBuilder inputBuilder = new PageBuilder(types);
+                    inputBuilder.declarePosition();
+                    GenericData.Record logRecord = new GenericData.Record(recordSchema);
+                    for (int channel = 0; channel < TIMESTAMP_KINDS.size(); channel++) {
+                        TimestampKind kind = TIMESTAMP_KINDS.get(channel);
+                        kind.writer().accept(inputBuilder.getBlockBuilder(channel), kind.fromEpochMicros(epochMicros));
+                        logRecord.put(channel, kind.fromEpochMicros(epochMicros));
+                    }
+                    Page input = inputBuilder.build();
+
+                    IndexedRecord record = serializer.serialize(input, 0);
+                    PageBuilder fromRecord = new PageBuilder(types);
+                    serializer.buildRecordInPage(fromRecord, record);
+                    assertPageEquals(types, fromRecord.build(), input);
+
+                    PageBuilder fromLogRecord = new PageBuilder(types);
+                    serializer.buildRecordInPage(fromLogRecord, logRecord);
+                    Page logPage = fromLogRecord.build();
+                    for (int channel = 0; channel < TIMESTAMP_KINDS.size(); channel++) {
+                        TimestampKind kind = TIMESTAMP_KINDS.get(channel);
+                        assertThat(record.get(channel)).as("%s %s", kind, value).isEqualTo(kind.fromEpochMicros(epochMicros));
+                        assertThat(wallClockAtUtc(types.get(channel), logPage.getBlock(channel)))
+                                .as("%s %s", kind, value)
+                                .isEqualTo(wallClock.truncatedTo(kind.unit()));
+                    }
+                }
+            }
+            finally {
+                TimeZone.setDefault(original);
+            }
+        }
+    }
+
+    /**
+     * The wall-clock time of a timestamp, or of a timestamp with time zone at UTC, read without the JVM default zone.
+     */
+    private static LocalDateTime wallClockAtUtc(Type type, Block block)
+    {
+        return switch (type.getObjectValue(block, 0)) {
+            case SqlTimestamp timestamp -> timestamp.toLocalDateTime();
+            case SqlTimestampWithTimeZone timestamp -> timestamp.toZonedDateTime().withZoneSameInstant(UTC).toLocalDateTime();
+            default -> throw new AssertionError("Not a timestamp type: " + type);
+        };
     }
 
     /**

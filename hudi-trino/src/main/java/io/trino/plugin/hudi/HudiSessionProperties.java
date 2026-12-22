@@ -48,7 +48,7 @@ public class HudiSessionProperties
     static final String RECORD_MERGER_IMPLS = "record_merger_impls";
     static final String TABLE_STATISTICS_ENABLED = "table_statistics_enabled";
     static final String METADATA_TABLE_ENABLED = "metadata_enabled";
-    private static final String USE_PARQUET_COLUMN_NAMES = "use_parquet_column_names";
+    static final String USE_PARQUET_COLUMN_NAMES = "use_parquet_column_names";
     private static final String PARQUET_IGNORE_STATISTICS = "parquet_ignore_statistics";
     private static final String PARQUET_USE_COLUMN_INDEX = "parquet_use_column_index";
     private static final String PARQUET_USE_BLOOM_FILTER = "parquet_use_bloom_filter";
