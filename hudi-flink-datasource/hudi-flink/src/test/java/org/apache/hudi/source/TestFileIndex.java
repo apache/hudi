@@ -207,6 +207,7 @@ public class TestFileIndex {
     }
     for (FileSlice slice : slices) {
       verify(slice, never()).getAllFileNames();
+      verify(slice, times(priorPruning.equals("BUCKET") ? 1 : 0)).getPartitionPath();
     }
   }
 
