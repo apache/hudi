@@ -54,6 +54,11 @@ public class RowDataKeyGens {
     return instance(conf, rowType, null, null);
   }
 
+  /** Generates record keys for projected rows using the table's partition fields only for key encoding. */
+  public static RowDataKeyGen instance(Configuration conf, RowType projectedRowType, String[] recordKeyFields) {
+    return RowDataKeyGen.instance(conf, projectedRowType, recordKeyFields);
+  }
+
   /**
    * Checks whether user provides any record key.
    */

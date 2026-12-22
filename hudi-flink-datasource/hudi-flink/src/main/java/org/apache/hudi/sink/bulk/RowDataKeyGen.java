@@ -59,11 +59,12 @@ public class RowDataKeyGen implements Serializable {
   private static final String DEFAULT_PARTITION_PATH_SEPARATOR = "/";
   private static final String DEFAULT_FIELD_SEPARATOR = ",";
 
+  private final RowType rowType;
   private final String[] recordKeyFields;
   private final String[] partitionPathFields;
 
   private final RowDataProjection recordKeyProjection;
-  private final RowDataProjection partitionPathProjection;
+  private RowDataProjection partitionPathProjection;
 
   private final boolean hiveStylePartitioning;
   private final boolean encodePartitionPath;
@@ -90,6 +91,7 @@ public class RowDataKeyGen implements Serializable {
       Option<TimestampBasedAvroKeyGenerator> keyGenOpt,
       Option<ComplexKeyGenEncoding> complexKeygenEncoding,
       boolean useComplexKeygenNewEncoding) {
+    this.rowType = rowType;
     this.partitionPathFields = partitionFields.split(DEFAULT_FIELD_SEPARATOR);
     this.hiveStylePartitioning = hiveStylePartitioning;
     this.encodePartitionPath = encodePartitionPath;
@@ -122,12 +124,9 @@ public class RowDataKeyGen implements Serializable {
         this.nonPartitioned = true;
       } else {
         this.simplePartitionPath = true;
-        int partitionPathIdx = fieldNames.indexOf(this.partitionPathFields[0]);
-        this.partitionPathFieldGetter = RowData.createFieldGetter(fieldTypes.get(partitionPathIdx), partitionPathIdx);
       }
       this.partitionPathProjection = null;
     } else {
-      this.partitionPathProjection = getProjection(this.partitionPathFields, fieldNames, fieldTypes);
       multiplePartitions = true;
     }
     if (simpleRecordKey) {
@@ -157,8 +156,17 @@ public class RowDataKeyGen implements Serializable {
         throw new HoodieKeyException("Initialize TimestampBasedAvroKeyGenerator error", e);
       }
     }
+    return instance(conf, rowType, conf.get(FlinkOptions.RECORD_KEY_FIELD), keyGeneratorOpt);
+  }
+
+  static RowDataKeyGen instance(Configuration conf, RowType projectedRowType, String[] recordKeyFields) {
+    return instance(conf, projectedRowType, String.join(DEFAULT_FIELD_SEPARATOR, recordKeyFields), Option.empty());
+  }
+
+  private static RowDataKeyGen instance(
+      Configuration conf, RowType rowType, String recordKeys, Option<TimestampBasedAvroKeyGenerator> keyGeneratorOpt) {
     boolean consistentLogicalTimestampEnabled = OptionsResolver.isConsistentLogicalTimestampEnabled(conf);
-    return new RowDataKeyGen(Option.of(conf.get(FlinkOptions.RECORD_KEY_FIELD)), conf.get(FlinkOptions.PARTITION_PATH_FIELD),
+    return new RowDataKeyGen(Option.of(recordKeys), conf.get(FlinkOptions.PARTITION_PATH_FIELD),
         rowType, conf.get(FlinkOptions.HIVE_STYLE_PARTITIONING), conf.get(FlinkOptions.URL_ENCODE_PARTITIONING),
         consistentLogicalTimestampEnabled, keyGeneratorOpt, OptionsResolver.getComplexKeygenEncoding(conf),
         OptionsResolver.useComplexKeygenNewEncoding(conf));
@@ -197,14 +205,30 @@ public class RowDataKeyGen implements Serializable {
 
   public String getPartitionPath(RowData rowData) {
     if (this.simplePartitionPath) {
-      return getPartitionPath(partitionPathFieldGetter.getFieldOrNull(rowData),
+      return getPartitionPath(getPartitionPathFieldGetter().getFieldOrNull(rowData),
           this.partitionPathFields[0], this.hiveStylePartitioning, this.encodePartitionPath, this.keyGenOpt);
     } else if (this.nonPartitioned) {
       return EMPTY_PARTITION;
     } else {
-      Object[] partValues = this.partitionPathProjection.projectAsValues(rowData);
+      Object[] partValues = getPartitionPathProjection().projectAsValues(rowData);
       return getRecordPartitionPath(partValues, this.partitionPathFields, this.hiveStylePartitioning, this.encodePartitionPath);
     }
+  }
+
+  // Lookup rows may omit partition columns. Resolve them only when a partition path is requested.
+  private RowData.FieldGetter getPartitionPathFieldGetter() {
+    if (partitionPathFieldGetter == null) {
+      int index = rowType.getFieldIndex(partitionPathFields[0]);
+      partitionPathFieldGetter = RowData.createFieldGetter(rowType.getTypeAt(index), index);
+    }
+    return partitionPathFieldGetter;
+  }
+
+  private RowDataProjection getPartitionPathProjection() {
+    if (partitionPathProjection == null) {
+      partitionPathProjection = getProjection(partitionPathFields, rowType.getFieldNames(), rowType.getChildren());
+    }
+    return partitionPathProjection;
   }
 
   private static String getRecordKey(Object[] keyValues, String[] keyFields, boolean consistentLogicalTimestampEnabled) {

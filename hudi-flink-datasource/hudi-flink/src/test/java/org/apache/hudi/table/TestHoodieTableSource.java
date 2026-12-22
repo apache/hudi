@@ -32,6 +32,7 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils;
 import org.apache.hudi.keygen.ComplexAvroKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.source.ExpressionPredicates;
@@ -49,6 +50,7 @@ import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestUtils;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.flink.FlinkVersion;
 import org.apache.flink.api.common.io.FileInputFormat;
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.configuration.ConfigOptions;
@@ -91,6 +93,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -119,9 +122,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -450,6 +455,73 @@ public class TestHoodieTableSource {
     assertNotNull(rows);
     assertEquals(1, rows.size());
     assertEquals(expectedAge, rows.iterator().next().getInt(2));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testLookupProviderProbesSkipBucketLayoutChecks(boolean async) throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
+    conf.set(FlinkOptions.LOOKUP_ASYNC, async);
+    StreamerUtil.initTableIfNotExists(conf);
+    HoodieTableSource source = createHoodieTableSource(conf);
+    ShuffleLookupContext context = mock(ShuffleLookupContext.class);
+    when(context.getKeys()).thenReturn(new int[][] {{0}});
+    when(context.preferCustomShuffle()).thenReturn(true);
+    try (MockedStatic<PartitionBucketIndexUtils> layout = mockStatic(PartitionBucketIndexUtils.class)) {
+      // The planner probes the provider type before requesting the actual function.
+      source.getLookupRuntimeProvider(context);
+      LookupTableSource.LookupRuntimeProvider provider = source.getLookupRuntimeProvider(context);
+      layout.verifyNoInteractions();
+      if (async) {
+        ((AsyncLookupFunctionProvider) provider).createAsyncLookupFunction();
+      } else {
+        ((LookupFunctionProvider) provider).createLookupFunction();
+      }
+      assertTrue(source.getPartitioner().isPresent());
+      HoodieTableMetaClient metaClient = source.getMetaClient();
+      layout.verify(() -> PartitionBucketIndexUtils.isPartitionSimpleBucketIndex(
+          metaClient.getStorageConf(), metaClient.getBasePath().toString()));
+    }
+  }
+
+  @Test
+  void testBucketLookupWithProjectedKeys() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8);
+    StreamerUtil.initTableIfNotExists(conf);
+    HoodieTableSource source = createHoodieTableSource(conf);
+    source.applyProjection(new int[][] {{2}, {0}}, DataTypes.ROW(
+        DataTypes.FIELD("age", DataTypes.INT()), DataTypes.FIELD("uuid", DataTypes.VARCHAR(20))));
+    ShuffleLookupContext context = mock(ShuffleLookupContext.class);
+    when(context.preferCustomShuffle()).thenReturn(true);
+    when(context.getKeys()).thenReturn(new int[][] {{1}});
+    source.getLookupRuntimeProvider(context);
+    assertEquals(FlinkVersion.current().toString().compareTo("2.0") >= 0, source.getPartitioner().isPresent());
+    HoodieTableSource copy = (HoodieTableSource) source.copy();
+    assertFalse(copy.getPartitioner().isPresent());
+    copy.getLookupRuntimeProvider(context);
+    assertEquals(source.getPartitioner().isPresent(), copy.getPartitioner().isPresent());
+
+    // Adding name before uuid in the lookup row must still route by uuid.
+    source.applyProjection(new int[][] {{1}, {0}}, DataTypes.ROW(
+        DataTypes.FIELD("name", DataTypes.VARCHAR(10)), DataTypes.FIELD("uuid", DataTypes.VARCHAR(20))));
+    when(context.getKeys()).thenReturn(new int[][] {{0}, {1}});
+    source.getLookupRuntimeProvider(context);
+    StringData id = StringData.fromString("id1");
+    assertEquals(copy.getPartitioner().map(p -> p.partition(GenericRowData.of(id), 8)),
+        source.getPartitioner().map(p -> p.partition(GenericRowData.of(StringData.fromString("Danny"), id), 8)));
+
+    // A lookup on name no longer covers the bucket key.
+    when(context.getKeys()).thenReturn(new int[][] {{0}});
+    source.getLookupRuntimeProvider(context);
+    assertFalse(source.getPartitioner().isPresent());
+  }
+
+  private interface ShuffleLookupContext extends LookupTableSource.LookupContext {
+    boolean preferCustomShuffle();
   }
 
   @ParameterizedTest

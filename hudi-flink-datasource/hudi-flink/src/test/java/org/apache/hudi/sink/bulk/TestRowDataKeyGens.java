@@ -32,9 +32,12 @@ import org.apache.hudi.utils.TestData;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.connector.Projection;
+import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -158,6 +161,21 @@ public class TestRowDataKeyGens {
     assertThat(RowDataKeyGen.instance(conf, TestConfigurations.ROW_TYPE).getRecordKey(rowData), is("uuid:id1"));
     conf.setString(HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING.key(), "true");
     assertThat(RowDataKeyGen.instance(conf, TestConfigurations.ROW_TYPE).getRecordKey(rowData), is("id1"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testProjectedRecordKeyUsesPartitionFieldsForEncoding(boolean useNewEncoding) {
+    Configuration conf = TestConfigurations.getDefaultConf("path1");
+    conf.set(FlinkOptions.PARTITION_PATH_FIELD, "partition,name");
+    conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), "");
+    conf.setString(HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING.key(), Boolean.toString(useNewEncoding));
+    RowData row = TestData.DATA_SET_SINGLE_INSERT.get(0);
+    RowType lookupType = (RowType) Projection.of(new int[] {0}).project(TestConfigurations.ROW_TYPE);
+    RowData lookupRow = GenericRowData.of(row.getString(0));
+    RowDataKeyGen writer = RowDataKeyGens.instance(conf, TestConfigurations.ROW_TYPE);
+    RowDataKeyGen lookup = RowDataKeyGens.instance(conf, lookupType, new String[] {"uuid"});
+    assertThat(lookup.getRecordKey(lookupRow), is(writer.getRecordKey(row)));
   }
 
   @Test

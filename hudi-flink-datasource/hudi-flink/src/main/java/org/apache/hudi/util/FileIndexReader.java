@@ -42,6 +42,7 @@ import java.io.Serializable;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 /**
@@ -166,11 +167,16 @@ public abstract class FileIndexReader implements Serializable {
    * @throws HoodieException if no files are found for reading
    */
   public List<MergeOnReadInputSplit> buildInputSplits(HoodieTableMetaClient metaClient, Configuration conf) {
+    return buildInputSplits(metaClient, conf, UnaryOperator.identity());
+  }
+
+  protected List<MergeOnReadInputSplit> buildInputSplits(
+      HoodieTableMetaClient metaClient, Configuration conf, UnaryOperator<List<FileSlice>> selectSlices) {
     Pair<List<FileSlice>, String> result = readFileSlice(metaClient, conf);
     final String mergeType = conf.get(FlinkOptions.MERGE_TYPE);
     final AtomicInteger cnt = new AtomicInteger(0);
     // generates one input split for each file group
-    return result.getLeft().stream()
+    return selectSlices.apply(result.getLeft()).stream()
         .map(fileSlice -> {
           String basePath = fileSlice.getBaseFile().map(BaseFile::getPath).orElse(null);
           Option<List<String>> logPaths = Option.ofNullable(
