@@ -21,10 +21,12 @@ take partitions out again. Design: [rfc-120.md](rfc-120.md).
 
 ## 1. Before you start
 
-- The table is copy-on-write and partitioned; the source partitions use the same partition path layout
+- The table is copy-on-write, partitioned, with parquet base files, at table version 6 or later; the source partitions
+  hold parquet files directly in the partition directory (no subdirectories) and use the same partition path layout
   (for example `datestr=2022-01-01`).
 - All partitions to register live under one source root. It becomes the table's `hoodie.bootstrap.base.path`.
-- Turn off metadata indexes other than `files` for every writer of the table:
+- Turn off metadata indexes other than `files` for every writer of the table, including Spark writers, which enable
+  column stats by default:
   `hoodie.metadata.index.column.stats.enable=false`, `hoodie.metadata.index.partition.stats.enable=false`
   (and the record-level, bloom filter, secondary and expression indexes if enabled).
 - Registering never reads the files, so the table schema must come from somewhere else: an earlier commit, the table's
@@ -71,9 +73,9 @@ Concurrent registrations need the usual multi-writer setup (a lock provider and 
 
 ## 3. Check the result
 
-- `.hoodie/.aux/.zero_copy_bootstrap/` holds one snapshot per registering instant; the latest completed lists every
+- `.hoodie/.aux/.register_only_bootstrap/` holds one snapshot per registering instant; the latest completed lists every
   registered partition.
-- `hoodie.properties` has `hoodie.bootstrap.zero.copy.enable=true` and `hoodie.bootstrap.base.path`.
+- `hoodie.properties` has `hoodie.bootstrap.register.only.enable=true` and `hoodie.bootstrap.base.path`.
 - Nothing appears under `<table>/<partition>` for a registered partition.
 - `select count(*) from db.t where datestr = '2022-01-01'` reads the source files. Hudi meta columns are null for
   these rows.
@@ -102,8 +104,14 @@ its entries. Nothing under the source root is ever deleted.
 | "already registered" / "already exists under the table" | The partition is in the table already | Leave it out |
 | "can only be registered from the table's bootstrap base path" | Another source root | Move or register from the configured root |
 | "set hoodie.allow.empty.commit=true" | Empty commits disabled | Enable them for the registering writer |
+| "does not exist at" | A mistyped partition or source root, or the partition directory is gone | Fix the name, or restore the directory |
+| "has a subdirectory" | Files nested below the partition directory | Move them into the partition directory |
+| "registered or unregistered concurrently" | Another registration that started later completed first | Retry |
+| "cannot read yet; read it with Spark" | Flink, Hive or Trino reading a table with registered partitions | Read it with Spark |
+| "Time travel to ... is not supported" | The instant is before the latest unregistration | Query a later instant |
 
 ## Limits
 
-Copy-on-write, partitioned tables, Spark only; read-only registered partitions; metadata table `files` partition only;
-one source root per table; readers from earlier Hudi releases and other engines do not see registered partitions.
+Copy-on-write, partitioned, parquet tables, Spark reads only; read-only registered partitions; metadata table `files`
+partition only; one source root per table; no time travel before an unregistration; readers from earlier Hudi releases
+do not see registered partitions, and other engines fail on the table.
