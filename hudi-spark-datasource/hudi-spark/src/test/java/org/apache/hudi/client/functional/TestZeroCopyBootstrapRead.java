@@ -20,6 +20,7 @@ package org.apache.hudi.client.functional;
 
 import org.apache.hudi.avro.model.HoodieCleanMetadata;
 import org.apache.hudi.avro.model.HoodieFileStatus;
+import org.apache.hudi.avro.model.HoodieRollbackRequest;
 import org.apache.hudi.bootstrap.SparkParquetBootstrapDataProvider;
 import org.apache.hudi.client.HoodieWriteResult;
 import org.apache.hudi.client.SparkRDDWriteClient;
@@ -31,12 +32,15 @@ import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieCleaningPolicy;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.testutils.InProcessTimeGenerator;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
@@ -45,15 +49,22 @@ import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieTTLConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.hadoop.HoodieParquetInputFormat;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.SimpleKeyGenerator;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
+import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.rollback.ListingBasedRollbackStrategy;
 import org.apache.hudi.table.action.ttl.strategy.PartitionTTLStrategy;
 import org.apache.hudi.testutils.HoodieClientTestBase;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.mapred.FileInputFormat;
+import org.apache.hadoop.mapred.JobConf;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
@@ -69,6 +80,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -185,15 +197,16 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   /**
    * Files in a subdirectory of a registered partition would be silently left out, so registering it is rejected.
    */
-  @Test
-  public void testPartitionWithSubdirectoryIsRejected() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testPartitionWithSubdirectoryIsRejected(boolean metadataEnabled) throws Exception {
     String tablePath = tablePath();
     String hivePath = hivePath();
     writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
     writeHivePartition(hivePath, REGISTERED_PARTITION + "/HIVE_UNION_SUBDIR_1", 102);
     createTable(tablePath);
 
-    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, REGISTERED_PARTITION));
     assertTrue(rootCauseMessage(e).contains("has a subdirectory"), rootCauseMessage(e));
   }
 
@@ -249,6 +262,123 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
 
     Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
     assertTrue(rootCauseMessage(e).contains("supports only COPY_ON_WRITE"), rootCauseMessage(e));
+  }
+
+  @Test
+  public void testNonParquetTableIsRejected() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName(TABLE_NAME)
+        .setRecordKeyFields("id")
+        .setPartitionFields("datestr")
+        .setHiveStylePartitioningEnable(true)
+        .setBaseFileFormat(HoodieFileFormat.ORC.name())
+        .initTable(storageConf, tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("PARQUET base files"), rootCauseMessage(e));
+  }
+
+  /**
+   * Registration lists the partitions even without the metadata table, so a mistyped partition or source path fails
+   * before the table changes.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testMissingPartitionIsRejected(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createTable(tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, "datestr=2099-01-01"));
+    assertTrue(rootCauseMessage(e).contains("does not exist"), rootCauseMessage(e));
+    e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath + "_typo", REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("does not exist"), rootCauseMessage(e));
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertFalse(metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled(), "a rejected registration leaves the table config alone");
+    assertFalse(metaClient.getTableConfig().getBootstrapBasePath().isPresent());
+  }
+
+  /**
+   * Zero copy bootstrap works on tables at version 6, which stay at version 6: registering, writing native partitions
+   * and reading, with and without the metadata table.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testTableVersionSix(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 103);
+    Map<String, String> versionSix = new HashMap<>();
+    versionSix.put(HoodieWriteConfig.WRITE_TABLE_VERSION.key(), "6");
+    versionSix.put(HoodieWriteConfig.AUTO_UPGRADE_VERSION.key(), "false");
+    writeRows(tablePath, metadataEnabled, false, "upsert", SaveMode.Overwrite, versionSix, RowFactory.create(1, "alice", "2026-10-01"));
+    assertEquals(HoodieTableVersion.SIX, reloadMetaClient(tablePath).getTableConfig().getTableVersion());
+
+    registerWith(tablePath, metadataEnabled, versionSix, hivePath, "datestr=2022-01-01");
+    writeRows(tablePath, metadataEnabled, false, "upsert", SaveMode.Append, versionSix, RowFactory.create(2, "bob", "2026-10-02"));
+    registerWith(tablePath, metadataEnabled, versionSix, hivePath, "datestr=2022-01-02");
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertEquals(HoodieTableVersion.SIX, metaClient.getTableConfig().getTableVersion());
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02")),
+        ZeroCopyBootstrapRegistry.load(metaClient).getPartitionPaths());
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2, 101, 102, 103);
+  }
+
+  private void registerWith(String tablePath, boolean metadataEnabled, Map<String, String> props, String hivePath, String... partitions)
+      throws Exception {
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withProperties(writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false).getProps())
+        .withProps(props)
+        .build();
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, config)) {
+      ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Arrays.asList(partitions));
+    }
+  }
+
+  /**
+   * Engines that cannot read registered partitions yet fail clearly instead of leaving them out.
+   */
+  @Test
+  public void testHiveInputFormatRejectsZeroCopyTable() throws Exception {
+    String tablePath = tablePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath(), false, false);
+
+    JobConf jobConf = new JobConf(storageConf.unwrapAs(Configuration.class));
+    FileInputFormat.setInputPaths(jobConf, new Path(tablePath, "datestr=2026-10-01"));
+    HoodieParquetInputFormat inputFormat = new HoodieParquetInputFormat();
+    inputFormat.setConf(jobConf);
+    Exception e = assertThrows(Exception.class, () -> inputFormat.listStatus(jobConf));
+    assertTrue(rootCauseMessage(e).contains("cannot read yet"), rootCauseMessage(e));
+  }
+
+  /**
+   * Rolling back a failed commit by listing lists every partition under the table; registered partitions have no
+   * directory there and are left out.
+   */
+  @Test
+  public void testListingBasedRollbackSkipsRegisteredPartitions() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, false, false);
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    HoodieInstant failedWrite = metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.COMMIT_ACTION,
+        InProcessTimeGenerator.createNewInstantTime());
+    metaClient.getActiveTimeline().createNewInstant(failedWrite);
+    metaClient.getActiveTimeline().transitionRequestedToInflight(failedWrite, Option.empty());
+
+    HoodieWriteConfig config = writeConfig(tablePath, tableSchema(tablePath), false, false);
+    HoodieTable<?, ?, ?, ?> table = HoodieSparkTable.create(config, context, reloadMetaClient(tablePath));
+    HoodieInstant inflight = table.getMetaClient().getActiveTimeline().filterInflights().lastInstant().get();
+    List<HoodieRollbackRequest> requests = new ListingBasedRollbackStrategy(table, context, config, InProcessTimeGenerator.createNewInstantTime(), false)
+        .getRollbackRequests(inflight);
+    assertTrue(requests.stream().noneMatch(request -> request.getPartitionPath().equals(REGISTERED_PARTITION)), requests.toString());
   }
 
   /**
@@ -343,7 +473,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
     HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
     assertTrue(ZeroCopyBootstrapRegistry.load(metaClient) == ZeroCopyBootstrapRegistry.empty());
-    assertFalse(storage.exists(new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH)));
+    assertFalse(storage.exists(new StoragePath(tablePath, HoodieTableMetaClient.REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH)));
   }
 
   /**
@@ -415,7 +545,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     writeRows(tablePath, true, true, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
     Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), true, true, hivePath, "datestr=2022-01-01"));
     assertTrue(rootCauseMessage(e).contains("supports only the files partition"), rootCauseMessage(e));
-    assertFalse(reloadMetaClient(tablePath).getTableConfig().isZeroCopyBootstrapEnabled(), "a rejected registration leaves the table config alone");
+    assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled(), "a rejected registration leaves the table config alone");
     assertFalse(reloadMetaClient(tablePath).getTableConfig().getBootstrapBasePath().isPresent());
 
     String otherTablePath = basePath + "/other_table";
@@ -480,14 +610,24 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     String tablePath = tablePath();
     String hivePath = hivePath();
     List<StoragePathInfo> hiveFiles = givenRegisteredAndNativePartition(tablePath, hivePath, metadataEnabled, false);
+    String beforeUnregistration = reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants()
+        .lastInstant().get().requestedTime();
 
     HoodieCleanMetadata cleanMetadata;
+    String unregistration;
     try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, false))) {
-      ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION));
+      unregistration = ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION));
       assertFalse(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
       assertIds(readTable(tablePath, metadataEnabled), 1);
       cleanMetadata = client.clean();
     }
+    // time travel to before the unregistration fails cleanly; to after it, it reads as usual
+    Exception timeTravel = assertThrows(Exception.class, () -> readTable(tablePath, metadataEnabled)
+        .sparkSession().read().format("hudi").option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
+        .option("as.of.instant", beforeUnregistration).load(tablePath).collectAsList());
+    assertTrue(rootCauseMessage(timeTravel).contains("Time travel to " + beforeUnregistration + " is not supported"), rootCauseMessage(timeTravel));
+    assertIds(sparkSession.read().format("hudi").option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
+        .option("as.of.instant", unregistration).load(tablePath), 1);
 
     if (metadataEnabled) {
       // The metadata table still lists the replaced files until they are cleaned; without it nothing lists them.
@@ -541,6 +681,47 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), metadataEnabled, false, basePath + "/other_source", "datestr=2021-01-01"));
     assertTrue(rootCauseMessage(e).contains("bootstrap base path"), rootCauseMessage(e));
     assertIds(readTable(tablePath, metadataEnabled), 1, 2, 101, 102, 103);
+  }
+
+  /**
+   * A registration fails at commit when one requested after it has completed, so registry snapshots always complete in
+   * the order their instants were requested.
+   */
+  @Test
+  public void testRegistrationFailsWhenALaterOneCompletedFirst() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createTable(tablePath);
+    String earlierInstant = InProcessTimeGenerator.createNewInstantTime();
+
+    register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION);
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    String registeringInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
+    Exception e = assertThrows(Exception.class,
+        () -> ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(metaClient, earlierInstant));
+    assertTrue(rootCauseMessage(e).contains("registered or unregistered concurrently"), rootCauseMessage(e));
+    ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(metaClient, registeringInstant);
+  }
+
+  /**
+   * A partition written by a commit that completed after it was checked cannot be registered: the commit is checked
+   * again under the lock.
+   */
+  @Test
+  public void testRegistrationFailsWhenPartitionWrittenSinceChecked() throws Exception {
+    String tablePath = tablePath();
+    writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    HoodieTimeline checked = reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+
+    writeRows(tablePath, true, false, SaveMode.Append, RowFactory.create(2, "bob", "2022-01-01"));
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    Exception e = assertThrows(Exception.class, () -> ZeroCopyBootstrapPartitionRegistrar.validateNotWrittenSince(
+        metaClient, checked, Collections.singletonList(REGISTERED_PARTITION)));
+    assertTrue(rootCauseMessage(e).contains("while being registered"), rootCauseMessage(e));
+    ZeroCopyBootstrapPartitionRegistrar.validateNotWrittenSince(metaClient, checked, Collections.singletonList("datestr=2022-01-02"));
   }
 
   /**
@@ -636,6 +817,62 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * Register-only bootstrap finds partitions whose files have no extension, as Hive writes them (000000_0).
+   */
+  @Test
+  public void testRegisterOnlyBootstrapFindsFilesWithoutExtension() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 103);
+    StoragePath partitionPath = new StoragePath(hivePath, "datestr=2022-01-02");
+    int renamed = 0;
+    for (StoragePathInfo file : storage.listDirectEntries(partitionPath)) {
+      if (file.getPath().getName().endsWith(".parquet")) {
+        assertTrue(storage.rename(file.getPath(), new StoragePath(partitionPath, String.format("%06d_0", renamed++))));
+      }
+    }
+    assertTrue(renamed > 0);
+    createBootstrapTable(tablePath, hivePath);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, true, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      client.bootstrap(Option.empty());
+    }
+
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02")),
+        ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+    assertIds(readTable(tablePath, true), 101, 102, 103);
+  }
+
+  /**
+   * The partitions to register are checked and listed before any partition is rewritten, so a bad one fails the
+   * bootstrap with nothing completed, and the same bootstrap can run again once it is fixed.
+   */
+  @Test
+  public void testBootstrapChecksRegisteredPartitionsBeforeRewriting() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    sparkSession.createDataFrame(Arrays.asList(RowFactory.create(1, "alice", "2026-10-01")), TABLE_SCHEMA)
+        .write().mode(SaveMode.Overwrite).parquet(new StoragePath(hivePath, "datestr=2026-10-01").toString());
+    writeHivePartition(hivePath, "datestr=2021-01-01", 101);
+    StoragePath nested = new StoragePath(hivePath, "datestr=2021-01-01/HIVE_UNION_SUBDIR_1/000000_0");
+    try (OutputStream out = storage.create(nested, true)) {
+      out.write("nested".getBytes(StandardCharsets.UTF_8));
+    }
+    createBootstrapTable(tablePath, hivePath);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, null, true, FullRecordUnlessColdSelector.class.getName()))) {
+      Exception e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
+      assertTrue(rootCauseMessage(e).contains("has a subdirectory"), rootCauseMessage(e));
+    }
+    assertFalse(reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().isPresent(),
+        "nothing is rewritten before the partitions to register are checked");
+    assertFalse(storage.exists(new StoragePath(tablePath, "datestr=2026-10-01")));
+  }
+
+  /**
    * Rewrites every partition except the cold ones of 2021, which it registers in place.
    */
   public static class FullRecordUnlessColdSelector extends BootstrapModeSelector {
@@ -666,7 +903,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
       metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
           metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
       ZeroCopyBootstrapRegistry.load(metaClient).withoutPartitions(Collections.singletonList(REGISTERED_PARTITION), instantTime).write(metaClient, instantTime);
-      StoragePath snapshot = new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH + "/" + instantTime + ".json");
+      StoragePath snapshot = new StoragePath(tablePath, HoodieTableMetaClient.REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH + "/" + instantTime + ".json");
       assertTrue(storage.exists(snapshot));
 
       client.rollback(instantTime);

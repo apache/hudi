@@ -183,7 +183,7 @@ public abstract class PartitionAwareClusteringPlanStrategy<T,I,K,O> extends Clus
 
     Pair<List<String>, List<String>> partitionsPair = filterPartitionPaths(getWriteConfig(), partitionPaths);
     partitionPaths = partitionsPair.getLeft();
-    if (metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       // partitions registered by zero copy bootstrap are read-only, and their files must not be read to rewrite them
       ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
       partitionPaths = partitionPaths.stream().filter(partition -> !registry.contains(partition)).collect(Collectors.toList());

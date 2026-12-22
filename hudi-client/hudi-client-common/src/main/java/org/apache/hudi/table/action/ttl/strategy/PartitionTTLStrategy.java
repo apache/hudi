@@ -70,7 +70,7 @@ public abstract class PartitionTTLStrategy implements TTLStrategy, Serializable 
     } else {
       partitionsForTTL = Arrays.asList(partitionSelected.split(","));
     }
-    if (hoodieTable.getMetaClient().getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (hoodieTable.getMetaClient().getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       // partitions registered by zero copy bootstrap are read-only: they are unregistered, never expired
       ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient());
       partitionsForTTL = partitionsForTTL.stream().filter(partition -> !registry.contains(partition)).collect(Collectors.toList());

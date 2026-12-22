@@ -25,6 +25,7 @@ import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroup;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -34,12 +35,14 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ReflectionUtils;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
@@ -112,11 +115,10 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     // validate everything before the table config is changed
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
-    resolveSourceBasePath(metaClient, sourceBasePath);
-    validateTable(metaClient);
-    validateWriteConfig(writeClient.getConfig(), metaClient);
-    validateOnlyFilesMetadataPartition(metaClient);
-    validateRegistrable(writeClient.getEngineContext(), metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
+    // commits completed by now are covered by the checks below; later ones are checked at commit, under the lock
+    HoodieTimeline checkedCommits = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+    Map<String, List<StoragePathInfo>> sourceFiles = validateRegistration(writeClient.getEngineContext(), writeClient.getConfig(), metaClient,
+        sourceBasePath, partitions);
     metaClient = enableZeroCopyBootstrap(metaClient, sourceBasePath);
 
     writeClient.setOperationType(WriteOperationType.INSERT_OVERWRITE);
@@ -132,9 +134,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     }
     List<HoodieWriteStat> writeStats = new ArrayList<>();
     if (recordFiles) {
-      ZeroCopyBootstrapRegistry.load(metaClient).withPartitions(partitions, instantTime)
-          .listFiles(writeClient.getEngineContext(), partitions, writeClient.getConfig().getMetadataConfig().getFileListingParallelism())
-          .forEach((partition, files) -> files.forEach(file -> writeStats.add(writeStat(partition, file))));
+      sourceFiles.forEach((partition, files) ->
+          ZeroCopyBootstrapRegistry.asRecorded(files, instantTime).forEach(file -> writeStats.add(writeStat(partition, file))));
       if (writeStats.isEmpty() && !writeClient.getConfig().allowEmptyCommit()) {
         throw new HoodieException("The partitions " + partitions + " hold no data files; registering them completes a commit without "
             + "files, so set hoodie.allow.empty.commit=true");
@@ -143,6 +144,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     writeClient.commitStats(instantTime, writeStats, Option.of(Collections.singletonMap(REGISTRATION_KEY, "true")),
         HoodieTimeline.REPLACE_COMMIT_ACTION, Collections.emptyMap(), Option.of((lockedMetaClient, metadata) -> {
           HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(lockedMetaClient);
+          ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
+          validateNotWrittenSince(latestMetaClient, checkedCommits, partitions);
           ZeroCopyBootstrapRegistry latest = ZeroCopyBootstrapRegistry.load(latestMetaClient);
           validateNotRegistered(latest, partitions);
           // name the partitions even without files, so that incremental meta sync adds them
@@ -150,6 +153,25 @@ public class ZeroCopyBootstrapPartitionRegistrar {
           latest.withPartitions(partitions, instantTime).write(latestMetaClient, instantTime);
         }));
     return instantTime;
+  }
+
+  /**
+   * Runs every check of a registration without changing the table, and lists the partitions, which fails on a missing
+   * partition or a subdirectory. Bootstrap runs it before it rewrites any partition.
+   *
+   * @return the files of each partition as listed under the source base path
+   */
+  public static Map<String, List<StoragePathInfo>> validateRegistration(HoodieEngineContext engineContext, HoodieWriteConfig writeConfig,
+                                                                        HoodieTableMetaClient metaClient, Option<String> sourceBasePath,
+                                                                        List<String> partitions) {
+    String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
+    validateTable(metaClient);
+    validateWriteConfig(writeConfig, metaClient);
+    validateOnlyFilesMetadataPartition(metaClient);
+    validateRegistrable(engineContext, metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
+    // always listed, even when the files are not recorded, so that a mistyped partition or source path fails here
+    return ZeroCopyBootstrapRegistry.listSourcePartitions(engineContext, resolvedSourceBasePath, partitions,
+        writeConfig.getMetadataConfig().getFileListingParallelism());
   }
 
   /**
@@ -187,6 +209,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     writeClient.commitStats(instantTime, Collections.emptyList(), Option.of(Collections.singletonMap(UNREGISTRATION_KEY, "true")),
         HoodieTimeline.REPLACE_COMMIT_ACTION, partitionToReplaceFileIds, Option.of((lockedMetaClient, metadata) -> {
           HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(lockedMetaClient);
+          ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
           ZeroCopyBootstrapRegistry latest = ZeroCopyBootstrapRegistry.load(latestMetaClient);
           List<String> gone = partitions.stream().filter(partition -> !latest.contains(partition)).collect(Collectors.toList());
           if (!gone.isEmpty()) {
@@ -201,7 +224,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
    * Rejects a commit that writes to, overwrites or deletes a registered partition, other than (un)registration.
    */
   public static void validateWrite(HoodieTableMetaClient metaClient, HoodieCommitMetadata metadata) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()
         || "true".equals(metadata.getMetadata(REGISTRATION_KEY)) || "true".equals(metadata.getMetadata(UNREGISTRATION_KEY))) {
       return;
     }
@@ -216,7 +239,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
    * Rejects a write to registered partitions before its records are assigned to file groups.
    */
   public static void validateWritePartitions(HoodieTableMetaClient metaClient, Collection<String> partitionPaths, WriteOperationType operationType) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       return;
     }
     ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
@@ -311,6 +334,10 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     if (tableConfig.getTableType() != HoodieTableType.COPY_ON_WRITE) {
       throw new HoodieNotSupportedException("Zero copy bootstrap supports only " + HoodieTableType.COPY_ON_WRITE + " tables");
     }
+    if (tableConfig.getBaseFileFormat() != HoodieFileFormat.PARQUET) {
+      // registered files are never opened, so their format cannot be checked; they must be parquet like the table's
+      throw new HoodieNotSupportedException("Zero copy bootstrap supports only tables with " + HoodieFileFormat.PARQUET + " base files");
+    }
     String keyGenerator = tableConfig.getKeyGeneratorClassName();
     String partitionFields = tableConfig.getString(HoodieTableConfig.PARTITION_FIELDS);
     if (KeyGeneratorType.TIMESTAMP.getClassName().equals(keyGenerator) || KeyGeneratorType.TIMESTAMP_AVRO.getClassName().equals(keyGenerator)
@@ -354,6 +381,29 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     }
   }
 
+  /**
+   * Fails when a commit completed after the partitions were checked wrote to one of them: it would be hidden once the
+   * partition is read from the source.
+   */
+  @VisibleForTesting
+  public static void validateNotWrittenSince(HoodieTableMetaClient metaClient, HoodieTimeline checkedCommits, List<String> partitions) {
+    Set<String> registering = new HashSet<>(partitions);
+    HoodieTimeline completed = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+    completed.getInstantsAsStream().filter(instant -> !checkedCommits.containsInstant(instant.requestedTime())).forEach(instant -> {
+      HoodieCommitMetadata metadata;
+      try {
+        metadata = TimelineUtils.getCommitMetadata(instant, completed);
+      } catch (IOException e) {
+        throw new HoodieIOException("Failed to read " + instant, e);
+      }
+      List<String> written = metadata.getPartitionToWriteStats().keySet().stream().filter(registering::contains).collect(Collectors.toList());
+      if (!written.isEmpty()) {
+        throw new HoodieException("Partitions " + written + " were written by instant " + instant.requestedTime()
+            + " while being registered; they already exist under the table");
+      }
+    });
+  }
+
   private static void validateNotRegistered(ZeroCopyBootstrapRegistry registry, List<String> partitions) {
     List<String> registered = partitions.stream().filter(registry::contains).collect(Collectors.toList());
     if (!registered.isEmpty()) {
@@ -381,8 +431,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {
       props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), resolveSourceBasePath(metaClient, sourceBasePath));
     }
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
-      props.setProperty(HoodieTableConfig.ZERO_COPY_BOOTSTRAP_ENABLE.key(), "true");
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+      props.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
     }
     if (!props.isEmpty()) {
       HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), props);

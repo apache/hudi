@@ -21,8 +21,8 @@ package org.apache.hudi.common.bootstrap;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantComparison;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
@@ -32,6 +32,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.storage.HoodieInstantWriter;
 import org.apache.hudi.storage.HoodieStorage;
@@ -60,7 +61,7 @@ import java.util.stream.Collectors;
  * Partitions registered by zero copy bootstrap, read in place under the table's bootstrap base path.
  * <p>
  * Their files are recorded as {@code <originalFileName>_<instantTime>_hudiext}. Each (un)registration writes a full
- * snapshot to {@code .hoodie/.aux/.zero_copy_bootstrap/<instant>.json}; readers use the latest completed one.
+ * snapshot to {@code .hoodie/.aux/.register_only_bootstrap/<instant>.json}; readers use the latest completed one.
  */
 public class ZeroCopyBootstrapRegistry implements Serializable {
 
@@ -107,7 +108,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * Returns the registry as of the meta client's active timeline, loaded once per timeline. No I/O on other tables.
    */
   public static ZeroCopyBootstrapRegistry load(HoodieTableMetaClient metaClient) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       return EMPTY;
     }
     return metaClient.getZeroCopyBootstrapRegistry();
@@ -128,6 +129,55 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
+   * Fails when a registration or unregistration requested after the given instant has already completed. Snapshots
+   * then complete in the order their instants were requested, so the latest one by instant time holds the full
+   * registry, also once instants are archived. Call under the commit lock, with a reloaded timeline.
+   */
+  public static void validateNoLaterRegistrationCompleted(HoodieTableMetaClient metaClient, String instantTime) {
+    metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().findInstantsAfter(instantTime)
+        .getInstantsAsStream()
+        .filter(instant -> HoodieTimeline.REPLACE_COMMIT_ACTION.equals(instant.getAction()))
+        .forEach(instant -> {
+          HoodieCommitMetadata metadata;
+          try {
+            metadata = metaClient.getActiveTimeline().readReplaceCommitMetadata(instant);
+          } catch (IOException e) {
+            throw new HoodieIOException("Failed to read " + instant, e);
+          }
+          if (changesRegistration(metadata)) {
+            throw new HoodieException("Partitions were registered or unregistered concurrently by instant " + instant.requestedTime()
+                + ", which started after instant " + instantTime + "; retry");
+          }
+        });
+  }
+
+  /**
+   * Fails a read by an engine that cannot read registered partitions yet, rather than silently leave them out.
+   */
+  public static void validateReadable(HoodieTableConfig tableConfig, String engine) {
+    if (tableConfig.isRegisterOnlyBootstrapEnabled()) {
+      throw new HoodieNotSupportedException("Table " + tableConfig.getTableName() + " has partitions registered by zero copy bootstrap ("
+          + HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key() + "), which " + engine + " cannot read yet; read it with Spark");
+    }
+  }
+
+  /**
+   * Fails time travel to an instant before the latest unregistration: reads resolve files against the latest registry,
+   * which no longer has the unregistered partitions.
+   */
+  public static void validateTimeTravel(HoodieTableMetaClient metaClient, String queryInstant) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+      return;
+    }
+    load(metaClient).unregistered.values().stream().max(String::compareTo)
+        .filter(unregistering -> InstantComparison.compareTimestamps(queryInstant, InstantComparison.LESSER_THAN, unregistering))
+        .ifPresent(unregistering -> {
+          throw new HoodieNotSupportedException("Time travel to " + queryInstant + " is not supported: partitions registered by zero copy "
+              + "bootstrap were unregistered at " + unregistering + ", after it");
+        });
+  }
+
+  /**
    * Whether reads need the bootstrap read path (skeleton stitching, not vectorized or split). Registered files are
    * plain files and do not.
    */
@@ -135,7 +185,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {
       return false;
     }
-    return !metaClient.getTableConfig().isZeroCopyBootstrapEnabled() || BootstrapIndex.getBootstrapIndex(metaClient).useIndex();
+    return !metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled() || BootstrapIndex.getBootstrapIndex(metaClient).useIndex();
   }
 
   /**
@@ -202,7 +252,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * Deletes the snapshot of an instant being rolled back, if any.
    */
   public static void deleteSnapshot(HoodieTableMetaClient metaClient, String instantTime) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       return;
     }
     StoragePath path = new StoragePath(folder(metaClient.getBasePath()), instantTime + ".json");
@@ -278,27 +328,61 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * name; a subdirectory is rejected rather than silently skipped.
    */
   public List<StoragePathInfo> listFiles(String relativePartitionPath) {
-    StoragePath directory = getFilesDirectory(relativePartitionPath).get();
-    String instantTime = partitions.get(relativePartitionPath);
+    return asRecorded(listDataFiles(getSourceStorage(), getFilesDirectory(relativePartitionPath).get(), relativePartitionPath),
+        partitions.get(relativePartitionPath));
+  }
+
+  /**
+   * Names files listed by {@link #listSourcePartitions} the way the table records them once registered by the instant.
+   */
+  public static List<StoragePathInfo> asRecorded(List<StoragePathInfo> sourceFiles, String instantTime) {
+    return sourceFiles.stream().map(file -> new StoragePathInfo(
+        new StoragePath(file.getPath().getParent(), ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(file.getPath().getName(), instantTime)),
+        file.getLength(), false, file.getBlockReplication(), file.getBlockSize(), file.getModificationTime()))
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * Lists partitions of a source base path before they are registered, in parallel. Fails on a missing partition or
+   * a subdirectory, so that a mistyped partition or source path is never registered.
+   */
+  public static Map<String, List<StoragePathInfo>> listSourcePartitions(HoodieEngineContext engineContext, String sourceBasePath,
+                                                                        Collection<String> relativePartitionPaths, int maxParallelism) {
+    List<String> partitionList = new ArrayList<>(relativePartitionPaths);
+    if (partitionList.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    StorageConfiguration<?> conf = engineContext.getStorageConf();
+    engineContext.setJobStatus(ZeroCopyBootstrapRegistry.class.getSimpleName(), "Listing " + partitionList.size() + " partitions to register");
+    List<Pair<String, List<StoragePathInfo>>> listed = engineContext.map(partitionList, partition -> {
+      StoragePath basePath = new StoragePath(sourceBasePath);
+      return Pair.of(partition, listDataFiles(HoodieStorageUtils.getStorage(sourceBasePath, conf),
+          partition.isEmpty() ? basePath : new StoragePath(basePath, partition), partition));
+    }, Math.max(1, Math.min(maxParallelism, partitionList.size())));
+    engineContext.clearJobStatus();
+    return listed.stream().collect(Collectors.toMap(Pair::getKey, Pair::getValue));
+  }
+
+  /**
+   * Every non-hidden file of the partition directory is a data file, whatever its name. A missing directory or a
+   * subdirectory fails rather than silently leave data out.
+   */
+  private static List<StoragePathInfo> listDataFiles(HoodieStorage storage, StoragePath directory, String relativePartitionPath) {
     List<StoragePathInfo> entries;
     try {
-      entries = getSourceStorage().listDirectEntries(directory, path -> !isHidden(path.getName()));
+      entries = storage.listDirectEntries(directory, path -> !isHidden(path.getName()));
     } catch (FileNotFoundException e) {
-      return Collections.emptyList();
+      throw new HoodieException("Partition " + relativePartitionPath + " of zero copy bootstrap does not exist at " + directory);
     } catch (IOException e) {
-      throw new HoodieIOException("Failed to list registered partition " + relativePartitionPath + " at " + directory, e);
+      throw new HoodieIOException("Failed to list partition " + relativePartitionPath + " at " + directory, e);
     }
-    List<StoragePathInfo> files = new ArrayList<>(entries.size());
     for (StoragePathInfo entry : entries) {
       if (entry.isDirectory()) {
-        throw new HoodieException("Partition " + relativePartitionPath + " registered by zero copy bootstrap has a subdirectory "
+        throw new HoodieException("Partition " + relativePartitionPath + " of zero copy bootstrap has a subdirectory "
             + entry.getPath() + "; only files directly in the partition directory are supported");
       }
-      files.add(new StoragePathInfo(
-          new StoragePath(directory, ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(entry.getPath().getName(), instantTime)),
-          entry.getLength(), false, entry.getBlockReplication(), entry.getBlockSize(), entry.getModificationTime()));
     }
-    return files;
+    return entries;
   }
 
   public Map<String, List<StoragePathInfo>> listFiles(HoodieEngineContext engineContext, Collection<String> relativePartitionPaths,
@@ -327,7 +411,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   private static StoragePath folder(StoragePath tableBasePath) {
-    return new StoragePath(tableBasePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH);
+    return new StoragePath(tableBasePath, HoodieTableMetaClient.REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH);
   }
 
   private static List<String> listSnapshotInstants(HoodieStorage storage, StoragePath folder) {
@@ -345,37 +429,16 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * The snapshot of the instant that completed last. Pending or rolled back instants are skipped; one older than the
-   * active timeline was archived, so it completed.
+   * The snapshot of the latest instant that completed, or was archived, which means it completed. Snapshots of pending
+   * or rolled back instants are skipped. A registration fails rather than complete after a later one (see
+   * {@link #validateNoLaterRegistrationCompleted}), so the latest instant holds the full registry.
    */
   private static Option<String> latestCompletedSnapshot(HoodieStorage storage, StoragePath folder, HoodieTimeline activeTimeline) {
     HoodieTimeline commits = activeTimeline.getCommitsTimeline();
     HoodieTimeline completed = commits.filterCompletedInstants();
-    Map<String, String> completionTimes = new HashMap<>();
-    completed.getInstantsAsStream().forEach(instant -> completionTimes.put(instant.requestedTime(), completionTime(instant)));
-    String latestActive = null;
-    String latestArchived = null;
-    for (String instant : listSnapshotInstants(storage, folder)) {
-      if (completionTimes.containsKey(instant)) {
-        if (latestActive == null || compareCompletion(completionTimes, instant, latestActive) > 0) {
-          latestActive = instant;
-        }
-      } else if (!commits.containsInstant(instant) && completed.isBeforeTimelineStarts(instant)) {
-        if (latestArchived == null || instant.compareTo(latestArchived) > 0) {
-          latestArchived = instant;
-        }
-      }
-    }
-    return Option.ofNullable(latestActive != null ? latestActive : latestArchived);
-  }
-
-  private static String completionTime(HoodieInstant instant) {
-    return instant.getCompletionTime() == null ? instant.requestedTime() : instant.getCompletionTime();
-  }
-
-  private static int compareCompletion(Map<String, String> completionTimes, String a, String b) {
-    int byCompletion = completionTimes.get(a).compareTo(completionTimes.get(b));
-    return byCompletion != 0 ? byCompletion : a.compareTo(b);
+    return Option.fromJavaOptional(listSnapshotInstants(storage, folder).stream()
+        .filter(instant -> completed.containsInstant(instant) || (!commits.containsInstant(instant) && completed.isBeforeTimelineStarts(instant)))
+        .max(String::compareTo));
   }
 
   private static Map<String, Map<String, Map<String, String>>> readSnapshot(HoodieStorage storage, StoragePath snapshot) {

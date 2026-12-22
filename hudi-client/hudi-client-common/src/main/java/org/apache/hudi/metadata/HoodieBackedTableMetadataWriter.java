@@ -290,7 +290,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
             .forEach(e -> indexerMapForPartitionsToInit.put(e.getKey(), e.getValue()));
       }
 
-      if (dataMetaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+      if (dataMetaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
         validateOnlyFilesPartitionForZeroCopyBootstrap(indexerMapForPartitionsToInit.keySet());
       }
 
@@ -878,7 +878,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       partitionPaths.add(relativePartitionPath);
     });
 
-    if (dataMetaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (dataMetaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       validateOnlyFilesPartitionForZeroCopyBootstrap(partitionTypes);
     }
     // before initialization set these  partitions as inflight in table config
