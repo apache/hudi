@@ -19,6 +19,7 @@
 package org.apache.hudi.table.action.rollback;
 
 import org.apache.hudi.avro.model.HoodieRollbackRequest;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
@@ -98,8 +99,12 @@ public class ListingBasedRollbackStrategy implements BaseRollbackPlanActionExecu
     try {
       HoodieTableMetaClient metaClient = table.getMetaClient();
       boolean isTableVersionLessThanEight = metaClient.getTableConfig().getTableVersion().lesserThan(HoodieTableVersion.EIGHT);
-      List<String> partitionPaths =
-          FSUtils.getAllPartitionPaths(context, table.getMetaClient(), false);
+      // registered partitions have no directory under the table, and no commit writes files into them
+      ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(table.getMetaClient());
+      List<String> partitionPaths = registry.isEmpty()
+          ? FSUtils.getAllPartitionPaths(context, table.getMetaClient(), false)
+          : FSUtils.getAllPartitionPaths(context, table.getMetaClient(), false).stream()
+              .filter(partition -> !registry.contains(partition)).collect(Collectors.toList());
       int numPartitions = Math.max(Math.min(partitionPaths.size(), config.getRollbackParallelism()), 1);
 
       context.setJobStatus(this.getClass().getSimpleName(), "Creating Listing Rollback Plan: " + config.getTableName());

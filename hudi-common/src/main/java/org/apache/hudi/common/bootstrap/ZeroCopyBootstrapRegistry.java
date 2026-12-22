@@ -300,27 +300,61 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * name; a subdirectory is rejected rather than silently skipped.
    */
   public List<StoragePathInfo> listFiles(String relativePartitionPath) {
-    StoragePath directory = getFilesDirectory(relativePartitionPath).get();
-    String instantTime = partitions.get(relativePartitionPath);
+    return asRecorded(listDataFiles(getSourceStorage(), getFilesDirectory(relativePartitionPath).get(), relativePartitionPath),
+        partitions.get(relativePartitionPath));
+  }
+
+  /**
+   * Names files listed by {@link #listSourcePartitions} the way the table records them once registered by the instant.
+   */
+  public static List<StoragePathInfo> asRecorded(List<StoragePathInfo> sourceFiles, String instantTime) {
+    return sourceFiles.stream().map(file -> new StoragePathInfo(
+        new StoragePath(file.getPath().getParent(), ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(file.getPath().getName(), instantTime)),
+        file.getLength(), false, file.getBlockReplication(), file.getBlockSize(), file.getModificationTime()))
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * Lists partitions of a source base path before they are registered, in parallel. Fails on a missing partition or
+   * a subdirectory, so that a mistyped partition or source path is never registered.
+   */
+  public static Map<String, List<StoragePathInfo>> listSourcePartitions(HoodieEngineContext engineContext, String sourceBasePath,
+                                                                        Collection<String> relativePartitionPaths, int maxParallelism) {
+    List<String> partitionList = new ArrayList<>(relativePartitionPaths);
+    if (partitionList.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    StorageConfiguration<?> conf = engineContext.getStorageConf();
+    engineContext.setJobStatus(ZeroCopyBootstrapRegistry.class.getSimpleName(), "Listing " + partitionList.size() + " partitions to register");
+    List<Pair<String, List<StoragePathInfo>>> listed = engineContext.map(partitionList, partition -> {
+      StoragePath basePath = new StoragePath(sourceBasePath);
+      return Pair.of(partition, listDataFiles(HoodieStorageUtils.getStorage(sourceBasePath, conf),
+          partition.isEmpty() ? basePath : new StoragePath(basePath, partition), partition));
+    }, Math.max(1, Math.min(maxParallelism, partitionList.size())));
+    engineContext.clearJobStatus();
+    return listed.stream().collect(Collectors.toMap(Pair::getKey, Pair::getValue));
+  }
+
+  /**
+   * Every non-hidden file of the partition directory is a data file, whatever its name. A missing directory or a
+   * subdirectory fails rather than silently leave data out.
+   */
+  private static List<StoragePathInfo> listDataFiles(HoodieStorage storage, StoragePath directory, String relativePartitionPath) {
     List<StoragePathInfo> entries;
     try {
-      entries = getSourceStorage().listDirectEntries(directory, path -> !isHidden(path.getName()));
+      entries = storage.listDirectEntries(directory, path -> !isHidden(path.getName()));
     } catch (FileNotFoundException e) {
-      return Collections.emptyList();
+      throw new HoodieException("Partition " + relativePartitionPath + " of zero copy bootstrap does not exist at " + directory);
     } catch (IOException e) {
-      throw new HoodieIOException("Failed to list registered partition " + relativePartitionPath + " at " + directory, e);
+      throw new HoodieIOException("Failed to list partition " + relativePartitionPath + " at " + directory, e);
     }
-    List<StoragePathInfo> files = new ArrayList<>(entries.size());
     for (StoragePathInfo entry : entries) {
       if (entry.isDirectory()) {
-        throw new HoodieException("Partition " + relativePartitionPath + " registered by zero copy bootstrap has a subdirectory "
+        throw new HoodieException("Partition " + relativePartitionPath + " of zero copy bootstrap has a subdirectory "
             + entry.getPath() + "; only files directly in the partition directory are supported");
       }
-      files.add(new StoragePathInfo(
-          new StoragePath(directory, ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(entry.getPath().getName(), instantTime)),
-          entry.getLength(), false, entry.getBlockReplication(), entry.getBlockSize(), entry.getModificationTime()));
     }
-    return files;
+    return entries;
   }
 
   public Map<String, List<StoragePathInfo>> listFiles(HoodieEngineContext engineContext, Collection<String> relativePartitionPaths,
