@@ -366,7 +366,7 @@ public abstract class BaseTableMetadata extends AbstractHoodieTableMetadata {
    * bootstrap base path rather than under the table; it is told apart by its external file marker.
    */
   private List<StoragePathInfo> resolveFiles(String relativePartitionPath, List<StoragePathInfo> files) {
-    if (!dataMetaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (!dataMetaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       return files;
     }
     return ZeroCopyBootstrapRegistry.load(dataMetaClient).resolveFiles(relativePartitionPath, files);

@@ -60,7 +60,7 @@ import java.util.stream.Collectors;
  * Partitions registered by zero copy bootstrap, read in place under the table's bootstrap base path.
  * <p>
  * Their files are recorded as {@code <originalFileName>_<instantTime>_hudiext}. Each (un)registration writes a full
- * snapshot to {@code .hoodie/.aux/.zero_copy_bootstrap/<instant>.json}; readers use the latest completed one.
+ * snapshot to {@code .hoodie/.aux/.register_only_bootstrap/<instant>.json}; readers use the latest completed one.
  */
 public class ZeroCopyBootstrapRegistry implements Serializable {
 
@@ -107,7 +107,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * Returns the registry as of the meta client's active timeline, loaded once per timeline. No I/O on other tables.
    */
   public static ZeroCopyBootstrapRegistry load(HoodieTableMetaClient metaClient) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       return EMPTY;
     }
     return metaClient.getZeroCopyBootstrapRegistry();
@@ -135,7 +135,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {
       return false;
     }
-    return !metaClient.getTableConfig().isZeroCopyBootstrapEnabled() || BootstrapIndex.getBootstrapIndex(metaClient).useIndex();
+    return !metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled() || BootstrapIndex.getBootstrapIndex(metaClient).useIndex();
   }
 
   /**
@@ -202,7 +202,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * Deletes the snapshot of an instant being rolled back, if any.
    */
   public static void deleteSnapshot(HoodieTableMetaClient metaClient, String instantTime) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       return;
     }
     StoragePath path = new StoragePath(folder(metaClient.getBasePath()), instantTime + ".json");
@@ -327,7 +327,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   private static StoragePath folder(StoragePath tableBasePath) {
-    return new StoragePath(tableBasePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH);
+    return new StoragePath(tableBasePath, HoodieTableMetaClient.REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH);
   }
 
   private static List<String> listSnapshotInstants(HoodieStorage storage, StoragePath folder) {

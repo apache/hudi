@@ -141,7 +141,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
    * Rejects a commit that writes to, overwrites or deletes a registered partition, other than (un)registration.
    */
   public static void validateWrite(HoodieTableMetaClient metaClient, HoodieCommitMetadata metadata) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()
         || "true".equals(metadata.getMetadata(REGISTRATION_KEY)) || "true".equals(metadata.getMetadata(UNREGISTRATION_KEY))) {
       return;
     }
@@ -156,7 +156,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
    * Rejects a write to registered partitions before its records are assigned to file groups.
    */
   public static void validateWritePartitions(HoodieTableMetaClient metaClient, Collection<String> partitionPaths, WriteOperationType operationType) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       return;
     }
     ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
@@ -321,8 +321,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {
       props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), resolveSourceBasePath(metaClient, sourceBasePath));
     }
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
-      props.setProperty(HoodieTableConfig.ZERO_COPY_BOOTSTRAP_ENABLE.key(), "true");
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+      props.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
     }
     if (!props.isEmpty()) {
       HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), props);

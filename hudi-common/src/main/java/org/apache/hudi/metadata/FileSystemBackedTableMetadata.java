@@ -85,7 +85,7 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
     this.tableName = tableConfig.getTableName();
     this.hiveStylePartitioningEnabled = Boolean.parseBoolean(tableConfig.getHiveStylePartitioningEnable());
     this.urlEncodePartitioningEnabled = Boolean.parseBoolean(tableConfig.getUrlEncodePartitioning());
-    this.zeroCopyBootstrapEnabled = tableConfig.isZeroCopyBootstrapEnabled();
+    this.zeroCopyBootstrapEnabled = tableConfig.isRegisterOnlyBootstrapEnabled();
   }
 
   public FileSystemBackedTableMetadata(HoodieEngineContext engineContext,
@@ -102,7 +102,7 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
         Boolean.parseBoolean(tableConfig.getHiveStylePartitioningEnable());
     this.urlEncodePartitioningEnabled =
         Boolean.parseBoolean(tableConfig.getUrlEncodePartitioning());
-    this.zeroCopyBootstrapEnabled = tableConfig.isZeroCopyBootstrapEnabled();
+    this.zeroCopyBootstrapEnabled = tableConfig.isRegisterOnlyBootstrapEnabled();
   }
 
   @Override
