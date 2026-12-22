@@ -23,6 +23,7 @@ import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
@@ -55,6 +56,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
@@ -99,13 +101,16 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     // validate everything before the table config is changed
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
-    resolveSourceBasePath(metaClient, sourceBasePath);
+    String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
     validateTable(metaClient);
     validateWriteConfig(writeClient.getConfig(), metaClient);
     validateOnlyFilesMetadataPartition(metaClient);
     // commits completed by now are covered by the checks below; later ones are checked at commit, under the lock
     HoodieTimeline checkedCommits = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
     validateRegistrable(writeClient.getEngineContext(), metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
+    // always listed, even when the files are not recorded, so that a mistyped partition or source path fails here
+    Map<String, List<StoragePathInfo>> sourceFiles = ZeroCopyBootstrapRegistry.listSourcePartitions(writeClient.getEngineContext(),
+        resolvedSourceBasePath, partitions, writeClient.getConfig().getMetadataConfig().getFileListingParallelism());
     metaClient = enableZeroCopyBootstrap(metaClient, sourceBasePath);
 
     writeClient.setOperationType(WriteOperationType.INSERT_OVERWRITE);
@@ -121,9 +126,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     }
     List<HoodieWriteStat> writeStats = new ArrayList<>();
     if (recordFiles) {
-      ZeroCopyBootstrapRegistry.load(metaClient).withPartitions(partitions, instantTime)
-          .listFiles(writeClient.getEngineContext(), partitions, writeClient.getConfig().getMetadataConfig().getFileListingParallelism())
-          .forEach((partition, files) -> files.forEach(file -> writeStats.add(writeStat(partition, file))));
+      sourceFiles.forEach((partition, files) ->
+          ZeroCopyBootstrapRegistry.asRecorded(files, instantTime).forEach(file -> writeStats.add(writeStat(partition, file))));
       if (writeStats.isEmpty() && !writeClient.getConfig().allowEmptyCommit()) {
         throw new HoodieException("The partitions " + partitions + " hold no data files; registering them completes a commit without "
             + "files, so set hoodie.allow.empty.commit=true");
@@ -256,6 +260,10 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     HoodieTableConfig tableConfig = metaClient.getTableConfig();
     if (tableConfig.getTableType() != HoodieTableType.COPY_ON_WRITE) {
       throw new HoodieNotSupportedException("Zero copy bootstrap supports only " + HoodieTableType.COPY_ON_WRITE + " tables");
+    }
+    if (tableConfig.getBaseFileFormat() != HoodieFileFormat.PARQUET) {
+      // registered files are never opened, so their format cannot be checked; they must be parquet like the table's
+      throw new HoodieNotSupportedException("Zero copy bootstrap supports only tables with " + HoodieFileFormat.PARQUET + " base files");
     }
     String keyGenerator = tableConfig.getKeyGeneratorClassName();
     String partitionFields = tableConfig.getString(HoodieTableConfig.PARTITION_FIELDS);

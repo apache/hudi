@@ -18,6 +18,7 @@
 
 package org.apache.hudi.client.functional;
 
+import org.apache.hudi.avro.model.HoodieRollbackRequest;
 import org.apache.hudi.client.HoodieWriteResult;
 import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
@@ -25,9 +26,11 @@ import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieCleaningPolicy;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.testutils.InProcessTimeGenerator;
@@ -40,7 +43,9 @@ import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
+import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.rollback.ListingBasedRollbackStrategy;
 import org.apache.hudi.table.action.ttl.strategy.PartitionTTLStrategy;
 import org.apache.hudi.testutils.HoodieClientTestBase;
 
@@ -174,15 +179,16 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   /**
    * Files in a subdirectory of a registered partition would be silently left out, so registering it is rejected.
    */
-  @Test
-  public void testPartitionWithSubdirectoryIsRejected() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testPartitionWithSubdirectoryIsRejected(boolean metadataEnabled) throws Exception {
     String tablePath = tablePath();
     String hivePath = hivePath();
     writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
     writeHivePartition(hivePath, REGISTERED_PARTITION + "/HIVE_UNION_SUBDIR_1", 102);
     createTable(tablePath);
 
-    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, REGISTERED_PARTITION));
     assertTrue(rootCauseMessage(e).contains("has a subdirectory"), rootCauseMessage(e));
   }
 
@@ -238,6 +244,68 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
 
     Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
     assertTrue(rootCauseMessage(e).contains("supports only COPY_ON_WRITE"), rootCauseMessage(e));
+  }
+
+  @Test
+  public void testNonParquetTableIsRejected() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName(TABLE_NAME)
+        .setRecordKeyFields("id")
+        .setPartitionFields("datestr")
+        .setHiveStylePartitioningEnable(true)
+        .setBaseFileFormat(HoodieFileFormat.ORC.name())
+        .initTable(storageConf, tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("PARQUET base files"), rootCauseMessage(e));
+  }
+
+  /**
+   * Registration lists the partitions even without the metadata table, so a mistyped partition or source path fails
+   * before the table changes.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testMissingPartitionIsRejected(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createTable(tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, "datestr=2099-01-01"));
+    assertTrue(rootCauseMessage(e).contains("does not exist"), rootCauseMessage(e));
+    e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath + "_typo", REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("does not exist"), rootCauseMessage(e));
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertFalse(metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled(), "a rejected registration leaves the table config alone");
+    assertFalse(metaClient.getTableConfig().getBootstrapBasePath().isPresent());
+  }
+
+  /**
+   * Rolling back a failed commit by listing lists every partition under the table; registered partitions have no
+   * directory there and are left out.
+   */
+  @Test
+  public void testListingBasedRollbackSkipsRegisteredPartitions() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, false, false);
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    HoodieInstant failedWrite = metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.COMMIT_ACTION,
+        InProcessTimeGenerator.createNewInstantTime());
+    metaClient.getActiveTimeline().createNewInstant(failedWrite);
+    metaClient.getActiveTimeline().transitionRequestedToInflight(failedWrite, Option.empty());
+
+    HoodieWriteConfig config = writeConfig(tablePath, tableSchema(tablePath), false, false);
+    HoodieTable<?, ?, ?, ?> table = HoodieSparkTable.create(config, context, reloadMetaClient(tablePath));
+    HoodieInstant inflight = table.getMetaClient().getActiveTimeline().filterInflights().lastInstant().get();
+    List<HoodieRollbackRequest> requests = new ListingBasedRollbackStrategy(table, context, config, InProcessTimeGenerator.createNewInstantTime(), false)
+        .getRollbackRequests(inflight);
+    assertTrue(requests.stream().noneMatch(request -> request.getPartitionPath().equals(REGISTERED_PARTITION)), requests.toString());
   }
 
   /**
