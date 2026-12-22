@@ -228,13 +228,15 @@ public class SpillableMapBasedFileSystemView extends HoodieTableFileSystemView {
     // by AbstractTableFileSystemView.close(). This prevents a race where a concurrent reader
     // holding readLock could be mid-call in RocksDBDAO.put() when the handles are cleared,
     // causing a NullPointerException at RocksDB.put(null_handle, ...).
-    super.closeResources();
-    closeFileGroupsMapIfPresent();
-    closePendingClusteringMapIfPresent();
-    closePendingCompactionMapIfPresent();
-    closePendingLogCompactionMapIfPresent();
-    closeBootstrapFileMapIfPresent();
-    closeReplaceInstantsMapIfPresent();
+    try (AutoCloseable parent = super::closeResources;
+         AutoCloseable replaceInstants = this::closeReplaceInstantsMapIfPresent;
+         AutoCloseable bootstrap = this::closeBootstrapFileMapIfPresent;
+         AutoCloseable pendingLogCompaction = this::closePendingLogCompactionMapIfPresent;
+         AutoCloseable pendingCompaction = this::closePendingCompactionMapIfPresent;
+         AutoCloseable pendingClustering = this::closePendingClusteringMapIfPresent;
+         AutoCloseable fileGroups = this::closeFileGroupsMapIfPresent) {
+      // Resources close in reverse order, so the parent clears the map references last even if a close fails.
+    }
   }
 
   private void closeReplaceInstantsMapIfPresent() {
