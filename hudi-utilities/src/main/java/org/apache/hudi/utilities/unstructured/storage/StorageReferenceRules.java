@@ -18,9 +18,9 @@
 
 package org.apache.hudi.utilities.unstructured.storage;
 
+import org.apache.hudi.common.util.BlobReferencePathUtils;
 import org.apache.hudi.exception.ExceptionUtil;
 import org.apache.hudi.storage.StorageConfiguration;
-import org.apache.hudi.storage.StoragePath;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -62,7 +62,7 @@ public final class StorageReferenceRules {
    * @throws IllegalArgumentException if the path does not parse
    */
   public static boolean isTableRelative(String externalPath) {
-    return !externalPath.startsWith(StoragePath.SEPARATOR) && new StoragePath(externalPath).toUri().getScheme() == null;
+    return BlobReferencePathUtils.isTableRelative(externalPath);
   }
 
   /**

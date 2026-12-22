@@ -18,11 +18,13 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.source;
 
+import org.apache.hudi.io.BoundedSeekableDataInputStream;
+
 import java.io.IOException;
 import java.io.InputStream;
 
 /**
- * An {@link InputStream} over a {@link SeekableBlob} whose {@link #mark}, {@link #reset} and {@link #skip} are seeks. JavaCV's
+ * An {@link InputStream} over a {@link BoundedSeekableDataInputStream} whose {@link #mark}, {@link #reset} and {@link #skip} are seeks. JavaCV's
  * FFmpegFrameGrabber seeks a stream by {@code reset()} to the mark it sets at start, then {@code skip(offset)}; given a stream
  * without mark support it wraps it in a BufferedInputStream, which buffers everything read since the mark — up to the whole
  * video. This stream supports the mark without buffering anything, so the video is never held in memory.
@@ -36,13 +38,13 @@ import java.io.InputStream;
  */
 public final class SeekableBlobInputStream extends InputStream {
 
-  private final SeekableBlob blob;
+  private final BoundedSeekableDataInputStream blob;
   private final byte[] single = new byte[1];
   private long mark;
   private IOException storageFailure;
   private boolean closed;
 
-  public SeekableBlobInputStream(SeekableBlob blob) {
+  public SeekableBlobInputStream(BoundedSeekableDataInputStream blob) {
     this.blob = blob;
   }
 
@@ -99,7 +101,7 @@ public final class SeekableBlobInputStream extends InputStream {
     }
     try {
       long pos = blob.getPos();
-      long target = n >= blob.length() - pos ? blob.length() : pos + n;
+      long target = n >= blob.getLength() - pos ? blob.getLength() : pos + n;
       blob.seek(target);
       return target - pos;
     } catch (IOException e) {
@@ -112,7 +114,7 @@ public final class SeekableBlobInputStream extends InputStream {
   @Override
   public int available() throws IOException {
     try {
-      return (int) Math.min(Integer.MAX_VALUE, Math.max(0, blob.length() - blob.getPos()));
+      return (int) Math.min(Integer.MAX_VALUE, Math.max(0, blob.getLength() - blob.getPos()));
     } catch (IOException e) {
       throw classify(e);
     } catch (RuntimeException e) {
