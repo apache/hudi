@@ -20,6 +20,7 @@ package org.apache.hudi.table;
 
 import org.apache.hudi.adapter.DataStreamScanProviderAdapter;
 import org.apache.hudi.adapter.InputFormatSourceFunctionAdapter;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
@@ -215,6 +216,9 @@ public class HoodieTableSource extends FileIndexReader implements
 
   @Override
   public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
+    if (metaClient != null) {
+      ZeroCopyBootstrapRegistry.validateReadable(metaClient.getTableConfig(), "Flink");
+    }
     return new DataStreamScanProviderAdapter() {
 
       @Override

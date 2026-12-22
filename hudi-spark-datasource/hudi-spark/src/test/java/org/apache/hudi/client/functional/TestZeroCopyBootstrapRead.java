@@ -39,6 +39,7 @@ import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieTTLConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.hadoop.HoodieParquetInputFormat;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.storage.StoragePath;
@@ -49,6 +50,10 @@ import org.apache.hudi.table.action.rollback.ListingBasedRollbackStrategy;
 import org.apache.hudi.table.action.ttl.strategy.PartitionTTLStrategy;
 import org.apache.hudi.testutils.HoodieClientTestBase;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.mapred.FileInputFormat;
+import org.apache.hadoop.mapred.JobConf;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
@@ -283,6 +288,22 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
     assertFalse(metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled(), "a rejected registration leaves the table config alone");
     assertFalse(metaClient.getTableConfig().getBootstrapBasePath().isPresent());
+  }
+
+  /**
+   * Engines that cannot read registered partitions yet fail clearly instead of leaving them out.
+   */
+  @Test
+  public void testHiveInputFormatRejectsZeroCopyTable() throws Exception {
+    String tablePath = tablePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath(), false, false);
+
+    JobConf jobConf = new JobConf(storageConf.unwrapAs(Configuration.class));
+    FileInputFormat.setInputPaths(jobConf, new Path(tablePath, "datestr=2026-10-01"));
+    HoodieParquetInputFormat inputFormat = new HoodieParquetInputFormat();
+    inputFormat.setConf(jobConf);
+    Exception e = assertThrows(Exception.class, () -> inputFormat.listStatus(jobConf));
+    assertTrue(rootCauseMessage(e).contains("cannot read yet"), rootCauseMessage(e));
   }
 
   /**
