@@ -53,6 +53,7 @@ import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToStoragePath;
@@ -110,7 +111,7 @@ public class HoodieRowDataCreateHandle implements Serializable {
     this.storage = table.getStorage();
     this.path = makeNewPath(partitionPath);
     this.eventTimeFieldGetter = skipMetadataWrite ? null
-        : initEventTimeFieldGetter(writeConfig, HoodieSchemaConverter.convertToRowType(writerSchema));
+        : initEventTimeFieldGetter(writeConfig, writerSchema);
 
     this.writeStatus = new WriteStatus(table.shouldTrackSuccessRecords(),
         writeConfig.getWriteStatusFailureFraction());
@@ -196,15 +197,17 @@ public class HoodieRowDataCreateHandle implements Serializable {
    * Initializes event time field getter from config (hoodie.payload.event.time.field).
    * Supports DOUBLE and BIGINT only. Returns null if not configured, not found, or unsupported type.
    */
-  private static RowData.FieldGetter initEventTimeFieldGetter(HoodieWriteConfig writeConfig, RowType rowType) {
+  private static RowData.FieldGetter initEventTimeFieldGetter(HoodieWriteConfig writeConfig, HoodieSchema writerSchema) {
     String eventTimeField = writeConfig.getPayloadConfig().getProps().getProperty(
         HoodiePayloadProps.PAYLOAD_EVENT_TIME_FIELD_PROP_KEY);
     if (eventTimeField == null || eventTimeField.isEmpty()) {
       return null;
     }
-    for (int i = 0; i < rowType.getFieldCount(); i++) {
-      if (rowType.getFieldNames().get(i).equals(eventTimeField)) {
-        RowType.RowField field = rowType.getFields().get(i);
+    // Convert only when the field is configured: handles are created for every partition and file roll.
+    List<RowType.RowField> fields = HoodieSchemaConverter.convertToRowType(writerSchema).getFields();
+    for (int i = 0; i < fields.size(); i++) {
+      RowType.RowField field = fields.get(i);
+      if (field.getName().equals(eventTimeField)) {
         LogicalTypeRoot root = field.getType().getTypeRoot();
         if (root == LogicalTypeRoot.DOUBLE || root == LogicalTypeRoot.BIGINT) {
           return RowData.createFieldGetter(field.getType(), i);
