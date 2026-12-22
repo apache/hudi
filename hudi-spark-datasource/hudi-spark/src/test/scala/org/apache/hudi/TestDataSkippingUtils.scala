@@ -733,7 +733,8 @@ object TestDataSkippingUtils {
   def testMiscLookupFilterExpressionsSource(): java.util.stream.Stream[Arguments] = {
     java.util.stream.Stream.of(
       arguments(
-        InSet(UnresolvedAttribute("A"), HashSet(0, 1)),
+        // InSet holds Catalyst internal values typed by its child: A is a BIGINT, so the values are Longs
+        InSet(UnresolvedAttribute("A"), HashSet(0L, 1L)),
         Seq(
           IndexRow("file_1", valueCount = 1, 1, 2, 0),
           IndexRow("file_2", valueCount = 1, -1, 1, 0),

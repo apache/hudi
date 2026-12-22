@@ -303,12 +303,16 @@ public class HoodieTableMetaClient implements Serializable {
   }
 
   /**
-   * Reloads the index definitions from storage before they are changed. The definitions are written as one file, so a
-   * change applied to the definitions this meta client loaded earlier would drop the definitions that another meta
-   * client of the table wrote since, for example the secondary index definition that the metadata writer registers
-   * during a commit before the commit updates the column stats index definition.
+   * Reloads the index definitions from storage, to see the definitions that another meta client of the table wrote
+   * since this one loaded them. For example the metadata writer registers a secondary index created through write
+   * options with its own meta client, and the write that creates the index must see it to index its own records.
+   *
+   * <p>The definitions are also reloaded before they are changed. They are written as one file, so a change applied
+   * to the definitions this meta client loaded earlier would drop the definitions that another meta client of the
+   * table wrote since, for example the secondary index definition that the metadata writer registers during a commit
+   * before the commit updates the column stats index definition.
    */
-  private void reloadIndexMetadata() {
+  public void reloadIndexMetadata() {
     StoragePath indexDefinitionPath = new StoragePath(getIndexDefinitionPath());
     try {
       Option<byte[]> bytesOpt = FileIOUtils.readDataFromPath(storage, indexDefinitionPath, true);
@@ -664,19 +668,13 @@ public class HoodieTableMetaClient implements Serializable {
                                                 boolean shouldCreateTableConfig) throws IOException {
     log.info("Initializing {} as hoodie table", basePath);
     final HoodieStorage storage = HoodieStorageUtils.getStorage(basePath, storageConf);
-    if (!storage.exists(basePath)) {
-      storage.createDirectory(basePath);
-    }
+    storage.createDirectory(basePath);
     StoragePath metaPathDir = new StoragePath(basePath, METAFOLDER_NAME);
-    if (!storage.exists(metaPathDir)) {
-      storage.createDirectory(metaPathDir);
-    }
+    storage.createDirectory(metaPathDir);
 
     // create schema folder
     StoragePath schemaPathDir = new StoragePath(metaPathDir, SCHEMA_FOLDER_NAME);
-    if (!storage.exists(schemaPathDir)) {
-      storage.createDirectory(schemaPathDir);
-    }
+    storage.createDirectory(schemaPathDir);
 
     // if anything other than default timeline path is specified, create that too
     String timelinePropVal = ConfigUtils.getStringWithAltKeys(props, TIMELINE_PATH, true);
@@ -684,31 +682,23 @@ public class HoodieTableMetaClient implements Serializable {
     timelineLayout = timelineLayout == null ? TimelineLayoutVersion.CURR_VERSION : timelineLayout;
     if (!StringUtils.isNullOrEmpty(timelinePropVal) && TimelineLayoutVersion.VERSION_2.equals(timelineLayout)) {
       timelineDir = new StoragePath(metaPathDir, timelinePropVal);
-      if (!storage.exists(timelineDir)) {
-        storage.createDirectory(timelineDir);
-      }
+      storage.createDirectory(timelineDir);
     }
 
     // if anything other than default timeline history path is specified, create that too
     String archiveLogPropVal = ConfigUtils.getStringWithAltKeys(props, HoodieTableConfig.TIMELINE_HISTORY_PATH, true);
     if (!StringUtils.isNullOrEmpty(archiveLogPropVal) && TimelineLayoutVersion.VERSION_2.equals(timelineLayout)) {
       StoragePath archiveLogDir = new StoragePath(timelineDir, archiveLogPropVal);
-      if (!storage.exists(archiveLogDir)) {
-        storage.createDirectory(archiveLogDir);
-      }
+      storage.createDirectory(archiveLogDir);
     }
 
     // Always create temporaryFolder which is needed for finalizeWrite for Hoodie tables
     final StoragePath temporaryFolder = new StoragePath(basePath, HoodieTableMetaClient.TEMPFOLDER_NAME);
-    if (!storage.exists(temporaryFolder)) {
-      storage.createDirectory(temporaryFolder);
-    }
+    storage.createDirectory(temporaryFolder);
 
     // Always create auxiliary folder which is needed to track compaction workloads (stats and any metadata in future)
     final StoragePath auxiliaryFolder = new StoragePath(basePath, HoodieTableMetaClient.AUXILIARYFOLDER_NAME);
-    if (!storage.exists(auxiliaryFolder)) {
-      storage.createDirectory(auxiliaryFolder);
-    }
+    storage.createDirectory(auxiliaryFolder);
 
     initializeBootstrapDirsIfNotExists(basePath, storage);
     if (shouldCreateTableConfig) {
@@ -721,17 +711,13 @@ public class HoodieTableMetaClient implements Serializable {
     // Create bootstrap index by partition folder if it does not exist
     final StoragePath bootstrap_index_folder_by_partition =
         new StoragePath(basePath, HoodieTableMetaClient.BOOTSTRAP_INDEX_BY_PARTITION_FOLDER_PATH);
-    if (!storage.exists(bootstrap_index_folder_by_partition)) {
-      storage.createDirectory(bootstrap_index_folder_by_partition);
-    }
+    storage.createDirectory(bootstrap_index_folder_by_partition);
 
 
     // Create bootstrap index by file-id folder if it does not exist
     final StoragePath bootstrap_index_folder_by_fileids =
         new StoragePath(basePath, HoodieTableMetaClient.BOOTSTRAP_INDEX_BY_FILE_ID_FOLDER_PATH);
-    if (!storage.exists(bootstrap_index_folder_by_fileids)) {
-      storage.createDirectory(bootstrap_index_folder_by_fileids);
-    }
+    storage.createDirectory(bootstrap_index_folder_by_fileids);
   }
 
   /**
@@ -1359,6 +1345,22 @@ public class HoodieTableMetaClient implements Serializable {
       return this;
     }
 
+    /**
+     * Carries caller-owned properties into the new table, for keys {@link HoodieTableConfig} does not define. The builder does
+     * not interpret their keys or values.
+     *
+     * @throws IllegalArgumentException for a key (or alternative key) of a defined table config, which the builder sets itself
+     */
+    public TableBuilder setAdditionalProperties(Properties properties) {
+      Set<String> definedKeys = HoodieTableConfig.definedTableConfigs().stream()
+          .flatMap(config -> Stream.concat(Stream.of(config.key()), config.getAlternatives().stream()))
+          .collect(Collectors.toSet());
+      properties.stringPropertyNames().forEach(key -> checkArgument(!definedKeys.contains(key),
+          () -> "Additional table property " + key + " is a defined table config; set it through the table builder"));
+      this.others.putAll(properties);
+      return this;
+    }
+
     public TableBuilder fromMetaClient(HoodieTableMetaClient metaClient) {
       return setTableType(metaClient.getTableType())
           .setTableName(metaClient.getTableConfig().getTableName())
@@ -1385,6 +1387,15 @@ public class HoodieTableMetaClient implements Serializable {
         }
       }
       setTableFormatConfigs(properties);
+      // A writer of a table of a pluggable table format that names no index takes the default index of the format,
+      // so the index type or class the table is created with is kept for writers that do not read the catalog
+      if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(hoodieConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))) {
+        for (String indexKey : new String[] {"hoodie.index.type", "hoodie.index.class"}) {
+          if (!StringUtils.isNullOrEmpty(hoodieConfig.getString(indexKey))) {
+            this.others.put(indexKey, hoodieConfig.getString(indexKey));
+          }
+        }
+      }
 
       if (hoodieConfig.contains(HoodieTableConfig.DATABASE_NAME)) {
         setDatabaseName(hoodieConfig.getString(HoodieTableConfig.DATABASE_NAME));

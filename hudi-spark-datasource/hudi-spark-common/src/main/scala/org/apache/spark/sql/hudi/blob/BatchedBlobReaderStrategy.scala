@@ -53,7 +53,8 @@ case class BatchedBlobReaderStrategy(sparkSession: SparkSession) extends SparkSt
         maxGapBytes,
         storageConf,
         lookaheadSize,
-        read.blobAttr.name,
+        read.blobAttr,
+        BlobTableBasePath.resolve(child, read.blobAttr),
         read.output
       ) :: Nil
 

@@ -36,6 +36,7 @@ import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.model.PartialUpdateAvroPayload;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
+import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -54,6 +55,8 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.core.io.storage.HoodieAvroHFileReaderImplBase;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.io.ByteArraySeekableDataInputStream;
 import org.apache.hudi.io.ByteBufferBackedInputStream;
@@ -97,6 +100,8 @@ import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
+import org.apache.flink.types.RowKind;
+import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -112,6 +117,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -126,6 +132,7 @@ import static org.apache.hudi.utils.TestData.insertRow;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -987,6 +994,35 @@ public class TestInputFormat {
   }
 
   @Test
+  void testBoundedTableStateAndStreamingFallback() throws Exception {
+    beforeEach(HoodieTableType.MERGE_ON_READ, Collections.singletonMap(FlinkOptions.WRITE_TABLE_VERSION.key(), "6"));
+    List<RowData> initial = TestData.DATA_SET_INSERT.subList(0, 4);
+    TestData.writeData(initial, conf);
+    List<RowData> updates = TestData.DATA_SET_UPDATE_INSERT.subList(0, 4);
+    TestData.writeData(updates, conf);
+
+    HoodieTableSource source = getTableSourceWithRecordingFileSystem();
+    MergeOnReadInputFormat bounded = (MergeOnReadInputFormat) source.getInputFormat();
+    MergeOnReadInputSplit[] splits = bounded.createInputSplits(1);
+    assertTrue(splits.length > 1);
+    assertTrue(bounded.isClosed());
+    bounded.open(splits[0]);
+    assertFalse(bounded.isClosed());
+    bounded.close();
+    assertTrue(bounded.isClosed());
+
+    InputFormat<RowData, ?> streaming = tableSource.getInputFormat(true);
+    TestData.assertRowDataEquals(readData(streaming, splits), updates);
+
+    // Keep the log files and splits identical and change only the update's visibility on disk.
+    HoodieTableMetaClient metaClient = source.getMetaClient();
+    HoodieInstant update = metaClient.getCommitsTimeline().filterCompletedInstants().lastInstant().get();
+    metaClient.getActiveTimeline().revertToInflight(update);
+    TestData.assertRowDataEquals(readPlannedFormat(bounded, metaClient.getTimelinePath()), updates);
+    TestData.assertRowDataEquals(readData(streaming, splits), initial);
+  }
+
+  @Test
   void testReadArchivedCommitsIncrementallyForPreEightMOR() throws Exception {
     Map<String, String> options = new HashMap<>();
     options.put(FlinkOptions.QUERY_TYPE.key(), FlinkOptions.QUERY_TYPE_INCREMENTAL);
@@ -1081,6 +1117,44 @@ public class TestInputFormat {
   }
 
   @Test
+  void testBoundedCdcWithPartitionFilter() throws Exception {
+    Map<String, String> options = new HashMap<>();
+    options.put(FlinkOptions.QUERY_TYPE.key(), FlinkOptions.QUERY_TYPE_INCREMENTAL);
+    options.put(FlinkOptions.CDC_ENABLED.key(), "true");
+    beforeEach(HoodieTableType.COPY_ON_WRITE, options);
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    TestData.writeData(TestData.DATA_SET_UPDATE_DELETE, conf);
+
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    String start = metaClient.getCommitsTimeline().filterCompletedInstants().firstInstant().get().getCompletionTime();
+    assertPrunedCdcRows(start, EnumSet.allOf(RowKind.class));
+
+    // Overwriting with data in other partitions leaves only replaced file IDs for par1 and par2.
+    conf.set(FlinkOptions.OPERATION, WriteOperationType.INSERT_OVERWRITE_TABLE.value());
+    TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
+    HoodieInstant overwrite = metaClient.reloadActiveTimeline().getWriteTimeline().filterCompletedInstants().lastInstant().get();
+    assertThat(overwrite.getAction(), is(HoodieTimeline.REPLACE_COMMIT_ACTION));
+    assertPrunedCdcRows(overwrite.getCompletionTime(), EnumSet.of(RowKind.DELETE));
+  }
+
+  private void assertPrunedCdcRows(String startCompletionTime, EnumSet<RowKind> expectedKinds) throws IOException {
+    conf.set(FlinkOptions.READ_START_COMMIT, startCompletionTime);
+    tableSource = getTableSource(conf);
+    List<RowData> expected = readData(tableSource.getInputFormat()).stream()
+        .filter(row -> row.getString(4).toString().compareTo("par2") <= 0)
+        .collect(Collectors.toList());
+    assertThat(expected.stream().map(RowData::getRowKind).collect(Collectors.toSet()), is(expectedKinds));
+
+    CallExpression partitionFilter = CallExpression.permanent(
+        BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL,
+        Arrays.asList(new FieldReferenceExpression("partition", DataTypes.STRING(), 0, 4),
+            new ValueLiteralExpression("par2", DataTypes.STRING().notNull())),
+        DataTypes.BOOLEAN());
+    tableSource.applyFilters(Collections.singletonList(partitionFilter));
+    TestData.assertRowDataEquals(readData(tableSource.getInputFormat()), expected);
+  }
+
+  @Test
   void testReadChangelogIncrementallyForMor() throws Exception {
     Map<String, String> options = new HashMap<>();
     options.put(FlinkOptions.QUERY_TYPE.key(), FlinkOptions.QUERY_TYPE_INCREMENTAL);
@@ -1136,14 +1210,14 @@ public class TestInputFormat {
     testReadChangelogInternal(commits);
   }
 
-  private void testReadChangelogInternal(List<String> commits) throws IOException {
+  private void testReadChangelogInternal(List<String> commits) throws Exception {
     // only the start commit
     conf.set(FlinkOptions.READ_START_COMMIT, commits.get(1));
-    this.tableSource = getTableSource(conf);
+    this.tableSource = getTableSourceWithRecordingFileSystem();
     InputFormat<RowData, ?> inputFormat1 = this.tableSource.getInputFormat();
     assertThat(inputFormat1, instanceOf(CdcInputFormat.class));
 
-    List<RowData> actual1 = readData(inputFormat1);
+    List<RowData> actual1 = readPlannedFormat(inputFormat1, tableSource.getMetaClient().getTimelinePath());
     final List<RowData> expected1 = TestData.dataSetUpsert(2, 1, 2, 1);
     TestData.assertRowDataEquals(actual1, expected1);
     // only the start commit: earliest
@@ -1658,6 +1732,29 @@ public class TestInputFormat {
             {false, true},
             {false, false}};
     return Stream.of(data).map(Arguments::of);
+  }
+
+  private HoodieTableSource getTableSourceWithRecordingFileSystem() {
+    Configuration readerConf = new Configuration(conf);
+    readerConf.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.FILE_IMPL_KEY, RecordingLocalFileSystem.class.getName());
+    readerConf.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.DISABLE_CACHE_KEY, "true");
+    return getTableSource(readerConf);
+  }
+
+  private static List<RowData> readPlannedFormat(InputFormat<RowData, ?> format, StoragePath timelinePath) throws Exception {
+    RecordingLocalFileSystem.reset();
+    try {
+      List<RowData> rows = readData(InstantiationUtil.clone(format));
+      assertTrue(RecordingLocalFileSystem.count(Call.operation("open").and(Call.underMetaFolder().negate())) > 0,
+          "Expected the reader to open a data file on the recording file system");
+      assertEquals(0, RecordingLocalFileSystem.count(Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"))),
+          "Bounded readers should reuse the planned table properties");
+      assertEquals(0, RecordingLocalFileSystem.count(Call.operation("listStatus", "listLocatedStatus")
+          .and(Call.pathEndsWith(timelinePath.toUri().getPath()))), "Bounded readers should reuse the planned timeline");
+      return rows;
+    } finally {
+      RecordingLocalFileSystem.reset();
+    }
   }
 
   private HoodieTableSource getTableSource(Configuration conf) {

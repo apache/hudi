@@ -49,6 +49,14 @@ public interface BaseFileUpdateCallback<T> {
   void onDelete(String recordKey, BufferedRecord<T> previousRecord, HoodieOperation hoodieOperation);
 
   /**
+   * Callback method to count a record of the base file that a delete removes after an earlier record of the base
+   * file with the same key was reported, see {@link UpdateProcessor#processDeletedDuplicate()}. The record is neither
+   * returned nor reported through {@link #onDelete}.
+   */
+  default void onDeletedDuplicate() {
+  }
+
+  /**
    * Used for write failure retraction.
    */
   void onFailure(String recordKey);

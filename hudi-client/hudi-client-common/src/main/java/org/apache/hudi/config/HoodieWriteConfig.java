@@ -537,6 +537,19 @@ public class HoodieWriteConfig extends HoodieConfig {
           + " writing to storage. This should be turned off only if you are absolutely certain that there are no duplicates incoming, "
           + " otherwise it can lead to duplicate keys and violate the uniqueness guarantees.");
 
+  public static final ConfigProperty<Boolean> UPSERT_FAIL_ON_MULTIPLE_MATCHES = ConfigProperty
+      .key("hoodie.upsert.fail.on.multiple.matches")
+      .defaultValue(false)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Whether an upsert fails when more than one incoming record matches the same existing record, "
+          + "instead of combining them into one update. Incoming records with a key the table does not hold yet are "
+          + "still combined as " + COMBINE_BEFORE_UPSERT.key() + " sets. Spark SQL MERGE INTO turns this on for a "
+          + "statement with a WHEN MATCHED clause on a table of a non-native table format by default, see "
+          + "hoodie.spark.sql.merge.into.cardinality.check. The check does not run with the bucket index, which locates "
+          + "new keys by their bucket, and with the partitioned record level index, which locates a key in each "
+          + "partition that holds it.");
+
   public static final ConfigProperty<String> COMBINE_BEFORE_DELETE = ConfigProperty
       .key("hoodie.combine.before.delete")
       .defaultValue("true")
@@ -717,8 +730,9 @@ public class HoodieWriteConfig extends HoodieConfig {
       .withDocumentation("Only applicable when \"hoodie.write.concurrency.mode\" is set to OCC or NBCC and the conflict "
           + "resolution strategy (\"hoodie.write.conflict.resolution.strategy\") is set to "
           + "PreferWriterConflictResolutionStrategy. When enabled, proactively prevents clustering from committing if "
-          + "there are any ongoing ingestion writes that have not transitioned from requested to inflight yet and have "
-          + "an active heartbeat, since ingestion may be targeting the same files and should have precedence.");
+          + "there are any ongoing ingestion writes with an active heartbeat that do not name the files they write yet "
+          + "(requested, or an inflight commit or delta commit marked with hoodie.write.workload.profile.pending), since "
+          + "ingestion may be targeting the same files and should have precedence.");
 
   public static final ConfigProperty<String> WRITE_CONCURRENCY_MODE = ConfigProperty
       .key("hoodie.write.concurrency.mode")
@@ -968,8 +982,18 @@ public class HoodieWriteConfig extends HoodieConfig {
           + "GLOBAL_SIMPLE or RECORD_INDEX index (other index types write inserts to log files or do not locate "
           + "records by base file position, and a custom index class is not supported), commit-time ordering "
           + "merge semantics, and a base file format other than HFILE with " + HoodieTableConfig.MULTIPLE_BASE_FILE_FORMATS_ENABLE.key()
-          + " disabled. Prepped upserts, inserts and deletes and partial updates are not "
-          + "supported on merge-on-read tables. Compaction is not scheduled while an earlier delta commit is pending, "
+          + " disabled. Prepped inserts and partial updates are not supported on merge-on-read tables, and prepped "
+          + "upserts and deletes only with the Spark write client, which splits each located update of a prepped upsert "
+          + "into a positional delete and an insert. On a table without a primary key only Spark SQL UPDATE, DELETE and "
+          + "MERGE INTO and the prepped upserts and deletes of the Spark write client update or delete rows, as they "
+          + "write each row with the location it was read at; an upsert or delete by record key, including a datasource "
+          + "write of rows read with their meta fields, is refused. Such a write deletes each row where it was read, so "
+          + "a concurrent writer that moves the same row between the read and the write can leave two live copies of it. "
+          + "A prepped upsert or delete of the Spark write client on a table with a primary key also takes the location "
+          + "the caller gives each record as is, and a stale "
+          + "location leaves two live copies of the record; Spark SQL UPDATE, DELETE and MERGE INTO on such a table "
+          + "do not write prepped records in this mode but look the records up through the index. "
+          + "Compaction is not scheduled while an earlier delta commit is pending, "
           + "and an upsert or delete that locates a record in a file group with a pending compaction is refused, since "
           + "its positional delete would refer to the base file being compacted, so run compaction inline or at times "
           + "when the writes do not update its file groups. A pending delta commit, including the inflight commit of a "
@@ -1051,6 +1075,13 @@ public class HoodieWriteConfig extends HoodieConfig {
    * operation are already prepped.
    */
   public static final String SPARK_SQL_MERGE_INTO_PREPPED_KEY = "_hoodie.spark.sql.merge.into.prepped";
+
+  /**
+   * Config key with boolean value that indicates whether a Spark SQL MERGE INTO fails when more than one record its
+   * not-matched clauses insert has a record key, as the insert of its source records would under the duplicate
+   * policy of the table.
+   */
+  public static final String SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY = "_hoodie.spark.sql.merge.into.fails.on.duplicate.inserts";
 
   /**
    * Config key with boolean value that indicates whether the matched clauses of a MERGE INTO Spark SQL operation
@@ -1747,6 +1778,10 @@ public class HoodieWriteConfig extends HoodieConfig {
 
   public boolean shouldCombineBeforeUpsert() {
     return getBoolean(COMBINE_BEFORE_UPSERT);
+  }
+
+  public boolean shouldFailUpsertOnMultipleMatches() {
+    return getBoolean(UPSERT_FAIL_ON_MULTIPLE_MATCHES);
   }
 
   public boolean shouldCombineBeforeDelete() {
@@ -2559,6 +2594,10 @@ public class HoodieWriteConfig extends HoodieConfig {
     return getBoolean(WRITE_RECORD_POSITIONS);
   }
 
+  public boolean isSparkSqlMergeIntoFailingOnDuplicateInserts() {
+    return getBooleanOrDefault(SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY, false);
+  }
+
   public boolean isSparkSqlMergeIntoReadingTarget() {
     return getBooleanOrDefault(SPARK_SQL_MERGE_INTO_READS_TARGET_KEY, false);
   }
@@ -2965,6 +3004,10 @@ public class HoodieWriteConfig extends HoodieConfig {
 
   public float getRecordIndexGrowthFactor() {
     return metadataConfig.getRecordIndexGrowthFactor();
+  }
+
+  public Option<Integer> getIndexEntrySizeBytes() {
+    return metadataConfig.getIndexEntrySizeBytes();
   }
 
   public long getRecordIndexMaxFileGroupSizeBytes() {

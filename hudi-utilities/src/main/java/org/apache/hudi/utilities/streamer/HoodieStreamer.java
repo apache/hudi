@@ -71,6 +71,8 @@ import org.apache.hudi.utilities.ingestion.HoodieIngestionMetrics;
 import org.apache.hudi.utilities.ingestion.HoodieIngestionService;
 import org.apache.hudi.utilities.schema.SchemaProvider;
 import org.apache.hudi.utilities.sources.JsonDFSSource;
+import org.apache.hudi.utilities.sources.SourceContract;
+import org.apache.hudi.utilities.sources.SourceContracts;
 
 import com.beust.jcommander.JCommander;
 import com.beust.jcommander.Parameter;
@@ -752,10 +754,13 @@ public class HoodieStreamer implements Serializable {
       this.sparkSession = SparkSession.builder().config(hoodieSparkContext.getConf()).getOrCreate();
       this.asyncCompactService = Option.empty();
       this.asyncClusteringService = Option.empty();
+      // the source's contract prepares the job before anything here reads its properties
+      SourceContract sourceContract = SourceContracts.forSource(cfg.sourceClassName);
+      this.props = sourceContract.prepareJobProperties(properties.get());
       this.postWriteTerminationStrategy = StringUtils.isNullOrEmpty(cfg.postWriteTerminationStrategyClass) ? Option.empty() :
-          TerminationStrategyUtils.createPostWriteTerminationStrategy(properties.get(), cfg.postWriteTerminationStrategyClass);
+          TerminationStrategyUtils.createPostWriteTerminationStrategy(props, cfg.postWriteTerminationStrategyClass);
       this.configurationHotUpdateStrategyOpt = StringUtils.isNullOrEmpty(cfg.configHotUpdateStrategyClass) ? Option.empty() :
-          ConfigurationHotUpdateStrategyUtils.createConfigurationHotUpdateStrategy(cfg.configHotUpdateStrategyClass, cfg, properties.get());
+          ConfigurationHotUpdateStrategyUtils.createConfigurationHotUpdateStrategy(cfg.configHotUpdateStrategyClass, cfg, props);
 
       final StoragePath basePath = new StoragePath(cfg.targetBasePath);
       final StoragePath metaPath = new StoragePath(basePath, HoodieTableMetaClient.METAFOLDER_NAME);
@@ -771,8 +776,9 @@ public class HoodieStreamer implements Serializable {
           if (cfg.baseFileFormat == null) {
             cfg.baseFileFormat = "PARQUET"; // default for backward compatibility
           }
+          sourceContract.validateTargetTable(cfg.targetBasePath, meta.getTableConfig());
           Map<String, String> propsToValidate = new HashMap<>();
-          properties.get().forEach((k, v) -> propsToValidate.put(k.toString(), v.toString()));
+          props.forEach((k, v) -> propsToValidate.put(k.toString(), v.toString()));
           HoodieWriterUtils.validateTableConfig(this.sparkSession, org.apache.hudi.HoodieConversionUtils.mapAsScalaImmutableMap(propsToValidate), meta.getTableConfig());
         } catch (HoodieIOException e) {
           log.warn("Full exception msg {},  msg {}", e.getLocalizedMessage(), e.getMessage());
@@ -793,7 +799,6 @@ public class HoodieStreamer implements Serializable {
       checkArgument(!cfg.filterDupes || cfg.operation != WriteOperationType.UPSERT,
           "'--filter-dupes' needs to be disabled when '--op' is 'UPSERT' to ensure updates are not missed.");
 
-      this.props = properties.get();
       log.info(toSortedTruncatedString(props));
 
       this.schemaProvider = UtilHelpers.wrapSchemaProviderWithPostProcessor(
@@ -827,6 +832,8 @@ public class HoodieStreamer implements Serializable {
       if (streamSync != null) {
         streamSync.close();
       }
+      // runs only after the properties changed
+      this.props = SourceContracts.forSource(cfg.sourceClassName).prepareJobProperties(props);
       streamSync = new StreamSync(cfg, sparkSession, props, hoodieSparkContext,
           (FileSystem) storage.getFileSystem(), hiveConf, this::onInitializingWriteClient,
           new DefaultStreamContext(schemaProvider, Option.empty()));

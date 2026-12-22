@@ -25,11 +25,14 @@ import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.util.HoodieSchemaConverter;
 import org.apache.hudi.util.VectorConversionUtils;
 
+import org.apache.flink.core.memory.MemorySegment;
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.DecimalDataUtils;
 import org.apache.flink.table.data.MapData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.LocalZonedTimestampType;
@@ -264,13 +267,64 @@ public class ParquetRowDataWriter {
 
     @Override
     public void write(RowData row, int ordinal) {
-      recordConsumer.addBinary(Binary.fromReusedByteArray(row.getString(ordinal).toBytes()));
+      recordConsumer.addBinary(toBinary(row.getString(ordinal)));
     }
 
     @Override
     public void write(ArrayData array, int ordinal) {
-      recordConsumer.addBinary(Binary.fromReusedByteArray(array.getString(ordinal).toBytes()));
+      recordConsumer.addBinary(toBinary(array.getString(ordinal)));
     }
+  }
+
+  private static Binary toBinary(StringData value) {
+    if (!(value instanceof BinaryStringData)) {
+      return Binary.fromReusedByteArray(value.toBytes());
+    }
+
+    BinaryStringData string = (BinaryStringData) value;
+    MemorySegment[] segments = string.getSegments();
+    int offset = string.getOffset();
+    int length = string.getSizeInBytes();
+    if (segments.length == 0 || offset < 0 || length < 0) {
+      return Binary.fromReusedByteArray(value.toBytes());
+    }
+
+    int index = 0;
+    int size = segments[index].size();
+    while (index < segments.length - 1 && offset >= size) {
+      offset -= size;
+      index++;
+      size = segments[index].size();
+    }
+
+    MemorySegment segment = segments[index];
+    if (offset > size || segment.isFreed()) {
+      return Binary.fromReusedByteArray(value.toBytes());
+    }
+
+    byte[] bytes = segment.getHeapMemory();
+    if (bytes != null && length <= size - offset) {
+      // Parquet must copy values it retains after the input row is reused.
+      return offset == 0 && length == bytes.length
+          ? Binary.fromReusedByteArray(bytes)
+          : Binary.fromReusedByteArray(bytes, offset, length);
+    }
+
+    // Flink's toBytes() would scan all the preceding segments again.
+    return index == 0 ? Binary.fromReusedByteArray(value.toBytes()) : copyString(segments, index, offset, length);
+  }
+
+  private static Binary copyString(MemorySegment[] segments, int index, int offset, int length) {
+    byte[] bytes = new byte[length];
+    int copied = 0;
+    while (copied < length && index < segments.length) {
+      MemorySegment segment = segments[index++];
+      int count = Math.min(segment.size() - offset, length - copied);
+      segment.get(offset, bytes, copied, count);
+      copied += count;
+      offset = 0;
+    }
+    return Binary.fromReusedByteArray(bytes);
   }
 
   private class BinaryWriter implements FieldWriter {
@@ -288,9 +342,14 @@ public class ParquetRowDataWriter {
 
   private class VectorWriter implements FieldWriter {
     private final HoodieSchema.Vector vectorSchema;
+    private final ByteBuffer buffer;
+    // Parquet copies reused Binary values it retains (dictionary, statistics), so one buffer serves every write.
+    private final Binary binary;
 
     private VectorWriter(HoodieSchema.Vector vectorSchema) {
       this.vectorSchema = vectorSchema;
+      this.buffer = VectorConversionUtils.allocateVectorBuffer(vectorSchema);
+      this.binary = Binary.fromReusedByteArray(buffer.array());
     }
 
     @Override
@@ -304,8 +363,8 @@ public class ParquetRowDataWriter {
     }
 
     private void writeVector(ArrayData vectorArray) {
-      recordConsumer.addBinary(
-          Binary.fromReusedByteArray(VectorConversionUtils.encodeVectorArrayData(vectorArray, vectorSchema)));
+      VectorConversionUtils.encodeVectorArrayData(vectorArray, vectorSchema, buffer);
+      recordConsumer.addBinary(binary);
     }
   }
 

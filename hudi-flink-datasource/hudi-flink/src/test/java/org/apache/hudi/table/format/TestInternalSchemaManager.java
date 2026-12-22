@@ -22,9 +22,13 @@ package org.apache.hudi.table.format;
 import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.schema.internal.Types;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.InternalSchemaCache;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 
 import org.apache.flink.table.api.DataTypes;
@@ -146,21 +150,29 @@ class TestInternalSchemaManager {
 
   @Test
   void testGetMergeSchemaLoadsSchemaForFileVersion() {
-    InternalSchema querySchema =
-        schema(Types.Field.get(0, false, "id", Types.IntType.get()));
-    InternalSchemaManager manager = manager(querySchema);
+    InternalSchema querySchema = schema(Types.Field.get(0, false, "new_name", Types.StringType.get()));
+    InternalSchema fileSchema = schema(Types.Field.get(0, false, "old_name", Types.StringType.get()));
+    HadoopStorageConfiguration storageConf = new HadoopStorageConfiguration(false);
+    InternalSchemaManager manager = new InternalSchemaManager(storageConf, querySchema, null, null, null, null);
     HoodieStorage storage = mock(HoodieStorage.class);
 
     try (MockedStatic<HoodieStorageUtils> storageUtils = mockStatic(HoodieStorageUtils.class);
          MockedStatic<InternalSchemaCache> schemaCache = mockStatic(InternalSchemaCache.class)) {
       storageUtils.when(
-          () -> HoodieStorageUtils.getStorage((String) null, null)).thenReturn(storage);
+          () -> HoodieStorageUtils.getStorage((String) null, storageConf)).thenReturn(storage);
       schemaCache.when(
           () -> InternalSchemaCache.getInternalSchemaByVersionId(
               1L, null, storage, null, null, null)).thenReturn(querySchema);
 
-      assertTrue(
-          manager.getMergeSchema("file-id_1-0-1_001.parquet").isEmptySchema());
+      assertTrue(manager.getMergeSchema("file-id_1-0-1_001.parquet").isEmptySchema());
+
+      // The older file predates schema history. Only its write commit has the original field name.
+      schemaCache.when(() -> InternalSchemaCache.getInternalSchemaByVersionId(
+          0L, null, storage, null, null, null)).thenReturn(fileSchema);
+      TableState snapshot = TableState.of(new StoragePath("/table"), new HoodieTableConfig(), Option.empty(), Option.of(""));
+      InternalSchemaManager splitManager = manager.copy(snapshot);
+      InternalSchema mergeSchema = splitManager.getMergeSchema("file-id_1-0-1_000.parquet");
+      assertArrayEquals(new String[] {"old_name"}, splitManager.getMergeFieldNames(mergeSchema, new String[] {"new_name"}));
     }
   }
 

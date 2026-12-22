@@ -41,39 +41,27 @@ class BloomFiltersIndexSupport(spark: SparkSession,
                                          prunedPartitionsAndFileSlices: Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])],
                                          shouldPushDownFilesFilter: Boolean
                                         ): Option[Set[String]] = {
-    lazy val (_, recordKeys) = filterQueriesWithRecordKey(queryFilters)
-    if (recordKeys.nonEmpty) {
-      val prunedPartitionAndFileNames = getPrunedPartitionAndFileNames(prunedPartitionsAndFileSlices)
-      Option.apply(getCandidateFilesForSecondaryKeys(prunedPartitionAndFileNames, recordKeys))
+    val (_, recordKeys) = filterQueriesWithRecordKey(queryFilters)
+    if (recordKeys.isEmpty) {
+      None
     } else {
-      Option.empty
+      val partitionsAndFileSlices = prunedPartitionsAndFileSlices.flatMap { case (partition, fileSlices) =>
+        fileSlices.map(slice => (partition.map(_.getPath).getOrElse(""), slice))
+      }
+      // Logs may introduce keys absent from the base bloom, so only the base files of slices without logs are checked.
+      // A missing bloom cannot rule out a match.
+      val keptBaseFileNames = getCandidateFilesFromBloomFilters(HoodieTableMetadataUtil.PARTITION_NAME_BLOOM_FILTERS,
+        partitionsAndFileSlices.collect { case (partitionPath, slice) if !slice.getLatestLogFile.isPresent && slice.getBaseFile.isPresent =>
+          (partitionPath, slice.getBaseFile.get.getFileName)
+        }, recordKeys)
+      // One log filename retains the entire slice.
+      val candidateFileNames = partitionsAndFileSlices.flatMap { case (_, slice) =>
+        toScalaOption(slice.getLatestLogFile).map(_.getFileName)
+          .orElse(toScalaOption(slice.getBaseFile).map(_.getFileName).filter(keptBaseFileNames.contains))
+      }
+      // Each retained slice contributes one filename. If all slices survived, the lookup lets the next index try.
+      Some(candidateFileNames.toSet)
     }
-  }
-
-  private def getPrunedPartitionAndFileNames(prunedPartitionsAndFileSlices: Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])]): Seq[(String, String)] = {
-    prunedPartitionsAndFileSlices
-      .flatMap {
-        case (Some(partitionPath), fileSlices) => fileSlices.map(fileSlice => (partitionPath.getPath, fileSlice))
-        case (None, fileSlices) => fileSlices.map(fileSlice => ("", fileSlice))
-      }
-      .flatMap { case (partitionPath, fileSlice) =>
-        val baseFileOption = Option(fileSlice.getBaseFile.orElse(null))
-        baseFileOption.map(baseFile => (partitionPath, baseFile.getFileName))
-      }
-  }
-
-  private def getCandidateFilesForSecondaryKeys(prunedPartitionAndFileNames: Seq[(String, String)], recordKeys: List[String]): Set[String] = {
-    val candidateFiles = prunedPartitionAndFileNames.filter { partitionAndFileName =>
-      val bloomFilterOpt = toScalaOption(metadataTable.getBloomFilter(partitionAndFileName._1, partitionAndFileName._2))
-      bloomFilterOpt match {
-        case Some(bloomFilter) =>
-          recordKeys.exists(bloomFilter.mightContain)
-        case None =>
-          true // If bloom filter is empty or undefined, assume the file might contain the record key
-      }
-    }.map(_._2).toSet
-
-    candidateFiles
   }
 
   override def isIndexAvailable: Boolean = {

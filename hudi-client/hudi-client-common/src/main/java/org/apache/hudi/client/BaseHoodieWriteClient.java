@@ -276,7 +276,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     extraMetadata = updateExtraMetadata(extraMetadata);
     log.info("Committing {} action {}", instantTime, commitActionType);
     // Create a Hoodie table which encapsulated the commits and files visible
-    HoodieTable table = hoodieTableOpt.orElse(createTable(config));
+    HoodieTable table = hoodieTableOpt.orElseGet(() -> createTable(config));
     HoodieCommitMetadata metadata = CommitMetadataResolverFactory.get(
             table.getMetaClient().getTableConfig().getTableVersion(), config.getEngineType(),
             table.getMetaClient().getTableType(), commitActionType)
@@ -288,7 +288,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     this.txnManager.beginStateChange(Option.of(inflightInstant),
         lastCompletedTxnAndMetadata.isPresent() ? Option.of(lastCompletedTxnAndMetadata.get().getLeft()) : Option.empty());
     try {
-      preCommit(metadata);
+      preCommit(table, metadata);
       if (config.shouldWriteUpdatesAsDeletesAndInserts() && HoodieTimeline.DELTA_COMMIT_ACTION.equals(commitActionType)) {
         BaseWriteHelper.validateNoCompactionRequestedAfterDeletes(createMetaClient(true), instantTime, metadata);
       }
@@ -440,12 +440,16 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
 
   /**
    * Any pre-commit actions like conflict resolution goes here.
+   * @param commitTable the table the commit was prepared with, created before the transaction started.
    * @param metadata commit metadata for which pre commit is being invoked.
    */
-  protected void preCommit(HoodieCommitMetadata metadata) {
+  protected void preCommit(HoodieTable commitTable, HoodieCommitMetadata metadata) {
     // Create a Hoodie table after startTxn which encapsulated the commits and files visible.
-    // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload
-    HoodieTable table = createTable(config);
+    // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload.
+    // Only conflict resolution and rolling metadata read the timeline of this table.
+    boolean readsTimeline = config.needResolveWriteConflict(metadata.getOperationType(), commitTable.isMetadataTable(), config,
+        commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty());
+    HoodieTable table = readsTimeline ? createTable(config) : commitTable;
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
 
     // Merge rolling metadata after conflict resolution, still within the lock
@@ -608,15 +612,16 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   public void preWrite(String instantTime, WriteOperationType writeOperationType,
                        HoodieTableMetaClient metaClient, Option<HoodieData<HoodieRecord<T>>> recordsOpt) {
-    if ((writeOperationType == WriteOperationType.UPSERT_PREPPED || writeOperationType == WriteOperationType.INSERT_PREPPED
-        || writeOperationType == WriteOperationType.DELETE_PREPPED) && config.shouldWriteUpdatesAsDeletesAndInserts()
+    boolean preppedWrite = writeOperationType == WriteOperationType.UPSERT_PREPPED || writeOperationType == WriteOperationType.INSERT_PREPPED
+        || writeOperationType == WriteOperationType.DELETE_PREPPED;
+    if (preppedWrite && !writesPreppedRecordsAsDeletesAndInserts(writeOperationType) && config.shouldWriteUpdatesAsDeletesAndInserts()
         && metaClient.getTableType() == HoodieTableType.MERGE_ON_READ) {
       // Prepped records skip the index and the write helper that splits updates, so they reach the log
       // writer with the caller's locations: updates land in logs as data blocks and deletes lack positions
       throw new HoodieNotSupportedException("Prepped writes (" + writeOperationType + ") are not supported on "
           + "merge-on-read tables when " + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " is enabled");
     }
-    if ((writeOperationType == WriteOperationType.UPSERT || writeOperationType == WriteOperationType.INSERT
+    if ((preppedWrite || writeOperationType == WriteOperationType.UPSERT || writeOperationType == WriteOperationType.INSERT
         || writeOperationType == WriteOperationType.DELETE) && config.shouldWriteUpdatesAsDeletesAndInserts()
         && metaClient.getTableType() == HoodieTableType.MERGE_ON_READ) {
       BaseWriteHelper.validateUpdatesAsDeletesAndInserts(config, metaClient, writeOperationType);
@@ -642,6 +647,15 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     tableServiceClient.startAsyncArchiveService(this);
 
     runPreWriteValidators(instantTime, writeOperationType, metaClient, recordsOpt);
+  }
+
+  /**
+   * Whether this client writes the located records of the given prepped operation on a merge-on-read table the way
+   * {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS} asks for: an update as a positional delete at its
+   * location plus an insert, and a delete with its record position.
+   */
+  protected boolean writesPreppedRecordsAsDeletesAndInserts(WriteOperationType writeOperationType) {
+    return false;
   }
 
   /**
@@ -1935,6 +1949,8 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     String historySchemaStr = schemaUtil.getTableHistorySchemaStrFromCommitMetadata().orElseGet(
         () -> SerDeHelper.inheritSchemas(getInternalSchema(schemaUtil), ""));
     HoodieSchema schema = InternalSchemaConverter.convert(newSchema, HoodieSchemaUtils.getRecordQualifiedName(config.getTableName()));
+    // Validate before the commit starts, so that a rejected change leaves no instant on the timeline
+    createTable(config, metaClient).validateAlterSchema(schema);
     String commitActionType = CommitUtils.getCommitActionType(WriteOperationType.ALTER_SCHEMA, metaClient.getTableType());
     String instantTime = startCommit(commitActionType, metaClient);
     config.setSchema(schema.toString());

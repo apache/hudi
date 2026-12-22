@@ -74,7 +74,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 @ExtendWith(MockitoExtension.class)
 public class TestHoodieCreateHandle extends HoodieCommonTestHarness {
@@ -221,6 +223,50 @@ public class TestHoodieCreateHandle extends HoodieCommonTestHarness {
 
     // By default, preserveMetadata is false so written records should contain meta fields
     validateWrittenRecords(writeStatuses, sourceRecords, true);
+  }
+
+  @Test
+  void testCloseTakesFileSizeFromWriter() throws Exception {
+    HoodieStorage storage = spy(metaClient.getStorage());
+    HoodieTable table = new TestBaseHoodieTable(writeConfig, getEngineContext(), metaClient) {
+      @Override
+      public HoodieStorage getStorage() {
+        return storage;
+      }
+    };
+    HoodieCreateHandle createHandle = new HoodieCreateHandle<>(
+        writeConfig, TEST_INSTANT_TIME, table, TEST_PARTITION_PATH, TEST_FILE_ID, taskContextSupplier);
+    for (HoodieRecord record : dataGen.generateInserts(TEST_INSTANT_TIME, 4)) {
+      createHandle.doWrite(record, TEST_SCHEMA, new TypedProperties());
+    }
+    List<WriteStatus> writeStatuses = createHandle.close();
+
+    verify(storage, never()).getPathInfo(any());
+    HoodieWriteStat stat = writeStatuses.get(0).getStat();
+    long fileLength = metaClient.getStorage().getPathInfo(new StoragePath(basePath, stat.getPath())).getLength();
+    assertEquals(fileLength, stat.getFileSizeInBytes());
+    assertEquals(fileLength, stat.getTotalWriteBytes());
+  }
+
+  @Test
+  void testCloseReadsFileSizeFromStorageWhenWriterDoesNotReportIt() throws Exception {
+    HoodieStorage storage = spy(metaClient.getStorage());
+    HoodieTable table = new TestBaseHoodieTable(writeConfig, getEngineContext(), metaClient) {
+      @Override
+      public HoodieStorage getStorage() {
+        return storage;
+      }
+    };
+    HoodieCreateHandle createHandle = new HoodieCreateHandle<Object, Object, Object, Object>(
+        writeConfig, TEST_INSTANT_TIME, table, TEST_PARTITION_PATH, TEST_FILE_ID, taskContextSupplier) {
+      @Override
+      protected HoodieFileWriter initializeFileWriter() throws IOException {
+        return new TestFileWriter(path, hoodieTable.getStorage(), false);
+      }
+    };
+    HoodieWriteStat stat = ((WriteStatus) createHandle.close().get(0)).getStat();
+
+    verify(storage).getPathInfo(new StoragePath(basePath, stat.getPath()));
   }
 
   @Test

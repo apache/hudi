@@ -26,7 +26,6 @@ import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
-import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 
 import org.apache.flink.table.data.GenericRowData;
@@ -39,6 +38,7 @@ import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -211,19 +211,21 @@ class TestCdcIterators {
   @Test
   void testFileSliceAndSingleLogFileSplitConversion() {
     FileSlice fileSlice = fileSlice();
-    fileSlice.addLogFile(new HoodieLogFile(
-        new StoragePath("/table/region=us/.file-id_002.log.1_1-0-1")));
-    fileSlice.addLogFile(new HoodieLogFile(
-        new StoragePath("/table/region=us/.file-id_002.log.2_1-0-1.cdc")));
+    String inlineData = "/table/region=us/.file-id_002.log.1_1-0-1";
+    String nativeData = "/table/region=us/file-id_1-0-1_003_1.log.parquet";
+    String nativeDeletes = "/table/region=us/file-id_1-0-1_003_1.deletes.parquet";
+    fileSlice.addLogFile(new HoodieLogFile(nativeDeletes));
+    fileSlice.addLogFile(new HoodieLogFile(nativeData));
+    fileSlice.addLogFile(new HoodieLogFile(inlineData));
+    fileSlice.addLogFile(new HoodieLogFile("/table/region=us/.file-id_002.log.2_1-0-1.cdc"));
+    fileSlice.addLogFile(new HoodieLogFile("/table/region=us/file-id_1-0-1_003_1.cdc.parquet"));
 
     MergeOnReadInputSplit split =
         CdcIterators.fileSlice2Split("/table", fileSlice, 4096L);
     assertEquals(
         "/table/region=us/file-id_1-0-1_001.parquet",
         split.getBasePath().get());
-    assertEquals(
-        Collections.singletonList("/table/region=us/.file-id_002.log.1_1-0-1"),
-        split.getLogPaths().get());
+    assertEquals(List.of(inlineData, nativeData, nativeDeletes), split.getLogPaths().get());
     assertEquals("file-id", split.getFileId());
     assertEquals("region=us", split.getPartitionPath());
     assertEquals(4096L, split.getMaxCompactionMemoryInBytes());

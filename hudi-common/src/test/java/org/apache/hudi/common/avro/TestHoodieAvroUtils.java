@@ -73,6 +73,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.SchemaCompatibilityException;
 
 import org.apache.avro.AvroRuntimeException;
+import org.apache.avro.AvroTypeException;
 import org.apache.avro.Conversions;
 import org.apache.avro.JsonProperties;
 import org.apache.avro.LogicalTypes;
@@ -1145,6 +1146,12 @@ public class TestHoodieAvroUtils {
         Arguments.of(longSchema, intSchema, true),
         Arguments.of(longSchema, floatSchema, false),
         Arguments.of(decimal1, decimal2, true),
+        // a decimal of the same precision and scale that is stored differently
+        Arguments.of(bytesDecimal(10, 2), fixedDecimal(10, 2, 5), true),
+        Arguments.of(fixedDecimal(10, 2, 5), bytesDecimal(10, 2), true),
+        Arguments.of(fixedDecimal(10, 2, 5), fixedDecimal(10, 2, 8), true),
+        Arguments.of(decimalRecordSchema(bytesDecimal(10, 2)), decimalRecordSchema(fixedDecimal(10, 2, 5)), true),
+        Arguments.of(decimalRecordSchema(fixedDecimal(10, 2, 5)), decimalRecordSchema(fixedDecimal(10, 2, 5)), false),
         Arguments.of(doubleSchema, decimal1, true),
         Arguments.of(decimal1, doubleSchema, true),
         Arguments.of(intSchema, stringSchema, true),
@@ -1407,6 +1414,122 @@ public class TestHoodieAvroUtils {
     assertEquals(1, newSchema.getFields().size());
     assertEquals("value1", newSchema.getProp("prop1"));
     assertEquals("newField", newSchema.getFields().get(0).name());
+  }
+
+  private static Schema bytesDecimal(int precision, int scale) {
+    return LogicalTypes.decimal(precision, scale).addToSchema(Schema.create(Schema.Type.BYTES));
+  }
+
+  private static Schema fixedDecimal(int precision, int scale, int size) {
+    return LogicalTypes.decimal(precision, scale).addToSchema(Schema.createFixed("amount_fixed", null, "hudi", size));
+  }
+
+  private static Schema decimalRecordSchema(Schema decimalSchema) {
+    return Schema.createRecord("decimal_record", null, "hudi", false, Arrays.asList(
+        new Schema.Field("amount", decimalSchema, null, null),
+        new Schema.Field("nullable_amount", Schema.createUnion(Schema.create(Schema.Type.NULL), decimalSchema), null, JsonProperties.NULL_VALUE)));
+  }
+
+  private static Object toAvroDecimal(BigDecimal value, Schema decimalSchema) {
+    Conversions.DecimalConversion conversion = new Conversions.DecimalConversion();
+    return decimalSchema.getType() == Schema.Type.FIXED
+        ? conversion.toFixed(value, decimalSchema, decimalSchema.getLogicalType())
+        : conversion.toBytes(value, decimalSchema, decimalSchema.getLogicalType());
+  }
+
+  private static BigDecimal fromAvroDecimal(Object value, Schema decimalSchema) {
+    Conversions.DecimalConversion conversion = new Conversions.DecimalConversion();
+    return decimalSchema.getType() == Schema.Type.FIXED
+        ? conversion.fromFixed((GenericData.Fixed) value, decimalSchema, decimalSchema.getLogicalType())
+        : conversion.fromBytes(((ByteBuffer) value).duplicate(), decimalSchema, decimalSchema.getLogicalType());
+  }
+
+  private static Stream<Arguments> decimalRewrites() {
+    return Stream.of(
+        Arguments.of("bytes, scale widened", bytesDecimal(10, 2), bytesDecimal(12, 4)),
+        Arguments.of("bytes, precision widened", bytesDecimal(10, 2), bytesDecimal(12, 2)),
+        Arguments.of("fixed, scale and size widened", fixedDecimal(10, 2, 5), fixedDecimal(12, 4, 6)),
+        Arguments.of("fixed, scale widened at the same size", fixedDecimal(10, 2, 5), fixedDecimal(11, 3, 5)),
+        Arguments.of("fixed, size widened at the same scale", fixedDecimal(10, 2, 5), fixedDecimal(12, 2, 6)),
+        Arguments.of("fixed to bytes, scale widened", fixedDecimal(10, 2, 5), bytesDecimal(12, 4)),
+        Arguments.of("bytes to fixed, scale widened", bytesDecimal(10, 2), fixedDecimal(12, 4, 6)),
+        Arguments.of("bytes to fixed at the same scale", bytesDecimal(10, 2), fixedDecimal(10, 2, 5)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("decimalRewrites")
+  public void testRewriteDecimalKeepsValue(String name, Schema oldDecimal, Schema newDecimal) {
+    // the bytes of a decimal hold its unscaled value, so a record written with another scale has to be rescaled
+    Schema oldSchema = decimalRecordSchema(oldDecimal);
+    Schema newSchema = decimalRecordSchema(newDecimal);
+    int newScale = ((LogicalTypes.Decimal) newDecimal.getLogicalType()).getScale();
+
+    for (String value : Arrays.asList("11.25", "-11.25", "0.00", "12345678.91", "-12345678.91")) {
+      BigDecimal decimal = new BigDecimal(value);
+      GenericRecord record = new GenericData.Record(oldSchema);
+      record.put("amount", toAvroDecimal(decimal, oldDecimal));
+      record.put("nullable_amount", toAvroDecimal(decimal, oldDecimal));
+
+      GenericRecord rewritten = HoodieAvroUtils.rewriteRecordWithNewSchema(record, newSchema);
+
+      assertTrue(GenericData.get().validate(newSchema, rewritten));
+      assertEquals(decimal.setScale(newScale), fromAvroDecimal(rewritten.get("amount"), newDecimal));
+      assertEquals(decimal.setScale(newScale), fromAvroDecimal(rewritten.get("nullable_amount"), newDecimal));
+    }
+
+    GenericRecord record = new GenericData.Record(oldSchema);
+    record.put("amount", toAvroDecimal(new BigDecimal("1.25"), oldDecimal));
+    assertNull(HoodieAvroUtils.rewriteRecordWithNewSchema(record, newSchema).get("nullable_amount"));
+  }
+
+  @Test
+  public void testRewriteBytesDecimalKeepsBufferPosition() {
+    Schema oldDecimal = bytesDecimal(10, 2);
+    Schema newDecimal = bytesDecimal(12, 4);
+    // The unscaled value 1125 sits between other non-zero bytes of the backing array.
+    // A read that ignores the position, the limit or the array offset of the buffer gives another value.
+    byte[] unscaled = new BigDecimal("11.25").unscaledValue().toByteArray();
+    byte[] backing = new byte[unscaled.length + 3];
+    Arrays.fill(backing, (byte) 0x7F);
+    System.arraycopy(unscaled, 0, backing, 2, unscaled.length);
+
+    // the first buffer starts at position 2 of the array, the second is a slice with an array offset of 2
+    ByteBuffer positioned = ByteBuffer.wrap(backing, 2, unscaled.length);
+    ByteBuffer sliced = positioned.slice();
+    assertEquals(2, sliced.arrayOffset());
+
+    for (ByteBuffer buffer : Arrays.asList(positioned, sliced)) {
+      int position = buffer.position();
+      // rewrite twice, the second rewrite only gives the same value when the first one kept the position
+      for (int i = 0; i < 2; i++) {
+        Object rewritten = HoodieAvroUtils.rewritePrimaryType(buffer, oldDecimal, newDecimal);
+        assertEquals(new BigDecimal("11.2500"), fromAvroDecimal(rewritten, newDecimal));
+        assertEquals(position, buffer.position());
+        assertEquals(unscaled.length, buffer.remaining());
+      }
+    }
+  }
+
+  @Test
+  public void testRewriteDecimalFailsWhenValueDoesNotFit() {
+    // 11.25 has no exact value at scale 1
+    assertThrows(ArithmeticException.class, () -> HoodieAvroUtils.rewritePrimaryType(
+        toAvroDecimal(new BigDecimal("11.25"), bytesDecimal(10, 2)), bytesDecimal(10, 2), bytesDecimal(10, 1)));
+    assertThrows(ArithmeticException.class, () -> HoodieAvroUtils.rewritePrimaryType(
+        toAvroDecimal(new BigDecimal("11.25"), fixedDecimal(10, 2, 5)), fixedDecimal(10, 2, 5), fixedDecimal(10, 1, 5)));
+    // 12345678.91 has more digits than precision 6 holds
+    assertThrows(AvroTypeException.class, () -> HoodieAvroUtils.rewritePrimaryType(
+        toAvroDecimal(new BigDecimal("12345678.91"), bytesDecimal(10, 2)), bytesDecimal(10, 2), bytesDecimal(6, 3)));
+    assertThrows(AvroTypeException.class, () -> HoodieAvroUtils.rewritePrimaryType(
+        toAvroDecimal(new BigDecimal("12345678.91"), fixedDecimal(10, 2, 5)), fixedDecimal(10, 2, 5), fixedDecimal(6, 3, 3)));
+  }
+
+  @Test
+  public void testRewriteFixedFailsOnSizeChangeOfNonDecimal() {
+    Schema oldFixed = Schema.createFixed("f", null, "hudi", 4);
+    Schema newFixed = Schema.createFixed("f", null, "hudi", 8);
+    assertThrows(HoodieAvroSchemaException.class,
+        () -> HoodieAvroUtils.rewritePrimaryType(new GenericData.Fixed(oldFixed, new byte[4]), oldFixed, newFixed));
   }
 
   @Test

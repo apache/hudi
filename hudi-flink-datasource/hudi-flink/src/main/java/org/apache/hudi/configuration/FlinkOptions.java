@@ -318,9 +318,9 @@ public class FlinkOptions extends HoodieConfig {
       .key("index.rli.cache.size")
       .longType()
       .defaultValue(256L) // default 256 MB
-      .withDescription("Maximum memory allocated for the record level index cache per bucket-assign task.\n"
-          + "The memory size of each individual cache within a checkpoint interval is dynamically calculated based on the \n"
-          + "average memory size of caches for historical checkpoints.");
+      .withDescription("Memory budget for the record level index cache per bucket-assign task. "
+          + "Global index caches are sized from historical checkpoint usage. Partitioned index caches "
+          + "share this budget across record maps and file ID dictionaries.");
 
   @AdvancedConfig
   public static final ConfigOption<Integer> INDEX_RLI_CACHE_CONCURRENT_PARTITIONS_NUM = ConfigOptions
@@ -328,8 +328,8 @@ public class FlinkOptions extends HoodieConfig {
       .intType()
       .defaultValue(2)
       .withDescription("Expected number of partitions whose partitioned RLI caches are updated concurrently. "
-          + "Used to infer the initial memory size for each partition cache as INDEX_RLI_CACHE_SIZE / concurrency "
-          + "when historical cache usage is unavailable.");
+          + "Used with the number of live partitions and their observed usage to divide remaining memory "
+          + "among partition caches.");
 
   @AdvancedConfig
   public static final ConfigOption<Integer> INDEX_RLI_LOOKUP_MINIBATCH_SIZE = ConfigOptions
@@ -552,7 +552,9 @@ public class FlinkOptions extends HoodieConfig {
       .key("read.source-v2.enabled")
       .booleanType()
       .defaultValue(false)
-      .withDescription("Whether to use Flink FLIP27 new source to consume data files.");
+      .withDescription("Whether to use the Flink FLIP-27 source to consume data files. "
+          + "When upgrading a legacy streaming source from individual splits to split batches, restore from a savepoint "
+          + "or an aligned checkpoint. Unaligned checkpoints can contain in-flight splits in the old format.");
 
   @AdvancedConfig
   public static final ConfigOption<Boolean> READ_CDC_FROM_CHANGELOG = ConfigOptions

@@ -18,7 +18,7 @@
 package org.apache.spark.sql.hudi.command
 
 import org.apache.hudi.{HoodieSchemaConversionUtils, HoodieSparkSqlWriter, SparkAdapterSupport}
-import org.apache.hudi.DataSourceWriteOptions.{MOR_TABLE_TYPE_OPT_VAL, SPARK_SQL_OPTIMIZED_WRITES, SPARK_SQL_WRITES_PREPPED_KEY, SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY}
+import org.apache.hudi.DataSourceWriteOptions.{MOR_TABLE_TYPE_OPT_VAL, SPARK_SQL_WRITES_PREPPED_KEY, SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY}
 import org.apache.hudi.common.avro.HoodieAvroUtils.getRootLevelFieldName
 import org.apache.hudi.common.config.RecordMergeMode
 
@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.command.DataWritingCommand
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils._
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
-import org.apache.spark.sql.hudi.ProvidesHoodieConfig.{combineOptions, isSparkSqlOptimizedWrite, validateUpdatesAsDeletesAndInserts}
+import org.apache.spark.sql.hudi.ProvidesHoodieConfig.{combineOptions, isSparkSqlOptimizedWrite}
 import org.apache.spark.sql.hudi.command.HoodieCommandMetrics.updateCommitMetrics
 import org.apache.spark.sql.hudi.command.exception.HoodieAnalysisException
 import org.apache.spark.sql.types.{BooleanType, StructType}
@@ -125,7 +125,7 @@ object UpdateHoodieTableCommand extends SparkAdapterSupport with Logging {
    */
   private def movesRecordsAcrossPartitions(sparkSession: SparkSession, catalogTable: HoodieCatalogTable): Boolean = {
     if (catalogTable.primaryKeys.isEmpty) {
-      sparkSession.sessionState.conf.getConfString(SPARK_SQL_OPTIMIZED_WRITES.key(), SPARK_SQL_OPTIMIZED_WRITES.defaultValue()) == "true"
+      isSparkSqlOptimizedWrite(sparkSession.sessionState.conf, catalogTable)
     } else {
       MergeIntoHoodieTableCommand.useGlobalIndex(combineOptions(catalogTable, catalogTable.tableConfig,
         sparkSession.sessionState.conf, defaultOpts = Map.empty))
@@ -227,7 +227,6 @@ object UpdateHoodieTableCommand extends SparkAdapterSupport with Logging {
   def inputPlan(sparkSession: SparkSession, ut: UpdateTable): LogicalPlan = {
     val hoodieCatalogTable = catalogTable(sparkSession, ut)
     val tableId = hoodieCatalogTable.table.qualifiedName
-    validateUpdatesAsDeletesAndInserts(sparkSession.sessionState.conf, hoodieCatalogTable)
 
     logInfo(s"Executing 'UPDATE' command for $tableId")
 

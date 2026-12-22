@@ -31,6 +31,7 @@ import org.apache.hudi.common.function.SerializablePairFunction;
 import org.apache.hudi.common.metrics.LocalRegistry;
 import org.apache.hudi.common.metrics.Registry;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Functions;
@@ -188,6 +189,19 @@ public abstract class HoodieEngineContext {
   public abstract <I, O> O aggregate(HoodieData<I> data, O zeroValue, Functions.Function2<O, I, O> seqOp, Functions.Function2<O, O, O> combOp);
 
   public abstract <T> ReaderContextFactory<T> getReaderContextFactory(HoodieTableMetaClient metaClient);
+
+  /**
+   * Returns the reader context factory of the table, for reading the files of a table that may have no schema yet,
+   * e.g. the files of the first commit of the table before it completes. An engine whose readers need the schema of
+   * the table to read its files overrides it to use the given schema when the table has none, as Spark does for ORC
+   * files. The default implementation ignores the schema and returns {@link #getReaderContextFactory(HoodieTableMetaClient)}.
+   *
+   * @param metaClient     Table meta client
+   * @param schemaIfAbsent Schema of the table to use when the table has no schema yet
+   */
+  public <T> ReaderContextFactory<T> getReaderContextFactory(HoodieTableMetaClient metaClient, HoodieSchema schemaIfAbsent) {
+    return getReaderContextFactory(metaClient);
+  }
 
   /**
    * Returns reader context factory for write operations in the table.

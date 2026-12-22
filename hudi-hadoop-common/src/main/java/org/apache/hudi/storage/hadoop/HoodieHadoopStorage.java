@@ -32,8 +32,10 @@ import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathFilter;
 import org.apache.hudi.storage.StoragePathInfo;
+import org.apache.hudi.storage.StorageSchemes;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.LocatedFileStatus;
 import org.apache.hadoop.fs.Path;
@@ -197,11 +199,31 @@ public class HoodieHadoopStorage extends HoodieStorage {
   @Override
   public List<StoragePathInfo> listFiles(StoragePath path) throws IOException {
     List<StoragePathInfo> result = new ArrayList<>();
+    if (StorageSchemes.FILE.getScheme().equals(getScheme())) {
+      // FileSystem#listFiles makes a LocatedFileStatus per entry, which reads the permission, owner and group of the
+      // entry; the local file system starts a process for each such read.
+      listFilesRecursively(convertToHadoopPath(path), result);
+      return result;
+    }
     RemoteIterator<LocatedFileStatus> iterator = fs.listFiles(convertToHadoopPath(path), true);
     while (iterator.hasNext()) {
       result.add(convertToStoragePathInfo(iterator.next()));
     }
     return result;
+  }
+
+  private void listFilesRecursively(Path path, List<StoragePathInfo> result) throws IOException {
+    FileStatus[] statuses = fs.listStatus(path);
+    if (statuses == null) {
+      throw new IOException("Error accessing " + path);
+    }
+    for (FileStatus status : statuses) {
+      if (status.isDirectory()) {
+        listFilesRecursively(status.getPath(), result);
+      } else {
+        result.add(convertToStoragePathInfo(status));
+      }
+    }
   }
 
   @Override

@@ -238,6 +238,31 @@ class TestFormatMetaColumnHandler {
   }
 
   @Test
+  void testRecordReplacingARecordOfAnotherFileGroupGetsTheValuesOnUpdate() {
+    FormatMetaColumnHandler<IndexedRecord> withValuesOnUpdate = handlerWithValuesOnUpdate();
+    withValuesOnUpdate.putReplacedValues("key5", new Object[] {8L, 4L});
+    IndexedRecord movedBeforeAnyBaseFileRecord = record("key5", null, null);
+    withValuesOnUpdate.setNonNullValuesOnWrite("key5", movedBeforeAnyBaseFileRecord, SCHEMA);
+    assertEquals(record("key5", 8L, 42L), movedBeforeAnyBaseFileRecord);
+
+    // A record with a kept key that is not the key of the last base file record gets the values on update for them
+    withValuesOnUpdate.resolveNextBaseFileRecord(record("key0", null, null), SCHEMA);
+    BufferedRecord<IndexedRecord> movedIn = new BufferedRecord<>("key5", 0, record("key5", null, null),
+        keyedRecordContext.encodeSchema(SCHEMA), HoodieOperation.INSERT);
+    withValuesOnUpdate.setValuesOnWriteIfChanged(movedIn);
+    assertEquals(record("key5", 8L, 42L), movedIn.getRecord());
+    IndexedRecord movedInWritten = record("key5", null, null);
+    withValuesOnUpdate.setNonNullValuesOnWrite("key5", movedInWritten, SCHEMA);
+    assertEquals(record("key5", 8L, 42L), movedInWritten);
+    IndexedRecord updated = record("key0", null, null);
+    withValuesOnUpdate.setNonNullValuesOnWrite("key0", updated, SCHEMA);
+    assertEquals(record("key0", 100L, 42L), updated);
+    IndexedRecord inserted = record("key6", null, null);
+    withValuesOnUpdate.setNonNullValuesOnWrite("key6", inserted, SCHEMA);
+    assertEquals(record("key6", null, 42L), inserted);
+  }
+
+  @Test
   void testNullValueOfTheReplacedRecordIsKeptOnUpdate() {
     List<BaseFileColumnResolver> storedValues = Arrays.asList((rowPosition, storedValue) -> storedValue, (rowPosition, storedValue) -> storedValue);
     FormatMetaColumnHandler<IndexedRecord> keepingNull = new FormatMetaColumnHandler<>(keyedRecordContext,

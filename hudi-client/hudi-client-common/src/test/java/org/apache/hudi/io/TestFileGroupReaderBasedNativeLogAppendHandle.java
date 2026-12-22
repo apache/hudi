@@ -18,14 +18,18 @@
 
 package org.apache.hudi.io;
 
+import org.apache.hudi.avro.model.HoodieCompactionOperation;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.LocalTaskContextSupplier;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.CompactionOperation;
 import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieWriteStat.RuntimeStats;
+import org.apache.hudi.common.model.LogExtensions;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
@@ -40,12 +44,15 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -103,6 +110,9 @@ public class TestFileGroupReaderBasedNativeLogAppendHandle {
       assertEquals(18L, first.getStat().getTotalLogSizeCompacted());
       assertEquals(11L, first.getStat().getRuntimeStats().getTotalScanTime());
       assertEquals(0L, second.getStat().getTotalLogReadTimeMs());
+      ArgumentCaptor<Stream<HoodieLogFile>> logFiles = ArgumentCaptor.forClass(Stream.class);
+      verify(builder).withLogFiles(logFiles.capture());
+      assertEquals(Collections.singletonList(1234L), logFiles.getValue().map(HoodieLogFile::getFileSize).collect(Collectors.toList()));
       verify(reader).close();
     }
   }
@@ -155,12 +165,10 @@ public class TestFileGroupReaderBasedNativeLogAppendHandle {
   }
 
   private static CompactionOperation operation() {
-    CompactionOperation operation = mock(CompactionOperation.class);
-    when(operation.getPartitionPath()).thenReturn("partition");
-    when(operation.getFileId()).thenReturn("file-1");
-    when(operation.getBaseInstantTime()).thenReturn("001");
-    when(operation.getDeltaFileNames()).thenReturn(Collections.singletonList("file-1.log.parquet"));
-    return operation;
+    String logFileName = FSUtils.makeNativeLogFileName("file-1", "1-0-1", "001", 1, LogExtensions.DATA_LOG_EXTENSION, HoodieFileFormat.PARQUET);
+    return CompactionOperation.convertFromAvroRecordInstance(HoodieCompactionOperation.newBuilder()
+        .setPartitionPath("partition").setFileId("file-1").setBaseInstantTime("001")
+        .setDeltaFilePaths(Collections.singletonList(logFileName)).setDeltaFileSizes(Collections.singletonList(1234L)).build());
   }
 
   private static HoodieReadStats readStats() {
