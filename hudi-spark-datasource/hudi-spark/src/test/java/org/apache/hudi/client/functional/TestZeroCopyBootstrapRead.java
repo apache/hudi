@@ -331,7 +331,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
     HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
     assertTrue(ZeroCopyBootstrapRegistry.load(metaClient) == ZeroCopyBootstrapRegistry.empty());
-    assertFalse(storage.exists(new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH)));
+    assertFalse(storage.exists(new StoragePath(tablePath, HoodieTableMetaClient.REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH)));
   }
 
   /**
@@ -403,7 +403,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     writeRows(tablePath, true, true, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
     Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), true, true, hivePath, "datestr=2022-01-01"));
     assertTrue(rootCauseMessage(e).contains("supports only the files partition"), rootCauseMessage(e));
-    assertFalse(reloadMetaClient(tablePath).getTableConfig().isZeroCopyBootstrapEnabled(), "a rejected registration leaves the table config alone");
+    assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled(), "a rejected registration leaves the table config alone");
     assertFalse(reloadMetaClient(tablePath).getTableConfig().getBootstrapBasePath().isPresent());
 
     String otherTablePath = basePath + "/other_table";

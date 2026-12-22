@@ -192,7 +192,7 @@ public class HoodieIndexUtils {
   public static List<FileSlice> getLatestFileSlicesForPartition(
       final String partition,
       final HoodieTable hoodieTable) {
-    if (hoodieTable.getMetaClient().getTableConfig().isZeroCopyBootstrapEnabled()
+    if (hoodieTable.getMetaClient().getTableConfig().isRegisterOnlyBootstrapEnabled()
         && ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient()).contains(partition)) {
       // as for the other indexes: registered files are never indexed, and writes to them are rejected
       return Collections.emptyList();
@@ -220,7 +220,7 @@ public class HoodieIndexUtils {
                                                                                       final HoodieTable hoodieTable) {
     context.setJobStatus(HoodieIndexUtils.class.getSimpleName(), "Load latest base files from all partitions: " + hoodieTable.getConfig().getTableName());
     List<String> partitionsToLoad = partitions;
-    if (hoodieTable.getMetaClient().getTableConfig().isZeroCopyBootstrapEnabled()) {
+    if (hoodieTable.getMetaClient().getTableConfig().isRegisterOnlyBootstrapEnabled()) {
       // Files registered by zero copy bootstrap are never read by an index. Writes to their partitions are rejected,
       // so their records are never updated: a global index does not see them.
       ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient());
