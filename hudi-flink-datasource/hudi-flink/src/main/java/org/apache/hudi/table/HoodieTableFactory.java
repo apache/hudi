@@ -41,8 +41,10 @@ import org.apache.hudi.util.SerializableSchema;
 import org.apache.hudi.util.StreamerUtil;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.flink.configuration.BatchExecutionOptions;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.CatalogTable;
@@ -90,6 +92,7 @@ public class HoodieTableFactory implements DynamicTableSourceFactory, DynamicTab
     ResolvedSchema schema = context.getCatalogTable().getResolvedSchema();
     setupConfOptions(conf, context.getObjectIdentifier(), context.getCatalogTable(), schema);
     checkBaseFileFormatForRead(conf);
+    setupRuntimeOptions(conf, context.getConfiguration());
     return new HoodieTableSource(
         SerializableSchema.create(schema),
         path,
@@ -498,6 +501,14 @@ public class HoodieTableFactory implements DynamicTableSourceFactory, DynamicTab
     } else {
       conf.setString(HoodieMetadataConfig.STREAMING_WRITE_ENABLED.key(), "false");
     }
+  }
+
+  /** Copies the Flink runtime options used to decide whether to enable bucket shuffle for lookup joins. */
+  private static void setupRuntimeOptions(Configuration conf, ReadableConfig contextConfig) {
+    conf.set(ExecutionOptions.RUNTIME_MODE, contextConfig.get(ExecutionOptions.RUNTIME_MODE));
+    conf.set(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED,
+        contextConfig.get(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED));
+    HoodieLookupShuffleSupport.ASYNC_LOOKUP_KEY_ORDERED.ifPresent(option -> conf.set(option, contextConfig.get(option)));
   }
 
   /**
