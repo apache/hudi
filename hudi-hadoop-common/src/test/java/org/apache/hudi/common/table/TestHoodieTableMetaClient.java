@@ -22,11 +22,13 @@ import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.HoodieTimelineTimeZone;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieArchivedTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
@@ -60,6 +62,10 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.lang.reflect.Method;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -69,9 +75,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
+import static org.apache.hudi.common.table.timeline.InstantComparison.GREATER_THAN;
+import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.assertTableConfigs;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -95,6 +104,83 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
   @AfterEach
   public void tearDown() throws Exception {
     cleanMetaClient();
+  }
+
+  /**
+   * A writer that starts on an existing table has not set the timezone of the JVM, or has set the one of another table.
+   */
+  @ParameterizedTest
+  @CsvSource({"GMT+05:30,UTC", "GMT+05:30,LOCAL", "GMT-08:00,UTC", "GMT-08:00,LOCAL"})
+  void testNewInstantTimeFollowsTableTimeZone(String jvmTimeZone, HoodieTimelineTimeZone tableTimeZone) throws IOException {
+    TimeZone defaultTimeZone = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone(jvmTimeZone));
+      String tablePath = initTableWithTimeZone(tableTimeZone);
+      HoodieInstantTimeGenerator.setCommitTimeZone(otherTimeZone(tableTimeZone));
+
+      HoodieTableMetaClient tableMetaClient = HoodieTestUtils.createMetaClient(metaClient.getStorageConf(), tablePath);
+      long before = System.currentTimeMillis();
+      String instantTime = tableMetaClient.createNewInstantTime(false);
+      long after = System.currentTimeMillis();
+      long instantMillis = toEpochMillis(instantTime, tableTimeZone);
+      assertTrue(instantMillis >= before && instantMillis <= after,
+          "Instant time " + instantTime + " is not between " + format(before, tableTimeZone) + " and " + format(after, tableTimeZone));
+    } finally {
+      TimeZone.setDefault(defaultTimeZone);
+      HoodieInstantTimeGenerator.setCommitTimeZone(HoodieTimelineTimeZone.LOCAL);
+    }
+  }
+
+  /**
+   * A writer that did not set the timezone created the latest instant in the other timezone, whose clock is ahead.
+   */
+  @ParameterizedTest
+  @CsvSource({"GMT+05:30,UTC", "GMT-08:00,LOCAL"})
+  void testNewInstantTimeDoesNotGoBeforeInstantsOfOtherTimeZone(String jvmTimeZone, HoodieTimelineTimeZone tableTimeZone) throws IOException {
+    TimeZone defaultTimeZone = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone(jvmTimeZone));
+      String tablePath = initTableWithTimeZone(tableTimeZone);
+      String latestInstantTime = format(System.currentTimeMillis() - 1000, otherTimeZone(tableTimeZone));
+      HoodieTestUtils.createMetaClient(metaClient.getStorageConf(), tablePath).getActiveTimeline()
+          .createNewInstant(INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.COMMIT_ACTION, latestInstantTime));
+      HoodieInstantTimeGenerator.setCommitTimeZone(tableTimeZone);
+
+      HoodieTableMetaClient tableMetaClient = HoodieTestUtils.createMetaClient(metaClient.getStorageConf(), tablePath);
+      tableMetaClient.getActiveTimeline();
+      String instantTime = tableMetaClient.createNewInstantTime(false);
+      assertTrue(compareTimestamps(instantTime, GREATER_THAN, latestInstantTime),
+          "Instant time " + instantTime + " is not after the latest instant time " + latestInstantTime);
+    } finally {
+      TimeZone.setDefault(defaultTimeZone);
+      HoodieInstantTimeGenerator.setCommitTimeZone(HoodieTimelineTimeZone.LOCAL);
+    }
+  }
+
+  private String initTableWithTimeZone(HoodieTimelineTimeZone timeZone) throws IOException {
+    String tablePath = new StoragePath(basePath, "timezone_table").toString();
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("timezone_table")
+        .setCommitTimezone(timeZone)
+        .initTable(metaClient.getStorageConf(), tablePath);
+    return tablePath;
+  }
+
+  private static HoodieTimelineTimeZone otherTimeZone(HoodieTimelineTimeZone timeZone) {
+    return timeZone == HoodieTimelineTimeZone.UTC ? HoodieTimelineTimeZone.LOCAL : HoodieTimelineTimeZone.UTC;
+  }
+
+  private static ZoneId getZoneId(HoodieTimelineTimeZone timeZone) {
+    return timeZone == HoodieTimelineTimeZone.UTC ? ZoneOffset.UTC : ZoneId.systemDefault();
+  }
+
+  private static String format(long timestampMillis, HoodieTimelineTimeZone timeZone) {
+    return HoodieInstantTimeGenerator.MILLIS_INSTANT_TIME_FORMATTER.format(Instant.ofEpochMilli(timestampMillis).atZone(getZoneId(timeZone)).toLocalDateTime());
+  }
+
+  private static long toEpochMillis(String instantTime, HoodieTimelineTimeZone timeZone) {
+    return LocalDateTime.parse(instantTime, HoodieInstantTimeGenerator.MILLIS_INSTANT_TIME_FORMATTER).atZone(getZoneId(timeZone)).toInstant().toEpochMilli();
   }
 
   @Test
