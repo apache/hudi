@@ -28,7 +28,6 @@ import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.core.memory.ByteArrayOutputStreamWithPos;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -151,22 +150,21 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
   }
 
   private static void writeChanges(DataOutputStream out, HoodieCDCFileSplit[] changes) throws IOException {
-    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    ByteArrayOutputStreamWithPos buffer = new ByteArrayOutputStreamWithPos(32);
     try (ObjectOutputStream changeOut = new ObjectOutputStream(buffer)) {
       changeOut.flush();
-      byte[] header = buffer.toByteArray();
+      int headerEnd = buffer.getPosition();
       for (int i = 0; i < changes.length; i++) {
         if (i > 0) {
-          // V1 requires a standalone stream per change. Clear references and replace TC_RESET with the original header.
+          // Clear object references, then discard the previous payload and TC_RESET while keeping the v1 stream header.
           changeOut.reset();
           changeOut.flush();
-          buffer.reset();
-          buffer.write(header);
+          buffer.setPosition(headerEnd);
         }
         changeOut.writeObject(changes[i]);
         changeOut.flush();
         out.writeInt(buffer.size());
-        buffer.writeTo(out);
+        out.write(buffer.getBuf(), 0, buffer.size());
       }
     }
   }
