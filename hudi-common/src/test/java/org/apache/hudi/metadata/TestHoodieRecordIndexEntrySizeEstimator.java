@@ -102,6 +102,7 @@ class TestHoodieRecordIndexEntrySizeEstimator {
 
   @Test
   void dictionaryEncodedKeyColumnIsNotTakenForTheKeySize() {
+    // A made-up record key, not a credential: gitleaks takes a random-looking value assigned to "key" for an API key
     String key = "8f14e45f-ceea-467a-9a36-4f8b2b1c0a11"; // gitleaks:allow
     // plain: 1000 keys of 36 bytes, each after a 4-byte length
     assertTrue(HoodieRecordIndexEntrySizeEstimator.isPlainEncodedSize(keyColumnStats(key, 1_000, 40_000)));
