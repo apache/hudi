@@ -56,6 +56,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -78,6 +79,7 @@ public class RocksDBDAO {
   @Getter(AccessLevel.PACKAGE)
   private final String rocksDBBasePath;
   private final transient ConcurrentHashMap<String, CustomSerializer<?>> columnFamilySerializers;
+  private final transient Set<IteratorWrapper<?, ?>> openIterators = ConcurrentHashMap.newKeySet();
   private transient WriteOptions defaultWriteOptions;
   private transient Statistics statistics;
   @Getter(AccessLevel.PACKAGE)
@@ -500,7 +502,16 @@ public class RocksDBDAO {
    * @param <R>              Type of value stored
    */
   public <T extends Serializable, R> Iterator<Pair<T, R>> iterator(String columnFamilyName) {
-    return new IteratorWrapper<>(getRocksDB().newIterator(managedHandlesMap.get(columnFamilyName)), getSerializerForColumnFamily(columnFamilyName));
+    return closableIterator(columnFamilyName);
+  }
+
+  synchronized <T extends Serializable, R> ClosableIterator<Pair<T, R>> closableIterator(String columnFamilyName) {
+    ValidationUtils.checkArgument(!closed);
+    IteratorWrapper<T, R> wrapper = new IteratorWrapper<>(getRocksDB().newIterator(managedHandlesMap.get(columnFamilyName)), getSerializerForColumnFamily(columnFamilyName));
+    if (wrapper.hasNext()) {
+      openIterators.add(wrapper);
+    }
+    return wrapper;
   }
 
   /**
@@ -619,6 +630,8 @@ public class RocksDBDAO {
   public synchronized void close() {
     if (!closed) {
       closed = true;
+      // A scan may have stopped early. RocksDB JNI can only free its cursor while the DB is open.
+      openIterators.forEach(IteratorWrapper::closeFromDao);
       managedHandlesMap.values().forEach(AbstractImmutableNativeReference::close);
       managedHandlesMap.clear();
       closeColumnFamilyDescriptors();
@@ -739,31 +752,88 @@ public class RocksDBDAO {
   /**
    * {@link Iterator} wrapper for RocksDb Iterator {@link RocksIterator}.
    */
-  private static class IteratorWrapper<T, R> implements Iterator<Pair<T, R>> {
+  private final class IteratorWrapper<T, R> implements ClosableIterator<Pair<T, R>> {
 
-    private final RocksIterator iterator;
+    private RocksIterator iterator;
     private final CustomSerializer<R> deserializer;
+    private HoodieException shutdownFailure;
 
     public IteratorWrapper(final RocksIterator iterator, final CustomSerializer<R> deserializer) {
       this.iterator = iterator;
       this.deserializer = deserializer;
-      iterator.seekToFirst();
+      try {
+        iterator.seekToFirst();
+      } catch (RuntimeException | Error e) {
+        iterator.close();
+        throw e;
+      }
     }
 
     @Override
-    public boolean hasNext() {
-      return iterator.isValid();
+    public synchronized boolean hasNext() {
+      return hasNextLocked();
+    }
+
+    private boolean hasNextLocked() {
+      if (iterator == null) {
+        if (shutdownFailure != null) {
+          throw shutdownFailure;
+        }
+        return false;
+      }
+      if (iterator.isValid()) {
+        return true;
+      }
+      // An invalid cursor can mean EOF or a read error.
+      try {
+        iterator.status();
+        return false;
+      } catch (RocksDBException e) {
+        throw new HoodieException(e);
+      } finally {
+        close();
+      }
     }
 
     @Override
     public Pair<T, R> next() {
-      if (!hasNext()) {
-        throw new IllegalStateException("next() called on rocksDB with no more valid entries");
+      try {
+        byte[] key;
+        byte[] value;
+        synchronized (this) {
+          ValidationUtils.checkState(hasNextLocked(), "next() called on rocksDB with no more valid entries");
+          key = iterator.key();
+          value = iterator.value();
+          iterator.next();
+        }
+        // JNI returns copies, so deserialization can run without blocking cursor close.
+        return Pair.of(SerializationUtils.deserialize(key), deserializer.deserialize(value));
+      } catch (RuntimeException | Error e) {
+        close();
+        throw e;
       }
-      T key = SerializationUtils.deserialize(iterator.key());
-      R val = deserializer.deserialize(iterator.value());
-      iterator.next();
-      return Pair.of(key, val);
+    }
+
+    // A view sync can close the DAO while a reader is still consuming a lazy stream.
+    private synchronized void closeFromDao() {
+      try {
+        if (hasNextLocked()) {
+          shutdownFailure = new HoodieException("RocksDB closed before the scan completed");
+          close();
+        }
+      } catch (HoodieException e) {
+        // Preserve a failed advance for the reader without interrupting DAO cleanup.
+        shutdownFailure = e;
+      }
+    }
+
+    @Override
+    public synchronized void close() {
+      if (iterator != null) {
+        iterator.close();
+        iterator = null;
+        openIterators.remove(this);
+      }
     }
   }
 
