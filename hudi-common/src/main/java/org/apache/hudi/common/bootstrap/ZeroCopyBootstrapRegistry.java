@@ -21,6 +21,7 @@ package org.apache.hudi.common.bootstrap;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantComparison;
@@ -31,6 +32,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.storage.HoodieInstantWriter;
 import org.apache.hudi.storage.HoodieStorage;
@@ -147,6 +149,16 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
                 + ", which started after instant " + instantTime + "; retry");
           }
         });
+  }
+
+  /**
+   * Fails a read by an engine that cannot read registered partitions yet, rather than silently leave them out.
+   */
+  public static void validateReadable(HoodieTableConfig tableConfig, String engine) {
+    if (tableConfig.isRegisterOnlyBootstrapEnabled()) {
+      throw new HoodieNotSupportedException("Table " + tableConfig.getTableName() + " has partitions registered by zero copy bootstrap ("
+          + HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key() + "), which " + engine + " cannot read yet; read it with Spark");
+    }
   }
 
   /**

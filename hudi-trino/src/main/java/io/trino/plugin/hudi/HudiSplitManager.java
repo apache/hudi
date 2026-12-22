@@ -33,6 +33,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.security.ConnectorIdentity;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Lazy;
 
@@ -83,6 +84,7 @@ public class HudiSplitManager
             Constraint constraint)
     {
         HudiTableHandle hudiTableHandle = (HudiTableHandle) tableHandle;
+        ZeroCopyBootstrapRegistry.validateReadable(hudiTableHandle.getMetaClient().getTableConfig(), "Trino");
         // The planner turns a none() domain into an empty ValuesNode before applyFilter, so a none() predicate
         // should never reach here; guard anyway, as computePartitionKeyFilter below throws on a none() domain.
         if (hudiTableHandle.getPartitionPredicates().isNone() || hudiTableHandle.getRegularPredicates().isNone()) {
