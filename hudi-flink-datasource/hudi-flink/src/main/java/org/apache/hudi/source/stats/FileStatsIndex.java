@@ -24,7 +24,6 @@ import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
-import org.apache.hudi.common.model.PartialUpdateAvroPayload;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
@@ -115,14 +114,14 @@ public class FileStatsIndex implements ColumnStatsIndex {
   public boolean isIndexAvailable() {
     HoodieTableConfig tableConfig = getMetaClient().getTableConfig();
     return tableConfig.isMetadataTableAvailable()
-        && tableConfig.getMetadataPartitions().contains(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS)
-        && supportsFilePruning(tableConfig);
+        && tableConfig.getMetadataPartitions().contains(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS);
   }
 
   /**
-   * Flink does not support file-level column stats pruning on MOR tables with partial updates.
+   * File-level column stats cannot safely prune slices with logs when merging MOR partial updates.
    * {@code FileIndex} drops a slice if every file's column stats rule out the full predicate.
    * A partial update can produce a matching row by combining values from different files in the slice.
+   * Slices containing only a base file can still be pruned in both snapshot and read-optimized queries.
    *
    * <p>For example, two log files in a MOR slice may contain {@code (name, age)} values
    * {@code ('Danny', 10)} and {@code (NULL, 23)} for the same key. For the predicate
@@ -130,11 +129,13 @@ public class FileStatsIndex implements ColumnStatsIndex {
    * fails the name check. With {@code IGNORE_DEFAULTS}, the reader keeps the earlier name and
    * updates the age to 23. Pruning the slice would lose the matching row {@code ('Danny', 23)}.
    */
-  private static boolean supportsFilePruning(HoodieTableConfig tableConfig) {
+  public boolean canPruneSlicesWithLogs() {
+    HoodieTableConfig tableConfig = getMetaClient().getTableConfig();
     // Tables before version 9 identify partial updates by the payload class.
     return tableConfig.getTableType() != HoodieTableType.MERGE_ON_READ
         || (tableConfig.getPartialUpdateMode().isEmpty()
-            && !PartialUpdateAvroPayload.class.getName().equals(tableConfig.getPayloadClass()));
+            && !HoodieTableConfig.isIgnoreDefaultsPayload(tableConfig.getPayloadClass())
+            && !StreamerUtil.usesPartialUpdateMerger(tableConfig, conf));
   }
 
   public HoodieTableMetadata getMetadataTable() {

@@ -21,6 +21,7 @@ package org.apache.hudi.table;
 import org.apache.hudi.client.model.PartialUpdateFlinkRecordMerger;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
+import org.apache.hudi.common.model.AWSDmsAvroPayload;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -3151,6 +3152,46 @@ public class ITTestHoodieDataSource {
     assertRowsEquals(execSelectSql(batchTableEnv, query), expected);
     batchTableEnv.executeSql("alter table t1 set ('read.data.skipping.enabled' = 'true')");
     assertRowsEquals(execSelectSql(batchTableEnv, query), expected);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testDataSkippingWithPartialUpdateReader(boolean useSourceV2) {
+    // Version 8 uses CUSTOM for this payload and has reliable column stats for INT fields.
+    batchTableEnv.executeSql(sql("t1")
+        .field("uuid STRING")
+        .field("a INT")
+        .field("b INT")
+        .field("ts TIMESTAMP(3)")
+        .field("`Op` STRING")
+        .field("`partition` STRING")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, MERGE_ON_READ)
+        .option(FlinkOptions.WRITE_TABLE_VERSION, 8)
+        .option(FlinkOptions.PAYLOAD_CLASS_NAME, AWSDmsAvroPayload.class.getName())
+        .option(FlinkOptions.INDEX_TYPE, "BUCKET")
+        .option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 1)
+        .option(FlinkOptions.COMPACTION_DELTA_COMMITS, 1)
+        .option(FlinkOptions.COMPACTION_TASKS, 1)
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), true)
+        .option(HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key(), "a,b")
+        .option(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2)
+        .option(FlinkOptions.READ_DATA_SKIPPING_ENABLED, false)
+        .end());
+
+    // Compact the first version into a base file and leave the update in a log file.
+    execInsertSql(batchTableEnv, "insert into t1 values ('id1', 42, 10, TIMESTAMP '1970-01-01 00:00:01', 'I', 'par1')");
+    batchTableEnv.executeSql("alter table t1 set ('compaction.async.enabled' = 'false')");
+    execInsertSql(batchTableEnv, "insert into t1 values ('id1', CAST(NULL AS INT), 23, TIMESTAMP '1970-01-01 00:00:02', 'U', 'par1')");
+
+    // Only the reader uses the partial update merger.
+    batchTableEnv.executeSql("alter table t1 set ('record.merger.impls' = '" + PartialUpdateFlinkRecordMerger.class.getName() + "')");
+    String query = "select a, b from t1 where a = 42 and b = 23";
+    assertRowsEquals(execSelectSql(batchTableEnv, query), "[+I[42, 23]]");
+    batchTableEnv.executeSql("alter table t1 set ('read.data.skipping.enabled' = 'true')");
+    assertRowsEquals(execSelectSql(batchTableEnv, query), "[+I[42, 23]]");
   }
 
   @ParameterizedTest

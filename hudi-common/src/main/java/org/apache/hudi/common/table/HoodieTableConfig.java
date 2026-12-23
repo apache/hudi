@@ -995,11 +995,18 @@ public class HoodieTableConfig extends HoodieConfig {
     }
   }
 
+  /**
+   * Returns whether a legacy payload implements {@link PartialUpdateMode#IGNORE_DEFAULTS}.
+   */
+  public static boolean isIgnoreDefaultsPayload(String payloadClassName) {
+    return PartialUpdateAvroPayload.class.getName().equals(payloadClassName)
+        || OverwriteNonDefaultsWithLatestAvroPayload.class.getName().equals(payloadClassName);
+  }
+
   private static void handlePartialUpdateModeConfigs(String payloadClassName, Map<String, String> reconciledConfigs) {
     // Certain payloads are migrated to non payload way from 1.1 Hudi binary.
     // Hence we need to set the right value for partial update mode for some of the cases.
-    if (payloadClassName.equals(PartialUpdateAvroPayload.class.getName())
-        || payloadClassName.equals(OverwriteNonDefaultsWithLatestAvroPayload.class.getName())) {
+    if (isIgnoreDefaultsPayload(payloadClassName)) {
       reconciledConfigs.put(PARTIAL_UPDATE_MODE.key(), PartialUpdateMode.IGNORE_DEFAULTS.name());
     } else if (payloadClassName.equals(PostgresDebeziumAvroPayload.class.getName())) {
       reconciledConfigs.put(PARTIAL_UPDATE_MODE.key(), PartialUpdateMode.FILL_UNAVAILABLE.name());

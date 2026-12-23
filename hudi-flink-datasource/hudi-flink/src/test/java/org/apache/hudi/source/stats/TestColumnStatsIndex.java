@@ -24,6 +24,7 @@ import org.apache.hudi.common.model.AWSDmsAvroPayload;
 import org.apache.hudi.common.model.EventTimeAvroPayload;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.model.PartialUpdateAvroPayload;
 import org.apache.hudi.common.model.debezium.PostgresDebeziumAvroPayload;
@@ -92,7 +93,8 @@ public class TestColumnStatsIndex {
 
   @ParameterizedTest
   @MethodSource("mergeModes")
-  void testColumnStatsAvailabilityByMergeMode(HoodieTableType tableType, int version, Class<?> payload, boolean useFileStats) {
+  void testLogSlicePruningByMergeMode(HoodieTableType tableType, int version, Class<?> payload,
+                                     boolean canPruneLogs, boolean canPruneLogsWithPartialReader) {
     HoodieTableConfig tableConfig = new HoodieTableConfig();
     tableConfig.setAll(HoodieTableMetaClient.newTableBuilder().setTableName("t").setTableType(tableType)
         .setTableVersion(version).setOrderingFields("ts").setPayloadClassName(payload.getName()).build());
@@ -104,26 +106,29 @@ public class TestColumnStatsIndex {
     Configuration conf = TestConfigurations.getDefaultConf(path);
     try (FileStatsIndex files = new FileStatsIndex(path, TestConfigurations.ROW_TYPE, conf, metaClient);
          PartitionStatsIndex partitions = new PartitionStatsIndex(path, TestConfigurations.ROW_TYPE, conf, metaClient)) {
-      assertEquals(useFileStats, files.isIndexAvailable());
+      assertTrue(files.isIndexAvailable());
       assertTrue(partitions.isIndexAvailable());
+      assertEquals(canPruneLogs, files.canPruneSlicesWithLogs());
 
       conf.set(FlinkOptions.RECORD_MERGER_IMPLS, PartialUpdateFlinkRecordMerger.class.getName());
-      assertEquals(useFileStats, files.isIndexAvailable(), "Reader merger options should not affect file pruning");
+      assertEquals(canPruneLogsWithPartialReader, files.canPruneSlicesWithLogs());
     }
   }
 
   private static Stream<Arguments> mergeModes() {
     return Stream.of(
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, EventTimeAvroPayload.class, true),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, PartialUpdateAvroPayload.class, false),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, EventTimeAvroPayload.class, true),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, PartialUpdateAvroPayload.class, false),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, AWSDmsAvroPayload.class, true),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, PostgresDebeziumAvroPayload.class, true),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 9, PostgresDebeziumAvroPayload.class, false),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 10, PartialUpdateAvroPayload.class, false),
-        Arguments.of(HoodieTableType.MERGE_ON_READ, 10, OverwriteWithLatestAvroPayload.class, true),
-        Arguments.of(HoodieTableType.COPY_ON_WRITE, 10, PartialUpdateAvroPayload.class, true));
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, EventTimeAvroPayload.class, true, true),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, PartialUpdateAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, AWSDmsAvroPayload.class, true, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, EventTimeAvroPayload.class, true, true),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, PartialUpdateAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, OverwriteNonDefaultsWithLatestAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, AWSDmsAvroPayload.class, true, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, PostgresDebeziumAvroPayload.class, true, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 9, PostgresDebeziumAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 10, PartialUpdateAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 10, OverwriteWithLatestAvroPayload.class, true, true),
+        Arguments.of(HoodieTableType.COPY_ON_WRITE, 10, PartialUpdateAvroPayload.class, true, true));
   }
 
   @Test
