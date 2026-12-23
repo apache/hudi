@@ -138,6 +138,11 @@ object HoodieAnalysis extends SparkAdapterSupport {
       session => HoodiePostAnalysisRule(session)
     )
 
+    if (HoodieSparkUtils.isSpark4_3) {
+      rules += (session => instantiateKlass(
+        "org.apache.spark.sql.hudi.analysis.HoodieSpark43PostAnalysisRule", session))
+    }
+
     val postHocResolutionClass = "org.apache.spark.sql.hudi.analysis.PostAnalysisRule"
     val sparkBasePostHocResolution: RuleBuilder =
       session => instantiateKlass(postHocResolutionClass, session)

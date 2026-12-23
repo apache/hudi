@@ -26,10 +26,12 @@ import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.command.AlterTableChangeColumnCommentsCommand
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
 import org.apache.spark.sql.hudi.catalog.HoodieInternalV2Table
+import org.apache.spark.sql.hudi.command.AlterHoodieTableChangeColumnCommentsCommand
 import org.apache.spark.sql.sources.InsertableRelation
 import org.apache.spark.sql.types.StructType
 
@@ -111,4 +113,17 @@ case class HoodieSpark43ResolveColumnsForInsertInto() extends HoodieSpark4Resolv
     TableOutputResolver.resolveOutputColumns(
       tblName, expectedColumns, query, byName, conf,
       defaultValueFillMode = TableOutputResolver.DefaultValueFillMode.FILL)
+}
+
+/**
+ * Rewrites the commands that only exist since Spark 4.3 to hudi's implementation;
+ * see [[HoodiePostAnalysisRule]] for the commands shared by all Spark versions.
+ */
+case class HoodieSpark43PostAnalysisRule(sparkSession: SparkSession) extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan = plan match {
+    case AlterTableChangeColumnCommentsCommand(tableName, changes)
+      if sparkAdapter.isHoodieTable(tableName, sparkSession) =>
+      AlterHoodieTableChangeColumnCommentsCommand(tableName, changes)
+    case _ => plan
+  }
 }
