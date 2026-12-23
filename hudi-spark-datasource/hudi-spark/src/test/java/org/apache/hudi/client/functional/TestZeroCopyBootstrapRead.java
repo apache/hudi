@@ -24,10 +24,14 @@ import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCleaningPolicy;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaType;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
@@ -74,6 +78,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.index.HoodieIndex.IndexType.INMEMORY;
@@ -210,7 +217,7 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     writeHivePartition(hivePath, "datestr=2022-01-02/hh=01", 102);
     createTable(tablePath);
 
-    for (String partition : Arrays.asList("2022-01-01", "datestr=2022-01-02/hh=01", "dt=2022-01-02")) {
+    for (String partition : Arrays.asList("2022-01-01", "datestr=2022-01-02/hh=01", "dt=2022-01-02", "/datestr=2022-01-02")) {
       Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, partition));
       assertTrue(rootCauseMessage(e).contains("does not match the table's partitioning"), partition + ": " + rootCauseMessage(e));
     }
@@ -683,6 +690,231 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertTrue(metadata.getPartitionToWriteStats().get(REGISTERED_PARTITION).isEmpty());
     assertEquals(Collections.singletonList(REGISTERED_PARTITION), TimelineUtils.getWrittenPartitions(completed));
     assertIds(readTable(tablePath, false), 101, 102);
+  }
+
+  /**
+   * Restoring to a savepoint keeps the partitions registered before it, also when their registration is archived and
+   * every later one, including the one the last snapshot was based on, is rolled back.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRestoreKeepsPartitionsRegisteredBeforeSavepoint(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 103);
+    writeHivePartition(hivePath, "datestr=2022-01-03", 104);
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-01");
+    String registeringInstant = lastCompletedCommit(tablePath);
+
+    Map<String, String> archiveEagerly = new HashMap<>();
+    archiveEagerly.put("hoodie.clean.commits.retained", "1");
+    archiveEagerly.put("hoodie.keep.min.commits", "2");
+    archiveEagerly.put("hoodie.keep.max.commits", "3");
+    for (int id = 2; id <= 9; id++) {
+      writeRows(tablePath, metadataEnabled, false, "insert", SaveMode.Append, archiveEagerly, RowFactory.create(id, "name", "2026-10-02"));
+    }
+    assertFalse(reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().containsInstant(registeringInstant),
+        "the first registration must be archived");
+
+    String savepoint = lastCompletedCommit(tablePath);
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false))) {
+      client.savepoint("user", "before more partitions are registered");
+    }
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-02");
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-03");
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2, 3, 4, 5, 6, 7, 8, 9, 101, 102, 103, 104);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false))) {
+      client.restoreToSavepoint(savepoint);
+    }
+
+    assertEquals(Collections.singleton("datestr=2022-01-01"), ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2, 3, 4, 5, 6, 7, 8, 9, 101, 102);
+  }
+
+  /**
+   * Schema-on-read takes the schema a file was written with from the commit time in its name, which registered files
+   * do not have. So a table with a saved evolution schema cannot register partitions.
+   */
+  @Test
+  public void testRegistrationIsRejectedAfterSchemaOnReadEvolution() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    addColumnWithSchemaOnRead(tablePath);
+    String lastCommit = lastCompletedCommit(tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), true, false, hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled());
+    assertEquals(lastCommit, reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().lastInstant().get().requestedTime());
+  }
+
+  /**
+   * A registration must not save an evolution schema itself.
+   */
+  @Test
+  public void testRegistrationIsRejectedWhenItWouldSaveAnEvolutionSchema() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+
+    Exception e = assertThrows(Exception.class, () -> registerWith(tablePath, true, implicitSchemaOnReadEvolution(), hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled());
+  }
+
+  /**
+   * The other order: once partitions are registered, neither an explicit nor an implicit schema-on-read change is
+   * committed, and the table stays readable.
+   */
+  @Test
+  public void testSchemaOnReadEvolutionIsRejectedAfterRegistration() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+    String lastCommit = lastCompletedCommit(tablePath);
+
+    Exception e = assertThrows(Exception.class, () -> addColumnWithSchemaOnRead(tablePath));
+    assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    assertEquals(lastCommit, reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().lastInstant().get().requestedTime(),
+        "a rejected schema change leaves no instant behind");
+
+    e = assertThrows(Exception.class, () -> writeRows(tablePath, true, false, "insert", SaveMode.Append, implicitSchemaOnReadEvolution(),
+        RowFactory.create(2, "bob", "2026-10-02")));
+    assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+  }
+
+  /**
+   * Another first registration sets a different source base path after this one checked the table: this one fails
+   * instead of overwriting it, which would resolve the other's partitions under the wrong path.
+   */
+  @Test
+  public void testConcurrentFirstRegistrationDoesNotOverwriteSourceBasePath() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    String otherSource = basePath + "/other_hive_table";
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createTable(tablePath);
+
+    AtomicBoolean registering = new AtomicBoolean();
+    AtomicInteger calls = new AtomicInteger();
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient(context, writeConfig(tablePath, AVRO_SCHEMA, true, false)) {
+      @Override
+      public HoodieEngineContext getEngineContext() {
+        // the first call builds the meta client the registration checks; the other registration comes right after
+        if (registering.get() && calls.incrementAndGet() == 2) {
+          setSourceBasePath(tablePath, otherSource);
+        }
+        return super.getEngineContext();
+      }
+    }) {
+      registering.set(true);
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Collections.singletonList(REGISTERED_PARTITION)));
+      assertTrue(rootCauseMessage(e).contains("bootstrap base path"), rootCauseMessage(e));
+      registering.set(false);
+    }
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertEquals(new StoragePath(otherSource), new StoragePath(metaClient.getTableConfig().getBootstrapBasePath().get()));
+    assertTrue(metaClient.getActiveTimeline().getCommitsTimeline().empty(), "the failed registration leaves no instant behind");
+  }
+
+  /**
+   * The source base path is checked again at commit, under the lock.
+   */
+  @Test
+  public void testRegistrationFailsWhenSourceBasePathChangedBeforeCommit() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createTable(tablePath);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient(context, writeConfig(tablePath, AVRO_SCHEMA, true, false)) {
+      @Override
+      public String startCommit(String actionType, HoodieTableMetaClient metaClient) {
+        setSourceBasePath(tablePath, basePath + "/other_hive_table");
+        return super.startCommit(actionType, metaClient);
+      }
+    }) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Collections.singletonList(REGISTERED_PARTITION)));
+      assertTrue(rootCauseMessage(e).contains("bootstrap base path"), rootCauseMessage(e));
+    }
+    assertTrue(reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants().empty());
+  }
+
+  /**
+   * A trailing slash, as object store listings print it, registers the same partition as without it.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testTrailingSlashIsIgnored(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101, 102);
+    createTable(tablePath);
+
+    register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, REGISTERED_PARTITION + "/", REGISTERED_PARTITION);
+
+    assertEquals(Collections.singleton(REGISTERED_PARTITION), ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+    assertIds(readTable(tablePath, metadataEnabled), 101, 102);
+    Exception e = assertThrows(Exception.class, () -> writeRows(tablePath, metadataEnabled, false, SaveMode.Append,
+        RowFactory.create(1, "alice", "2022-01-01")));
+    assertTrue(rootCauseMessage(e).contains("read-only"), rootCauseMessage(e));
+  }
+
+  /**
+   * Hive may write empty files. They hold no rows and the metadata table rejects them, so they are left out, also when
+   * the metadata table is initialized after the registration.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testEmptyFilesAreLeftOut(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101, 102);
+    storage.create(new StoragePath(new StoragePath(hivePath, REGISTERED_PARTITION), "000000_0")).close();
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, REGISTERED_PARTITION);
+    assertIds(readTable(tablePath, metadataEnabled), 1, 101, 102);
+
+    writeRows(tablePath, true, false, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+    assertIds(readTable(tablePath, true), 1, 2, 101, 102);
+  }
+
+  private static Map<String, String> implicitSchemaOnReadEvolution() {
+    Map<String, String> options = new HashMap<>();
+    options.put("hoodie.schema.on.read.enable", "true");
+    options.put("hoodie.datasource.write.reconcile.schema", "true");
+    return options;
+  }
+
+  private void addColumnWithSchemaOnRead(String tablePath) throws Exception {
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withProperties(writeConfig(tablePath, tableSchema(tablePath), true, false).getProps())
+        .withProps(Collections.singletonMap("hoodie.schema.on.read.enable", "true"))
+        .build();
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, config)) {
+      client.addColumn("extra", HoodieSchema.createNullable(HoodieSchemaType.STRING));
+    }
+  }
+
+  private void setSourceBasePath(String tablePath, String sourceBasePath) {
+    Properties props = new Properties();
+    props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), sourceBasePath);
+    HoodieTableConfig.update(storage, new StoragePath(tablePath, HoodieTableMetaClient.METAFOLDER_NAME), props);
+  }
+
+  private String lastCompletedCommit(String tablePath) {
+    return reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
   }
 
   private List<StoragePathInfo> givenRegisteredAndNativePartition(String tablePath, String hivePath, boolean metadataEnabled, boolean statsEnabled)

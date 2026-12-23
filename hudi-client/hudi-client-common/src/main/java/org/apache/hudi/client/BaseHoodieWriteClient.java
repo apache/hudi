@@ -447,12 +447,13 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   protected void preCommit(HoodieTable commitTable, HoodieCommitMetadata metadata) {
     // Create a Hoodie table after startTxn which encapsulated the commits and files visible.
     // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload.
-    // Only conflict resolution and rolling metadata read the timeline of this table.
+    // Only conflict resolution, rolling metadata and the check of registered partitions read the timeline of this table.
     boolean readsTimeline = config.needResolveWriteConflict(metadata.getOperationType(), commitTable.isMetadataTable(), config,
-        commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty());
+        commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty())
+        || commitTable.getMetaClient().getTableConfig().isRegisterOnlyBootstrapEnabled();
     HoodieTable table = readsTimeline ? createTable(config) : commitTable;
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
-    ZeroCopyBootstrapPartitionRegistrar.validateWrite(table.getMetaClient(), metadata);
+    ZeroCopyBootstrapPartitionRegistrar.validateWrite(table.getMetaClient(), config, metadata);
 
     // Merge rolling metadata after conflict resolution, still within the lock
     mergeRollingMetadata(table, metadata);
@@ -1947,6 +1948,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   }
 
   public void commitTableChange(InternalSchema newSchema, HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.validateSchemaOnReadChange(metaClient);
     TableSchemaResolver schemaUtil = new TableSchemaResolver(metaClient);
     String historySchemaStr = schemaUtil.getTableHistorySchemaStrFromCommitMetadata().orElseGet(
         () -> SerDeHelper.inheritSchemas(getInternalSchema(schemaUtil), ""));

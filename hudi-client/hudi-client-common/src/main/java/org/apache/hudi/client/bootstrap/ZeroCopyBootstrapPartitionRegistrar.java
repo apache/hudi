@@ -19,8 +19,10 @@
 package org.apache.hudi.client.bootstrap;
 
 import org.apache.hudi.client.BaseHoodieWriteClient;
+import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -28,14 +30,17 @@ import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
@@ -111,7 +116,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     // always listed, even when the files are not recorded, so that a mistyped partition or source path fails here
     Map<String, List<StoragePathInfo>> sourceFiles = ZeroCopyBootstrapRegistry.listSourcePartitions(writeClient.getEngineContext(),
         resolvedSourceBasePath, partitions, writeClient.getConfig().getMetadataConfig().getFileListingParallelism());
-    metaClient = enableZeroCopyBootstrap(metaClient, sourceBasePath);
+    metaClient = enableZeroCopyBootstrap(writeClient.getTransactionManager(), metaClient, resolvedSourceBasePath);
 
     writeClient.setOperationType(WriteOperationType.INSERT_OVERWRITE);
     String instantTime = writeClient.startCommit(HoodieTimeline.REPLACE_COMMIT_ACTION, metaClient);
@@ -137,6 +142,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
         HoodieTimeline.REPLACE_COMMIT_ACTION, Collections.emptyMap(), Option.of((lockedMetaClient, metadata) -> {
           HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(lockedMetaClient);
           ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
+          resolveSourceBasePath(latestMetaClient, Option.of(resolvedSourceBasePath));
+          validateNoSchemaOnReadEvolution(latestMetaClient);
           validateNotWrittenSince(latestMetaClient, checkedCommits, partitions);
           ZeroCopyBootstrapRegistry latest = ZeroCopyBootstrapRegistry.load(latestMetaClient);
           validateNotRegistered(latest, partitions);
@@ -148,12 +155,16 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects a commit that writes to, overwrites or deletes a registered partition, other than (un)registration.
+   * Rejects a commit that writes to, overwrites or deletes a registered partition, other than (un)registration, or that
+   * saves a schema-on-read evolution schema. Call under the commit lock, with a table loaded after taking it.
    */
-  public static void validateWrite(HoodieTableMetaClient metaClient, HoodieCommitMetadata metadata) {
+  public static void validateWrite(HoodieTableMetaClient metaClient, HoodieWriteConfig writeConfig, HoodieCommitMetadata metadata) {
     if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()
         || "true".equals(metadata.getMetadata(REGISTRATION_KEY)) || "true".equals(metadata.getMetadata(UNREGISTRATION_KEY))) {
       return;
+    }
+    if (metadata.getMetadata(SerDeHelper.LATEST_SCHEMA) != null || savesSchemaOnReadEvolution(writeConfig)) {
+      validateSchemaOnReadChange(metaClient);
     }
     Set<String> partitionsWritten = new HashSet<>(metadata.getPartitionToWriteStats().keySet());
     if (metadata instanceof HoodieReplaceCommitMetadata) {
@@ -180,11 +191,15 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects a bucket index, and any metadata table partition other than files.
+   * Rejects a bucket index, schema-on-read evolution, and any metadata table partition other than files.
    */
   public static void validateWriteConfig(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
     if (writeConfig.getIndexType() == HoodieIndex.IndexType.BUCKET) {
       throw new HoodieNotSupportedException("Zero copy bootstrap does not support the bucket index");
+    }
+    if (savesSchemaOnReadEvolution(writeConfig)) {
+      throw new HoodieNotSupportedException("Zero copy bootstrap does not support schema-on-read evolution: disable "
+          + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + " or " + HoodieCommonConfig.RECONCILE_SCHEMA.key());
     }
     List<String> unsupported = MetadataPartitionType.getEnabledPartitions(writeConfig.getMetadataConfig(), metaClient).stream()
         .filter(type -> type != MetadataPartitionType.FILES)
@@ -272,6 +287,36 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       throw new HoodieNotSupportedException("Zero copy bootstrap does not support timestamp-based partitioning: partition values "
           + "are taken from the partition path");
     }
+    validateNoSchemaOnReadEvolution(metaClient);
+  }
+
+  /**
+   * Schema-on-read takes the schema a file was written with from the commit time in its name, which registered files do
+   * not have.
+   */
+  private static void validateNoSchemaOnReadEvolution(HoodieTableMetaClient metaClient) {
+    if (new TableSchemaResolver(metaClient).getTableInternalSchemaFromCommitMetadata().isPresent()) {
+      throw new HoodieNotSupportedException("Zero copy bootstrap does not support tables evolved with schema-on-read ("
+          + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + ")");
+    }
+  }
+
+  /**
+   * Whether commits with this config save an evolution schema on a table that has none yet.
+   */
+  private static boolean savesSchemaOnReadEvolution(HoodieWriteConfig writeConfig) {
+    return writeConfig.getSchemaEvolutionEnable() && Boolean.parseBoolean(writeConfig.getString(HoodieCommonConfig.RECONCILE_SCHEMA));
+  }
+
+  /**
+   * Rejects saving a schema-on-read evolution schema while the table has registered partitions, which could then not be
+   * read. Call before the commit starts, so that a rejected change leaves no instant on the timeline.
+   */
+  public static void validateSchemaOnReadChange(HoodieTableMetaClient metaClient) {
+    if (metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled() && !ZeroCopyBootstrapRegistry.load(metaClient).isEmpty()) {
+      throw new HoodieNotSupportedException("The table has partitions registered by zero copy bootstrap, which do not support "
+          + "schema-on-read evolution (" + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + ")");
+    }
   }
 
   /**
@@ -281,7 +326,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     String[] fields = tableConfig.getPartitionFields().orElse(new String[0]);
     boolean hiveStyle = Boolean.parseBoolean(tableConfig.getHiveStylePartitioningEnable());
     for (String partition : partitions) {
-      String[] levels = partition.split(StoragePath.SEPARATOR);
+      String[] levels = partition.split(StoragePath.SEPARATOR, -1);
       boolean matches = levels.length == fields.length;
       for (int i = 0; matches && i < levels.length; i++) {
         matches = levels[i].startsWith(fields[i] + "=") == hiveStyle && !levels[i].isEmpty();
@@ -353,23 +398,40 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     return sourceBasePath.get();
   }
 
-  private static HoodieTableMetaClient enableZeroCopyBootstrap(HoodieTableMetaClient metaClient, Option<String> sourceBasePath) {
-    Properties props = new Properties();
-    if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {
-      props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), resolveSourceBasePath(metaClient, sourceBasePath));
-    }
-    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
-      props.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
-    }
-    if (!props.isEmpty()) {
+  /**
+   * Sets the table properties under the lock, against the latest table config: another first registration may have set
+   * a different source base path since this one checked the table.
+   */
+  private static HoodieTableMetaClient enableZeroCopyBootstrap(TransactionManager transactionManager, HoodieTableMetaClient checkedMetaClient,
+                                                               String sourceBasePath) {
+    transactionManager.beginStateChange(Option.empty(), Option.empty());
+    try {
+      HoodieTableMetaClient metaClient = HoodieTableMetaClient.reload(checkedMetaClient);
+      resolveSourceBasePath(metaClient, Option.of(sourceBasePath));
+      Properties props = new Properties();
+      if (!metaClient.getTableConfig().getBootstrapBasePath().isPresent()) {
+        props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), sourceBasePath);
+      }
+      if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+        props.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
+      }
+      if (props.isEmpty()) {
+        return metaClient;
+      }
       HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), props);
-      metaClient = HoodieTableMetaClient.reload(metaClient);
+      return HoodieTableMetaClient.reload(metaClient);
+    } finally {
+      transactionManager.endStateChange(Option.empty());
     }
-    return metaClient;
   }
 
+  /**
+   * Drops duplicates and trailing slashes: the registry is looked up by the partition path without one.
+   */
   private static List<String> distinct(List<String> relativePartitionPaths) {
-    return new ArrayList<>(new LinkedHashSet<>(relativePartitionPaths));
+    return new ArrayList<>(relativePartitionPaths.stream()
+        .map(partition -> StringUtils.stripEnd(partition, StoragePath.SEPARATOR))
+        .collect(Collectors.toCollection(LinkedHashSet::new)));
   }
 
   private static HoodieWriteStat writeStat(String partition, StoragePathInfo file) {
