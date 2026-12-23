@@ -47,13 +47,13 @@ import org.apache.hudi.util.HoodieSchemaConverter;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToStoragePath;
@@ -204,21 +204,20 @@ public class HoodieRowDataCreateHandle implements Serializable {
       return null;
     }
     // Convert only when the field is configured: handles are created for every partition and file roll.
-    List<RowType.RowField> fields = HoodieSchemaConverter.convertToRowType(writerSchema).getFields();
-    for (int i = 0; i < fields.size(); i++) {
-      RowType.RowField field = fields.get(i);
-      if (field.getName().equals(eventTimeField)) {
-        LogicalTypeRoot root = field.getType().getTypeRoot();
-        if (root == LogicalTypeRoot.DOUBLE || root == LogicalTypeRoot.BIGINT) {
-          return RowData.createFieldGetter(field.getType(), i);
-        }
-        log.warn("Event time field '{}' has unsupported type {}. Only DOUBLE and BIGINT are supported. "
-            + "Event time metrics will be unavailable.", eventTimeField, root);
-        return null;
-      }
+    RowType rowType = HoodieSchemaConverter.convertToRowType(writerSchema);
+    int index = rowType.getFieldIndex(eventTimeField);
+    if (index < 0) {
+      log.warn("Event time field '{}' configured but not found in schema. Event time metrics will be unavailable.",
+          eventTimeField);
+      return null;
     }
-    log.warn("Event time field '{}' configured but not found in schema. Event time metrics will be unavailable.",
-        eventTimeField);
+    LogicalType type = rowType.getTypeAt(index);
+    LogicalTypeRoot root = type.getTypeRoot();
+    if (root == LogicalTypeRoot.DOUBLE || root == LogicalTypeRoot.BIGINT) {
+      return RowData.createFieldGetter(type, index);
+    }
+    log.warn("Event time field '{}' has unsupported type {}. Only DOUBLE and BIGINT are supported. "
+        + "Event time metrics will be unavailable.", eventTimeField, root);
     return null;
   }
 
