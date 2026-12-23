@@ -17,10 +17,28 @@
 
 package org.apache.spark.sql.hudi.command
 
+import org.apache.hudi.DataSourceWriteOptions.{OPERATION, PARTITIONPATH_FIELD, PARTITIONS_TO_DELETE, RECORDKEY_FIELD}
+import org.apache.hudi.DefaultSource
 import org.apache.hudi.common.model.HoodieCommitMetadata
+import org.apache.hudi.common.schema.HoodieSchema
+import org.apache.hudi.common.table.{HoodieTableMetaClient, TableSchemaResolver}
+import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.hadoop.fs.HadoopFSUtils
 
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.{DataFrame, SaveMode, SQLContext}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
+import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.datasources.SaveIntoDataSourceCommand
+import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
+import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.hudi.common.{ExclusiveSuite, HoodieSparkSqlTestBase}
 import org.mockito.Mockito.{mock, when}
+
+import java.util.concurrent.ConcurrentLinkedQueue
+
+import scala.collection.JavaConverters._
 
 class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuite {
 
@@ -47,20 +65,202 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
   }
 
 
-  test("DataFrame writer reports commit metrics and source plan") {
-    withTempDir { tmp =>
-      val path = s"${tmp.getCanonicalPath}/df_write_metrics"
-      spark.range(0, 100).selectExpr("id % 10 as id", "id as v").createOrReplaceTempView("df_write_src")
-      val opts = Map("hoodie.table.name" -> "df_write_metrics",
-        "hoodie.datasource.write.recordkey.field" -> "id",
-        "hoodie.datasource.write.precombine.field" -> "v")
-      spark.sql("select id, max(v) as v from df_write_src group by id")
-        .write.format("hudi").options(opts).mode("overwrite").save(path)
+  Seq("insert", "upsert", "bulk_insert").foreach { operation =>
+    test(s"DataFrame writer reports commit metrics for $operation") {
+      withTempDir { tmp =>
+        spark.range(0, 100).selectExpr("id % 10 as id", "id as v").groupBy("id").max("v").toDF("id", "v")
+          .write.format("hudi").options(writeOptions(OPERATION.key -> operation))
+          .mode("overwrite").save(tmp.getCanonicalPath)
 
+        val (plan, metrics) = lastExecutionMetrics()
+        assert(plan.contains("HoodieSaveIntoDataSourceCommand"))
+        assertResult("10")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+        assertResult("10")(metrics(HoodieCommandMetrics.NUM_INSERT_ROWS_KEY))
+      }
+    }
+  }
+
+  test("DataFrame writer reports the metrics of its own commit") {
+    withTempDir { tmp =>
+      val path = tmp.getCanonicalPath
+      spark.range(10).selectExpr("id", "id as v").write.format("hudi").options(writeOptions()).mode("overwrite").save(path)
+      spark.range(8, 12).selectExpr("id", "id + 1 as v").write.format("hudi").options(writeOptions()).mode("append").save(path)
+
+      val (_, metrics) = lastExecutionMetrics()
+      assertResult("2")(metrics(HoodieCommandMetrics.NUM_UPDATE_ROWS_KEY))
+      assertResult("2")(metrics(HoodieCommandMetrics.NUM_INSERT_ROWS_KEY))
+    }
+  }
+
+  test("a write without a commit leaves the metrics untouched") {
+    val source = new DefaultSource {
+      override def writeDataFrame(sqlContext: SQLContext, mode: SaveMode, optParams: Map[String, String],
+                                  df: DataFrame): Option[(String, String)] = None
+    }
+    val command = HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, source, writeOptions(), SaveMode.Append)
+    assert(command.run(spark).isEmpty)
+    assert(command.metrics.values.forall(_.isZero))
+  }
+
+  test("delete_partition evaluates the source only when it needs the rows") {
+    withTempDir { tmp =>
+      val path = tmp.getCanonicalPath
+      val calls = spark.sparkContext.longAccumulator
+      val counted = udf((id: Long) => { calls.add(1); id })
+      val df = spark.range(100).select(counted(col("id")).as("id"), col("id").as("v"), (col("id") % 2).cast("string").as("p"))
+        .repartitionByRange(2, col("id"))
+      val opts = writeOptions(PARTITIONPATH_FIELD.key -> "p")
+      df.write.format("hudi").options(opts).mode("overwrite").save(path)
+      assert(calls.value > 0)
+
+      calls.reset()
+      df.write.format("hudi").options(opts + (OPERATION.key -> "delete_partition", PARTITIONS_TO_DELETE.key -> "0"))
+        .mode("append").save(path)
+      assertResult(0L)(calls.value)
       val (plan, metrics) = lastExecutionMetrics()
       assert(plan.contains("HoodieSaveIntoDataSourceCommand"))
-      assert(plan.contains("Exchange"))
-      assertResult("10")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+      assertResult("0")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+      assertResult(Seq("1"))(spark.read.format("hudi").load(path).select("p").distinct().collect().map(_.getString(0)).toSeq)
+
+      calls.reset()
+      df.where("p = '1'").write.format("hudi").options(opts + (OPERATION.key -> "delete_partition")).mode("append").save(path)
+      assert(calls.value > 0)
+      assertResult(0L)(spark.read.format("hudi").load(path).count())
+    }
+  }
+
+  Seq("upsert", "bulk_insert").foreach { operation =>
+    test(s"DataFrame writer stores the analyzed schema for $operation") {
+      withTempDir { tmp =>
+        val opts = writeOptions(OPERATION.key -> operation)
+        // The optimizer drops the CASE WHEN, which would make v non-nullable.
+        val df = spark.range(5).selectExpr("id", "case when id is not null then id end as v")
+        assert(df.schema("v").nullable && !df.queryExecution.optimizedPlan.schema("v").nullable)
+
+        val path = s"${tmp.getCanonicalPath}/hudi"
+        df.write.format("hudi").options(opts).mode("overwrite").save(path)
+        assert(lastExecutionMetrics()._1.contains("HoodieSaveIntoDataSourceCommand"))
+        val nativePath = s"${tmp.getCanonicalPath}/native"
+        SaveIntoDataSourceCommand(df.queryExecution.analyzed, new DefaultSource, opts + ("path" -> nativePath), SaveMode.Overwrite).run(spark)
+
+        val field = storedSchema(path).getField("v").get()
+        assert(field.schema().isNullable)
+        assert(field.defaultVal().isPresent)
+        assert(!storedSchema(path).getField("id").get().schema().isNullable)
+        assertResult(storedSchema(nativePath).toString)(storedSchema(path).toString)
+      }
+    }
+  }
+
+  test("DataFrame writer reads metrics with the writer's Hadoop configuration") {
+    withTempDir { tmp =>
+      withSQLConf("fs.defaultFS" -> "hdfs://localhost:1") {
+        spark.range(10).selectExpr("id", "id as v").write.format("hudi").options(writeOptions())
+          .mode("overwrite").save(tmp.getCanonicalPath)
+      }
+      assertResult("10")(lastExecutionMetrics()._2(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
+    }
+  }
+
+  test("a metrics failure does not fail a committed write") {
+    withTempDir { tmp =>
+      val path = tmp.getCanonicalPath
+      val query = spark.range(10).selectExpr("id", "id as v").queryExecution.analyzed
+      def write(reported: ((String, String)) => (String, String)): Unit = {
+        val source = new DefaultSource {
+          override def writeDataFrame(sqlContext: SQLContext, mode: SaveMode, optParams: Map[String, String],
+                                      df: DataFrame): Option[(String, String)] =
+            super.writeDataFrame(sqlContext, mode, optParams, df).map(reported)
+        }
+        HoodieSaveIntoDataSourceCommand(query, source, writeOptions("path" -> path), SaveMode.Append).run(spark)
+      }
+      write { case (_, instant) => (s"$path/missing_table", instant) }
+      assertResult(1)(completedCommits(path))
+      write { case (basePath, _) => (basePath, "00000000000000000") }
+      assertResult(2)(completedCommits(path))
+    }
+  }
+
+  test("a write failure still fails the DataFrame writer") {
+    withTempDir { tmp =>
+      val source = new DefaultSource {
+        override def writeDataFrame(sqlContext: SQLContext, mode: SaveMode, optParams: Map[String, String],
+                                    df: DataFrame): Option[(String, String)] = throw new HoodieException("write failed")
+      }
+      val command = HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, source,
+        writeOptions("path" -> tmp.getCanonicalPath), SaveMode.Append)
+      assertResult("write failed")(intercept[HoodieException](command.run(spark)).getMessage)
+    }
+  }
+
+  test("DataFrame writer redacts secrets everywhere the options are printed") {
+    withTempDir { tmp =>
+      val secrets = Map("hoodie.datasource.hive_sync.password" -> "s3cr3t-password", "some.access.token" -> "s3cr3t-token")
+      val events = new ConcurrentLinkedQueue[SparkListenerSQLExecutionStart]()
+      val listener = new SparkListener {
+        override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+          case start: SparkListenerSQLExecutionStart => events.add(start)
+          case _ =>
+        }
+      }
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        spark.range(1).selectExpr("id", "id as v").write.format("hudi").options(writeOptions(secrets.toSeq: _*))
+          .mode("overwrite").save(tmp.getCanonicalPath)
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+      def planInfo(info: SparkPlanInfo): Seq[String] = info.simpleString +: (info.metadata.values.toSeq ++ info.children.flatMap(planInfo))
+      val published = events.asScala.toSeq.flatMap(e => e.physicalPlanDescription +: planInfo(e.sparkPlanInfo))
+      assert(published.exists(_.contains("HoodieSaveIntoDataSourceCommand")))
+
+      val query = spark.range(1).queryExecution.analyzed
+      val opts = CaseInsensitiveMap(writeOptions(secrets.toSeq: _*))
+      def printed(command: LogicalPlan): Seq[String] =
+        Seq(command.toString, command.treeString, command.simpleString(100), command.verboseString(100), command.toJSON)
+      val command = printed(HoodieSaveIntoDataSourceCommand(query, new DefaultSource, opts, SaveMode.Append))
+      val native = printed(SaveIntoDataSourceCommand(query, new DefaultSource, opts, SaveMode.Append))
+
+      (published ++ command).foreach(text => secrets.values.foreach(secret => assert(!text.contains(secret))))
+      assert((published ++ command).exists(_.contains("some.access.token=*********(redacted)")))
+      command.zip(native).foreach { case (ours, sparks) => assertResult(sparks.contains("(redacted)"))(ours.contains("(redacted)")) }
+    }
+  }
+
+  test("cloning the command keeps the options case-insensitive") {
+    val command = HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, new DefaultSource,
+      CaseInsensitiveMap(Map("Some.Key" -> "x")), SaveMode.Append)
+    val cloned = command.clone().asInstanceOf[HoodieSaveIntoDataSourceCommand].options
+    Seq("Some.Key", "some.key", "SOME.KEY").foreach(key => assertResult(Some("x"))(cloned.get(key)))
+  }
+
+  test("DataFrame writer behaves like Spark's native save command") {
+    withTempDir { tmp =>
+      def native(df: DataFrame, mode: SaveMode, path: String): Unit =
+        SaveIntoDataSourceCommand(df.queryExecution.analyzed, new DefaultSource, writeOptions("path" -> path), mode).run(spark)
+      def hudi(df: DataFrame, mode: SaveMode, path: String): Unit =
+        df.write.format("hudi").options(writeOptions()).mode(mode).save(path)
+
+      val results = Seq[(String, (DataFrame, SaveMode, String) => Unit)]("native" -> native, "hudi" -> hudi).map { case (name, write) =>
+        val path = s"${tmp.getCanonicalPath}/$name"
+        write(spark.sql("with s as (select id, id * 2 as v from range(5)) select a.id, b.v from s a join s b on a.id = b.id"), SaveMode.ErrorIfExists, path)
+        val cached = spark.read.format("hudi").load(path).select("id", "v").cache()
+        try {
+          cached.count()
+          write(spark.range(5, 8).selectExpr("id", "id as v"), SaveMode.Append, path)
+          val errors = Seq(SaveMode.ErrorIfExists, SaveMode.Ignore).map { mode =>
+            val e = intercept[Exception](write(spark.range(1).selectExpr("id", "id as v"), mode, path))
+            (e.getClass, e.getMessage.replace(path, "<path>"))
+          }
+          val rows = spark.read.format("hudi").load(path).select("id", "v").collect().map(_.toString).sorted.toSeq
+          (cached.count(), rows, errors, completedCommits(path))
+        } finally {
+          cached.unpersist()
+        }
+      }
+      assertResult(8)(results.head._2.size)
+      assertResult(results.head)(results(1))
     }
   }
 
@@ -83,6 +283,18 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
       assertResult("2")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
     }
   }
+
+  private def writeOptions(extra: (String, String)*): Map[String, String] =
+    Map("hoodie.table.name" -> "df_write_metrics", RECORDKEY_FIELD.key -> "id", "hoodie.datasource.write.precombine.field" -> "v") ++ extra
+
+  private def createMetaClient(path: String): HoodieTableMetaClient =
+    HoodieTableMetaClient.builder().setBasePath(path)
+      .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration)).build()
+
+  private def completedCommits(path: String): Int =
+    createMetaClient(path).getActiveTimeline.getCommitsTimeline.filterCompletedInstants().countInstants()
+
+  private def storedSchema(path: String): HoodieSchema = new TableSchemaResolver(createMetaClient(path)).getTableSchema(false)
 
   private def lastExecutionMetrics(): (String, Map[String, String]) = {
     spark.sparkContext.listenerBus.waitUntilEmpty()

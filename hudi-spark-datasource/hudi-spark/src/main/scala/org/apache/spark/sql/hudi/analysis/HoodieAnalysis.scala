@@ -688,7 +688,7 @@ case class ResolveImplementations(sparkSession: SparkSession) extends Rule[Logic
 case class HoodiePostAnalysisRule(sparkSession: SparkSession) extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     plan match {
-      // Rewrite df.write.format("hudi") into a DataWritingCommand so the source plan and metrics show in the UI
+      // Rewrite df.write.format("hudi") so the commit metrics show in the UI
       case SaveIntoDataSourceCommand(query, dataSource: DefaultSource, options, mode) if query.resolved =>
         HoodieSaveIntoDataSourceCommand(query, dataSource, options, mode)
       // Rewrite the CreateDataSourceTableCommand to CreateHoodieTableCommand
