@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.Duration;
 import io.trino.metastore.Partition;
+import io.trino.metastore.StorageFormat;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveTransactionHandle;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
@@ -197,6 +198,25 @@ public class TestHudiSplitSource
     }
 
     @Test
+    public void testLoaderFactoryErrorSurfaces()
+            throws Exception
+    {
+        AsyncQueue<ConnectorSplit> queue = new ThrottledAsyncQueue<>(100, 100, executor);
+        HudiSplitSource splitSource = new HudiSplitSource(queue, scheduler,
+                (q, errorListener) -> {
+                    throw new NoClassDefFoundError("io/airlift/compress/hadoop/HadoopInputStream");
+                }, TABLE, TIMEOUT);
+        awaitQueueFinished(queue);
+
+        assertThat(splitSource.isFinished()).isFalse();
+        CompletableFuture<List<ConnectorSplit>> batch =
+                splitSource.getNextBatch(10, new DynamicFilterSnapshot(TupleDomain.all(), false));
+        assertThatThrownBy(batch::join)
+                .hasCauseInstanceOf(TrinoException.class)
+                .hasRootCauseInstanceOf(NoClassDefFoundError.class);
+    }
+
+    @Test
     public void testCompletedLoaderFinishesNormally()
             throws Exception
     {
@@ -280,6 +300,85 @@ public class TestHudiSplitSource
 
         assertThat(builds).hasValue(0);
         assertThat(splitSource.isFinished()).isTrue();
+    }
+
+    @Test
+    public void testCloseWhileLoaderIsBuiltClosesItWithoutRunning()
+            throws Exception
+    {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AsyncQueue<ConnectorSplit> queue = new ThrottledAsyncQueue<>(100, 100, executor);
+        TestingLister lister = new TestingLister();
+        Lazy<Map<String, Partition>> partitions = Lazy.lazily(Map::of);
+        try {
+            HudiSplitSource splitSource = new HudiSplitSource(queue, scheduler,
+                    (q, errorListener) -> {
+                        entered.countDown();
+                        await(release);
+                        return createLoader(q, partitions, errorListener, lister);
+                    }, TABLE, TIMEOUT);
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            splitSource.close();
+            assertThat(splitSource.isFinished()).isFalse();
+            release.countDown();
+            scheduler.submit(() -> {}).get(5, SECONDS);
+
+            assertThat(partitions.isInitialized()).isFalse();
+            assertThat(lister.closes).isEqualTo(1);
+            assertThat(splitSource.isFinished()).isTrue();
+        }
+        finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    public void testClosedSourceFinishesAfterRunningGenerator()
+            throws Exception
+    {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AsyncQueue<ConnectorSplit> queue = new ThrottledAsyncQueue<>(100, 100, executor);
+        TestingLister lister = new TestingLister()
+        {
+            @Override
+            public List<FileSlice> listStatus(HudiPartitionInfo partition, boolean useIndex)
+            {
+                entered.countDown();
+                await(release);
+                return List.of();
+            }
+        };
+        Partition partition = Partition.builder()
+                .setDatabaseName(TABLE.getSchemaName())
+                .setTableName(TABLE.getTableName())
+                .setColumns(List.of())
+                .setValues(List.of())
+                .withStorage(storage -> storage.setLocation("/test/path/partition").setStorageFormat(StorageFormat.NULL_STORAGE_FORMAT))
+                .build();
+        try {
+            HudiSplitSource splitSource = new HudiSplitSource(queue, scheduler,
+                    (q, errorListener) -> createLoader(q, Lazy.eagerly(Map.of("partition", partition)), errorListener, lister), TABLE, TIMEOUT);
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            // The loader task returns once the generator is submitted
+            scheduler.submit(() -> {}).get(5, SECONDS);
+            splitSource.close();
+
+            assertThat(queue.isFinished()).isTrue();
+            assertThat(splitSource.isFinished()).isFalse();
+            assertThat(lister.closes).isZero();
+
+            release.countDown();
+            for (int i = 0; i < 500 && !splitSource.isFinished(); i++) {
+                Thread.sleep(10);
+            }
+            assertThat(splitSource.isFinished()).isTrue();
+            assertThat(lister.closes).isEqualTo(1);
+        }
+        finally {
+            release.countDown();
+        }
     }
 
     @Test

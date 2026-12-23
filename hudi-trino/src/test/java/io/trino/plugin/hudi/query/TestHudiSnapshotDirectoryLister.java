@@ -161,6 +161,46 @@ class TestHudiSnapshotDirectoryLister
     }
 
     @Test
+    void testRepeatedCloseClosesOnce()
+            throws IOException
+    {
+        TestingMetadata metadata = new TestingMetadata();
+        metadata.partitionListingFailure = new IOException("metadata table is corrupted");
+        TestingViews views = new TestingViews();
+        HudiSnapshotDirectoryLister lister = views.lister(Lazy.eagerly(metadata.get()));
+
+        assertThat(lister.listStatus(new TestingPartition(), false)).isEmpty();
+        lister.close();
+        lister.close();
+
+        assertThat(views.metadataView.closes).isEqualTo(1);
+        assertThat(views.directListingView.closes).isEqualTo(1);
+        assertThat(metadata.closes).hasValue(1);
+    }
+
+    @Test
+    void testRepeatedCloseDuringIndexLookupClosesOnce()
+            throws Exception
+    {
+        TestingMetadata metadata = new TestingMetadata();
+        HudiSnapshotDirectoryLister lister = new HudiSnapshotDirectoryLister(
+                SESSION, tableHandle(Lazy.eagerly(createTable(HoodieTableMetadataUtil.PARTITION_NAME_RECORD_INDEX)), keyPredicate()), true, Lazy.eagerly(metadata.get()));
+        try {
+            assertThat(metadata.lookupStarted.await(5, SECONDS)).isTrue();
+            lister.close();
+            lister.close();
+        }
+        finally {
+            metadata.finishLookup.countDown();
+        }
+        assertThat(metadata.closed.await(5, SECONDS)).isTrue();
+        lister.close();
+        // The deferred close runs on the common pool together with the lookup
+        ForkJoinPool.commonPool().awaitQuiescence(5, SECONDS);
+        assertThat(metadata.closes).hasValue(1);
+    }
+
+    @Test
     void testCloseWaitsForIndexLookupThatOpensMetadata()
             throws Exception
     {

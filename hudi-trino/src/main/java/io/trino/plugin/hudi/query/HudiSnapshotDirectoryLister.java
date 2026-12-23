@@ -36,6 +36,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -51,6 +52,7 @@ public class HudiSnapshotDirectoryLister
     private final Lazy<HoodieTableMetadata> lazyTableMetadata;
     private final Optional<HudiIndexSupport> indexSupportOpt;
     private final CompletableFuture<?> indexLookup;
+    private final AtomicBoolean closed = new AtomicBoolean();
     private HoodieTableFileSystemView metadataFileSystemView;
 
     public HudiSnapshotDirectoryLister(
@@ -147,6 +149,9 @@ public class HudiSnapshotDirectoryLister
     public void close()
             throws IOException
     {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
         if (indexLookup.isDone()) {
             closeResources();
             return;

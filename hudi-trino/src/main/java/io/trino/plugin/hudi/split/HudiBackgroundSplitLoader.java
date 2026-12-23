@@ -58,7 +58,6 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -94,7 +93,6 @@ public class HudiBackgroundSplitLoader
     private final Lazy<HoodieTableMetaClient> lazyMetaClient;
     private final AtomicBoolean stopped = new AtomicBoolean();
     private final AtomicBoolean resourcesClosed = new AtomicBoolean();
-    private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final SettableFuture<Void> completion = SettableFuture.create();
     private volatile boolean cancelled;
     private boolean started;
@@ -194,7 +192,7 @@ public class HudiBackgroundSplitLoader
                 try {
                     executor.execute(this);
                 }
-                catch (RuntimeException e) {
+                catch (Throwable e) {
                     completion.setException(e);
                 }
             }
@@ -227,7 +225,9 @@ public class HudiBackgroundSplitLoader
     private void fail(Throwable throwable)
     {
         stopped.set(true);
-        if (!cancelled && failure.compareAndSet(null, throwable)) {
+        if (!cancelled) {
+            // Report every failure, not only the first one: the thread that failed first may still be on its way
+            // to the listener while another one finishes the loader. The listener keeps the first failure it gets.
             errorListener.accept(throwable);
         }
         asyncQueue.finish();

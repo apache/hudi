@@ -60,7 +60,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static io.trino.metastore.HiveType.HIVE_STRING;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.PARTITION_KEY;
@@ -338,6 +340,54 @@ class TestHudiSplitLoaderLifecycle
     }
 
     @Test
+    void testFailureIsReportedBeforeLoaderFinishes()
+            throws Exception
+    {
+        TestingLister lister = new TestingLister()
+        {
+            @Override
+            public List<FileSlice> listStatus(HudiPartitionInfo partition, boolean useIndex)
+            {
+                throw new RuntimeException("listing failed");
+            }
+        };
+        // The first generator fails on another thread, which stops on its way to the listener
+        CountDownLatch reporting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean firstReport = new AtomicBoolean(true);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Consumer<Throwable> errorListener = throwable -> {
+            if (firstReport.getAndSet(false)) {
+                reporting.countDown();
+                await(release);
+            }
+            failure.compareAndSet(null, throwable);
+        };
+        try (ExecutorService otherThread = newSingleThreadExecutor()) {
+            AtomicReference<Runnable> firstGenerator = new AtomicReference<>();
+            Executor executor = task -> {
+                if (firstGenerator.compareAndSet(null, task)) {
+                    return;
+                }
+                otherThread.execute(firstGenerator.get());
+                await(reporting);
+                task.run();
+            };
+            AsyncQueue<ConnectorSplit> queue = new AsyncQueue<>(100, otherThread);
+            HudiBackgroundSplitLoader loader = loader(lister, queue, executor, partitions(), errorListener, 2);
+            try {
+                loader.run();
+                // The second generator has exited, so the loader finishes without the paused thread
+                assertThat(loader.isFinished()).isTrue();
+                assertThat(failure.get()).hasRootCauseMessage("listing failed");
+            }
+            finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
     void testRejectedSubmissionClosesResources()
     {
         TestingExecutor executor = new TestingExecutor();
@@ -418,6 +468,32 @@ class TestHudiSplitLoaderLifecycle
         }
     }
 
+    @Test
+    void testErrorOnResumptionClosesResources()
+    {
+        TestingExecutor generators = new TestingExecutor();
+        AtomicBoolean broken = new AtomicBoolean();
+        Executor executor = task -> {
+            if (broken.get()) {
+                throw new NoClassDefFoundError("executor failed");
+            }
+            generators.execute(task);
+        };
+        TestingLister lister = new TestingLister();
+        AsyncQueue<ConnectorSplit> queue = new AsyncQueue<>(1, Runnable::run);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (HudiBackgroundSplitLoader loader = loader(lister, queue, executor, partitions(), failure)) {
+            loader.run();
+            generators.runAll();
+            assertThat(queue.size()).isEqualTo(1);
+            broken.set(true);
+            queue.getBatchAsync(1);
+            assertThat(failure.get()).isInstanceOf(NoClassDefFoundError.class).hasMessage("executor failed");
+            assertThat(lister.closes).isEqualTo(1);
+            assertThat(loader.isFinished()).isTrue();
+        }
+    }
+
     private static HudiBackgroundSplitLoader loader(
             TestingLister lister,
             AsyncQueue<ConnectorSplit> queue,
@@ -436,13 +512,24 @@ class TestHudiSplitLoaderLifecycle
             AtomicReference<Throwable> failure,
             int generators)
     {
+        return loader(lister, queue, executor, partitions, throwable -> failure.compareAndSet(null, throwable), generators);
+    }
+
+    private static HudiBackgroundSplitLoader loader(
+            TestingLister lister,
+            AsyncQueue<ConnectorSplit> queue,
+            Executor executor,
+            Lazy<Map<String, Partition>> partitions,
+            Consumer<Throwable> errorListener,
+            int generators)
+    {
         var session = TestingConnectorSession.builder()
                 .setPropertyMetadata(new HudiSessionProperties(new HudiConfig().setSplitGeneratorParallelism(generators).setTargetSplitSize(DataSize.ofBytes(100)), new ParquetReaderConfig()).getSessionProperties())
                 .build();
         HudiTableHandle table = new HudiTableHandle("schema", "table", "memory:///table", COPY_ON_WRITE, List.of(), List.of(),
                 TupleDomain.all(), TupleDomain.all(), OptionalLong.empty(), "", "101");
         return new HudiBackgroundSplitLoader(session, table, lister, queue, executor, HudiSplitWeightProvider.uniformStandardWeightProvider(),
-                partitions, false, Lazy.lazily(() -> { throw new AssertionError("metadata must remain lazy"); }), failure::set);
+                partitions, false, Lazy.lazily(() -> { throw new AssertionError("metadata must remain lazy"); }), errorListener);
     }
 
     private static HudiBackgroundSplitLoader metadataTableLoader(
@@ -461,7 +548,7 @@ class TestHudiSplitLoaderLifecycle
         HiveColumnHandle partitionColumn = new HiveColumnHandle("part", 0, HIVE_STRING, VARCHAR, Optional.empty(), PARTITION_KEY, Optional.empty());
         HudiTableHandle table = HudiTestUtils.createTableHandle(metaClient, "memory:///table", List.of(partitionColumn), TupleDomain.all());
         return new HudiBackgroundSplitLoader(session, table, lister, queue, executor, HudiSplitWeightProvider.uniformStandardWeightProvider(),
-                metastorePartitions, true, metadata, failure::set);
+                metastorePartitions, true, metadata, throwable -> failure.compareAndSet(null, throwable));
     }
 
     private static HoodieTableMetaClient createPartitionedTable()
