@@ -29,6 +29,7 @@ import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
 import org.apache.hudi.avro.model.HoodieSavepointMetadata;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.HoodiePendingRollbackInfo;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
@@ -961,6 +962,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    * {@link HoodieWriteConfig#SCHEMA_ALLOW_AUTO_EVOLUTION_COLUMN_DROP} or {@link HoodieWriteConfig#AVRO_SCHEMA_VALIDATE_ENABLE}.
    */
   public void validateAlterSchema() throws SchemaCompatibilityException {
+    ZeroCopyBootstrapPartitionRegistrar.validateSchemaOnReadChange(metaClient);
     Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
     if (indexMetadata.isEmpty()
         || getActiveTimeline().getCommitsTimeline().filterCompletedInstants().empty()

@@ -448,7 +448,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload
     HoodieTable table = createTable(config);
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
-    ZeroCopyBootstrapPartitionRegistrar.validateWrite(table.getMetaClient(), metadata);
+    ZeroCopyBootstrapPartitionRegistrar.validateWrite(table.getMetaClient(), config, metadata);
 
     // Merge rolling metadata after conflict resolution, still within the lock
     mergeRollingMetadata(table, metadata);
@@ -1943,6 +1943,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   }
 
   public void commitTableChange(InternalSchema newSchema, HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.validateSchemaOnReadChange(metaClient);
     TableSchemaResolver schemaUtil = new TableSchemaResolver(metaClient);
     String historySchemaStr = schemaUtil.getTableHistorySchemaStrFromCommitMetadata().orElseGet(
         () -> SerDeHelper.inheritSchemas(getInternalSchema(schemaUtil), ""));

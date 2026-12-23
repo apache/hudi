@@ -24,7 +24,6 @@ import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
-import org.apache.hudi.common.table.timeline.InstantComparison;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.JsonUtils;
@@ -208,7 +207,8 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Writes the snapshot of the given instant, and deletes snapshots of archived instants older than this one's base.
+   * Writes the snapshot of the given instant, and deletes snapshots older than the latest one whose instant is archived.
+   * That one stays: a restore may roll back every registration still in the active timeline, and then falls back to it.
    */
   public void write(HoodieTableMetaClient metaClient, String instantTime) {
     Map<String, Object> content = new HashMap<>();
@@ -224,10 +224,10 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
         Option.of(HoodieInstantWriter.convertByteArrayToWriter(bytes)));
     if (snapshotInstant != null) {
       HoodieTimeline completed = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
-      for (String instant : listSnapshotInstants(metaClient.getStorage(), folder)) {
-        if (InstantComparison.compareTimestamps(instant, InstantComparison.LESSER_THAN, snapshotInstant) && completed.isBeforeTimelineStarts(instant)) {
-          deleteSnapshot(metaClient, instant);
-        }
+      List<String> archived = listSnapshotInstants(metaClient.getStorage(), folder).stream()
+          .filter(completed::isBeforeTimelineStarts).sorted().collect(Collectors.toList());
+      for (int i = 0; i < archived.size() - 1; i++) {
+        deleteSnapshot(metaClient, archived.get(i));
       }
     }
   }
@@ -348,8 +348,9 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Every non-hidden file of the partition directory is a data file, whatever its name. A missing directory or a
-   * subdirectory fails rather than silently leave data out.
+   * Every non-hidden file of the partition directory is a data file, whatever its name, except empty files: they hold
+   * no rows, and the metadata table does not accept them. A missing directory or a subdirectory fails rather than
+   * silently leave data out.
    */
   private static List<StoragePathInfo> listDataFiles(HoodieStorage storage, StoragePath directory, String relativePartitionPath) {
     List<StoragePathInfo> entries;
@@ -366,7 +367,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
             + entry.getPath() + "; only files directly in the partition directory are supported");
       }
     }
-    return entries;
+    return entries.stream().filter(entry -> entry.getLength() > 0).collect(Collectors.toList());
   }
 
   public Map<String, List<StoragePathInfo>> listFiles(HoodieEngineContext engineContext, Collection<String> relativePartitionPaths,

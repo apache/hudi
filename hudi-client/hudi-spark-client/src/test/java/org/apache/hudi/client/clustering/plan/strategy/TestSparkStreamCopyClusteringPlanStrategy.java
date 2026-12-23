@@ -28,6 +28,7 @@ import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
@@ -258,6 +259,7 @@ public class TestSparkStreamCopyClusteringPlanStrategy {
     FileSlice slice2 = createFileSlice(300, writeParquetFile("002", SCHEMA_ONE_FIELD));
 
     HoodieTableMetaClient metaClient = Mockito.mock(HoodieTableMetaClient.class);
+    Mockito.when(metaClient.getTableConfig()).thenReturn(new HoodieTableConfig());
     Mockito.when(table.getMetaClient()).thenReturn(metaClient);
     SyncableFileSystemView sliceView = Mockito.mock(SyncableFileSystemView.class);
     Mockito.when(table.getSliceView()).thenReturn(sliceView);

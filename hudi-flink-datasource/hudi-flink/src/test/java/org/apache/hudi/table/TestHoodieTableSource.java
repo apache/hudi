@@ -27,6 +27,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.ComplexAvroKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
@@ -64,6 +65,7 @@ import org.apache.flink.table.types.DataType;
 import org.apache.hadoop.fs.Path;
 import org.hamcrest.CoreMatchers;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.function.ThrowingSupplier;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -227,6 +229,26 @@ public class TestHoodieTableSource {
     assertThrows(
         UnsupportedOperationException.class,
         () -> tableSource.getLookupRuntimeProvider(nestedLookupContext));
+  }
+
+  @Test
+  void testEveryReadOfZeroCopyBootstrapTableIsRejected() throws Exception {
+    conf = TestConfigurations.getDefaultConf(new File(tempFile, "table").getAbsolutePath());
+    conf.set(FlinkOptions.METADATA_ENABLED, false);
+    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    TestData.registerUnreadablePartition(conf, new File(tempFile, "source"), "par5");
+    HoodieTableSource tableSource = createHoodieTableSource(conf);
+    LookupTableSource.LookupContext lookupContext = mock(LookupTableSource.LookupContext.class);
+    when(lookupContext.getKeys()).thenReturn(new int[][] {{0}});
+
+    assertCannotReadZeroCopyBootstrapTable(() -> tableSource.getScanRuntimeProvider(mock(ScanTableSource.ScanContext.class)));
+    assertCannotReadZeroCopyBootstrapTable(() -> tableSource.getLookupRuntimeProvider(lookupContext));
+    assertCannotReadZeroCopyBootstrapTable(() -> tableSource.createVectorSearchFunction(0));
+  }
+
+  private static void assertCannotReadZeroCopyBootstrapTable(Executable read) {
+    HoodieNotSupportedException e = assertThrows(HoodieNotSupportedException.class, read);
+    assertTrue(e.getMessage().contains("Flink cannot read yet"), e.getMessage());
   }
 
   @ParameterizedTest
