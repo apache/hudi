@@ -29,11 +29,13 @@ import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.{DataFrame, SaveMode, SQLContext}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
-import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlanInfo}
 import org.apache.spark.sql.execution.datasources.SaveIntoDataSourceCommand
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
 import org.apache.spark.sql.functions.{col, udf}
+import org.apache.spark.sql.hudi.analysis.HoodiePostAnalysisRule
 import org.apache.spark.sql.hudi.common.{ExclusiveSuite, HoodieSparkSqlTestBase}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.mockito.Mockito.{mock, when}
 
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -73,7 +75,7 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
           .mode("overwrite").save(tmp.getCanonicalPath)
 
         val (plan, metrics) = lastExecutionMetrics()
-        assert(plan.contains("HoodieSaveIntoDataSourceCommand"))
+        assert(plan.contains("SaveIntoDataSourceCommand"))
         assertResult("10")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
         assertResult("10")(metrics(HoodieCommandMetrics.NUM_INSERT_ROWS_KEY))
       }
@@ -97,7 +99,7 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
       override def writeDataFrame(sqlContext: SQLContext, mode: SaveMode, optParams: Map[String, String],
                                   df: DataFrame): Option[(String, String)] = None
     }
-    val command = HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, source, writeOptions(), SaveMode.Append)
+    val command = new HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, source, writeOptions(), SaveMode.Append)
     assert(command.run(spark).isEmpty)
     assert(command.metrics.values.forall(_.isZero))
   }
@@ -118,7 +120,7 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
         .mode("append").save(path)
       assertResult(0L)(calls.value)
       val (plan, metrics) = lastExecutionMetrics()
-      assert(plan.contains("HoodieSaveIntoDataSourceCommand"))
+      assert(plan.contains("SaveIntoDataSourceCommand"))
       assertResult("0")(metrics(HoodieCommandMetrics.NUM_WRITE_ROWS_KEY))
       assertResult(Seq("1"))(spark.read.format("hudi").load(path).select("p").distinct().collect().map(_.getString(0)).toSeq)
 
@@ -139,7 +141,7 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
 
         val path = s"${tmp.getCanonicalPath}/hudi"
         df.write.format("hudi").options(opts).mode("overwrite").save(path)
-        assert(lastExecutionMetrics()._1.contains("HoodieSaveIntoDataSourceCommand"))
+        assert(lastExecutionMetrics()._1.contains("SaveIntoDataSourceCommand"))
         val nativePath = s"${tmp.getCanonicalPath}/native"
         SaveIntoDataSourceCommand(df.queryExecution.analyzed, new DefaultSource, opts + ("path" -> nativePath), SaveMode.Overwrite).run(spark)
 
@@ -172,7 +174,7 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
                                       df: DataFrame): Option[(String, String)] =
             super.writeDataFrame(sqlContext, mode, optParams, df).map(reported)
         }
-        HoodieSaveIntoDataSourceCommand(query, source, writeOptions("path" -> path), SaveMode.Append).run(spark)
+        new HoodieSaveIntoDataSourceCommand(query, source, writeOptions("path" -> path), SaveMode.Append).run(spark)
       }
       write { case (_, instant) => (s"$path/missing_table", instant) }
       assertResult(1)(completedCommits(path))
@@ -187,7 +189,7 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
         override def writeDataFrame(sqlContext: SQLContext, mode: SaveMode, optParams: Map[String, String],
                                     df: DataFrame): Option[(String, String)] = throw new HoodieException("write failed")
       }
-      val command = HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, source,
+      val command = new HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, source,
         writeOptions("path" -> tmp.getCanonicalPath), SaveMode.Append)
       assertResult("write failed")(intercept[HoodieException](command.run(spark)).getMessage)
     }
@@ -213,13 +215,13 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
       }
       def planInfo(info: SparkPlanInfo): Seq[String] = info.simpleString +: (info.metadata.values.toSeq ++ info.children.flatMap(planInfo))
       val published = events.asScala.toSeq.flatMap(e => e.physicalPlanDescription +: planInfo(e.sparkPlanInfo))
-      assert(published.exists(_.contains("HoodieSaveIntoDataSourceCommand")))
+      assert(published.exists(_.contains("SaveIntoDataSourceCommand")))
 
       val query = spark.range(1).queryExecution.analyzed
       val opts = CaseInsensitiveMap(writeOptions(secrets.toSeq: _*))
       def printed(command: LogicalPlan): Seq[String] =
         Seq(command.toString, command.treeString, command.simpleString(100), command.verboseString(100), command.toJSON)
-      val command = printed(HoodieSaveIntoDataSourceCommand(query, new DefaultSource, opts, SaveMode.Append))
+      val command = printed(new HoodieSaveIntoDataSourceCommand(query, new DefaultSource, opts, SaveMode.Append))
       val native = printed(SaveIntoDataSourceCommand(query, new DefaultSource, opts, SaveMode.Append))
 
       (published ++ command).foreach(text => secrets.values.foreach(secret => assert(!text.contains(secret))))
@@ -229,7 +231,7 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
   }
 
   test("cloning the command keeps the options case-insensitive") {
-    val command = HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, new DefaultSource,
+    val command = new HoodieSaveIntoDataSourceCommand(spark.range(1).queryExecution.analyzed, new DefaultSource,
       CaseInsensitiveMap(Map("Some.Key" -> "x")), SaveMode.Append)
     val cloned = command.clone().asInstanceOf[HoodieSaveIntoDataSourceCommand].options
     Seq("Some.Key", "some.key", "SOME.KEY").foreach(key => assertResult(Some("x"))(cloned.get(key)))
@@ -262,6 +264,42 @@ class TestHoodieCommandMetrics extends HoodieSparkSqlTestBase with ExclusiveSuit
       assertResult(8)(results.head._2.size)
       assertResult(results.head)(results(1))
     }
+  }
+
+  test("DataFrame writer still exposes Spark's save command to query listeners") {
+    withTempDir { tmp =>
+      val plans = new ConcurrentLinkedQueue[LogicalPlan]()
+      val listener = new QueryExecutionListener {
+        override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+          plans.add(qe.analyzed)
+          plans.add(qe.optimizedPlan)
+        }
+        override def onFailure(funcName: String, qe: QueryExecution, exception: Exception): Unit = {}
+      }
+      spark.listenerManager.register(listener)
+      try {
+        spark.range(1).selectExpr("id", "id as v").write.format("hudi").options(writeOptions()).mode("overwrite").save(tmp.getCanonicalPath)
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+      } finally {
+        spark.listenerManager.unregister(listener)
+      }
+      val saves = plans.asScala.collect { case command: SaveIntoDataSourceCommand => command }.toSeq
+      assertResult(2)(saves.size)
+      saves.foreach { command =>
+        assert(command.isInstanceOf[HoodieSaveIntoDataSourceCommand])
+        assertResult("SaveIntoDataSourceCommand")(command.nodeName)
+        assertResult(Some(tmp.getCanonicalPath))(command.options.get("path"))
+        assertResult(Seq("id", "v"))(command.query.output.map(_.name))
+      }
+    }
+  }
+
+  test("the analysis rule rewrites Spark's save command once") {
+    val rule = HoodiePostAnalysisRule(spark)
+    val query = spark.range(1).queryExecution.analyzed
+    val rewritten = rule(SaveIntoDataSourceCommand(query, new DefaultSource, writeOptions(), SaveMode.Append))
+    assert(rewritten.isInstanceOf[HoodieSaveIntoDataSourceCommand])
+    assert(rule(rewritten) eq rewritten)
   }
 
   test("MERGE INTO reports commit metrics") {

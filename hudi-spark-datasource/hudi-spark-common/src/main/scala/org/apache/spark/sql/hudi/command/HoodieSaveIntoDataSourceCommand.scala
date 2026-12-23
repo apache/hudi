@@ -23,7 +23,6 @@ import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession, SQLContext}
-import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.datasources.SaveIntoDataSourceCommand
@@ -34,14 +33,17 @@ import scala.util.control.NonFatal
 
 // scalastyle:off no.clone
 /**
- * Runs Spark's [[SaveIntoDataSourceCommand]] for `df.write.format("hudi")` and reports the commit metrics in the Spark UI.
+ * Spark's [[SaveIntoDataSourceCommand]] for `df.write.format("hudi")` that also reports the commit metrics in the Spark UI.
+ * It stays a subclass so tools matching on Spark's command, such as lineage listeners, still recognize the write.
  */
-case class HoodieSaveIntoDataSourceCommand(query: LogicalPlan,
-                                           dataSource: DefaultSource,
-                                           options: Map[String, String],
-                                           mode: SaveMode) extends HoodieLeafRunnableCommand {
+class HoodieSaveIntoDataSourceCommand(sourceQuery: LogicalPlan,
+                                      hudiSource: DefaultSource,
+                                      writeOptions: Map[String, String],
+                                      saveMode: SaveMode)
+  extends SaveIntoDataSourceCommand(sourceQuery, hudiSource, writeOptions, saveMode) {
 
-  override def innerChildren: Seq[QueryPlan[_]] = Seq(query)
+  // Tools also match on the node name.
+  override def nodeName: String = "SaveIntoDataSourceCommand"
 
   override lazy val metrics: Map[String, SQLMetric] = HoodieCommandMetrics.metrics
 
@@ -52,7 +54,7 @@ case class HoodieSaveIntoDataSourceCommand(query: LogicalPlan,
                                   mode: SaveMode,
                                   parameters: Map[String, String],
                                   data: DataFrame): BaseRelation = {
-        commit = dataSource.writeDataFrame(sqlContext, mode, parameters, data)
+        commit = hudiSource.writeDataFrame(sqlContext, mode, parameters, data)
         new HoodieEmptyRelation(sqlContext, data.schema)
       }
     }
@@ -82,7 +84,7 @@ case class HoodieSaveIntoDataSourceCommand(query: LogicalPlan,
     }
   }
 
-  // The default clone turns the CaseInsensitiveMap options into a plain map.
-  override def clone(): LogicalPlan = HoodieSaveIntoDataSourceCommand(query.clone(), dataSource, options, mode)
+  // Spark's clone would return its own command and drop the metrics.
+  override def clone(): LogicalPlan = new HoodieSaveIntoDataSourceCommand(query.clone(), hudiSource, options, mode)
 }
 // scalastyle:on no.clone

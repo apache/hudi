@@ -689,8 +689,9 @@ case class HoodiePostAnalysisRule(sparkSession: SparkSession) extends Rule[Logic
   override def apply(plan: LogicalPlan): LogicalPlan = {
     plan match {
       // Rewrite df.write.format("hudi") so the commit metrics show in the UI
-      case SaveIntoDataSourceCommand(query, dataSource: DefaultSource, options, mode) if query.resolved =>
-        HoodieSaveIntoDataSourceCommand(query, dataSource, options, mode)
+      case SaveIntoDataSourceCommand(query, dataSource: DefaultSource, options, mode)
+        if query.resolved && !plan.isInstanceOf[HoodieSaveIntoDataSourceCommand] =>
+        new HoodieSaveIntoDataSourceCommand(query, dataSource, options, mode)
       // Rewrite the CreateDataSourceTableCommand to CreateHoodieTableCommand
       case CreateDataSourceTableCommand(table, ignoreIfExists)
         if sparkAdapter.isHoodieTable(table) =>
