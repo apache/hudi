@@ -24,7 +24,6 @@ import io.trino.plugin.hive.util.AsyncQueue;
 import io.trino.plugin.hive.util.ThrottledAsyncQueue;
 import io.trino.plugin.hudi.partition.HudiPartitionInfo;
 import io.trino.plugin.hudi.query.HudiDirectoryLister;
-import io.trino.plugin.hudi.query.HudiSnapshotDirectoryLister;
 import io.trino.plugin.hudi.split.HudiBackgroundSplitLoader;
 import io.trino.plugin.hudi.split.HudiSplitWeightProvider;
 import io.trino.spi.TrinoException;
@@ -38,14 +37,12 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.testing.TestingConnectorSession;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieTableType;
-import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.common.util.Lazy;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 
-import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -311,41 +308,6 @@ public class TestHudiSplitSource
         finally {
             release.countDown();
         }
-    }
-
-    @Test
-    public void testCloseUninitializedSnapshotLister()
-            throws Exception
-    {
-        Lazy<HoodieTableMetadata> metadata = Lazy.lazily(() -> {
-            throw new AssertionError("metadata must remain lazy");
-        });
-        try (HudiSnapshotDirectoryLister lister = new HudiSnapshotDirectoryLister(
-                SESSION, createTableHandle(TupleDomain.all(), TupleDomain.all()), false, metadata)) {
-            // Neither a metaclient nor a filesystem is installed on this handle.
-        }
-        assertThat(metadata.isInitialized()).isFalse();
-    }
-
-    @Test
-    public void testCloseMetadataInitializedWithoutFilesystemView()
-            throws Exception
-    {
-        AtomicInteger closes = new AtomicInteger();
-        HoodieTableMetadata metadata = (HoodieTableMetadata) Proxy.newProxyInstance(
-                HoodieTableMetadata.class.getClassLoader(), new Class<?>[] {HoodieTableMetadata.class},
-                (proxy, method, args) -> {
-                    if (method.getName().equals("close")) {
-                        closes.incrementAndGet();
-                        return null;
-                    }
-                    throw new AssertionError("Unexpected metadata call: " + method.getName());
-                });
-        try (HudiSnapshotDirectoryLister lister = new HudiSnapshotDirectoryLister(
-                SESSION, createTableHandle(TupleDomain.all(), TupleDomain.all()), false, Lazy.eagerly(metadata))) {
-            // Partition discovery can initialize metadata before a filesystem view is needed.
-        }
-        assertThat(closes).hasValue(1);
     }
 
     private Optional<HudiBackgroundSplitLoader> createLoader(AsyncQueue<ConnectorSplit> queue, Lazy<Map<String, Partition>> partitions, Consumer<Throwable> errorListener)

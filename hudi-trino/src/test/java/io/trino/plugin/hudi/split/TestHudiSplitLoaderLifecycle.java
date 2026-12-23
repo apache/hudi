@@ -14,8 +14,10 @@
 package io.trino.plugin.hudi.split;
 
 import io.airlift.units.DataSize;
+import io.trino.filesystem.memory.MemoryFileSystem;
 import io.trino.metastore.Partition;
 import io.trino.metastore.StorageFormat;
+import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.util.AsyncQueue;
 import io.trino.plugin.hudi.HudiConfig;
@@ -24,31 +26,45 @@ import io.trino.plugin.hudi.HudiSplit;
 import io.trino.plugin.hudi.HudiTableHandle;
 import io.trino.plugin.hudi.partition.HudiPartitionInfo;
 import io.trino.plugin.hudi.query.HudiDirectoryLister;
+import io.trino.plugin.hudi.storage.TrinoStorageConfiguration;
+import io.trino.plugin.hudi.testing.HudiTestUtils;
 import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.testing.TestingConnectorSession;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieFileGroupId;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Lazy;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Queue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static io.trino.metastore.HiveType.HIVE_STRING;
+import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.PARTITION_KEY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.hudi.common.model.HoodieTableType.COPY_ON_WRITE;
@@ -161,6 +177,102 @@ class TestHudiSplitLoaderLifecycle
     }
 
     @Test
+    void testMetadataTablePartitionDiscoveryStartsListing()
+            throws Exception
+    {
+        TestingLister lister = new TestingLister()
+        {
+            @Override
+            public List<FileSlice> listStatus(HudiPartitionInfo partition, boolean useIndex)
+            {
+                super.listStatus(partition, useIndex);
+                // The table has no commits to create splits for
+                return List.of();
+            }
+        };
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (ExecutorService executor = newSingleThreadExecutor()) {
+            AsyncQueue<ConnectorSplit> queue = new AsyncQueue<>(100, executor);
+            HudiBackgroundSplitLoader loader = metadataTableLoader(lister, queue, executor, Lazy.lazily(TestHudiSplitLoaderLifecycle::createPartitionedTable),
+                    Lazy.eagerly(metadata(() -> List.of("part=first", "part=second"))), Lazy.lazily(() -> { throw new AssertionError("metastore must not be read"); }), failure);
+            loader.run();
+            executor.submit(() -> {}).get(5, SECONDS);
+            assertThat(failure).hasNullValue();
+            assertThat(lister.listed).containsExactlyInAnyOrder("part=first", "part=second");
+            assertThat(loader.isFinished()).isTrue();
+            assertThat(lister.closes).isEqualTo(1);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(MetadataTableListing.class)
+    void testCloseDuringMetadataTablePartitionDiscoveryDoesNotStartListing(MetadataTableListing listing)
+            throws Exception
+    {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Lazy<HoodieTableMetadata> metadata = Lazy.eagerly(metadata(() -> {
+            entered.countDown();
+            await(release);
+            return switch (listing) {
+                case PARTITIONS -> List.of("part=first", "part=second");
+                // Both make an active loader list the partitions of the metastore instead
+                case EMPTY -> List.of();
+                case FAILURE -> throw new IOException("metadata table is corrupted");
+            };
+        }));
+        assertCloseDuringDiscoveryDoesNotStartListing(entered, release, Lazy.lazily(TestHudiSplitLoaderLifecycle::createPartitionedTable), metadata);
+    }
+
+    @Test
+    void testCloseBeforeMetadataTablePartitionDiscoveryDoesNotReadMetadata()
+            throws Exception
+    {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Lazy<HoodieTableMetaClient> metaClient = Lazy.lazily(() -> {
+            entered.countDown();
+            await(release);
+            return createPartitionedTable();
+        });
+        Lazy<HoodieTableMetadata> metadata = Lazy.lazily(() -> metadata(List::of));
+        assertCloseDuringDiscoveryDoesNotStartListing(entered, release, metaClient, metadata);
+        assertThat(metadata.isInitialized()).isFalse();
+    }
+
+    private static void assertCloseDuringDiscoveryDoesNotStartListing(
+            CountDownLatch entered,
+            CountDownLatch release,
+            Lazy<HoodieTableMetaClient> metaClient,
+            Lazy<HoodieTableMetadata> metadata)
+            throws Exception
+    {
+        TestingLister lister = new TestingLister();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Lazy<Map<String, Partition>> metastorePartitions = Lazy.lazily(() -> partitions().get());
+        try (ExecutorService executor = newSingleThreadExecutor()) {
+            AsyncQueue<ConnectorSplit> queue = new AsyncQueue<>(100, executor);
+            HudiBackgroundSplitLoader loader = metadataTableLoader(lister, queue, executor, metaClient, metadata, metastorePartitions, failure);
+            var running = executor.submit(loader);
+            try {
+                assertThat(entered.await(5, SECONDS)).isTrue();
+                loader.close();
+                assertThat(lister.closes).isZero();
+            }
+            finally {
+                release.countDown();
+            }
+            running.get(5, SECONDS);
+            executor.submit(() -> {}).get(5, SECONDS);
+            assertThat(metastorePartitions.isInitialized()).isFalse();
+            assertThat(lister.listed).isEmpty();
+            assertThat(lister.closes).isEqualTo(1);
+            assertThat(loader.isFinished()).isTrue();
+            assertThat(failure).hasNullValue();
+        }
+    }
+
+    @Test
     void testCloseWaitsForActiveListing()
             throws Exception
     {
@@ -265,6 +377,28 @@ class TestHudiSplitLoaderLifecycle
     }
 
     @Test
+    void testCloseErrorIsReported()
+    {
+        TestingExecutor executor = new TestingExecutor();
+        TestingLister lister = new TestingLister()
+        {
+            @Override
+            public void close()
+            {
+                throw new NoClassDefFoundError("close failed");
+            }
+        };
+        AsyncQueue<ConnectorSplit> queue = new AsyncQueue<>(100, executor);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (HudiBackgroundSplitLoader loader = loader(lister, queue, executor, partitions(), failure)) {
+            loader.run();
+            executor.runAll();
+            assertThat(failure.get()).isInstanceOf(NoClassDefFoundError.class).hasMessage("close failed");
+            assertThat(loader.isFinished()).isTrue();
+        }
+    }
+
+    @Test
     void testRejectedResumptionClosesResources()
     {
         TestingExecutor executor = new TestingExecutor();
@@ -311,6 +445,52 @@ class TestHudiSplitLoaderLifecycle
                 partitions, false, Lazy.lazily(() -> { throw new AssertionError("metadata must remain lazy"); }), failure::set);
     }
 
+    private static HudiBackgroundSplitLoader metadataTableLoader(
+            TestingLister lister,
+            AsyncQueue<ConnectorSplit> queue,
+            Executor executor,
+            Lazy<HoodieTableMetaClient> metaClient,
+            Lazy<HoodieTableMetadata> metadata,
+            Lazy<Map<String, Partition>> metastorePartitions,
+            AtomicReference<Throwable> failure)
+    {
+        // Partition stats pruning would load the meta client in the constructor of the loader
+        var session = TestingConnectorSession.builder()
+                .setPropertyMetadata(new HudiSessionProperties(new HudiConfig().setPartitionStatsIndexEnabled(false), new ParquetReaderConfig()).getSessionProperties())
+                .build();
+        HiveColumnHandle partitionColumn = new HiveColumnHandle("part", 0, HIVE_STRING, VARCHAR, Optional.empty(), PARTITION_KEY, Optional.empty());
+        HudiTableHandle table = HudiTestUtils.createTableHandle(metaClient, "memory:///table", List.of(partitionColumn), TupleDomain.all());
+        return new HudiBackgroundSplitLoader(session, table, lister, queue, executor, HudiSplitWeightProvider.uniformStandardWeightProvider(),
+                metastorePartitions, true, metadata, failure::set);
+    }
+
+    private static HoodieTableMetaClient createPartitionedTable()
+    {
+        try {
+            return HoodieTableMetaClient.newTableBuilder()
+                    .setTableName("table")
+                    .setTableType(COPY_ON_WRITE)
+                    .setPartitionFields("part")
+                    .setHiveStylePartitioningEnable(true)
+                    .initTable(new TrinoStorageConfiguration(new MemoryFileSystem()), "memory:///table");
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static HoodieTableMetadata metadata(Callable<List<String>> partitionPaths)
+    {
+        return (HoodieTableMetadata) Proxy.newProxyInstance(
+                HoodieTableMetadata.class.getClassLoader(), new Class<?>[] {HoodieTableMetadata.class},
+                (_, method, _) -> {
+                    if (method.getName().equals("getAllPartitionPaths")) {
+                        return partitionPaths.call();
+                    }
+                    throw new AssertionError("Unexpected metadata call: " + method.getName());
+                });
+    }
+
     private static Lazy<Map<String, Partition>> partitions()
     {
         return partitions("first", "second");
@@ -336,6 +516,13 @@ class TestHudiSplitLoaderLifecycle
             Thread.currentThread().interrupt();
             throw new RuntimeException(e);
         }
+    }
+
+    private enum MetadataTableListing
+    {
+        PARTITIONS,
+        EMPTY,
+        FAILURE,
     }
 
     private static class TestingExecutor

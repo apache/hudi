@@ -58,20 +58,30 @@ public class HudiRecordLevelIndexSupport
 
     public static final String DEFAULT_COLUMN_VALUE_SEPARATOR = ":";
     public static final String DEFAULT_RECORD_KEY_PARTS_SEPARATOR = ",";
-    private final CompletableFuture<Optional<Set<String>>> relevantFileIdsFuture;
+    private final CompletableFuture<Optional<Set<String>>> relevantFileIdsFuture = new CompletableFuture<>();
+    private final Lazy<HoodieTableMetadata> lazyTableMetadata;
+    private final TupleDomain<String> regularColumnPredicates;
     private final Duration recordIndexWaitTimeout;
-    private final long futureStartTimeMs;
+    private volatile long futureStartTimeMs;
 
     public HudiRecordLevelIndexSupport(ConnectorSession session, SchemaTableName schemaTableName, Lazy<HoodieTableMetaClient> lazyMetaClient, Lazy<HoodieTableMetadata> lazyTableMetadata, TupleDomain<String> regularColumnPredicates)
     {
         super(log, schemaTableName, lazyMetaClient);
+        this.lazyTableMetadata = lazyTableMetadata;
+        this.regularColumnPredicates = regularColumnPredicates;
         this.recordIndexWaitTimeout = getRecordIndexWaitTimeout(session);
+    }
+
+    @Override
+    public CompletableFuture<?> startLookup()
+    {
+        this.futureStartTimeMs = System.currentTimeMillis();
         if (regularColumnPredicates.isAll()) {
             log.debug("Predicates cover all data, skipping record level index lookup.");
-            this.relevantFileIdsFuture = CompletableFuture.completedFuture(Optional.empty());
+            relevantFileIdsFuture.complete(Optional.empty());
         }
         else {
-            this.relevantFileIdsFuture = CompletableFuture.supplyAsync(() -> {
+            relevantFileIdsFuture.completeAsync(() -> {
                 HoodieTimer timer = HoodieTimer.start();
                 Option<String[]> recordKeyFieldsOpt = lazyMetaClient.get().getTableConfig().getRecordKeyFields();
                 if (recordKeyFieldsOpt.isEmpty() || recordKeyFieldsOpt.get().length == 0) {
@@ -113,7 +123,7 @@ public class HudiRecordLevelIndexSupport
                 return Optional.of(relevantFiles);
             });
         }
-        this.futureStartTimeMs = System.currentTimeMillis();
+        return relevantFileIdsFuture;
     }
 
     @Override

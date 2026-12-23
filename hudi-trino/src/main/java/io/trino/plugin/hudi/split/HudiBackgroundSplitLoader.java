@@ -238,11 +238,12 @@ public class HudiBackgroundSplitLoader
         if (!resourcesClosed.compareAndSet(false, true)) {
             return;
         }
-        // Partition discovery and all generators have exited, including any active MDT/index read.
+        // Partition discovery and all generators have exited. An index lookup they stopped waiting for can
+        // still run: the directory lister keeps the shared metadata open for it.
         try {
             hudiDirectoryLister.close();
         }
-        catch (Exception e) {
+        catch (Throwable e) {
             fail(e);
         }
         finally {

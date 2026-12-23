@@ -13,10 +13,12 @@
  */
 package io.trino.plugin.hudi.query;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.Closer;
 import io.airlift.log.Logger;
 import io.trino.plugin.hudi.HudiTableHandle;
+import io.trino.plugin.hudi.HudiUtil;
 import io.trino.plugin.hudi.partition.HudiPartitionInfo;
 import io.trino.plugin.hudi.query.index.HudiIndexSupport;
 import io.trino.plugin.hudi.query.index.IndexSupportFactory;
@@ -33,10 +35,12 @@ import org.apache.hudi.metadata.HoodieTableMetadata;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.trino.plugin.hudi.HudiUtil.getFileSystemView;
 
 public class HudiSnapshotDirectoryLister
         implements HudiDirectoryLister
@@ -46,6 +50,7 @@ public class HudiSnapshotDirectoryLister
     private final Lazy<HoodieTableFileSystemView> lazyFileSystemView;
     private final Lazy<HoodieTableMetadata> lazyTableMetadata;
     private final Optional<HudiIndexSupport> indexSupportOpt;
+    private final CompletableFuture<?> indexLookup;
     private HoodieTableFileSystemView metadataFileSystemView;
 
     public HudiSnapshotDirectoryLister(
@@ -53,6 +58,19 @@ public class HudiSnapshotDirectoryLister
             HudiTableHandle tableHandle,
             boolean enableMetadataTable,
             Lazy<HoodieTableMetadata> lazyTableMetadata)
+    {
+        this(session, tableHandle, enableMetadataTable, lazyTableMetadata,
+                HudiUtil::getFileSystemView, HudiSnapshotDirectoryLister::createDirectListingFileSystemView);
+    }
+
+    @VisibleForTesting
+    HudiSnapshotDirectoryLister(
+            ConnectorSession session,
+            HudiTableHandle tableHandle,
+            boolean enableMetadataTable,
+            Lazy<HoodieTableMetadata> lazyTableMetadata,
+            BiFunction<HoodieTableMetadata, HoodieTableMetaClient, HoodieTableFileSystemView> metadataViewFactory,
+            Function<HoodieTableMetaClient, HoodieTableFileSystemView> directListingViewFactory)
     {
         this.tableHandle = tableHandle;
         this.lazyTableMetadata = lazyTableMetadata;
@@ -62,7 +80,7 @@ public class HudiSnapshotDirectoryLister
             HoodieTableMetaClient metaClient = tableHandle.getMetaClient();
             HoodieTableFileSystemView fileSystemView;
             try {
-                fileSystemView = getFileSystemView(lazyTableMetadata.get(), metaClient);
+                fileSystemView = metadataViewFactory.apply(lazyTableMetadata.get(), metaClient);
                 metadataFileSystemView = fileSystemView;
                 if (enableMetadataTable) {
                     fileSystemView.loadAllPartitions();
@@ -76,7 +94,7 @@ public class HudiSnapshotDirectoryLister
                 // index supports still read through.
                 log.error(e, "Failed to load the file system view of table %s via the metadata table, falling back to direct file listing",
                         schemaTableName);
-                fileSystemView = createDirectListingFileSystemView(metaClient);
+                fileSystemView = directListingViewFactory.apply(metaClient);
             }
             log.info("Created file system view of table %s in %s ms", schemaTableName, timer.endTimer());
             return fileSystemView;
@@ -85,6 +103,8 @@ public class HudiSnapshotDirectoryLister
         Lazy<HoodieTableMetaClient> lazyMetaClient = Lazy.lazily(tableHandle::getMetaClient);
         this.indexSupportOpt = enableMetadataTable ?
                 IndexSupportFactory.createIndexSupport(tableHandle, lazyMetaClient, lazyTableMetadata, tableHandle.getRegularPredicates(), session) : Optional.empty();
+        this.indexLookup = indexSupportOpt.map(HudiIndexSupport::startLookup)
+                .orElseGet(() -> CompletableFuture.completedFuture(null));
     }
 
     /**
@@ -125,6 +145,26 @@ public class HudiSnapshotDirectoryLister
 
     @Override
     public void close()
+            throws IOException
+    {
+        if (indexLookup.isDone()) {
+            closeResources();
+            return;
+        }
+        // The caller has stopped waiting for the index lookup, because it timed out or the query was cancelled,
+        // but the lookup can still read or even initialize the shared metadata. Close the metadata once the lookup
+        // exits instead of blocking the caller. The scan is over by then, so a failure can only be logged.
+        indexLookup.whenComplete((_, _) -> {
+            try {
+                closeResources();
+            }
+            catch (Throwable e) {
+                log.warn(e, "Failed to close the metadata of table %s after the index lookup", tableHandle.getSchemaTableName());
+            }
+        });
+    }
+
+    private void closeResources()
             throws IOException
     {
         try (Closer closer = Closer.create()) {
