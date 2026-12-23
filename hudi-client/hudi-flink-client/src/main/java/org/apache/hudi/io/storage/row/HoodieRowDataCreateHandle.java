@@ -31,6 +31,7 @@ import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.IOType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
@@ -49,7 +50,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
-import org.apache.flink.table.types.logical.RowType;
 import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
@@ -203,18 +203,17 @@ public class HoodieRowDataCreateHandle implements Serializable {
     if (eventTimeField == null || eventTimeField.isEmpty()) {
       return null;
     }
-    // Convert only when the field is configured: handles are created for every partition and file roll.
-    RowType rowType = HoodieSchemaConverter.convertToRowType(writerSchema);
-    int index = rowType.getFieldIndex(eventTimeField);
-    if (index < 0) {
+    // Convert only this field, not the whole row: handles are created for every partition and file roll.
+    Option<HoodieSchemaField> field = writerSchema.getField(eventTimeField);
+    if (field.isEmpty()) {
       log.warn("Event time field '{}' configured but not found in schema. Event time metrics will be unavailable.",
           eventTimeField);
       return null;
     }
-    LogicalType type = rowType.getTypeAt(index);
+    LogicalType type = HoodieSchemaConverter.convertToDataType(field.get().schema()).getLogicalType();
     LogicalTypeRoot root = type.getTypeRoot();
     if (root == LogicalTypeRoot.DOUBLE || root == LogicalTypeRoot.BIGINT) {
-      return RowData.createFieldGetter(type, index);
+      return RowData.createFieldGetter(type, field.get().pos());
     }
     log.warn("Event time field '{}' has unsupported type {}. Only DOUBLE and BIGINT are supported. "
         + "Event time metrics will be unavailable.", eventTimeField, root);

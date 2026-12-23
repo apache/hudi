@@ -58,9 +58,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
@@ -87,7 +87,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -328,8 +327,9 @@ public class TestHoodieRowDataCreateHandle extends HoodieFlinkClientTestHarness 
   }
 
   @ParameterizedTest
-  @CsvSource(value = {"NULL,0", "'',0", "event_time,1"}, nullValues = "NULL")
-  void testSchemaConvertedOnlyForConfiguredEventTime(String eventTimeField, int conversions) {
+  @NullAndEmptySource
+  @ValueSource(strings = {"event_time", "missing"})
+  void testEventTimeSetupDoesNotConvertRowSchema(String eventTimeField) {
     HoodieSchema schema = HoodieSchemaConverter.convertToSchema(
         DataTypes.ROW(DataTypes.FIELD("event_time", DataTypes.BIGINT())).notNull().getLogicalType());
     HoodieWriteConfig config = createConfig(schema, eventTimeField);
@@ -346,7 +346,7 @@ public class TestHoodieRowDataCreateHandle extends HoodieFlinkClientTestHarness 
           return mock(HoodieRowDataFileWriter.class);
         }
       };
-      converter.verify(() -> HoodieSchemaConverter.convertToRowType(any()), times(conversions));
+      converter.verify(() -> HoodieSchemaConverter.convertToRowType(any()), never());
     }
   }
 
