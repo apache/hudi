@@ -18,6 +18,8 @@
 
 package org.apache.hudi.common.model;
 
+import java.util.Locale;
+
 /**
  * The supported action types.
  */
@@ -33,7 +35,7 @@ public enum ActionType {
   clustering;
 
   public static boolean isCommitActionType(String actionTypeStr) {
-    ActionType actionType = ActionType.valueOf(actionTypeStr.toLowerCase());
+    ActionType actionType = ActionType.valueOf(actionTypeStr.toLowerCase(Locale.ROOT));
     return actionType == commit || actionType == replacecommit || actionType == deltacommit;
   }
 }

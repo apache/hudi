@@ -22,6 +22,7 @@ package org.apache.hudi.core.index.secondary;
 import org.apache.hudi.exception.HoodieIndexException;
 
 import java.util.Arrays;
+import java.util.Locale;
 
 /**
  * Type of secondary index.
@@ -49,7 +50,7 @@ public enum SecondaryIndexType {
 
   public static SecondaryIndexType of(String indexType) {
     return Arrays.stream(SecondaryIndexType.values())
-        .filter(t -> t.name().equals(indexType.toUpperCase()))
+        .filter(t -> t.name().equals(indexType.toUpperCase(Locale.ROOT)))
         .findAny()
         .orElseThrow(() ->
             new HoodieIndexException("Unknown hoodie index type:" + indexType));

@@ -24,6 +24,7 @@ import org.apache.hudi.common.util.StringUtils;
 
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -95,6 +96,6 @@ public enum HoodieFileFormat {
     if (StringUtils.isNullOrEmpty(fileFormat)) {
       return null;
     }
-    return HoodieFileFormat.valueOf(fileFormat.toUpperCase());
+    return HoodieFileFormat.valueOf(fileFormat.toUpperCase(Locale.ROOT));
   }
 }

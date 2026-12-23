@@ -34,6 +34,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
@@ -113,7 +114,7 @@ public class ConfigProperty<T> implements Serializable {
   }
 
   private boolean isValid(String value) {
-    return validValues == null || validValues.isEmpty() || validValues.contains(value.toUpperCase());
+    return validValues == null || validValues.isEmpty() || validValues.contains(value.toUpperCase(Locale.ROOT));
   }
 
   public List<String> getAlternatives() {
@@ -134,7 +135,7 @@ public class ConfigProperty<T> implements Serializable {
       return false;
     }
     if (defaultValue() instanceof String) {
-      return f.getName().equals(((String) defaultValue()).toUpperCase());
+      return f.getName().equals(((String) defaultValue()).toUpperCase(Locale.ROOT));
     }
     return Enum.valueOf(e, f.getName()).equals(defaultValue());
   }

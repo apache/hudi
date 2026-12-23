@@ -84,7 +84,7 @@ public class HiveSchemaUtil {
     Set<String> tableColumns = new HashSet<>();
 
     for (Map.Entry<String, String> field : tableSchema.entrySet()) {
-      String fieldName = field.getKey().toLowerCase();
+      String fieldName = field.getKey().toLowerCase(Locale.ROOT);
       String tickSurroundedFieldName = tickSurround(fieldName);
       if (!isFieldExistsInSchema(newTableSchema, tickSurroundedFieldName) && !partitionKeys.contains(fieldName)) {
         schemaDiffBuilder.deleteTableColumn(fieldName);
@@ -114,7 +114,7 @@ public class HiveSchemaUtil {
     }
 
     for (Map.Entry<String, String> entry : newTableSchema.entrySet()) {
-      if (!tableColumns.contains(entry.getKey().toLowerCase())) {
+      if (!tableColumns.contains(entry.getKey().toLowerCase(Locale.ROOT))) {
         schemaDiffBuilder.addTableColumn(entry.getKey(), entry.getValue());
       }
     }
@@ -125,7 +125,7 @@ public class HiveSchemaUtil {
 
   private static String getExpectedType(Map<String, String> newTableSchema, String fieldName) {
     for (Map.Entry<String, String> entry : newTableSchema.entrySet()) {
-      if (entry.getKey().toLowerCase().equals(fieldName)) {
+      if (entry.getKey().toLowerCase(Locale.ROOT).equals(fieldName)) {
         return entry.getValue();
       }
     }
@@ -134,7 +134,7 @@ public class HiveSchemaUtil {
 
   private static boolean isFieldExistsInSchema(Map<String, String> newTableSchema, String fieldName) {
     for (String entry : newTableSchema.keySet()) {
-      if (entry.toLowerCase().equals(fieldName)) {
+      if (entry.toLowerCase(Locale.ROOT).equals(fieldName)) {
         return true;
       }
     }
@@ -200,7 +200,7 @@ public class HiveSchemaUtil {
    */
   public static List<FieldSchema> convertMapSchemaToHiveFieldSchema(LinkedHashMap<String, String> schema, HiveSyncConfig syncConfig) {
     return schema.keySet().stream()
-        .map(key -> new FieldSchema(key, schema.get(key).toLowerCase(), ""))
+        .map(key -> new FieldSchema(key, schema.get(key).toLowerCase(Locale.ROOT), ""))
         .filter(field -> !syncConfig.getSplitStrings(META_SYNC_PARTITION_FIELDS).contains(field.getName()))
         .collect(Collectors.toList());
   }
