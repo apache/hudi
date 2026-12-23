@@ -57,6 +57,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -343,6 +344,7 @@ public class TestHoodieStaticSplitEnumerator {
 
   @Test
   public void testGlobalProviderSignalsNoMoreSplitsOnlyWhenPoolEmpty() {
+    context = spy(context);
     GlobalHoodieSplitProvider globalProvider = new GlobalHoodieSplitProvider();
     HoodieStaticSplitEnumerator globalEnumerator =
         new HoodieStaticSplitEnumerator("test-table", context, globalProvider);
@@ -355,6 +357,7 @@ public class TestHoodieStaticSplitEnumerator {
     globalEnumerator.handleSplitRequest(0, "localhost"); // reader 0 takes the only split
     globalEnumerator.handleSplitRequest(1, "localhost"); // reader 1 finds the shared pool empty
 
+    verify(context, never()).registeredReaders();
     assertTrue(context.getAssignedSplits().containsKey(0), "Reader 0 should receive the split");
     assertFalse(context.getNoMoreSplitsSignaled().contains(0),
         "Reader 0 got a split, so it should not be told no-more-splits");

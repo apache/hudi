@@ -260,9 +260,11 @@ public class TestHoodieContinuousSplitEnumerator {
   public void testSkewedRequestsOnlyPollTheRequestingReader() {
     splitProvider = Mockito.spy(new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(3)));
     context = Mockito.spy(context);
+    Map<Integer, Map<Integer, ReaderInfo>> attempts = new HashMap<>();
     for (int reader = 0; reader < 3; reader++) {
-      context.registerReader(new ReaderInfo(reader, "localhost"));
+      attempts.put(reader, Collections.singletonMap(0, new ReaderInfo(reader, "localhost")));
     }
+    Mockito.doReturn(attempts).when(context).registeredReadersOfAttempts();
     splitProvider.onDiscoveredSplits(Collections.singletonList(split2));
     enumerator = new HoodieContinuousSplitEnumerator(
         TABLE_NAME, context, splitProvider, splitDiscover, scanContext, Option.empty());
@@ -273,9 +275,11 @@ public class TestHoodieContinuousSplitEnumerator {
         new SplitRequestEvent(Collections.emptyList(), Collections.emptyList(), "localhost"));
     Mockito.verify(splitProvider, Mockito.never()).getNext(0, "localhost");
     Mockito.verify(splitProvider).getNext(1, "localhost");
-    Mockito.verify(context, Mockito.never()).registeredReaders();
+    Mockito.verify(context, Mockito.never()).registeredReadersOfAttempts();
 
     enumerator.handleSplitRequest(2, "localhost");
+    Mockito.verify(context).registeredReadersOfAttempts();
+    Mockito.verify(context, Mockito.never()).registeredReaders();
     assertEquals(Collections.singletonMap(2, Collections.singletonList(split2)), context.getAssignedSplits());
   }
 
@@ -311,7 +315,7 @@ public class TestHoodieContinuousSplitEnumerator {
   }
 
   @Test
-  public void testCopyReaderRegistryOnlyWhenWorkIsAvailable() {
+  public void testReaderRegistryFallbackWhenWorkIsAvailable() {
     splitProvider = new DefaultHoodieSplitProvider(new HoodieSplitNumberAssigner(3));
     HoodieSourceSplit split0 = createTestSplit(0, "file0");
     splitProvider.onDiscoveredSplits(Arrays.asList(split0, split1, split2));
@@ -350,6 +354,7 @@ public class TestHoodieContinuousSplitEnumerator {
     Mockito.verify(context).registeredReaders();
     assertTrue(context.getAssignedSplits().isEmpty());
     enumerator.handleSplitRequest(0, "replacement");
+    Mockito.verify(context).registeredReadersOfAttempts();
     assertEquals(Collections.singletonMap(0, Collections.singletonList(split0)), context.getAssignedSplits());
     assertTrue(context.getNoMoreSplitsSignaled().isEmpty());
   }

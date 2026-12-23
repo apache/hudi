@@ -83,6 +83,7 @@ abstract class AbstractHoodieSplitEnumerator
   // so B cannot assign a split to a reader still replaying A.
   private final Set<Integer> readersAwaitingRegistration = new HashSet<>();
   private TableStateEvent currentTableState;
+  private boolean supportsReaderAttempts = true;
 
   AbstractHoodieSplitEnumerator(
       String tableName,
@@ -144,7 +145,7 @@ abstract class AbstractHoodieSplitEnumerator
     }
     if (split.isPresent()) {
       readersAwaitingSplit.remove(subtaskId);
-      if (enumeratorContext.registeredReaders().containsKey(subtaskId)) {
+      if (registeredReadersBySubtask().containsKey(subtaskId)) {
         assignSplit(subtaskId, split.get());
       } else {
         splitProvider.onUnassignedSplits(Collections.singletonList(split.get()));
@@ -219,6 +220,19 @@ abstract class AbstractHoodieSplitEnumerator
     handleSourceEvent(subTaskId, sourceEvent);
   }
 
+  private Map<Integer, ?> registeredReadersBySubtask() {
+    if (supportsReaderAttempts) {
+      try {
+        // Flink exposes a view here, while registeredReaders() copies the entire registry.
+        return enumeratorContext.registeredReadersOfAttempts();
+      } catch (UnsupportedOperationException e) {
+        // HybridSource only supports subtask-level registration.
+        supportsReaderAttempts = false;
+      }
+    }
+    return enumeratorContext.registeredReaders();
+  }
+
   private void assignSplits() {
     if (readersAwaitingSplit.isEmpty()) {
       return;
@@ -233,7 +247,7 @@ abstract class AbstractHoodieSplitEnumerator
     }
 
     log.info("Assigning splits for {} awaiting readers", readersAwaitingSplit.size());
-    Map<Integer, ReaderInfo> registeredReaders = enumeratorContext.registeredReaders();
+    Map<Integer, ?> registeredReaders = registeredReadersBySubtask();
     Iterator<Map.Entry<Integer, String>> awaitingReader =
         readersAwaitingSplit.entrySet().iterator();
     while (awaitingReader.hasNext()) {
