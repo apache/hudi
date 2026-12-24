@@ -215,6 +215,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     if (!writeClient.getConfig().allowEmptyCommit()) {
       throw new HoodieException("Unregistering partitions completes a commit without files; set hoodie.allow.empty.commit=true");
     }
+    validateNoImplicitSchemaEvolution(writeClient.getConfig());
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
     ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
@@ -294,10 +295,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     if (writeConfig.getIndexType() == HoodieIndex.IndexType.BUCKET) {
       throw new HoodieNotSupportedException("Zero copy bootstrap does not support the bucket index");
     }
-    if (savesSchemaOnReadEvolution(writeConfig)) {
-      throw new HoodieNotSupportedException("Zero copy bootstrap does not support schema-on-read evolution: disable "
-          + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + " or " + HoodieCommonConfig.RECONCILE_SCHEMA.key());
-    }
+    validateNoImplicitSchemaEvolution(writeConfig);
     List<String> unsupported = MetadataPartitionType.getEnabledPartitions(writeConfig.getMetadataConfig(), metaClient).stream()
         .filter(type -> type != MetadataPartitionType.FILES)
         .map(MetadataPartitionType::getPartitionPath).sorted().collect(Collectors.toList());
@@ -395,6 +393,16 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     if (new TableSchemaResolver(metaClient).getTableInternalSchemaFromCommitMetadata().isPresent()) {
       throw new HoodieNotSupportedException("Zero copy bootstrap does not support tables evolved with schema-on-read ("
           + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + ")");
+    }
+  }
+
+  /**
+   * Rejects a config with which the (un)registering commit itself would save an evolution schema.
+   */
+  private static void validateNoImplicitSchemaEvolution(HoodieWriteConfig writeConfig) {
+    if (savesSchemaOnReadEvolution(writeConfig)) {
+      throw new HoodieNotSupportedException("Zero copy bootstrap does not support schema-on-read evolution: disable "
+          + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + " or " + HoodieCommonConfig.RECONCILE_SCHEMA.key());
     }
   }
 

@@ -666,6 +666,32 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * An unregistration must not save an evolution schema while other partitions stay registered.
+   */
+  @Test
+  public void testUnregistrationIsRejectedWhenItWouldSaveAnEvolutionSchema() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-02", 104);
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+    register(tablePath, tableSchema(tablePath), true, false, hivePath, "datestr=2022-01-02");
+    String lastCommit = lastCompletedCommit(tablePath);
+
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withProperties(cleanConfig(tablePath, true, false).getProps())
+        .withProps(implicitSchemaOnReadEvolution())
+        .build();
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, config)) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION)));
+      assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    }
+    assertEquals(lastCommit, reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().lastInstant().get().requestedTime(),
+        "a rejected unregistration leaves no instant behind");
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103, 104);
+  }
+
+  /**
    * Registration is repeatable with other partitions at other times; a partition already registered, or already under
    * the table, cannot be registered, and neither can a partition of another source base path.
    */
