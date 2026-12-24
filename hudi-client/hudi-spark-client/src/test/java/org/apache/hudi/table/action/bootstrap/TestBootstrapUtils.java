@@ -85,4 +85,20 @@ public class TestBootstrapUtils extends HoodieClientTestBase {
     assertEquals(1, collected.size());
     collected.forEach(k -> assertEquals(2, k.getRight().size()));
   }
+
+  /**
+   * Files under a hidden folder are left out even when the base path has no scheme and the listed paths do.
+   */
+  @Test
+  public void testLeafFoldersWithDataFilesLeaveOutHiddenFolders() throws IOException {
+    String sourcePath = new StoragePath(basePath, "source").getPathWithoutSchemeAndAuthority().toString();
+    for (String file : Arrays.asList("datestr=2022-01-01/000000_0", "datestr=2022-01-01/_SUCCESS", "_tmp/000000_0", ".staging/000000_0")) {
+      metaClient.getStorage().create(new StoragePath(sourcePath, file)).close();
+    }
+
+    List<Pair<String, List<HoodieFileStatus>>> collected =
+        BootstrapUtils.getAllLeafFoldersWithDataFiles(metaClient.getStorage(), sourcePath, context);
+    assertEquals(Arrays.asList("datestr=2022-01-01"), collected.stream().map(Pair::getKey).collect(Collectors.toList()));
+    assertEquals(1, collected.get(0).getRight().size());
+  }
 }

@@ -93,6 +93,8 @@ import static org.apache.hudi.table.action.bootstrap.MetadataBootstrapHandlerFac
 @Slf4j
 public class SparkBootstrapCommitActionExecutor<T>
     extends BaseCommitActionExecutor<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>, HoodieBootstrapWriteMetadata<HoodieData<WriteStatus>>> {
+  private static final int MAX_SKIPPED_PARTITIONS_LOGGED = 20;
+
   protected String bootstrapSchema = null;
   private transient HoodieStorage bootstrapSourceStorage;
 
@@ -312,6 +314,12 @@ public class SparkBootstrapCommitActionExecutor<T>
         return HoodieStorageUtils.getStorage(partitionPath, conf).exists(partitionPath) ? null : partition;
       }, Math.max(1, Math.min(config.getBootstrapParallelism(), candidates.size()))));
       context.clearJobStatus();
+      List<String> underTable = candidates.stream().filter(partition -> !remaining.contains(partition)).sorted().collect(Collectors.toList());
+      if (!underTable.isEmpty()) {
+        log.info("Skipping {} source partition(s) that already exist under {}: {}{}", underTable.size(), basePath,
+            String.join(", ", underTable.subList(0, Math.min(underTable.size(), MAX_SKIPPED_PARTITIONS_LOGGED))),
+            underTable.size() > MAX_SKIPPED_PARTITIONS_LOGGED ? ", ..." : "");
+      }
       folders = folders.stream().filter(folder -> remaining.contains(folder.getKey())).collect(Collectors.toList());
       if (folders.isEmpty()) {
         return Collections.emptyMap();
@@ -333,11 +341,13 @@ public class SparkBootstrapCommitActionExecutor<T>
         .filter(folder -> !registerOnlyPartitions.contains(folder.getKey())).collect(Collectors.toList());
     log.info("Fetching Bootstrap Schema !!");
     if (!registerOnlyPartitions.isEmpty() && foldersToRewrite.isEmpty()) {
-      if (StringUtils.isNullOrEmpty(config.getSchema())) {
+      // the datasource passes the null schema when it is given an empty dataframe
+      HoodieSchema schema = StringUtils.isNullOrEmpty(config.getSchema()) ? HoodieSchema.NULL_SCHEMA : HoodieSchema.parse(config.getSchema());
+      if (HoodieSchema.NULL_SCHEMA.equals(schema)) {
         throw new HoodieException("Bootstrap mode " + REGISTER_ONLY + " never reads the files it registers, so the schema must be "
             + "provided in the write config (" + HoodieWriteConfig.AVRO_SCHEMA_STRING.key() + ")");
       }
-      bootstrapSchema = HoodieSchema.parse(config.getSchema()).toString();
+      bootstrapSchema = schema.toString();
     } else {
       HoodieBootstrapSchemaProvider sourceSchemaProvider = new HoodieSparkBootstrapSchemaProvider(config);
       bootstrapSchema = sourceSchemaProvider.getBootstrapSchema(context, foldersToRewrite).toString();

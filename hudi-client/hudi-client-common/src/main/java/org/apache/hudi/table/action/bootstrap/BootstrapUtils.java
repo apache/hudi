@@ -66,12 +66,10 @@ public class BootstrapUtils {
       HoodieStorage storage,
       String basePathStr,
       HoodieEngineContext context) throws IOException {
-    String basePathPrefix = new StoragePath(basePathStr).toString() + StoragePath.SEPARATOR;
-    StoragePathFilter dataFileFilter = path -> {
-      String fullPath = path.toString();
-      String relativePath = fullPath.startsWith(basePathPrefix) ? fullPath.substring(basePathPrefix.length()) : path.getName();
-      return Arrays.stream(relativePath.split(StoragePath.SEPARATOR)).noneMatch(name -> name.startsWith("_") || name.startsWith("."));
-    };
+    StoragePath basePath = new StoragePath(basePathStr);
+    // listed paths may have a scheme and authority that the base path does not
+    StoragePathFilter dataFileFilter = path -> Arrays.stream(FSUtils.getRelativePartitionPath(basePath, path).split(StoragePath.SEPARATOR))
+        .noneMatch(name -> name.startsWith("_") || name.startsWith("."));
     return getAllLeafFoldersWithFiles(dataFileFilter, storage, basePathStr, context);
   }
 
