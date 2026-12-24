@@ -190,6 +190,23 @@ class TestImageHeaderPrefixRead {
     }
   }
 
+  /** A read is cut at what is left of the re-read bound, so the bytes served never pass it. */
+  @Test
+  void reReadIsCutAtTheReReadBound() throws IOException {
+    try (SeekableBlobImageInputStream in = new SeekableBlobImageInputStream(new CountingBlob(new byte[100]), 10)) {
+      int served = 0;
+      for (int len : new int[] {10, 10, 10, 9}) {
+        in.seek(0);
+        served += in.read(new byte[len], 0, len);
+      }
+      assertEquals(39, served);
+      in.seek(0);
+      assertEquals(1, in.read(new byte[10], 0, 10), "only what is left of 4 x the bound is served");
+      in.seek(0);
+      assertThrows(ImageHeaderException.class, () -> in.read(new byte[10], 0, 10));
+    }
+  }
+
   /**
    * Past the ranges it tracks, a scattered reader is bounded by bytes served, as before distinct bytes were counted: never refused
    * earlier than that, and refused once more bytes are served than the bound.

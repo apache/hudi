@@ -53,7 +53,7 @@ public final class ImageHeader implements Serializable {
   }
 
   /** Width times height, as a long (a 50 MP image overflows no int, a 3 GP one would). */
-  public long pixels() {
+  public long getPixelCount() {
     return (long) width * height;
   }
 

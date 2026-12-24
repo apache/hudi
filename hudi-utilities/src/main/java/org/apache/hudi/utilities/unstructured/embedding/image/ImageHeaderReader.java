@@ -47,7 +47,7 @@ import java.util.Locale;
 public final class ImageHeaderReader {
 
   /** Format name of a WebP image, which this JVM can read the header of but cannot decode. */
-  public static final String WEBP = "webp";
+  private static final String WEBP = "webp";
   /** Package of the JDK's built-in ImageIO reader and writer providers (png, jpeg, gif, bmp, wbmp, tiff). */
   static final String JDK_PLUGIN_PACKAGE = "com.sun.imageio.plugins.";
   /** Bytes of a WebP container read to find the first chunk's dimensions. */
@@ -64,7 +64,7 @@ public final class ImageHeaderReader {
   public static ImageHeader read(ImageInputStream in) throws ImageHeaderException {
     ImageReader reader;
     try {
-      reader = firstReader(in);
+      reader = firstJdkReader(in);
     } catch (IOException e) {
       throw new ImageHeaderException("cannot read the image header: " + e.getMessage(), e);
     }
@@ -110,7 +110,7 @@ public final class ImageHeaderReader {
    * @throws IOException when a read of the stream fails, which {@link ImageIO#getImageReaders} would report as content
    *     no reader recognises
    */
-  static ImageReader firstReader(ImageInputStream in) throws IOException {
+  static ImageReader firstJdkReader(ImageInputStream in) throws IOException {
     for (ImageReaderSpi provider : jdkProviders(ImageReaderSpi.class)) {
       if (canDecode(provider, in)) {
         return provider.createReaderInstance();
@@ -136,7 +136,7 @@ public final class ImageHeaderReader {
 
   /**
    * The first JDK built-in ImageIO writer of {@code format}, or null. Writers from any other plugin are ignored for the reason
-   * {@link #firstReader} ignores their readers: a plugin that happens to be registered first must not change the bytes an image
+   * {@link #firstJdkReader} ignores their readers: a plugin that happens to be registered first must not change the bytes an image
    * is encoded to.
    */
   public static ImageWriter firstJdkWriter(String format) throws IOException {

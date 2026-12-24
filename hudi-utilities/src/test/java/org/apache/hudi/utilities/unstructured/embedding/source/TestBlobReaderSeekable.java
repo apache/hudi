@@ -56,7 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@link BlobReader#openSeekable}: random access to INLINE and OUT_OF_LINE blob bytes, restricted to the referenced range,
  * with the row checks, the open retry and the failure classification of {@link BlobReader#open}.
  */
-class TestBlobBytesSourceSeekable {
+class TestBlobReaderSeekable {
 
   private static final StructType BLOB = (StructType) BlobType.dataType();
   private static final StructType REFERENCE = (StructType) BLOB.apply(HoodieSchema.Blob.EXTERNAL_REFERENCE).dataType();

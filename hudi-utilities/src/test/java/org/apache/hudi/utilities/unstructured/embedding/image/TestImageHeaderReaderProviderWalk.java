@@ -122,7 +122,7 @@ class TestImageHeaderReaderProviderWalk {
     byte[] png = png(7, 5);
     int probeReads;
     try (FailingOnceStream in = new FailingOnceStream(png, -1, null)) {
-      ImageHeaderReader.firstReader(in).dispose();
+      ImageHeaderReader.firstJdkReader(in).dispose();
       probeReads = in.reads;
     }
     assertTrue(probeReads > 0);
@@ -131,7 +131,7 @@ class TestImageHeaderReaderProviderWalk {
       for (int i = 0; i < probeReads; i++) {
         String read = injected + " at read " + i;
         try (ImageInputStream in = new FailingOnceStream(png, i, injected)) {
-          assertSame(injected, assertThrows(IOException.class, () -> ImageHeaderReader.firstReader(in), read));
+          assertSame(injected, assertThrows(IOException.class, () -> ImageHeaderReader.firstJdkReader(in), read));
         }
         try (ImageInputStream in = new FailingOnceStream(png, i, injected)) {
           assertSame(injected, assertThrows(ImageHeaderException.class, () -> ImageHeaderReader.read(in), read).getCause());
@@ -143,7 +143,7 @@ class TestImageHeaderReaderProviderWalk {
   @Test
   void contentShorterThanASignatureIsNotRecognised() throws IOException {
     try (ImageInputStream in = new MemoryCacheImageInputStream(new ByteArrayInputStream(new byte[] {(byte) 0x89, 'P'}))) {
-      assertNull(ImageHeaderReader.firstReader(in));
+      assertNull(ImageHeaderReader.firstJdkReader(in));
       assertEquals(0, in.getStreamPosition());
     }
   }

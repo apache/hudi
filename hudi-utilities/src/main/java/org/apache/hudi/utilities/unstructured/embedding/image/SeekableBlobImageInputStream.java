@@ -75,7 +75,7 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
    * The bound: the most distinct bytes this stream serves while it tracks ranges, the most bytes served (re-reads included) once it
    * no longer does ({@link #MAX_DISTINCT_RANGES}); {@link Long#MAX_VALUE} for no bound.
    */
-  private final long maxBytesRead;
+  private final long maxDistinctBytes;
   /** The ranges of the blob served so far, when the stream is bounded; null otherwise. */
   private final DistinctRanges served;
   /**
@@ -101,12 +101,12 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
 
   /** Opens the seekable blob of a stored input; the storage access {@link #openStoredInput} wraps. */
   @FunctionalInterface
-  public interface StoredInputOpener {
+  public interface SeekableBlobOpener {
     SeekableBlob open() throws IOException;
   }
 
   /**
-   * Opens a STORED input through {@code stored}, with no bound on the bytes the stream serves. No image byte has been decoded when
+   * Opens a STORED input through {@code opener}, with no bound on the bytes the stream serves. No image byte has been decoded when
    * the open runs, so a failure it raises is the storage's or the stored input's, never the image's: a checked {@link IOException}
    * (an {@link EOFException} of a dropped connection) and a {@link RuntimeException} carrying an {@link IOException} in its cause
    * chain (a storage client reporting unchecked, e.g. HoodieIOException) surface as a {@link BlobReadException}, so the input is
@@ -115,17 +115,17 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
    * missing; a stored object shorter than its recorded offset, {@link BlobTruncatedException}), which the caller classifies,
    * and a {@link RuntimeException} with no {@link IOException} under it (a programming error).
    */
-  public static SeekableBlobImageInputStream openStoredInput(StoredInputOpener stored) throws IOException {
+  public static SeekableBlobImageInputStream openStoredInput(SeekableBlobOpener opener) throws IOException {
     SeekableBlob blob;
     try {
-      blob = stored.open();
+      blob = opener.open();
     } catch (IOException e) {
       throw SourceFailures.isContentFailure(e) ? e : new BlobReadException(e);
     } catch (RuntimeException e) {
       if (SourceFailures.isContentFailure(e)) {
         throw e;
       }
-      if (carriesIoException(e)) {
+      if (ExceptionUtil.isCausedBy(e, IOException.class)) {
         throw new BlobReadException(e);
       }
       throw e;
@@ -133,30 +133,21 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
     return new SeekableBlobImageInputStream(blob);
   }
 
-  private static boolean carriesIoException(Throwable failure) {
-    for (Throwable cause : ExceptionUtil.getCauses(failure)) {
-      if (cause instanceof IOException) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   /**
-   * A stream that fails with {@link ImageHeaderException} once more than {@code maxBytesRead} distinct bytes have been read (bytes
+   * A stream that fails with {@link ImageHeaderException} once more than {@code maxDistinctBytes} distinct bytes have been read (bytes
    * served, re-reads included, past {@link #MAX_DISTINCT_RANGES} separate ranges; at most {@link #REREAD_FACTOR} x the bound in all),
    * wherever they lie in the blob: data prep reads only a header and bounds what a hostile header can make the reader consume. While
    * ranges are tracked, a byte read again (a reader seeking back) is not counted again, so a header the reader parses twice does not fail a file smaller
-   * than the bound. Its first read fetches the blob's leading bytes (at most {@code maxBytesRead} and
+   * than the bound. Its first read fetches the blob's leading bytes (at most {@code maxDistinctBytes} and
    * {@link #PREFIX_MAX_BYTES}) in one request.
    */
-  public SeekableBlobImageInputStream(SeekableBlob blob, long maxBytesRead) {
+  public SeekableBlobImageInputStream(SeekableBlob blob, long maxDistinctBytes) {
     this.blob = blob;
-    this.maxBytesRead = maxBytesRead;
-    boolean bounded = maxBytesRead != Long.MAX_VALUE;
+    this.maxDistinctBytes = maxDistinctBytes;
+    boolean bounded = maxDistinctBytes != Long.MAX_VALUE;
     this.served = bounded ? new DistinctRanges() : null;
-    this.maxServedBytes = bounded && maxBytesRead <= Long.MAX_VALUE / REREAD_FACTOR ? REREAD_FACTOR * maxBytesRead : Long.MAX_VALUE;
-    this.prefixLimit = bounded ? (int) Math.max(0L, Math.min(maxBytesRead, PREFIX_MAX_BYTES)) : 0;
+    this.maxServedBytes = bounded && maxDistinctBytes <= Long.MAX_VALUE / REREAD_FACTOR ? REREAD_FACTOR * maxDistinctBytes : Long.MAX_VALUE;
+    this.prefixLimit = bounded ? (int) Math.max(0L, Math.min(maxDistinctBytes, PREFIX_MAX_BYTES)) : 0;
     this.blobPos = -1L;
   }
 
@@ -197,22 +188,20 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
     long requestedEnd = Math.min(streamPos + len, blob.length());
     long allowedEnd;
     if (tracking) {
-      allowedEnd = served.allowedEnd(streamPos, requestedEnd, maxBytesRead - served.total());
+      allowedEnd = served.allowedEnd(streamPos, requestedEnd, maxDistinctBytes - served.total());
     } else {
-      long room = Math.max(0L, maxBytesRead - servedTotal);
+      long room = Math.max(0L, maxDistinctBytes - servedTotal);
       allowedEnd = requestedEnd - streamPos <= room ? requestedEnd : streamPos + room;
     }
+    // re-reads included, the stream never serves more than maxServedBytes
+    long allowed = Math.min(allowedEnd - streamPos, maxServedBytes - servedTotal);
+    long requested = requestedEnd - streamPos;
     // a primitive read (readShort, readInt, readLong) cut short is an EOFException of the reader, which would hide the bound
-    if (allowedEnd <= streamPos || (allowedEnd < requestedEnd && len <= PRIMITIVE_READ_MAX_BYTES)
-        || servedTotal >= maxServedBytes) {
-      throw new ImageHeaderException("image header not found within " + maxBytesRead + " bytes read");
-    }
-    int bounded = len;
-    if (allowedEnd < requestedEnd) {
-      bounded = (int) (allowedEnd - streamPos);
+    if (allowed <= 0 || (allowed < requested && len <= PRIMITIVE_READ_MAX_BYTES)) {
+      throw new ImageHeaderException("image header not found within " + maxDistinctBytes + " bytes read");
     }
     fetchPrefix();
-    return bounded;
+    return allowed < requested ? (int) allowed : len;
   }
 
   /** Fills {@code len} bytes from the prefix and then the blob, counting them against the bound; -1 at once at the end. */

@@ -18,15 +18,17 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.image;
 
-import org.apache.hudi.exception.HoodieException;
+import javax.imageio.stream.ImageInputStream;
+
+import java.io.IOException;
 
 /**
- * The configured {@link ImageDecoder} runs another decoding logic than this code's ({@link ImageResizeLogicV1}), so the images
- * it prepares would not be the ones the compute settings describe. Refused before any work.
+ * Opens one image's bytes as an {@link ImageInputStream}. Each call returns a fresh stream positioned at the first byte of the
+ * image; the caller closes it. Compute opens a seekable blob stream (never a memory-cached copy of the file), so seeks go to the
+ * underlying storage.
  */
-public class ImageDecoderLogicMismatchException extends HoodieException {
+@FunctionalInterface
+public interface ImageInputStreamSupplier {
 
-  public ImageDecoderLogicMismatchException(String message) {
-    super(message);
-  }
+  ImageInputStream open() throws IOException;
 }

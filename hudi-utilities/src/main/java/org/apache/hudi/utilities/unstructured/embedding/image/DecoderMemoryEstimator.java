@@ -66,10 +66,9 @@ import java.util.Arrays;
  *   <li>anything else: 0 (baseline JPEG has no whole-image coefficient buffer).</li>
  * </ul>
  */
-final class DecoderIntermediates {
+final class DecoderMemoryEstimator {
 
-  static final String TIFF_METADATA_FORMAT = "javax_imageio_tiff_image_1.0";
-  static final String JPEG_METADATA_FORMAT = "javax_imageio_jpeg_image_1.0";
+  private static final String JPEG_METADATA_FORMAT = "javax_imageio_jpeg_image_1.0";
   /** SOF process of a progressive JPEG in the JDK's JPEG metadata. */
   private static final String PROGRESSIVE_PROCESS = "2";
   private static final int BLOCK = 8;
@@ -107,7 +106,7 @@ final class DecoderIntermediates {
   /** The header bytes the estimate reads ({@link #headerPrefix}): the longer of the BMP and PNG prefixes. */
   private static final int HEADER_PREFIX_BYTES = Math.max(BMP_HEADER_BYTES, PNG_HEADER_BYTES);
 
-  private DecoderIntermediates() {
+  private DecoderMemoryEstimator() {
   }
 
   /**
@@ -142,7 +141,7 @@ final class DecoderIntermediates {
    * @return the estimated bytes, 0 when the format decodes straight into the subsampled destination
    * @throws IOException when the metadata cannot be read (a corrupt header)
    */
-  static long estimate(ImageReader reader, ImageHeader header, byte[] prefix) throws IOException {
+  static long estimateBytes(ImageReader reader, ImageHeader header, byte[] prefix) throws IOException {
     if ("tiff".equals(header.getFormat())) {
       return tiffStripOrTile(reader.getImageMetadata(0), header);
     }

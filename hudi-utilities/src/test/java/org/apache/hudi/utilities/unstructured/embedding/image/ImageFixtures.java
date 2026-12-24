@@ -324,7 +324,7 @@ public final class ImageFixtures {
   }
 
   /** A source over in-memory bytes (tests only: production compute opens a seekable blob stream). */
-  public static ImageSource source(byte[] bytes) {
+  public static ImageInputStreamSupplier source(byte[] bytes) {
     return () -> new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes));
   }
 
