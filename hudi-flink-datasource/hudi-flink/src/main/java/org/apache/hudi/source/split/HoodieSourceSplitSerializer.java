@@ -22,11 +22,12 @@ import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.util.Option;
 
+import org.apache.avro.util.ReusableByteArrayInputStream;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.core.memory.ByteArrayOutputStreamWithPos;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -43,6 +44,9 @@ import java.util.Set;
 @Internal
 public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<HoodieSourceSplit> {
   private static final int VERSION = 1;
+  private static final int MAX_RETAINED_BUFFER_SIZE = 1024 * 1024;
+  private static final ThreadLocal<ByteArrayOutputStreamWithPos> OUTPUT_BUFFER =
+      ThreadLocal.withInitial(ByteArrayOutputStreamWithPos::new);
 
   @Override
   public int getVersion() {
@@ -51,8 +55,8 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
 
   @Override
   public byte[] serialize(HoodieSourceSplit obj) throws IOException {
-    try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-         DataOutputStream out = new DataOutputStream(baos)) {
+    ByteArrayOutputStreamWithPos buffer = OUTPUT_BUFFER.get();
+    try (DataOutputStream out = new DataOutputStream(buffer)) {
 
       // Serialize splitNum
       out.writeInt(obj.getSplitNum());
@@ -129,19 +133,39 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
         out.writeLong(cdcSplit.getMaxCompactionMemoryInBytes());
         HoodieCDCFileSplit[] changes = cdcSplit.getChanges();
         out.writeInt(changes.length);
-        for (HoodieCDCFileSplit change : changes) {
-          ByteArrayOutputStream changeBaos = new ByteArrayOutputStream();
-          try (ObjectOutputStream oos = new ObjectOutputStream(changeBaos)) {
-            oos.writeObject(change);
-          }
-          byte[] changeBytes = changeBaos.toByteArray();
-          out.writeInt(changeBytes.length);
-          out.write(changeBytes);
+        if (changes.length > 0) {
+          writeChanges(out, changes);
         }
       }
 
       out.flush();
-      return baos.toByteArray();
+      return buffer.toByteArray();
+    } finally {
+      if (buffer.getBuf().length > MAX_RETAINED_BUFFER_SIZE) {
+        OUTPUT_BUFFER.remove();
+      } else {
+        buffer.reset();
+      }
+    }
+  }
+
+  private static void writeChanges(DataOutputStream out, HoodieCDCFileSplit[] changes) throws IOException {
+    ByteArrayOutputStreamWithPos buffer = new ByteArrayOutputStreamWithPos(32);
+    try (ObjectOutputStream changeOut = new ObjectOutputStream(buffer)) {
+      changeOut.flush();
+      int headerEnd = buffer.getPosition();
+      for (int i = 0; i < changes.length; i++) {
+        if (i > 0) {
+          // Clear object references, then discard the previous payload and TC_RESET while keeping the v1 stream header.
+          changeOut.reset();
+          changeOut.flush();
+          buffer.setPosition(headerEnd);
+        }
+        changeOut.writeObject(changes[i]);
+        changeOut.flush();
+        out.writeInt(buffer.size());
+        out.write(buffer.getBuf(), 0, buffer.size());
+      }
     }
   }
 
@@ -229,18 +253,7 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
       boolean isCdcSplit = in.readBoolean();
       if (isCdcSplit) {
         long maxCompactionMemoryInBytes = in.readLong();
-        int changesCount = in.readInt();
-        HoodieCDCFileSplit[] changes = new HoodieCDCFileSplit[changesCount];
-        for (int i = 0; i < changesCount; i++) {
-          int changeLen = in.readInt();
-          byte[] changeBytes = new byte[changeLen];
-          in.readFully(changeBytes);
-          try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(changeBytes))) {
-            changes[i] = (HoodieCDCFileSplit) ois.readObject();
-          } catch (ClassNotFoundException e) {
-            throw new IOException("Failed to deserialize HoodieCDCFileSplit", e);
-          }
-        }
+        HoodieCDCFileSplit[] changes = readChanges(in, serialized);
         HoodieCdcSourceSplit cdcSplit = new HoodieCdcSourceSplit(splitNum, tablePath,
             maxCompactionMemoryInBytes, fileId, partitionPath, changes, mergeType, latestCommit);
         cdcSplit.updatePosition(fileOffset, consumed);
@@ -262,6 +275,31 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
       split.updatePosition(fileOffset, consumed);
 
       return split;
+    } catch (ClassNotFoundException e) {
+      throw new IOException("Failed to deserialize HoodieCDCFileSplit", e);
     }
+  }
+
+  private static HoodieCDCFileSplit[] readChanges(DataInputStream in, byte[] serialized) throws IOException, ClassNotFoundException {
+    int count = in.readInt();
+    HoodieCDCFileSplit[] changes = new HoodieCDCFileSplit[count];
+    if (count == 0) {
+      return changes;
+    }
+
+    // Each v1 change is a standalone object stream. Reuse the byte array view without copying the payload.
+    ReusableByteArrayInputStream change = new ReusableByteArrayInputStream();
+    for (int i = 0; i < count; i++) {
+      int length = in.readInt();
+      int offset = serialized.length - in.available();
+      if (length < 0 || in.skipBytes(length) != length) {
+        throw new IOException("Invalid CDC change length " + length);
+      }
+      change.setByteArray(serialized, offset, length);
+      try (ObjectInputStream objects = new ObjectInputStream(change)) {
+        changes[i] = (HoodieCDCFileSplit) objects.readObject();
+      }
+    }
+    return changes;
   }
 }

@@ -18,7 +18,10 @@
 
 package org.apache.hudi.source.enumerator;
 
+import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
+import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSourceSplitStatus;
@@ -34,6 +37,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -92,7 +96,13 @@ public class TestHoodieEnumeratorStateSerializer {
   @Test
   public void testSerializeAndDeserializeStateWithMultipleSplits() throws IOException {
     HoodieSourceSplit split1 = createTestSplit(1, "file1", "/partition1");
-    HoodieSourceSplit split2 = createTestSplit(2, "file2", "/partition2");
+    HoodieCDCFileSplit[] changes = {
+        new HoodieCDCFileSplit("20240121120000", HoodieCDCInferenceCase.BASE_FILE_INSERT, "insert.parquet"),
+        new HoodieCDCFileSplit("20240122120000", HoodieCDCInferenceCase.AS_IS, "change.log")
+    };
+    HoodieCdcSourceSplit split2 = new HoodieCdcSourceSplit(
+        2, "/test/table", 1024L, "file2", "/partition2", changes, "payload_combine", "20240122120000");
+    split2.updatePosition(1, 42L);
     HoodieSourceSplit split3 = createTestSplit(3, "file3", "/partition3");
 
     List<HoodieSourceSplitState> splitStates = Arrays.asList(
@@ -121,6 +131,13 @@ public class TestHoodieEnumeratorStateSerializer {
     assertEquals(HoodieSourceSplitStatus.UNASSIGNED, deserializedStates.get(0).getStatus());
     assertEquals(HoodieSourceSplitStatus.ASSIGNED, deserializedStates.get(1).getStatus());
     assertEquals(HoodieSourceSplitStatus.COMPLETED, deserializedStates.get(2).getStatus());
+    assertEquals(split1, deserializedStates.get(0).getSplit());
+    HoodieCdcSourceSplit cdc = assertInstanceOf(HoodieCdcSourceSplit.class, deserializedStates.get(1).getSplit());
+    assertEquals(1, cdc.getFileOffset());
+    assertEquals(42L, cdc.getConsumed());
+    assertEquals(2, cdc.getChanges().length);
+    assertEquals(changes[1].getCdcFiles(), cdc.getChanges()[1].getCdcFiles());
+    assertEquals(split3, deserializedStates.get(2).getSplit());
   }
 
   @Test
