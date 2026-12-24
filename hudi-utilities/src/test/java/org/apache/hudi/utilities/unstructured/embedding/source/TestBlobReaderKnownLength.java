@@ -262,37 +262,71 @@ class TestBlobReaderKnownLength {
     String path = object("changed.bin", new byte[] {1, 2, 3});
     Row blob = outOfLine(path, null, null);
     BlobReader reader = reader();
+    BlobReader.CheckedBlob checked = reader.checkVersion(blob, 0L, 3L);
+    overwrite("changed.bin");
+    assertChanged(checked);
+    assertThrows(BlobSourceChangedException.class, () -> checked.recheck(reader));
+  }
+
+  /** Two checks of one object that changed in between: each checked blob verifies its own version, whichever is opened first. */
+  @Test
+  void eachCheckedBlobVerifiesTheVersionItsCheckSaw() throws IOException {
+    Row blob = outOfLine(object("versions.bin", new byte[] {1, 2, 3}), null, null);
+    BlobReader reader = reader();
+    BlobReader.CheckedBlob before = reader.checkVersion(blob, 0L, 3L);
+    overwrite("versions.bin");
+    BlobReader.CheckedBlob after = reader.checkVersion(blob, 0L, 3L);
+    try (InputStream in = after.open()) {
+      assertArrayEquals(new byte[] {4, 5, 6}, readAll(in));
+    }
+    assertChanged(before);
+    after.recheck(reader);
+  }
+
+  /** A check whose blob is never opened leaves the reader's plain opens of that object as they were. */
+  @Test
+  void unusedCheckDoesNotReachALaterPlainOpen() throws IOException {
+    Row blob = outOfLine(object("unused.bin", new byte[] {1, 2, 3}), null, null);
+    BlobReader reader = reader();
     reader.checkVersion(blob, 0L, 3L);
-    long before = Files.getLastModifiedTime(local("changed.bin")).toMillis();
-    Files.write(local("changed.bin"), new byte[] {4, 5, 6});
-    Files.setLastModifiedTime(local("changed.bin"), java.nio.file.attribute.FileTime.fromMillis(before + 2000));
+    overwrite("unused.bin");
+    try (InputStream in = reader.open(blob, 3L)) {
+      assertArrayEquals(new byte[] {4, 5, 6}, readAll(in));
+    }
+  }
+
+  /** Two streams of one checked blob, open at once, verify on their own: the end of one does not count for the other. */
+  @Test
+  void everyOpenOfACheckedBlobVerifiesItsOwnRead() throws IOException {
+    Row blob = outOfLine(object("twice.bin", new byte[] {1, 2, 3}), null, null);
+    BlobReader.CheckedBlob checked = reader().checkVersion(blob, 0L, 3L);
     assertThrows(BlobSourceChangedException.class, () -> {
-      try (InputStream in = reader.open(blob, 3L)) {
-        readAll(in);
+      try (SeekableBlob second = checked.openSeekable()) {
+        try (InputStream first = checked.open()) {
+          assertArrayEquals(new byte[] {1, 2, 3}, readAll(first));
+        }
+        overwrite("twice.bin");
+        readAll(second);
       }
     });
   }
 
-  /** A check of one object does not replace the pending check of another on the same reader. */
+  /** An INLINE blob and a range are read as their row says, with no status request. */
   @Test
-  void interleavedChecksKeepTheCheckOfEachObject() throws IOException {
-    Row first = outOfLine(object("first.bin", new byte[] {1, 2, 3}), null, null);
-    Row second = outOfLine(object("second.bin", new byte[] {1, 2, 3}), null, null);
+  void inlineAndRangedBlobsAreNotChecked() throws IOException {
+    String path = object("part.bin", new byte[] {1, 2, 3, 4});
     BlobReader reader = reader();
-    reader.checkVersion(first, 0L, 3L);
-    reader.checkVersion(second, 0L, 3L);
-    for (String key : new String[] {"first.bin", "second.bin"}) {
-      long before = Files.getLastModifiedTime(local(key)).toMillis();
-      Files.write(local(key), new byte[] {4, 5, 6});
-      Files.setLastModifiedTime(local(key), java.nio.file.attribute.FileTime.fromMillis(before + 2000));
+    BlobReader.CheckedBlob ranged = reader.checkVersion(outOfLine(path, 1L, 2L), 5L, 99L);
+    BlobReader.CheckedBlob inline = reader.checkVersion(
+        new GenericRowWithSchema(new Object[] {HoodieSchema.Blob.INLINE, new byte[] {7, 8}, null}, BLOB), 5L, 99L);
+    overwrite("part.bin");
+    try (InputStream in = ranged.open(); SeekableBlob data = inline.openSeekable()) {
+      assertArrayEquals(new byte[] {5, 6}, readAll(in));
+      assertArrayEquals(new byte[] {7, 8}, readAll(data));
     }
-    for (Row blob : new Row[] {first, second}) {
-      assertThrows(BlobSourceChangedException.class, () -> {
-        try (InputStream in = reader.open(blob, 3L)) {
-          readAll(in);
-        }
-      });
-    }
+    ranged.recheck(reader);
+    inline.recheck(reader);
+    assertEquals(0, CountingObjectFileSystem.counts(path).statuses.get());
   }
 
   @Test
@@ -300,10 +334,11 @@ class TestBlobReaderKnownLength {
     String path = object("unchanged.bin", new byte[] {1, 2, 3});
     Row blob = outOfLine(path, null, null);
     BlobReader reader = reader();
-    reader.checkVersion(blob, 0L, 3L);
-    try (InputStream in = reader.open(blob, 3L)) {
+    BlobReader.CheckedBlob checked = reader.checkVersion(blob, 0L, 3L);
+    try (InputStream in = checked.open()) {
       assertArrayEquals(new byte[] {1, 2, 3}, readAll(in));
     }
+    checked.recheck(reader());
   }
 
   public static class EtagStatus extends org.apache.hadoop.fs.FileStatus {
@@ -338,17 +373,19 @@ class TestBlobReaderKnownLength {
     BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(conf));
     Row blob = outOfLine(path, null, null);
     EtagFileSystem.etag = "initial";
-    reader.checkVersion(blob, 0L, 3L);
-    try (InputStream unchanged = reader.open(blob, 3L)) {
+    BlobReader.CheckedBlob before = reader.checkVersion(blob, 0L, 3L);
+    try (InputStream unchanged = before.open()) {
       assertArrayEquals(new byte[] {1, 2, 3}, readAll(unchanged));
     }
-    reader.checkVersion(blob, 0L, 3L);
+    BlobReader.CheckedBlob checked = reader.checkVersion(blob, 0L, 3L);
     EtagFileSystem.etag = "replacement";
     assertThrows(BlobSourceChangedException.class, () -> {
-      try (SeekableBlob changed = reader.openSeekable(blob, 3L)) {
+      try (SeekableBlob changed = checked.openSeekable()) {
         readAll(changed);
       }
     });
+    BlobReader other = new BlobReader(HadoopFSUtils.getStorageConf(conf));
+    assertThrows(BlobSourceChangedException.class, () -> checked.recheck(other), "bytes read before the overwrite, through another reader");
   }
 
   @ParameterizedTest
@@ -365,19 +402,19 @@ class TestBlobReaderKnownLength {
     BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(conf));
     Row blob = outOfLine(path, null, null);
     EtagStatusFileSystem.etag = "initial";
-    reader.checkVersion(blob, 0L, 3L);
-    try (InputStream unchanged = reader.open(blob, 3L)) {
+    BlobReader.CheckedBlob before = reader.checkVersion(blob, 0L, 3L);
+    try (InputStream unchanged = before.open()) {
       assertArrayEquals(new byte[] {1, 2, 3}, readAll(unchanged));
     }
-    reader.checkVersion(blob, 0L, 3L);
+    BlobReader.CheckedBlob checked = reader.checkVersion(blob, 0L, 3L);
     EtagStatusFileSystem.etag = "replacement";
     assertThrows(BlobSourceChangedException.class, () -> {
       if (seekable) {
-        try (SeekableBlob changed = reader.openSeekable(blob, 3L)) {
+        try (SeekableBlob changed = checked.openSeekable()) {
           readAll(changed);
         }
       } else {
-        try (InputStream changed = reader.open(blob, 3L)) {
+        try (InputStream changed = checked.open()) {
           readAll(changed);
         }
       }
@@ -396,14 +433,14 @@ class TestBlobReaderKnownLength {
     BlobReader reader = new BlobReader(HadoopFSUtils.getStorageConf(conf));
     Row blob = outOfLine(path, null, null);
     try {
-      reader.checkVersion(blob, 0L, 3L);
-      try (InputStream unchanged = reader.open(blob, 3L)) {
+      BlobReader.CheckedBlob before = reader.checkVersion(blob, 0L, 3L);
+      try (InputStream unchanged = before.open()) {
         assertArrayEquals(new byte[] {1, 2, 3}, readAll(unchanged));
       }
-      reader.checkVersion(blob, 0L, 3L);
+      BlobReader.CheckedBlob checked = reader.checkVersion(blob, 0L, 3L);
       EtagStatusFileSystem.versionId = "version-b";
       assertThrows(BlobSourceChangedException.class, () -> {
-        try (InputStream changed = reader.open(blob, 3L)) {
+        try (InputStream changed = checked.open()) {
           readAll(changed);
         }
       });
@@ -411,6 +448,26 @@ class TestBlobReaderKnownLength {
       EtagStatusFileSystem.unavailableEtag = false;
       EtagStatusFileSystem.versionId = null;
     }
+  }
+
+  /** Overwrites the object with {@code 4, 5, 6, ...}, of the same size, at a later modification time. */
+  private void overwrite(String key) throws IOException {
+    Path file = local(key);
+    long before = Files.getLastModifiedTime(file).toMillis();
+    byte[] bytes = new byte[(int) Files.size(file)];
+    for (int i = 0; i < bytes.length; i++) {
+      bytes[i] = (byte) (4 + i);
+    }
+    Files.write(file, bytes);
+    Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(before + 2000));
+  }
+
+  private static void assertChanged(BlobReader.CheckedBlob checked) {
+    assertThrows(BlobSourceChangedException.class, () -> {
+      try (InputStream in = checked.open()) {
+        readAll(in);
+      }
+    });
   }
 
   private BlobReader reader() {

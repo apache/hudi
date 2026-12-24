@@ -88,8 +88,6 @@ public class BlobReader implements Serializable {
   // 0: the file system's own read-ahead
   private final long readaheadBytes;
   private transient HoodieStorage baseStorage;
-  /** The whole-object status checked for each object on this reader, consumed by the next open of that object. */
-  private transient Map<StoragePath, SourceObjectVersion> checkedVersions;
   private transient Map<String, HoodieStorage> storageBySchemeAuthority;
 
   /** A reader for absolute paths that tries each open once ({@link TransientFailureRetryPolicy#NONE}). */
@@ -194,7 +192,7 @@ public class BlobReader implements Serializable {
    *     fails with a {@link BlobTruncatedException} when the object ends inside the recorded range.
    */
   public InputStream open(Row blob) throws IOException {
-    return open(parse(blob), null);
+    return open(parse(blob), null, null);
   }
 
   /**
@@ -206,24 +204,24 @@ public class BlobReader implements Serializable {
    * @param objectLength the length of the object an unranged reference names, as listed
    */
   public InputStream open(Row blob, long objectLength) throws IOException {
-    return open(parse(blob), objectLength);
+    return open(parse(blob), objectLength, null);
   }
 
   /**
-   * Verifies the listed version before prep consumes a whole out-of-line source object, including read-ahead bytes.
-   * Inline bytes and explicit stored ranges already identify their bytes. A zero modification time is unknown; size is always
-   * compared. The next open of the same object retains the checked status for a pinned read when available and verifies the
-   * status after reading; a check of another object in between does not replace it.
-   * Changed objects fail their file, while a status request's storage failure keeps the source-open retry policy.
+   * Verifies that the object of a row is still the listed version, and returns the blob to read it through. Each open of the
+   * returned blob needs no status request for the length, reads the checked version (pinned when the connector can) and verifies
+   * it again after the read; an object that changed is a {@link BlobSourceChangedException}. An INLINE blob and a reference with a
+   * range already identify their bytes: they are not checked, and open as {@link #open(Row)} opens them.
+   *
+   * @param modificationTime the listed modification time; 0 when it is unknown, which leaves only the length to compare
+   * @param length the listed length of the object an unranged reference names
+   * @throws BlobSourceChangedException when the object is not the listed version; a storage failure of the status request is
+   *     retried and classified as {@link #open(Row)} does for an open
    */
-  public synchronized void checkVersion(Row blob, long modificationTime, long length) throws IOException {
+  public CheckedBlob checkVersion(Row blob, long modificationTime, long length) throws IOException {
     ParsedBlob parsed = parse(blob);
-    if (parsed.data != null) {
-      return;
-    }
-    checkedVersions().remove(parsed.path);
-    if (parsed.offset != null) {
-      return;
+    if (parsed.data != null || parsed.offset != null) {
+      return new CheckedSourceBlob(parsed, length, null);
     }
     SourceObjectVersion checked = openRetry.call("check blob source version " + parsed.path, () -> {
       HoodieStorage storage = storageFor(parsed.path, parsed.absolute);
@@ -235,36 +233,52 @@ public class BlobReader implements Serializable {
         throw classifyStorageFailure(storage, parsed.path, failure);
       }
     }, BlobReader::isTransient);
-    checkedVersions().put(parsed.path, checked);
+    return new CheckedSourceBlob(parsed, length, checked);
   }
 
-  private Map<StoragePath, SourceObjectVersion> checkedVersions() {
-    if (checkedVersions == null) {
-      checkedVersions = new HashMap<>();
+  /** The blob of a row whose object was checked ({@link #checkVersion}). It may be opened more than once. */
+  public interface CheckedBlob extends SeekableBlobSupplier {
+
+    /**
+     * Verifies that the object is still the checked version, for bytes of it that were read earlier.
+     *
+     * @param reader sends the status request, with its own storage and retry
+     */
+    void recheck(BlobReader reader) throws IOException;
+  }
+
+  private final class CheckedSourceBlob implements CheckedBlob {
+    private final ParsedBlob blob;
+    private final long objectLength;
+    // null: the row itself identifies the bytes
+    private final SourceObjectVersion version;
+
+    private CheckedSourceBlob(ParsedBlob blob, long objectLength, SourceObjectVersion version) {
+      this.blob = blob;
+      this.objectLength = objectLength;
+      this.version = version;
     }
-    return checkedVersions;
-  }
 
-  /** Retains the connector identity observed by checkVersion across a read-ahead cache handoff. */
-  @FunctionalInterface
-  public interface VersionCheck {
-    void check(BlobReader consumer) throws IOException;
-  }
-
-  /** Captures the pending version for a later cache read, or returns a no-op if no check is pending. */
-  public synchronized VersionCheck captureVersionCheck(Row blob) throws IOException {
-    ParsedBlob parsed = parse(blob);
-    SourceObjectVersion version = parsed.path == null ? null : checkedVersions().get(parsed.path);
-    if (version == null) {
-      return consumer -> { };
+    @Override
+    public InputStream open() throws IOException {
+      return BlobReader.this.open(blob, objectLength, version);
     }
-    return consumer -> consumer.recheckVersion(version, parsed);
+
+    @Override
+    public SeekableBlob openSeekable() throws IOException {
+      return BlobReader.this.openSeekable(blob, objectLength, version);
+    }
+
+    @Override
+    public void recheck(BlobReader reader) throws IOException {
+      if (version != null) {
+        reader.recheckVersion(version, blob);
+      }
+    }
   }
 
   private void recheckVersion(SourceObjectVersion version, ParsedBlob parsed) throws IOException {
-    // the read is served from the cache: this reader's own pending check of the object is not opened
-    takeCheckedVersion(parsed.path);
-    openRetry.call("check cached blob source version " + parsed.path, () -> {
+    openRetry.call("recheck blob source version " + parsed.path, () -> {
       HoodieStorage storage = storageFor(parsed.path, parsed.absolute);
       try {
         version.recheck(storage);
@@ -275,15 +289,10 @@ public class BlobReader implements Serializable {
     }, BlobReader::isTransient);
   }
 
-  private synchronized SourceObjectVersion takeCheckedVersion(StoragePath path) {
-    return checkedVersions().remove(path);
-  }
-
-  private InputStream open(ParsedBlob parsed, Long objectLength) throws IOException {
+  private InputStream open(ParsedBlob parsed, Long objectLength, SourceObjectVersion version) throws IOException {
     if (parsed.data != null) {
       return new ByteArrayInputStream(parsed.data);
     }
-    SourceObjectVersion version = takeCheckedVersion(parsed.path);
     return openRetry.call("open blob " + parsed.path, () -> openRange(parsed, objectLength, version), BlobReader::isTransient);
   }
 
@@ -324,7 +333,7 @@ public class BlobReader implements Serializable {
    * @throws BlobReferenceException for a row that names no readable range, exactly as {@link #open} refuses it
    */
   public SeekableBlob openSeekable(Row blob) throws IOException {
-    return openSeekable(parse(blob), null);
+    return openSeekable(parse(blob), null, null);
   }
 
   /**
@@ -336,7 +345,7 @@ public class BlobReader implements Serializable {
    * @param objectLength the length of the object an unranged reference names, as listed
    */
   public SeekableBlob openSeekable(Row blob, long objectLength) throws IOException {
-    return openSeekable(parse(blob), objectLength);
+    return openSeekable(parse(blob), objectLength, null);
   }
 
   /**
@@ -356,11 +365,10 @@ public class BlobReader implements Serializable {
     return new ByteArrayBlob(objectBytes, "the " + objectBytes.length + "-byte blob range of " + parsed.path);
   }
 
-  private SeekableBlob openSeekable(ParsedBlob parsed, Long objectLength) throws IOException {
+  private SeekableBlob openSeekable(ParsedBlob parsed, Long objectLength, SourceObjectVersion version) throws IOException {
     if (parsed.data != null) {
       return new ByteArrayBlob(parsed.data);
     }
-    SourceObjectVersion version = takeCheckedVersion(parsed.path);
     return openRetry.call("open blob " + parsed.path, () -> openSeekableRange(parsed, objectLength, version), BlobReader::isTransient);
   }
 
