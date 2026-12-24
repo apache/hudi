@@ -18,14 +18,9 @@ limitations under the License.
 
 # Hudi Table Health
 
-A Claude Code Skill that runs `HoodieTableHealthChecker` against a Hudi table and turns its JSON
-report into a diagnosis: which table services are keeping up, which are not, and what to do next.
-
-It pairs with the utility of the same name in `hudi-utilities`
-(`org.apache.hudi.utilities.HoodieTableHealthChecker`); see that class's `.md` for the tool's own
-runbook. The Skill adds the interpretation layer — reading the report, explaining findings, and
-recommending the next command — and is careful about the one thing that makes verdicts wrong: it
-insists on the writer's properties rather than silently judging the table against Hudi defaults.
+Check a Hudi table with the [Python health tools](references/health-tools.md) or run the
+Java utility `org.apache.hudi.utilities.HoodieTableHealthChecker`. Both paths are read-only.
+Supply the writer settings to evaluate service cadence against the actual triggers.
 
 ## Install
 
@@ -43,9 +38,10 @@ properties file; have both ready.
 
 ## Requirements
 
-- The `hudi-utilities-bundle` jar from the same Hudi release as this Skill, reachable from wherever
-  Claude Code runs commands.
-- Read access to the table's base path. The tool is read-only and never modifies the table.
+- Read access to the table's base path.
+- For Python, use Python 3.10+ and `python -m pip install hudi==0.7.0`, or run each script
+  with `uv run` to use its declared dependency. This release reads table versions 6, 8 and 9.
+- For Java, use the `hudi-utilities-bundle` jar from the corresponding Hudi release.
 
 ## Files
 
@@ -53,8 +49,15 @@ properties file; have both ready.
 - `references/checks.md` — the JSON envelope, and per check: governing properties, what
   "unhealthy" means, and the remedy.
 
-## Scope
+## Testing from the repository root
 
-This Skill covers table-service cadence: compaction, cleaning, archival, savepoints. Data layout
-(small files, micro-partitions) and metadata-table consistency are separate tools with their own
-Skills.
+```bash
+python -m pip install 'jsonschema>=4.18,<5'
+python -m unittest discover -s hudi-ai-operator/tests/skills/hudi-table-health -v
+```
+
+For the optional Spark comparison, install `hudi==0.7.0` and `pyspark==3.5.7`, use JDK 17
+and set `HUDI_SPARK_BUNDLE` and `HUDI_UTILITIES_BUNDLE` to matching local Spark 3.5 and
+utilities **slim** bundle jars built from this branch (Scala 2.12). Rerun the same command.
+The test creates temporary tables for each supported version, table type and partitioning
+choice. It also verifies the bindings reject a version 10 table.

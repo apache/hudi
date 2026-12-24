@@ -1,6 +1,6 @@
 ---
 name: hudi-table-health
-description: Checks whether an Apache Hudi table's table services (compaction, cleaning, archival, savepoints) are keeping up with ingestion, by running the HoodieTableHealthChecker utility and interpreting its JSON report. Invoke when a user asks whether a Hudi table is healthy, whether compaction or cleaning is falling behind, why the active timeline keeps growing, or what to do about a savepoint blocking archival.
+description: Checks whether an Apache Hudi table's table services (compaction, cleaning, archival, savepoints) are keeping up with ingestion, using read-only Python tools or HoodieTableHealthChecker. Also checks writer issues and engine compatibility. Invoke when a user asks whether a Hudi table is healthy, whether compaction or cleaning is falling behind, why the active timeline keeps growing, or what to do about a savepoint blocking archival.
 ---
 
 <!--
@@ -23,12 +23,27 @@ limitations under the License.
 
 # Hudi Table Health
 
-You are helping an operator find out whether a Hudi table is progressing as expected, and what to
-do if it is not. You do this by running `HoodieTableHealthChecker` — a read-only utility shipped
-in `hudi-utilities` — and reading its JSON report. You never guess at a table's health from
-memory; every verdict you give traces back to a line in that report.
+You are helping an operator find out whether a Hudi table is progressing as expected and
+what to inspect next. Base every finding on the evidence returned by a tool.
 
-## What the tool answers
+## Lakehouse health checks
+
+Use [the Python tools](references/health-tools.md) for a read-only check without Spark. The
+reference maps each sub-skill to the exact call, evidence and limitations. Start with
+`python scripts/health_check.py --path "$TABLE"`. Use `known_issues_match.py` for reported
+writer releases and `compat_check.py` for an engine and bundle pair. Do not infer a writer
+release from the table version.
+
+Report each unhealthy check with its evidence and suggested next command. Surface errors and
+skips separately. Reserve file listings for deep checks. Apply defaults only on request. When a
+service check needs a capability missing from hudi-rs, use the Java instructions below if
+the utility is available. Follow the metadata health skill for Java metadata checks.
+
+## Java health checker
+
+The following steps and exit codes apply to `HoodieTableHealthChecker` only.
+
+### What the tool answers
 
 | Check | Question |
 |---|---|
@@ -108,6 +123,5 @@ is not.
 - Never suggest enabling archival beyond savepoints as a workaround for a blocking savepoint. The
   remedy is to release the savepoint once the operation it was taken for is complete.
 - Never pass `--apply-all-defaults` without the user's explicit choice.
-- If the user asks about small files, partition layout, or metadata-table consistency, that is a
-  different tool — point them to the layout analyzer or metadata-table health skill rather than
-  stretching this report to cover it.
+- Use the layout analyzer for detailed partition layout and the metadata health skill to investigate
+  listing discrepancies.
