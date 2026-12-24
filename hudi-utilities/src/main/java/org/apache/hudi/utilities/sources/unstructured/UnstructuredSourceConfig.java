@@ -62,7 +62,7 @@ public class UnstructuredSourceConfig extends HoodieConfig {
       .key("hoodie.unstructured.blob.markers.enable")
       .defaultValue(true)
       .markAdvanced()
-      .sinceVersion("1.3.0")
+      .sinceVersion("2.0.0")
       .withDocumentation("Whether a rollback of a failed write deletes the prepared files the embedding job stored under "
           + ".hoodie/.blob/. When true, each file gets a marker before it is created, which requires "
           + "hoodie.write.markers.type=TIMELINE_SERVER_BASED, a timeline server, a base path that is not on HDFS, and "
