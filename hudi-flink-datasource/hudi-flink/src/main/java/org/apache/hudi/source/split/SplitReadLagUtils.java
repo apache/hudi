@@ -100,12 +100,17 @@ final class SplitReadLagUtils {
     Map<String, Set<String>> singleCommitRanges = new HashMap<>();
     Set<String> requested = new HashSet<>();
     Set<String> needWriteStats = new HashSet<>();
+    Set<String> writeStatsPartitions = new HashSet<>();
     for (HoodieSourceSplit split : splits) {
       Set<String> range = getRangeCommits(split, singleCommitRanges);
       ranges.put(split, range);
+      boolean needsStats = range.size() > 1 && isExactMatch(split);
+      if (needsStats) {
+        writeStatsPartitions.add(split.getPartitionPath());
+      }
       if (seenRanges.add(range)) {
         requested.addAll(range);
-        if (range.size() > 1 && isExactMatch(split)) {
+        if (needsStats) {
           needWriteStats.addAll(range);
         }
       }
@@ -113,11 +118,13 @@ final class SplitReadLagUtils {
     ZoneId zone = client.getTableConfig().getTimelineTimezone().getZoneId();
     Map<String, Instant> times = new HashMap<>();
     Map<HoodieFileGroupId, Set<String>> writes = new HashMap<>();
-    readTimeline(client.getCommitsTimeline(), zone, requested, needWriteStats, times, writes);
+    readTimeline(client.getCommitsTimeline(), zone, requested, needWriteStats, writeStatsPartitions, times, writes);
     // Only multi-commit exact-match splits need archived write metadata.
     needWriteStats.stream().filter(commit -> !times.containsKey(commit)).min(String::compareTo).ifPresent(oldest -> {
       try {
-        readTimeline(client.getArchivedTimeline(oldest, false).getCommitsTimeline(), zone, requested, needWriteStats, times, writes);
+        readTimeline(
+            client.getArchivedTimeline(oldest, false).getCommitsTimeline(),
+            zone, requested, needWriteStats, writeStatsPartitions, times, writes);
       } catch (RuntimeException e) {
         log.warn("Failed to look up archived write metadata after {}", oldest, e);
       }
@@ -186,7 +193,7 @@ final class SplitReadLagUtils {
 
   private static void readTimeline(
       HoodieTimeline timeline, ZoneId zone, Set<String> requested, Set<String> needWriteStats,
-      Map<String, Instant> times, Map<HoodieFileGroupId, Set<String>> writes) {
+      Set<String> partitions, Map<String, Instant> times, Map<HoodieFileGroupId, Set<String>> writes) {
     for (HoodieInstant instant : timeline.filterCompletedInstants().getInstants()) {
       String commit = instant.requestedTime();
       if (!requested.contains(commit)) {
@@ -196,6 +203,9 @@ final class SplitReadLagUtils {
       if (needWriteStats.contains(commit)) {
         try {
           TimelineUtils.getCommitMetadata(instant, timeline).getPartitionToWriteStats().forEach((partition, stats) -> {
+            if (!partitions.contains(partition)) {
+              return;
+            }
             for (HoodieWriteStat stat : stats) {
               HoodieFileGroupId group = new HoodieFileGroupId(partition, stat.getFileId());
               writes.computeIfAbsent(group, k -> new HashSet<>()).add(commit);
