@@ -24,6 +24,7 @@ import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 
 import java.io.File
+import java.nio.file.Files
 
 import scala.collection.JavaConverters._
 
@@ -119,6 +120,54 @@ class TestZeroCopyBootstrapPartitionsProcedure extends HoodieSparkProcedureTestB
       }
     }
   }
+
+  test("Test run_bootstrap with the register-only selector, then bootstrap again through the datasource") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val tablePath = s"${tmp.getCanonicalPath}/table"
+      val hivePath = s"${tmp.getCanonicalPath}/hive"
+      val selector = "org.apache.hudi.client.bootstrap.selector.RegisterOnlyBootstrapModeSelector"
+      val schema = """{"type":"record","name":"rec","fields":[{"name":"id","type":["null","int"],"default":null},""" +
+        """{"name":"name","type":["null","string"],"default":null},{"name":"datestr","type":["null","string"],"default":null}]}"""
+      writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102)
+      // selector_class overrides the selector of the properties file
+      val propsFile = new File(tmp, "bootstrap.properties")
+      Files.write(propsFile.toPath, (s"hoodie.avro.schema=$schema\n" +
+        "hoodie.bootstrap.mode.selector=org.apache.hudi.client.bootstrap.selector.FullRecordBootstrapModeSelector\n").getBytes("UTF-8"))
+
+      def runBootstrap(): Unit = spark.sql(
+        s"""call run_bootstrap(table => '$tableName', table_type => 'COPY_ON_WRITE', bootstrap_path => '$hivePath',
+           |base_path => '$tablePath', rowKey_field => 'id', partition_path_field => 'datestr', selector_class => '$selector',
+           |props_file_path => '${propsFile.getCanonicalPath}',
+           |options => 'hoodie.datasource.write.hive_style_partitioning=true,$procedureOptions')""".stripMargin).collect()
+
+      runBootstrap()
+      assertEquals(Set("datestr=2022-01-01"), registeredPartitions(tablePath))
+      assertFalse(new File(tablePath, "datestr=2022-01-01").exists(), "nothing is written under the table for the partition")
+      assertEquals(Set(101, 102), idsAt(tablePath))
+
+      // run_bootstrap refuses an existing table; the datasource in append mode registers what is new
+      writeHivePartition(hivePath, "datestr=2022-01-02", 103)
+      assertFailsWith("already exists")(runBootstrap())
+      spark.emptyDataFrame.write.format("hudi")
+        .option("hoodie.table.name", tableName.split("\\.").last)
+        .option("hoodie.datasource.write.operation", "bootstrap")
+        .option("hoodie.datasource.write.recordkey.field", "id")
+        .option("hoodie.datasource.write.partitionpath.field", "datestr")
+        .option("hoodie.datasource.write.hive_style_partitioning", "true")
+        .option("hoodie.bootstrap.base.path", hivePath)
+        .option("hoodie.bootstrap.mode.selector", selector)
+        .option("hoodie.avro.schema", schema)
+        .options(statsDisabled.toMap)
+        .mode("append")
+        .save(tablePath)
+      assertEquals(Set("datestr=2022-01-01", "datestr=2022-01-02"), registeredPartitions(tablePath))
+      assertEquals(Set(101, 102, 103), idsAt(tablePath))
+    }
+  }
+
+  private def idsAt(tablePath: String): Set[Int] =
+    spark.read.format("hudi").load(tablePath).select("id").collect().map(_.getInt(0)).toSet
 
   private def createTableWithNativeRow(tableName: String, tablePath: String): Unit = {
     spark.sql(
