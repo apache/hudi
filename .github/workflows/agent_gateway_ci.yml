@@ -101,6 +101,10 @@ jobs:
             --input tests/fixtures/hudi_architect/flink_pr5/compatible_mutable_cow.json
       - name: Test
         run: python -m pytest tests -q
+      - name: Test RCA diagnostic tools
+        run: |
+          python -m pip install javaproperties==0.8.2 avro==1.12.2 jsonschema
+          python -m unittest discover -s ../hudi-ai-operator/tests/skills/hudi-rca -v
       - name: Lint
         run: >-
           ruff check src tests
