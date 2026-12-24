@@ -21,15 +21,13 @@ package org.apache.hudi.utilities.unstructured.embedding.compute;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Reads a provider's retry hint: Azure's {@code retry-after-ms} (milliseconds) first, else {@code Retry-After} as
  * delta-seconds (OpenAI) or as an HTTP-date (RFC 9110 allows both; the date is parsed as RFC 1123).
  */
 public final class RetryAfter {
-
-  /** Larger delta-seconds saturate instead of overflowing when converted to milliseconds. */
-  private static final long MAX_SECONDS = Long.MAX_VALUE / 1000;
 
   private RetryAfter() {
   }
@@ -48,7 +46,7 @@ public final class RetryAfter {
     }
     long seconds = nonNegativeLong(retryAfter);
     if (seconds >= 0) {
-      return seconds > MAX_SECONDS ? Long.MAX_VALUE : seconds * 1000;
+      return TimeUnit.SECONDS.toMillis(seconds);
     }
     try {
       long at = ZonedDateTime.parse(retryAfter.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli();
