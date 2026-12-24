@@ -40,7 +40,8 @@ import scala.collection.JavaConverters._
  * schema-on-read evolution, and reads with Spark only. Unregistering the partitions does not lift this.
  *
  * {{{
- *   call register_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01,datestr=2022-01-02')
+ *   call register_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01,datestr=2022-01-02',
+ *     options => 'hoodie.metadata.index.column.stats.enable=false,hoodie.metadata.index.partition.stats.enable=false')
  * }}}
  */
 class RegisterZeroCopyBootstrapPartitionsProcedure extends BaseProcedure with ProcedureBuilder with Logging {

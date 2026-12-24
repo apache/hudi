@@ -40,7 +40,8 @@ import scala.collection.JavaConverters._
  * to an instant before the unregistration fails.
  *
  * {{{
- *   call unregister_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01')
+ *   call unregister_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01',
+ *     options => 'hoodie.metadata.index.column.stats.enable=false,hoodie.metadata.index.partition.stats.enable=false')
  * }}}
  */
 class UnregisterZeroCopyBootstrapPartitionsProcedure extends BaseProcedure with ProcedureBuilder with Logging {
