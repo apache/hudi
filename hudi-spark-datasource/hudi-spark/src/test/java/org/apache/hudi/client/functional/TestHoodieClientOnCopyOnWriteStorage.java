@@ -42,9 +42,7 @@ import org.apache.hudi.client.transaction.SimpleConcurrentFileWritesConflictReso
 import org.apache.hudi.client.validator.SparkPreCommitValidator;
 import org.apache.hudi.client.validator.SqlQueryEqualityPreCommitValidator;
 import org.apache.hudi.client.validator.SqlQuerySingleResultPreCommitValidator;
-import org.apache.hudi.commit.BaseDatasetBulkInsertCommitActionExecutor;
-import org.apache.hudi.commit.DatasetBulkInsertCommitActionExecutor;
-import org.apache.hudi.commit.DatasetBulkInsertOverwriteCommitActionExecutor;
+import org.apache.hudi.commit.HoodieStreamerDatasetBulkInsertCommitActionExecutor;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -57,7 +55,6 @@ import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordPayload;
-import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.TableServiceType;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
@@ -75,7 +72,6 @@ import org.apache.hudi.common.testutils.FileCreateUtilsLegacy;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.util.ClusteringUtils;
-import org.apache.hudi.common.util.CommitUtils;
 import org.apache.hudi.common.util.FileFormatUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
@@ -2307,56 +2303,41 @@ public class TestHoodieClientOnCopyOnWriteStorage extends HoodieClientTestBase {
     }
   }
 
-  private static Stream<Arguments> rowWriterSameInstantArgs() {
-    return Stream.of(
-        Arguments.of(WriteOperationType.BULK_INSERT, false),
-        Arguments.of(WriteOperationType.BULK_INSERT, true),
-        Arguments.of(WriteOperationType.INSERT_OVERWRITE, false),
-        Arguments.of(WriteOperationType.INSERT_OVERWRITE, true));
-  }
-
   /**
-   * The row-writer bulk insert and insert overwrite executors forward the configured allow-multi-write-on-same-instant to their
-   * requested-to-inflight transition. With the opt-in, they take an instant a writer already moved to INFLIGHT (as the streamer
-   * does before an instant-aware transformer writes for the instant), and the instant commits; without it, they keep Hudi's
-   * refusal of the write-once inflight create, and nothing commits the instant.
+   * The streamer's row-writer executor takes an instant its caller already moved to INFLIGHT only when told to; otherwise the
+   * write-once create of the inflight file refuses the write, and nothing commits the instant.
    */
   @ParameterizedTest
-  @MethodSource("rowWriterSameInstantArgs")
-  public void testRowWriterBulkInsertAtAnInflightInstantHonoursTheSameInstantOptIn(WriteOperationType operation,
-                                                                                  boolean allowMultiWriteOnSameInstant) throws Exception {
+  @ValueSource(booleans = {true, false})
+  public void testStreamerRowWriterTakesAnInflightInstantOnlyWhenAllowed(boolean allowInflightInstant) throws Exception {
     HoodieSchema schema = DataSourceTestUtils.getStructTypeExampleSchema();
     Map<String, String> keys = new HashMap<>();
     keys.put(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME().key(), "org.apache.hudi.keygen.SimpleKeyGenerator");
     keys.put(DataSourceWriteOptions.RECORDKEY_FIELD().key(), "_row_key");
     keys.put(DataSourceWriteOptions.PARTITIONPATH_FIELD().key(), "partition");
     HoodieWriteConfig config = getConfigBuilder(schema.toString()).withProps(keys)
-        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
-        .withAllowMultiWriteOnSameInstant(allowMultiWriteOnSameInstant).build();
-    String action = CommitUtils.getCommitActionType(operation, HoodieTableType.COPY_ON_WRITE);
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build()).build();
     try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
-      String instant = client.startCommit(action);
-      // a writer moves the instant to INFLIGHT, with an empty inflight file, before the row writer writes for it
+      String instant = client.startCommit();
+      // the caller moves the instant to INFLIGHT, with an empty inflight file, before the row writer writes for it
       metaClient.reloadActiveTimeline().transitionRequestedToInflight(
-          INSTANT_GENERATOR.createNewInstant(REQUESTED, action, instant), Option.empty());
+          INSTANT_GENERATOR.createNewInstant(REQUESTED, COMMIT_ACTION, instant), Option.empty());
       Dataset<Row> rows = sqlContext.createDataFrame(DataSourceTestUtils.generateRandomRows(10),
           HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(schema));
-      BaseDatasetBulkInsertCommitActionExecutor executor = operation == WriteOperationType.BULK_INSERT
-          ? new DatasetBulkInsertCommitActionExecutor(config, client, instant)
-          : new DatasetBulkInsertOverwriteCommitActionExecutor(config, client, instant);
+      HoodieStreamerDatasetBulkInsertCommitActionExecutor executor = allowInflightInstant
+          ? new HoodieStreamerDatasetBulkInsertCommitActionExecutor(config, client, instant, true)
+          : new HoodieStreamerDatasetBulkInsertCommitActionExecutor(config, client, instant);
 
-      if (allowMultiWriteOnSameInstant) {
-        HoodieWriteResult result = executor.execute(rows, true);
-        List<WriteStatus> statuses = result.getWriteStatuses().collect();
+      if (allowInflightInstant) {
+        List<WriteStatus> statuses = executor.execute(rows, true).getWriteStatuses().collect();
         assertNoWriteErrors(statuses);
         assertEquals(10, statuses.stream().mapToLong(status -> status.getStat().getNumWrites()).sum());
-        assertTrue(client.commit(instant, jsc.parallelize(statuses, 1), Option.empty(), action,
-            result.getPartitionToReplaceFileIds(), Option.empty()));
+        assertTrue(client.commit(instant, jsc.parallelize(statuses, 1)));
         assertTrue(metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants().containsInstant(instant),
             "the row writer took the inflight instant, and it committed");
       } else {
         Exception refused = assertThrows(Exception.class, () -> executor.execute(rows, true));
-        assertRefusedByTheInflightCreate(refused, action, instant);
+        assertRefusedByTheInflightCreate(refused, COMMIT_ACTION, instant);
       }
     }
   }

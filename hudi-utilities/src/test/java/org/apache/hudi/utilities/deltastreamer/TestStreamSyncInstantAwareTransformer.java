@@ -745,9 +745,9 @@ public class TestStreamSyncInstantAwareTransformer extends HoodieDeltaStreamerTe
   }
 
   /**
-   * BULK_INSERT through the row writer (a ROW source, the streamer's row-writer switch on) builds its own write config; its
-   * executor must also take the instant that is already INFLIGHT: otherwise its requested-to-inflight transition fails on the
-   * existing inflight file and every round fails.
+   * BULK_INSERT through the row writer (a ROW source, the streamer's row-writer switch on) goes through its own executor, which
+   * must take the instant that is already INFLIGHT: otherwise its requested-to-inflight transition fails on the existing
+   * inflight file and every round fails.
    */
   @Test
   void instantAwareRowWriterBulkInsertTakesTheInflightInstant() throws Exception {

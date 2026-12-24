@@ -26,7 +26,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
-import org.apache.hudi.utilities.exception.HoodiePreCommitRefusalException;
+import org.apache.hudi.utilities.exception.HoodieCommitRejectedException;
 import org.apache.hudi.utilities.exception.HoodieTransformException;
 import org.apache.hudi.utilities.transform.InstantAwareTransformer;
 import org.apache.hudi.utilities.transform.Transformer;
@@ -57,7 +57,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The transformer's commit hooks in a streamer round: {@link InstantAwareTransformer#onPreCommit} runs inside the commit, before
- * its instant completes; a {@link HoodiePreCommitRefusalException} from it fails the round and rolls its instant back; and
+ * its instant completes; a {@link HoodieCommitRejectedException} from it fails the round and rolls its instant back; and
  * {@link InstantAwareTransformer#onCommit} runs after the durable commit. A stock transformer chain commits as before.
  */
 public class TestStreamSyncTransformerCommitHooks extends HoodieDeltaStreamerTestBase {
@@ -138,12 +138,12 @@ public class TestStreamSyncTransformerCommitHooks extends HoodieDeltaStreamerTes
     }
   }
 
-  /** A {@link RecordingTransformer} that refuses the commit. */
-  public static class RefusingTransformer extends RecordingTransformer {
+  /** A {@link RecordingTransformer} that rejects the commit. */
+  public static class RejectingTransformer extends RecordingTransformer {
     @Override
     public void onPreCommit(TypedProperties properties, String instantTime, HoodieTableMetaClient metaClient) {
       super.onPreCommit(properties, instantTime, metaClient);
-      throw new HoodiePreCommitRefusalException("injected refusal of " + instantTime);
+      throw new HoodieCommitRejectedException("injected rejection of " + instantTime);
     }
   }
 
@@ -181,10 +181,10 @@ public class TestStreamSyncTransformerCommitHooks extends HoodieDeltaStreamerTes
     return files;
   }
 
-  private static HoodiePreCommitRefusalException refusalIn(Throwable failure) {
+  private static HoodieCommitRejectedException rejectionIn(Throwable failure) {
     for (Throwable t = failure; t != null; t = t.getCause() == t ? null : t.getCause()) {
-      if (t instanceof HoodiePreCommitRefusalException) {
-        return (HoodiePreCommitRefusalException) t;
+      if (t instanceof HoodieCommitRejectedException) {
+        return (HoodieCommitRejectedException) t;
       }
     }
     return null;
@@ -213,30 +213,30 @@ public class TestStreamSyncTransformerCommitHooks extends HoodieDeltaStreamerTes
   }
 
   /**
-   * A {@link HoodiePreCommitRefusalException} from the pre-commit hook fails the round with that refusal, and the round's instant
+   * A {@link HoodieCommitRejectedException} from the pre-commit hook fails the round with that rejection, and the round's instant
    * is rolled back: no completed or pending commit is left, nor any data file the write wrote, and the transformer is not called
    * back.
    */
   @Test
-  void preCommitRefusalFailsTheRoundAndRollsItsInstantBack() throws Exception {
-    String tableBasePath = basePath + "/commit_hooks_refused";
-    HoodieDeltaStreamer.Config cfg = config(tableBasePath, RefusingTransformer.class,
+  void preCommitRejectionFailsTheRoundAndRollsItsInstantBack() throws Exception {
+    String tableBasePath = basePath + "/commit_hooks_rejected";
+    HoodieDeltaStreamer.Config cfg = config(tableBasePath, RejectingTransformer.class,
         TestHoodieDeltaStreamer.TripsWithDistanceTransformer.class);
     Exception failure = assertThrows(Exception.class, () -> syncOnce(new HoodieDeltaStreamer(cfg, jsc)));
 
-    HoodiePreCommitRefusalException refusal = refusalIn(failure);
-    assertNotNull(refusal, "the round fails with the refusal");
+    HoodieCommitRejectedException rejection = rejectionIn(failure);
+    assertNotNull(rejection, "the round fails with the rejection");
     assertEquals(Collections.singletonList(HoodieInstant.State.INFLIGHT.name()), STATE_AT_PRE_COMMIT);
     String instant = EVENTS.stream().filter(event -> event.startsWith("preCommit@")).findFirst().get().substring("preCommit@".length());
-    assertTrue(refusal.getMessage().contains(instant), refusal.getMessage());
-    assertFalse(EVENTS.contains("commit@" + instant), "a refused round's transformer is not called back");
+    assertTrue(rejection.getMessage().contains(instant), rejection.getMessage());
+    assertFalse(EVENTS.contains("commit@" + instant), "a rejected round's transformer is not called back");
 
     HoodieTimeline timeline = metaClient(tableBasePath).getActiveTimeline();
     assertTrue(timeline.getCommitsTimeline().empty(), "no completed or pending commit is left: " + timeline.getInstants());
-    assertEquals(1, timeline.getRollbackTimeline().filterCompletedInstants().countInstants(), "the refused instant was rolled back");
+    assertEquals(1, timeline.getRollbackTimeline().filterCompletedInstants().countInstants(), "the rejected instant was rolled back");
     assertEquals(Collections.singletonList(instant), timeline.readRollbackMetadata(
         timeline.getRollbackTimeline().filterCompletedInstants().lastInstant().get()).getCommitsRollback());
-    assertEquals(Collections.emptyList(), dataFiles(tableBasePath), "the rollback removed the files of the refused write");
+    assertEquals(Collections.emptyList(), dataFiles(tableBasePath), "the rollback removed the files of the rejected write");
   }
 
   /**

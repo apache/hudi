@@ -21,17 +21,16 @@ package org.apache.hudi.utilities.exception;
 import org.apache.hudi.exception.HoodieValidationException;
 
 /**
- * A refusal raised by {@link org.apache.hudi.utilities.transform.InstantAwareTransformer#onPreCommit} inside the data-table commit
- * transaction: the round must not commit. The streamer rolls the refused instant back before it rethrows this exception, as it
- * does for its other pre-commit refusals.
+ * Thrown by {@link org.apache.hudi.utilities.transform.InstantAwareTransformer#onPreCommit} to reject the data-table commit of the
+ * round. The streamer tries to roll the instant back before it rethrows this exception; a failed rollback is added as suppressed.
  */
-public class HoodiePreCommitRefusalException extends HoodieValidationException {
+public class HoodieCommitRejectedException extends HoodieValidationException {
 
-  public HoodiePreCommitRefusalException(String msg) {
+  public HoodieCommitRejectedException(String msg) {
     super(msg);
   }
 
-  public HoodiePreCommitRefusalException(String msg, Throwable cause) {
+  public HoodieCommitRejectedException(String msg, Throwable cause) {
     super(msg, cause);
   }
 }

@@ -32,7 +32,7 @@ import org.apache.hudi.config.HoodiePreCommitValidatorConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
-import org.apache.hudi.utilities.exception.HoodiePreCommitRefusalException;
+import org.apache.hudi.utilities.exception.HoodieCommitRejectedException;
 import org.apache.hudi.utilities.exception.HoodieTransformException;
 import org.apache.hudi.utilities.streamer.HoodieStreamer;
 import org.apache.hudi.utilities.transform.InstantAwareTransformer;
@@ -132,11 +132,11 @@ public class TestStreamSyncCommitOrderFlag extends HoodieDeltaStreamerTestBase {
     }
   }
 
-  /** An {@link InstantAwareTransformer} whose pre-commit refuses every round. */
-  public static class RefusingTransformer extends RecordingTransformer {
+  /** An {@link InstantAwareTransformer} whose pre-commit rejects every round. */
+  public static class RejectingTransformer extends RecordingTransformer {
     @Override
     public void onPreCommit(TypedProperties properties, String instantTime, HoodieTableMetaClient metaClient) {
-      throw new HoodiePreCommitRefusalException("refused " + instantTime);
+      throw new HoodieCommitRejectedException("rejected " + instantTime);
     }
   }
 
@@ -234,22 +234,22 @@ public class TestStreamSyncCommitOrderFlag extends HoodieDeltaStreamerTestBase {
   }
 
   /**
-   * A refusal from the transformer's pre-commit, raised inside the commit transaction, rolls the refused instant back before it
-   * propagates, as the round's other pre-commit refusals do: nothing of the round stays pending.
+   * A rejection from the transformer's pre-commit, raised inside the commit transaction, rolls the rejected instant back before it
+   * propagates, as the round's other pre-commit rejections do: nothing of the round stays pending.
    */
   @Test
-  void preCommitRefusalRollsTheRefusedInstantBack() throws Exception {
-    String tableBasePath = basePath + "/commit_order_refused";
-    HoodieDeltaStreamer streamer = new HoodieDeltaStreamer(config(tableBasePath, RefusingTransformer.class), jsc);
-    Exception refused = assertThrows(Exception.class, () -> syncOnce(streamer));
-    assertTrue(causes(refused).stream().anyMatch(HoodiePreCommitRefusalException.class::isInstance), causes(refused).toString());
+  void preCommitRejectionRollsTheRejectedInstantBack() throws Exception {
+    String tableBasePath = basePath + "/commit_order_rejected";
+    HoodieDeltaStreamer streamer = new HoodieDeltaStreamer(config(tableBasePath, RejectingTransformer.class), jsc);
+    Exception rejected = assertThrows(Exception.class, () -> syncOnce(streamer));
+    assertTrue(causes(rejected).stream().anyMatch(HoodieCommitRejectedException.class::isInstance), causes(rejected).toString());
 
     HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(storage, tableBasePath);
-    assertEquals(Collections.emptyList(), completedCommits(tableBasePath), "the refused round committed nothing");
+    assertEquals(Collections.emptyList(), completedCommits(tableBasePath), "the rejected round committed nothing");
     assertEquals(Collections.emptyList(), metaClient.getActiveTimeline().filterInflightsAndRequested().getInstants(),
-        "the refused instant is not left pending");
+        "the rejected instant is not left pending");
     assertEquals(1, metaClient.getActiveTimeline().getRollbackTimeline().filterCompletedInstants().countInstants(),
-        "the refused instant was rolled back");
+        "the rejected instant was rolled back");
   }
 
   private static List<Throwable> causes(Throwable failure) {

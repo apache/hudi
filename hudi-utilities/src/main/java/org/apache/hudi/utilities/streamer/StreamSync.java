@@ -105,7 +105,7 @@ import org.apache.hudi.utilities.callback.kafka.HoodieWriteCommitKafkaCallback;
 import org.apache.hudi.utilities.callback.kafka.HoodieWriteCommitKafkaCallbackConfig;
 import org.apache.hudi.utilities.callback.pulsar.HoodieWriteCommitPulsarCallback;
 import org.apache.hudi.utilities.callback.pulsar.HoodieWriteCommitPulsarCallbackConfig;
-import org.apache.hudi.utilities.exception.HoodiePreCommitRefusalException;
+import org.apache.hudi.utilities.exception.HoodieCommitRejectedException;
 import org.apache.hudi.utilities.exception.HoodieSchemaFetchException;
 import org.apache.hudi.utilities.exception.HoodieSourceTimeoutException;
 import org.apache.hudi.utilities.exception.HoodieStreamerException;
@@ -932,7 +932,7 @@ public class StreamSync implements Serializable, Closeable {
 
   /**
    * {@link InstantAwareTransformer#onPreCommit} as the write client's pre-commit function: it runs inside the commit
-   * transaction, so a transformer can refuse the round before its instant completes.
+   * transaction, so a transformer can reject the commit before its instant completes.
    */
   private BiConsumer<HoodieTableMetaClient, HoodieCommitMetadata> transformerPreCommit(String instantTime) {
     return (metaClient, metadata) ->
@@ -1104,10 +1104,6 @@ public class StreamSync implements Serializable, Closeable {
     }
     hoodieConfig.setValue(HoodieWriteConfig.KEYGENERATOR_CLASS_NAME.key(), HoodieSparkKeyGeneratorFactory.getKeyGeneratorClassName(props));
     hoodieConfig.setValue("path", cfg.targetBasePath);
-    if (instantAwareChain().isPresent()) {
-      // This round takes the instant prepared by its transformer; generic writers retain their configured guard.
-      hoodieConfig.setValue(HoodieWriteConfig.ALLOW_MULTI_WRITE_ON_SAME_INSTANT_ENABLE, "true");
-    }
     return HoodieSparkSqlWriter.getBulkInsertRowConfig(writerSchema != HoodieSchema.NULL_SCHEMA ? Option.of(writerSchema) : Option.empty(),
         hoodieConfig, cfg.targetBasePath, cfg.targetTableName);
   }
@@ -1138,7 +1134,7 @@ public class StreamSync implements Serializable, Closeable {
     try {
       Option<String> scheduledCompactionInstant = Option.empty();
       // write to hudi and fetch result
-      WriteClientWriteResult writeClientWriteResult = writeToSink(inputBatch, instantTime, useRowWriter, metaClient);
+      WriteClientWriteResult writeClientWriteResult = writeToSink(inputBatch, instantTime, startedBeforeTransformer, useRowWriter, metaClient);
       Map<String, List<String>> partitionToReplacedFileIds = writeClientWriteResult.getPartitionToReplacedFileIds();
       JavaRDD<WriteStatus> writeStatusRDD = writeClientWriteResult.getWriteStatusRDD();
       Option<JavaRDD<WriteStatus>> errorTableWriteStatusRDDOpt = Option.empty();
@@ -1252,13 +1248,13 @@ public class StreamSync implements Serializable, Closeable {
           }
         }
 
-        // Step 5: Commit. No WriteStatusValidator callback — all checks are above. A refusal from the transformer's
+        // Step 5: Commit. No WriteStatusValidator callback — all checks are above. A rejection from the transformer's
         // pre-commit propagates out of the commit after it released the commit lock, and is rolled back like Steps 2-4.
         try {
           success = writeClient.commit(instantTime, writeStatusRDD, Option.of(checkpointCommitMetadata),
               commitActionType, partitionToReplacedFileIds, startedBeforeTransformer ? Option.of(transformerPreCommit(instantTime)) : Option.empty());
-        } catch (HoodiePreCommitRefusalException e) {
-          log.error("Transformer refused commit {}", instantTime, e);
+        } catch (HoodieCommitRejectedException e) {
+          log.error("Transformer rejected commit {}", instantTime, e);
           throw rollback(instantTime, e);
         }
       } finally {
@@ -1352,13 +1348,15 @@ public class StreamSync implements Serializable, Closeable {
     throw lastException;
   }
 
-  private WriteClientWriteResult writeToSink(InputBatch inputBatch, String instantTime, boolean useRowWriter, HoodieTableMetaClient metaClient) {
+  private WriteClientWriteResult writeToSink(InputBatch inputBatch, String instantTime, boolean startedBeforeTransformer, boolean useRowWriter,
+                                             HoodieTableMetaClient metaClient) {
     WriteClientWriteResult writeClientWriteResult = null;
 
     if (useRowWriter) {
       Dataset<Row> df = (Dataset<Row>) inputBatch.getBatch().orElseGet(() -> hoodieSparkContext.getSqlContext().emptyDataFrame());
       HoodieWriteConfig hoodieWriteConfig = prepareHoodieConfigForRowWriter(inputBatch.getSchemaProvider().getTargetHoodieSchema());
-      BaseDatasetBulkInsertCommitActionExecutor executor = new HoodieStreamerDatasetBulkInsertCommitActionExecutor(hoodieWriteConfig, writeClient, instantTime);
+      BaseDatasetBulkInsertCommitActionExecutor executor = new HoodieStreamerDatasetBulkInsertCommitActionExecutor(hoodieWriteConfig, writeClient, instantTime,
+          startedBeforeTransformer);
       writeClientWriteResult = new WriteClientWriteResult(executor.execute(df, !HoodieStreamerUtils.getPartitionColumns(props).isEmpty()).getWriteStatuses());
     } else {
       metaClient = HoodieTableMetaClient.reload(metaClient);

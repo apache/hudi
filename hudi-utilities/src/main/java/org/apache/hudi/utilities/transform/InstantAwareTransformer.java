@@ -61,10 +61,10 @@ public interface InstantAwareTransformer extends Transformer {
 
   /**
    * Invoked on the driver inside the data-table commit transaction, after the write and before the instant completes; a failure
-   * aborts the commit, so nothing of the round becomes durable. The default performs no action. Implementations must not acquire
-   * the table lock again: the commit already holds it when the writer's configuration requires one (a single writer without a
-   * lock provider commits unlocked). To refuse the round, throw
-   * {@link org.apache.hudi.utilities.exception.HoodiePreCommitRefusalException}: the streamer then rolls the refused instant back
+   * aborts the data-table commit. Error records the round already committed to an error table stay. The default performs no action.
+   * Implementations must not acquire the table lock again: the commit already holds it when the writer's configuration requires
+   * one (a single writer without a lock provider commits unlocked). To reject the commit, throw
+   * {@link org.apache.hudi.utilities.exception.HoodieCommitRejectedException}: the streamer then tries to roll the instant back
    * before it rethrows. Any other failure also aborts the commit, but leaves the instant to the failed-writes cleaner.
    *
    * @param properties  the commit's write config properties, a copy this call may change

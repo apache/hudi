@@ -19,7 +19,7 @@
 package org.apache.hudi.utilities.streamer;
 
 import org.apache.hudi.exception.HoodieRollbackException;
-import org.apache.hudi.utilities.exception.HoodiePreCommitRefusalException;
+import org.apache.hudi.utilities.exception.HoodieCommitRejectedException;
 
 import org.junit.jupiter.api.Test;
 
@@ -29,26 +29,26 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
-/** StreamSync's rollback before it throws a pre-commit refusal: the refusal stays the thrown exception. */
-class TestStreamSyncRollbackOnRefusal {
+/** StreamSync's rollback before it throws a pre-commit rejection: the rejection stays the thrown exception. */
+class TestStreamSyncRollbackOnRejection {
 
   @Test
-  void refusalIsReturnedAfterTheRollback() {
+  void rejectionIsReturnedAfterTheRollback() {
     AtomicInteger rollbacks = new AtomicInteger();
-    HoodiePreCommitRefusalException refusal = new HoodiePreCommitRefusalException("refused");
-    assertSame(refusal, StreamSync.rollback(rollbacks::incrementAndGet, refusal));
+    HoodieCommitRejectedException rejection = new HoodieCommitRejectedException("rejected");
+    assertSame(rejection, StreamSync.rollback(rollbacks::incrementAndGet, rejection));
     assertEquals(1, rollbacks.get());
-    assertEquals(0, refusal.getSuppressed().length);
+    assertEquals(0, rejection.getSuppressed().length);
   }
 
   @Test
-  void failedRollbackIsSuppressedUnderTheRefusal() {
+  void failedRollbackIsSuppressedUnderTheRejection() {
     HoodieRollbackException rollbackFailure = new HoodieRollbackException("rollback failed");
-    HoodiePreCommitRefusalException refusal = new HoodiePreCommitRefusalException("refused");
-    HoodiePreCommitRefusalException thrown = StreamSync.rollback(() -> {
+    HoodieCommitRejectedException rejection = new HoodieCommitRejectedException("rejected");
+    HoodieCommitRejectedException thrown = StreamSync.rollback(() -> {
       throw rollbackFailure;
-    }, refusal);
-    assertSame(refusal, thrown, "the refusal, not the rollback failure, is what the round fails with");
+    }, rejection);
+    assertSame(rejection, thrown, "the rejection, not the rollback failure, is what the round fails with");
     assertArrayEquals(new Throwable[] {rollbackFailure}, thrown.getSuppressed());
   }
 }
