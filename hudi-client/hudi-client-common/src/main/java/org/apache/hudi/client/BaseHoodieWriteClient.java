@@ -470,21 +470,33 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     if (config.getWriteConcurrencyMode().supportsMultiWriter()) {
       throw new HoodieException("Cannot bootstrap the table in multi-writer mode");
     }
+    validateRegisterOnlyBootstrapConfig();
     HoodieTable<T, I, K, O> table = initTable(WriteOperationType.UPSERT, Option.ofNullable(HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS));
     if (!(ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config)
         && !table.getMetaClient().getCommitsTimeline().filterCompletedInstants().findInstantsAfter(HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS).empty())) {
       // Registering more partitions into a table with data keeps its metadata table.
       tableServiceClient.rollbackFailedBootstrap();
     }
-    registerOnlyBootstrapPartitions(table.bootstrap(context, extraMetadata));
+    registerOnlyBootstrapPartitions(table.bootstrap(context, extraMetadata), extraMetadata);
+  }
+
+  /**
+   * Checks the write config of a register-only bootstrap. Call before {@link #initTable}, which initializes the metadata
+   * table with the configured indexes: an unsupported one would then stay in the table, and fail every retry.
+   */
+  protected void validateRegisterOnlyBootstrapConfig() {
+    if (ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config)) {
+      ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, createMetaClient(false));
+    }
   }
 
   /**
    * Registers in place the partitions bootstrap selected for {@link org.apache.hudi.client.bootstrap.BootstrapMode#REGISTER_ONLY}.
    */
-  protected void registerOnlyBootstrapPartitions(HoodieBootstrapWriteMetadata<?> bootstrapResult) {
+  protected void registerOnlyBootstrapPartitions(HoodieBootstrapWriteMetadata<?> bootstrapResult, Option<Map<String, String>> extraMetadata) {
     if (bootstrapResult != null && bootstrapResult.getRegisterOnlyPartitions() != null && !bootstrapResult.getRegisterOnlyPartitions().isEmpty()) {
-      ZeroCopyBootstrapPartitionRegistrar.register(this, Option.ofNullable(config.getBootstrapSourceBasePath()), bootstrapResult.getRegisterOnlyPartitions());
+      ZeroCopyBootstrapPartitionRegistrar.register(this, Option.ofNullable(config.getBootstrapSourceBasePath()),
+          bootstrapResult.getRegisterOnlyPartitions(), extraMetadata);
     }
   }
 

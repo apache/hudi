@@ -60,6 +60,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.bootstrap.SparkBootstrapCommitActionExecutor;
 import org.apache.hudi.table.action.rollback.ListingBasedRollbackStrategy;
 import org.apache.hudi.table.action.ttl.strategy.PartitionTTLStrategy;
 import org.apache.hudi.testutils.HoodieClientTestBase;
@@ -68,6 +69,11 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.mapred.FileInputFormat;
 import org.apache.hadoop.mapred.JobConf;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
@@ -88,6 +94,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -1058,10 +1065,13 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
 
     // bootstrapping again registers only the partitions not registered yet; their files are never read for a schema
     writeHivePartition(hivePath, "datestr=2022-01-03", 104);
-    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
-        bootstrapConfig(tablePath, hivePath, null, metadataEnabled, RegisterOnlyBootstrapModeSelector.class.getName()))) {
-      Exception e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
-      assertTrue(rootCauseMessage(e).contains("schema must be provided"), rootCauseMessage(e));
+    // the datasource passes the null schema when it is given an empty dataframe
+    for (String missingSchema : new String[] {null, HoodieSchema.NULL_SCHEMA.toString()}) {
+      try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+          bootstrapConfig(tablePath, hivePath, missingSchema, metadataEnabled, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+        Exception e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
+        assertTrue(rootCauseMessage(e).contains("schema must be provided"), rootCauseMessage(e));
+      }
     }
     try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
         bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, metadataEnabled, RegisterOnlyBootstrapModeSelector.class.getName()))) {
@@ -1156,6 +1166,133 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertFalse(reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().isPresent(),
         "nothing is rewritten before the partitions to register are checked");
     assertFalse(storage.exists(new StoragePath(tablePath, "datestr=2026-10-01")));
+  }
+
+  /**
+   * The registration commit carries the extra metadata given to bootstrap, such as the checkpoint of HoodieStreamer.
+   */
+  @Test
+  public void testRegisterOnlyBootstrapKeepsExtraMetadata() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createBootstrapTable(tablePath, hivePath);
+
+    Map<String, String> extraMetadata = new HashMap<>();
+    extraMetadata.put(HoodieWriteConfig.STREAMER_CHECKPOINT_KEY, "checkpoint-1");
+    // run_bootstrap passes a null checkpoint
+    extraMetadata.put("unset", null);
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, true, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      client.bootstrap(Option.of(extraMetadata));
+    }
+
+    HoodieTimeline commits = reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+    HoodieCommitMetadata metadata = TimelineUtils.getCommitMetadata(commits.lastInstant().get(), commits);
+    assertEquals("checkpoint-1", metadata.getMetadata(HoodieWriteConfig.STREAMER_CHECKPOINT_KEY));
+    assertEquals("true", metadata.getMetadata(ZeroCopyBootstrapPartitionRegistrar.REGISTRATION_KEY));
+    assertIds(readTable(tablePath, true), 101);
+  }
+
+  /**
+   * An unsupported metadata index fails register-only bootstrap before the metadata table is initialized with it, so the
+   * same bootstrap works once the index is disabled.
+   */
+  @Test
+  public void testRegisterOnlyBootstrapWorksAfterDisablingIndexes() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    createBootstrapTable(tablePath, hivePath);
+    HoodieWriteConfig supported = bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, true, RegisterOnlyBootstrapModeSelector.class.getName());
+    Properties withStats = new Properties();
+    withStats.putAll(supported.getProps());
+    withStats.setProperty(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    withStats.setProperty(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), "true");
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, HoodieWriteConfig.newBuilder().withProps(withStats).build())) {
+      Exception e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
+      assertTrue(rootCauseMessage(e).contains("Disable these metadata indexes"), rootCauseMessage(e));
+    }
+    assertTrue(reloadMetaClient(tablePath).getTableConfig().getMetadataPartitions().isEmpty(), "the metadata table is not initialized");
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, supported)) {
+      client.bootstrap(Option.empty());
+    }
+    assertIds(readTable(tablePath, true), 101);
+  }
+
+  /**
+   * A registration whose commit would hold no files needs empty commits. Without them it fails before it changes the
+   * table: no table property is set and no instant is left behind.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRegistrationNeedingEmptyCommitsChangesNothing(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    if (metadataEnabled) {
+      storage.create(new StoragePath(hivePath, REGISTERED_PARTITION + "/000000_0"), true).close();
+    } else {
+      writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    }
+    createTable(tablePath);
+    Properties noEmptyCommits = new Properties();
+    noEmptyCommits.putAll(writeConfig(tablePath, AVRO_SCHEMA, metadataEnabled, false).getProps());
+    noEmptyCommits.setProperty("hoodie.allow.empty.commit", "false");
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, HoodieWriteConfig.newBuilder().withProps(noEmptyCommits).build())) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Collections.singletonList(REGISTERED_PARTITION)));
+      assertTrue(rootCauseMessage(e).contains("hoodie.allow.empty.commit"), rootCauseMessage(e));
+    }
+
+    HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+    assertTrue(metaClient.getActiveTimeline().getCommitsTimeline().empty(), "no instant is left behind");
+    assertFalse(metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled());
+    assertFalse(metaClient.getTableConfig().getBootstrapBasePath().isPresent());
+  }
+
+  /**
+   * Bootstrapping again logs the source partitions it leaves out because the table has its own data for them, but not
+   * the ones registered before.
+   */
+  @Test
+  public void testRegisterOnlyBootstrapLogsPartitionsAlreadyUnderTheTable() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+    writeHivePartition(hivePath, "datestr=2026-10-01", 201);
+    writeHivePartition(hivePath, "datestr=2022-01-03", 104);
+
+    List<String> messages = new CopyOnWriteArrayList<>();
+    Logger logger = (Logger) LogManager.getLogger(SparkBootstrapCommitActionExecutor.class);
+    AbstractAppender appender = new AbstractAppender("skipped-partitions", null, null, false, null) {
+      @Override
+      public void append(LogEvent event) {
+        messages.add(event.getMessage().getFormattedMessage());
+      }
+    };
+    Level previousLevel = logger.getLevel();
+    appender.start();
+    logger.addAppender(appender);
+    logger.setLevel(Level.INFO);
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, true, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      client.bootstrap(Option.empty());
+    } finally {
+      logger.removeAppender(appender);
+      logger.setLevel(previousLevel);
+      appender.stop();
+    }
+
+    List<String> skipped = messages.stream().filter(message -> message.contains("already exist under")).collect(Collectors.toList());
+    assertEquals(1, skipped.size(), messages.toString());
+    assertTrue(skipped.get(0).startsWith("Skipping 1 source partition"), skipped.get(0));
+    assertTrue(skipped.get(0).contains("datestr=2026-10-01"), skipped.get(0));
+    assertFalse(skipped.get(0).contains(REGISTERED_PARTITION), skipped.get(0));
+    assertEquals(new HashSet<>(Arrays.asList(REGISTERED_PARTITION, "datestr=2022-01-03")),
+        ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
   }
 
   /**

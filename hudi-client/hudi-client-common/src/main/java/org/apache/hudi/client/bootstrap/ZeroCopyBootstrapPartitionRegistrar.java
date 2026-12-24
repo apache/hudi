@@ -61,6 +61,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -112,6 +113,16 @@ public class ZeroCopyBootstrapPartitionRegistrar {
    */
   public static String register(BaseHoodieWriteClient<?, ?, ?, ?> writeClient, Option<String> sourceBasePath,
                                 List<String> relativePartitionPaths) {
+    return register(writeClient, sourceBasePath, relativePartitionPaths, Option.empty());
+  }
+
+  /**
+   * As {@link #register(BaseHoodieWriteClient, Option, List)}, and adds {@code extraMetadata} to the commit.
+   *
+   * @return the instant that registered them
+   */
+  public static String register(BaseHoodieWriteClient<?, ?, ?, ?> writeClient, Option<String> sourceBasePath,
+                                List<String> relativePartitionPaths, Option<Map<String, String>> extraMetadata) {
     List<String> partitions = distinct(relativePartitionPaths);
     // validate everything before the table config is changed
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
@@ -128,22 +139,16 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
         metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
 
-    // without the metadata table, files are listed at read time, so the commit only names the partitions
-    boolean recordFiles = writeClient.getConfig().isMetadataTableEnabled() || metaClient.getTableConfig().isMetadataTableAvailable();
-    if (!recordFiles && !writeClient.getConfig().allowEmptyCommit()) {
-      throw new HoodieException("Registering partitions without the metadata table completes a commit without files; "
-          + "set hoodie.allow.empty.commit=true");
-    }
     List<HoodieWriteStat> writeStats = new ArrayList<>();
-    if (recordFiles) {
+    if (recordsFiles(writeClient.getConfig(), metaClient)) {
       sourceFiles.forEach((partition, files) ->
           ZeroCopyBootstrapRegistry.asRecorded(files, instantTime).forEach(file -> writeStats.add(writeStat(partition, file))));
-      if (writeStats.isEmpty() && !writeClient.getConfig().allowEmptyCommit()) {
-        throw new HoodieException("The partitions " + partitions + " hold no data files; registering them completes a commit without "
-            + "files, so set hoodie.allow.empty.commit=true");
-      }
     }
-    writeClient.commitStats(instantTime, writeStats, Option.of(Collections.singletonMap(REGISTRATION_KEY, "true")),
+    Map<String, String> commitMetadata = new HashMap<>(extraMetadata.orElse(Collections.emptyMap()));
+    // run_bootstrap passes a null checkpoint, which commit metadata cannot hold
+    commitMetadata.values().removeIf(Objects::isNull);
+    commitMetadata.put(REGISTRATION_KEY, "true");
+    writeClient.commitStats(instantTime, writeStats, Option.of(commitMetadata),
         HoodieTimeline.REPLACE_COMMIT_ACTION, Collections.emptyMap(), Option.of((lockedMetaClient, metadata) -> {
           HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(lockedMetaClient);
           ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
@@ -172,10 +177,28 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     validateTable(metaClient);
     validateWriteConfig(writeConfig, metaClient);
     validateOnlyFilesMetadataPartition(metaClient);
+    boolean recordsFiles = recordsFiles(writeConfig, metaClient);
+    if (!recordsFiles && !writeConfig.allowEmptyCommit()) {
+      throw new HoodieException("Registering partitions without the metadata table completes a commit without files; "
+          + "set hoodie.allow.empty.commit=true");
+    }
     validateRegistrable(engineContext, metaClient, ZeroCopyBootstrapRegistry.load(metaClient), partitions);
     // always listed, even when the files are not recorded, so that a mistyped partition or source path fails here
-    return ZeroCopyBootstrapRegistry.listSourcePartitions(engineContext, resolvedSourceBasePath, partitions,
-        writeConfig.getMetadataConfig().getFileListingParallelism());
+    Map<String, List<StoragePathInfo>> sourceFiles = ZeroCopyBootstrapRegistry.listSourcePartitions(engineContext, resolvedSourceBasePath,
+        partitions, writeConfig.getMetadataConfig().getFileListingParallelism());
+    if (recordsFiles && !writeConfig.allowEmptyCommit() && sourceFiles.values().stream().allMatch(List::isEmpty)) {
+      throw new HoodieException("The partitions " + partitions + " hold no data files; registering them completes a commit without "
+          + "files, so set hoodie.allow.empty.commit=true");
+    }
+    return sourceFiles;
+  }
+
+  /**
+   * Whether the registering commit records the files. Without the metadata table they are listed at read time, so the
+   * commit only names the partitions.
+   */
+  private static boolean recordsFiles(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
+    return writeConfig.isMetadataTableEnabled() || metaClient.getTableConfig().isMetadataTableAvailable();
   }
 
   /**
