@@ -26,7 +26,7 @@ import java.util.Objects;
  * file count and byte total (row weights), and how many of its files weigh at least the group's budget ({@code soloFiles},
  * each taking a task of its own) with their byte total.
  */
-public final class GroupStats implements Serializable {
+final class GroupStats implements Serializable {
 
   private static final long serialVersionUID = 1L;
 
@@ -36,7 +36,7 @@ public final class GroupStats implements Serializable {
   private final long soloFiles;
   private final long soloBytes;
 
-  public GroupStats(String group, long files, long bytes, long soloFiles, long soloBytes) {
+  GroupStats(String group, long files, long bytes, long soloFiles, long soloBytes) {
     this.group = Objects.requireNonNull(group, "group");
     this.files = files;
     this.bytes = bytes;
