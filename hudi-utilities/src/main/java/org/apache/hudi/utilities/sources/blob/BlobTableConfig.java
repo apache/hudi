@@ -49,7 +49,7 @@ import java.util.stream.Collectors;
     description = "Configurations controlling how unstructured files are ingested into a Hudi blob table.")
 public class BlobTableConfig extends HoodieConfig {
 
-  private static final String SINCE_VERSION = "1.3.0";
+  private static final String SINCE_VERSION = "2.0.0";
 
   public static final String PREFIX = "hoodie.blob.table.";
 
