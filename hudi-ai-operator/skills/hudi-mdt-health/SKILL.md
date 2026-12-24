@@ -1,6 +1,6 @@
 ---
 name: hudi-mdt-health
-description: Checks whether an Apache Hudi table's metadata table is healthy -- caught up with the data table, consistent with the files on storage, compacting on schedule, and with a record-level index sized for the table -- by running the HoodieTableHealthChecker utility's metadata-table checks and interpreting its JSON report. Invoke when a user asks whether the metadata table is in sync or lagging, whether file listings from the metadata table can be trusted, why metadata-table compaction is not running, whether the record index has too few file groups, or whether the metadata table needs to be rebuilt.
+description: Checks whether an Apache Hudi table's metadata table is healthy -- caught up with the data table, consistent with the files on storage, compacting on schedule, and with a record-level index sized for the table -- by running the HoodieTableHealthChecker utility's metadata-table checks and interpreting its JSON report. Invoke when a user asks whether the metadata table is in sync or lagging, whether file listings from the metadata table can be trusted, why metadata-table compaction is not running, whether the record index has too few file groups, whether the metadata table needs to be rebuilt, or for a metadata partition, index definition, record location, column statistic or bootstrap mapping.
 ---
 
 <!--
@@ -23,13 +23,40 @@ limitations under the License.
 
 # Hudi Metadata Table Health
 
-You are helping an operator find out whether a Hudi table's metadata table can be trusted and is
-keeping up, and what to do if it is not. You do this by running the metadata-table checks of
-`HoodieTableHealthChecker` — a read-only utility shipped in `hudi-utilities` — and reading its
-JSON report. You never guess at the metadata table's state from memory; every verdict you give
-traces back to a line in that report.
+For a specific metadata or index question, use the read-only Python tools below. For a health
+verdict, run the metadata checks of `HoodieTableHealthChecker` in `hudi-utilities` and cite the
+evidence from its report.
 
-## What the tool answers
+## Targeted lookups
+
+Run one command from this skill's directory. Set `$T` to the data table base path. For a
+non-partitioned table use `--partition ''`. These lookups do not need writer properties.
+
+| Question | Command | How to read the result |
+|---|---|---|
+| Is metadata enabled and how big is it? | `uv run scripts/metadata_stats.py --path "$T"` | `enabled` means the files index is initialized. Read `total_size_bytes` once. Each partition's `file_count` and `size_bytes` include base and log files in the latest slices. |
+| How many file groups back each metadata partition? | `uv run scripts/metadata_partitions.py --path "$T"` | For `record_index`, cite `compaction_instant`. A null count means the latest completed compaction did not supply a count. Never substitute the number of recently written shards. |
+| Which columns define an index? | `uv run scripts/index_defs_read.py --path "$T"` | Read `index_name`, `index_type` and ordered `source_columns`. A definition alone does not establish readiness. |
+| What files does metadata list? | `uv run scripts/metadata_list_files.py --path "$T" --partition "$P"` | `file_path` is a name relative to the data partition. |
+| Which columns have statistics? | `uv run scripts/metadata_colstats.py --path "$T" --partition "$P" --columns-only` | Only columns with a recorded null count appear. For per-file bounds and null counts replace `--columns-only` with `--column "$C"` and optionally `--file "$F"`. |
+| Where is a key indexed? | `uv run scripts/record_index_lookup.py --path "$T" --key "$K"` | Repeat `--key` for more keys. Add `--partition "$P"` for a partitioned index. A null `file_id` means an explicit miss. |
+| Does the listing agree with storage? | `uv run scripts/metadata_validate_files.py --path "$T"` | Check presence on each side and compare byte lengths. `--verbose` includes matches. Both `--partition` and `--limit` filter output only. |
+| Which bootstrap partitions and source files back the table? | `uv run scripts/bootstrap_mapping_show.py --path "$T" --partitions-only` | Replace `--partitions-only` with `--partition "$P"` and optionally `--file-id "$ID"` to map file groups to source files. |
+
+Use `engine` to identify the source. Report `row_count` out of `total_rows` when `truncated` is
+true. The default limit is 200 rows. Use `--limit N` to change it and `--limit -1` only for a
+known small result.
+
+The first three lookups run directly. For the others, the pinned Python bindings lack a
+direct reader. On `CAPABILITY_NOT_AVAILABLE`, offer the exact `error.call` or CLI instructions
+in `error.remedy` and follow [the reference workflow](README.md#reference-results). Never
+substitute a storage listing, a data scan or a candidate file group for an index result.
+For `SCOPE_TOO_LARGE`, explain the cost of whole-table validation and get confirmation before
+adding `--allow-large`. Stop on any other error and report its remedy.
+
+## Health verdicts
+
+### What the checker answers
 
 | Check | Question |
 |---|---|

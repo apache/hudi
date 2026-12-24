@@ -41,10 +41,57 @@ mkdir -p ~/.claude/skills && cp -r "$SKILL" ~/.claude/skills/
 mkdir -p .claude/skills && cp -r "$SKILL" .claude/skills/
 ```
 
-Then `/hudi-mdt-health` in Claude Code. You will be asked for the table base path and the writer
-properties file; have both ready.
+Run `/hudi-mdt-health` in Claude Code with the data table base path. For a health verdict,
+also provide the writer properties.
 
-## Requirements
+## Metadata and index tools
+
+The [lookup table](SKILL.md#targeted-lookups) lists all eight commands and their outputs.
+The scripts require Python 3.10 or newer. Use `uv run` to install the pinned `hudi==0.7.0`
+dependency, or install it in an environment and run the scripts with `python`. That release
+supports Hudi table versions 6, 8 and 9. Version 10 returns `UNSUPPORTED_TABLE_VERSION`.
+Use storage credentials from the environment. The index definitions file must also be
+readable through PyArrow's filesystem for the table URI.
+
+The direct reads use the table's registered partitions, the metadata table's latest file
+slices and completed commits, and the JSON index definitions at the table's configured path.
+This measures the current slices, excluding obsolete versions. The record index count can
+be unknown before compaction or when the latest compaction has no record index writes.
+With `--require-compaction`, a registered record index with no visible completed compaction
+returns `INSTANT_NOT_FOUND`. On version 6 an early metadata compaction can leave older
+slices visible in the bindings. If the latest delta references files missing from those
+slices, both inventory tools report `CAPABILITY_NOT_AVAILABLE`.
+
+### Reference results
+
+The scripts never start Spark or the CLI. File listings, column statistics
+and bootstrap inspection return a read-only Spark SQL call in `error.call` (exit 3).
+Record lookups and validation give the corresponding Hudi CLI commands in `error.remedy`. Other failures
+exit 1. A capability error alone says nothing about the data.
+
+1. Check the table and scope. For column statistics, set `--table db.name`
+   if the catalog name differs from the stored name. File validation lists the whole table.
+   An estimate above 100 GB or an unavailable estimate requires `--allow-large` before the
+   script offers the call. Processing a saved result does not start another listing.
+2. Run the offered call in the intended Spark session and save its complete output as UTF-8
+   JSON lines (one object per row). For example, given the SQL string in `call`, use
+   `spark.sql(call).toJSON().saveAsTextFile(output_dir)` and combine all part files into one
+   local file. For record lookups or validation, connect `hudi-cli` to the same table and save its UTF-8
+   text output including table borders and explicit misses.
+3. Repeat the original command with `--from-json rows.jsonl` or `--from-cli lookup.txt`.
+   Output identifies the source as `spark` or `hudi-cli`. The scripts check the row shape
+   but cannot verify the origin or completeness of an export. Only reuse results from
+   the exact request and snapshot. An empty or partial export cannot establish table health.
+
+### Tests
+
+From the repository root, with `hudi==0.7.0` and `jsonschema` installed, run
+`python -m unittest discover -s hudi-ai-operator/tests/skills/hudi-mdt-health -v`.
+For the Spark writer matrix and procedure checks, install a compatible PySpark and set
+`HUDI_SPARK_BUNDLE` to its Hudi bundle jar. Set `HUDI_CLI_BUNDLE` as well to compare
+record lookups and missing-file detection against the matching CLI.
+
+## Health checker requirements
 
 - The `hudi-utilities-bundle` jar from the same Hudi release as this Skill, reachable from wherever
   Claude Code runs commands.
@@ -54,6 +101,7 @@ properties file; have both ready.
 ## Files
 
 - `SKILL.md` — the Skill itself.
+- `scripts/` — read-only metadata and index tools.
 - `references/checks.md` — the JSON envelope, and per check: governing properties, what
   "unhealthy" means, and the remedy.
 
