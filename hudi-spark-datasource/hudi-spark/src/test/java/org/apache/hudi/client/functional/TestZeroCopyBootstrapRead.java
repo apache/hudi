@@ -788,6 +788,47 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * Without the metadata table nothing records the files, so a partition can be unregistered once its source is gone.
+   */
+  @Test
+  public void testUnregisterPartitionWhoseSourceIsGone() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, false, false);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 201);
+    register(tablePath, tableSchema(tablePath), false, false, hivePath, "datestr=2022-01-02");
+    storage.deleteDirectory(new StoragePath(hivePath, REGISTERED_PARTITION));
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, false, false))) {
+      ZeroCopyBootstrapPartitionRegistrar.unregister(client, Arrays.asList(REGISTERED_PARTITION, "datestr=2022-01-02"));
+      client.clean();
+    }
+    assertTrue(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).isEmpty());
+    assertIds(readTable(tablePath, false), 1);
+    assertTrue(storage.exists(new StoragePath(hivePath, "datestr=2022-01-02")));
+    writeRows(tablePath, false, false, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+    assertIds(readTable(tablePath, false), 1, 2);
+  }
+
+  /**
+   * An unregistering writer that would build another metadata index is rejected before the commit starts.
+   */
+  @Test
+  public void testUnregistrationWithUnsupportedIndexStartsNoInstant() throws Exception {
+    String tablePath = tablePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath(), true, false);
+    List<HoodieInstant> timeline = reloadMetaClient(tablePath).getActiveTimeline().getInstants();
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), true, true))) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.unregister(client, Collections.singletonList(REGISTERED_PARTITION)));
+      assertTrue(rootCauseMessage(e).contains("Disable these metadata indexes"), rootCauseMessage(e));
+    }
+    assertEquals(timeline, reloadMetaClient(tablePath).getActiveTimeline().getInstants());
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+  }
+
+  /**
    * An unregistration must not save an evolution schema while other partitions stay registered.
    */
   @Test

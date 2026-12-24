@@ -237,11 +237,20 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       throw new HoodieException("Partitions " + notRegistered + " are not registered by zero copy bootstrap in " + metaClient.getBasePath());
     }
 
+    // a write config the commit would reject must not leave an instant behind
+    validateWriteConfig(writeClient.getConfig(), metaClient);
+
     Map<String, List<String>> partitionToReplaceFileIds = new HashMap<>();
     HoodieMetadataConfig metadataConfig = writeClient.getConfig().getMetadataConfig();
+    List<String> partitionsToLoad = partitions;
+    if (!metadataConfig.isEnabled() || !metaClient.getTableConfig().isMetadataTableAvailable()) {
+      // nothing records the files, so a partition whose source is gone has none to replace
+      partitionsToLoad = partitions.stream().filter(partition -> sourceExists(metaClient, registry, partition)).collect(Collectors.toList());
+      partitions.forEach(partition -> partitionToReplaceFileIds.put(partition, Collections.emptyList()));
+    }
     try (HoodieTableFileSystemView view = FileSystemViewManager.createInMemoryFileSystemView(writeClient.getEngineContext(), metaClient, metadataConfig)) {
-      view.loadPartitions(partitions);
-      for (String partition : partitions) {
+      view.loadPartitions(partitionsToLoad);
+      for (String partition : partitionsToLoad) {
         partitionToReplaceFileIds.put(partition,
             view.getAllFileGroups(partition).map(HoodieFileGroup::getFileGroupId).map(id -> id.getFileId()).collect(Collectors.toList()));
       }
@@ -263,6 +272,15 @@ public class ZeroCopyBootstrapPartitionRegistrar {
           latest.withoutPartitions(partitions, instantTime).write(latestMetaClient, instantTime);
         }));
     return instantTime;
+  }
+
+  private static boolean sourceExists(HoodieTableMetaClient metaClient, ZeroCopyBootstrapRegistry registry, String partition) {
+    StoragePath directory = registry.getFilesDirectory(partition).get();
+    try {
+      return HoodieStorageUtils.getStorage(directory, metaClient.getStorageConf()).exists(directory);
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to check the source of partition " + partition + " at " + directory, e);
+    }
   }
 
   /**

@@ -160,11 +160,11 @@ class TestStreamingSource extends StreamTest with SparkAdapterSupport {
 
   Seq("1", "2").foreach { readVersion =>
     test(s"stream continues over a registration of zero copy bootstrap: readVersion=$readVersion") {
-      withZeroCopyTable { (tablePath, checkpoint, append, register) =>
+      withZeroCopyTable { (tablePath, checkpoint, append, changeRegistration) =>
         def source: org.apache.spark.sql.execution.streaming.Source = new org.apache.hudi.DefaultSource().createSource(
           spark.sqlContext, checkpoint, None, "hudi", Map("path" -> tablePath, STREAMING_READ_TABLE_VERSION.key -> readVersion))
         val beforeRegistration = source.getOffset.get
-        register()
+        changeRegistration(true)
         // the registered rows are not new records, so the stream leaves them out
         val registration = source.getOffset.get
         assert(batchIds(source.getBatch(Some(beforeRegistration), registration)).isEmpty)
@@ -175,11 +175,35 @@ class TestStreamingSource extends StreamTest with SparkAdapterSupport {
     }
   }
 
+  Seq("1", "2").foreach { readVersion =>
+    test(s"snapshot recovery to before an unregistration of zero copy bootstrap is deferred: readVersion=$readVersion") {
+      withZeroCopyTable { (tablePath, checkpoint, append, changeRegistration) =>
+        def source: org.apache.spark.sql.execution.streaming.Source = new org.apache.hudi.DefaultSource().createSource(
+          spark.sqlContext, checkpoint, None, "hudi", Map("path" -> tablePath, STREAMING_READ_TABLE_VERSION.key -> readVersion,
+            DataSourceReadOptions.STREAMING_READ_RECOVERY_STRATEGY.key -> "READ_UPTO_LATEST_COMMIT"))
+        val saved = source.getOffset.get
+        changeRegistration(true)
+        append("2")
+        val committed = source.getOffset.get
+        changeRegistration(false)
+        append("3")
+
+        // Spark plans the last committed batch again on restart and discards it, so planning it must not fail
+        val discarded = source.getBatch(Some(saved), committed)
+        assert(discarded.isStreaming)
+        val error = intercept[org.apache.hudi.exception.HoodieException](batchIds(discarded))
+        assert(error.getMessage.contains("Cannot reconstruct the recovery snapshot"), error.getMessage)
+        assert(error.getCause.getMessage.contains("were unregistered at"), error.getCause.getMessage)
+        assert(batchIds(source.getBatch(Some(committed), source.getOffset.get)) == Seq("1", "2", "3"))
+      }
+    }
+  }
+
   /**
-   * Runs the test on a table with the native row "1". `append` adds a native row, and `register` registers a partition
-   * of another directory, with the row "100".
+   * Runs the test on a table with the native row "1". `append` adds a native row, and `changeRegistration` registers
+   * (true) or unregisters (false) a partition of another directory.
    */
-  private def withZeroCopyTable(f: (String, String, String => Unit, () => Unit) => Unit): Unit = withTempDir { dir =>
+  private def withZeroCopyTable(f: (String, String, String => Unit, Boolean => Unit) => Unit): Unit = withTempDir { dir =>
     val tablePath = s"${dir.getCanonicalPath}/zero_copy"
     val hivePath = s"${dir.getCanonicalPath}/hive"
     val noStats = Map("hoodie.metadata.index.column.stats.enable" -> "false", "hoodie.metadata.index.partition.stats.enable" -> "false")
@@ -187,17 +211,21 @@ class TestStreamingSource extends StreamTest with SparkAdapterSupport {
       .options(commonOptions ++ noStats).option(TBL_NAME.key, "zero_copy").option(PARTITIONPATH_FIELD.key, "name")
       .option("hoodie.datasource.write.hive_style_partitioning", "true").mode(SaveMode.Append).save(tablePath)
     Seq(("100", "10", "001")).toDF("id", "price", "ts").write.parquet(s"$hivePath/name=cold")
-    def register(): Unit = {
+    def changeRegistration(register: Boolean): Unit = {
       val client = HoodieCLIUtils.createHoodieWriteClient(spark, tablePath, noStats, None)
       try {
-        ZeroCopyBootstrapPartitionRegistrar.register(client, org.apache.hudi.common.util.Option.of(hivePath),
-          java.util.Collections.singletonList("name=cold"))
+        val partitions = java.util.Collections.singletonList("name=cold")
+        if (register) {
+          ZeroCopyBootstrapPartitionRegistrar.register(client, org.apache.hudi.common.util.Option.of(hivePath), partitions)
+        } else {
+          ZeroCopyBootstrapPartitionRegistrar.unregister(client, partitions)
+        }
       } finally {
         client.close()
       }
     }
     append("1")
-    f(tablePath, s"${dir.getCanonicalPath}/checkpoint", append, () => register())
+    f(tablePath, s"${dir.getCanonicalPath}/checkpoint", append, changeRegistration)
   }
 
   test("streaming commit caps capture flow SQLConf and explicit options win") {
