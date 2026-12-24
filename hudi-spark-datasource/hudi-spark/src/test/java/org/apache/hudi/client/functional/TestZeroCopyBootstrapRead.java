@@ -641,6 +641,13 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
         .sparkSession().read().format("hudi").option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
         .option("as.of.instant", beforeUnregistration).load(tablePath).collectAsList());
     assertTrue(rootCauseMessage(timeTravel).contains("Time travel to " + beforeUnregistration + " is not supported"), rootCauseMessage(timeTravel));
+    // also when the filter matches only the unregistered partition, or no partition at all
+    for (String filter : Arrays.asList("datestr = '2022-01-01'", "datestr = '1999-01-01'")) {
+      Exception filtered = assertThrows(Exception.class, () -> sparkSession.read().format("hudi")
+          .option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
+          .option("as.of.instant", beforeUnregistration).load(tablePath).where(filter).collectAsList(), filter);
+      assertTrue(rootCauseMessage(filtered).contains("Time travel to " + beforeUnregistration + " is not supported"), rootCauseMessage(filtered));
+    }
     assertIds(sparkSession.read().format("hudi").option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
         .option("as.of.instant", unregistration).load(tablePath), 1);
 

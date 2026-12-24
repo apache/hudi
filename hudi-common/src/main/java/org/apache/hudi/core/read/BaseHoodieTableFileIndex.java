@@ -276,7 +276,6 @@ public abstract class BaseHoodieTableFileIndex implements AutoCloseable {
 
     if (specifiedQueryInstant.isPresent() && !shouldIncludePendingCommits) {
       validateTimestampAsOf(metaClient, specifiedQueryInstant.get());
-      ZeroCopyBootstrapRegistry.validateTimeTravel(metaClient, specifiedQueryInstant.get());
     }
 
     HoodieTimeline activeTimeline = getActiveTimeline();
@@ -575,6 +574,11 @@ public abstract class BaseHoodieTableFileIndex implements AutoCloseable {
 
     // Make sure we reload active timeline
     metaClient.reloadActiveTimeline();
+
+    if (specifiedQueryInstant.isPresent() && !shouldIncludePendingCommits) {
+      // checked here and not when files are listed: a query whose filter matches no partition lists none
+      ZeroCopyBootstrapRegistry.validateTimeTravel(metaClient, specifiedQueryInstant.get());
+    }
 
     // Reset it to null to trigger re-loading of all partition path
     this.cachedAllPartitionPaths = null;
