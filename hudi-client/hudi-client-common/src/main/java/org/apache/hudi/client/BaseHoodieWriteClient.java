@@ -491,8 +491,17 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   protected void validateRegisterOnlyBootstrapConfig() {
     if (ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config)) {
-      ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, createMetaClient(false));
+      HoodieTableMetaClient metaClient = createMetaClient(false);
+      ZeroCopyBootstrapPartitionRegistrar.validateOnlyFilesMetadataPartition(metaClient);
+      ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, metaClient);
     }
+  }
+
+  /**
+   * Checks that the write schema can be committed to the table as an insert would.
+   */
+  public void validateInsertSchema(HoodieTableMetaClient metaClient) {
+    createTable(config, metaClient).validateInsertSchema();
   }
 
   /**

@@ -140,6 +140,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
     Map<String, List<StoragePathInfo>> sourceFiles = validateRegistration(writeClient.getEngineContext(), writeClient.getConfig(), metaClient,
         Option.of(resolvedSourceBasePath), partitions);
+    // the commit makes the write schema the table's: an older one would drop columns
+    writeClient.validateInsertSchema(metaClient);
     metaClient = enableZeroCopyBootstrap(writeClient.getTransactionManager(), metaClient, resolvedSourceBasePath);
 
     writeClient.setOperationType(WriteOperationType.INSERT_OVERWRITE);
@@ -185,8 +187,9 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     validateSourceOutsideTable(metaClient, resolvedSourceBasePath);
     validateTable(metaClient);
     validatePartitioning(writeConfig, metaClient);
-    validateWriteConfig(writeConfig, metaClient);
+    // first, as disabling an index in the write config does not remove one the table already has
     validateOnlyFilesMetadataPartition(metaClient);
+    validateWriteConfig(writeConfig, metaClient);
     boolean recordsFiles = recordsFiles(writeConfig, metaClient);
     if (!recordsFiles && !writeConfig.allowEmptyCommit()) {
       throw new HoodieException("Registering partitions without the metadata table completes a commit without files; "
@@ -281,7 +284,10 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     partitions.remove(MetadataPartitionType.FILES.getPartitionPath());
     if (!partitions.isEmpty()) {
       throw new HoodieException("Zero copy bootstrap supports only the " + MetadataPartitionType.FILES.getPartitionPath()
-          + " partition of the metadata table, but the table has " + partitions.stream().sorted().collect(Collectors.toList()));
+          + " partition of the metadata table, but the table has " + partitions.stream().sorted().collect(Collectors.toList())
+          + ". To remove them, write to the table once with these indexes disabled (e.g. hoodie.metadata.index.column.stats.enable=false, "
+          + "hoodie.metadata.index.partition.stats.enable=false). If the table has no completed commit, as after a failed bootstrap, "
+          + "delete its metadata table instead (call delete_metadata_table(table => '...')) and retry with the indexes disabled");
     }
   }
 

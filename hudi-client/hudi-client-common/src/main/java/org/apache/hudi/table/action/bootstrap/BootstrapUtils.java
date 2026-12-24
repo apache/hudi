@@ -68,8 +68,9 @@ public class BootstrapUtils {
       HoodieEngineContext context) throws IOException {
     StoragePath basePath = new StoragePath(basePathStr);
     // listed paths may have a scheme and authority that the base path does not
-    StoragePathFilter dataFileFilter = path -> Arrays.stream(FSUtils.getRelativePartitionPath(basePath, path).split(StoragePath.SEPARATOR))
-        .noneMatch(name -> name.startsWith("_") || name.startsWith("."));
+    StoragePathFilter dataFileFilter = path -> !isHidden(path.getName())
+        && Arrays.stream(FSUtils.getRelativePartitionPath(basePath, path.getParent()).split(StoragePath.SEPARATOR))
+        .noneMatch(BootstrapUtils::isHiddenFolder);
     return getAllLeafFoldersWithFiles(dataFileFilter, storage, basePathStr, context);
   }
 
@@ -137,6 +138,17 @@ public class BootstrapUtils {
     int maxLevel = maxLevelOpt.orElse(-1);
     return maxLevel >= 0 ? levelToPartitions.get(maxLevel).stream()
             .map(d -> Pair.of(d, partitionToFiles.get(d))).collect(Collectors.toList()) : new ArrayList<>();
+  }
+
+  private static boolean isHidden(String name) {
+    return name.startsWith("_") || name.startsWith(".");
+  }
+
+  /**
+   * As in Spark, a folder such as {@code _dt=2022-01-01} is a partition whose column starts with an underscore.
+   */
+  private static boolean isHiddenFolder(String name) {
+    return isHidden(name) && !(name.startsWith("_") && name.contains("="));
   }
 
   private static StoragePathFilter getFilePathFilter(String baseFileExtension) {

@@ -56,6 +56,7 @@ import org.apache.hudi.hadoop.HoodieParquetInputFormat;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.SimpleKeyGenerator;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
+import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.HoodieSparkTable;
@@ -1441,6 +1442,90 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
       client.bootstrap(Option.empty());
     }
     assertIds(readTable(tablePath, true), 101);
+  }
+
+  /**
+   * The error for a metadata index that already exists says how to remove it: a write with it disabled.
+   */
+  @Test
+  public void testExistingMetadataIndexIsRemovedByAWriteWithItDisabled() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    writeRows(tablePath, true, true, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+
+    // whether or not the registering writer disables the index
+    for (boolean statsEnabled : new boolean[] {true, false}) {
+      Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), true, statsEnabled, hivePath, REGISTERED_PARTITION));
+      assertTrue(rootCauseMessage(e).contains("write to the table once with these indexes disabled"), rootCauseMessage(e));
+    }
+
+    writeRows(tablePath, true, false, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+    register(tablePath, tableSchema(tablePath), true, false, hivePath, REGISTERED_PARTITION);
+    assertIds(readTable(tablePath, true), 1, 2, 101);
+  }
+
+  /**
+   * A bootstrap that mixes modes initializes the metadata table before it selects modes, so a rejected index stays in
+   * the table. No write can remove it before the bootstrap completes; deleting the metadata table does.
+   */
+  @Test
+  public void testMixedBootstrapWorksAfterDeletingMetadataTable() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    sparkSession.createDataFrame(Arrays.asList(RowFactory.create(1, "alice", "2026-10-01")), TABLE_SCHEMA)
+        .write().mode(SaveMode.Overwrite).parquet(new StoragePath(hivePath, "datestr=2026-10-01").toString());
+    writeHivePartition(hivePath, "datestr=2021-01-01", 101);
+    createBootstrapTable(tablePath, hivePath);
+    HoodieWriteConfig supported = bootstrapConfig(tablePath, hivePath, null, true, FullRecordUnlessColdSelector.class.getName());
+    Properties withStats = new Properties();
+    withStats.putAll(supported.getProps());
+    withStats.setProperty(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    withStats.setProperty(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), "true");
+
+    for (HoodieWriteConfig config : Arrays.asList(HoodieWriteConfig.newBuilder().withProps(withStats).build(), supported)) {
+      try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, config)) {
+        Exception e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
+        assertTrue(rootCauseMessage(e).contains("delete_metadata_table"), rootCauseMessage(e));
+      }
+    }
+
+    HoodieTableMetadataUtil.deleteMetadataTable(reloadMetaClient(tablePath), context, false);
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, supported)) {
+      client.bootstrap(Option.empty());
+    }
+    assertIds(readTable(tablePath, true).where("datestr = '2026-10-01'"), 1);
+    assertEquals(Collections.singleton("datestr=2021-01-01"), ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+  }
+
+  /**
+   * A registration commits its write schema, so an older one would drop columns from the table. As for an insert, it is
+   * rejected, through the registration API and through bootstrap.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRegistrationWithOlderSchemaIsRejected(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 102);
+    createBootstrapTable(tablePath, hivePath);
+    String newerSchema = AVRO_SCHEMA.replace("{\"name\":\"datestr\"", "{\"name\":\"city\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"datestr\"");
+    register(tablePath, newerSchema, metadataEnabled, false, hivePath, "datestr=2022-01-01");
+    List<HoodieInstant> timeline = reloadMetaClient(tablePath).getActiveTimeline().getInstants();
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, "datestr=2022-01-02"));
+    assertTrue(rootCauseMessage(e).contains("schema compatibility check"), rootCauseMessage(e));
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
+        bootstrapConfig(tablePath, hivePath, AVRO_SCHEMA, metadataEnabled, RegisterOnlyBootstrapModeSelector.class.getName()))) {
+      e = assertThrows(Exception.class, () -> client.bootstrap(Option.empty()));
+      assertTrue(rootCauseMessage(e).contains("schema compatibility check"), rootCauseMessage(e));
+    }
+    assertEquals(timeline, reloadMetaClient(tablePath).getActiveTimeline().getInstants(), "a rejected registration starts no instant");
+    assertTrue(tableSchema(tablePath).contains("city"));
+
+    register(tablePath, newerSchema, metadataEnabled, false, hivePath, "datestr=2022-01-02");
+    assertIds(readTable(tablePath, metadataEnabled), 101, 102);
   }
 
   /**
