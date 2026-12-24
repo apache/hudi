@@ -82,7 +82,8 @@ class TruncateTableProcedure extends BaseProcedure
     }
 
     val basePath = catalogTable.tableLocation
-    val properties = catalogTable.tableConfig.getProps
+    // read before the table path is deleted
+    val tableConfig = catalogTable.tableConfig
 
     if (partitionsStr.isEmpty) {
       val targetPath = new StoragePath(basePath)
@@ -95,7 +96,7 @@ class TruncateTableProcedure extends BaseProcedure
 
       // ReInit hoodie.properties
       val metaClient = HoodieTableMetaClient.newTableBuilder()
-        .fromProperties(properties)
+        .fromTableConfig(tableConfig)
         .initTable(HadoopFSUtils.getStorageConf(sparkSession.sessionState.newHadoopConf), catalogTable.tableLocation)
 
       catalogTable.tableConfig.clearMetadataPartitions(metaClient)
