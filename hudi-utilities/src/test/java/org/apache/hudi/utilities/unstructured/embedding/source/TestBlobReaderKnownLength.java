@@ -20,6 +20,7 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
 
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.io.BoundedSeekableDataInputStream;
 import org.apache.hudi.utilities.sources.blob.SourceOpenHooks;
 import org.apache.hudi.utilities.unstructured.embedding.source.fixtures.EtagStatusFileSystem;
 import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
@@ -78,14 +79,14 @@ class TestBlobReaderKnownLength {
     String path = object("whole.bin", file);
     BlobReader reader = reader();
 
-    try (SeekableBlob seekable = reader.openSeekable(outOfLine(path, null, null))) {
+    try (BoundedSeekableDataInputStream seekable = reader.openSeekable(outOfLine(path, null, null))) {
       assertArrayEquals(file, readAll(seekable));
     }
     assertEquals(1, CountingObjectFileSystem.counts(path).statuses.get(), "the length-less open asks for the length");
 
     CountingObjectFileSystem.clear();
-    try (SeekableBlob seekable = reader.openSeekable(outOfLine(path, null, null), file.length)) {
-      assertEquals(file.length, seekable.length());
+    try (BoundedSeekableDataInputStream seekable = reader.openSeekable(outOfLine(path, null, null), file.length)) {
+      assertEquals(file.length, seekable.getLength());
       assertArrayEquals(file, readAll(seekable));
       seekable.seek(65_000);
       assertArrayEquals(Arrays.copyOfRange(file, 65_000, 70_000), readAll(seekable));
@@ -102,8 +103,8 @@ class TestBlobReaderKnownLength {
   void rangedReferenceReadsItsRange() throws IOException {
     byte[] file = sequence(300);
     String path = object("ranged.bin", file);
-    try (SeekableBlob seekable = reader().openSeekable(outOfLine(path, 10L, 100L), file.length)) {
-      assertEquals(100, seekable.length());
+    try (BoundedSeekableDataInputStream seekable = reader().openSeekable(outOfLine(path, 10L, 100L), file.length)) {
+      assertEquals(100, seekable.getLength());
       assertArrayEquals(Arrays.copyOfRange(file, 10, 110), readAll(seekable));
     }
     try (InputStream in = reader().open(outOfLine(path, 10L, 100L), file.length)) {
@@ -117,8 +118,8 @@ class TestBlobReaderKnownLength {
   void anInlineBlobIsItsData() throws IOException {
     byte[] data = sequence(50);
     Row inline = new GenericRowWithSchema(new Object[] {HoodieSchema.Blob.INLINE, data, null}, BLOB);
-    try (SeekableBlob seekable = reader().openSeekable(inline, 999L)) {
-      assertEquals(50, seekable.length());
+    try (BoundedSeekableDataInputStream seekable = reader().openSeekable(inline, 999L)) {
+      assertEquals(50, seekable.getLength());
       assertArrayEquals(data, readAll(seekable));
     }
   }
@@ -137,7 +138,7 @@ class TestBlobReaderKnownLength {
   @Test
   void anObjectShorterThanItsListedLengthIsTruncated() throws IOException {
     String path = object("short.bin", sequence(40));
-    try (SeekableBlob seekable = reader().openSeekable(outOfLine(path, null, null), 100L)) {
+    try (BoundedSeekableDataInputStream seekable = reader().openSeekable(outOfLine(path, null, null), 100L)) {
       BlobTruncatedException truncated = assertThrows(BlobTruncatedException.class, () -> readAll(seekable));
       assertTrue(SourceFailures.isContentFailure(truncated));
     }
@@ -173,7 +174,7 @@ class TestBlobReaderKnownLength {
       }
     });
     BlobReader reader = new BlobReader(storageConf(), new TransientFailureRetryPolicy(2, 0L));
-    try (SeekableBlob seekable = reader.openSeekable(outOfLine(path, null, null), file.length)) {
+    try (BoundedSeekableDataInputStream seekable = reader.openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable));
     }
     assertEquals(2, attempts[0]);
@@ -184,13 +185,13 @@ class TestBlobReaderKnownLength {
   void theReadaheadIsSetOnEveryOpenedStream() throws IOException {
     byte[] file = sequence(5_000);
     String path = object("readahead.bin", file);
-    try (SeekableBlob seekable = reader().openSeekable(outOfLine(path, null, null), file.length)) {
+    try (BoundedSeekableDataInputStream seekable = reader().openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable));
     }
     assertEquals(-1L, CountingObjectFileSystem.counts(path).readahead.get(), "no read-ahead by default");
 
     BlobReader prep = reader().withReadahead(BlobReader.PREP_SOURCE_READAHEAD_BYTES);
-    try (SeekableBlob seekable = prep.openSeekable(outOfLine(path, null, null), file.length)) {
+    try (BoundedSeekableDataInputStream seekable = prep.openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable), "the read-ahead changes no byte");
     }
     assertEquals(1024L * 1024, CountingObjectFileSystem.counts(path).readahead.get());
@@ -210,7 +211,7 @@ class TestBlobReaderKnownLength {
     String path = Files.write(temp.resolve("local.bin"), file).toUri().toString();
     BlobReader prep = new BlobReader(HadoopFSUtils.getStorageConf(new Configuration()))
         .withReadahead(BlobReader.PREP_SOURCE_READAHEAD_BYTES);
-    try (SeekableBlob seekable = prep.openSeekable(outOfLine(path, null, null), file.length)) {
+    try (BoundedSeekableDataInputStream seekable = prep.openSeekable(outOfLine(path, null, null), file.length)) {
       assertArrayEquals(file, readAll(seekable));
     }
   }
@@ -221,9 +222,9 @@ class TestBlobReaderKnownLength {
     byte[] file = sequence(1_000);
     String path = object("ahead.bin", file);
     Row row = outOfLine(path, null, null);
-    try (SeekableBlob stored = reader().openSeekable(row, file.length);
-         SeekableBlob ahead = reader().openSeekable(row, file.clone())) {
-      assertEquals(stored.length(), ahead.length());
+    try (BoundedSeekableDataInputStream stored = reader().openSeekable(row, file.length);
+         BoundedSeekableDataInputStream ahead = reader().openSeekable(row, file.clone())) {
+      assertEquals(stored.getLength(), ahead.getLength());
       assertArrayEquals(readAll(stored), readAll(ahead));
       stored.seek(990);
       ahead.seek(990);
@@ -345,7 +346,7 @@ class TestBlobReaderKnownLength {
     reader.checkVersion(blob, 0L, 3L);
     EtagFileSystem.etag = "replacement";
     assertThrows(BlobSourceChangedException.class, () -> {
-      try (SeekableBlob changed = reader.openSeekable(blob, 3L)) {
+      try (BoundedSeekableDataInputStream changed = reader.openSeekable(blob, 3L)) {
         readAll(changed);
       }
     });
@@ -373,7 +374,7 @@ class TestBlobReaderKnownLength {
     EtagStatusFileSystem.etag = "replacement";
     assertThrows(BlobSourceChangedException.class, () -> {
       if (seekable) {
-        try (SeekableBlob changed = reader.openSeekable(blob, 3L)) {
+        try (BoundedSeekableDataInputStream changed = reader.openSeekable(blob, 3L)) {
           readAll(changed);
         }
       } else {
@@ -418,7 +419,7 @@ class TestBlobReaderKnownLength {
   }
 
   private void readSeekable(String path) throws IOException {
-    try (SeekableBlob blob = reader().openSeekable(outOfLine(path, null, null), 10L)) {
+    try (BoundedSeekableDataInputStream blob = reader().openSeekable(outOfLine(path, null, null), 10L)) {
       readAll(blob);
     }
   }
@@ -459,7 +460,7 @@ class TestBlobReaderKnownLength {
     return bytes;
   }
 
-  private static byte[] readAll(SeekableBlob blob) throws IOException {
+  private static byte[] readAll(BoundedSeekableDataInputStream blob) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     byte[] buffer = new byte[4096];
     int n;

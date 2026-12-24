@@ -21,7 +21,7 @@ package org.apache.spark.sql.hudi.blob
 
 import org.apache.hudi.HoodieSparkUtils.sparkAdapter
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaType}
-import org.apache.hudi.common.util.HoodieStorageUtils
+import org.apache.hudi.common.util.{BlobReferencePathUtils, HoodieStorageUtils}
 import org.apache.hudi.io.SeekableDataInputStream
 import org.apache.hudi.storage.{HoodieStorage, StorageConfiguration, StoragePath}
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration
@@ -701,19 +701,16 @@ object BatchedBlobReader {
    * @throws IllegalArgumentException for a relative path when the base path is unknown or the path escapes it
    */
   def resolveReferencePath(externalPath: String, tableBasePath: Option[String]): String = {
-    if (externalPath.startsWith(StoragePath.SEPARATOR) || new StoragePath(externalPath).toUri.getScheme != null) {
+    if (tableBasePath.isDefined) {
+      BlobReferencePathUtils.resolveReferencePath(externalPath, tableBasePath.get)
+    } else if (externalPath == null || externalPath.isEmpty) {
+      BlobReferencePathUtils.resolveReferencePath(externalPath, null)
+    } else if (!BlobReferencePathUtils.isTableRelative(externalPath)) {
       externalPath
     } else {
-      val base = tableBasePath.getOrElse(throw new IllegalArgumentException(
+      throw new IllegalArgumentException(
         s"Blob reference '$externalPath' is relative to its table's base path, which is unknown here; read the blob column "
-          + "directly from the Hudi table, or pass tableBasePath to BatchedBlobReader.readBatched"))
-      val basePath = new StoragePath(base)
-      val resolved = new StoragePath(basePath, externalPath).toString
-      val baseString = basePath.toString
-      val basePrefix = if (baseString.endsWith(StoragePath.SEPARATOR)) baseString else baseString + StoragePath.SEPARATOR
-      require(resolved.startsWith(basePrefix),
-        s"Blob reference '$externalPath' resolves to '$resolved', outside the table base path '$base'")
-      resolved
+          + "directly from the Hudi table, or pass tableBasePath to BatchedBlobReader.readBatched")
     }
   }
 

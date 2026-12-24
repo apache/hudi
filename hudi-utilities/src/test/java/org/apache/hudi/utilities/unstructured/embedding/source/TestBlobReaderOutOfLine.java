@@ -20,6 +20,7 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
 
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.io.BoundedSeekableDataInputStream;
 import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.storage.StoragePath;
 
@@ -155,12 +156,12 @@ class TestBlobReaderOutOfLine {
       try (InputStream in = reader.open(outOfLine(relative, 3L, 6L, managed))) {
         assertArrayEquals("345678".getBytes(StandardCharsets.UTF_8), FileIOUtils.readAsByteArray(in), "range, managed=" + managed);
       }
-      try (SeekableBlob seekable = reader.openSeekable(outOfLine(relative, null, null, managed))) {
-        assertEquals(bytes.length, seekable.length());
+      try (BoundedSeekableDataInputStream seekable = reader.openSeekable(outOfLine(relative, null, null, managed))) {
+        assertEquals(bytes.length, seekable.getLength());
         assertArrayEquals(bytes, readAll(seekable), "seekable whole, managed=" + managed);
       }
-      try (SeekableBlob seekable = reader.openSeekable(outOfLine(relative, 3L, 6L, managed))) {
-        assertEquals(6L, seekable.length());
+      try (BoundedSeekableDataInputStream seekable = reader.openSeekable(outOfLine(relative, 3L, 6L, managed))) {
+        assertEquals(6L, seekable.getLength());
         assertArrayEquals("345678".getBytes(StandardCharsets.UTF_8), readAll(seekable), "seekable range, managed=" + managed);
         seekable.seek(4L);
         assertArrayEquals("78".getBytes(StandardCharsets.UTF_8), readAll(seekable), "seek inside the range, managed=" + managed);
@@ -179,7 +180,7 @@ class TestBlobReaderOutOfLine {
     try (InputStream in = reader.open(outOfLine(absolute, 2L, 5L, false))) {
       assertArrayEquals("23456".getBytes(StandardCharsets.UTF_8), FileIOUtils.readAsByteArray(in));
     }
-    try (SeekableBlob seekable = reader.openSeekable(outOfLine(absolute, null, null, true))) {
+    try (BoundedSeekableDataInputStream seekable = reader.openSeekable(outOfLine(absolute, null, null, true))) {
       assertArrayEquals(bytes, readAll(seekable));
     }
   }
@@ -198,7 +199,7 @@ class TestBlobReaderOutOfLine {
     }
   }
 
-  private static byte[] readAll(SeekableBlob seekable) throws IOException {
+  private static byte[] readAll(BoundedSeekableDataInputStream seekable) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     byte[] buffer = new byte[4];
     for (int n = seekable.read(buffer, 0, buffer.length); n >= 0; n = seekable.read(buffer, 0, buffer.length)) {

@@ -19,8 +19,12 @@
 package org.apache.hudi.utilities.unstructured.embedding.source;
 
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.util.BlobReferencePathUtils;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.exception.ExceptionUtil;
+import org.apache.hudi.io.BoundedSeekableDataInputStream;
+import org.apache.hudi.io.ByteArraySeekableDataInputStream;
+import org.apache.hudi.io.ByteBufferBackedInputStream;
 import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -32,7 +36,6 @@ import org.apache.hudi.utilities.unstructured.storage.StorageReferenceRules;
 import org.apache.hadoop.fs.UnsupportedFileSystemException;
 import org.apache.hadoop.security.AccessControlException;
 import org.apache.spark.sql.Row;
-import org.apache.spark.sql.hudi.blob.BatchedBlobReader;
 
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
@@ -47,8 +50,6 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
-import scala.Option;
-
 /**
  * Opens the bytes of one source row's {@code blob} value as a stream, never materializing an
  * out-of-line file in memory.
@@ -58,7 +59,7 @@ import scala.Option;
  *       restricted to {@code [offset, offset + length)} when those are set. Any other path is relative to its table and is
  *       resolved only by a reader built with a table base path (compute reading the embedding table's {@code prepared_image},
  *       which the input store writes into the table's own {@code .hoodie/.blob} folder): it resolves against the base,
- *       regardless of {@code managed}, as {@code read_blob()} does ({@link BatchedBlobReader#resolveReferencePath}) and must
+ *       regardless of {@code managed}, as {@code read_blob()} does ({@link BlobReferencePathUtils#resolveReferencePath}) and must
  *       stay inside it; writers require managed=true for a relative path and managed=false for any other. A reader without
  *       a base path (prep reading source objects where the source announced them) refuses every relative path.</li>
  * </ul>
@@ -323,7 +324,7 @@ public class BlobReader implements Serializable {
    * @param blob the {@code blob} column value
    * @throws BlobReferenceException for a row that names no readable range, exactly as {@link #open} refuses it
    */
-  public SeekableBlob openSeekable(Row blob) throws IOException {
+  public BoundedSeekableDataInputStream openSeekable(Row blob) throws IOException {
     return openSeekable(parse(blob), null);
   }
 
@@ -335,7 +336,7 @@ public class BlobReader implements Serializable {
    *
    * @param objectLength the length of the object an unranged reference names, as listed
    */
-  public SeekableBlob openSeekable(Row blob, long objectLength) throws IOException {
+  public BoundedSeekableDataInputStream openSeekable(Row blob, long objectLength) throws IOException {
     return openSeekable(parse(blob), objectLength);
   }
 
@@ -347,18 +348,18 @@ public class BlobReader implements Serializable {
    * @throws BlobReferenceException for a row that names no readable range, exactly as {@link #openSeekable(Row)} refuses it
    * @throws IllegalArgumentException for a row that is INLINE or names a range: its bytes are not one whole object
    */
-  public SeekableBlob openSeekable(Row blob, byte[] objectBytes) throws IOException {
+  public BoundedSeekableDataInputStream openSeekable(Row blob, byte[] objectBytes) throws IOException {
     ParsedBlob parsed = parse(blob);
     if (parsed.data != null || parsed.offset != null) {
       throw new IllegalArgumentException("Only a whole OUT_OF_LINE object is read ahead, not " + (parsed.data != null ? "an INLINE blob"
           : "the range of " + parsed.path));
     }
-    return new ByteArrayBlob(objectBytes, "the " + objectBytes.length + "-byte blob range of " + parsed.path);
+    return new ByteArrayBlobStream(objectBytes, "the " + objectBytes.length + "-byte blob range of " + parsed.path);
   }
 
-  private SeekableBlob openSeekable(ParsedBlob parsed, Long objectLength) throws IOException {
+  private BoundedSeekableDataInputStream openSeekable(ParsedBlob parsed, Long objectLength) throws IOException {
     if (parsed.data != null) {
-      return new ByteArrayBlob(parsed.data);
+      return new ByteArrayBlobStream(parsed.data);
     }
     SourceObjectVersion version = takeCheckedVersion(parsed.path);
     return openRetry.call("open blob " + parsed.path, () -> openSeekableRange(parsed, objectLength, version), BlobReader::isTransient);
@@ -369,7 +370,7 @@ public class BlobReader implements Serializable {
     return blob.offset == null && blob.length == null ? objectLength : null;
   }
 
-  private SeekableBlob openSeekableRange(ParsedBlob blob, Long objectLength, SourceObjectVersion version) throws IOException {
+  private BoundedSeekableDataInputStream openSeekableRange(ParsedBlob blob, Long objectLength, SourceObjectVersion version) throws IOException {
     HoodieStorage pathStorage = storageFor(blob.path, blob.absolute);
     long base = blob.offset == null ? 0L : blob.offset;
     Long knownLength = knownObjectLength(blob, objectLength);
@@ -397,7 +398,7 @@ public class BlobReader implements Serializable {
       }
       throw e;
     }
-    return new StorageRangeBlob(in, pathStorage, base, size, blob.path);
+    return new StorageRangeBlobStream(in, pathStorage, base, size, blob.path);
   }
 
   /**
@@ -555,7 +556,7 @@ public class BlobReader implements Serializable {
 
   /**
    * The path of an {@code external_path}: an absolute one as it is; a relative one, as a managed reference, against the table base
-   * path exactly as {@code read_blob()} resolves it ({@link BatchedBlobReader#resolveReferencePath}), so compute and
+   * path exactly as {@code read_blob()} resolves it ({@link BlobReferencePathUtils#resolveReferencePath}), so compute and
    * {@code read_blob()} open the same file. Without a base path, nothing resolves a relative path: the embedding job then reads an
    * object only where its source row names it.
    *
@@ -574,7 +575,7 @@ public class BlobReader implements Serializable {
           + "reads an object only by its absolute path");
     }
     try {
-      return new StoragePath(BatchedBlobReader.resolveReferencePath(externalPath, Option.apply(tableBasePath)));
+      return new StoragePath(BlobReferencePathUtils.resolveReferencePath(externalPath, tableBasePath));
     } catch (IllegalArgumentException e) {
       throw new BlobReferenceException(e.getMessage(), e);
     }
@@ -828,115 +829,64 @@ public class BlobReader implements Serializable {
   }
 
   /** A blob's bytes, already in memory: an INLINE blob's, held by the row, or a whole object read ahead. */
-  private static final class ByteArrayBlob implements SeekableBlob {
-    private final byte[] data;
+  private static final class ByteArrayBlobStream extends BoundedSeekableDataInputStream {
     /** What a seek outside it names: as a storage range blob names its range, for bytes read ahead. */
     private final String described;
-    private int pos;
 
-    ByteArrayBlob(byte[] data) {
+    ByteArrayBlobStream(byte[] data) {
       this(data, "an INLINE blob of " + data.length + " bytes");
     }
 
-    ByteArrayBlob(byte[] data, String described) {
-      this.data = data;
+    ByteArrayBlobStream(byte[] data, String described) {
+      super(new ByteArraySeekableDataInputStream(new ByteBufferBackedInputStream(data)), 0L, data.length);
       this.described = described;
     }
 
     @Override
-    public long length() {
-      return data.length;
-    }
-
-    @Override
-    public long getPos() {
-      return pos;
-    }
-
-    @Override
-    public void seek(long newPos) throws IOException {
-      if (newPos < 0 || newPos > data.length) {
-        throw new BlobTruncatedException("Seek to " + newPos + " outside " + described);
-      }
-      pos = (int) newPos;
-    }
-
-    @Override
-    public int read(byte[] buffer, int offset, int len) {
-      if (pos >= data.length) {
-        return -1;
-      }
-      int n = Math.min(len, data.length - pos);
-      System.arraycopy(data, pos, buffer, offset, n);
-      pos += n;
-      return n;
-    }
-
-    @Override
-    public void close() {
-      // nothing to release
+    protected IOException outOfBounds(long newPos) {
+      return new BlobTruncatedException("Seek to " + newPos + " outside " + described);
     }
   }
 
   /** An OUT_OF_LINE blob: the range [base, base + length) of a seekable storage stream. */
-  private static final class StorageRangeBlob implements SeekableBlob {
-    private final SeekableDataInputStream in;
+  private static final class StorageRangeBlobStream extends BoundedSeekableDataInputStream {
+    private final SeekableDataInputStream delegate;
     private final HoodieStorage storage;
-    private final long base;
-    private final long length;
     private final StoragePath path;
 
-    StorageRangeBlob(SeekableDataInputStream in, HoodieStorage storage, long base, long length, StoragePath path) {
-      this.in = in;
+    StorageRangeBlobStream(SeekableDataInputStream in, HoodieStorage storage, long base, long length, StoragePath path) {
+      super(in, base, length, true);
+      this.delegate = in;
       this.storage = storage;
-      this.base = base;
-      this.length = length;
       this.path = path;
     }
 
     @Override
-    public long length() {
-      return length;
+    protected IOException outOfBounds(long pos) {
+      return new BlobTruncatedException("Seek to " + pos + " outside the " + getLength() + "-byte blob range of " + path);
     }
 
     @Override
-    public long getPos() throws IOException {
-      return in.getPos() - base;
+    protected IOException truncated(long remaining) {
+      return new BlobTruncatedException(BLOB_FILE + path + " ended early: expected " + remaining
+          + " more bytes of the referenced range");
     }
 
     @Override
-    public void seek(long pos) throws IOException {
-      if (pos < 0 || pos > length) {
-        throw new BlobTruncatedException("Seek to " + pos + " outside the " + length + "-byte blob range of " + path);
-      }
+    protected void seekDelegate(long absPos) throws IOException {
       // inside the recorded range, a seek past the object's real end (HDFS and ABFS throw a bare EOFException) is the object's
       // truncation, checked against its length like the first seek
-      seekChecked(in, storage, path, base + pos);
+      seekChecked(delegate, storage, path, absPos);
     }
 
     @Override
-    public int read(byte[] buffer, int offset, int len) throws IOException {
-      long remaining = length - getPos();
-      if (remaining <= 0) {
-        return -1;
-      }
-      int n;
+    protected int readFromDelegate(byte[] buffer, int offset, int len) throws IOException {
       try {
-        n = in.read(buffer, offset, (int) Math.min(len, remaining));
+        return super.readFromDelegate(buffer, offset, len);
       } catch (IOException | RuntimeException e) {
         // a FileNotFoundException of a read is the file's absence only when a re-check finds it absent, as at open
         throw classifyStorageFailure(storage, path, e);
       }
-      if (n < 0) {
-        throw new BlobTruncatedException(BLOB_FILE + path + " ended early: expected " + remaining
-            + " more bytes of the referenced range");
-      }
-      return n;
-    }
-
-    @Override
-    public void close() throws IOException {
-      in.close();
     }
   }
 }

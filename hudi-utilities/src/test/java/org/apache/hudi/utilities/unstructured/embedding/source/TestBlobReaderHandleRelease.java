@@ -20,6 +20,7 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
 
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.io.BoundedSeekableDataInputStream;
 import org.apache.hudi.utilities.testutils.HandleCountingFileSystem;
 import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
 
@@ -80,7 +81,7 @@ class TestBlobReaderHandleRelease {
     try (InputStream in = reader.open(outOfLine(HandleCountingFileSystem.url(file), 100L, 50L))) {
       assertArrayEquals(Arrays.copyOfRange(sequence(300), 100, 150), readAll(in));
     }
-    try (SeekableBlob blob = reader.openSeekable(outOfLine(HandleCountingFileSystem.url(file), 10L, 200L))) {
+    try (BoundedSeekableDataInputStream blob = reader.openSeekable(outOfLine(HandleCountingFileSystem.url(file), 10L, 200L))) {
       blob.seek(150);
       assertEquals(50, blob.read(new byte[64], 0, 64));
     }
@@ -122,7 +123,7 @@ class TestBlobReaderHandleRelease {
       assertEquals(50, readAll(in).length);
     }
     HandleCountingFileSystem.inject(file, HandleCountingFileSystem.Fault.SEEK, 2);
-    try (SeekableBlob blob = reader.openSeekable(outOfLine(HandleCountingFileSystem.url(file), 100L, 50L))) {
+    try (BoundedSeekableDataInputStream blob = reader.openSeekable(outOfLine(HandleCountingFileSystem.url(file), 100L, 50L))) {
       assertEquals(50, blob.read(new byte[64], 0, 64));
     }
     assertEquals(6, HandleCountingFileSystem.opened());
