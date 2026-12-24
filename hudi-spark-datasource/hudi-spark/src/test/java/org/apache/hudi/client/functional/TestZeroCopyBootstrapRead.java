@@ -28,6 +28,7 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCleaningPolicy;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaType;
@@ -735,6 +736,106 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * With archival beyond savepoints, a savepointed commit stays in the active timeline after a later registration is
+   * archived. The registration is still known as archived, so its partitions stay registered. This covers the registry
+   * only: the file system view hides files of such archived commits for any table, registered or not.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRegistrationArchivedBeyondSavepointStaysVisible(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 103);
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    String savepoint = lastCompletedCommit(tablePath);
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false))) {
+      client.savepoint("user", "before partitions are registered");
+    }
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-01");
+    String registeringInstant = lastCompletedCommit(tablePath);
+
+    Map<String, String> archiveBeyondSavepoint = new HashMap<>();
+    archiveBeyondSavepoint.put("hoodie.archive.beyond.savepoint", "true");
+    // the other policies keep replace commits after a savepoint active until the savepoint is gone
+    archiveBeyondSavepoint.put("hoodie.clean.policy", HoodieCleaningPolicy.KEEP_LATEST_FILE_VERSIONS.name());
+    archiveBeyondSavepoint.put("hoodie.clean.fileversions.retained", "1");
+    archiveBeyondSavepoint.put("hoodie.keep.min.commits", "2");
+    archiveBeyondSavepoint.put("hoodie.keep.max.commits", "3");
+    for (int id = 2; id <= 9; id++) {
+      writeRows(tablePath, metadataEnabled, false, "insert", SaveMode.Append, archiveBeyondSavepoint, RowFactory.create(id, "name", "2026-10-02"));
+    }
+    HoodieTimeline commits = reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline();
+    assertTrue(commits.containsInstant(savepoint), "the savepointed commit must be active");
+    assertFalse(commits.containsInstant(registeringInstant), "the registration must be archived");
+
+    assertEquals(Collections.singleton("datestr=2022-01-01"), ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+
+    // a later registration builds on the archived one
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-02");
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02")),
+        ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+  }
+
+  /**
+   * A failed write may leave a partition metafile under the table for a registered partition. Restore lists the table
+   * and then sees the partition both there and in the registry.
+   */
+  @Test
+  public void testRestoreWithLeftoverMetafileOfRegisteredPartition() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+    String savepoint = lastCompletedCommit(tablePath);
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), true, false))) {
+      client.savepoint("user", "after a partition is registered");
+    }
+    writeRows(tablePath, true, false, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+    new HoodiePartitionMetadata(storage, savepoint, new StoragePath(tablePath), new StoragePath(tablePath, REGISTERED_PARTITION), Option.empty())
+        .trySave(REGISTERED_PARTITION);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), true, false))) {
+      client.restoreToSavepoint(savepoint);
+    }
+
+    assertMetadataTableFilesUnder(tablePath, REGISTERED_PARTITION, new StoragePath(hivePath, REGISTERED_PARTITION));
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+  }
+
+  /**
+   * Rows of registered partitions have no Hudi meta fields, which SQL writes locate rows by: changing them is rejected,
+   * and rows of other partitions can still be changed.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testSqlChangeOfRegisteredRowsIsRejected(boolean optimizedWrites) throws Exception {
+    String tablePath = tablePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath(), true, false);
+    sparkSession.sql("set hoodie.spark.sql.optimized.writes.enable=" + optimizedWrites);
+    sparkSession.sql("set hoodie.metadata.index.column.stats.enable=false");
+    sparkSession.sql("set hoodie.metadata.index.partition.stats.enable=false");
+    sparkSession.sql("create table zero_copy_sql using hudi location '" + tablePath + "'");
+    try {
+      for (String statement : Arrays.asList(
+          "update zero_copy_sql set name = 'changed' where id = 101",
+          "update zero_copy_sql set name = 'changed'",
+          "delete from zero_copy_sql where id = 101",
+          "delete from zero_copy_sql where datestr = '2022-01-01'")) {
+        Exception e = assertThrows(Exception.class, () -> sparkSession.sql(statement), statement);
+        assertTrue(rootCauseMessage(e).contains("read-only"), statement + ": " + rootCauseMessage(e));
+        assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+      }
+
+      sparkSession.sql("update zero_copy_sql set name = 'changed' where id = 1");
+      assertEquals("changed", readTable(tablePath, true).where("id = 1").select("name").first().getString(0));
+      sparkSession.sql("delete from zero_copy_sql where id = 1");
+      assertIds(readTable(tablePath, true), 101, 102, 103);
+    } finally {
+      sparkSession.sql("drop table if exists zero_copy_sql");
+    }
+  }
+
+  /**
    * Schema-on-read takes the schema a file was written with from the commit time in its name, which registered files
    * do not have. So a table with a saved evolution schema cannot register partitions.
    */
@@ -784,9 +885,15 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertEquals(lastCommit, reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().lastInstant().get().requestedTime(),
         "a rejected schema change leaves no instant behind");
 
-    e = assertThrows(Exception.class, () -> writeRows(tablePath, true, false, "insert", SaveMode.Append, implicitSchemaOnReadEvolution(),
-        RowFactory.create(2, "bob", "2026-10-02")));
-    assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    List<HoodieInstant> timeline = reloadMetaClient(tablePath).getActiveTimeline().getInstants();
+    Map<String, String> options = implicitSchemaOnReadEvolution();
+    options.put("hoodie.datasource.write.partitions.to.delete", "datestr=2026-10-01");
+    for (String operation : Arrays.asList("insert", "upsert", "bulk_insert", "delete_partition")) {
+      e = assertThrows(Exception.class, () -> writeRows(tablePath, true, false, operation, SaveMode.Append, options,
+          RowFactory.create(2, "bob", "2026-10-02")), operation);
+      assertTrue(rootCauseMessage(e).contains("schema-on-read"), operation + ": " + rootCauseMessage(e));
+      assertEquals(timeline, reloadMetaClient(tablePath).getActiveTimeline().getInstants(), operation + " must not start an instant");
+    }
     assertIds(readTable(tablePath, true), 1, 101, 102, 103);
   }
 

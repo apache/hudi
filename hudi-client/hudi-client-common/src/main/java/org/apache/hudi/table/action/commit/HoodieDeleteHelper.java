@@ -20,6 +20,7 @@
 package org.apache.hudi.table.action.commit;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.EmptyHoodieRecordPayload;
@@ -41,6 +42,7 @@ import org.apache.hudi.table.action.HoodieWriteMetadata;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.Set;
 
 /**
  * A spark implementation of {@link BaseDeleteHelper}.
@@ -100,7 +102,9 @@ public class HoodieDeleteHelper<T, R> extends
       Duration tagLocationDuration = Duration.between(beginTag, Instant.now());
 
       // filter out non existent keys/records
-      HoodieData<HoodieRecord<T>> taggedValidRecords = taggedRecords.filter(HoodieRecord::isCurrentLocationKnown);
+      Set<String> registeredPartitions = ZeroCopyBootstrapPartitionRegistrar.getRegisteredPartitions(table.getMetaClient());
+      HoodieData<HoodieRecord<T>> taggedValidRecords = taggedRecords.filter(
+          record -> ZeroCopyBootstrapPartitionRegistrar.isRecordToDelete(registeredPartitions, record));
       HoodieWriteMetadata<HoodieData<WriteStatus>> result;
       if (!taggedValidRecords.isEmpty()) {
         result = deleteExecutor.execute(taggedValidRecords, Option.of(sourceReadAndIndexTimer));

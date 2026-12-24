@@ -1185,6 +1185,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    * @return the instant generated for the delete partition commit
    */
   public String startDeletePartitionCommit(HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.validateBeforeCommitStarts(metaClient, config);
     String instantTime = tableServiceClient.startDeletePartitionCommit(metaClient).requestedTime();
     if (config.getFailedWritesCleanPolicy().isLazy()) {
       this.heartbeatClient.start(instantTime);
@@ -1203,6 +1204,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   @VisibleForTesting
   String startCommit(Option<String> providedInstantTime, String actionType, HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.validateBeforeCommitStarts(metaClient, config);
     if (needsUpgradeOrBackfill(metaClient)) {
       // unclear what instant to use, since upgrade does have a given instant.
       executeUsingTxnManager(Option.empty(), () -> tryUpgrade(metaClient, Option.empty()));

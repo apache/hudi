@@ -28,6 +28,7 @@ import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.table.read.DeleteContext
 import org.apache.hudi.common.util.{ConfigUtils, HoodieRecordUtils, Option => HOption, OrderingValues}
 import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils, SparkKeyGeneratorInterface}
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
@@ -242,19 +243,31 @@ object HoodieCreateRecordUtils {
     }
   }
 
+  /**
+   * A prepped write locates the row to change by its meta fields, which rows of partitions registered by zero copy
+   * bootstrap do not have.
+   */
+  private def requireMetaField(value: Any, field: String): String = {
+    if (value == null) {
+      throw new HoodieException(s"Cannot update or delete a row without $field: rows of partitions registered by zero copy "
+        + "bootstrap have none and are read-only")
+    }
+    value.toString
+  }
+
   def getHoodieKeyAndMaybeLocationFromAvroRecord(keyGenerator: Option[BaseKeyGenerator], avroRec: GenericRecord,
                                                  useMetaFieldsForRecordKeyAndPartition: Boolean, fetchRecordLocationFromMetaFields: Boolean):
   (HoodieKey, HOption[HoodieRecordLocation]) = {
     //use keygen for sqlMergeIntoPrepped recordKey and partitionPath because the keygenerator handles
     //fetching from the meta fields if they are populated and otherwise doing keygen
     val recordKey = if (useMetaFieldsForRecordKeyAndPartition) {
-      avroRec.get(HoodieRecord.RECORD_KEY_METADATA_FIELD).toString
+      requireMetaField(avroRec.get(HoodieRecord.RECORD_KEY_METADATA_FIELD), HoodieRecord.RECORD_KEY_METADATA_FIELD)
     } else {
       keyGenerator.get.getRecordKey(avroRec)
     }
 
     val partitionPath = if (useMetaFieldsForRecordKeyAndPartition) {
-      avroRec.get(HoodieRecord.PARTITION_PATH_METADATA_FIELD).toString
+      requireMetaField(avroRec.get(HoodieRecord.PARTITION_PATH_METADATA_FIELD), HoodieRecord.PARTITION_PATH_METADATA_FIELD)
     } else {
       keyGenerator.get.getPartitionPath(avroRec)
     }
@@ -288,13 +301,13 @@ object HoodieCreateRecordUtils {
     //use keygen for sqlMergeIntoPrepped recordKey and partitionPath because the keygenerator handles
     //fetching from the meta fields if they are populated and otherwise doing keygen
     val recordKey = if (useMetaFieldsForRecordKeyAndPartition) {
-      sourceRow.getString(HoodieRecord.RECORD_KEY_META_FIELD_ORD)
+      requireMetaField(sourceRow.getString(HoodieRecord.RECORD_KEY_META_FIELD_ORD), HoodieRecord.RECORD_KEY_METADATA_FIELD)
     } else {
       sparkKeyGenerator.get.getRecordKey(sourceRow, schema).toString
     }
 
     val partitionPath = if (useMetaFieldsForRecordKeyAndPartition) {
-      sourceRow.getString(HoodieRecord.PARTITION_PATH_META_FIELD_ORD)
+      requireMetaField(sourceRow.getString(HoodieRecord.PARTITION_PATH_META_FIELD_ORD), HoodieRecord.PARTITION_PATH_METADATA_FIELD)
     } else {
       sparkKeyGenerator.get.getPartitionPath(sourceRow, schema).toString
     }

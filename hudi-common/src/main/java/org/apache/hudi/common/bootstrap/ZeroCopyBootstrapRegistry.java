@@ -223,9 +223,10 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     metaClient.getStorage().createImmutableFileInPath(new StoragePath(folder, instantTime + ".json"),
         Option.of(HoodieInstantWriter.convertByteArrayToWriter(bytes)));
     if (snapshotInstant != null) {
-      HoodieTimeline completed = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+      HoodieTimeline activeTimeline = metaClient.getActiveTimeline();
+      HoodieTimeline completedWritesAndSavepoints = completedWritesAndSavepoints(activeTimeline);
       List<String> archived = listSnapshotInstants(metaClient.getStorage(), folder).stream()
-          .filter(completed::isBeforeTimelineStarts).sorted().collect(Collectors.toList());
+          .filter(instant -> isArchived(activeTimeline, completedWritesAndSavepoints, instant)).sorted().collect(Collectors.toList());
       for (int i = 0; i < archived.size() - 1; i++) {
         deleteSnapshot(metaClient, archived.get(i));
       }
@@ -419,11 +420,24 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * {@link #validateNoLaterRegistrationCompleted}), so the latest instant holds the full registry.
    */
   private static Option<String> latestCompletedSnapshot(HoodieStorage storage, StoragePath folder, HoodieTimeline activeTimeline) {
-    HoodieTimeline commits = activeTimeline.getCommitsTimeline();
-    HoodieTimeline completed = commits.filterCompletedInstants();
+    HoodieTimeline completed = activeTimeline.getCommitsTimeline().filterCompletedInstants();
+    HoodieTimeline completedWritesAndSavepoints = completedWritesAndSavepoints(activeTimeline);
     return Option.fromJavaOptional(listSnapshotInstants(storage, folder).stream()
-        .filter(instant -> completed.containsInstant(instant) || (!commits.containsInstant(instant) && completed.isBeforeTimelineStarts(instant)))
+        .filter(instant -> completed.containsInstant(instant) || isArchived(activeTimeline, completedWritesAndSavepoints, instant))
         .max(String::compareTo));
+  }
+
+  /**
+   * Whether the instant is archived: not active, and before the first active write that is not savepointed. Archival
+   * beyond savepoints leaves savepointed commits active, also when later instants are archived, so the start of the
+   * timeline is only known with its savepoints.
+   */
+  private static boolean isArchived(HoodieTimeline activeTimeline, HoodieTimeline completedWritesAndSavepoints, String instant) {
+    return !activeTimeline.getCommitsTimeline().containsInstant(instant) && completedWritesAndSavepoints.isBeforeTimelineStarts(instant);
+  }
+
+  private static HoodieTimeline completedWritesAndSavepoints(HoodieTimeline activeTimeline) {
+    return activeTimeline.getTimelineOfActions(HoodieTimeline.WRITE_AND_SAVEPOINT_ACTIONS).filterCompletedInstants();
   }
 
   private static Map<String, Map<String, Map<String, String>>> readSnapshot(HoodieStorage storage, StoragePath snapshot) {

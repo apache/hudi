@@ -692,8 +692,10 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.SKIPPED_ZERO_SIZE_FILES_ON_INITIALIZE_STR, zeroSizeCount));
     }
 
-    // registered partitions are listed where they live
+    // registered partitions are listed where they live, not under the table, where a failed write may have left a
+    // partition metafile
     ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
+    partitionsToBootstrap.removeIf(dirInfo -> registry.contains(dirInfo.getRelativePath()));
     registry.listFiles(engineContext, registry.getPartitionPaths(), fileListingParallelism).forEach((partition, files) ->
         partitionsToBootstrap.add(new DirectoryInfo(partition, files, initializationTime, pendingDataInstants, false, skipZeroSizeFiles)));
     return partitionsToBootstrap;
