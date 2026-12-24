@@ -18,6 +18,7 @@
 
 package org.apache.hudi.utilities.unstructured.storage;
 
+import org.apache.hudi.common.util.CustomizedThreadFactory;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.exception.HoodieException;
 
@@ -28,10 +29,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -99,13 +99,8 @@ public final class OutOfLineWritePool implements Closeable {
   @VisibleForTesting
   OutOfLineWritePool(long waitMillis) {
     this.waitMillis = waitMillis;
-    int pool = POOLS.incrementAndGet();
-    AtomicInteger thread = new AtomicInteger();
-    this.writeThreads = new ThreadPoolExecutor(THREADS, THREADS, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), runnable -> {
-      Thread t = new Thread(runnable, "hudi-out-of-line-write-" + pool + "-" + thread.incrementAndGet());
-      t.setDaemon(true);
-      return t;
-    });
+    this.writeThreads = Executors.newFixedThreadPool(THREADS,
+        new CustomizedThreadFactory("hudi-out-of-line-write-" + POOLS.incrementAndGet(), true));
   }
 
   /** One write: it throws what the task should fail with. */

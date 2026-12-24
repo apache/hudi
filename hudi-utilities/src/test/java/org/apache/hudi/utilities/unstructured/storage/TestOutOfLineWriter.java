@@ -18,11 +18,16 @@
 
 package org.apache.hudi.utilities.unstructured.storage;
 
+import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HoodieHadoopStorage;
+import org.apache.hudi.utilities.sources.unstructured.UnstructuredSourceConfig;
 import org.apache.hudi.utilities.testutils.HandleCountingFileSystem;
 
 import org.apache.hadoop.conf.Configuration;
@@ -36,18 +41,21 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
+import java.util.Properties;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link OutOfLineWriter#write} closes the target stream on every path and removes the file of a write that failed, as its
- * contract says ("a failed stream or close removes the file best-effort"), whatever the stream failed with.
+ * The paths {@link OutOfLineWriter} names and accepts, the configurations it refuses, and its {@link OutOfLineWriter#write}, which
+ * closes the target stream on every path and removes the file of a write that failed.
  */
-class TestOutOfLineWriterHandleRelease {
+class TestOutOfLineWriter {
 
   private static final byte[] CONTENT = {1, 2, 3, 4, 5, 6, 7, 8};
 
@@ -120,6 +128,70 @@ class TestOutOfLineWriterHandleRelease {
     }));
     assertEquals(Collections.emptyList(), blobFiles(), "partial out-of-line file left under .hoodie/.blob by a write whose stream "
         + "threw an Error (only IOException and RuntimeException remove it)");
+  }
+
+  @Test
+  void theWriterNamesItsFilesUnderTheBlobFolder() {
+    OutOfLineWriter writer = new OutOfLineWriter(null, "/table", "001", Option.empty());
+    String unpartitioned = writer.newPath("");
+    String partitioned = writer.newPath("2016/03/15");
+    assertTrue(unpartitioned.matches("\\.hoodie/\\.blob/[^/]+_001\\.bin"), unpartitioned);
+    assertTrue(partitioned.matches("\\.hoodie/\\.blob/2016/03/15/[^/]+_001\\.bin"), partitioned);
+  }
+
+  /** A path of another instant would put that instant's file into the rollback plan of this one. */
+  @Test
+  void pathOfAnotherInstantIsRefused() {
+    String committed = new OutOfLineWriter(null, "/table", "001", Option.empty()).newPath("p");
+    IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+        () -> new OutOfLineWriter(null, "/table", "002", Option.empty()).writeAt(committed, out -> out.write(1)));
+    assertTrue(refused.getMessage().contains(committed), refused.getMessage());
+  }
+
+  /** Only a path this writer could have named is written: a marker of any other could make a rollback delete a committed file. */
+  @Test
+  void pathTheWriterDoesNotNameIsRefused() {
+    String committed = new OutOfLineWriter(null, "/table", "001", Option.empty()).newPath("p");
+    OutOfLineWriter writer = new OutOfLineWriter(null, "/table", "002", Option.empty());
+    for (String path : new String[] {committed + ".marker_002.bin", "p/data_002.bin", ".hoodie/.blobs/data_002.bin",
+        ".hoodie/.blob/../p/data_002.bin", ".hoodie/.blob/a\nb_002.bin"}) {
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class, () -> writer.writeAt(path, out -> out.write(1)), path);
+      assertTrue(refused.getMessage().contains(path), refused.getMessage());
+    }
+  }
+
+  /** A marker file holds one path per line and is read up to the first marker extension, so a partition must not carry either. */
+  @Test
+  void partitionThatBreaksItsMarkerIsRefused() {
+    assertDoesNotThrow(() -> OutOfLineWriter.validatePartition("2016/03/15"));
+    assertDoesNotThrow(() -> OutOfLineWriter.validatePartition("batch-markers"));
+    for (String partition : new String[] {"batch.marker1", "batch.markers", "2016/a.marker.CREATE/15", "x.marker", "a\nb", "2016/a\rb"}) {
+      IllegalArgumentException refused =
+          assertThrows(IllegalArgumentException.class, () -> OutOfLineWriter.validatePartition(partition), partition);
+      assertTrue(refused.getMessage().contains(partition), refused.getMessage());
+    }
+  }
+
+  /** A listing-based rollback does not delete out-of-line files, so marked writes need the marker-based one. */
+  @Test
+  void markedWritesRequireMarkerBasedRollback() {
+    StorageConfiguration<?> storageConf = HadoopFSUtils.getStorageConf(new Configuration(false));
+    String basePath = tempDir.resolve("preconditions").toUri().toString();
+    assertDoesNotThrow(() -> OutOfLineWriter.checkTimelineServerMarkers(storageConf, basePath, props(true, true)));
+    HoodieValidationException refused = assertThrows(HoodieValidationException.class,
+        () -> OutOfLineWriter.checkTimelineServerMarkers(storageConf, basePath, props(true, false)));
+    assertTrue(refused.getMessage().contains(HoodieWriteConfig.ROLLBACK_USING_MARKERS_ENABLE.key() + "=true"), refused.getMessage());
+    assertDoesNotThrow(() -> OutOfLineWriter.checkTimelineServerMarkers(storageConf, basePath, props(false, false)),
+        "without out-of-line markers the rollback mode is the job's own");
+  }
+
+  private static Properties props(boolean blobMarkers, boolean rollbackUsingMarkers) {
+    Properties props = new Properties();
+    props.setProperty(HoodieWriteConfig.TBL_NAME.key(), "preconditions");
+    props.setProperty(HoodieWriteConfig.MARKERS_TYPE.key(), MarkerType.TIMELINE_SERVER_BASED.name());
+    props.setProperty(UnstructuredSourceConfig.BLOB_MARKERS_ENABLE.key(), Boolean.toString(blobMarkers));
+    props.setProperty(HoodieWriteConfig.ROLLBACK_USING_MARKERS_ENABLE.key(), Boolean.toString(rollbackUsingMarkers));
+    return props;
   }
 
   /** Every file under the table's blob folder, relative to the table. */

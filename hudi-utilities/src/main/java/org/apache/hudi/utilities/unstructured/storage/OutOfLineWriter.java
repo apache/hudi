@@ -74,6 +74,8 @@ import java.util.Properties;
 @Slf4j
 public final class OutOfLineWriter {
 
+  /** The folder of the managed out-of-line files, relative to the table's base path. */
+  private static final String BLOB_FOLDER = HoodieTableMetaClient.METAFOLDER_NAME + "/.blob";
   /** Suffix of every out-of-line file name. */
   private static final String FILE_EXTENSION = ".bin";
 
@@ -251,7 +253,7 @@ public final class OutOfLineWriter {
     if (!"1".equals(layoutVersion)) {
       throw new UnsupportedOperationException("Unknown blob layout version " + layoutVersion);
     }
-    String directory = ManagedBlobPaths.FOLDER + (StringUtils.isNullOrEmpty(partition) ? "" : "/" + partition);
+    String directory = BLOB_FOLDER + (StringUtils.isNullOrEmpty(partition) ? "" : "/" + partition);
     String name = FSUtils.makeBaseFileName(instantTime, FSUtils.makeWriteToken(taskContextSupplier),
         FSUtils.createNewFileId(FSUtils.createNewFileIdPfx(), 0), FILE_EXTENSION);
     return directory + "/" + name;
@@ -263,8 +265,8 @@ public final class OutOfLineWriter {
    */
   public void writeAt(String relative, StreamingWrite stream) throws IOException {
     StorageReferenceRules.validateWriteOwnership(relative, true);
-    if (!ManagedBlobPaths.isManagedBlobPath(relative)) {
-      throw new IllegalArgumentException("Out-of-line file " + relative + " is not under " + ManagedBlobPaths.FOLDER);
+    if (!relative.startsWith(BLOB_FOLDER + "/")) {
+      throw new IllegalArgumentException("Out-of-line file " + relative + " is not under " + BLOB_FOLDER);
     }
     validateSegments("file", relative);
     int slash = relative.lastIndexOf('/');
