@@ -31,6 +31,9 @@ take partitions out again. Design: [rfc-120.md](rfc-120.md).
   (and the record-level, bloom filter, secondary and expression indexes if enabled).
 - Registering never reads the files, so the table schema must come from somewhere else: an earlier commit, the table's
   create schema, or `hoodie.avro.schema` in the write config.
+- The table must not use schema-on-read evolution. Do not set both `hoodie.schema.on.read.enable` and
+  `hoodie.datasource.write.reconcile.schema` for any writer of the table.
+- Empty (zero-byte) files in the source partitions are skipped.
 - Do not delete or modify files under the source root while they are registered.
 
 ## 2. Register partitions
@@ -108,10 +111,11 @@ its entries. Nothing under the source root is ever deleted.
 | "has a subdirectory" | Files nested below the partition directory | Move them into the partition directory |
 | "registered or unregistered concurrently" | Another registration that started later completed first | Retry |
 | "cannot read yet; read it with Spark" | Flink, Hive or Trino reading a table with registered partitions | Read it with Spark |
+| "schema-on-read" | The table has a saved evolution schema, or the writer would save one | A table with a saved evolution schema cannot register partitions. Otherwise turn off `hoodie.schema.on.read.enable` or `hoodie.datasource.write.reconcile.schema` |
 | "Time travel to ... is not supported" | The instant is before the latest unregistration | Query a later instant |
 
 ## Limits
 
 Copy-on-write, partitioned, parquet tables, Spark reads only; read-only registered partitions; metadata table `files`
-partition only; one source root per table; no time travel before an unregistration; readers from earlier Hudi releases
+partition only; one source root per table; no schema-on-read evolution; no time travel before an unregistration; readers from earlier Hudi releases
 do not see registered partitions, and other engines fail on the table.
