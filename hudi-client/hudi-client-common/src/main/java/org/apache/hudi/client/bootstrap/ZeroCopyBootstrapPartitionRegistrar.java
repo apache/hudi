@@ -26,6 +26,7 @@ import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
@@ -317,6 +318,38 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       throw new HoodieNotSupportedException("The table has partitions registered by zero copy bootstrap, which do not support "
           + "schema-on-read evolution (" + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + ")");
     }
+  }
+
+  /**
+   * Rejects a write whose commit would save an evolution schema implicitly while the table has registered partitions.
+   * Call before the instant is created; {@link #validateWrite} checks again at commit, against the latest registry.
+   */
+  public static void validateBeforeCommitStarts(HoodieTableMetaClient metaClient, HoodieWriteConfig writeConfig) {
+    if (savesSchemaOnReadEvolution(writeConfig)) {
+      validateSchemaOnReadChange(metaClient);
+    }
+  }
+
+  /**
+   * The registered partitions of the table, to check each record of a delete with {@link #isRecordToDelete}.
+   */
+  public static Set<String> getRegisteredPartitions(HoodieTableMetaClient metaClient) {
+    return new HashSet<>(ZeroCopyBootstrapRegistry.load(metaClient).getPartitionPaths());
+  }
+
+  /**
+   * Whether the index found the record to delete. Indexes never look into registered partitions, so a record of one is
+   * rejected instead of being silently left out as not found.
+   */
+  public static boolean isRecordToDelete(Set<String> registeredPartitions, HoodieRecord<?> taggedRecord) {
+    if (taggedRecord.isCurrentLocationKnown()) {
+      return true;
+    }
+    if (registeredPartitions.contains(taggedRecord.getPartitionPath())) {
+      throw new HoodieException("Partition " + taggedRecord.getPartitionPath() + " is registered by zero copy bootstrap and is read-only; "
+          + WriteOperationType.DELETE + " is not supported on it");
+    }
+    return false;
   }
 
   /**
