@@ -25,8 +25,10 @@ import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.table.format.FormatUtils;
 
+import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
 import org.apache.flink.core.memory.DataOutputViewStreamWrapper;
 import org.apache.flink.table.data.GenericRowData;
@@ -50,6 +52,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,7 +60,10 @@ import java.util.Map;
 import static org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.HOODIE_RECORD_KEY_COL_POS;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -192,17 +198,112 @@ class TestCdcImageManager {
     }
   }
 
-  @Test
-  void testInputViewSkip() throws IOException {
-    CdcImageManager.BytesArrayInputView inputView =
-        new CdcImageManager.BytesArrayInputView(new byte[] {7, 0, 0, 8, 9});
-    inputView.skipBytesToRead(3);
-    assertEquals(8, inputView.readByte());
-    assertEquals(9, inputView.readUnsignedByte());
+  @ParameterizedTest
+  @ValueSource(longs = {0, 16 * 1024 * 1024})
+  void testDecodedRowsRemainIndependentAcrossLookupsAndRemovals(long memoryBudget, @TempDir Path tempDir) throws IOException {
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withPath(tempDir.toString())
+        .withProps(Map.of(HoodieMemoryConfig.SPILLABLE_MAP_BASE_PATH.key(), tempDir.toString()))
+        .build();
+    RowType type = RowType.of(new VarCharType(), new VarCharType(), new VarCharType());
+    String large = "x".repeat(64 * 1024);
+    List<RowData> rows = List.of(
+        imageRow(RowKind.UPDATE_AFTER, "large", large),
+        imageRow(RowKind.INSERT, "small", "tiny"),
+        imageRow(RowKind.UPDATE_BEFORE, "nullable", null),
+        imageRow(RowKind.DELETE, "tail", "last"));
 
-    CdcImageManager.BytesArrayInputView truncatedInputView =
-        new CdcImageManager.BytesArrayInputView(new byte[] {1, 2});
-    assertThrows(EOFException.class, () -> truncatedInputView.skipBytesToRead(3));
+    try (CdcImageManager manager = new CdcImageManager(type, config, split -> ClosableIterator.wrap(rows.iterator()))) {
+      ExternalSpillableMap<String, byte[]> images = manager.getOrLoadImages(memoryBudget, fileSlice("001"));
+      assertEquals(memoryBudget == 0 ? rows.size() : 0, images.getDiskBasedMapNumEntries());
+
+      RowData largeLookup = manager.getImageRecord("large", images, RowKind.UPDATE_BEFORE);
+      RowData smallLookup = manager.getImageRecord("small", images, RowKind.DELETE);
+      RowData largeRemoved = manager.removeImageRecord("large", images);
+      RowData nullLookup = manager.getImageRecord("nullable", images, RowKind.UPDATE_AFTER);
+      RowData smallSecondLookup = manager.getImageRecord("small", images, RowKind.UPDATE_BEFORE);
+      RowData nullRemoved = manager.removeImageRecord("nullable", images);
+      RowData tailRemoved = manager.removeImageRecord("tail", images);
+
+      assertNull(manager.removeImageRecord("missing", images));
+      assertThrows(IllegalStateException.class, () -> manager.getImageRecord("missing", images, RowKind.DELETE));
+      RowData smallRemoved = manager.removeImageRecord("small", images);
+
+      assertNotSame(smallLookup, smallSecondLookup);
+      assertNotSame(smallLookup, smallRemoved);
+      assertEquals(RowKind.UPDATE_BEFORE, largeLookup.getRowKind());
+      assertEquals(large, largeLookup.getString(0).toString());
+      assertEquals(RowKind.UPDATE_AFTER, largeRemoved.getRowKind());
+      assertEquals(large, largeRemoved.getString(0).toString());
+      assertEquals(RowKind.DELETE, smallLookup.getRowKind());
+      assertEquals("tiny", smallLookup.getString(0).toString());
+      assertEquals(RowKind.UPDATE_BEFORE, smallSecondLookup.getRowKind());
+      assertEquals("tiny", smallSecondLookup.getString(0).toString());
+      assertEquals(RowKind.INSERT, smallRemoved.getRowKind());
+      assertEquals("tiny", smallRemoved.getString(0).toString());
+      assertEquals(RowKind.UPDATE_AFTER, nullLookup.getRowKind());
+      assertTrue(nullLookup.isNullAt(0));
+      assertEquals(RowKind.UPDATE_BEFORE, nullRemoved.getRowKind());
+      assertTrue(nullRemoved.isNullAt(0));
+      assertEquals(RowKind.DELETE, tailRemoved.getRowKind());
+      assertEquals("last", tailRemoved.getString(0).toString());
+    }
+  }
+
+  @Test
+  void testInputViewReusedAndReleasedAcrossSuccessAndFailure() throws ReflectiveOperationException {
+    Map<String, byte[]> images = new HashMap<>();
+    Field inputViewField = CdcImageManager.class.getDeclaredField("inputView");
+    Field bufferField = DataInputDeserializer.class.getDeclaredField("buffer");
+    inputViewField.setAccessible(true);
+    bufferField.setAccessible(true);
+
+    String large = "l".repeat(64 * 1024);
+    try (CdcImageManager manager = new CdcImageManager(rowType("value"), mock(HoodieWriteConfig.class), null)) {
+      manager.updateImageRecord("large", images, GenericRowData.ofKind(RowKind.UPDATE_AFTER, StringData.fromString(large)));
+      manager.updateImageRecord("small", images, GenericRowData.ofKind(RowKind.INSERT, StringData.fromString("ok")));
+      byte[] smallBytes = images.get("small");
+      images.put("short-header", new byte[] {1, 2});
+      images.put("truncated-payload", Arrays.copyOf(smallBytes, smallBytes.length - 4));
+
+      RowData largeRow = manager.getImageRecord("large", images, RowKind.UPDATE_BEFORE);
+      DataInputDeserializer inputView = (DataInputDeserializer) inputViewField.get(manager);
+      assertNotNull(inputView);
+      assertNull(bufferField.get(inputView));
+
+      HoodieException headerFailure = assertThrows(
+          HoodieException.class,
+          () -> manager.getImageRecord("short-header", images, RowKind.DELETE));
+      assertInstanceOf(EOFException.class, headerFailure.getCause());
+      assertSame(inputView, inputViewField.get(manager));
+      assertNull(bufferField.get(inputView));
+
+      RowData smallRow = manager.getImageRecord("small", images, RowKind.UPDATE_AFTER);
+      assertSame(inputView, inputViewField.get(manager));
+      assertNull(bufferField.get(inputView));
+
+      HoodieException payloadFailure = assertThrows(
+          HoodieException.class,
+          () -> manager.removeImageRecord("truncated-payload", images));
+      assertInstanceOf(EOFException.class, payloadFailure.getCause());
+      assertFalse(images.containsKey("truncated-payload"));
+      assertSame(inputView, inputViewField.get(manager));
+      assertNull(bufferField.get(inputView));
+
+      RowData removedSmall = manager.removeImageRecord("small", images);
+      assertSame(inputView, inputViewField.get(manager));
+      assertNull(bufferField.get(inputView));
+
+      assertEquals(RowKind.UPDATE_BEFORE, largeRow.getRowKind());
+      assertEquals(large, largeRow.getString(0).toString());
+      assertEquals(RowKind.UPDATE_AFTER, smallRow.getRowKind());
+      assertEquals("ok", smallRow.getString(0).toString());
+      assertEquals(RowKind.INSERT, removedSmall.getRowKind());
+      assertEquals("ok", removedSmall.getString(0).toString());
+
+      manager.close();
+      assertNull(inputViewField.get(manager));
+    }
   }
 
   @Test
