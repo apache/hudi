@@ -86,8 +86,8 @@ jobs:
         run: >-
           git fetch --no-tags --depth=1 origin
           refs/tags/release-1.2.0:refs/tags/release-1.2.0
-      - name: Test configuration tools
-        run: python -m unittest discover -s ../hudi-ai-operator/tests/skills/hudi-config-consultant -p test_config_tools.py -v
+      - name: Test configuration tools and sub-skills
+        run: python -m unittest discover -s ../hudi-ai-operator/tests/skills/hudi-config-consultant -p 'test_config*.py' -v
       - name: Validate Hudi Architect references
         run: |
           python ../hudi-ai-operator/skills/hudi-architect/validate_config_keys.py
