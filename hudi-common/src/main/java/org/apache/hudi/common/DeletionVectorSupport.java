@@ -20,10 +20,17 @@ package org.apache.hudi.common;
 
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.storage.HoodieStorage;
 
 import java.io.Serializable;
 import java.util.Collection;
+
+import static org.apache.hudi.common.table.timeline.InstantComparison.GREATER_THAN;
+import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN;
+import static org.apache.hudi.common.table.timeline.InstantComparison.compareTimestamps;
 
 /**
  * Deletion vectors of a table format that stores the deletes of a base file as the positions of its deleted rows,
@@ -61,4 +68,32 @@ public interface DeletionVectorSupport extends Serializable {
    * @return the deleted positions
    */
   DeletedPositions read(HoodieStorage storage, DeletionVectorRef ref);
+
+  /**
+   * Returns the instant to resolve the deletion vectors of file slices listed as of an instant time at: of the completed
+   * instants requested at or before it, the one that completed last, whose state includes every commit the slices hold.
+   *
+   * @param completedTimeline completed instants of the table
+   * @param listedAsOf        instant time the file slices are listed as of
+   * @return the instant, or empty if no completed instant was requested at or before the instant time
+   * @throws HoodieNotSupportedException if a commit requested after the instant time completed before that instant, so
+   *                                     its state holds deletes of a commit the slices do not hold
+   */
+  static Option<HoodieInstant> getResolveInstant(HoodieTimeline completedTimeline, String listedAsOf) {
+    Option<HoodieInstant> instant = Option.fromJavaOptional(completedTimeline.findInstantsBeforeOrEquals(listedAsOf)
+        .getInstantsOrderedByCompletionTime().reduce((first, second) -> second));
+    if (instant.isPresent()) {
+      String completionTime = instant.get().getCompletionTime();
+      completedTimeline.getInstantsAsStream()
+          .filter(other -> compareTimestamps(other.requestedTime(), GREATER_THAN, listedAsOf)
+              && other.getCompletionTime() != null && compareTimestamps(other.getCompletionTime(), LESSER_THAN, completionTime))
+          .findFirst()
+          .ifPresent(other -> {
+            throw new HoodieNotSupportedException("Cannot apply the deletion vectors of file slices listed as of " + listedAsOf
+                + ": instant " + other.requestedTime() + ", requested after it, completed before instant " + instant.get().requestedTime()
+                + ". A read as of " + other.requestedTime() + " or later lists the files of instant " + other.requestedTime());
+          });
+    }
+    return instant;
+  }
 }
