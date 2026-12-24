@@ -41,6 +41,11 @@ configured the way its owner thinks it is.
 The tools live in `hudi-utilities`; each has its own `.md` runbook beside the class. The Skills are
 the interpretation layer on top: they choose the flags, read the JSON, and explain the verdict.
 
+The [table description sub-skills](skills/describe/references/table-format-detection.md)
+are shared instructions for the lakehouse commands under development. They can be
+[exercised with offline fixtures](tests/skills/describe/scenarios.md) while the
+command and its tools are being built.
+
 ## How the pieces fit
 
 The split is by question, and the questions do not overlap much:

@@ -1,0 +1,125 @@
+{
+  "hudi/table_detect.py --path /orders": {
+    "columns": ["format", "version", "timeline_layout", "supported", "path"],
+    "rows": [["Hudi", 9, 2, true, "/orders"]]
+  },
+  "hudi/table_desc.py --path /orders": {
+    "columns": ["table_type", "table_version", "record_keys", "partition_fields", "ordering_fields", "key_generator", "merge_mode"],
+    "rows": [["MERGE_ON_READ", 9, ["id"], ["p"], ["ts"], "SimpleKeyGenerator", "EVENT_TIME_ORDERING"]]
+  },
+  "hudi/writer_props_read.py --file orders.properties": {
+    "columns": ["key", "value"],
+    "rows": [["hoodie.index.type", "SIMPLE"]]
+  },
+  "hudi/writer_props_read.py --stdin": {
+    "stdin": "hoodie.index.type=SIMPLE",
+    "columns": ["key", "value"],
+    "rows": [["hoodie.index.type", "SIMPLE"]]
+  },
+  "hudi/metadata_stats.py --path /orders": {
+    "columns": ["enabled", "total_size_bytes", "partition", "file_count", "size_bytes"],
+    "rows": [
+      [true, 105484, "column_stats", 4, 33379],
+      [true, 105484, "files", 2, 22863],
+      [true, 105484, "partition_stats", 2, 16968],
+      [true, 105484, "record_index", 4, 32274]
+    ]
+  },
+  "hudi/metadata_partitions.py --path /orders": {
+    "columns": ["partition", "file_group_count", "compaction_instant"],
+    "rows": [
+      {"partition": "column_stats", "file_group_count": 2, "compaction_instant": null},
+      {"partition": "files", "file_group_count": 1, "compaction_instant": null},
+      {"partition": "partition_stats", "file_group_count": 1, "compaction_instant": null},
+      {"partition": "record_index", "file_group_count": null, "compaction_instant": "20261224142000705"}
+    ]
+  },
+  "hudi/index_defs_read.py --path /orders": {
+    "columns": ["index_name", "index_type", "source_columns"],
+    "rows": [["column_stats", "column_stats", ["_hoodie_commit_time", "_hoodie_partition_path", "_hoodie_record_key", "ts", "id"]], ["record_index", "record_index", []]]
+  },
+  "hudi/schema_show.py --path /orders": {
+    "columns": ["name", "type"],
+    "rows": [["id", "string"], ["p", "string"], ["ts", "long"], ["buyer", "struct<name:string,city:string>"]]
+  },
+  "hudi/schema_history.py --path /orders": {
+    "engine": "hudi-rs",
+    "columns": ["from_instant", "to_instant", "column", "change", "before", "after", "compatible"],
+    "rows": [
+      ["20261221090000000", "20261221120000000", "buyer", "added", null, "struct<name:string,city:string>", true],
+      ["20261221090000000", "20261221120000000", "source", "removed", "string", null, false]
+    ]
+  },
+  "hudi/table_layout.py --path /orders": {
+    "columns": ["partitions", "file_groups", "base_files", "log_files", "base_file_size_bytes"],
+    "rows": [[2, 5, 5, 3, {"min": 100, "p50": 300, "p90": 400, "max": 500}]]
+  },
+  "hudi/catalog_lookup.py --path /orders": {
+    "columns": ["catalog", "reachable", "registered", "name", "location", "partition_count"],
+    "rows": [["hive", true, true, "sales.orders_rt", "/orders", 2]]
+  },
+  "hudi/table_detect.py --catalog prod --table db.events": {
+    "columns": ["format", "version", "supported"],
+    "rows": [["Iceberg", 2, true]]
+  },
+  "iceberg/table_properties.py --catalog prod --table db.events": {
+    "columns": ["format_version", "location", "current_snapshot", "properties"],
+    "rows": [[2, "/events", 73, {"write.delete.mode": "merge-on-read", "write.update.mode": "copy-on-write"}]]
+  },
+  "iceberg/refs_show.py --catalog prod --table db.events": {
+    "columns": ["name", "type", "snapshot_id"],
+    "rows": [["main", "branch", 73], ["audit", "tag", 71]]
+  },
+  "iceberg/schema_show.py --catalog prod --table db.events": {
+    "columns": ["fields", "schema_id", "schema_changes", "default_spec_id", "spec_history", "sort_order"],
+    "rows": [[{"event_id": "long", "ts": "timestamp"}, 8, 1, 3, {"0": "days(ts)", "3": "hours(ts)"}, "ts ASC"]]
+  },
+  "iceberg/statistics_files.py --catalog prod --table db.events": {
+    "columns": ["metrics", "parquet_bloom_filter", "statistics_files", "partition_statistics_files"],
+    "rows": [[{"ts": "full"}, {"event_id": true}, ["stats.puffin"], []]]
+  },
+  "iceberg/files_summary.py --catalog prod --table db.events": {
+    "columns": ["snapshot_id", "partitions", "data_files", "delete_files", "data_files_by_spec"],
+    "rows": [[73, 4, 9, 2, {"0": 2, "3": 7}]]
+  },
+  "iceberg/catalog_lookup.py --catalog prod --table db.events": {
+    "columns": ["catalog_type", "reachable", "registered", "name", "pointer", "newest_metadata_file"],
+    "rows": [["REST", true, true, "db.events", "v7.metadata.json", "v8.metadata.json"]]
+  },
+  "hudi/table_detect.py --path /shared": {
+    "columns": ["format", "manager", "table_version", "format_version", "supported"],
+    "rows": [["Iceberg", "Hudi", 9, 2, true]]
+  },
+  "hudi/table_layout.py --path /shared": {
+    "columns": ["partitions", "file_groups", "base_files", "log_files"],
+    "rows": [[1, 3, 3, 0]]
+  },
+  "iceberg/files_summary.py --path /shared": {
+    "columns": ["snapshot_id", "partitions", "data_files", "delete_files"],
+    "rows": [[21, 1, 3, 0]]
+  },
+  "hudi/table_detect.py --path /healthy": {
+    "columns": ["format", "version", "supported"],
+    "rows": [["Iceberg", 2, true]]
+  },
+  "iceberg/catalog_lookup.py --path /healthy": {
+    "columns": ["catalog_type", "reachable", "registered", "name", "pointer", "newest_metadata_file"],
+    "rows": [["REST", true, true, "db.healthy", "v3.metadata.json", "v3.metadata.json"]]
+  },
+  "hudi/table_detect.py --path /future": {
+    "columns": ["format", "version", "supported", "remedy"],
+    "rows": [["Hudi", 99, false, "Use a pack that supports version 99."]]
+  },
+  "hudi/table_detect.py --path /restricted": {
+    "columns": ["format", "version", "supported"],
+    "rows": [["Hudi", 8, true]]
+  },
+  "hudi/catalog_lookup.py --path /restricted": {
+    "error": {"code": "ACCESS_DENIED", "message": "Cannot reach Glue.", "remedy": "Check catalog read access."}
+  },
+  "hudi/schema_show.py --path /restricted": {
+    "columns": ["name", "type"],
+    "rows": [["id", "long"]],
+    "total_rows": 6
+  }
+}
