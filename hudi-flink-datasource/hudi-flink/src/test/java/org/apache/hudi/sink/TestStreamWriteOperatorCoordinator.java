@@ -62,6 +62,7 @@ import org.apache.hudi.sink.utils.EventBuffers;
 import org.apache.hudi.sink.utils.MockCoordinatorExecutor;
 import org.apache.hudi.sink.utils.MockCorrespondent;
 import org.apache.hudi.sink.utils.NonThrownExecutor;
+import org.apache.hudi.sink.utils.PendingTransaction;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -84,6 +85,7 @@ import org.apache.flink.runtime.operators.coordination.MockOperatorCoordinatorCo
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 import org.apache.flink.util.FileUtils;
+import org.apache.flink.util.SerializedValue;
 import org.apache.flink.util.function.ThrowingRunnable;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
@@ -101,6 +103,7 @@ import org.slf4j.Logger;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -108,6 +111,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -116,10 +120,13 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.index.HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX;
+import static org.apache.hudi.sink.utils.TestFunctionWrapper.dataEvents;
+import static org.apache.hudi.sink.utils.TestFunctionWrapper.indexEvents;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
@@ -192,7 +199,7 @@ public class TestStreamWriteOperatorCoordinator {
     coordinator.handleEventFromOperator(0, createOperatorEvent(0, 1, firstInstant, "par1", false, true, 0.1));
     coordinator.handleEventFromOperator(1, createOperatorEvent(1, 1, firstInstant, "par2", false, true, 0.2));
     coordinator.notifyCheckpointComplete(2);
-    assertNull(coordinator.getEventBuffer(1));
+    assertNull(coordinator.getPendingTransaction(1));
     String nextInstant = requestInstantTime(2);
     assertNotEquals(firstInstant, nextInstant);
     Mockito.verify(writeClient, Mockito.times(2)).preTxn(Mockito.eq(WriteOperationType.fromValue(operation)), Mockito.any());
@@ -268,7 +275,7 @@ public class TestStreamWriteOperatorCoordinator {
         coordinator.handleCoordinationRequest(Correspondent.InstantTimeRequest.getInstance(1))
             .get(1, TimeUnit.SECONDS));
     assertNull(response.getInstant());
-    assertNull(coordinator.getEventBuffer(1));
+    assertNull(coordinator.getPendingTransaction(1));
     MockOperatorCoordinatorContext context = (MockOperatorCoordinatorContext) coordinator.getContext();
     assertTrue(context.isJobFailed());
     Throwable cause = context.getJobFailureReason();
@@ -300,8 +307,7 @@ public class TestStreamWriteOperatorCoordinator {
   public void testCheckpointAndRestore(boolean isStreamingIndexWriteEnabled, boolean restartCoordinator) throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     if (isStreamingIndexWriteEnabled) {
-      conf.set(FlinkOptions.INDEX_TYPE, GLOBAL_RECORD_LEVEL_INDEX.name());
-      conf.set(FlinkOptions.INDEX_WRITE_TASKS, 2);
+      enableStreamingIndexWrite(conf, 2);
       coordinator.close();
       coordinator = startCoordinator(conf, 2);
     }
@@ -331,9 +337,11 @@ public class TestStreamWriteOperatorCoordinator {
       coordinator.close();
       coordinator = createCoordinator(conf, 4);
       coordinator.resetToCheckpoint(2, future.get());
-      EventBuffers.EventBuffer eventBuffer = coordinator.getEventBuffer(-1);
-      assertEquals(2, eventBuffer.getDataWriteEventBuffer().length);
-      assertEquals(isStreamingIndexWriteEnabled ? 2 : 0, eventBuffer.getIndexWriteEventBuffer().length);
+      PendingTransaction transaction = coordinator.getPendingTransaction(-1);
+      assertEquals(-1L, transaction.getCheckpointId());
+      assertEquals(instant, transaction.getInstantTime());
+      assertEquals(2, dataEvents(transaction).length);
+      assertEquals(isStreamingIndexWriteEnabled ? 2 : 0, indexEvents(transaction).length);
       // Exercise recommit during start, not only checkpoint deserialization.
       coordinator.start();
     } else {
@@ -341,10 +349,30 @@ public class TestStreamWriteOperatorCoordinator {
       coordinator.resetToCheckpoint(2, future.get());
     }
 
-    assertNull(coordinator.getEventBuffer(-1));
-    assertNull(((MockOperatorCoordinatorContext) coordinator.getContext()).getJobFailureReason());
-    assertTrue(StreamerUtil.createMetaClient(conf).reloadActiveTimeline()
-        .filterCompletedInstants().containsInstant(instant));
+    assertCommitted(conf, instant);
+    if (isStreamingIndexWriteEnabled) {
+      assertIndexCommitted(conf, instant, "index-0", "index-1");
+    }
+  }
+
+  @Test
+  void testSuccessfulCommitLeavesInflightSetBeforeReporting() {
+    String instant = requestInstantTime(-1);
+    WriteMetadataEvent event = createOperatorEvent(0, instant, "par1", true, 0.1);
+    WriteStatus status = Mockito.spy(event.getWriteStatuses().get(0));
+    AtomicReference<Map<Long, String>> inflightDuringReporting = new AtomicReference<>();
+    // Observe the same inflight view that writers can query while the coordinator reports errors.
+    Mockito.doAnswer(invocation -> {
+      inflightDuringReporting.set(new MockCorrespondent(coordinator).requestInflightInstants());
+      return invocation.callRealMethod();
+    }).when(status).getTotalErrorRecords();
+    event.setWriteStatuses(Collections.singletonList(status));
+    coordinator.handleEventFromOperator(0, event);
+    coordinator.handleEventFromOperator(1, createOperatorEvent(1, instant, "par2", true, 0.1));
+
+    coordinator.notifyCheckpointComplete(1);
+    assertEquals(instant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertEquals(Collections.emptyMap(), inflightDuringReporting.get());
   }
 
   @Test
@@ -384,16 +412,22 @@ public class TestStreamWriteOperatorCoordinator {
     try {
       coordinator.notifyCheckpointComplete(1);
       assertTrue(commitEntered.await(10, TimeUnit.SECONDS));
+      CompletableFuture<byte[]> nextSnapshot = new CompletableFuture<>();
+      coordinator.checkpointCoordinator(2, nextSnapshot);
       // Global failover reuses the coordinator while its event executor is still committing.
       Future<?> reset = resetExecutor.submit(() -> {
         resetStarted.countDown();
         coordinator.resetToCheckpoint(1, checkpointData);
-        assertNull(coordinator.getEventBuffer(-1), "Recovery must finish before reset returns");
+        assertNull(coordinator.getPendingTransaction(-1), "Recovery must finish before reset returns");
       });
       assertTrue(resetStarted.await(10, TimeUnit.SECONDS));
       assertThrows(TimeoutException.class, () -> reset.get(200, TimeUnit.MILLISECONDS),
           "Reset must wait for the ongoing checkpoint commit");
+      assertFalse(nextSnapshot.isDone(), "A snapshot cannot overtake the pending commit");
       releaseCommit.countDown();
+      EventBuffers restored = EventBuffers.getInstance(conf, 2);
+      restored.restore(nextSnapshot.get(10, TimeUnit.SECONDS));
+      assertNull(restored.getTransaction(-1));
       reset.get(10, TimeUnit.SECONDS);
     } finally {
       releaseCommit.countDown();
@@ -446,19 +480,57 @@ public class TestStreamWriteOperatorCoordinator {
       coordinator.close();
       coordinator = createCoordinator(conf, 4);
       coordinator.resetToCheckpoint(2, legacyState);
-      EventBuffers.EventBuffer eventBuffer = coordinator.getEventBuffer(-1);
-      assertEquals(2, eventBuffer.getDataWriteEventBuffer().length);
-      assertEquals(0, eventBuffer.getIndexWriteEventBuffer().length);
+      PendingTransaction transaction = coordinator.getPendingTransaction(-1);
+      assertEquals(-1L, transaction.getCheckpointId());
+      assertEquals(instant, transaction.getInstantTime());
+      assertEquals(2, dataEvents(transaction).length);
+      assertEquals(0, indexEvents(transaction).length);
       coordinator.start();
     } else {
       // A coordinator surviving global failover recommits its live buffers directly.
       coordinator.resetToCheckpoint(2, legacyState);
     }
 
-    assertNull(coordinator.getEventBuffer(-1));
+    assertCommitted(conf, instant);
+  }
+
+  private void assertCommitted(Configuration conf, String instant) throws Exception {
+    assertNull(coordinator.getPendingTransaction(-1));
     assertNull(((MockOperatorCoordinatorContext) coordinator.getContext()).getJobFailureReason());
-    assertTrue(StreamerUtil.createMetaClient(conf).reloadActiveTimeline()
-        .filterCompletedInstants().containsInstant(instant));
+    HoodieTimeline completed = StreamerUtil.createMetaClient(conf).reloadActiveTimeline().filterCompletedInstants();
+    assertTrue(completed.containsInstant(instant));
+    HoodieCommitMetadata metadata = completed.readCommitMetadata(INSTANT_GENERATOR.createNewInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, instant));
+    assertEquals(Set.of("par1", "par2"), metadata.getPartitionToWriteStats().keySet());
+    for (String partition : Arrays.asList("par1", "par2")) {
+      List<HoodieWriteStat> stats = metadata.getWriteStats(partition);
+      assertEquals(1, stats.size());
+      HoodieWriteStat stat = stats.get(0);
+      assertEquals("fileId123", stat.getFileId());
+      assertEquals(partition + "/" + FSUtils.makeBaseFileName(instant, "1-0-1", "fileId123", ".parquet"), stat.getPath());
+      assertEquals(1L, stat.getNumWrites());
+      assertEquals(123L, stat.getTotalWriteBytes());
+      assertEquals(123L, stat.getFileSizeInBytes());
+    }
+  }
+
+  private static void enableStreamingIndexWrite(Configuration conf, int indexTasks) {
+    conf.set(FlinkOptions.INDEX_TYPE, GLOBAL_RECORD_LEVEL_INDEX.name());
+    conf.set(FlinkOptions.INDEX_WRITE_TASKS, indexTasks);
+    conf.setString(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key(), "true");
+    conf.setString(HoodieMetadataConfig.STREAMING_WRITE_ENABLED.key(), "true");
+  }
+
+  private void assertIndexCommitted(Configuration conf, String instant, String... expectedFileIds) throws Exception {
+    HoodieTableMetaClient metadataTable = HoodieTestUtils.createMetaClient(
+        new HadoopStorageConfiguration(HadoopConfigurations.getHadoopConf(conf)),
+        HoodieTableMetadata.getMetadataTableBasePath(tempFile.getAbsolutePath()));
+    HoodieCommitMetadata metadata = metadataTable.getActiveTimeline().readCommitMetadata(INSTANT_GENERATOR.createNewInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.DELTA_COMMIT_ACTION, instant));
+    List<HoodieWriteStat> stats = metadata.getWriteStats("record_index");
+    assertEquals(Arrays.asList(expectedFileIds), stats.stream()
+        .map(HoodieWriteStat::getFileId).sorted().collect(Collectors.toList()));
+    stats.forEach(stat -> assertEquals(1L, stat.getNumWrites(), stat.getFileId()));
   }
 
   @Test
@@ -474,6 +546,41 @@ public class TestStreamWriteOperatorCoordinator {
 
     assertError(() -> coordinator.handleEventFromOperator(0, event),
         "Receive an unexpected event for instant abc from task 0");
+  }
+
+  @Test
+  void testBootstrapAfterScaleDownUsesLastReportInstant() throws Exception {
+    coordinator.close();
+    reset();
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.MERGE_ON_READ.name());
+    coordinator = startCoordinator(conf, 3);
+    String first = requestInstantTime(-1);
+    String second = requestInstantTime(1);
+    coordinator.close();
+
+    // Writer 2 missed an aborted barrier. Scaling down combines its older instant with writer 0's checkpoint ID.
+    coordinator = startCoordinator(conf, 2);
+    WriteMetadataEvent merged = createBootstrapEvent(0, 1, second, "par1")
+        .mergeWithRescale(createBootstrapEvent(2, -1, first, "par3"));
+    assertEquals(1L, merged.getCheckpointId());
+    assertEquals(first, merged.getInstantTime());
+    coordinator.handleEventFromOperator(0, merged);
+
+    // Writers can still query the original checkpoint mapping while the final report commits.
+    HoodieFlinkWriteClient client = Mockito.spy(coordinator.getWriteClient());
+    Mockito.doAnswer(invocation -> {
+      assertEquals(first, requestInstantTime(1));
+      assertEquals(first, new MockCorrespondent(coordinator).requestInflightInstants().get(1L));
+      return invocation.callRealMethod();
+    }).when(client).commit(Mockito.eq(second), Mockito.anyList(), Mockito.any(), Mockito.anyString(), Mockito.anyMap());
+    setWriteClient(client);
+    coordinator.handleEventFromOperator(1, createBootstrapEvent(1, 1, second, "par2"));
+    assertNull(((MockOperatorCoordinatorContext) coordinator.getContext()).getJobFailureReason());
+
+    HoodieTimeline completed = StreamerUtil.createMetaClient(conf).reloadActiveTimeline().filterCompletedInstants();
+    assertTrue(completed.containsInstant(second));
+    assertFalse(completed.containsInstant(first));
   }
 
   @Test
@@ -498,8 +605,8 @@ public class TestStreamWriteOperatorCoordinator {
     assertEquals(4, completed.readCommitMetadata(INSTANT_GENERATOR.createNewInstant(
         HoodieInstant.State.COMPLETED, HoodieTimeline.DELTA_COMMIT_ACTION, nextInstant))
         .getPartitionToWriteStats().size(), "All scaled-up writers must be included in the next commit");
-    assertNull(coordinator.getEventBuffer(-1));
-    assertNull(coordinator.getEventBuffer(1));
+    assertNull(coordinator.getPendingTransaction(-1));
+    assertNull(coordinator.getPendingTransaction(1));
     assertNull(((MockOperatorCoordinatorContext) coordinator.getContext()).getJobFailureReason());
   }
 
@@ -544,8 +651,8 @@ public class TestStreamWriteOperatorCoordinator {
     setSynchronousExecutors(coordinator);
     coordinator.handleEventFromOperator(0, createBootstrapEvent(0, -1, restoredInstant, "par1"));
     coordinator.handleEventFromOperator(1, createBootstrapEvent(1, -1, restoredInstant, "par2"));
-    EventBuffers.EventBuffer buffer = coordinator.getEventBuffer(-1);
-    assertFalse(buffer.allBootstrapEventsReceived());
+    PendingTransaction transaction = coordinator.getPendingTransaction(-1);
+    assertFalse(transaction.hasAllBootstrapEvents());
     assertEquals("", coordinator.getInstant());
     assertFalse(StreamerUtil.createMetaClient(conf).reloadActiveTimeline().filterCompletedInstants().containsInstant(restoredInstant));
     return restoredInstant;
@@ -574,26 +681,139 @@ public class TestStreamWriteOperatorCoordinator {
         .build();
     coordinator.handleEventFromOperator(0, event1);
     coordinator.subtaskFailed(0, null);
-    assertNotNull(coordinator.getEventBuffer().getDataWriteEventBuffer()[0], "Events should not be cleared by subTask failure");
+    assertNotNull(dataEvents(coordinator.getPendingTransaction())[0], "Events should not be cleared by subTask failure");
 
     OperatorEvent event2 = createOperatorEvent(0, 0, instant, "par1", false, false, 0.1);
     coordinator.handleEventFromOperator(0, event2);
     coordinator.subtaskFailed(0, null);
-    assertNotNull(coordinator.getEventBuffer().getDataWriteEventBuffer()[0], "Events should not be cleared by subTask failure");
+    assertNotNull(dataEvents(coordinator.getPendingTransaction())[0], "Events should not be cleared by subTask failure");
 
     OperatorEvent event3 = createOperatorEvent(0, 0, instant, "par1", false, false, 0.1);
     coordinator.handleEventFromOperator(0, event3);
     assertThat("Multiple events of same instant should be merged",
-        coordinator.getEventBuffer().getDataWriteEventBuffer()[0].getWriteStatuses().size(), is(1));
+        dataEvents(coordinator.getPendingTransaction())[0].getWriteStatuses().size(), is(1));
 
     long nextCkpId = 1;
     String instant2 = requestInstantTime(nextCkpId);
     OperatorEvent event4 = createOperatorEvent(0, nextCkpId, instant2, "par1", false, false, 0.1);
     coordinator.handleEventFromOperator(0, event4);
     assertThat("First instant is not committed yet, new event should not override the old event",
-        coordinator.getEventBuffer(0).getDataWriteEventBuffer()[0].getWriteStatuses().size(), is(1));
+        dataEvents(coordinator.getPendingTransaction(0))[0].getWriteStatuses().size(), is(1));
     assertThat("Second instant should have one newly added write status",
-        coordinator.getEventBuffer(1).getDataWriteEventBuffer()[0].getWriteStatuses().size(), is(1));
+        dataEvents(coordinator.getPendingTransaction(1))[0].getWriteStatuses().size(), is(1));
+  }
+
+  @Test
+  void testBoundedDataAndIndexReportsIncludeEachFlushOnce() throws Exception {
+    coordinator.close();
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    enableStreamingIndexWrite(conf, 1);
+    coordinator = startCoordinator(conf, 1);
+    String instant = requestInstantTime(-1);
+
+    WriteMetadataEvent early = createOperatorEvent(0, instant, "par1", true, 0.1);
+    early.setLastBatch(false);
+    coordinator.handleEventFromOperator(0, early);
+    WriteMetadataEvent data = createOperatorEvent(0, instant, "par2", true, 0.1);
+    data.setEndInput(true);
+    coordinator.handleEventFromOperator(0, data);
+    assertNull(TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertEquals(2, coordinator.getPendingTransaction(-1).collectDataWriteStatuses().size());
+
+    WriteMetadataEvent index = createOperatorEvent(0, -1, instant, "record_index", false, true, 0.1, true);
+    index.setEndInput(true);
+    coordinator.handleEventFromOperator(0, index);
+    assertEquals(instant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertCommitted(conf, instant);
+    assertIndexCommitted(conf, instant, "index-0");
+  }
+
+  @Test
+  void testBoundedCommitWithIgnoredWriteError() throws Exception {
+    coordinator.close();
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.IGNORE_FAILED, true);
+    coordinator = startCoordinator(conf, 1);
+    String instant = requestInstantTime(-1);
+    WriteMetadataEvent event = createOperatorEvent(0, instant, "par1", false, 0.1);
+    event.setEndInput(true);
+    event.getWriteStatuses().get(0).markFailure("key", "par1", new NoSuchFileException("file"));
+
+    // A bounded commit can consume the serialized operator event without taking a checkpoint.
+    WriteMetadataEvent received = new SerializedValue<>(event).deserializeValue(getClass().getClassLoader());
+    coordinator.handleEventFromOperator(0, received);
+    assertNull(((MockOperatorCoordinatorContext) coordinator.getContext()).getJobFailureReason());
+    assertEquals(instant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+  }
+
+  @Test
+  void testEndInputCommitsItsOwnCompleteBuffer() throws Exception {
+    resetToMergeOnRead(TestConfigurations.getDefaultConf(tempFile.getAbsolutePath()));
+    String first = requestInstantTime(-1);
+    sendCheckpointEvents(-1, first, 2);
+    String last = requestInstantTime(1);
+    for (int task = 0; task < 2; task++) {
+      WriteMetadataEvent event = createOperatorEvent(task, 1, last, "par" + task, false, true, 0.1);
+      event.setEndInput(true);
+      coordinator.handleEventFromOperator(task, event);
+    }
+    assertEquals(last, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertNotNull(coordinator.getPendingTransaction(-1));
+    coordinator.notifyCheckpointComplete(1);
+    assertNull(coordinator.getPendingTransaction(-1));
+    assertEquals(2, TestUtils.getCompletedInstantCount(tempFile.getAbsolutePath(), HoodieTimeline.DELTA_COMMIT_ACTION));
+  }
+
+  @Test
+  void testCompletedCheckpointSubsumesAbortedCheckpoint() throws Exception {
+    resetToMergeOnRead(TestConfigurations.getDefaultConf(tempFile.getAbsolutePath()));
+    String first = requestInstantTime(-1);
+    sendCheckpointEvents(-1, first, 2);
+    coordinator.notifyCheckpointAborted(1);
+    assertNotNull(coordinator.getPendingTransaction(-1));
+    assertNull(TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+
+    String second = requestInstantTime(1);
+    sendCheckpointEvents(1, second, 2);
+    coordinator.notifyCheckpointComplete(2);
+    assertNull(coordinator.getPendingTransaction(-1));
+    assertNull(coordinator.getPendingTransaction(1));
+    assertEquals(second, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertEquals(2, TestUtils.getCompletedInstantCount(tempFile.getAbsolutePath(), HoodieTimeline.DELTA_COMMIT_ACTION));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testPartialCheckpointAbortDoesNotBlockLaterCommits(boolean endInput) throws Exception {
+    resetToMergeOnRead(TestConfigurations.getDefaultConf(tempFile.getAbsolutePath()));
+    String first = requestInstantTime(-1);
+    // Only task 0 snapshots checkpoint 1. Task 1 never sees that barrier.
+    coordinator.handleEventFromOperator(0, createOperatorEvent(0, -1, first, "a", false, true, 0.1));
+    coordinator.notifyCheckpointAborted(1);
+    // The next successful snapshot uses different previous IDs, then both advance to 2.
+    coordinator.checkpointCoordinator(2, new CompletableFuture<>());
+    String second = requestInstantTime(1);
+    WriteMetadataEvent task0 = createOperatorEvent(0, 1, second, "a", false, true, 0.1);
+    WriteMetadataEvent task1 = createOperatorEvent(1, -1, first, "b", false, true, 0.1);
+    task0.setEndInput(endInput);
+    task1.setEndInput(endInput);
+    coordinator.handleEventFromOperator(0, task0);
+    coordinator.handleEventFromOperator(1, task1);
+    coordinator.notifyCheckpointComplete(2);
+    assertNull(coordinator.getPendingTransaction(-1));
+    assertNull(coordinator.getPendingTransaction(1));
+    assertEquals(second, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertEquals(2, TestUtils.getCompletedInstantCount(tempFile.getAbsolutePath(), HoodieTimeline.DELTA_COMMIT_ACTION));
+    if (endInput) {
+      return;
+    }
+
+    String third = requestInstantTime(2);
+    sendCheckpointEvents(2, third, 2);
+    coordinator.notifyCheckpointComplete(3);
+    assertNull(coordinator.getPendingTransaction(2));
+    assertEquals(third, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertEquals(3, TestUtils.getCompletedInstantCount(tempFile.getAbsolutePath(), HoodieTimeline.DELTA_COMMIT_ACTION));
   }
 
   @Test
@@ -622,7 +842,7 @@ public class TestStreamWriteOperatorCoordinator {
         "Returns early for empty write results");
     String lastCompleted = TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath());
     assertNull(lastCompleted, "Returns early for empty write results");
-    assertNull(coordinator.getEventBuffer());
+    assertNull(coordinator.getPendingTransaction());
   }
 
   @Test
@@ -661,9 +881,9 @@ public class TestStreamWriteOperatorCoordinator {
     WriteMetadataEvent delayed = createBootstrapEvent(0, 41, instant, "par1");
     coordinator.notifyCheckpointComplete(42);
     assertEquals(instant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
-    assertNull(coordinator.getEventBuffer(41));
+    assertNull(coordinator.getPendingTransaction(41));
     coordinator.handleEventFromOperator(0, delayed);
-    assertNull(coordinator.getEventBuffer(41), "A late bootstrap must not recreate a normally committed buffer");
+    assertNull(coordinator.getPendingTransaction(41), "A late bootstrap must not recreate a normally committed buffer");
 
     // COW instant creation must not block on a buffer recreated by the late event.
     String nextInstant = requestInstantTime(42);
@@ -675,6 +895,34 @@ public class TestStreamWriteOperatorCoordinator {
   }
 
   @Test
+  void testIndexRecoveryRecommitsBootstrapReportsAfterGlobalReset() throws Exception {
+    coordinator.close();
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    enableStreamingIndexWrite(conf, 1);
+    coordinator = startCoordinator(conf, 1);
+    CompletableFuture<byte[]> checkpoint = new CompletableFuture<>();
+    coordinator.checkpointCoordinator(1, checkpoint);
+    String instant = requestInstantTime(-1);
+    coordinator.close();
+
+    // Recover with one extra data writer. Only the original writers have metadata to replay.
+    coordinator = createCoordinator(conf, 2);
+    coordinator.resetToCheckpoint(1, checkpoint.get());
+    coordinator.start();
+    setSynchronousExecutors(coordinator);
+    coordinator.resetToCheckpoint(1, checkpoint.get());
+    coordinator.handleEventFromOperator(0, createBootstrapEvent(0, -1, instant, "par1"));
+    coordinator.handleEventFromOperator(0, createOperatorEvent(0, -1, instant, "record_index", true, true, 0.1, true));
+    assertFalse(coordinator.getPendingTransaction(-1).hasAllBootstrapEvents());
+
+    // A regional reset to the same checkpoint must publish these reports before index readers start.
+    coordinator.subtaskReset(0, 1);
+    assertEquals(instant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
+    assertNull(coordinator.getPendingTransaction(-1));
+    assertIndexCommitted(conf, instant, "index-0");
+  }
+
+  @Test
   void testDuplicateBootstrapEvents() {
     String instant = requestInstantTime(-1);
     WriteMetadataEvent partial = createOperatorEvent(0, -1, instant, "par1", false, false, 0.1);
@@ -682,35 +930,34 @@ public class TestStreamWriteOperatorCoordinator {
     coordinator.handleEventFromOperator(0, partial);
     WriteMetadataEvent first = createBootstrapEvent(0, -1, instant, "par1");
     coordinator.handleEventFromOperator(0, first);
-    assertSame(first, coordinator.getEventBuffer(-1).getDataWriteEventBuffer()[0],
+    assertSame(first, dataEvents(coordinator.getPendingTransaction(-1))[0],
         "Recovery must replace an incomplete ordinary event");
     coordinator.handleEventFromOperator(0, createBootstrapEvent(0, -1, instant, "par1"));
-    assertSame(first, coordinator.getEventBuffer(-1).getDataWriteEventBuffer()[0],
+    assertSame(first, dataEvents(coordinator.getPendingTransaction(-1))[0],
         "A retry must preserve the existing bootstrap event");
-    assertEquals(1, coordinator.getEventBuffer(-1).collectDataWriteStatuses().size(),
+    assertEquals(1, coordinator.getPendingTransaction(-1).collectDataWriteStatuses().size(),
         "A retry must not accumulate write statuses");
     assertNull(TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
 
     // The other task's first delivery was lost; its retry completes the recovered batch.
     coordinator.handleEventFromOperator(1, createBootstrapEvent(1, -1, instant, "par2"));
     assertEquals(instant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
-    assertNull(coordinator.getEventBuffer(-1));
+    assertNull(coordinator.getPendingTransaction(-1));
     coordinator.handleEventFromOperator(0, first);
-    assertNull(coordinator.getEventBuffer(-1), "A late retry must not recreate a committed buffer");
+    assertNull(coordinator.getPendingTransaction(-1), "A late retry must not recreate a committed buffer");
 
     String nextInstant = requestInstantTime(1);
     coordinator.handleEventFromOperator(0, createBootstrapEvent(0, 1, nextInstant, "par1"));
     coordinator.handleEventFromOperator(1, createBootstrapEvent(1, 1, nextInstant, "par2"));
     assertEquals(nextInstant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
     coordinator.handleEventFromOperator(0, first);
-    assertNull(coordinator.getEventBuffer(-1), "Older retries must remain ignored after a newer checkpoint");
+    assertNull(coordinator.getPendingTransaction(-1), "Older retries must remain ignored after a newer checkpoint");
   }
 
   @Test
   void testBootstrapDeduplicationSeparatesDataAndIndexWriters() throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
-    conf.set(FlinkOptions.INDEX_TYPE, GLOBAL_RECORD_LEVEL_INDEX.name());
-    conf.set(FlinkOptions.INDEX_WRITE_TASKS, 2);
+    enableStreamingIndexWrite(conf, 2);
     coordinator.close();
     coordinator = startCoordinator(conf, 2);
     String instant = requestInstantTime(-1);
@@ -718,14 +965,14 @@ public class TestStreamWriteOperatorCoordinator {
     WriteMetadataEvent indexEvent = createOperatorEvent(0, -1, instant, "record_index", true, true, 0.1, true);
     coordinator.handleEventFromOperator(0, dataEvent);
     coordinator.handleEventFromOperator(0, indexEvent);
-    EventBuffers.EventBuffer buffer = coordinator.getEventBuffer(-1);
-    assertEquals(dataEvent, buffer.getDataWriteEventBuffer()[0]);
-    assertEquals(indexEvent, buffer.getIndexWriteEventBuffer()[0]);
+    PendingTransaction transaction = coordinator.getPendingTransaction(-1);
+    assertEquals(dataEvent, dataEvents(transaction)[0]);
+    assertEquals(indexEvent, indexEvents(transaction)[0]);
     coordinator.handleEventFromOperator(0, createOperatorEvent(0, -1, instant, "record_index", true, true, 0.1, true));
-    assertSame(indexEvent, buffer.getIndexWriteEventBuffer()[0], "An index retry must preserve the existing bootstrap event");
-    assertEquals(1, buffer.collectIndexWriteStatuses().size(), "An index retry must not accumulate write statuses");
-    assertEquals(dataEvent, buffer.getDataWriteEventBuffer()[0], "An index retry must not replace the data writer's slot");
-    assertFalse(buffer.allBootstrapEventsReceived());
+    assertSame(indexEvent, indexEvents(transaction)[0], "An index retry must preserve the existing bootstrap event");
+    assertEquals(1, transaction.collectIndexWriteStatuses().size(), "An index retry must not accumulate write statuses");
+    assertEquals(dataEvent, dataEvents(transaction)[0], "An index retry must not replace the data writer's slot");
+    assertFalse(transaction.hasAllBootstrapEvents());
   }
 
   @ParameterizedTest
@@ -784,6 +1031,47 @@ public class TestStreamWriteOperatorCoordinator {
     coordinator.handleEventFromOperator(0, event1);
     coordinator.handleEventFromOperator(1, event2);
     assertThat("Recommits the instant with lazy failed writes clean policy", TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()), is(instant));
+  }
+
+  @Test
+  void testEmptyCheckpointStillChecksTimeBasedCompactionOnce() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, true);
+    conf.set(FlinkOptions.COMPACTION_TRIGGER_STRATEGY, FlinkOptions.TIME_ELAPSED);
+    resetToMergeOnRead(conf);
+    HoodieFlinkWriteClient client = Mockito.spy(coordinator.getWriteClient());
+    Mockito.doReturn(Option.empty()).when(client).scheduleCompaction(Mockito.any());
+    setWriteClient(client);
+
+    coordinator.notifyCheckpointComplete(1);
+    Mockito.verify(client).scheduleCompaction(Option.empty());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testHiveSyncRunsOncePerNonEmptyCheckpoint(boolean separateNotifications) throws Exception {
+    File table = new File(tempFile, "checkpoint-services");
+    Configuration conf = TestConfigurations.getDefaultConf(table.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.MERGE_ON_READ.name());
+    conf.set(FlinkOptions.HIVE_SYNC_ENABLED, true);
+    StreamWriteOperatorCoordinator writer = Mockito.spy(createCoordinator(conf, 1));
+    Mockito.doNothing().when(writer).doSyncHive();
+    try (StreamWriteOperatorCoordinator ignored = writer) {
+      writer.start();
+      setSynchronousExecutors(writer);
+      for (long id = 0; id < 2; id++) {
+        String instant = requestInstantTime(writer, id);
+        writer.handleEventFromOperator(0, createOperatorEvent(0, id, instant, "par1", false, true, 0.1));
+      }
+      if (separateNotifications) {
+        writer.notifyCheckpointComplete(1);
+      }
+      writer.notifyCheckpointComplete(2);
+      assertEquals(2, TestUtils.getCompletedInstantCount(table.getAbsolutePath(), HoodieTimeline.DELTA_COMMIT_ACTION));
+      writer.notifyCheckpointComplete(3);
+    }
+    // Closing the coordinator drains the asynchronous Hive sync executor before verification.
+    Mockito.verify(writer, Mockito.times(separateNotifications ? 2 : 1)).doSyncHive();
   }
 
   @Test
@@ -1127,29 +1415,29 @@ public class TestStreamWriteOperatorCoordinator {
     NonThrownExecutor executor = NonThrownExecutor.builder(logger).waitForTasksFinish(true).build();
 
     try (StreamWriteOperatorCoordinator coordinator = startCoordinator(conf, 1)) {
-      coordinator.start();
+      String instant = requestInstantTime(coordinator, 0);
       coordinator.setExecutor(executor);
-      TimeUnit.SECONDS.sleep(5); // wait for handled bootstrap event
-
       int eventCount = 20_000; // big enough to fill executor's queue
       for (int i = 0; i < eventCount; i++) {
-        coordinator.handleEventFromOperator(0, createOperatorEvent(0, 0, coordinator.getInstant(), "par1", false, true, 0.1));
+        WriteMetadataEvent flush = createOperatorEvent(0, 0, instant, "par1", false, true, 0.1);
+        flush.setLastBatch(false);
+        coordinator.handleEventFromOperator(0, flush);
       }
 
       WriteMetadataEvent endInput = WriteMetadataEvent.builder()
           .taskID(0)
           .checkpointId(0)
-          .instantTime(coordinator.getInstant())
+          .instantTime(instant)
           .writeStatus(Collections.emptyList())
+          .lastBatch(true)
           .endInput(true)
           .build();
       coordinator.handleEventFromOperator(0, endInput);
-
-      // wait for submitted events completed
-      executor.close();
-
-      // there should be no events after endInput
-      assertNull(coordinator.getEventBuffer());
+      assertNull(coordinator.getPendingTransaction(0));
+      HoodieTimeline completed = StreamerUtil.createMetaClient(conf).getCommitsTimeline().filterCompletedInstants();
+      HoodieInstant lastCommit = completed.lastInstant().get();
+      assertEquals(instant, lastCommit.requestedTime());
+      assertEquals(eventCount, completed.readCommitMetadata(lastCommit).fetchTotalRecordsWritten());
     }
   }
 
@@ -1212,7 +1500,7 @@ public class TestStreamWriteOperatorCoordinator {
           "Commit the instant");
       String lastCompleted = TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath());
       assertThat("Commits the instant with empty batch anyway", lastCompleted, is(instant));
-      assertNull(coordinator.getEventBuffer());
+      assertNull(coordinator.getPendingTransaction());
     }
   }
 
@@ -1337,7 +1625,7 @@ public class TestStreamWriteOperatorCoordinator {
     coordinator.notifyCheckpointComplete(2L);
     assertEquals(instant1, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
     assertFalse(worker.hasRunningTasks(), "Commit completion must not create an instant for a previously deferred request");
-    assertNull(coordinator.getEventBuffer(2L));
+    assertNull(coordinator.getPendingTransaction(2L));
 
     assertNotEquals(instant1, requestInstantTime(2L), "A new task-side poll must create the next instant");
     assertEquals(0, TestUtils.getCompletedInstantCount(tempFile.getAbsolutePath(), HoodieTimeline.ROLLBACK_ACTION));
@@ -1360,7 +1648,7 @@ public class TestStreamWriteOperatorCoordinator {
       coordinator.resetToCheckpoint(1L, checkpoint.get());
     }
     assertEquals(instant1, requestInstantTime(1L));
-    assertNull(coordinator.getEventBuffer(2L));
+    assertNull(coordinator.getPendingTransaction(2L));
 
     coordinator.handleEventFromOperator(0, createOperatorEvent(0, 1L, instant1, "par1", false, true, 0.1));
     coordinator.handleEventFromOperator(1, createOperatorEvent(1, 1L, instant1, "par2", false, true, 0.1));
@@ -1398,13 +1686,16 @@ public class TestStreamWriteOperatorCoordinator {
     coordinator.handleEventFromOperator(1, createOperatorEvent(1, 1L, recoveredInstant, "par2", false, true, 0.1));
     coordinator.notifyCheckpointComplete(3L);
     assertEquals(recoveredInstant, TestUtils.getLastCompleteInstant(tempFile.getAbsolutePath()));
-    assertNull(coordinator.getEventBuffer(2L), "Checkpoint completion must remove the abandoned empty buffer");
+    assertNull(coordinator.getPendingTransaction(2L), "Checkpoint completion must remove the abandoned empty buffer");
     assertNotEquals(recoveredInstant, requestInstantTime(3L));
     assertFalse(((MockOperatorCoordinatorContext) coordinator.getContext()).isJobFailed());
   }
 
   @Test
   void testInstantCreationRechecksPendingBuffersOnWorker() throws Exception {
+    String restoredInstant = requestInstantTime(1L);
+    coordinator.close();
+    coordinator = startCoordinator(TestConfigurations.getDefaultConf(tempFile.getAbsolutePath()), 2);
     MockOperatorCoordinatorContext ctx = (MockOperatorCoordinatorContext) coordinator.getContext();
     CountDownLatch gate = new CountDownLatch(1);
     NonThrownExecutor worker = new GatedInstantRequestExecutor(Mockito.mock(Logger.class),
@@ -1415,16 +1706,15 @@ public class TestStreamWriteOperatorCoordinator {
           coordinator.handleCoordinationRequest(Correspondent.InstantTimeRequest.getInstance(2L)).get(1, TimeUnit.SECONDS));
       assertNull(pending.getInstant());
       // Bootstrap can restore a pending buffer after admission but before the creation worker runs.
-      Field buffersField = StreamWriteOperatorCoordinator.class.getDeclaredField("eventBuffers");
-      buffersField.setAccessible(true);
-      EventBuffers buffers = (EventBuffers) buffersField.get(coordinator);
-      buffers.initNewEventBuffer(1L, "001");
+      coordinator.handleEventFromOperator(0, createBootstrapEvent(0, 1L, restoredInstant, "par1"));
     } finally {
       gate.countDown();
     }
     worker.executeSync(() -> { }, "drain instant requests");
-    assertNull(coordinator.getEventBuffer(2L));
-    assertNotNull(coordinator.getEventBuffer(1L));
+    assertNull(coordinator.getPendingTransaction(2L));
+    assertEquals(restoredInstant, coordinator.getPendingTransaction(1L).getInstantTime());
+    assertEquals(restoredInstant, TestUtils.getLastPendingInstant(tempFile.getAbsolutePath()));
+    assertEquals(0, TestUtils.getCompletedInstantCount(tempFile.getAbsolutePath(), HoodieTimeline.ROLLBACK_ACTION));
     assertFalse(ctx.isJobFailed());
   }
 
@@ -1433,8 +1723,8 @@ public class TestStreamWriteOperatorCoordinator {
     resetToMergeOnRead(TestConfigurations.getDefaultConf(tempFile.getAbsolutePath()));
     String instant1 = requestInstantTime(1L);
     assertNotEquals(instant1, requestInstantTime(2L));
-    assertNotNull(coordinator.getEventBuffer(1L));
-    assertNotNull(coordinator.getEventBuffer(2L));
+    assertNotNull(coordinator.getPendingTransaction(1L));
+    assertNotNull(coordinator.getPendingTransaction(2L));
     assertFalse(((MockOperatorCoordinatorContext) coordinator.getContext()).isJobFailed());
   }
 
@@ -1622,13 +1912,14 @@ public class TestStreamWriteOperatorCoordinator {
       boolean trackSuccessRecords,
       double failureFraction,
       boolean isMetadataTable) {
-    final WriteStatus writeStatus = new WriteStatus(trackSuccessRecords, failureFraction);
+    final WriteStatus writeStatus = new WriteStatus(trackSuccessRecords, failureFraction, isMetadataTable);
     writeStatus.setPartitionPath(partitionPath);
 
     HoodieWriteStat writeStat = new HoodieWriteStat();
     writeStat.setPartitionPath(partitionPath);
-    writeStat.setFileId("fileId123");
-    writeStat.setPath(partitionPath + "/" + FSUtils.makeBaseFileName(instant, "1-0-1", "fileId123", ".parquet"));
+    String fileId = isMetadataTable ? "index-" + taskId : "fileId123";
+    writeStat.setFileId(fileId);
+    writeStat.setPath(partitionPath + "/" + FSUtils.makeBaseFileName(instant, "1-0-1", fileId, ".parquet"));
     writeStat.setFileSizeInBytes(123);
     writeStat.setTotalWriteBytes(123);
     writeStat.setNumWrites(1);
