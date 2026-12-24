@@ -40,7 +40,9 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TestHoodieHeartbeatClient extends HoodieCommonTestHarness {
@@ -88,6 +90,57 @@ public class TestHoodieHeartbeatClient extends HoodieCommonTestHarness {
     hoodieHeartbeatClient.start(instantTime1);
     hoodieHeartbeatClient.stop(instantTime1);
     assertTrue(hoodieHeartbeatClient.isHeartbeatExpired(instantTime1), "The explicit stopped instant is deemed expiry for heartbeats");
+  }
+
+  @Test
+  public void testRestartReplacesExpiredHeartbeat() throws IOException {
+    HoodieHeartbeatClient hoodieHeartbeatClient =
+        new HoodieHeartbeatClient(metaClient.getStorage(), metaClient.getBasePath().toString(),
+            heartBeatInterval, numTolerableMisses);
+    try {
+      hoodieHeartbeatClient.start(instantTime1);
+      HoodieHeartbeatClient.Heartbeat expired = hoodieHeartbeatClient.getHeartbeat(instantTime1);
+      // Simulate heartbeat writes that never landed: no confirmed time in memory and no file on storage.
+      expired.setLastHeartbeatTime(null);
+      metaClient.getStorage().deleteFile(
+          new StoragePath(hoodieHeartbeatClient.getHeartbeatFolderPath(), instantTime1));
+      assertTrue(hoodieHeartbeatClient.isHeartbeatExpired(instantTime1));
+
+      // start() keeps the registered heartbeat, so the instant stays expired.
+      hoodieHeartbeatClient.start(instantTime1);
+      assertSame(expired, hoodieHeartbeatClient.getHeartbeat(instantTime1));
+      assertTrue(hoodieHeartbeatClient.isHeartbeatExpired(instantTime1));
+
+      // restart() replaces it with a fresh heartbeat and stops the old scheduler.
+      hoodieHeartbeatClient.restart(instantTime1);
+      HoodieHeartbeatClient.Heartbeat restarted = hoodieHeartbeatClient.getHeartbeat(instantTime1);
+      assertNotSame(expired, restarted);
+      assertTrue(expired.isHeartbeatStopped(), "The replaced heartbeat should be stopped");
+      assertTrue(restarted.isHeartbeatStarted());
+      assertFalse(restarted.isHeartbeatStopped());
+      assertFalse(hoodieHeartbeatClient.isHeartbeatExpired(instantTime1));
+      assertTrue(HoodieHeartbeatClient.heartbeatExists(metaClient.getStorage(), metaClient.getBasePath().toString(), instantTime1));
+    } finally {
+      hoodieHeartbeatClient.close();
+    }
+  }
+
+  @Test
+  public void testRestartWithoutExistingHeartbeatStartsOne() throws IOException {
+    HoodieHeartbeatClient hoodieHeartbeatClient =
+        new HoodieHeartbeatClient(metaClient.getStorage(), metaClient.getBasePath().toString(),
+            heartBeatInterval, numTolerableMisses);
+    try {
+      hoodieHeartbeatClient.restart(instantTime1);
+      assertTrue(hoodieHeartbeatClient.getHeartbeat(instantTime1).isHeartbeatStarted());
+      assertFalse(hoodieHeartbeatClient.isHeartbeatExpired(instantTime1));
+      // A stopped (removed) heartbeat can be restarted as well, e.g. a recommit after cleanResources().
+      hoodieHeartbeatClient.stop(instantTime1);
+      hoodieHeartbeatClient.restart(instantTime1);
+      assertFalse(hoodieHeartbeatClient.isHeartbeatExpired(instantTime1));
+    } finally {
+      hoodieHeartbeatClient.close();
+    }
   }
 
   @Test
