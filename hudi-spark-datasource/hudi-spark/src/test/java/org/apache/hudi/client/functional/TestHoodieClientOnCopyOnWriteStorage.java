@@ -18,6 +18,8 @@
 
 package org.apache.hudi.client.functional;
 
+import org.apache.hudi.DataSourceWriteOptions;
+import org.apache.hudi.HoodieSchemaConversionUtils;
 import org.apache.hudi.avro.model.HoodieCleanMetadata;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
 import org.apache.hudi.avro.model.HoodieRequestedReplaceMetadata;
@@ -40,6 +42,7 @@ import org.apache.hudi.client.transaction.SimpleConcurrentFileWritesConflictReso
 import org.apache.hudi.client.validator.SparkPreCommitValidator;
 import org.apache.hudi.client.validator.SqlQueryEqualityPreCommitValidator;
 import org.apache.hudi.client.validator.SqlQuerySingleResultPreCommitValidator;
+import org.apache.hudi.commit.HoodieStreamerDatasetBulkInsertCommitActionExecutor;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -56,6 +59,7 @@ import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.TableServiceType;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
@@ -83,6 +87,7 @@ import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.exception.HoodieClusteringException;
 import org.apache.hudi.exception.HoodieCorruptedDataException;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieInsertException;
 import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.exception.HoodieValidationException;
@@ -100,6 +105,7 @@ import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.table.action.cluster.ClusteringTestUtils;
 import org.apache.hudi.table.upgrade.SparkUpgradeDowngradeHelper;
+import org.apache.hudi.testutils.DataSourceTestUtils;
 import org.apache.hudi.testutils.HoodieClientTestBase;
 import org.apache.hudi.testutils.HoodieClientTestUtils;
 import org.apache.hudi.testutils.HoodieSparkWriteableTestTable;
@@ -156,6 +162,7 @@ import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
 import static org.apache.hudi.testutils.Assertions.assertPartitionMetadata;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -2261,5 +2268,95 @@ public class TestHoodieClientOnCopyOnWriteStorage extends HoodieClientTestBase {
     Properties properties = new Properties();
     properties.setProperty("hoodie.datasource.write.row.writer.enable", String.valueOf(false));
     return properties;
+  }
+
+  /**
+   * A generic writer keeps Hudi's same-instant guard: a second bulk insert at an instant the first bulk insert already moved to
+   * INFLIGHT (with an empty inflight file, as bulk insert leaves it) is refused unless the writer opts in.
+   */
+  @Test
+  public void testSecondBulkWriteAtSameInstantRequiresOptIn() throws Exception {
+    HoodieWriteConfig config = getConfigBuilder()
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build()).build();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
+      String instant = client.startCommit();
+      JavaRDD<HoodieRecord> first = jsc.parallelize(dataGen.generateInserts(instant, 10), 1);
+      assertNoWriteErrors(client.bulkInsert(first, instant).collect());
+      JavaRDD<HoodieRecord> second = jsc.parallelize(dataGen.generateInserts(instant, 10), 1);
+      Exception refused = assertThrows(Exception.class, () -> client.bulkInsert(second, instant).collect());
+      assertRefusedByTheInflightCreate(refused, COMMIT_ACTION, instant);
+    }
+  }
+
+  /** The control: with the existing explicit opt-in, both bulk inserts at one instant are admitted. */
+  @Test
+  public void testExplicitSameInstantOptInStillAllowsBothBulkWrites() throws Exception {
+    HoodieWriteConfig config = getConfigBuilder()
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .withAllowMultiWriteOnSameInstant(true).build();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
+      String instant = client.startCommit();
+      JavaRDD<HoodieRecord> first = jsc.parallelize(dataGen.generateInserts(instant, 10), 1);
+      assertNoWriteErrors(client.bulkInsert(first, instant).collect());
+      JavaRDD<HoodieRecord> second = jsc.parallelize(dataGen.generateInserts(instant, 10), 1);
+      assertNoWriteErrors(client.bulkInsert(second, instant).collect());
+    }
+  }
+
+  /**
+   * The streamer's row-writer executor takes an instant its caller already moved to INFLIGHT only when told to; otherwise the
+   * write-once create of the inflight file refuses the write, and nothing commits the instant.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testStreamerRowWriterTakesAnInflightInstantOnlyWhenAllowed(boolean allowInflightInstant) throws Exception {
+    HoodieSchema schema = DataSourceTestUtils.getStructTypeExampleSchema();
+    Map<String, String> keys = new HashMap<>();
+    keys.put(DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME().key(), "org.apache.hudi.keygen.SimpleKeyGenerator");
+    keys.put(DataSourceWriteOptions.RECORDKEY_FIELD().key(), "_row_key");
+    keys.put(DataSourceWriteOptions.PARTITIONPATH_FIELD().key(), "partition");
+    HoodieWriteConfig config = getConfigBuilder(schema.toString()).withProps(keys)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build()).build();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
+      String instant = client.startCommit();
+      // the caller moves the instant to INFLIGHT, with an empty inflight file, before the row writer writes for it
+      metaClient.reloadActiveTimeline().transitionRequestedToInflight(
+          INSTANT_GENERATOR.createNewInstant(REQUESTED, COMMIT_ACTION, instant), Option.empty());
+      Dataset<Row> rows = sqlContext.createDataFrame(DataSourceTestUtils.generateRandomRows(10),
+          HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(schema));
+      HoodieStreamerDatasetBulkInsertCommitActionExecutor executor = allowInflightInstant
+          ? new HoodieStreamerDatasetBulkInsertCommitActionExecutor(config, client, instant, true)
+          : new HoodieStreamerDatasetBulkInsertCommitActionExecutor(config, client, instant);
+
+      if (allowInflightInstant) {
+        List<WriteStatus> statuses = executor.execute(rows, true).getWriteStatuses().collect();
+        assertNoWriteErrors(statuses);
+        assertEquals(10, statuses.stream().mapToLong(status -> status.getStat().getNumWrites()).sum());
+        assertTrue(client.commit(instant, jsc.parallelize(statuses, 1)));
+        assertTrue(metaClient.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants().containsInstant(instant),
+            "the row writer took the inflight instant, and it committed");
+      } else {
+        Exception refused = assertThrows(Exception.class, () -> executor.execute(rows, true));
+        assertRefusedByTheInflightCreate(refused, COMMIT_ACTION, instant);
+      }
+    }
+  }
+
+  /**
+   * {@code refused} is the write-once create of the inflight file of {@code instant} (of {@code action}) refusing a write, and
+   * nothing committed the instant.
+   */
+  private void assertRefusedByTheInflightCreate(Exception refused, String action, String instant) {
+    Throwable cause = refused;
+    while (cause != null && !(cause instanceof HoodieIOException)) {
+      cause = cause.getCause();
+    }
+    assertNotNull(cause, "refused by the write-once create of the instant's inflight file");
+    // the write-once create of the instant's inflight file (ActiveTimelineV2.transitionPendingState) refuses the second write
+    String inflightFile = INSTANT_FILE_NAME_GENERATOR.getFileName(INSTANT_GENERATOR.createNewInstant(INFLIGHT, action, instant));
+    assertTrue(cause.getMessage().endsWith("/" + inflightFile), cause.getMessage());
+    HoodieActiveTimeline timeline = metaClient.reloadActiveTimeline();
+    assertTrue(timeline.filterInflights().containsInstant(instant), "the instant stays the first write's, inflight");
+    assertFalse(timeline.getCommitsTimeline().filterCompletedInstants().containsInstant(instant), "nothing committed it");
   }
 }
