@@ -49,6 +49,30 @@ hoodie.avro.schema=<table schema>
 Run the bootstrap as usual (datasource `operation=bootstrap`, `call run_bootstrap(...)`, or HoodieStreamer
 `--run-bootstrap`). A custom selector can rewrite some partitions and register the rest in the same run.
 
+With `run_bootstrap`, pass the selector as `selector_class`:
+
+```sql
+call run_bootstrap(
+  table => 'db.t',
+  table_type => 'COPY_ON_WRITE',
+  bootstrap_path => 's3://bucket/source_table',
+  base_path => 's3://bucket/hudi_table',
+  rowKey_field => 'id',
+  partition_path_field => 'datestr',
+  selector_class => 'org.apache.hudi.client.bootstrap.selector.RegisterOnlyBootstrapModeSelector',
+  props_file_path => 's3://bucket/bootstrap.properties',   -- holds hoodie.avro.schema
+  options => 'hoodie.datasource.write.hive_style_partitioning=true,hoodie.metadata.index.column.stats.enable=false,hoodie.metadata.index.partition.stats.enable=false');
+```
+
+`selector_class` overrides `hoodie.bootstrap.mode.selector` in the `props_file_path` file, also when it is left out: its
+default, metadata-only bootstrap, then applies, and that reads every source file.
+
+**Bootstrapping again (table with data):** a second bootstrap with the selector above registers the source partitions
+that are not in the table yet. It works only through the datasource in append mode or the write client.
+`run_bootstrap` and HoodieStreamer `--run-bootstrap` refuse an existing table, and their overwrite option
+(`bootstrap_overwrite`, `--bootstrap-overwrite`) **deletes it first**. With those, register more partitions with the
+procedure below.
+
 **Later (table with data):**
 
 ```sql
@@ -92,11 +116,19 @@ with "registered by zero copy bootstrap and are read-only". Native partitions ta
 ## 5. Take a partition out
 
 ```sql
-call unregister_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01');
+call unregister_zero_copy_bootstrap_partitions(
+  table => 'db.t',
+  partitions => 'datestr=2022-01-01',
+  options => 'hoodie.metadata.index.column.stats.enable=false,hoodie.metadata.index.partition.stats.enable=false');
 ```
 
 The partition leaves the table; its files stay under the source root. With the metadata table, the next clean removes
 its entries. Nothing under the source root is ever deleted.
+
+Unregistering does not lift the table's restrictions, even once no partition is registered: the metadata indexes stay
+off, and Flink, Hive and Trino still cannot read the table. Registering a partition is a permanent choice for the table.
+
+Time travel to an instant before the unregistration fails, whichever partitions the query matches.
 
 ## 6. Troubleshooting
 
@@ -112,7 +144,7 @@ its entries. Nothing under the source root is ever deleted.
 | "registered or unregistered concurrently" | Another registration that started later completed first | Retry |
 | "cannot read yet; read it with Spark" | Flink, Hive or Trino reading a table with registered partitions | Read it with Spark |
 | "schema-on-read" | The table has a saved evolution schema, or the writer would save one | A table with a saved evolution schema cannot register partitions. Otherwise turn off `hoodie.schema.on.read.enable` or `hoodie.datasource.write.reconcile.schema` |
-| "Time travel to ... is not supported" | The instant is before the latest unregistration | Query a later instant |
+| "Time travel to ... is not supported" | The instant is before the latest unregistration, whichever partitions the query matches | Query a later instant |
 
 ## Limits
 
