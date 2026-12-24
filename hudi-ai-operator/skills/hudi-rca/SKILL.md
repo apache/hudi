@@ -323,6 +323,9 @@ may not, and you will flag which is which rather than pretending the distinction
 - `references/test-corpus.md` — public-issue regression cases for the catalog.
 - The config catalog (`hudi-config-consultant`) resolves exact `hoodie.*` keys, defaults, read sites,
   and gating conditions when a ladder step names a config you need to verify.
+  For supplied configurations, run `python3 scripts/config_review.py --writer-props writer.json
+  --table-config table.json` from that skill's directory with sanitized flat JSON files.
+  Check `UNKNOWN_KEY` against the returned release. A missing key can indicate a catalog gap.
 
 ## Output shape — two stages
 

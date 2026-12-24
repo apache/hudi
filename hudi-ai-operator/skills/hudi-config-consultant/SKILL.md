@@ -45,7 +45,7 @@ One file, `config-catalog.json`, next to this skill. Schema and query recipes ar
 `references/catalog-schema.md` — read it before your first query. The shape in brief:
 
 ```json
-{"schemaVersion": 2, "hudiVersion": "...", "generatedFrom": "<git sha>", "configs": [ ... ]}
+{"schemaVersion": 3, "hudiVersion": "...", "generatedFrom": "<git sha>", "configs": [ ... ]}
 ```
 
 Each config entry carries its key, type, default, documentation, valid values, alternatives,
@@ -67,15 +67,24 @@ first sentence, that it is outside this catalog, and is pointed at `FlinkOptions
 Flink configuration page rather than given a guess. Say this plainly; do not map an unprefixed
 Flink key onto the nearest `hoodie.*` key as if they were the same setting.
 
-Query it with `python3` or `jq`. Do not load the whole file into your reply.
+Use the [fixed query commands](references/catalog-schema.md#query-recipes) from this skill's
+directory. Run `scripts/config_lookup.py` for keys and search terms, `scripts/config_review.py`
+for settings bundles and `scripts/config_catalog_diff.py` to compare releases. Never load
+the full catalog into the agent.
 
 ## Step 0 — always say which version this is
 
-Open the catalog and read `hudiVersion` and `generatedFrom` before answering anything. Lead or
+Read `hudiVersion` and `generatedFrom` from the tool response before answering anything. Lead or
 close every substantive answer with them:
 
 > Catalog generated from Hudi `<hudiVersion>` at commit `<generatedFrom>`. A different Hudi
 > version may differ.
+
+Report `warnings` even when the tool returns no rows. They can flag catalog gaps,
+skipped table version checks or an archival window that depends on the Flink
+writer path. For release comparisons, check
+`unresolved_defaults` even for keys with a confirmed change on another engine. For lookups,
+check `parseWarnings` before suggesting a value from a generated list.
 
 This is not boilerplate. Config defaults and gating conditions move between releases, and a
 confident answer against the wrong version is worse than no answer.

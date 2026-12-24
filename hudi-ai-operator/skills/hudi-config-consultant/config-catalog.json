@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
   "hudiVersion": "1.3.0-SNAPSHOT",
-  "generatedFrom": "ba3a925b0ef37c626d3ac4e4a3f5a2f4602b5f7e",
+  "generatedFrom": "7f35e7eedcc002a5a1dd5f68b530a0911dc74d90",
   "configs": [
     {
       "key": "_.hoodie.allow.multi.write.on.same.instant",
@@ -9712,8 +9712,8 @@
       "documentationSource": "literal",
       "enumDocumentation": null,
       "validValues": [
-        "WriteOperationType.INSERT_OVERWRITE_TABLE.value()",
-        "WriteOperationType.INSERT_OVERWRITE.value()"
+        "insert_overwrite_table",
+        "insert_overwrite"
       ],
       "alternatives": [],
       "sinceVersion": null,
@@ -32261,7 +32261,16 @@
       "documentationSource": "literal",
       "enumDocumentation": null,
       "validValues": [
-        "IntStream.rangeClosed(1, 10).mapToObj(Integer::toString).toArray(String[]::new)"
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10"
       ],
       "alternatives": [],
       "sinceVersion": "0.15.0",
@@ -38723,28 +38732,27 @@
       "configGroup": "DataSourceWriteOptions",
       "builderStyle": "ConfigProperty",
       "hasDefaultValue": true,
-      "defaultValue": "UPSERT_OPERATION_OPT_VAL",
-      "defaultValueIsLiteral": false,
-      "defaultValueNote": "computed at class-init time; shown as the source expression",
+      "defaultValue": "upsert",
+      "defaultValueIsLiteral": true,
       "documentation": "Whether to do upsert, insert or bulk_insert for the write operation. Use bulk_insert to load new data into a table, and there on use upsert/insert. bulk insert uses a disk based write path to scale to load large inputs without need to cache it.",
       "documentationSource": "literal",
       "enumDocumentation": null,
       "validValues": [
-        "WriteOperationType.INSERT.value",
-        "WriteOperationType.INSERT_PREPPED.value",
-        "WriteOperationType.UPSERT.value",
-        "WriteOperationType.UPSERT_PREPPED.value",
-        "WriteOperationType.BULK_INSERT.value",
-        "WriteOperationType.BULK_INSERT_PREPPED.value",
-        "WriteOperationType.DELETE.value",
-        "WriteOperationType.DELETE_PREPPED.value",
-        "WriteOperationType.BOOTSTRAP.value",
-        "WriteOperationType.INSERT_OVERWRITE.value",
-        "WriteOperationType.CLUSTER.value",
-        "WriteOperationType.DELETE_PARTITION.value",
-        "WriteOperationType.INSERT_OVERWRITE_TABLE.value",
-        "WriteOperationType.COMPACT.value",
-        "WriteOperationType.ALTER_SCHEMA.value"
+        "insert",
+        "insert_prepped",
+        "upsert",
+        "upsert_prepped",
+        "bulk_insert",
+        "bulk_insert_prepped",
+        "delete",
+        "delete_prepped",
+        "bootstrap",
+        "insert_overwrite",
+        "cluster",
+        "delete_partition",
+        "insert_overwrite_table",
+        "compact",
+        "alter_schema"
       ],
       "alternatives": [],
       "sinceVersion": "0.9.0",
@@ -42124,15 +42132,14 @@
       "configGroup": "DataSourceWriteOptions",
       "builderStyle": "ConfigProperty",
       "hasDefaultValue": true,
-      "defaultValue": "COW_TABLE_TYPE_OPT_VAL",
-      "defaultValueIsLiteral": false,
-      "defaultValueNote": "computed at class-init time; shown as the source expression",
+      "defaultValue": "COPY_ON_WRITE",
+      "defaultValueIsLiteral": true,
       "documentation": "The table type for the underlying data, for this write. This can’t change between writes.",
       "documentationSource": "literal",
       "enumDocumentation": null,
       "validValues": [
-        "COW_TABLE_TYPE_OPT_VAL",
-        "MOR_TABLE_TYPE_OPT_VAL"
+        "COPY_ON_WRITE",
+        "MERGE_ON_READ"
       ],
       "alternatives": [
         "hoodie.datasource.write.storage.type"
@@ -87383,7 +87390,9 @@
       "documentationSource": null,
       "enumDocumentation": null,
       "validValues": [
-        "enumNames(HollowCommitHandling.class)"
+        "FAIL",
+        "BLOCK",
+        "USE_TRANSITION_TIME"
       ],
       "alternatives": [],
       "sinceVersion": "0.14.0",
@@ -90759,16 +90768,15 @@
       "configGroup": "DataSourceWriteOptions",
       "builderStyle": "ConfigProperty",
       "hasDefaultValue": true,
-      "defaultValue": "WriteOperationType.INSERT.value()",
-      "defaultValueIsLiteral": false,
-      "defaultValueNote": "computed at class-init time; shown as the source expression",
+      "defaultValue": "insert",
+      "defaultValueIsLiteral": true,
       "documentation": "Sql write operation to use with INSERT_INTO spark sql command. This comes with 3 possible values, bulk_insert,  insert and upsert. \"bulk_insert\" is generally meant for initial loads and is known to be performant compared to insert. \"insert\" is the default value for this config and does small file handling in addition to bulk_insert, but will ensure to retain duplicates if ingested. If you may use INSERT_INTO for mutable dataset, then you may have to set this config value to \"upsert\". With upsert, Hudi will merge multiple versions of the record identified by record key configuration into one final record.",
       "documentationSource": "literal",
       "enumDocumentation": null,
       "validValues": [
-        "WriteOperationType.BULK_INSERT.value()",
-        "WriteOperationType.INSERT.value()",
-        "WriteOperationType.UPSERT.value()"
+        "bulk_insert",
+        "insert",
+        "upsert"
       ],
       "alternatives": [],
       "sinceVersion": "0.14.0",
@@ -109615,9 +109623,8 @@
       "configGroup": "HoodieTableConfig",
       "builderStyle": "ConfigProperty",
       "hasDefaultValue": true,
-      "defaultValue": "HoodieTableVersion.current()",
-      "defaultValueIsLiteral": false,
-      "defaultValueNote": "computed at class-init time; shown as the source expression",
+      "defaultValue": "10",
+      "defaultValueIsLiteral": true,
       "documentation": "Initial Version of table when the table was created. Used for upgrade/downgrade to identify what upgrade/downgrade paths happened on the table. This is only configured when the table is initially setup.",
       "documentationSource": "literal",
       "enumDocumentation": null,
@@ -116794,9 +116801,8 @@
       "configGroup": "HoodieTableConfig",
       "builderStyle": "ConfigProperty",
       "hasDefaultValue": true,
-      "defaultValue": "HoodieTableVersion.current()",
-      "defaultValueIsLiteral": false,
-      "defaultValueNote": "computed at class-init time; shown as the source expression",
+      "defaultValue": "10",
+      "defaultValueIsLiteral": true,
       "documentation": "Version of table, used for running upgrade/downgrade steps between releases with potentially breaking/backwards compatible changes.",
       "documentationSource": "literal",
       "enumDocumentation": null,
@@ -124534,7 +124540,9 @@
         ]
       },
       "validValues": [
-        "Arrays.stream(ExecutorType.values()).map(Enum::name).toArray(String[]::new)"
+        "BOUNDED_IN_MEMORY",
+        "DISRUPTOR",
+        "SIMPLE"
       ],
       "alternatives": [],
       "sinceVersion": "0.13.0",
@@ -130943,17 +130951,16 @@
       "configGroup": "HoodieWriteConfig",
       "builderStyle": "ConfigProperty",
       "hasDefaultValue": true,
-      "defaultValue": "HoodieTableVersion.current().versionCode()",
-      "defaultValueIsLiteral": false,
-      "defaultValueNote": "computed at class-init time; shown as the source expression",
+      "defaultValue": "10",
+      "defaultValueIsLiteral": true,
       "documentation": "The table version this writer is storing the table in. This should match the current table version.",
       "documentationSource": "literal",
       "enumDocumentation": null,
       "validValues": [
-        "String.valueOf(HoodieTableVersion.SIX.versionCode())",
-        "String.valueOf(HoodieTableVersion.EIGHT.versionCode())",
-        "String.valueOf(HoodieTableVersion.NINE.versionCode())",
-        "String.valueOf(HoodieTableVersion.TEN.versionCode())"
+        "6",
+        "8",
+        "9",
+        "10"
       ],
       "alternatives": [],
       "sinceVersion": "1.0.0",

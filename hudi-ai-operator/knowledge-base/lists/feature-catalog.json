@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "format": "hudi",
+  "appliesTo": {
+    "hudiVersion": "1.3.0-SNAPSHOT"
+  },
+  "features": [
+    {
+      "name": "metadata-table",
+      "sinceVersion": "0.7.0",
+      "config": "hoodie.metadata.enable",
+      "benefit": "Serve file listings from the metadata table.",
+      "prerequisites": ["Writers can initialize and maintain the metadata table."],
+      "cost": "Bootstrap scans existing files. Each commit maintains file listings and the metadata table needs compaction and cleaning."
+    },
+    {
+      "name": "inline-clustering",
+      "sinceVersion": "0.7.0",
+      "config": "hoodie.clustering.inline",
+      "benefit": "Consolidate small files and improve data locality.",
+      "prerequisites": ["A clustering plan can select eligible file groups.", "Ingestion can tolerate table service latency."],
+      "cost": "The writer waits for selected file groups to be rewritten. Old file versions occupy space until cleaning."
+    },
+    {
+      "name": "column-stats",
+      "sinceVersion": "0.11.0",
+      "config": "hoodie.metadata.index.column.stats.enable",
+      "benefit": "Skip files on selective predicates over indexed columns with narrow value ranges.",
+      "prerequisites": ["metadata-table", "The reader supports data skipping on the indexed columns."],
+      "cost": "Writers collect bounds per file and indexed column. Index size grows with both counts."
+    },
+    {
+      "name": "bloom-filter-index",
+      "sinceVersion": "0.11.0",
+      "config": "hoodie.metadata.index.bloom.filter.enable",
+      "benefit": "Look up file Bloom filters in the metadata table.",
+      "prerequisites": ["metadata-table", "Data files carry Bloom filters and the lookup path uses them."],
+      "cost": "Bootstrap reads file filters. The metadata table stores and refreshes a filter per indexed file."
+    },
+    {
+      "name": "global-record-level-index",
+      "sinceVersion": "0.14.0",
+      "config": "hoodie.metadata.global.record.level.index.enable",
+      "benefit": "Locate an existing record by key across partitions.",
+      "prerequisites": ["metadata-table", "Record keys are globally unique."],
+      "cost": "Bootstrap indexes existing records. Writers maintain one location per key and must size index file groups for growth."
+    },
+    {
+      "name": "partition-stats",
+      "sinceVersion": "1.0.0",
+      "config": "hoodie.metadata.index.partition.stats.enable",
+      "benefit": "Prune entire partitions using aggregated column ranges.",
+      "prerequisites": ["Table version 8 or later.", "column-stats", "A partitioned table with useful value ranges across partitions."],
+      "cost": "Writers aggregate column statistics for affected partitions and persist the aggregates."
+    },
+    {
+      "name": "secondary-index",
+      "sinceVersion": "1.0.0",
+      "config": "hoodie.metadata.index.secondary.enable",
+      "benefit": "Find record keys for selective lookups on a non-key column.",
+      "prerequisites": ["Table version 8 or later.", "metadata-table", "A compatible record-level index.", "An index definition created with CREATE INDEX."],
+      "cost": "Each secondary index needs a backfill and ongoing maintenance of value-to-key mappings."
+    },
+    {
+      "name": "partitioned-record-level-index",
+      "sinceVersion": "1.1.0",
+      "config": "hoodie.metadata.record.level.index.enable",
+      "benefit": "Locate records by partition and key.",
+      "prerequisites": ["metadata-table", "The partition and record key pair is unique."],
+      "cost": "Bootstrap reads the data. Index updates and file group sizing follow the record distribution across partitions."
+    }
+  ]
+}
