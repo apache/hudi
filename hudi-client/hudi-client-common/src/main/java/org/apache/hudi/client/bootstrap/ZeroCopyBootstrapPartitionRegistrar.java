@@ -195,9 +195,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
    * Rejects a bucket index, schema-on-read evolution, and any metadata table partition other than files.
    */
   public static void validateWriteConfig(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
-    if (writeConfig.getIndexType() == HoodieIndex.IndexType.BUCKET) {
-      throw new HoodieNotSupportedException("Zero copy bootstrap does not support the bucket index");
-    }
+    validateIndexType(writeConfig);
     if (savesSchemaOnReadEvolution(writeConfig)) {
       throw new HoodieNotSupportedException("Zero copy bootstrap does not support schema-on-read evolution: disable "
           + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + " or " + HoodieCommonConfig.RECONCILE_SCHEMA.key());
@@ -209,6 +207,12 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       throw new HoodieException("Zero copy bootstrap supports only the " + MetadataPartitionType.FILES.getPartitionPath()
           + " partition of the metadata table. Disable these metadata indexes: " + unsupported
           + " (e.g. hoodie.metadata.index.column.stats.enable=false, hoodie.metadata.index.partition.stats.enable=false)");
+    }
+  }
+
+  private static void validateIndexType(HoodieWriteConfig writeConfig) {
+    if (writeConfig.getIndexType() == HoodieIndex.IndexType.BUCKET) {
+      throw new HoodieNotSupportedException("Zero copy bootstrap does not support the bucket index");
     }
   }
 
@@ -293,10 +297,13 @@ public class ZeroCopyBootstrapPartitionRegistrar {
 
   /**
    * Schema-on-read takes the schema a file was written with from the commit time in its name, which registered files do
-   * not have.
+   * not have. The latest commit has no evolution schema if it was written without schema-on-read, so the schema history
+   * is checked too.
    */
   private static void validateNoSchemaOnReadEvolution(HoodieTableMetaClient metaClient) {
-    if (new TableSchemaResolver(metaClient).getTableInternalSchemaFromCommitMetadata().isPresent()) {
+    TableSchemaResolver schemaResolver = new TableSchemaResolver(metaClient);
+    if (schemaResolver.getTableInternalSchemaFromCommitMetadata().isPresent()
+        || schemaResolver.getTableHistorySchemaStrFromCommitMetadata().isPresent()) {
       throw new HoodieNotSupportedException("Zero copy bootstrap does not support tables evolved with schema-on-read ("
           + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + ")");
     }
@@ -310,21 +317,27 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects saving a schema-on-read evolution schema while the table has registered partitions, which could then not be
-   * read. Call before the commit starts, so that a rejected change leaves no instant on the timeline.
+   * Rejects saving a schema-on-read evolution schema on a table that has registered partitions, which could then not be
+   * read. The restriction stays once no partition is registered. Call before the commit starts, so that a rejected change
+   * leaves no instant on the timeline.
    */
   public static void validateSchemaOnReadChange(HoodieTableMetaClient metaClient) {
-    if (metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled() && !ZeroCopyBootstrapRegistry.load(metaClient).isEmpty()) {
-      throw new HoodieNotSupportedException("The table has partitions registered by zero copy bootstrap, which do not support "
+    if (metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+      throw new HoodieNotSupportedException("The table has, or had, partitions registered by zero copy bootstrap, which does not support "
           + "schema-on-read evolution (" + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + ")");
     }
   }
 
   /**
-   * Rejects a write whose commit would save an evolution schema implicitly while the table has registered partitions.
-   * Call before the instant is created; {@link #validateWrite} checks again at commit, against the latest registry.
+   * Rejects a write with the bucket index, or whose commit would save an evolution schema implicitly, on a table that has
+   * or had registered partitions. Call before the instant is created; {@link #validateWrite} checks the schema again at
+   * commit.
    */
   public static void validateBeforeCommitStarts(HoodieTableMetaClient metaClient, HoodieWriteConfig writeConfig) {
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+      return;
+    }
+    validateIndexType(writeConfig);
     if (savesSchemaOnReadEvolution(writeConfig)) {
       validateSchemaOnReadChange(metaClient);
     }

@@ -836,6 +836,30 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * The Spark record merger reads the meta fields from Spark rows and not Avro records.
+   */
+  @Test
+  public void testSqlUpdateOfRegisteredRowsWithSparkRecordMergerIsRejected() throws Exception {
+    String tablePath = tablePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath(), true, false);
+    Map<String, String> settings = new HashMap<>();
+    settings.put("hoodie.spark.sql.optimized.writes.enable", "true");
+    settings.put("hoodie.write.record.merge.custom.implementation.classes", "org.apache.hudi.DefaultSparkRecordMerger");
+    settings.put("hoodie.metadata.index.column.stats.enable", "false");
+    settings.put("hoodie.metadata.index.partition.stats.enable", "false");
+    settings.forEach((key, value) -> sparkSession.sql("set " + key + "=" + value));
+    sparkSession.sql("create table zero_copy_sql using hudi location '" + tablePath + "'");
+    try {
+      Exception e = assertThrows(Exception.class, () -> sparkSession.sql("update zero_copy_sql set name = 'changed' where id = 101"));
+      assertTrue(rootCauseMessage(e).contains("read-only"), rootCauseMessage(e));
+      assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+    } finally {
+      sparkSession.sql("drop table if exists zero_copy_sql");
+      settings.keySet().forEach(key -> sparkSession.conf().unset(key));
+    }
+  }
+
+  /**
    * Schema-on-read takes the schema a file was written with from the commit time in its name, which registered files
    * do not have. So a table with a saved evolution schema cannot register partitions.
    */
@@ -852,6 +876,70 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
     assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled());
     assertEquals(lastCommit, reloadMetaClient(tablePath).getActiveTimeline().getCommitsTimeline().lastInstant().get().requestedTime());
+  }
+
+  /**
+   * The latest commit does not carry the evolution schema if it was written without schema-on-read, but files written
+   * before the change still need it.
+   */
+  @Test
+  public void testRegistrationIsRejectedWhenAWriteFollowedSchemaOnReadEvolution() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    addColumnWithSchemaOnRead(tablePath);
+    writeRows(tablePath, true, false, "insert", SaveMode.Append, Collections.singletonMap("hoodie.write.set.null.for.missing.columns", "true"),
+        RowFactory.create(2, "bob", "2026-10-02"));
+    assertFalse(new TableSchemaResolver(reloadMetaClient(tablePath)).getTableInternalSchemaFromCommitMetadata().isPresent(),
+        "the latest commit has no evolution schema");
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), true, false, hivePath, REGISTERED_PARTITION));
+    assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled());
+  }
+
+  /**
+   * A table that registered partitions stays restricted once none is registered: neither a schema-on-read change nor a
+   * write with the bucket index starts an instant.
+   */
+  @Test
+  public void testRestrictionsStayWithoutRegisteredPartitions() throws Exception {
+    String tablePath = tablePath();
+    writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    Properties registered = new Properties();
+    registered.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
+    HoodieTableConfig.update(storage, reloadMetaClient(tablePath).getMetaPath(), registered);
+    assertTrue(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).isEmpty());
+
+    assertRestrictedWritesStartNoInstant(tablePath);
+    assertIds(readTable(tablePath, true), 1);
+  }
+
+  @Test
+  public void testBucketIndexWritesAreRejectedAfterRegistration() throws Exception {
+    String tablePath = tablePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath(), true, false);
+
+    assertRestrictedWritesStartNoInstant(tablePath);
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+  }
+
+  private void assertRestrictedWritesStartNoInstant(String tablePath) throws Exception {
+    List<HoodieInstant> timeline = reloadMetaClient(tablePath).getActiveTimeline().getInstants();
+    Exception e = assertThrows(Exception.class, () -> addColumnWithSchemaOnRead(tablePath));
+    assertTrue(rootCauseMessage(e).contains("schema-on-read"), rootCauseMessage(e));
+    assertEquals(timeline, reloadMetaClient(tablePath).getActiveTimeline().getInstants(), "a schema change must not start an instant");
+
+    Map<String, String> bucketIndex = new HashMap<>();
+    bucketIndex.put("hoodie.index.type", HoodieIndex.IndexType.BUCKET.name());
+    bucketIndex.put("hoodie.bucket.index.num.buckets", "2");
+    for (String operation : Arrays.asList("insert", "upsert", "bulk_insert")) {
+      e = assertThrows(Exception.class, () -> writeRows(tablePath, true, false, operation, SaveMode.Append, bucketIndex,
+          RowFactory.create(2, "bob", "2026-10-02")), operation);
+      assertTrue(rootCauseMessage(e).contains("does not support the bucket index"), operation + ": " + rootCauseMessage(e));
+      assertEquals(timeline, reloadMetaClient(tablePath).getActiveTimeline().getInstants(), operation + " must not start an instant");
+    }
   }
 
   /**

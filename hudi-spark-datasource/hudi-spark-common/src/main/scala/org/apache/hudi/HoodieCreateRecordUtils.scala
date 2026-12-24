@@ -301,13 +301,13 @@ object HoodieCreateRecordUtils {
     //use keygen for sqlMergeIntoPrepped recordKey and partitionPath because the keygenerator handles
     //fetching from the meta fields if they are populated and otherwise doing keygen
     val recordKey = if (useMetaFieldsForRecordKeyAndPartition) {
-      requireMetaField(sourceRow.getString(HoodieRecord.RECORD_KEY_META_FIELD_ORD), HoodieRecord.RECORD_KEY_METADATA_FIELD)
+      requireMetaField(sourceRow.getUTF8String(HoodieRecord.RECORD_KEY_META_FIELD_ORD), HoodieRecord.RECORD_KEY_METADATA_FIELD)
     } else {
       sparkKeyGenerator.get.getRecordKey(sourceRow, schema).toString
     }
 
     val partitionPath = if (useMetaFieldsForRecordKeyAndPartition) {
-      requireMetaField(sourceRow.getString(HoodieRecord.PARTITION_PATH_META_FIELD_ORD), HoodieRecord.PARTITION_PATH_METADATA_FIELD)
+      requireMetaField(sourceRow.getUTF8String(HoodieRecord.PARTITION_PATH_META_FIELD_ORD), HoodieRecord.PARTITION_PATH_METADATA_FIELD)
     } else {
       sparkKeyGenerator.get.getPartitionPath(sourceRow, schema).toString
     }
