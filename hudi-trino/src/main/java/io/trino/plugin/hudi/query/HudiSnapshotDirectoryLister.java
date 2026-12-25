@@ -48,7 +48,8 @@ public class HudiSnapshotDirectoryLister
             ConnectorSession session,
             HudiTableHandle tableHandle,
             boolean enableMetadataTable,
-            Lazy<HoodieTableMetadata> lazyTableMetadata)
+            Lazy<HoodieTableMetadata> lazyTableMetadata,
+            List<String> partitionPaths)
     {
         this.tableHandle = tableHandle;
         SchemaTableName schemaTableName = tableHandle.getSchemaTableName();
@@ -59,7 +60,7 @@ public class HudiSnapshotDirectoryLister
             try {
                 fileSystemView = getFileSystemView(lazyTableMetadata.get(), metaClient);
                 if (enableMetadataTable) {
-                    fileSystemView.loadAllPartitions();
+                    fileSystemView.loadPartitions(partitionPaths);
                 }
             }
             catch (Exception e) {
@@ -84,7 +85,7 @@ public class HudiSnapshotDirectoryLister
     /**
      * Builds a file system view that lists files directly from storage, bypassing the metadata table.
      * Used as the fallback when the metadata-table-backed view cannot be loaded (e.g. an MDT read
-     * failure); it lists lazily per partition, so no {@code loadAllPartitions()} here.
+     * failure); it lists lazily per partition, so it needs no bulk load.
      */
     private static HoodieTableFileSystemView createDirectListingFileSystemView(HoodieTableMetaClient metaClient)
     {
