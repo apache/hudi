@@ -455,8 +455,8 @@ final class TestHoodieSchemaAvroSerializer
         IndexedRecord baseRow = new HoodieSchemaAvroSerializer(List.of(dataColumn("ts", VARCHAR)), prefilledValues(), schema.toAvroSchema())
                 .serialize(pageBuilder.build(), 0);
 
-        Comparable baseOrderingValue = (Comparable) AvroRecordContext.getOrderingValueFromIndexedRecord(baseRow, "ts", false);
-        Comparable deleteOrderingValue = AvroOrderingValueConverter.create(schema, List.of("ts"), false).convert("a");
+        Comparable baseOrderingValue = (Comparable) AvroRecordContext.getOrderingValueFromIndexedRecord(baseRow, "ts");
+        Comparable deleteOrderingValue = AvroOrderingValueConverter.create(schema, List.of("ts")).convert("a");
         assertThat(baseOrderingValue.compareTo(deleteOrderingValue)).isPositive();
         assertThat(deleteOrderingValue.compareTo(baseOrderingValue)).isNegative();
     }
