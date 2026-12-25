@@ -16,17 +16,23 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.unstructured.embedding.source;
+package org.apache.hudi.utilities.unstructured.embedding.audio;
+
+import org.apache.hudi.exception.HoodieException;
 
 /**
- * A release step that is itself a resource: a try-with-resources over several releases runs each whatever the ones before it
- * threw (in reverse order of declaration), the first failure thrown and the later ones suppressed into it. Over a block, a
- * release runs whatever the block threw, and its failure is suppressed into the block's.
- *
- * @param <X> the checked exception the release may throw ({@link RuntimeException} for none)
+ * A transcript packing failure of one video (a tokenizer failure, a limit the packer guarantees breached, an utterance above
+ * the page char cap): a content failure, so data prep quarantines the video.
  */
-@FunctionalInterface
-public interface Release<X extends Exception> extends AutoCloseable {
-  @Override
-  void close() throws X;
+public class TranscriptPackingException extends HoodieException {
+
+  private static final long serialVersionUID = 1L;
+
+  public TranscriptPackingException(String message) {
+    super(message);
+  }
+
+  public TranscriptPackingException(String message, Throwable cause) {
+    super(message, cause);
+  }
 }
