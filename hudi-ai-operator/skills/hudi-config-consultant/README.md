@@ -51,6 +51,9 @@ with its own defaults and collisions.
   query recipes.
 - `config-catalog.json` — the generated catalog. A build artifact; do not hand-edit.
 - `config-catalog-summary.md` — counts per module and per config group, for a quick sense of scale.
+- `scripts/config_lookup.py`, `scripts/config_review.py` and `scripts/config_catalog_diff.py`
+  query the catalog, check supplied settings and compare releases. See the
+  [commands and output columns](references/catalog-schema.md#query-recipes).
 
 ## Install
 
@@ -79,6 +82,43 @@ the commit it came from, and the Skill reports that commit in every answer.
 
 `--repo-root` scans a different checkout; `--out-dir` writes elsewhere; `--verbose` reports each
 pass on stderr.
+
+On a clean final release checkout, `--archive-release` writes the catalog and summary under
+`catalogs/<version>/`. Keep those files in version control. For an older release with no
+archive, run the generator from the current repository against a separate checkout of its tag
+and pass the resulting JSON file to either side of a diff.
+
+```sh
+python3 scripts/generate_config_catalog.py --repo-root "$old_checkout" --out-dir "$old_output"
+python3 scripts/generate_config_catalog.py --repo-root "$new_checkout" --out-dir "$new_output"
+python3 hudi-ai-operator/skills/hudi-config-consultant/scripts/config_catalog_diff.py \
+  --from "$old_output/config-catalog.json" --to "$new_output/config-catalog.json"
+```
+
+## Feature catalog scope
+
+The [feature catalog](../../knowledge-base/lists/feature-catalog.json) describes the Hudi
+version named in `appliesTo.hudiVersion`. Each entry's `sinceVersion` records when the
+feature first appeared. Its `config` names the enabling property in the scoped version.
+For a different release, verify the property and prerequisites against that release's
+configuration catalog and source before recommending it.
+
+Check the table version separately. For example, partition statistics and secondary
+indexes require table version 8 or later in this build. See
+[`MetadataPartitionType.getValidValues`](../../../hudi-common/src/main/java/org/apache/hudi/metadata/MetadataPartitionType.java).
+When updating the scope, check each key against the bundled catalog and review the
+prerequisites, benefit and cost against the source.
+
+## Testing the tools
+
+From the repository root, run the offline tests and optionally the Spark writer checks
+with a matching Hudi bundle supporting table versions 6, 8, 9 and 10.
+
+```sh
+tests=hudi-ai-operator/tests/skills/hudi-config-consultant
+python3 -m unittest discover -s "$tests" -p test_config_tools.py -v
+spark-submit --master 'local[2]' --jars "$HUDI_SPARK_BUNDLE" "$tests/spark_config_review.py"
+```
 
 ## What the generator extracts
 

@@ -663,6 +663,11 @@ Once the release candidate has been reviewed and approved by the community, the 
 3. Commit and push the version change to release branch.
     1. git commit -am "chore: Update release version to reflect published version  ${RELEASE_VERSION}"
    2. git push origin release-${RELEASE_VERSION}
+   3. From the clean release checkout, run `python3 scripts/generate_config_catalog.py --archive-release`.
+      Check the release and source commit in the generated summary. Commit the catalog and summary under
+      `hudi-ai-operator/skills/hudi-config-consultant/catalogs/${RELEASE_VERSION}/` to the release
+      branch before tagging. Include the same directory in a PR to master so that
+      `config_catalog_diff.py` can compare releases. Keep earlier release directories intact.
 4. Repeat the steps from **_Generate Source Release (f) to Stage source releases on [dist.apache.org](http://dist.apache.org/) (i)_**. Including staging jars with the release version and uploading source release.
    > **Note that make sure remove the -rc${RC_NUM} suffix when repeat the above steps. and please also verify the steps.  Ensure git tag is also done without -rc${RC_NUM}**
 5. One more step is to [deploy source code to release](https://www.apache.org/legal/release-policy.html#upload-ci) dist. [https://dist.apache.org/repos/dist/release/hudi](https://dist.apache.org/repos/dist/release/hudi). 

@@ -24,6 +24,7 @@ on:
     paths:
       - 'hudi-agent-gateway/**'
       - 'hudi-ai-operator/**'
+      - 'scripts/generate_config_catalog.py'
       - 'hudi-lakehouse/**'
       - '.github/workflows/agent_gateway_ci.yml'
   pull_request:
@@ -32,6 +33,7 @@ on:
     paths:
       - 'hudi-agent-gateway/**'
       - 'hudi-ai-operator/**'
+      - 'scripts/generate_config_catalog.py'
       - 'hudi-lakehouse/**'
       - '.github/workflows/agent_gateway_ci.yml'
 
@@ -84,6 +86,8 @@ jobs:
         run: >-
           git fetch --no-tags --depth=1 origin
           refs/tags/release-1.2.0:refs/tags/release-1.2.0
+      - name: Test configuration tools and sub-skills
+        run: python -m unittest discover -s ../hudi-ai-operator/tests/skills/hudi-config-consultant -p 'test_config*.py' -v
       - name: Validate Hudi Architect references
         run: |
           python ../hudi-ai-operator/skills/hudi-architect/validate_config_keys.py
