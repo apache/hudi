@@ -263,18 +263,20 @@ case class ResolveReferences(spark: SparkSession) extends Rule[LogicalPlan]
             case o => o
           }
           val updateAssignments = newMatchedActions.flatMap(catalystPlanUtils.unapplyUpdateAction(_).map(_._2).getOrElse(Nil))
-          // A source column already resolved when the merge comes in, as `Dataset.mergeInto` of a table into itself
-          // passes it, has an attribute of the target, which Spark 4.1 and later keep through the deduplication
-          // above, so it reads the target: the source fields of a nested assignment cannot be told apart from the
-          // target fields
-          if (targetTable.outputSet.intersect(sourceTable.outputSet).nonEmpty && mO.expressions.exists(_.exists {
-            case a: Attribute => a.resolved && targetTable.outputSet.contains(a)
-            case _ => false
-          })) {
-            updateAssignments.find(!_.key.isInstanceOf[Attribute]).foreach { a =>
+          val sharedAttributes = targetTable.outputSet.intersect(sourceTable.outputSet)
+          if (updateAssignments.nonEmpty && sharedAttributes.nonEmpty) {
+            // Nested updates reconstruct the target struct, so retain their pre-deduplication check.
+            // For top-level updates, only reject source reads that still point at the target after deduplication.
+            val nested = updateAssignments.exists(!_.key.isInstanceOf[Attribute])
+            def readsAmbiguousColumn(expr: Expression): Boolean = expr match {
+              case a: Assignment => readsAmbiguousColumn(a.value)
+              case a: Attribute => a.resolved && sharedAttributes.contains(a)
+              case _ => expr.children.exists(readsAmbiguousColumn)
+            }
+            val expressions = if (nested) mO.expressions else m.expressions
+            if (expressions.exists(readsAmbiguousColumn)) {
               throw new HoodieAnalysisException(
-                s"Nested field assignment `${a.sql}` is not supported in a MERGE INTO of a table into itself whose " +
-                  "source columns are resolved through the Dataset (e.g. `src(\"v\")`), as they read the target table. " +
+                "A MERGE INTO of a table into itself cannot distinguish the resolved source columns from the target. " +
                   "Name the source columns through the source alias instead (e.g. `expr(\"src.v\")`)")
             }
           }
