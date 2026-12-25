@@ -18,9 +18,10 @@
 
 package org.apache.hudi.table.lookup;
 
+import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
@@ -37,8 +38,6 @@ import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
-
-import javax.annotation.Nullable;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -69,6 +68,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   // interval between retries
   private static final Duration RETRY_INTERVAL = Duration.ofSeconds(10);
 
+  private final SerializableSupplier<HoodieTableMetaClient> metaClientSupplier;
   private final HoodieLookupTableReader partitionReader;
   private final RowData.FieldGetter[] lookupFieldGetters;
   private final Duration reloadInterval;
@@ -81,8 +81,9 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   // timestamp when cache expires
   private transient long nextLoadTime;
 
-  private HoodieTableMetaClient metaClient;
-  private transient HoodieInstant currentCommit;
+  private transient HoodieTableMetaClient metaClient;
+  private transient Option<HoodieInstant> currentCommit;
+  private transient Option<String> currentCompletionTime;
   private final Configuration conf;
   protected FunctionContext functionContext;
 
@@ -92,17 +93,18 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       int[] lookupKeys,
       Duration reloadInterval,
       Configuration conf) {
-    this(null, partitionReader, rowType, lookupKeys, reloadInterval, conf);
+    this(() -> StreamerUtil.metaClientForReader(conf, HadoopConfigurations.getHadoopConf(conf)),
+        partitionReader, rowType, lookupKeys, reloadInterval, conf);
   }
 
   public HoodieLookupFunction(
-      @Nullable HoodieTableMetaClient metaClient,
+      SerializableSupplier<HoodieTableMetaClient> metaClientSupplier,
       HoodieLookupTableReader partitionReader,
       RowType rowType,
       int[] lookupKeys,
       Duration reloadInterval,
       Configuration conf) {
-    this.metaClient = metaClient;
+    this.metaClientSupplier = metaClientSupplier;
     this.partitionReader = partitionReader;
     this.rowType = rowType;
     this.lookupKeys = lookupKeys;
@@ -121,9 +123,8 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
     functionContext = context;
     cache = createCache();
     nextLoadTime = -1L;
-    if (metaClient == null) {
-      metaClient = StreamerUtil.metaClientForReader(conf, HadoopConfigurations.getHadoopConf(conf));
-    }
+    currentCommit = Option.empty();
+    currentCompletionTime = Option.empty();
   }
 
   @Override
@@ -148,18 +149,28 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       log.info("Populating lookup join cache");
     }
 
-    HoodieActiveTimeline latestCommit = metaClient.reloadActiveTimeline();
-    Option<HoodieInstant> latestCommitInstant =
-        latestCommit.getCommitsTimeline().filterCompletedInstants().lastInstant();
-    if (!latestCommitInstant.isPresent()) {
+    metaClient = Option.ofNullable(metaClient).orElseGet(metaClientSupplier::get);
+    if (metaClient == null) {
+      // A streaming table may not exist yet. Retry after the cache TTL.
+      scheduleNextLoad();
+      return;
+    }
+
+    // A table upgrade can change the timeline layout after planning or between cache reloads.
+    metaClient.reloadTableConfig();
+    HoodieTimeline completedCommits = metaClient.reloadActiveTimeline()
+        .getCommitsTimeline().filterCompletedInstants();
+    Option<HoodieInstant> latestCommit = completedCommits.lastInstant();
+    if (latestCommit.isEmpty()) {
       scheduleNextLoad();
       log.info("No commit instant found currently.");
       return;
     }
-    // Determine whether to reload data by comparing instant
-    if (latestCommitInstant.get().equals(currentCommit)) {
+    // An earlier requested instant can complete after the last requested instant was cached.
+    Option<String> latestCompletionTime = completedCommits.getLatestCompletionTime();
+    if (latestCommit.equals(currentCommit) && latestCompletionTime.equals(currentCompletionTime)) {
       scheduleNextLoad();
-      log.info("Ignore loading data because the commit instant {} has not changed.", currentCommit);
+      log.info("Ignore loading data because the commit instant {} has not changed.", latestCommit.get());
       return;
     }
 
@@ -185,7 +196,8 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
           }
         }
         cache.flush();
-        currentCommit = latestCommitInstant.get();
+        currentCommit = latestCommit;
+        currentCompletionTime = latestCompletionTime;
         scheduleNextLoad();
         log.info("Loaded {} row(s) into lookup join cache", count);
         return;
@@ -226,6 +238,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
 
   @Override
   public void close() {
+    metaClient = null;
     if (cache != null) {
       try {
         cache.close();

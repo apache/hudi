@@ -153,7 +153,7 @@ public class HoodieTableSource extends FileIndexReader implements
   private static final long NO_LIMIT_CONSTANT = -1;
 
   private final StorageConfiguration<org.apache.hadoop.conf.Configuration> hadoopConf;
-  private final HoodieTableMetaClient metaClient;
+  private HoodieTableMetaClient metaClient;
   private final long maxCompactionMemoryInBytes;
 
   private final SerializableSchema schema;
@@ -425,14 +425,21 @@ public class HoodieTableSource extends FileIndexReader implements
     boolean asyncEnabled = conf.get(LOOKUP_ASYNC);
     return LookupRuntimeProviderFactory.create(
         new HoodieLookupFunction(
-            // Detect commits on the same timeline that the reader uses to plan the snapshot.
-            metaClient,
+            this::getOrCreateMetaClient,
             new HoodieLookupTableReader(() -> getBatchInputFormat(false), conf),
             (RowType) getProducedDataType().notNull().getLogicalType(),
             getLookupKeys(context.getKeys()),
             duration,
             conf
         ), asyncEnabled);
+  }
+
+  @Nullable
+  private HoodieTableMetaClient getOrCreateMetaClient() {
+    if (metaClient == null) {
+      metaClient = StreamerUtil.metaClientForReader(conf, hadoopConf.unwrap());
+    }
+    return metaClient;
   }
 
   @Override
