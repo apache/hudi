@@ -567,8 +567,20 @@ public class ExpressionEvaluators {
       case INTEGER:
       case BIGINT:
       case FLOAT:
-      case DOUBLE:
       case DECIMAL:
+        return getBigDecimal(val1).compareTo(getBigDecimal(val2));
+      case DOUBLE:
+        if (val1 instanceof Double && val2 instanceof Double) {
+          double d1 = (Double) val1;
+          double d2 = (Double) val2;
+          if (Double.isFinite(d1) && Double.isFinite(d2)) {
+            // Match BigDecimal.compareTo, which treats signed zeros as equal.
+            if (d1 == 0.0d && d2 == 0.0d) {
+              return 0;
+            }
+            return Double.compare(d1, d2);
+          }
+        }
         return getBigDecimal(val1).compareTo(getBigDecimal(val2));
       case BINARY:
       case VARBINARY:
