@@ -58,6 +58,7 @@ public class HoodieKeyLookupHandle<T, I, K, O> extends HoodieReadHandle<T, I, K,
     this.baseFile = baseFileOpt.orElseGet(this::getLatestBaseFile);
     this.candidateRecordKeys = new HashSet<>();
     this.totalKeysChecked = 0;
+    this.baseFile = getLatestBaseFile();
     this.bloomFilter = getBloomFilter();
   }
 
@@ -68,8 +69,9 @@ public class HoodieKeyLookupHandle<T, I, K, O> extends HoodieReadHandle<T, I, K,
       if (config.getBloomIndexUseMetadata()
           && hoodieTable.getMetaClient().getTableConfig().getMetadataPartitions()
           .contains(BLOOM_FILTERS.getPartitionPath())) {
-        bloomFilter = hoodieTable.getTableMetadata().getBloomFilter(partitionPathFileIDPair.getLeft(), partitionPathFileIDPair.getRight())
-            .orElseThrow(() -> new HoodieIndexException("BloomFilter missing for " + partitionPathFileIDPair.getRight()));
+        // The bloom filter partition is keyed by base file name, not by file id.
+        bloomFilter = hoodieTable.getTableMetadata().getBloomFilter(partitionPathFileIDPair.getLeft(), baseFile.getFileName())
+            .orElseThrow(() -> new HoodieIndexException("BloomFilter missing for " + baseFile.getFileName()));
       } else {
         try (HoodieFileReader reader = createNewFileReader(baseFile)) {
           bloomFilter = reader.readBloomFilter();
