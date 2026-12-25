@@ -276,6 +276,7 @@ public abstract class IncrementalTimelineSyncFileSystemView extends AbstractTabl
         List<HoodieFileGroup> fileGroups =
             buildFileGroups(partition, pathInfoList, timeline.filterCompletedAndCompactionInstants(), false);
         applyDeltaFileSlicesToPartitionView(partition, fileGroups, DeltaApplyMode.ADD);
+        checkStoredFileGroupsForLostWrites(partition, fileGroups.stream().map(HoodieFileGroup::getFileGroupId).collect(Collectors.toSet()));
       } else {
         log.warn("Skipping partition ({}) when syncing instant ({}) as it is not loaded", partition, instant);
       }
@@ -346,8 +347,19 @@ public abstract class IncrementalTimelineSyncFileSystemView extends AbstractTabl
 
       log.info("For partition ({}) of instant ({}), excluding {} file groups", partition, instant, replacedFileIds.size());
       addReplacedFileGroups(replacedFileIds);
+      checkStoredFileGroupsForLostWrites(partition, replacedFileIds.keySet());
     });
     log.info("Done Syncing REPLACE instant ({})", instant);
+  }
+
+  /**
+   * Looks for lost writes in file groups changed by the sync. Only warns, since failing would leave the view half synced.
+   */
+  private void checkStoredFileGroupsForLostWrites(String partition, Set<HoodieFileGroupId> fileGroupIds) {
+    if (isLostWriteCheckEnabled() && isPartitionAvailableInStore(partition)) {
+      checkForLostWrites(fetchAllStoredFileGroups(partition)
+          .filter(fileGroup -> fileGroupIds.contains(fileGroup.getFileGroupId())).collect(Collectors.toList()), false);
+    }
   }
 
   /**

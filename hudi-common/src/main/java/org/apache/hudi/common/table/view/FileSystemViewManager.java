@@ -144,7 +144,7 @@ public class FileSystemViewManager {
     log.info("Creating RocksDB based view for basePath {}.", metaClient.getBasePath());
     HoodieTimeline timeline = metaClient.getActiveTimeline().filterCompletedAndCompactionInstants();
     HoodieTableMetadata tableMetadata = getTableMetadata(engineContext, metaClient, metadataTableEnabled, metadataCreator);
-    return new RocksDbBasedFileSystemView(tableMetadata, metaClient, timeline, viewConf);
+    return withLostWriteCheck(new RocksDbBasedFileSystemView(tableMetadata, metaClient, timeline, viewConf), viewConf);
   }
 
   /**
@@ -161,7 +161,7 @@ public class FileSystemViewManager {
     log.info("Creating SpillableMap based view for basePath {}.", metaClient.getBasePath());
     HoodieTimeline timeline = metaClient.getActiveTimeline().filterCompletedAndCompactionInstants();
     HoodieTableMetadata tableMetadata = getTableMetadata(engineContext, metaClient, metadataTableEnabled, metadataCreator);
-    return new SpillableMapBasedFileSystemView(tableMetadata, metaClient, timeline, viewConf, commonConfig);
+    return withLostWriteCheck(new SpillableMapBasedFileSystemView(tableMetadata, metaClient, timeline, viewConf, commonConfig), viewConf);
   }
 
   /**
@@ -178,7 +178,12 @@ public class FileSystemViewManager {
           new Class<?>[]{HoodieTableMetaClient.class, HoodieTimeline.class, HoodieMetaserverConfig.class},
           metaClient, timeline, metaClient.getMetaserverConfig());
     }
-    return new HoodieTableFileSystemView(tableMetadata, metaClient, timeline, viewConf.isIncrementalTimelineSyncEnabled());
+    return withLostWriteCheck(new HoodieTableFileSystemView(tableMetadata, metaClient, timeline, viewConf.isIncrementalTimelineSyncEnabled()), viewConf);
+  }
+
+  private static <V extends AbstractTableFileSystemView> V withLostWriteCheck(V view, FileSystemViewStorageConfig viewConf) {
+    view.setLostWriteCheckMode(viewConf.getLostWriteCheckMode());
+    return view;
   }
 
   private static HoodieTableMetadata getTableMetadata(HoodieEngineContext engineContext, HoodieTableMetaClient metaClient,
