@@ -131,7 +131,8 @@ public final class BucketLookupPartitioner implements HoodieLookupShuffleSupport
     }
     String key = bucketKeyProjection.project(joinKeys);
     if (key == null) {
-      return 0;
+      // These probes cannot match, so spread them across all subtasks to avoid skew.
+      return MathUtils.murmurHash(bucketKeyProjection.hashNonNullFields(joinKeys)) % parallelism;
     }
     int bucket = BucketIdentifier.getBucketId(key, hashFields, numBuckets);
     if (numBuckets >= parallelism) {

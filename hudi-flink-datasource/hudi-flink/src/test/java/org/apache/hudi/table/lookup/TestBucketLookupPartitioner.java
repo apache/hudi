@@ -62,7 +62,9 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.apache.hudi.keygen.constant.KeyGeneratorOptions.KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -123,8 +125,9 @@ class TestBucketLookupPartitioner {
         assertEquals(replicas.get(MathUtils.murmurHash(value.hashCode()) % replicas.size()), target);
       }
     }
-    assertEquals(0, shuffle.partition(new GenericRowData(1), parallelism));
-    assertEquals(0, shuffle.partition(GenericRowData.of(StringData.fromString("")), parallelism));
+    StringData empty = StringData.fromString("");
+    assertEquals(MathUtils.murmurHash(0) % parallelism, shuffle.partition(new GenericRowData(1), parallelism));
+    assertEquals(MathUtils.murmurHash(empty.hashCode()) % parallelism, shuffle.partition(GenericRowData.of(empty), parallelism));
   }
 
   @ParameterizedTest
@@ -160,8 +163,29 @@ class TestBucketLookupPartitioner {
     conf.set(FlinkOptions.INDEX_KEY_FIELD, "name");
     StringData empty = StringData.fromString("");
     BucketLookupPartitioner shuffle = assertMatchesWriter(row("id1", ""), 0, 1);
-    assertEquals(0, shuffle.partition(GenericRowData.of(empty, empty), NUM_BUCKETS));
-    assertEquals(0, shuffle.partition(GenericRowData.of(ROW.getString(0), null), NUM_BUCKETS));
+    int emptyHash = empty.hashCode();
+    assertEquals(MathUtils.murmurHash(31 * emptyHash + emptyHash) % NUM_BUCKETS,
+        shuffle.partition(GenericRowData.of(empty, empty), NUM_BUCKETS));
+    assertEquals(MathUtils.murmurHash(emptyHash) % NUM_BUCKETS, shuffle.partition(GenericRowData.of(null, empty), NUM_BUCKETS));
+    assertEquals(MathUtils.murmurHash(0) % NUM_BUCKETS, shuffle.partition(new GenericRowData(2), NUM_BUCKETS));
+  }
+
+  @Test
+  void testNullBucketKeySpreadsProbesByRemainingRecordKey() throws Exception {
+    conf.set(FlinkOptions.RECORD_KEY_FIELD, "uuid,name");
+    conf.set(FlinkOptions.INDEX_KEY_FIELD, "name");
+    BucketLookupPartitioner shuffle = InstantiationUtil.clone(create(1, 0));
+    Set<Integer> targets = new HashSet<>();
+    for (int i = 0; i < 64; i++) {
+      RowData key = GenericRowData.of(null, StringData.fromString("id" + i));
+      int target = shuffle.partition(key, 4);
+      targets.add(target);
+      for (RowKind kind : RowKind.values()) {
+        key.setRowKind(kind);
+        assertEquals(target, shuffle.partition(key, 4));
+      }
+    }
+    assertEquals(4, targets.size());
   }
 
   @ParameterizedTest
