@@ -26,8 +26,6 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 
-import java.io.Serializable;
-
 /**
  * Decides which Spark task preprocesses which source row: the pluggable prep balancing SPI, selected by
  * {@code hoodie.unstructured.embedding.prep.balance.strategy.class}.
@@ -40,7 +38,7 @@ import java.io.Serializable;
  * Implementations need a public no-arg constructor.
  */
 @PublicAPIClass(maturity = ApiMaturityLevel.EVOLVING)
-public interface RowBalancingStrategy extends Serializable {
+public interface RowBalancingStrategy {
 
   /**
    * The batch may be EMPTY, so an implementation must return no rows for it, never fail on it.

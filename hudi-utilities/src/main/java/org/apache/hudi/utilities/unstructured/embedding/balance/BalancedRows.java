@@ -44,7 +44,7 @@ public final class BalancedRows implements AutoCloseable {
   }
 
   /** Rows joined from {@code assignment}, which this object unpersists on {@link #close()}. */
-  public BalancedRows(JavaRDD<Row> rows, Dataset<Row> assignment) {
+  BalancedRows(JavaRDD<Row> rows, Dataset<Row> assignment) {
     this.rows = rows;
     this.assignment = Option.of(assignment);
   }
