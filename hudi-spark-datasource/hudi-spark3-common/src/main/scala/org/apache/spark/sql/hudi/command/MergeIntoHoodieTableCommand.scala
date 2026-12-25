@@ -48,6 +48,8 @@ import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils._
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig
 import org.apache.spark.sql.hudi.ProvidesHoodieConfig.{combineOptions, getPartitionPathFieldWriteConfig}
@@ -123,6 +125,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
   // The id each range checked source key column is projected under, kept across derivations of the input plan.
   // It is a new id, since Spark rejects an alias that reuses the id of an attribute and would drop the projection.
   private val rangeCheckedKeyIds = mutable.Map.empty[ExprId, ExprId]
+
+  override lazy val metrics: Map[String, SQLMetric] = HoodieCommandMetrics.metrics
 
   /**
    * The target table schema without hoodie meta fields.
@@ -415,6 +419,8 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       // Refresh the table in the catalog
       sparkSession.catalog.refreshTable(hoodieCatalogTable.table.qualifiedName)
     }
+    val sc = sparkSession.sparkContext
+    SQLMetrics.postDriverMetricUpdates(sc, sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY), metrics.values.toSeq)
 
     Seq.empty[Row]
   }
