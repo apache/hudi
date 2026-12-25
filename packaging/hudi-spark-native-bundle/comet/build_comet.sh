@@ -23,7 +23,8 @@
 # silently discarding the upstream change.
 #
 # Requirements: git, a Rust toolchain (rustup honors Comet's
-# rust-toolchain.toml), and JAVA_HOME pointing at JDK 17.
+# rust-toolchain.toml), and JAVA_HOME pointing at JDK 17. Linux builds also
+# need Python 3.10+ and curl for the native license resources.
 #
 #   COMET_BUILD_DIR   checkout/build location
 #                     (default: <this dir>/target/comet-build; cached in CI)
@@ -96,7 +97,19 @@ while read -r sha file; do
 done < "$DIR/OVERLAY_MANIFEST"
 
 cd "$BUILD_DIR"
+COMET_MVN_ARGS="-P$SPARK_PROFILE"
+if [[ $MAKE_TARGET == release-nogit ]]; then
+  # The pinned release-nogit recipe ignores COMET_FEATURES.
+  MAKE_TARGET=release
+  COMET_MVN_ARGS+=" -Dmaven.gitcommitid.skip=true"
+fi
+if [[ $(uname -s) == Linux ]]; then
+  export HUDI_NATIVE_LICENSES_DIR="$DIR/licenses"
+  python3 "$HUDI_NATIVE_LICENSES_DIR/prepare.py" "$PWD/dev/target"
+  (cd native && cargo fetch --locked)
+  COMET_MVN_ARGS+=" -Dhudi.native.license.phase=process-resources"
+fi
 ./mvnw -q -B versions:set -DnewVersion="$COMET_VERSION" -DgenerateBackupPoms=false -P"$SPARK_PROFILE"
-make "$MAKE_TARGET" PROFILES="-P$SPARK_PROFILE" COMET_FEATURES=contrib-hudi
+make "$MAKE_TARGET" PROFILES="$COMET_MVN_ARGS" COMET_FEATURES=contrib-hudi
 
 echo "Installed Comet $COMET_VERSION for $SPARK_PROFILE"

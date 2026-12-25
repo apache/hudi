@@ -68,16 +68,18 @@ export JAVA_HOME=<jdk-17>
 Requires git, JDK 17, and a Rust toolchain (rustup picks the version from
 Comet's `rust-toolchain.toml`). The checkout and build happen under
 `target/comet-build` by default (`COMET_BUILD_DIR` overrides; point it at a
-cached location in CI). `COMET_SPARK_PROFILE` selects the Comet Spark profile
+cached location in CI). Linux release builds also use Python 3.10+ and curl for the
+[native licenses](#native-licenses). `COMET_SPARK_PROFILE` selects the Comet Spark profile
 (default `spark-3.5`); the default `release` make target compiles for the build
 machine's CPU, so portable artifacts should use Comet's per-platform release
-targets via `COMET_MAKE_TARGET`.
+targets via `COMET_MAKE_TARGET`. For `release-nogit`, the script runs `release`
+with Git metadata disabled so the native build still enables `contrib-hudi`.
 
 The bundle then builds against the result with:
 
 ```bash
 mvn clean package -DskipTests -Dspark3.5 \
-  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261208 \
+  -Dcomet.hudi.build -Ddatafusion.comet.version=1.2.0-hudi-261216 \
   -pl packaging/hudi-spark-native-bundle -am
 ```
 
@@ -86,6 +88,29 @@ provider that extracts Hudi file slices at plan time) to the reactor and to the
 bundle. At runtime the native scan is off until
 `spark.comet.scan.hudi.enabled=true` is set; without it the bundle behaves
 exactly like one built against the published Comet.
+
+## Native licenses
+
+In the Linux bundle, `META-INF/LICENSE` points to the Rust license texts in
+`META-INF/LICENSE-binary`. `META-INF/NOTICE` includes upstream notices.
+`META-INF/hudi-native/<library-sha256>/` holds the Cargo package inventory
+and Rust standard library attributions.
+
+In `licenses/supplements.json`, mark a reviewed license source with `replaces`
+when cargo-about returns only a non-Apache-2.0 SPDX template. The value names
+the template being replaced. Each package version and template needs a match.
+Keep supplemental notices, copyright lines and vendored code declarations
+separate from these replacements.
+
+Run the offline tests and verifier from `packaging/hudi-spark-native-bundle`
+with Python 3.10+. The tests also require Git and JDK 17.
+If the sources JAR is present alongside the bundle, the verifier also checks
+that it contains no native libraries.
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 tests/verify_native_licenses.py target/hudi-spark3.5-native-bundle_2.12-1.3.0-SNAPSHOT.jar
+```
 
 ## Changing the integration
 
