@@ -38,12 +38,14 @@ import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.lsm.HoodieLsmFileGroupReader;
 import org.apache.hudi.common.table.read.lsm.LsmReaderUtils;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.source.ExpressionPredicates;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -125,6 +127,21 @@ public class FormatUtils {
     } catch (RuntimeException e) {
       reader.close();
       throw new HoodieException("Failed to get iterator from Lance reader: " + path, e);
+    }
+  }
+
+  public static ClosableIterator<RowData> getOrcRecordIterator(
+      String path,
+      HoodieSchema requestedSchema,
+      Configuration hadoopConf) throws IOException {
+    StoragePath storagePath = new StoragePath(path);
+    HoodieStorage storage = HoodieStorageUtils.getStorage(storagePath, HadoopFSUtils.getStorageConf(hadoopConf));
+    HoodieRowDataOrcReader reader = new HoodieRowDataOrcReader(storage, storagePath);
+    try {
+      return reader.getRowDataIterator(requestedSchema);
+    } catch (RuntimeException | IOException e) {
+      reader.close();
+      throw new HoodieException("Failed to get iterator from ORC reader: " + path, e);
     }
   }
 

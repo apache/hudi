@@ -26,7 +26,9 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.engine.TaskContextSupplier;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.CompactionOperation;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -151,10 +153,33 @@ public abstract class HoodieCompactor<T, I, K, O> implements Serializable {
         // Payload and HFile caching props are required here
         readerContextFactory = (ReaderContextFactory<T>) context.getReaderContextFactoryForWrite(metaClient, HoodieRecordType.AVRO, config.getProps());
       }
-      return context.parallelize(operations).map(
-              operation -> compact(config, operation, compactionInstantTime, readerContextFactory.getContext(), table, maxInstantTime, taskContextSupplier))
-          .flatMap(List::iterator);
+      boolean needsAvroForOrc = !metaClient.isMetadataTable()
+          && getEngineRecordType() == HoodieRecordType.SPARK
+          && operations.stream().anyMatch(op -> isOrcCompactionOutput(config, metaClient, op));
+      ReaderContextFactory<T> orcAvroReaderContextFactory = needsAvroForOrc
+          ? (ReaderContextFactory<T>) context.getReaderContextFactoryForWrite(metaClient, HoodieRecordType.AVRO, config.getProps())
+          : null;
+      return context.parallelize(operations).map(operation -> {
+        if (orcAvroReaderContextFactory != null && isOrcCompactionOutput(config, metaClient, operation)) {
+          return compact(config, operation, compactionInstantTime, orcAvroReaderContextFactory.getContext(),
+              table, maxInstantTime, taskContextSupplier, HoodieRecordType.AVRO);
+        }
+        return compact(config, operation, compactionInstantTime, readerContextFactory.getContext(),
+            table, maxInstantTime, taskContextSupplier, getEngineRecordType());
+      }).flatMap(List::iterator);
     }
+  }
+
+  private static boolean isOrcCompactionOutput(HoodieWriteConfig config,
+                                               HoodieTableMetaClient metaClient,
+                                               CompactionOperation operation) {
+    if (metaClient.getTableConfig().isMultipleBaseFileFormatsEnabled()
+        && !config.contains(HoodieWriteConfig.BASE_FILE_FORMAT)
+        && operation.getDataFileName().isPresent()
+        && !StringUtils.isNullOrEmpty(operation.getDataFileName().get())) {
+      return HoodieFileFormat.ORC.getFileExtension().equals(FSUtils.getFileExtension(operation.getDataFileName().get()));
+    }
+    return CommonClientUtils.getBaseFileFormat(config, metaClient.getTableConfig()) == HoodieFileFormat.ORC;
   }
 
   /**
@@ -167,8 +192,20 @@ public abstract class HoodieCompactor<T, I, K, O> implements Serializable {
                                    HoodieTable table,
                                    String maxInstantTime,
                                    TaskContextSupplier taskContextSupplier) throws IOException {
+    return compact(writeConfig, operation, instantTime, hoodieReaderContext, table,
+        maxInstantTime, taskContextSupplier, getEngineRecordType());
+  }
+
+  private List<WriteStatus> compact(HoodieWriteConfig writeConfig,
+                                    CompactionOperation operation,
+                                    String instantTime,
+                                    HoodieReaderContext hoodieReaderContext,
+                                    HoodieTable table,
+                                    String maxInstantTime,
+                                    TaskContextSupplier taskContextSupplier,
+                                    HoodieRecordType recordType) throws IOException {
     HoodieMergeHandle<T, ?, ?, ?> mergeHandle = HoodieMergeHandleFactory.create(writeConfig,
-        instantTime, table, operation, taskContextSupplier, hoodieReaderContext, maxInstantTime, getEngineRecordType());
+        instantTime, table, operation, taskContextSupplier, hoodieReaderContext, maxInstantTime, recordType);
     mergeHandle.doMerge();
     return mergeHandle.close();
   }

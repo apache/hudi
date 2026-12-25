@@ -26,6 +26,7 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.IOType;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.storage.StoragePath;
@@ -149,8 +150,17 @@ public abstract class HoodieAbstractMergeHandle<T, I, K, O> extends HoodieWriteH
     setWriteStatusPath();
   }
 
+  protected String resolveBaseFileExtension(String oldFileName) {
+    if (hoodieTable.getMetaClient().getTableConfig().isMultipleBaseFileFormatsEnabled()
+        && !config.contains(HoodieWriteConfig.BASE_FILE_FORMAT)
+        && !StringUtils.isNullOrEmpty(oldFileName)) {
+      return FSUtils.getFileExtension(oldFileName);
+    }
+    return getBaseFileExtension();
+  }
+
   protected String createNewFileName(String oldFileName) {
-    return FSUtils.makeBaseFileName(instantTime, writeToken, fileId, hoodieTable.getBaseFileExtension());
+    return FSUtils.makeBaseFileName(instantTime, writeToken, fileId, resolveBaseFileExtension(oldFileName));
   }
 
   protected void makeOldAndNewFilePaths(String partitionPath, String oldFileName, String newFileName) {

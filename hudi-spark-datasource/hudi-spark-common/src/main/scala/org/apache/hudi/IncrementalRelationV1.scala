@@ -214,9 +214,14 @@ class IncrementalRelationV1(val sqlContext: SQLContext,
       sqlContext.sparkContext.hadoopConfiguration.set(SparkInternalSchemaConverter.HOODIE_QUERY_SCHEMA, SerDeHelper.toJson(internalSchema))
       sqlContext.sparkContext.hadoopConfiguration.set(SparkInternalSchemaConverter.HOODIE_TABLE_PATH, metaClient.getBasePath.toString)
       sqlContext.sparkContext.hadoopConfiguration.set(SparkInternalSchemaConverter.HOODIE_VALID_COMMITS_LIST, validCommits)
-      val formatClassName = metaClient.getTableConfig.getBaseFileFormat match {
-        case HoodieFileFormat.PARQUET => LegacyHoodieParquetFileFormat.FILE_FORMAT_ID
-        case HoodieFileFormat.ORC => "orc"
+      val isMultipleBaseFileFormatsEnabled = metaClient.getTableConfig.isMultipleBaseFileFormatsEnabled
+      val formatClassName = if (isMultipleBaseFileFormatsEnabled) {
+        null
+      } else {
+        metaClient.getTableConfig.getBaseFileFormat match {
+          case HoodieFileFormat.PARQUET => LegacyHoodieParquetFileFormat.FILE_FORMAT_ID
+          case HoodieFileFormat.ORC => "orc"
+        }
       }
 
       // Fallback to full table scan if any of the following conditions matches:
@@ -278,15 +283,48 @@ class IncrementalRelationV1(val sqlContext: SQLContext,
 
             if (regularFileIdToFullPath.nonEmpty) {
               try {
-                df = df.union(sqlContext.read.options(sOpts)
-                  .schema(prunedSchema).format(formatClassName)
-                  // Setting time to the END_INSTANT_TIME, to avoid pathFilter filter out files incorrectly.
-                  .option(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key(), endInstantTime)
-                  .load(filteredRegularFullPaths.toList: _*)
-                  .filter(String.format("%s >= '%s'", HoodieRecord.COMMIT_TIME_METADATA_FIELD,
-                    commitsToReturn.head.requestedTime))
-                  .filter(String.format("%s <= '%s'", HoodieRecord.COMMIT_TIME_METADATA_FIELD,
-                    commitsToReturn.last.requestedTime)))
+                if (isMultipleBaseFileFormatsEnabled) {
+                  val pathsByFormat = filteredRegularFullPaths.groupBy(p =>
+                    HoodieFileFormat.fromFileExtension(FSUtils.getFileExtension(p)))
+                  pathsByFormat.foreach { case (fileFormat, paths) =>
+                    val formatDf = fileFormat match {
+                      case HoodieFileFormat.PARQUET =>
+                        sqlContext.read.options(sOpts)
+                          .schema(prunedSchema).format(LegacyHoodieParquetFileFormat.FILE_FORMAT_ID)
+                          .option(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key(), endInstantTime)
+                          .load(paths.toList: _*)
+                      case HoodieFileFormat.ORC =>
+                        sqlContext.read.options(sOpts)
+                          .schema(prunedSchema).format("orc")
+                          .option(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key(), endInstantTime)
+                          .load(paths.toList: _*)
+                      case HoodieFileFormat.LANCE | HoodieFileFormat.VORTEX =>
+                        sqlContext.sparkSession.read
+                          .format("hudi_v1")
+                          .schema(prunedSchema)
+                          .option(DataSourceReadOptions.READ_PATHS.key, paths.mkString(","))
+                          .option(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key(), endInstantTime)
+                          .load()
+                      case other =>
+                        throw new HoodieException(s"Unsupported base file format for incremental read: $other")
+                    }
+                    df = df.union(formatDf
+                      .filter(String.format("%s >= '%s'", HoodieRecord.COMMIT_TIME_METADATA_FIELD,
+                        commitsToReturn.head.requestedTime))
+                      .filter(String.format("%s <= '%s'", HoodieRecord.COMMIT_TIME_METADATA_FIELD,
+                        commitsToReturn.last.requestedTime)))
+                  }
+                } else {
+                  df = df.union(sqlContext.read.options(sOpts)
+                    .schema(prunedSchema).format(formatClassName)
+                    // Setting time to the END_INSTANT_TIME, to avoid pathFilter filter out files incorrectly.
+                    .option(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key(), endInstantTime)
+                    .load(filteredRegularFullPaths.toList: _*)
+                    .filter(String.format("%s >= '%s'", HoodieRecord.COMMIT_TIME_METADATA_FIELD,
+                      commitsToReturn.head.requestedTime))
+                    .filter(String.format("%s <= '%s'", HoodieRecord.COMMIT_TIME_METADATA_FIELD,
+                      commitsToReturn.last.requestedTime)))
+                }
               } catch {
                 case e: AnalysisException =>
                   if (e.getMessage.contains("Path does not exist")) {

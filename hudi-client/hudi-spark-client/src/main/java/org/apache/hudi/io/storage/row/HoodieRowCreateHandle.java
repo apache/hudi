@@ -43,6 +43,7 @@ import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
+import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.spark.sql.HoodieInternalRowUtils;
@@ -126,7 +127,7 @@ public class HoodieRowCreateHandle implements Serializable {
 
     String writeToken = getWriteToken(taskPartitionId, taskId, taskEpochId);
     String fileName = FSUtils.makeBaseFileName(instantTime, writeToken, this.fileId,
-        table.getBaseFileExtension());
+        CommonClientUtils.getBaseFileFormat(writeConfig, table.getMetaClient().getTableConfig()).getFileExtension());
     this.path = makeNewPath(storage, partitionPath, fileName, writeConfig);
 
     // Read from the TABLE config, not the write config -- see the note on BaseCreateHandle.

@@ -38,6 +38,11 @@ public class HoodieRowDataFileReaderFactory extends HoodieFileReaderFactory {
   }
 
   @Override
+  protected HoodieFileReader newOrcFileReader(StoragePath path) {
+    return new HoodieRowDataOrcReader(storage, path);
+  }
+
+  @Override
   protected HoodieFileReader newLanceFileReader(HoodieConfig hoodieConfig, StoragePath path) {
     return new HoodieRowDataLanceReader(path, hoodieConfig);
   }
