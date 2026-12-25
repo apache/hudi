@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.keygen.CustomAvroKeyGenerator.getPartitionPathFormatException;
@@ -85,7 +86,7 @@ public class CustomKeyGenerator extends BuiltinKeyGenerator {
           throw getPartitionPathFormatException();
         }
         String partitionPathField = fieldWithType[0];
-        CustomAvroKeyGenerator.PartitionKeyType keyType = CustomAvroKeyGenerator.PartitionKeyType.valueOf(fieldWithType[1].toUpperCase());
+        CustomAvroKeyGenerator.PartitionKeyType keyType = CustomAvroKeyGenerator.PartitionKeyType.valueOf(fieldWithType[1].toUpperCase(Locale.ROOT));
         switch (keyType) {
           case SIMPLE:
             return new SimpleKeyGenerator(config, partitionPathField);
