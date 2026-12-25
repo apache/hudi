@@ -118,6 +118,12 @@ public class HudiPageSource
         checkState(pageBuilder.isEmpty(), "PageBuilder is not empty at the beginning of a new page");
         while (recordIterator.hasNext()) {
             avroSerializer.buildRecordInPage(pageBuilder, recordIterator.next());
+            if (pageBuilder.isFull()) {
+                // Hand this page over and continue with the records that are left on the next call: a file group
+                // is larger than one page, and building all of it into a single page would hold the whole merged
+                // file group in memory and keep the first row from flowing downstream.
+                break;
+            }
         }
 
         Page newPage = pageBuilder.build();
