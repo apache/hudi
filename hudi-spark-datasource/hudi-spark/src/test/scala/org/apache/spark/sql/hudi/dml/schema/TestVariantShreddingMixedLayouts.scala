@@ -863,8 +863,6 @@ class TestVariantShreddingMixedLayouts extends HoodieSparkSqlTestBase with Varia
               DataSourceWriteOptions.RECORDKEY_FIELD.key -> "id",
               DataSourceWriteOptions.ORDERING_FIELDS.key -> "ts",
               DataSourceWriteOptions.KEYGENERATOR_CLASS_NAME.key -> classOf[NonpartitionedKeyGenerator].getName,
-              // The writer's default column-stats index is rejected by the bootstrap commit
-              // ("col stats is not supported with bootstrap operation"), as in TestDataSourceForBootstrap.
               HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "false")
 
             // METADATA_ONLY is the default bootstrap mode selector, so the data stays in srcPath.
