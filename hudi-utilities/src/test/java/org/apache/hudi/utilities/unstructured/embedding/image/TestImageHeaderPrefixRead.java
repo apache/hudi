@@ -25,11 +25,14 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -143,6 +146,26 @@ class TestImageHeaderPrefixRead {
     try (SeekableBlobImageInputStream in = new SeekableBlobImageInputStream(new FailingAfterBlob(png, 16), HEADER_MAX_BYTES)) {
       ImageHeaderException failed = assertThrows(ImageHeaderException.class, () -> ImageHeaderReader.read(in));
       assertTrue(BlobReadException.isStorageFailure(failed), "the header's own bytes failing is still the storage's: " + failed);
+    }
+  }
+
+  /**
+   * A request that timed out while the prefix is fetched is a storage failure like any other (it is an InterruptedIOException only
+   * by type); an interrupt stops the read.
+   */
+  @Test
+  void timeoutWhileFetchingThePrefixIsAStorageFailureAndAnInterruptIsNot() throws IOException {
+    byte[] png = ImageFixtures.image("png", 300, 200);
+    SocketTimeoutException timeout = new SocketTimeoutException("Read timed out");
+    try (SeekableBlobImageInputStream in = new SeekableBlobImageInputStream(new FailingAfterBlob(png, 4096, timeout), HEADER_MAX_BYTES)) {
+      assertEquals(300, ImageHeaderReader.read(in).getWidth(), "no reader asked for the bytes that timed out");
+    }
+    try (SeekableBlobImageInputStream in = new SeekableBlobImageInputStream(new FailingAfterBlob(png, 0, timeout), HEADER_MAX_BYTES)) {
+      assertSame(timeout, assertThrows(BlobReadException.class, in::read).getCause());
+    }
+    InterruptedIOException interrupt = new InterruptedIOException("interrupted");
+    try (SeekableBlobImageInputStream in = new SeekableBlobImageInputStream(new FailingAfterBlob(png, 4096, interrupt), HEADER_MAX_BYTES)) {
+      assertSame(interrupt, assertThrows(InterruptedIOException.class, in::read));
     }
   }
 
@@ -381,19 +404,25 @@ class TestImageHeaderPrefixRead {
     }
   }
 
-  /** A blob whose reads of any byte at or past {@code failAt} fail as a reset connection does. */
+  /** A blob whose reads of any byte at or past {@code failAt} fail, as a reset connection does unless another failure is given. */
   private static final class FailingAfterBlob extends CountingBlob {
     private final int failAt;
+    private final IOException failure;
 
     FailingAfterBlob(byte[] bytes, int failAt) {
+      this(bytes, failAt, new IOException("connection reset by peer"));
+    }
+
+    FailingAfterBlob(byte[] bytes, int failAt, IOException failure) {
       super(bytes);
       this.failAt = failAt;
+      this.failure = failure;
     }
 
     @Override
     public int read(byte[] buffer, int offset, int len) throws IOException {
       if (pos >= failAt) {
-        throw new IOException("connection reset by peer");
+        throw failure;
       }
       return super.read(buffer, offset, (int) Math.min(len, failAt - pos));
     }

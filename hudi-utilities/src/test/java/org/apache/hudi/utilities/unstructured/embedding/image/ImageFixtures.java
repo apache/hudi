@@ -95,30 +95,42 @@ public final class ImageFixtures {
     return bytes;
   }
 
-  /**
-   * An uncompressed RGB TIFF with ONE strip holding every row, the IFD written AFTER the pixel data (as libtiff writers place
-   * it), built by hand so the layout is exact: 8-byte header, strip, IFD, BitsPerSample array.
-   */
+  /** An uncompressed 8-bit RGB {@link #singleStripTiff(int, int, int, int, int, int, byte[])} of a gradient. */
   public static byte[] singleStripTiff(int width, int height) {
-    int stripBytes = width * height * 3;
-    int[][] tags = {{256, 4, width}, {257, 4, height}, {258, 3, -1}, {259, 3, 1}, {262, 3, 2}, {273, 4, 8}, {277, 3, 3},
-        {278, 4, height}, {279, 4, stripBytes}};
-    int ifdOffset = 8 + stripBytes;
-    int ifdSize = 2 + tags.length * 12 + 4;
-    java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(ifdOffset + ifdSize + 6).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-    out.put((byte) 'I').put((byte) 'I').putShort((short) 42).putInt(ifdOffset);
     BufferedImage image = gradient(width, height, BufferedImage.TYPE_INT_RGB);
+    byte[] strip = new byte[width * height * 3];
+    int pos = 0;
     for (int y = 0; y < height; y++) {
       for (int x = 0; x < width; x++) {
         int rgb = image.getRGB(x, y);
-        out.put((byte) (rgb >> 16)).put((byte) (rgb >> 8)).put((byte) rgb);
+        strip[pos++] = (byte) (rgb >> 16);
+        strip[pos++] = (byte) (rgb >> 8);
+        strip[pos++] = (byte) rgb;
       }
     }
+    return singleStripTiff(width, height, 3, 8, 2, 1, strip);
+  }
+
+  /**
+   * A TIFF whose ONE strip, stored as given, holds every row, the IFD written AFTER the pixel data (as libtiff writers place it),
+   * built by hand so the layout is exact: 8-byte header, strip, IFD, BitsPerSample array. Its chroma is not subsampled.
+   */
+  static byte[] singleStripTiff(int width, int height, int samples, int bitsPerSample, int photometric, int compression, byte[] strip) {
+    int[][] tags = {{256, 4, width}, {257, 4, height}, {258, 3, bitsPerSample}, {259, 3, compression}, {262, 3, photometric},
+        {273, 4, 8}, {277, 3, samples}, {278, 4, height}, {279, 4, strip.length}, {530, 3, 1}};
+    int ifdOffset = 8 + strip.length;
+    int ifdSize = 2 + tags.length * 12 + 4;
+    java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(ifdOffset + ifdSize + 2 * samples).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    out.put((byte) 'I').put((byte) 'I').putShort((short) 42).putInt(ifdOffset);
+    out.put(strip);
     out.putShort((short) tags.length);
     for (int[] tag : tags) {
       out.putShort((short) tag[0]).putShort((short) tag[1]);
-      if (tag[0] == 258) {
-        out.putInt(3).putInt(ifdOffset + ifdSize);
+      if (tag[0] == 258 && samples > 2) {
+        out.putInt(samples).putInt(ifdOffset + ifdSize);
+      } else if (tag[0] == 258 || tag[0] == 530) {
+        // one value per sample, or horizontal and vertical: up to two fit in the entry
+        out.putInt(tag[0] == 530 ? 2 : samples).putShort((short) tag[2]).putShort((short) tag[2]);
       } else if (tag[1] == 3) {
         out.putInt(1).putShort((short) tag[2]).putShort((short) 0);
       } else {
@@ -126,7 +138,9 @@ public final class ImageFixtures {
       }
     }
     out.putInt(0);
-    out.putShort((short) 8).putShort((short) 8).putShort((short) 8);
+    for (int i = 0; i < samples; i++) {
+      out.putShort((short) bitsPerSample);
+    }
     return out.array();
   }
 

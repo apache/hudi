@@ -93,6 +93,40 @@ class TestSeekableBlobImageInputStream {
     }
   }
 
+  /**
+   * A storage client may report its failure unchecked: with an IOException under it, it is a storage failure of a read or a seek as
+   * of the open; the data's own failure and a programming error pass through.
+   */
+  @Test
+  void uncheckedFailureOfAReadOrSeekIsClassifiedAsTheOpenIs() throws IOException {
+    HoodieIOException storage = new HoodieIOException("read failed", new IOException("connection reset"));
+    try (SeekableBlobImageInputStream in = failingWith(storage)) {
+      assertSame(storage, assertThrows(BlobReadException.class, in::read).getCause());
+      assertSame(storage, assertThrows(BlobReadException.class, () -> in.seek(3)).getCause());
+    }
+    for (RuntimeException other : new RuntimeException[] {new IllegalStateException("a bug"),
+        new HoodieIOException("short", new BlobTruncatedException("stored file shorter than its recorded range"))}) {
+      try (SeekableBlobImageInputStream in = failingWith(other)) {
+        assertSame(other, assertThrows(RuntimeException.class, in::read));
+        assertSame(other, assertThrows(RuntimeException.class, () -> in.seek(3)));
+      }
+    }
+  }
+
+  private static SeekableBlobImageInputStream failingWith(RuntimeException failure) {
+    return new SeekableBlobImageInputStream(new BytesBlob(new byte[10], Integer.MAX_VALUE) {
+      @Override
+      public int read(byte[] buffer, int offset, int len) {
+        throw failure;
+      }
+
+      @Override
+      public void seek(long pos) {
+        throw failure;
+      }
+    });
+  }
+
   /** A bare EOFException of the storage client (Hadoop's report of a dropped connection) is a storage failure. */
   @Test
   void bareStorageEndOfFileIsAStorageFailure() throws IOException {

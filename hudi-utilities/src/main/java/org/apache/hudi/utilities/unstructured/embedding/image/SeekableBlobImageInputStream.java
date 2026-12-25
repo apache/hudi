@@ -30,6 +30,7 @@ import javax.imageio.stream.ImageInputStreamImpl;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -56,15 +57,14 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
   static final int PREFIX_MAX_BYTES = 1024 * 1024;
   /**
    * The longest read ImageInputStreamImpl's primitive reads make (readLong). Such a read needs all its bytes in one call, so one
-   * the bound would cut fails with the bound's own exception; a longer (bulk) read is cut at the bound, as it always was.
+   * the bound would cut fails with the bound's own exception; a longer (bulk) read is cut at the bound.
    */
   static final int PRIMITIVE_READ_MAX_BYTES = 8;
   /** How many times over the bound a bounded stream serves in all, re-reads included (the JDK JPEG reader reads its header twice). */
   static final long REREAD_FACTOR = 4L;
   /**
    * The most separate ranges a bounded stream tracks to count distinct bytes. Past it the stream stops tracking (bounding the
-   * tracking's memory) and counts bytes served instead, re-reads included, as it did before distinct bytes were counted: never a
-   * stricter bound than that.
+   * tracking's memory) and counts bytes served instead, re-reads included.
    */
   static final int MAX_DISTINCT_RANGES = 65_536;
 
@@ -122,13 +122,7 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
     } catch (IOException e) {
       throw SourceFailures.isContentFailure(e) ? e : new BlobReadException(e);
     } catch (RuntimeException e) {
-      if (SourceFailures.isContentFailure(e)) {
-        throw e;
-      }
-      if (ExceptionUtil.isCausedBy(e, IOException.class)) {
-        throw new BlobReadException(e);
-      }
-      throw e;
+      throw uncheckedReadFailure(e);
     }
     return new SeekableBlobImageInputStream(blob);
   }
@@ -180,7 +174,7 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
    */
   private int boundedLength(int len) throws IOException {
     if (tracking && served.ranges() > MAX_DISTINCT_RANGES) {
-      // too scattered to track: from here the bound counts bytes served, re-reads included, never stricter than that
+      // too scattered to track: from here the bound counts bytes served, re-reads included
       tracking = false;
       served.clear();
     }
@@ -235,7 +229,7 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
 
   /**
    * Reads the blob at {@code pos}. A bounded stream seeks the blob there first unless it already is (its seeks are lazy); an
-   * unbounded one reads where its last seek left the blob, as it always has.
+   * unbounded one reads where its last seek left the blob.
    */
   private int readBlob(long pos, byte[] buffer, int offset, int len) throws IOException {
     int n;
@@ -254,6 +248,9 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
     } catch (IOException e) {
       blobPos = -1L;
       throw readFailure(e);
+    } catch (RuntimeException e) {
+      blobPos = -1L;
+      throw uncheckedReadFailure(e);
     }
     if (n > 0 && blobPos >= 0) {
       blobPos += n;
@@ -264,7 +261,7 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
   /**
    * Fetches the blob's leading bytes once, in one request. A failure or a short blob ends the prefix where it stopped, quietly: no
    * reader has asked for those bytes yet, and one that does reads them from the blob as it would have without a prefix, meeting
-   * the same failure. An interruption is not swallowed.
+   * the same failure. An interruption is not swallowed; a timed-out request is one only by type, and is treated as a failure.
    */
   private void fetchPrefix() throws IOException {
     if (prefix != null || prefixLimit == 0) {
@@ -289,7 +286,7 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
     } catch (IOException | RuntimeException e) {
       blobPos = -1L;
       SourceFailures.rethrowJvmFailure(e);
-      if (e instanceof InterruptedIOException || Thread.currentThread().isInterrupted()) {
+      if ((e instanceof InterruptedIOException && !(e instanceof SocketTimeoutException)) || Thread.currentThread().isInterrupted()) {
         throw e;
       }
     }
@@ -310,6 +307,9 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
       } catch (IOException e) {
         blobPos = -1L;
         throw readFailure(e);
+      } catch (RuntimeException e) {
+        blobPos = -1L;
+        throw uncheckedReadFailure(e);
       }
       blobPos = Math.min(pos, blob.length());
     }
@@ -323,6 +323,17 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
    */
   private IOException readFailure(IOException e) {
     return e instanceof BlobTruncatedException ? e : new BlobReadException(e);
+  }
+
+  /**
+   * An unchecked failure of the blob's open, read or seek: a {@link BlobReadException} when an {@link IOException} lies under it (a
+   * storage client reporting unchecked); a content failure of the stored input and a programming error are thrown unchanged.
+   */
+  private static BlobReadException uncheckedReadFailure(RuntimeException e) {
+    if (SourceFailures.isContentFailure(e) || !ExceptionUtil.isCausedBy(e, IOException.class)) {
+      throw e;
+    }
+    return new BlobReadException(e);
   }
 
   @Override

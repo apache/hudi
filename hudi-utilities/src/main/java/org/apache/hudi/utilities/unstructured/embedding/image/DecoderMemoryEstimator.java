@@ -45,7 +45,10 @@ import java.util.Arrays;
  * (BI_JPEG/BI_PNG), which a reader decodes at full size, is refused instead (the JDK readers report no image type for it):
  * <ul>
  *   <li>TIFF: the reader decodes a whole strip (or tile) at full resolution, then subsamples it: one strip/tile =
- *       {@code width x rowsPerStrip} (or {@code tileWidth x tileLength}) x bits per pixel / 8; a compressed strip/tile is
+ *       {@code rowsPerStrip} (or {@code tileLength}) rows of {@code ceil(width x bitsPerPixel / 8)} packed bytes, plus the raster
+ *       of 1, 2, 4 or 8 byte samples they are unpacked into, unless the packed bytes are that raster already (8-bit samples, or
+ *       one sample of 1, 2 or 4 bits). The packed bytes are held twice when the samples do not fill the raster's (12 bits), and
+ *       three times when a compressed strip/tile is converted from YCbCr (JPEG aside). A compressed strip/tile is
  *       read whole beside it, so the largest TileByteCounts (else StripByteCounts) entry is added, twice for the compressions
  *       whose decompressor reads it in units and then copies them into one array (LZW, PackBits, CCITT; below one unit the
  *       read is a single array, so 2 x over-counts by at most 1,024,000 B), once for the others (Deflate; JPEG and old JPEG,
@@ -100,6 +103,10 @@ final class DecoderMemoryEstimator {
   private static final int PNG_COLOR_TYPE_OFFSET = 25;
   /** The PNG reader's full-width rows: the current scanline, the prior scanline and the one-row raster. */
   private static final long PNG_ROW_COPIES = 3;
+  /** The packed bytes of a TIFF strip whose samples do not fill the raster's, and the reader's stream over them. */
+  private static final long TIFF_UNEVEN_PACKED_COPIES = 2;
+  /** A decompressed YCbCr TIFF strip, the reader's stream over it, and the RGB strip converted from it. */
+  private static final long TIFF_YCBCR_PACKED_COPIES = 3;
   private static final int PNG_COLOR_RGB = 2;
   private static final int PNG_COLOR_GRAY_ALPHA = 4;
   private static final int PNG_COLOR_RGBA = 6;
@@ -161,25 +168,39 @@ final class DecoderMemoryEstimator {
   }
 
   /**
-   * Long.MAX_VALUE when the product overflows a long: the tile dimensions are 32-bit header values that the image's checked width
-   * and height do not bound, and a wrapped product must reach the budget refusal, not slip under it.
+   * Long.MAX_VALUE when a product overflows a long: the tile dimensions and sample sizes are header values that the image's checked
+   * width and height do not bound, and a wrapped product must reach the budget refusal, not slip under it.
    */
   private static long tiffStripOrTile(IIOMetadata metadata, ImageHeader header) throws IOException {
     TIFFDirectory directory = TIFFDirectory.createFromMetadata(metadata);
-    long bitsPerPixel = bitsPerPixel(directory);
     TIFFField tileWidth = directory.getTIFFField(BaselineTIFFTagSet.TAG_TILE_WIDTH);
     TIFFField tileLength = directory.getTIFFField(BaselineTIFFTagSet.TAG_TILE_LENGTH);
     try {
-      long pixels;
+      long width = header.getWidth();
+      long rows;
       if (tileWidth != null && tileLength != null) {
-        pixels = Math.multiplyExact(tileWidth.getAsLong(0), tileLength.getAsLong(0));
+        width = tileWidth.getAsLong(0);
+        rows = tileLength.getAsLong(0);
       } else {
         TIFFField rowsPerStrip = directory.getTIFFField(BaselineTIFFTagSet.TAG_ROWS_PER_STRIP);
-        long rows = rowsPerStrip == null ? header.getHeight() : Math.min(rowsPerStrip.getAsLong(0), header.getHeight());
-        pixels = header.getWidth() * rows;
+        rows = rowsPerStrip == null ? header.getHeight() : Math.min(rowsPerStrip.getAsLong(0), header.getHeight());
       }
-      long decoded = Math.addExact(Math.multiplyExact(pixels, bitsPerPixel), 7) / 8;
-      return Math.addExact(decoded, Math.multiplyExact(compressedCopies(directory), largestByteCount(directory, decoded)));
+      long samples = tiffValue(directory, BaselineTIFFTagSet.TAG_SAMPLES_PER_PIXEL, 1);
+      long[] bits = bitsPerSample(directory);
+      long bitsPerPixel = bits.length < samples ? Math.multiplyExact(bits[0], samples) : Arrays.stream(bits, 0, (int) samples).sum();
+      long packed = Math.multiplyExact(rows, Math.addExact(Math.multiplyExact(width, bitsPerPixel), 7) / 8);
+      long rasterBytesPerSample = rasterBytesPerSample(bits, samples);
+      long raster = Math.multiplyExact(Math.multiplyExact(rows, width), samples * rasterBytesPerSample);
+      long compressedCopies = compressedCopies(directory);
+      long packedCopies = 1;
+      if (compressedCopies > 0 && tiffValue(directory, BaselineTIFFTagSet.TAG_PHOTOMETRIC_INTERPRETATION, -1)
+          == BaselineTIFFTagSet.PHOTOMETRIC_INTERPRETATION_Y_CB_CR) {
+        packedCopies = TIFF_YCBCR_PACKED_COPIES;
+      } else if (rasterBytesPerSample > 0 && Arrays.stream(bits).anyMatch(sampleBits -> sampleBits != 8 * rasterBytesPerSample)) {
+        packedCopies = TIFF_UNEVEN_PACKED_COPIES;
+      }
+      long compressed = Math.multiplyExact(compressedCopies, largestByteCount(directory, packed));
+      return Math.addExact(Math.addExact(Math.multiplyExact(packedCopies, packed), raster), compressed);
     } catch (ArithmeticException e) {
       return Long.MAX_VALUE;
     }
@@ -191,9 +212,7 @@ final class DecoderMemoryEstimator {
    * PackBits, CCITT RLE / T.4 / T.6), 1 for every other compression (Deflate, JPEG, old JPEG and any other).
    */
   private static long compressedCopies(TIFFDirectory directory) {
-    TIFFField field = directory.getTIFFField(BaselineTIFFTagSet.TAG_COMPRESSION);
-    int compression = field == null ? BaselineTIFFTagSet.COMPRESSION_NONE : field.getAsInt(0);
-    switch (compression) {
+    switch ((int) tiffValue(directory, BaselineTIFFTagSet.TAG_COMPRESSION, BaselineTIFFTagSet.COMPRESSION_NONE)) {
       case BaselineTIFFTagSet.COMPRESSION_NONE:
         return 0;
       case BaselineTIFFTagSet.COMPRESSION_LZW:
@@ -291,21 +310,31 @@ final class DecoderMemoryEstimator {
         | (bytes[offset + 3] & 0xffL) << 24;
   }
 
-  private static long bitsPerPixel(TIFFDirectory directory) {
-    TIFFField bits = directory.getTIFFField(BaselineTIFFTagSet.TAG_BITS_PER_SAMPLE);
-    TIFFField samples = directory.getTIFFField(BaselineTIFFTagSet.TAG_SAMPLES_PER_PIXEL);
-    long samplesPerPixel = samples == null ? 1 : samples.getAsLong(0);
-    if (bits == null) {
-      return samplesPerPixel;
+  private static long tiffValue(TIFFDirectory directory, int tag, long absent) {
+    TIFFField field = directory.getTIFFField(tag);
+    return field == null ? absent : field.getAsLong(0);
+  }
+
+  /** The BitsPerSample values as declared, which may be fewer than the samples; one bit when absent. */
+  private static long[] bitsPerSample(TIFFDirectory directory) {
+    TIFFField field = directory.getTIFFField(BaselineTIFFTagSet.TAG_BITS_PER_SAMPLE);
+    long[] bits = new long[field == null ? 1 : field.getCount()];
+    for (int i = 0; i < bits.length; i++) {
+      bits[i] = field == null ? 1 : field.getAsLong(i);
     }
-    if (bits.getCount() >= samplesPerPixel) {
-      long sum = 0;
-      for (int i = 0; i < samplesPerPixel; i++) {
-        sum += bits.getAsLong(i);
-      }
-      return sum;
+    return bits;
+  }
+
+  /**
+   * The bytes per sample of the raster the reader unpacks a strip/tile into; 0 when it decodes into that raster directly. RGB samples
+   * of few bits (5-6-5) share one raster element, which this over-counts.
+   */
+  private static long rasterBytesPerSample(long[] bits, long samples) {
+    long widest = Arrays.stream(bits).max().getAsLong();
+    if (Arrays.stream(bits).allMatch(sampleBits -> sampleBits == 8) || (samples == 1 && (widest == 1 || widest == 2 || widest == 4))) {
+      return 0;
     }
-    return bits.getAsLong(0) * samplesPerPixel;
+    return widest <= 8 ? 1 : widest <= 16 ? 2 : widest <= 32 ? 4 : 8;
   }
 
   private static long progressiveJpegCoefficients(IIOMetadata metadata, ImageHeader header) {
