@@ -20,9 +20,6 @@ package org.apache.hudi.utilities.unstructured.embedding.image;
 
 import org.apache.hudi.utilities.unstructured.embedding.source.BlobReadException;
 
-import org.w3c.dom.NamedNodeMap;
-import org.w3c.dom.Node;
-
 import javax.imageio.ImageReader;
 import javax.imageio.metadata.IIOMetadata;
 import javax.imageio.plugins.tiff.BaselineTIFFTagSet;
@@ -41,7 +38,8 @@ import java.util.Arrays;
  * are the ones the header DECLARES: Deflate allocates the declared byte count before reading a byte, and the other readers
  * read up to it (at or above one 1,024,000-byte unit, the staggered read of LZW, PackBits, CCITT and BMP RLE allocates its units
  * as the data arrives, so a declared size beyond the data costs only what is read). For the terms below the estimate is an upper
- * bound of the reader's own arrays; it does not count JPEG-in-TIFF tables, and a BMP whose bitmap is an embedded JPEG or PNG
+ * bound of the reader's own arrays; it does not count the tables or, for a progressive JPEG,
+ * the coefficients of a JPEG-compressed TIFF strip, nor the metadata chunks an indexed PNG's reader keeps, and a BMP whose bitmap is an embedded JPEG or PNG
  * (BI_JPEG/BI_PNG), which a reader decodes at full size, is refused instead (the JDK readers report no image type for it):
  * <ul>
  *   <li>TIFF: the reader decodes a whole strip (or tile) at full resolution, then subsamples it: one strip/tile =
@@ -51,7 +49,7 @@ import java.util.Arrays;
  *       three times when a compressed strip/tile is converted from YCbCr (JPEG aside). A compressed strip/tile is
  *       read whole beside it, so the largest TileByteCounts (else StripByteCounts) entry is added, twice for the compressions
  *       whose decompressor reads it in units and then copies them into one array (LZW, PackBits, CCITT; below one unit the
- *       read is a single array, so 2 x over-counts by at most 1,024,000 B), once for the others (Deflate; JPEG and old JPEG,
+ *       read is a single array, so 2 x over-counts by at most 1,024,000 B; CCITT adds two rows of 4-byte color changes), once for the others (Deflate; JPEG and old JPEG,
  *       whose tables, typically under 1 KiB, are not counted);</li>
  *   <li>BMP BI_RLE8 / BI_RLE4: the reader reads the whole compressed bitmap in units and copies them into one array before
  *       decoding a row: 2 x the bitmap size, the info header's imageSize or, when that is 0, bfSize - bfOffBits, plus a
@@ -63,17 +61,19 @@ import java.util.Arrays;
  *       (measured on JDK 11 and 17: 3.00 x the row for every non-interlaced color type and depth): 3 x
  *       {@code ceil(width x samplesPerPixel x bitDepth / 8)}; an interlaced image decodes its passes one after another, each
  *       pass's rows released before the next, and its widest pass is the full width;</li>
- *   <li>progressive JPEG (SOF2): libjpeg keeps every DCT coefficient of the image: per component
+ *   <li>JPEG with more than one scan (progressive, or a first scan without all components): libjpeg keeps every DCT coefficient of the image: per component
  *       {@code ceil(componentWidth / 8) x ceil(componentHeight / 8)} blocks of 64 two-byte coefficients (native memory);</li>
  *   <li>GIF: one byte per source-row pixel;</li>
- *   <li>anything else: 0 (baseline JPEG has no whole-image coefficient buffer).</li>
+ *   <li>anything else: 0 (a single-scan JPEG has no whole-image coefficient buffer).</li>
  * </ul>
  */
 final class DecoderMemoryEstimator {
 
-  private static final String JPEG_METADATA_FORMAT = "javax_imageio_jpeg_image_1.0";
-  /** SOF process of a progressive JPEG in the JDK's JPEG metadata. */
-  private static final String PROGRESSIVE_PROCESS = "2";
+  /** JPEG markers: the first frame header (SOF0), the progressive one (SOF2), the last (SOF15), and the start of a scan (SOS). */
+  private static final int JPEG_SOF0 = 0xC0;
+  private static final int JPEG_SOF2 = 0xC2;
+  private static final int JPEG_SOF15 = 0xCF;
+  private static final int JPEG_SOS = 0xDA;
   private static final int BLOCK = 8;
   private static final long BYTES_PER_BLOCK = 64L * 2;
   /** BMP header bytes read: the file header (14) and the info header up to its imageSize field. */
@@ -107,6 +107,8 @@ final class DecoderMemoryEstimator {
   private static final long TIFF_UNEVEN_PACKED_COPIES = 2;
   /** A decompressed YCbCr TIFF strip, the reader's stream over it, and the RGB strip converted from it. */
   private static final long TIFF_YCBCR_PACKED_COPIES = 3;
+  /** The CCITT decompressor's color changes of the current and the prior row, an int each per pixel and one more. */
+  private static final long TIFF_CCITT_CHANGE_BYTES = 2L * Integer.BYTES;
   private static final int PNG_COLOR_RGB = 2;
   private static final int PNG_COLOR_GRAY_ALPHA = 4;
   private static final int PNG_COLOR_RGBA = 6;
@@ -153,7 +155,7 @@ final class DecoderMemoryEstimator {
       return tiffStripOrTile(reader.getImageMetadata(0), header);
     }
     if ("jpeg".equals(header.getFormat())) {
-      return progressiveJpegCoefficients(reader.getImageMetadata(0), header);
+      return jpegCoefficients((ImageInputStream) reader.getInput(), header);
     }
     if ("bmp".equals(header.getFormat())) {
       return bmpBitmapOrRow(prefix, header);
@@ -176,14 +178,11 @@ final class DecoderMemoryEstimator {
     TIFFField tileWidth = directory.getTIFFField(BaselineTIFFTagSet.TAG_TILE_WIDTH);
     TIFFField tileLength = directory.getTIFFField(BaselineTIFFTagSet.TAG_TILE_LENGTH);
     try {
-      long width = header.getWidth();
-      long rows;
-      if (tileWidth != null && tileLength != null) {
-        width = tileWidth.getAsLong(0);
-        rows = tileLength.getAsLong(0);
-      } else {
-        TIFFField rowsPerStrip = directory.getTIFFField(BaselineTIFFTagSet.TAG_ROWS_PER_STRIP);
-        rows = rowsPerStrip == null ? header.getHeight() : Math.min(rowsPerStrip.getAsLong(0), header.getHeight());
+      // as the reader resolves them: each tile tag counts on its own, and only without a tile width do the rows end at the image's
+      long width = tileWidth == null ? header.getWidth() : tileWidth.getAsLong(0);
+      long rows = tileLength == null ? tiffValue(directory, BaselineTIFFTagSet.TAG_ROWS_PER_STRIP, header.getHeight()) : tileLength.getAsLong(0);
+      if (tileWidth == null) {
+        rows = Math.min(rows, header.getHeight());
       }
       long samples = tiffValue(directory, BaselineTIFFTagSet.TAG_SAMPLES_PER_PIXEL, 1);
       long[] bits = bitsPerSample(directory);
@@ -191,15 +190,20 @@ final class DecoderMemoryEstimator {
       long packed = Math.multiplyExact(rows, Math.addExact(Math.multiplyExact(width, bitsPerPixel), 7) / 8);
       long rasterBytesPerSample = rasterBytesPerSample(bits, samples);
       long raster = Math.multiplyExact(Math.multiplyExact(rows, width), samples * rasterBytesPerSample);
-      long compressedCopies = compressedCopies(directory);
+      int compression = (int) tiffValue(directory, BaselineTIFFTagSet.TAG_COMPRESSION, BaselineTIFFTagSet.COMPRESSION_NONE);
       long packedCopies = 1;
-      if (compressedCopies > 0 && tiffValue(directory, BaselineTIFFTagSet.TAG_PHOTOMETRIC_INTERPRETATION, -1)
+      if (compression != BaselineTIFFTagSet.COMPRESSION_NONE && compression != BaselineTIFFTagSet.COMPRESSION_JPEG
+          && compression != BaselineTIFFTagSet.COMPRESSION_OLD_JPEG && tiffValue(directory, BaselineTIFFTagSet.TAG_PHOTOMETRIC_INTERPRETATION, -1)
           == BaselineTIFFTagSet.PHOTOMETRIC_INTERPRETATION_Y_CB_CR) {
         packedCopies = TIFF_YCBCR_PACKED_COPIES;
       } else if (rasterBytesPerSample > 0 && Arrays.stream(bits).anyMatch(sampleBits -> sampleBits != 8 * rasterBytesPerSample)) {
         packedCopies = TIFF_UNEVEN_PACKED_COPIES;
       }
-      long compressed = Math.multiplyExact(compressedCopies, largestByteCount(directory, packed));
+      long compressed = Math.multiplyExact(compressedCopies(compression), largestByteCount(directory, packed));
+      if (compression == BaselineTIFFTagSet.COMPRESSION_CCITT_RLE || compression == BaselineTIFFTagSet.COMPRESSION_CCITT_T_4
+          || compression == BaselineTIFFTagSet.COMPRESSION_CCITT_T_6) {
+        compressed = Math.addExact(compressed, Math.multiplyExact(TIFF_CCITT_CHANGE_BYTES, width + 1));
+      }
       return Math.addExact(Math.addExact(Math.multiplyExact(packedCopies, packed), raster), compressed);
     } catch (ArithmeticException e) {
       return Long.MAX_VALUE;
@@ -211,8 +215,8 @@ final class DecoderMemoryEstimator {
    * buffer), 2 for the readers of the whole strip in units then one copy ({@code ReaderUtil.staggeredReadByteStream}: LZW,
    * PackBits, CCITT RLE / T.4 / T.6), 1 for every other compression (Deflate, JPEG, old JPEG and any other).
    */
-  private static long compressedCopies(TIFFDirectory directory) {
-    switch ((int) tiffValue(directory, BaselineTIFFTagSet.TAG_COMPRESSION, BaselineTIFFTagSet.COMPRESSION_NONE)) {
+  private static long compressedCopies(int compression) {
+    switch (compression) {
       case BaselineTIFFTagSet.COMPRESSION_NONE:
         return 0;
       case BaselineTIFFTagSet.COMPRESSION_LZW:
@@ -337,43 +341,73 @@ final class DecoderMemoryEstimator {
     return widest <= 8 ? 1 : widest <= 16 ? 2 : widest <= 32 ? 4 : 8;
   }
 
-  private static long progressiveJpegCoefficients(IIOMetadata metadata, ImageHeader header) {
-    Node sof = find(metadata.getAsTree(JPEG_METADATA_FORMAT), "sof");
-    if (sof == null || !PROGRESSIVE_PROCESS.equals(attribute(sof, "process"))) {
-      return 0;
+  /**
+   * The coefficients libjpeg keeps of a JPEG with more than one scan, from the segments ahead of the first scan. The reader's own
+   * metadata is not used: building it reads the whole file, and fails on files that decode (Exif ahead of the JFIF segment).
+   */
+  private static long jpegCoefficients(ImageInputStream in, ImageHeader header) throws IOException {
+    boolean progressive = false;
+    int[] horizontal = new int[0];
+    int[] vertical = new int[0];
+    in.mark();
+    try {
+      // the start of the file, or of the image the reader found behind a datastream of tables only
+      in.seek(in.getFlushedPosition());
+      while (true) {
+        int marker = nextJpegMarker(in);
+        if (marker < JPEG_SOF0 || (marker > JPEG_SOF15 && marker < JPEG_SOS)) {
+          // no segment follows: the start of the image, a restart, a fill byte
+          continue;
+        }
+        long end = in.getStreamPosition() + in.readUnsignedShort();
+        if (marker == JPEG_SOS) {
+          boolean oneScan = !progressive && in.readUnsignedByte() == horizontal.length;
+          return oneScan ? 0 : coefficientBytes(horizontal, vertical, header);
+        }
+        // 0xC4, 0xC8 and 0xCC in this range are no frame headers
+        if (marker <= JPEG_SOF15 && marker % 4 != 0 || marker == JPEG_SOF0) {
+          progressive = marker == JPEG_SOF2;
+          // the precision, the height and the width
+          in.skipBytes(5);
+          horizontal = new int[in.readUnsignedByte()];
+          vertical = new int[horizontal.length];
+          for (int i = 0; i < horizontal.length; i++) {
+            in.readUnsignedByte();
+            int factors = in.readUnsignedByte();
+            horizontal[i] = factors >> 4;
+            vertical[i] = factors & 0xf;
+            in.readUnsignedByte();
+          }
+        }
+        in.seek(end);
+      }
+    } finally {
+      in.reset();
     }
-    int maxH = 1;
-    int maxV = 1;
-    for (Node component = sof.getFirstChild(); component != null; component = component.getNextSibling()) {
-      maxH = Math.max(maxH, Integer.parseInt(attribute(component, "HsamplingFactor")));
-      maxV = Math.max(maxV, Integer.parseInt(attribute(component, "VsamplingFactor")));
+  }
+
+  /** The code of the next marker: the byte after a run of 0xFF; bytes ahead of it are skipped, as the decoder does. */
+  private static int nextJpegMarker(ImageInputStream in) throws IOException {
+    while (in.readUnsignedByte() != 0xff) {
+      // not a marker yet
     }
+    int code;
+    do {
+      code = in.readUnsignedByte();
+    } while (code == 0xff);
+    return code;
+  }
+
+  private static long coefficientBytes(int[] horizontal, int[] vertical, ImageHeader header) {
+    int maxH = Arrays.stream(horizontal).max().orElse(1);
+    int maxV = Arrays.stream(vertical).max().orElse(1);
     long blocks = 0;
-    for (Node component = sof.getFirstChild(); component != null; component = component.getNextSibling()) {
-      long width = ceilDiv((long) header.getWidth() * Integer.parseInt(attribute(component, "HsamplingFactor")), maxH);
-      long height = ceilDiv((long) header.getHeight() * Integer.parseInt(attribute(component, "VsamplingFactor")), maxV);
+    for (int i = 0; i < horizontal.length; i++) {
+      long width = ceilDiv((long) header.getWidth() * horizontal[i], maxH);
+      long height = ceilDiv((long) header.getHeight() * vertical[i], maxV);
       blocks += ceilDiv(width, BLOCK) * ceilDiv(height, BLOCK);
     }
     return blocks * BYTES_PER_BLOCK;
-  }
-
-  private static Node find(Node node, String name) {
-    if (name.equals(node.getNodeName())) {
-      return node;
-    }
-    for (Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
-      Node found = find(child, name);
-      if (found != null) {
-        return found;
-      }
-    }
-    return null;
-  }
-
-  private static String attribute(Node node, String name) {
-    NamedNodeMap attributes = node.getAttributes();
-    Node value = attributes == null ? null : attributes.getNamedItem(name);
-    return value == null ? null : value.getNodeValue();
   }
 
   private static long ceilDiv(long value, long divisor) {

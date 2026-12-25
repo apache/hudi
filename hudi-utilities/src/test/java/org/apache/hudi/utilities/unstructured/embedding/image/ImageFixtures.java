@@ -166,6 +166,14 @@ public final class ImageFixtures {
     });
   }
 
+  /** A black bilevel TIFF whose strips are compressed with {@code compression} (a JDK TIFF writer type, e.g. "CCITT T.6"). */
+  static byte[] bilevelTiff(int width, int height, String compression) {
+    return write(new BufferedImage(width, height, BufferedImage.TYPE_BYTE_BINARY), "tiff", param -> {
+      param.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
+      param.setCompressionType(compression);
+    });
+  }
+
   private static byte[] write(BufferedImage image, String format,
                               java.util.function.Consumer<javax.imageio.ImageWriteParam> configure) {
     javax.imageio.ImageWriter writer = ImageIO.getImageWritersByFormatName(format).next();

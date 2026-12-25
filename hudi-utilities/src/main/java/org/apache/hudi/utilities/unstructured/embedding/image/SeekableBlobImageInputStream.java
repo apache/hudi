@@ -24,6 +24,7 @@ import org.apache.hudi.utilities.unstructured.embedding.source.BlobReferenceExce
 import org.apache.hudi.utilities.unstructured.embedding.source.BlobTruncatedException;
 import org.apache.hudi.utilities.unstructured.embedding.source.SeekableBlob;
 import org.apache.hudi.utilities.unstructured.embedding.source.SourceFailures;
+import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy.IoStep;
 
 import javax.imageio.stream.ImageInputStreamImpl;
 
@@ -99,12 +100,6 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
     this(blob, Long.MAX_VALUE);
   }
 
-  /** Opens the seekable blob of a stored input; the storage access {@link #openStoredInput} wraps. */
-  @FunctionalInterface
-  public interface SeekableBlobOpener {
-    SeekableBlob open() throws IOException;
-  }
-
   /**
    * Opens a STORED input through {@code opener}, with no bound on the bytes the stream serves. No image byte has been decoded when
    * the open runs, so a failure it raises is the storage's or the stored input's, never the image's: a checked {@link IOException}
@@ -115,10 +110,10 @@ public class SeekableBlobImageInputStream extends ImageInputStreamImpl {
    * missing; a stored object shorter than its recorded offset, {@link BlobTruncatedException}), which the caller classifies,
    * and a {@link RuntimeException} with no {@link IOException} under it (a programming error).
    */
-  public static SeekableBlobImageInputStream openStoredInput(SeekableBlobOpener opener) throws IOException {
+  public static SeekableBlobImageInputStream openStoredInput(IoStep<SeekableBlob> opener) throws IOException {
     SeekableBlob blob;
     try {
-      blob = opener.open();
+      blob = opener.run();
     } catch (IOException e) {
       throw SourceFailures.isContentFailure(e) ? e : new BlobReadException(e);
     } catch (RuntimeException e) {
