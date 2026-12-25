@@ -592,6 +592,120 @@ class TestPartialUpdateForMergeInto extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test MERGE INTO with update clauses that assign different fields on COW table") {
+    testUpdateClausesAssigningDifferentFields("cow")
+  }
+
+  test("Test MERGE INTO with update clauses that assign different fields on MOR table") {
+    testUpdateClausesAssigningDifferentFields("mor")
+  }
+
+  def testUpdateClausesAssigningDifferentFields(tableType: String): Unit = {
+    // Partial updates write the records of a statement with one schema, so the clauses cannot each write the fields
+    // they assign alone. The clauses of a MOR table keep the other fields of the record the way a COW table does.
+    Seq(
+      // The clauses assign `name, ts` and `price, ts`, fewer fields than the table has
+      ("""when matched and s.op = 'name' then update set name = s.name, ts = s.ts
+         |when matched then update set price = s.price, ts = s.ts""".stripMargin),
+      // Together the clauses assign every field of the table, each assigns only some of them
+      ("""when matched and s.op = 'name' then update set id = s.id, name = s.name, ts = s.ts
+         |when matched then update set id = s.id, price = s.price, ts = s.ts""".stripMargin)
+    ).foreach { clauses =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val basePath = tmp.getCanonicalPath + "/" + tableName
+        withSQLConf(DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key() -> "true") {
+          spark.sql(
+            s"""
+               |create table $tableName (id int, name string, price int, ts int) using hudi
+               |tblproperties (type = '$tableType', primaryKey = 'id', orderingFields = 'ts')
+               |location '$basePath'
+          """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'old-1', 10, 100), (2, 'old-2', 20, 100)")
+
+          spark.sql(
+            s"""
+               |merge into $tableName t
+               |using (select * from values (1, 'new-1', cast(null as int), 200, 'name'),
+               |  (2, cast(null as string), 99, 200, 'price') as s(id, name, price, ts, op)) as s
+               |on t.id = s.id
+               |$clauses
+               |""".stripMargin)
+
+          checkAnswer(s"select id, name, price, ts from $tableName order by id")(
+            Seq(1, "new-1", 10, 200),
+            Seq(2, "old-2", 99, 200)
+          )
+          if (tableType == "mor") {
+            // The records are not written as partial updates, as a clause cannot tell the fields it leaves out
+            validateLogBlock(basePath, 1, Seq(Seq("id", "name", "price", "ts")), false)
+          }
+        }
+      }
+    }
+  }
+
+  test("Test partial update with MOR and update clauses that assign the same fields") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val basePath = tmp.getCanonicalPath + "/" + tableName
+      withSQLConf(DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key() -> "true") {
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, price int, ts int) using hudi
+             |tblproperties (type = 'mor', primaryKey = 'id', orderingFields = 'ts')
+             |location '$basePath'
+          """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'old-1', 10, 100), (2, 'old-2', 20, 100)")
+
+        spark.sql(
+          s"""
+             |merge into $tableName t
+             |using (select * from values (1, 'new-1', 'alt-1', 200, 'name'),
+             |  (2, 'new-2', 'alt-2', 200, 'alt') as s(id, name, alt, ts, op)) as s
+             |on t.id = s.id
+             |when matched and s.op = 'name' then update set name = s.name, ts = s.ts
+             |when matched then update set name = s.alt, ts = s.ts
+             |""".stripMargin)
+
+        checkAnswer(s"select id, name, price, ts from $tableName order by id")(
+          Seq(1, "new-1", 10, 200),
+          Seq(2, "alt-2", 20, 200)
+        )
+        // Clauses that assign the same fields are still written as partial updates
+        validateLogBlock(basePath, 1, Seq(Seq("name", "ts")), true)
+      }
+    }
+  }
+
+  test("Test MERGE INTO with update clauses that assign different fields on MOR table without record key") {
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      withSQLConf(DataSourceWriteOptions.ENABLE_MERGE_INTO_PARTIAL_UPDATES.key() -> "true") {
+        spark.sql(
+          s"""
+             |create table $tableName (id int, name string, price int, ts int) using hudi
+             |tblproperties (type = 'mor', orderingFields = 'ts')
+             |location '${tmp.getCanonicalPath}/$tableName'
+          """.stripMargin)
+        spark.sql(s"insert into $tableName values (1, 'old-1', 10, 100), (2, 'old-2', 20, 100)")
+
+        checkExceptionContain(
+          s"""
+             |merge into $tableName t
+             |using (select 1 as id, 'new-1' as name, 11 as price, 200 as ts) s
+             |on t.id = s.id
+             |when matched and s.id = 1 then update set name = s.name, ts = s.ts
+             |when matched then update set price = s.price, ts = s.ts
+             |""".stripMargin)("assign different fields")
+        checkAnswer(s"select id, name, price, ts from $tableName order by id")(
+          Seq(1, "old-1", 10, 100),
+          Seq(2, "old-2", 20, 100)
+        )
+      }
+    }
+  }
+
   test("Test MergeInto Exception") {
     val tableName = generateTableName
     spark.sql(
