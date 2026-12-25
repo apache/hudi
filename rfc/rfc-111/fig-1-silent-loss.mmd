@@ -1,0 +1,9 @@
+sequenceDiagram
+    participant W as Writer W
+    participant T as Table
+    participant C as Clustering C
+    W->>T: start, record k is in f1
+    C->>T: plan f1 to f1'
+    C->>T: commit, f1 is replaced by f1'
+    W->>T: write k=new to f1, commit succeeds
+    Note over T: Readers skip f1, so k=new is never read.<br/>No error is raised.

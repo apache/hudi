@@ -1,0 +1,15 @@
+sequenceDiagram
+    participant C as Clustering C
+    participant T as Table
+    participant W as Writer W
+    C->>T: plan f1 at t_C
+    W->>T: start at t_W, later than t_C
+    W->>W: write k=new to f1
+    C->>T: commit, f1 is replaced by f1'
+    W->>T: lock, check, f1 was replaced
+    W->>T: unlock
+    W->>T: look up k, now in f1'
+    W->>W: write k=new to f1'
+    W->>T: lock, check again
+    W->>T: commit f1', unlock
+    Note over T: Readers see k=new in f1'

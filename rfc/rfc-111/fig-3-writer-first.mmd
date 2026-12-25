@@ -1,0 +1,13 @@
+sequenceDiagram
+    participant W as Writer W
+    participant T as Table
+    participant C as Clustering C
+    C->>T: plan groups 1, 2 and 3
+    C->>C: write f1', f2', f3'
+    W->>T: update f2, commit
+    C->>T: lock
+    C->>T: compare f1, f2, f3 with the plan
+    Note over C,T: f2 has a new file
+    C->>T: delete f2', commit groups 1 and 3
+    C->>T: unlock
+    Note over T: f2 is live and holds W's update
