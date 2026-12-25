@@ -24,6 +24,7 @@ import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.metrics.Registry;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.util.Either;
@@ -61,8 +62,7 @@ public class SparkMetadataTableRecordLevelIndex extends SparkMetadataTableGlobal
 
   @Override
   public boolean locatesOnlyMatchingRecords() {
-    // The looked up locations are joined back on the record key alone, so a record is located in each partition that
-    // holds its key
+    // Kept false to match MergeIntoHoodieTableCommand's current cardinality check exclusion for RECORD_LEVEL_INDEX
     return false;
   }
 
@@ -104,6 +104,17 @@ public class SparkMetadataTableRecordLevelIndex extends SparkMetadataTableGlobal
   @Override
   protected int getTotalFileGroupCount(Either<Integer, Map<String, Integer>> fileGroupSize) {
     return BucketizedMetadataTableFileGroupIndexParser.calculateNumberOfFileGroups(fileGroupSize.asRight());
+  }
+
+  @Override
+  protected <R> HoodieData<HoodieRecord<R>> tagLocationBackToRecords(
+      HoodieData<HoodieRecord<R>> records,
+      HoodiePairData<String, HoodieRecordGlobalLocation> keyAndExistingLocations,
+      HoodieTable hoodieTable) {
+    HoodiePairData<HoodieKey, HoodieRecordGlobalLocation> keyAndLocations = keyAndExistingLocations.mapToPair(
+        entry -> Pair.of(new HoodieKey(entry.getKey(), entry.getValue().getPartitionPath()), entry.getValue()));
+    return HoodieIndexUtils.tagLocationBackToRecords(records, keyAndLocations, HoodieRecord::getKey,
+        false, shouldUpdatePartitionPath(hoodieTable), config, hoodieTable);
   }
 
   @Override

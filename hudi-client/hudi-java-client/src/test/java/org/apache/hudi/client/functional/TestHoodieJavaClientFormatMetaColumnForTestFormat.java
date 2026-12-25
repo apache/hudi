@@ -374,7 +374,8 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
 
     HoodieWriteConfig config = buildGlobalSimpleIndexConfig(true, 0L, updatePartitionPath);
     metaClient.reloadActiveTimeline();
-    HoodieTable table = HoodieJavaTable.create(config, context, metaClient);
+    // The caller supplies global locations even when the table uses the partition-local simple index.
+    HoodieTable table = HoodieJavaTable.create(buildConfig(), context, metaClient);
     HoodieReaderContext readerContext = context.getReaderContextFactoryForWrite(
         metaClient, config.getRecordMerger().getRecordType(), config.getProps()).getContext();
     readerContext.initRecordMergerForIngestion(config.getProps());
