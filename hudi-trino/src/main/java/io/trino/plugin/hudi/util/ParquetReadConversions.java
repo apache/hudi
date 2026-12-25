@@ -109,8 +109,7 @@ import static org.apache.parquet.schema.Type.Repetition.REPEATED;
  * nested UUID, TIMESTAMP and TIME values convert too; subtrees that need no conversion pass through as they are. A
  * VECTOR is always a top-level column, as {@link HoodieSchema} rejects a nested one.
  * <p>
- * The read path does not use these conversions yet: data columns still carry their metastore types, which the reader
- * decodes directly. Typing columns with {@link TrinoTypeMapper} wires them into base-file reads.
+ * {@code HudiPageSourceProvider} applies these to every parquet file it reads, base files and native delta logs alike.
  */
 public final class ParquetReadConversions
 {
@@ -130,6 +129,31 @@ public final class ParquetReadConversions
     {
         MessageType columnSchema = new MessageType("column", parquetType);
         return forColumn(columnType, getColumnIO(columnSchema, columnSchema).getChild(0), fieldSchema);
+    }
+
+    /**
+     * Whether a column of {@code columnType} can need a conversion, whatever its file column is: a type
+     * {@link #forColumn} converts, or a row, array or map that holds one. A reader skips resolving the file column and
+     * the field schema of the columns that cannot.
+     */
+    public static boolean canNeedConversion(Type columnType)
+    {
+        if (columnType instanceof TimestampType
+                || columnType instanceof TimestampWithTimeZoneType
+                || columnType instanceof TimeType
+                || columnType instanceof UuidType) {
+            return true;
+        }
+        if (columnType instanceof ArrayType arrayType) {
+            return isVectorElementType(arrayType.getElementType()) || canNeedConversion(arrayType.getElementType());
+        }
+        if (columnType instanceof MapType mapType) {
+            return canNeedConversion(mapType.getValueType());
+        }
+        if (columnType instanceof RowType rowType) {
+            return rowType.getFields().stream().anyMatch(field -> canNeedConversion(field.getType()));
+        }
+        return false;
     }
 
     // Resolves nested columns as ParquetTypeUtils.constructField does, so a conversion is found for the columns it reads
@@ -414,11 +438,15 @@ public final class ParquetReadConversions
      */
     private static boolean isVectorLayout(ArrayType arrayType, org.apache.parquet.schema.Type parquetType)
     {
-        Type elementType = arrayType.getElementType();
-        return (REAL.equals(elementType) || DOUBLE.equals(elementType) || TINYINT.equals(elementType))
+        return isVectorElementType(arrayType.getElementType())
                 && parquetType.isPrimitive()
                 && !parquetType.isRepetition(REPEATED)
                 && parquetType.asPrimitiveType().getPrimitiveTypeName() == PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
+    }
+
+    private static boolean isVectorElementType(Type elementType)
+    {
+        return REAL.equals(elementType) || DOUBLE.equals(elementType) || TINYINT.equals(elementType);
     }
 
     private static Optional<ColumnIO> arrayElementColumn(ArrayType arrayType, ColumnIO column)

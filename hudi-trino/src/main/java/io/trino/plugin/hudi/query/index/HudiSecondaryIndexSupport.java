@@ -15,7 +15,6 @@ package io.trino.plugin.hudi.query.index;
 
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
-import io.trino.plugin.hudi.util.TupleDomainUtils;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
@@ -40,6 +39,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import static io.trino.plugin.hudi.HudiSessionProperties.getSecondaryIndexWaitTimeout;
+import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.canLookUpKeys;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.constructRecordKeys;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.extractPredicatesForColumns;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -63,9 +63,9 @@ public class HudiSecondaryIndexSupport
                 return Optional.empty();
             }
 
-            Optional<Map.Entry<String, HoodieIndexDefinition>> firstApplicableIndex = findFirstApplicableSecondaryIndex(regularColumnPredicates);
+            Optional<Map.Entry<String, HoodieIndexDefinition>> firstApplicableIndex = findFirstUsableSecondaryIndex(getAllIndexDefinitions(), regularColumnPredicates);
             if (firstApplicableIndex.isEmpty()) {
-                log.debug("Took %s ms but no secondary index definition found matching the query's referenced columns for table %s",
+                log.debug("Took %s ms but no secondary index definition found that the query's predicates can be looked up in for table %s",
                         timer.endTimer(), schemaTableName);
                 return Optional.empty();
             }
@@ -131,102 +131,47 @@ public class HudiSecondaryIndexSupport
     }
 
     /**
-     * Determines whether secondary index (SI) should be used based on the given tuple domain and index definitions.
-     * <p>
-     * This method first filters out the secondary index definitions from the provided map of index definitions.
-     * It then checks if there are any secondary indices defined. If no secondary indices are found, it returns {@code false}.
-     * <p>
-     * For each secondary index definition, the method verifies two conditions:
-     * <ol>
-     * <li>All fields referenced in the tuple domain must be part of the source fields of the secondary index.</li>
-     * <li>The predicates on these fields must be either of type IN or EQUAL.</li>
-     * </ol>
-     * <p>
-     * If at least one secondary index definition meets these conditions, the method returns {@code true}; otherwise,
-     * it returns {@code false}.
+     * Whether a secondary index can be used for the predicates: the table has one whose source field the predicates
+     * can be looked up by, see {@link #findFirstUsableSecondaryIndex}.
      *
      * @param tupleDomain the domain representing the constraints on the columns
-     * HoodieIndexDefinition object
      * @return {@code true} if at least one secondary index can be used based on the given tuple domain; otherwise,
      * {@code false}
      */
     @Override
     public boolean canApply(TupleDomain<String> tupleDomain)
     {
-        if (!isIndexSupportAvailable()) {
+        Map<String, HoodieIndexDefinition> allDefinitions = getAllIndexDefinitions();
+        if (allDefinitions.keySet().stream().noneMatch(HudiSecondaryIndexSupport::isSecondaryIndex)) {
             log.debug("Secondary Index partition is not enabled in metadata.");
             return false;
         }
 
-        Map<String, HoodieIndexDefinition> secondaryIndexDefinitions = getApplicableIndexDefinitions(tupleDomain, true);
-        if (secondaryIndexDefinitions.isEmpty()) {
-            log.debug("No applicable secondary index definitions found.");
+        Optional<Map.Entry<String, HoodieIndexDefinition>> usableIndex = findFirstUsableSecondaryIndex(allDefinitions, tupleDomain);
+        if (usableIndex.isEmpty()) {
+            log.debug("Although secondary indexes exist, none match the required fields, predicate types (IN/EQUAL) and key types for the query.");
             return false;
         }
-
-        boolean atLeastOneIndexUsable = secondaryIndexDefinitions.values().stream()
-                .anyMatch(indexDef -> {
-                    List<String> sourceFields = indexDef.getSourceFields();
-                    // Predicates referencing columns with secondary index needs to be IN or EQUAL only
-                    boolean usable = TupleDomainUtils.areAllFieldsReferenced(tupleDomain, sourceFields)
-                            && TupleDomainUtils.areDomainsInOrEqualOnly(tupleDomain, sourceFields);
-                    if (log.isDebugEnabled() && usable) {
-                        log.debug(String.format("Secondary index '%s' on fields '%s' is usable for the query.", indexDef.getIndexName(), sourceFields));
-                    }
-                    return usable;
-                });
-        if (!atLeastOneIndexUsable) {
-            log.debug("Although secondary indexes exist, none match the required fields and predicate types (IN/EQUAL) for the query.");
-        }
-        return atLeastOneIndexUsable;
+        log.debug("Secondary index '%s' on fields '%s' is usable for the query.", usableIndex.get().getValue().getIndexName(), usableIndex.get().getValue().getSourceFields());
+        return true;
     }
 
-    private boolean isIndexSupportAvailable()
+    /**
+     * The first secondary index among {@code indexDefinitions}, keyed by metadata partition name, that the predicates
+     * can be looked up in: its source fields are all referenced with IN or EQUAL predicates, on values that give the
+     * key text the writer stored (see {@link HudiRecordLevelIndexSupport#canLookUpKeys}). {@link #canApply} and the
+     * lookup both choose with this, so the lookup never lands on an index {@code canApply} did not approve.
+     */
+    static Optional<Map.Entry<String, HoodieIndexDefinition>> findFirstUsableSecondaryIndex(Map<String, HoodieIndexDefinition> indexDefinitions, TupleDomain<String> tupleDomain)
     {
-        // Filter out definitions that are secondary indices
-        Map<String, HoodieIndexDefinition> secondaryIndexDefinitions = getAllIndexDefinitions()
-                .entrySet().stream()
-                .filter(e -> e.getKey().contains(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX))
-                .collect(Collectors.toMap(e -> e.getValue().getIndexName(),
-                        Map.Entry::getValue));
-        return !secondaryIndexDefinitions.isEmpty();
-    }
-
-    private Map<String, HoodieIndexDefinition> getApplicableIndexDefinitions(TupleDomain<String> tupleDomain, boolean checkPredicateCompatibility)
-    {
-        Map<String, HoodieIndexDefinition> allDefinitions = getAllIndexDefinitions();
-        if (allDefinitions.isEmpty()) {
-            return Map.of();
-        }
-        // Filter out definitions that are secondary indices
-        return allDefinitions.entrySet().stream()
-                .filter(entry -> entry.getKey().contains(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX))
-                .filter(entry -> {
-                    if (!checkPredicateCompatibility) {
-                        return true;
-                    }
-                    // Perform additional compatibility checks
-                    List<String> sourceFields = entry.getValue().getSourceFields();
-                    return TupleDomainUtils.areAllFieldsReferenced(tupleDomain, sourceFields)
-                            && TupleDomainUtils.areDomainsInOrEqualOnly(tupleDomain, sourceFields);
-                })
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-    }
-
-    private Optional<Map.Entry<String, HoodieIndexDefinition>> findFirstApplicableSecondaryIndex(TupleDomain<String> queryPredicates)
-    {
-        // Predicate checks would have already been done, skip predicate checks here
-        Map<String, HoodieIndexDefinition> secondaryIndexDefinitions = getApplicableIndexDefinitions(queryPredicates, false);
-        if (queryPredicates.getDomains().isEmpty()) {
-            return Optional.empty();
-        }
-        List<String> queryReferencedColumns = List.copyOf(queryPredicates.getDomains().get().keySet());
-        return secondaryIndexDefinitions.entrySet().stream()
-                .filter(entry -> {
-                    List<String> sourceFields = entry.getValue().getSourceFields();
-                    // Only filter for sourceFields that match the predicates
-                    return !sourceFields.isEmpty() && queryReferencedColumns.contains(sourceFields.getFirst());
-                })
+        return indexDefinitions.entrySet().stream()
+                .filter(entry -> isSecondaryIndex(entry.getKey()))
+                .filter(entry -> canLookUpKeys(tupleDomain, entry.getValue().getSourceFields()))
                 .findFirst();
+    }
+
+    private static boolean isSecondaryIndex(String metadataPartitionName)
+    {
+        return metadataPartitionName.contains(HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX);
     }
 }

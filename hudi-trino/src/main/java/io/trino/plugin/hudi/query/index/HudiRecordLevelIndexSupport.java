@@ -22,6 +22,14 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.RealType;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.UuidType;
+import io.trino.spi.type.VarbinaryType;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
@@ -83,6 +91,12 @@ public class HudiRecordLevelIndexSupport
                 // Only extract the predicates relevant to the record key fields
                 TupleDomain<String> filteredDomains = extractPredicatesForColumns(regularColumnPredicates, recordKeyFields);
 
+                if (!haveKeyText(filteredDomains, recordKeyFields)) {
+                    // By design, and canApply turns this index down for it: not worth the warning below
+                    log.debug("Record keys of table %s are of a type without key text. Skipping record index pruning", schemaTableName);
+                    return Optional.empty();
+                }
+
                 // Construct the actual record keys based on the filtered predicates using Hudi's encoding scheme
                 List<String> recordKeys = constructRecordKeys(filteredDomains, recordKeyFields);
 
@@ -142,7 +156,8 @@ public class HudiRecordLevelIndexSupport
 
     /**
      * Checks if the Record Level Index is available and the query predicates
-     * reference all record key fields with compatible (IN/EQUAL) constraints.
+     * reference all record key fields with compatible (IN/EQUAL) constraints, on values that give the key text the
+     * writer stored. Otherwise the next index strategy gets to prune.
      */
     @Override
     public boolean canApply(TupleDomain<String> tupleDomain)
@@ -159,12 +174,10 @@ public class HudiRecordLevelIndexSupport
         }
         List<String> recordKeyFields = Arrays.asList(recordKeyFieldsOpt.get());
 
-        // Ensure that predicates reference all record key fields and use IN/EQUAL
-        boolean applicable = TupleDomainUtils.areAllFieldsReferenced(tupleDomain, recordKeyFields)
-                && TupleDomainUtils.areDomainsInOrEqualOnly(tupleDomain, recordKeyFields);
+        boolean applicable = canLookUpKeys(tupleDomain, recordKeyFields);
 
         if (!applicable) {
-            log.debug("Predicates do not reference all record key fields or use non-compatible (non IN/EQUAL) constraints.");
+            log.debug("Predicates do not reference all record key fields, use non-compatible (non IN/EQUAL) constraints, or are on a type without key text.");
         }
         else {
             log.debug("Record Level Index is available and applicable based on predicates.");
@@ -176,6 +189,18 @@ public class HudiRecordLevelIndexSupport
     {
         return lazyMetaClient.get().getTableConfig().getMetadataPartitions()
                 .contains(HoodieTableMetadataUtil.PARTITION_NAME_RECORD_INDEX);
+    }
+
+    /**
+     * Whether the predicates give keys to look up in an index keyed by {@code keyFields}: every key field is
+     * referenced, with IN or EQUAL predicates only, on values that give the key text the writer stored (see
+     * {@link #haveKeyText}). The record-level and the secondary index both decide {@code canApply} with this.
+     */
+    public static boolean canLookUpKeys(TupleDomain<String> tupleDomain, List<String> keyFields)
+    {
+        return TupleDomainUtils.areAllFieldsReferenced(tupleDomain, keyFields)
+                && TupleDomainUtils.areDomainsInOrEqualOnly(tupleDomain, keyFields)
+                && haveKeyText(tupleDomain, keyFields);
     }
 
     /**
@@ -222,6 +247,8 @@ public class HudiRecordLevelIndexSupport
      * <li>For the case of complex key, domains are not applied to all recordKeysFields</li>
      * <li>For the case of complex key, domains are applied to all recordKeyFields, but one of the domain is <b>NOT</b>
      * generated from an equality or IN predicate</li>
+     * <li>A recordKeyField is of a type whose Trino value does not give the key text the writer stored, see
+     * {@link #hasKeyText}</li>
      * </ol>
      * <p>
      * Note: This function is O(m^n) where m is the average size of value literals and n is the number of record keys.
@@ -252,6 +279,12 @@ public class HudiRecordLevelIndexSupport
 
         // Extract the domain mappings from the tuple domain
         Map<String, Domain> domains = recordKeyDomains.getDomains().get();
+
+        // A key text the writer did not write finds nothing at best, which keeps every file slice. At worst it is the
+        // key of another row, and the lookup would keep that row's file group only
+        if (!haveKeyText(recordKeyDomains, recordKeyFields)) {
+            return Collections.emptyList();
+        }
 
         // Case 1: Not a complex key (single record key)
         if (recordKeyFields.size() == 1) {
@@ -313,6 +346,42 @@ public class HudiRecordLevelIndexSupport
             }
         }
         return values;
+    }
+
+    /**
+     * Whether the predicate values of {@code fields} give the key text the writer stored, see {@link #hasKeyText(Type)}.
+     * A field without a domain has no value to look up, and does not count against it.
+     */
+    public static boolean haveKeyText(TupleDomain<String> tupleDomain, List<String> fields)
+    {
+        Map<String, Domain> domains = tupleDomain.getDomains().orElse(Map.of());
+        return fields.stream()
+                .map(domains::get)
+                .allMatch(domain -> domain == null || hasKeyText(domain.getType()));
+    }
+
+    /**
+     * Whether {@link #convertToString} can give the key text of a value of this type, which is the text the writer made
+     * of the stored value. It cannot for:
+     * <ul>
+     * <li>a time (picoseconds in Trino), a timestamp (micros, or packed with its zone) and a uuid (16 raw bytes), which
+     * the writer keys by the stored number or text. The Trino number can also be the key of another row</li>
+     * <li>a decimal with a scale (the unscaled number against the writer's {@code 11.25}), a real (the float's bits
+     * against {@code 1.5}) and a varbinary (the bytes as text). These find nothing, which keeps every file slice, but a
+     * lookup that cannot match would keep the next index strategy from pruning</li>
+     * </ul>
+     * A date stays: it is days since the epoch in Trino, which is how the Flink writer keys it. The Spark and Avro
+     * writers key it as {@code 2020-01-01}, which the day number never equals, so their tables are not pruned by it.
+     */
+    private static boolean hasKeyText(Type type)
+    {
+        return !(type instanceof TimeType
+                || type instanceof TimestampType
+                || type instanceof TimestampWithTimeZoneType
+                || type instanceof UuidType
+                || (type instanceof DecimalType decimalType && decimalType.getScale() > 0)
+                || type instanceof RealType
+                || type instanceof VarbinaryType);
     }
 
     private static String convertToString(Object value)

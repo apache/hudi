@@ -41,6 +41,7 @@ import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieCompactionConfig;
@@ -178,6 +179,15 @@ public abstract class AbstractMergerHudiTablesInitializer
         writeConfigBuilder.withRecordMergeMode(RecordMergeMode.COMMIT_TIME_ORDERING);
     }
 
+    /**
+     * The table version the table is created at and written with, or empty for the current one. Version 9 and below
+     * write Avro data blocks into the log files, where the current version writes native parquet logs.
+     */
+    protected Optional<HoodieTableVersion> tableVersion()
+    {
+        return Optional.empty();
+    }
+
     /** Writes the commits that make up the fixture's initial state. */
     protected abstract void writeInitialCommits(HoodieJavaWriteClient<HoodieAvroPayload> client)
             throws IOException;
@@ -257,6 +267,7 @@ public abstract class AbstractMergerHudiTablesInitializer
                 .setRecordKeyFields(RECORD_KEY_FIELD)
                 .setOrderingFields(ORDERING_FIELD);
         configureTableConfig(tableBuilder);
+        tableVersion().ifPresent(tableBuilder::setTableVersion);
         try {
             tableBuilder.initTable(new HadoopStorageConfiguration(new Configuration()), stagingTablePath.toString());
         }
@@ -291,6 +302,10 @@ public abstract class AbstractMergerHudiTablesInitializer
                 // MDT writes require hbase deps not present in the Trino runtime.
                 .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build());
         configureWriteConfig(writeConfigBuilder);
+        tableVersion().ifPresent(version -> writeConfigBuilder
+                .withWriteTableVersion(version.versionCode())
+                // Without this the write client silently upgrades the table to the current version on the first commit
+                .withAutoUpgradeVersion(false));
         return new HoodieJavaWriteClient<>(new HoodieJavaEngineContext(new HadoopStorageConfiguration(conf)), writeConfigBuilder.build());
     }
 
