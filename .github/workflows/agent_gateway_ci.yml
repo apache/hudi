@@ -80,6 +80,8 @@ jobs:
           cache-dependency-path: hudi-agent-gateway/pyproject.toml
       - name: Install
         run: pip install -e ".[dev,spark-connect]"
+      - name: Test optimizer tools
+        run: python -m unittest discover -s ../hudi-ai-operator/tests/skills/hudi-optimizer -v
       - name: Fetch pinned Hudi Architect baseline
         run: >-
           git fetch --no-tags --depth=1 origin
