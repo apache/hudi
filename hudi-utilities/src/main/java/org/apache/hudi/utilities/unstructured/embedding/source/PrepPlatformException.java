@@ -18,6 +18,8 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.source;
 
+import org.apache.hudi.exception.HoodieException;
+
 /**
  * A platform failure met while a file is prepared: a local scratch disk that cannot be written, a codec or digest
  * missing from the executor, an invariant between our own components broken. Never the file's failure, which would advance the round past every file the same fault hits: the framework
@@ -25,7 +27,7 @@ package org.apache.hudi.utilities.unstructured.embedding.source;
  * {@link org.apache.hudi.utilities.unstructured.embedding.prep.SourceReadException} or a {@link PreprocessorConfigurationException}
  * ({@link org.apache.hudi.utilities.unstructured.embedding.prep.PrepFailures#roundFailure}).
  */
-public class PrepPlatformException extends RuntimeException {
+public class PrepPlatformException extends HoodieException {
 
   private static final long serialVersionUID = 1L;
 
