@@ -156,7 +156,8 @@ public abstract class HoodieStorage implements Closeable {
    * @param bufferSize     buffer size to use.
    * @param knownInfo      the info of the file when the caller has it, else {@code null}. Only its length is read from
    *                       an info the caller built itself: it saves a storage that supports it a status request
-   *                       before the first read. An info returned by {@link #getVersionedPathInfo} of this storage
+   *                       before the first read. That length must be the file's exact current one, since such a storage
+   *                       ends the read there; 0 or less counts as unknown. An info returned by {@link #getVersionedPathInfo} of this storage
    *                       also lets a storage that supports it fail a read of content that changed since.
    * @param readaheadBytes the read-ahead to request on the stream, or 0 to keep the storage's own.
    * @return the InputStream to read from.

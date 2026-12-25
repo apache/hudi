@@ -19,6 +19,7 @@
 
 package org.apache.hudi.storage.hadoop;
 
+import net.bytebuddy.ByteBuddy;
 import org.apache.hadoop.fs.UnsupportedFileSystemException;
 import org.apache.hadoop.security.AccessControlException;
 import org.junit.jupiter.api.Test;
@@ -60,7 +61,11 @@ class TestHadoopStorageFailures {
   }
 
   @Test
-  void onlyTheS3aChangedFileFailureIsAnObjectChange() {
+  void onlyTheS3aChangedFileFailureIsAnObjectChange() throws Exception {
+    // S3A is not on this classpath: a class of its exception's name
+    assertTrue(HadoopStorageFailures.isObjectChanged(new ByteBuddy().subclass(IOException.class)
+        .name("org.apache.hadoop.fs.s3a.RemoteFileChangedException").make().load(getClass().getClassLoader()).getLoaded()
+        .getConstructor(String.class).newInstance("ETag changed")));
     assertFalse(HadoopStorageFailures.isObjectChanged(new IOException("RemoteFileChangedException")));
     assertFalse(HadoopStorageFailures.isObjectChanged(new FileNotFoundException("gone")));
   }

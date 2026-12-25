@@ -83,15 +83,10 @@ final class HadoopObjectOpener {
    */
   static SeekableDataInputStream open(FileSystem fs, StoragePath path, int bufferSize, StoragePathInfo knownInfo,
                                       long readaheadBytes) throws IOException {
-    FileStatus checkedStatus = knownInfo instanceof HadoopStoragePathInfo ? ((HadoopStoragePathInfo) knownInfo).getFileStatus() : null;
     Path hadoopPath = convertToHadoopPath(path);
     FSDataInputStream in;
     try {
-      if (checkedStatus != null) {
-        in = OPEN_FILE_API.available() ? OPEN_FILE_API.open(fs, hadoopPath, checkedStatus, checkedStatus.getLen(), bufferSize) : null;
-      } else {
-        in = knownInfo == null ? null : openWithKnownLength(fs, hadoopPath, knownInfo.getLength(), bufferSize);
-      }
+      in = openWithStatus(OPEN_FILE_API, fs, hadoopPath, knownInfo, bufferSize);
       if (in == null) {
         in = fs.open(hadoopPath, bufferSize);
       }
@@ -127,32 +122,36 @@ final class HadoopObjectOpener {
   }
 
   /**
-   * S3A opened with the known length, so it skips its HEAD; null when {@code fs} is not S3A or this Hadoop cannot pass a
-   * file status to an open.
+   * Opens {@code path} with a file status, or returns null when the plain open serves it: with the status the storage returned, on
+   * any connector; else on S3A with the known length, which saves its HEAD. A length of 0 or less is an unknown one: S3A reads
+   * nothing past the length it is given, and callers hold such lengths as placeholders.
    */
-  static FSDataInputStream openWithKnownLength(FileSystem fs, Path path, long length, int bufferSize) throws IOException {
-    if (!isS3A(fs.getClass())) {
-      return null;
-    }
-    if (!OPEN_FILE_API.available()) {
-      warnOnce("this Hadoop has no FileSystem#openFile");
-      return null;
-    }
-    FileStatus status = s3aStatus(fs, path, length);
+  static FSDataInputStream openWithStatus(OpenFileApi api, FileSystem fs, Path path, StoragePathInfo knownInfo, int bufferSize) throws IOException {
+    FileStatus status = knownInfo instanceof HadoopStoragePathInfo ? ((HadoopStoragePathInfo) knownInfo).getFileStatus() : null;
     if (status == null) {
-      warnOnce("no S3AFileStatus could be built");
-      return null;
+      if (knownInfo == null || knownInfo.getLength() <= 0 || !isS3A(fs.getClass())) {
+        return null;
+      }
+      if (!api.available()) {
+        warnOnce("this Hadoop has no FileSystem#openFile");
+        return null;
+      }
+      status = s3aStatus(fs, path, knownInfo.getLength());
+      if (status == null) {
+        warnOnce("no S3AFileStatus could be built");
+        return null;
+      }
     }
-    return OPEN_FILE_API.open(fs, path, status, length, bufferSize);
+    return api.available() ? api.open(fs, path, status, status.getLen(), bufferSize) : null;
   }
 
   private static volatile boolean warned;
 
-  /** Once per JVM: S3A objects are opened with a status request, so the saving is gone; visible, never a failure. */
+  /** Once per JVM: the plain open serves the object, with a status request on S3A and no check that its content is unchanged. */
   private static void warnOnce(String why) {
     if (!warned) {
       warned = true;
-      LOG.warn("S3A source objects are opened with a status request: {}", why);
+      LOG.warn("Stored objects are opened without their known file status: {}", why);
     }
   }
 

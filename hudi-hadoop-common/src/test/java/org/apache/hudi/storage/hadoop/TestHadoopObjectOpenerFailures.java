@@ -19,13 +19,14 @@
 package org.apache.hudi.storage.hadoop;
 
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
+import net.bytebuddy.ByteBuddy;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.FilterFileSystem;
-import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -40,7 +41,6 @@ import java.net.SocketTimeoutException;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -50,6 +50,8 @@ import static org.mockito.Mockito.verify;
 
 /** An open with a known status may fall back to the plain open after ordinary failures, but never erases a JVM failure. */
 class TestHadoopObjectOpenerFailures {
+
+  private static final Path OBJECT = new Path("file:///test/object");
 
   @ParameterizedTest
   @ValueSource(ints = {-1, 0, 1, 2})
@@ -75,8 +77,6 @@ class TestHadoopObjectOpenerFailures {
         new Path("file:///test/object"), new FileStatus(), 4, 4096)));
     assertSame(failure, assertThrows(IOException.class, () -> api().open(
         new FakeFileSystem(new FakeBuilder(new UncheckedIOException(failure))), new Path("file:///test/object"), new FileStatus(), 4, 4096)));
-    assertNull(HadoopObjectOpener.openWithKnownLength(new FakeFileSystem(new FakeBuilder(null)),
-        new Path("file:///test/object"), 4, 4096), "a non-S3A filesystem keeps its ordinary open");
   }
 
   @Test
@@ -150,17 +150,27 @@ class TestHadoopObjectOpenerFailures {
     }
   }
 
-  public static final class FakeFileSystem extends FilterFileSystem {
+  public static class FakeFileSystem extends FilterFileSystem {
     private final FakeBuilder builder;
     private FSDataInputStream stream;
 
-    private FakeFileSystem(FakeBuilder builder) {
+    public FakeFileSystem(FakeBuilder builder) {
       this.builder = builder;
     }
 
     @Override
     public FSDataInputStream open(Path path, int bufferSize) {
       return stream;
+    }
+
+    @Override
+    public Path makeQualified(Path path) {
+      return path;
+    }
+
+    @Override
+    public long getDefaultBlockSize(Path path) {
+      return 4096;
     }
 
     public FakeBuilder startOpen(Path path) {
@@ -170,12 +180,14 @@ class TestHadoopObjectOpenerFailures {
 
   public static final class FakeBuilder {
     private final Throwable failure;
+    private FileStatus status;
 
     private FakeBuilder(Throwable failure) {
       this.failure = failure;
     }
 
     public FakeBuilder withFileStatus(FileStatus status) {
+      this.status = status;
       return this;
     }
 
@@ -197,13 +209,40 @@ class TestHadoopObjectOpenerFailures {
     }
   }
 
-  /** Only S3A is opened with a file status; any other file system opens as before. */
+  /** Only S3A is opened with the length the caller knows, and only with a real one; everything else gets the plain open. */
   @Test
-  void onlyS3aIsOpenedWithAFileStatus() throws IOException {
-    assertFalse(HadoopObjectOpener.isS3A(LocalFileSystem.class));
-    assertFalse(HadoopObjectOpener.isS3A(FakeFileSystem.class));
-    FileSystem local = FileSystem.getLocal(new Configuration());
-    assertNull(HadoopObjectOpener.openWithKnownLength(local, new Path("file:///probe/object"), 10L, 4096));
+  void onlyS3aIsOpenedWithAKnownLength() throws Exception {
+    FakeBuilder other = new FakeBuilder(null);
+    assertNull(HadoopObjectOpener.openWithStatus(api(), new FakeFileSystem(other), OBJECT, infoOfLength(4), 4096));
+    assertNull(other.status);
+
+    // the S3A classes are not on this classpath: named stand-ins, loaded together as the connector's are
+    ClassLoader connector = new ByteBuddy().subclass(FakeFileSystem.class).name(HadoopObjectOpener.S3A_FILE_SYSTEM).make()
+        .include(new ByteBuddy().subclass(ConstructibleStatus.class).name(HadoopObjectOpener.S3A_FILE_STATUS).make())
+        .load(getClass().getClassLoader()).getLoaded().getClassLoader();
+    Constructor<?> s3a = connector.loadClass(HadoopObjectOpener.S3A_FILE_SYSTEM).getConstructor(FakeBuilder.class);
+    for (long length : new long[] {4, 0, -1}) {
+      FakeBuilder builder = new FakeBuilder(null);
+      HadoopObjectOpener.openWithStatus(api(), (FileSystem) s3a.newInstance(builder), OBJECT, infoOfLength(length), 4096);
+      if (length > 0) {
+        assertEquals(length, builder.status.getLen());
+      } else {
+        assertNull(builder.status, "a placeholder length would end the read at once: " + length);
+      }
+    }
+  }
+
+  /** The status a storage returned pins the read to that version, on any connector: the open gets that very status. */
+  @Test
+  void theStatusTheStorageReturnedIsPassedToTheOpen() throws Exception {
+    FileStatus checked = new FileStatus(4, false, 1, 4096, 7, OBJECT);
+    FakeBuilder builder = new FakeBuilder(null);
+    HadoopObjectOpener.openWithStatus(api(), new FakeFileSystem(builder), OBJECT, new HadoopStoragePathInfo(checked), 4096);
+    assertSame(checked, builder.status);
+  }
+
+  private static StoragePathInfo infoOfLength(long length) {
+    return new StoragePathInfo(new StoragePath(OBJECT.toString()), length, false, (short) 0, 0L, 0L);
   }
 
   private static FileStatus probe(ClassLoader loader, String statusClass) throws IOException {
