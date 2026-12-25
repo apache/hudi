@@ -335,15 +335,19 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
     val logRecord = logRecordIter.next()
     if (logRecord.isDelete) {
       // it's a deleted record.
-      val existingRecordOpt = beforeImageRecords.remove(logRecord.getRecordKey)
+      val existingRecordOpt = beforeImageRecords.get(logRecord.getRecordKey)
       if (existingRecordOpt.isEmpty) {
         // no real record is deleted, just ignore.
-      } else {
+      } else if (currentRecordMerger.finalMerge(existingRecordOpt.get, logRecord).isDelete) {
         // there is a real record deleted.
+        beforeImageRecords.remove(logRecord.getRecordKey)
         recordToLoad.update(0, CDC_OPERATION_DELETE)
         recordToLoad.update(2, convertBufferedRecordToJsonString(existingRecordOpt.get))
         recordToLoad.update(3, null)
         loaded = true
+      } else {
+        // the existing record wins the merge, for example with a higher ordering value under
+        // event time ordering, so it stays in the table and there is no change to report.
       }
     } else {
       val existingRecordOpt = beforeImageRecords.get(logRecord.getRecordKey)
@@ -672,12 +676,16 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
     }
   }
 
-  private def merge(currentRecord: BufferedRecord[InternalRow], newRecord: BufferedRecord[InternalRow]): BufferedRecord[InternalRow] = {
+  private def currentRecordMerger: BufferedRecordMerger[InternalRow] = {
     if (!isPartialMergeEnabled && keyBasedFileGroupRecordBuffer.isPresent && keyBasedFileGroupRecordBuffer.get().isPartialMergingEnabled) {
       isPartialMergeEnabled = true
       bufferedRecordMerger = getBufferedRecordMerger
     }
-    val deltaMergeResult = bufferedRecordMerger.deltaMerge(newRecord, currentRecord)
+    bufferedRecordMerger
+  }
+
+  private def merge(currentRecord: BufferedRecord[InternalRow], newRecord: BufferedRecord[InternalRow]): BufferedRecord[InternalRow] = {
+    val deltaMergeResult = currentRecordMerger.deltaMerge(newRecord, currentRecord)
     if (deltaMergeResult.isEmpty) {
       currentRecord
     } else {
