@@ -22,6 +22,7 @@ import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.data.HoodiePairData
 import org.apache.hudi.common.model.{FileSlice, HoodieRecordGlobalLocation}
 import org.apache.hudi.common.model.HoodieRecord.HoodieMetadataField
+import org.apache.hudi.common.model.HoodieRecord.HoodieMetadataField.RECORD_KEY_METADATA_FIELD
 import org.apache.hudi.common.model.HoodieTableQueryType.SNAPSHOT
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.timeline.InstantComparison
@@ -36,9 +37,13 @@ import org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_RECORD_IN
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Cast, EqualTo, Expression, In, Literal}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils
+import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType}
+
+import java.time.LocalDate
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
+import scala.util.Try
 
 /**
  * Base class for data skipping based on the Record Level Index (RLI) in the metadata table.
@@ -179,12 +184,53 @@ object RecordLevelIndexSupport {
     expr => expr
   }
 
-  def getSimpleLiteralGenerator(): Function2[AttributeReference, Literal, String] = {
-    (_, lit) => lit.value.toString
+  /**
+   * Generates the record keys to look up for a non-null literal. The result is empty if they cannot be told from the
+   * literal, and the filter must not be used for pruning then.
+   */
+  def getSimpleLiteralGenerator(): Function2[AttributeReference, Literal, Seq[String]] = {
+    (_, lit) => getRecordKeyValues(lit)
   }
 
-  def getComplexKeyLiteralGenerator(): Function2[AttributeReference, Literal, String] = {
-    (attr: AttributeReference, lit: Literal) => attr.name + KeyGenerator.DEFAULT_COLUMN_VALUE_SEPARATOR + lit.value.toString
+  /**
+   * Same as [[getSimpleLiteralGenerator]] for record keys that encode the field names, as in "field1:value1,field2:value2".
+   */
+  def getComplexKeyLiteralGenerator(): Function2[AttributeReference, Literal, Seq[String]] = {
+    // A filter on the meta field has the whole record key and not the value of one key field
+    case (attr, _) if attr.name == RECORD_KEY_METADATA_FIELD.getFieldName => Seq.empty
+    case (attr, lit) => getRecordKeyValues(lit).map { value =>
+      attr.name + KeyGenerator.DEFAULT_COLUMN_VALUE_SEPARATOR + (if (value.isEmpty) KeyGenerator.EMPTY_RECORDKEY_PLACEHOLDER else value)
+    }
+  }
+
+  /**
+   * The secondary index has the values as Spark holds them, for example the epoch day of a date, and not as they are
+   * written to the record key.
+   */
+  def getSecondaryKeyLiteralGenerator(): Function2[AttributeReference, Literal, Seq[String]] = {
+    (_, lit) => Seq(lit.value.toString)
+  }
+
+  /**
+   * Returns every text that a writer may have put into the record key for the value of the literal. The writers do not
+   * agree for all types and can write to the same table, and a lookup that misses one of the texts prunes files with
+   * matching rows. So the result is empty for the types whose texts cannot all be told from the literal:
+   *  - Timestamps are written as epoch micros or millis, or, by the Spark row writer and with
+   *    hoodie.datasource.write.keygenerator.consistent.logical.timestamp.enabled, formatted in the time zone of the
+   *    writer's JVM. The table config does not have that option.
+   *  - Timestamps without time zone are written as epoch micros or millis, and Flink shifts all timestamps by the time
+   *    zone of its JVM.
+   *  - Binary values are written by the Spark row writer as the identity of the byte array.
+   */
+  private def getRecordKeyValues(literal: Literal): Seq[String] = (literal.value, literal.dataType) match {
+    case (value, StringType | BooleanType | ByteType | ShortType | IntegerType | LongType) => Seq(value.toString)
+    // 0.0 and -0.0 are equal, but written differently
+    case (value, FloatType | DoubleType) if value != 0 => Seq(value.toString)
+    // Spark writes the ISO date, Flink the epoch day
+    case (epochDay: Int, DateType) => Seq(LocalDate.ofEpochDay(epochDay).toString, epochDay.toString)
+    // Spark may use the scientific notation, Flink does not
+    case (value: Decimal, _: DecimalType) => Seq(value.toString, value.toJavaBigDecimal.toPlainString).distinct
+    case _ => Seq.empty
   }
 
   /**
@@ -199,7 +245,7 @@ object RecordLevelIndexSupport {
   }
 
   def filterQueryWithRecordKey(queryFilter: Expression, recordKeyOpt: Option[String],
-                               literalGenerator: Function2[AttributeReference, Literal, String]): Option[(Expression, List[String])] = {
+                               literalGenerator: Function2[AttributeReference, Literal, Seq[String]]): Option[(Expression, List[String])] = {
     filterQueryWithRecordKey(queryFilter, recordKeyOpt, literalGenerator, getDefaultAttributeFetcher())._1
   }
 
@@ -207,7 +253,7 @@ object RecordLevelIndexSupport {
     filterQueryWithRecordKey(queryFilter, recordKeyOpt, getSimpleLiteralGenerator(), attributeFetcher)._1
   }
 
-  def filterQueryWithRecordKey(queryFilter: Expression, recordKeyOpt: Option[String], literalGenerator: Function2[AttributeReference, Literal, String],
+  def filterQueryWithRecordKey(queryFilter: Expression, recordKeyOpt: Option[String], literalGenerator: Function2[AttributeReference, Literal, Seq[String]],
                                attributeFetcher: Function1[Expression, Expression]): (Option[(Expression, List[String])], Boolean) = {
     queryFilter match {
       case equalToQuery: EqualTo =>
@@ -216,8 +262,8 @@ object RecordLevelIndexSupport {
           val attribute = attributeLiteralTuple._1
           val literal = attributeLiteralTuple._2
           if (attribute != null && attribute.name != null && attributeMatchesRecordKey(attribute.name, recordKeyOpt)) {
-            val recordKeyLiteral = literalGenerator.apply(attribute, literal)
-            (Option.apply(EqualTo(attribute, literal), List.apply(recordKeyLiteral)), true)
+            val recordKeyLiterals = if (literal.value == null) Seq.empty else literalGenerator.apply(attribute, literal)
+            (Option.apply(EqualTo(attribute, literal), recordKeyLiterals.toList).filter(_._2.nonEmpty), true)
           } else {
             (Option.empty, true)
           }
@@ -242,9 +288,12 @@ object RecordLevelIndexSupport {
           })
         var literals: List[String] = List.empty
         inQuery.list.foreach {
+          // No key equals null
+          case Literal(null, _) =>
           case literal: Literal if attributeOpt.isDefined =>
-            val recordKeyLiteral = literalGenerator.apply(attributeOpt.get, literal)
-            literals = literals :+ recordKeyLiteral
+            val recordKeyLiterals = literalGenerator.apply(attributeOpt.get, literal)
+            validINQuery &= recordKeyLiterals.nonEmpty
+            literals = literals ++ recordKeyLiterals
           case _ => validINQuery = false
         }
         if (validINQuery) {
@@ -330,16 +379,33 @@ object RecordLevelIndexSupport {
         case attr: AttributeReference =>
           Option.apply(attr, literal)
         case cast: Cast if cast.child.isInstanceOf[AttributeReference] =>
-          Option.apply(cast.child.asInstanceOf[AttributeReference], literal)
+          unwrapCast(cast, cast.child.asInstanceOf[AttributeReference], literal)
         case _ =>
           Option.empty
       }
       case cast: Cast if cast.child.isInstanceOf[AttributeReference] => expression2 match {
         case literal: Literal =>
-          Option.apply(cast.child.asInstanceOf[AttributeReference], literal)
+          unwrapCast(cast, cast.child.asInstanceOf[AttributeReference], literal)
         case _ =>
           Option.empty
       }
+      case _ => Option.empty
+    }
+  }
+
+  /**
+   * Unwraps a cast of the attribute to string by casting the literal to the type of the attribute.
+   *
+   * Other casts are not unwrapped, because the literal can then be equal to more than one value of the attribute. For
+   * example, `cast(attribute as int) = 5` matches the strings "5" and "05". Spark's optimizer already unwraps the
+   * lossless casts between numeric types.
+   */
+  private def unwrapCast(cast: Cast, attribute: AttributeReference, literal: Literal): Option[(AttributeReference, Literal)] = {
+    (attribute.dataType, cast.dataType) match {
+      case (ByteType | ShortType | IntegerType | LongType | DateType | _: DecimalType, StringType) =>
+        // With ANSI enabled the cast fails for a literal which is not a value of that type
+        Try(Cast(literal, attribute.dataType, cast.timeZoneId).eval()).toOption
+          .map(value => (attribute, Literal(value, attribute.dataType)))
       case _ => Option.empty
     }
   }
