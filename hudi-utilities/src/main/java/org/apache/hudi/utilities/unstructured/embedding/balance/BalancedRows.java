@@ -19,13 +19,14 @@
 package org.apache.hudi.utilities.unstructured.embedding.balance;
 
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.VisibleForTesting;
 
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 
 /**
- * Output of {@link RowBalancingStrategy#balance}: the balanced blob rows, plus, for an {@link AssignmentBalancingStrategy}, the
+ * Output of {@link RowBalancingStrategy#balance}: the balanced blob rows, plus, for an {@code AssignmentBalancingStrategy}, the
  * persisted assignment they are joined from. The rows read the assignment when they are computed (and again if a lost shuffle
  * output is recomputed), so the assignment stays persisted until {@link #close()} to save computation cost. Executor loss
  * may recompute the assignment from lineage; {@link RowBalancingStrategy}'s determinism rule keeps retries consistent.
@@ -57,9 +58,10 @@ public final class BalancedRows implements AutoCloseable {
 
   /**
    * @return the persisted assignment the rows are joined from, the source version (sha, modification time, size) and
-   *     {@code _balance_partition}; present only for an {@link AssignmentBalancingStrategy}
+   *     {@link BalancingAssignment#PARTITION}; present only for an {@code AssignmentBalancingStrategy}
    */
-  public Option<Dataset<Row>> getAssignment() {
+  @VisibleForTesting
+  Option<Dataset<Row>> getAssignment() {
     return assignment;
   }
 

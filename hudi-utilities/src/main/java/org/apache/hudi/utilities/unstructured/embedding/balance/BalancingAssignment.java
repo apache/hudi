@@ -30,8 +30,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Output of a {@link RowBalancingStrategy}: {@code numPartitions} and a Dataset identifying
- * the source version ({@link BlobTableSchema#KEY_COLUMNS}) and {@code _balance_partition} (INT in [0, numPartitions)).
+ * The plan an {@code AssignmentBalancingStrategy} makes for a batch: {@code numPartitions} and a Dataset with, for each source
+ * version ({@link BlobTableSchema#KEY_COLUMNS}), its {@link #PARTITION} (INT in [0, numPartitions)).
  */
 public class BalancingAssignment {
 

@@ -47,8 +47,9 @@ public interface RowBalancingStrategy extends Serializable {
    *
    * @param blobRows    the incremental batch, every column, one row per source version, possibly empty
    * @param writerProps the job's properties
-   * @return every input row exactly once, whole, in the Spark partition of the task that prepares it; the caller closes it once
-   *     the rows are consumed
+   * @return every input row exactly once, in the Spark partition of the task that prepares it, with the schema of
+   *     {@code blobRows} (data prep reads the columns by name, so none is dropped, renamed or left out of the rows' schema); the
+   *     caller closes it once the rows are consumed
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
   BalancedRows balance(Dataset<Row> blobRows, TypedProperties writerProps);
