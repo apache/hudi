@@ -127,6 +127,33 @@ flags which is which rather than pretending the distinction does not exist.
 - `references/test-corpus.md` — regression cases from public issues, each with its expected pattern
   and category.
 
+## Diagnostic scripts
+
+See [write and failure diagnostics](references/diagnostics.md) for the commands,
+inputs, output columns and limits. The classifier runs with the Python standard
+library. The file tools use PyArrow and javaproperties. Schema inspection uses
+the Python bindings for hudi-rs and Apache Avro.
+
+From the repository root, run the offline checks in a Python 3.10+ environment.
+
+```sh
+tests=hudi-ai-operator/tests/skills/hudi-rca
+python -m pip install javaproperties==0.8.2 avro==1.12.2 jsonschema 'pyarrow>=18.1.0'
+python -m unittest discover -s "$tests" -v
+```
+
+For the integration matrix, install PySpark matching the Hudi Spark bundle and
+`hudi==0.7.0`. Set `SPARK_BUNDLE` and `CLI_BUNDLE` to absolute jar paths. The
+generator requires a new directory. It writes two commits per table, adds test
+markers, heartbeats and audit logs, then records the CLI status and validation
+for comparison. Omit the CLI jar only to skip that comparison.
+
+```sh
+export HUDI_RCA_FIXTURES="$(mktemp -d)/tables"
+python "$tests/spark_fixtures.py" "$SPARK_BUNDLE" "$HUDI_RCA_FIXTURES" "$CLI_BUNDLE"
+python -m unittest discover -s "$tests" -v
+```
+
 ## Companion tooling
 
 - `HoodieTableHealthChecker` (`hudi-utilities`) — table-service, savepoint, metadata-table and
