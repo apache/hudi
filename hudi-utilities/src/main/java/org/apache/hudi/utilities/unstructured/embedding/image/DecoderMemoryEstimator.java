@@ -62,7 +62,8 @@ import java.util.Arrays;
  *       {@code ceil(width x samplesPerPixel x bitDepth / 8)}; an interlaced image decodes its passes one after another, each
  *       pass's rows released before the next, and its widest pass is the full width;</li>
  *   <li>JPEG with more than one scan (progressive, or a first scan without all components): libjpeg keeps every DCT coefficient of the image: per component
- *       {@code ceil(componentWidth / 8) x ceil(componentHeight / 8)} blocks of 64 two-byte coefficients (native memory);</li>
+ *       {@code ceil(componentWidth / 8) x ceil(componentHeight / 8)} blocks of 64 two-byte coefficients, each
+ *       count rounded up to a multiple of the component's sampling factor (native memory);</li>
  *   <li>GIF: one byte per source-row pixel;</li>
  *   <li>anything else: 0 (a single-scan JPEG has no whole-image coefficient buffer).</li>
  * </ul>
@@ -107,6 +108,8 @@ final class DecoderMemoryEstimator {
   private static final long TIFF_UNEVEN_PACKED_COPIES = 2;
   /** A decompressed YCbCr TIFF strip, the reader's stream over it, and the RGB strip converted from it. */
   private static final long TIFF_YCBCR_PACKED_COPIES = 3;
+  /** The RowsPerStrip of a single strip, whatever the image's height. */
+  private static final long TIFF_UNLIMITED_ROWS = 0xFFFFFFFFL;
   /** The CCITT decompressor's color changes of the current and the prior row, an int each per pixel and one more. */
   private static final long TIFF_CCITT_CHANGE_BYTES = 2L * Integer.BYTES;
   private static final int PNG_COLOR_RGB = 2;
@@ -178,10 +181,10 @@ final class DecoderMemoryEstimator {
     TIFFField tileWidth = directory.getTIFFField(BaselineTIFFTagSet.TAG_TILE_WIDTH);
     TIFFField tileLength = directory.getTIFFField(BaselineTIFFTagSet.TAG_TILE_LENGTH);
     try {
-      // as the reader resolves them: each tile tag counts on its own, and only without a tile width do the rows end at the image's
+      // as the reader resolves them: each tile tag counts on its own, and only strips end at the image's last row
       long width = tileWidth == null ? header.getWidth() : tileWidth.getAsLong(0);
       long rows = tileLength == null ? tiffValue(directory, BaselineTIFFTagSet.TAG_ROWS_PER_STRIP, header.getHeight()) : tileLength.getAsLong(0);
-      if (tileWidth == null) {
+      if (tileLength == null && (tileWidth == null || rows == TIFF_UNLIMITED_ROWS)) {
         rows = Math.min(rows, header.getHeight());
       }
       long samples = tiffValue(directory, BaselineTIFFTagSet.TAG_SAMPLES_PER_PIXEL, 1);
@@ -359,7 +362,7 @@ final class DecoderMemoryEstimator {
           // no segment follows: the start of the image, a restart, a fill byte
           continue;
         }
-        long end = in.getStreamPosition() + in.readUnsignedShort();
+        long end = in.getStreamPosition() + (in.readUnsignedByte() << 8 | in.readUnsignedByte());
         if (marker == JPEG_SOS) {
           boolean oneScan = !progressive && in.readUnsignedByte() == horizontal.length;
           return oneScan ? 0 : coefficientBytes(horizontal, vertical, header);
@@ -405,7 +408,8 @@ final class DecoderMemoryEstimator {
     for (int i = 0; i < horizontal.length; i++) {
       long width = ceilDiv((long) header.getWidth() * horizontal[i], maxH);
       long height = ceilDiv((long) header.getHeight() * vertical[i], maxV);
-      blocks += ceilDiv(width, BLOCK) * ceilDiv(height, BLOCK);
+      // libjpeg pads the blocks of a component to a multiple of its sampling factors
+      blocks += ceilDiv(ceilDiv(width, BLOCK), horizontal[i]) * horizontal[i] * ceilDiv(ceilDiv(height, BLOCK), vertical[i]) * vertical[i];
     }
     return blocks * BYTES_PER_BLOCK;
   }

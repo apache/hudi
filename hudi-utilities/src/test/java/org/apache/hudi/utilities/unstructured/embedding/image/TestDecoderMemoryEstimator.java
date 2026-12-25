@@ -47,6 +47,7 @@ class TestDecoderMemoryEstimator {
   private static final long PIXELS = (long) WIDTH * HEIGHT;
   /** The subsampled destination, the reader's tables and its stream buffers. */
   private static final long READER_OVERHEAD_BYTES = 1024 * 1024;
+  private static final int ROWS_PER_STRIP = 278;
   private static final int TILE_WIDTH = 322;
   private static final int TILE_LENGTH = 323;
   private static final int UNKNOWN_TAG = 65000;
@@ -132,6 +133,15 @@ class TestDecoderMemoryEstimator {
     patchTag(widthOnly, TILE_LENGTH, UNKNOWN_TAG, 0);
     patchTag(widthOnly, TILE_WIDTH, TILE_WIDTH, 1000);
     assertEquals(3 * 1000 * 128, estimate(widthOnly), "a tile wider than the image is read whole");
+    byte[] unlimitedRows = ImageFixtures.tiledTiff(256, 128, 64);
+    patchTag(unlimitedRows, TILE_LENGTH, ROWS_PER_STRIP, -1);
+    assertEquals(3 * 64 * 128, estimate(unlimitedRows), "2^32 - 1 rows per strip stand for the image's height");
+    // a tile length has no such default: the reader takes it as it is and decodes no tile, so the budget must refuse the file
+    byte[] unlimitedLength = ImageFixtures.tiledTiff(256, 128, 64);
+    patchTag(unlimitedLength, TILE_LENGTH, TILE_LENGTH, -1);
+    assertEquals(3 * 64 * 0xFFFFFFFFL, estimate(unlimitedLength));
+    patchTag(unlimitedLength, TILE_WIDTH, UNKNOWN_TAG, 0);
+    assertEquals(3 * 256 * 0xFFFFFFFFL, estimate(unlimitedLength));
   }
 
   /** Makes the entry of {@code tag} in the first directory a LONG {@code value} of {@code newTag}. */
@@ -154,6 +164,8 @@ class TestDecoderMemoryEstimator {
     assertEquals(0, estimate(ImageFixtures.image("jpeg", 400, 300)), "baseline keeps no coefficients");
     // 4:2:0: 50 x 38 luma blocks and twice 25 x 19 chroma blocks, of 64 two-byte coefficients
     assertEquals((50 * 38 + 2 * 25 * 19) * 128, estimate(ImageFixtures.progressiveJpeg(400, 300)));
+    // 53 luma blocks across are padded to the sampling factor 2
+    assertEquals((54 * 38 + 2 * 27 * 19) * 128, estimate(ImageFixtures.progressiveJpeg(420, 300)));
   }
 
   /** A frame whose first scan holds one of its components has more scans, so libjpeg keeps its coefficients like a progressive one's. */
@@ -193,10 +205,12 @@ class TestDecoderMemoryEstimator {
     assertEquals((50 * 38 + 2 * 25 * 19) * 128, estimate(tablesFirst.toByteArray()));
   }
 
+  /** The estimate reads the segments itself, whatever byte order the stream was left in. */
   @Test
   void jpegIsNotReadPastItsFirstScanHeader() throws IOException {
     TestImageHeaderPrefixRead.CountingBlob blob = new TestImageHeaderPrefixRead.CountingBlob(ImageFixtures.image("jpeg", 4000, 3000));
     try (ImageInputStream in = new SeekableBlobImageInputStream(blob)) {
+      in.setByteOrder(ByteOrder.LITTLE_ENDIAN);
       ImageReader reader = ImageHeaderReader.firstJdkReader(in);
       reader.setInput(in, true, true);
       ImageHeader header = ImageHeaderReader.headerOf(reader);

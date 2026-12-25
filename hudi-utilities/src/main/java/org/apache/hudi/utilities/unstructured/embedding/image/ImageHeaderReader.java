@@ -60,8 +60,8 @@ public final class ImageHeaderReader {
   /**
    * @param in positioned at the image's first byte; left at an unspecified position
    * @throws ImageHeaderException when no reader recognises the content, the header is truncated or corrupt, or a dimension
-   *     is not positive; also when a read of {@code in} fails, which says nothing about the image: the storage's failure is then
-   *     in the cause chain ({@link BlobReadException#isStorageFailure})
+   *     is not positive; also when a read of {@code in} fails, which says nothing about the image: the failure is
+   *     then in the cause chain, for a {@link SeekableBlobImageInputStream} a {@link BlobReadException}
    */
   public static ImageHeader read(ImageInputStream in) throws ImageHeaderException {
     ImageReader reader;
