@@ -18,6 +18,8 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.compute;
 
+import org.apache.hudi.common.util.VisibleForTesting;
+
 import org.apache.spark.SparkContext;
 import org.apache.spark.util.LongAccumulator;
 
@@ -42,22 +44,18 @@ public class ComputeCounters implements Serializable {
   private final LongAccumulator callsRefused;
 
   /**
-   * Counters with fresh, unregistered rate-limit wait and refusal accumulators: driver-local only (tests that run the iterator in
-   * the driver). Spark refuses to ship an unregistered accumulator to executors; production uses {@link #register}.
+   * Unregistered counters, for tests that run the iterator in the driver. Spark refuses to ship an unregistered accumulator to
+   * executors; production uses {@link #register}.
    */
-  ComputeCounters(LongAccumulator batchesOk, LongAccumulator batchesFailed, LongAccumulator rowsEmbedded,
-                  LongAccumulator rowsRetried, LongAccumulator rowsPermanent) {
-    this(batchesOk, batchesFailed, rowsEmbedded, rowsRetried, rowsPermanent, new LongAccumulator());
+  @VisibleForTesting
+  ComputeCounters() {
+    this(new LongAccumulator(), new LongAccumulator(), new LongAccumulator(), new LongAccumulator(), new LongAccumulator(),
+        new LongAccumulator(), new LongAccumulator());
   }
 
-  ComputeCounters(LongAccumulator batchesOk, LongAccumulator batchesFailed, LongAccumulator rowsEmbedded,
-                  LongAccumulator rowsRetried, LongAccumulator rowsPermanent, LongAccumulator rateLimitWaitMillis) {
-    this(batchesOk, batchesFailed, rowsEmbedded, rowsRetried, rowsPermanent, rateLimitWaitMillis, new LongAccumulator());
-  }
-
-  ComputeCounters(LongAccumulator batchesOk, LongAccumulator batchesFailed, LongAccumulator rowsEmbedded,
-                  LongAccumulator rowsRetried, LongAccumulator rowsPermanent, LongAccumulator rateLimitWaitMillis,
-                  LongAccumulator callsRefused) {
+  private ComputeCounters(LongAccumulator batchesOk, LongAccumulator batchesFailed, LongAccumulator rowsEmbedded,
+                          LongAccumulator rowsRetried, LongAccumulator rowsPermanent, LongAccumulator rateLimitWaitMillis,
+                          LongAccumulator callsRefused) {
     this.batchesOk = batchesOk;
     this.batchesFailed = batchesFailed;
     this.rowsEmbedded = rowsEmbedded;

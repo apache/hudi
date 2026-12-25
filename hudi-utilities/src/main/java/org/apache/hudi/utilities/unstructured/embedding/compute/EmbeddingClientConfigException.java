@@ -22,11 +22,11 @@ import org.apache.hudi.exception.HoodieException;
 
 /**
  * The embedding endpoint rejected the client's configuration rather than an input (e.g. HTTP 401/403, an unknown model
- * or deployment, a request parameter it does not accept). Retrying the rows cannot help, so the compute run fails
- * without committing: the compute iterator ({@code MicroBatchEmbeddingIterator}) rethrows it, which fails the Spark task before any instant
- * is written. Data prep is a separate flow and is unaffected. The message never carries a credential. A broken prep/compute
- * invariant that no configuration causes (e.g. an image input without a prepared image) is an
- * {@code EmbeddingComputePlatformException}, never this type.
+ * or deployment, a request parameter it does not accept). Retrying the rows cannot help: the compute task stops at the first one
+ * without a Spark re-attempt, and the driver fails the round before any instant is written ({@link ComputeCounters#getCallsRefused}).
+ * Data prep is a separate flow and is unaffected. The message never carries a credential. A broken prep/compute invariant that no
+ * configuration causes (e.g. an image input without a prepared image) is an {@code EmbeddingComputePlatformException}, never this
+ * type.
  */
 public class EmbeddingClientConfigException extends HoodieException {
 

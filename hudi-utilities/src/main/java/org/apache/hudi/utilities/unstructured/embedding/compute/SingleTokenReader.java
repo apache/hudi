@@ -21,6 +21,7 @@ package org.apache.hudi.utilities.unstructured.embedding.compute;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Paths;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -28,7 +29,8 @@ import java.util.regex.Pattern;
 
 /**
  * Reads one secret token (an API key, an access token) from a file (e.g. a mounted Kubernetes secret) or an environment
- * variable named by config, for every provider client. The value never appears in a message: a failure names the source only.
+ * variable named by config, for every provider client. A message names the config key only, never what the key is set to: a token
+ * pasted there by mistake can look like a variable name or a path.
  */
 public final class SingleTokenReader {
 
@@ -38,8 +40,8 @@ public final class SingleTokenReader {
   }
 
   /**
-   * Refuses a {@code .credential.env} value that is not an environment variable name, without echoing it: a key or token
-   * pasted there instead of a variable name must not reach a log or message.
+   * Refuses a {@code .credential.env} value that is not an environment variable name, without echoing it. A key or token of
+   * letters, digits and underscores alone passes, so no other message may echo the value either.
    *
    * @param key the config key, named in the message
    * @throws IllegalArgumentException when {@code name} is not letters, digits and underscores, not starting with a digit
@@ -56,19 +58,20 @@ public final class SingleTokenReader {
    * @param env         the environment variable holding the token, read when {@code file} is null
    * @param environment looks up an environment variable ({@code System::getenv} in production)
    * @param what        the token's name in messages ("API key", "Jina API key", ...)
-   * @param source      where the token comes from, for messages ({@code file <path>} or {@code env <NAME>}): never the value
+   * @param configKey   the config key that names the file or the variable, for messages
    * @param failure     the caller's exception for a message
    * @return the trimmed token
    * @throws RuntimeException from {@code failure} when the source is unreadable, empty or holds anything but one printable ASCII
    *     token (a multi-line file, an inner space)
    */
-  public static String read(String file, String env, UnaryOperator<String> environment, String what, String source,
+  public static String read(String file, String env, UnaryOperator<String> environment, String what, String configKey,
                             Function<String, ? extends RuntimeException> failure) {
+    String source = (file == null ? "the environment variable" : "the file") + " named by " + configKey;
     String value;
     if (file != null) {
       try {
         value = new String(Files.readAllBytes(Paths.get(file)), StandardCharsets.UTF_8);
-      } catch (IOException e) {
+      } catch (IOException | InvalidPathException e) {
         throw failure.apply("Cannot read the " + what + " from " + source + ": " + e.getClass().getSimpleName());
       }
     } else {

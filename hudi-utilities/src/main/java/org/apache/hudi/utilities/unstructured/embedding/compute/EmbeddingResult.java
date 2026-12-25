@@ -28,7 +28,7 @@ public final class EmbeddingResult {
   public enum Status {
     /** Embedded; {@link #getVector()} holds the vector. */
     OK,
-    /** Not embedded now; nothing is written for the row, so a later compute run selects and retries it. */
+    /** Not embedded now: the compute task tries the input again and, out of tries, fails before anything is written for the row. */
     RETRYABLE_FAILURE,
     /**
      * Retrying cannot help (e.g. the provider rejects this input): the row goes to the compute error table and the writer's
