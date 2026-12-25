@@ -45,6 +45,7 @@ final class BucketKeyProjection implements Serializable {
 
   private final RowDataRecordKeyEncoder recordKeyEncoder;
   private final int[] positions;
+  private final RowData.FieldGetter[] fallbackGetters;
 
   /** Generates record keys for projected rows using the table's partition fields only for key encoding. */
   private BucketKeyProjection(
@@ -53,6 +54,9 @@ final class BucketKeyProjection implements Serializable {
         OptionsResolver.isConsistentLogicalTimestampEnabled(conf), encoding,
         FilePathUtils.extractPartitionKeys(conf).length > 1, OptionsResolver.useComplexKeygenNewEncoding(conf));
     this.positions = positions;
+    this.fallbackGetters = Arrays.stream(positions)
+        .mapToObj(pos -> RowData.createFieldGetter(lookupType.getTypeAt(pos).copy(true), pos))
+        .toArray(RowData.FieldGetter[]::new);
   }
 
   @Nullable
@@ -70,6 +74,18 @@ final class BucketKeyProjection implements Serializable {
       // An all-empty probe key cannot match a record accepted by the writer.
       return null;
     }
+  }
+
+  /** Hashes only the remaining record key values so changes in RowKind don't affect routing. */
+  int hashNonNullFields(RowData row) {
+    int hash = 0;
+    for (RowData.FieldGetter getter : fallbackGetters) {
+      Object value = getter.getFieldOrNull(row);
+      if (value != null) {
+        hash = 31 * hash + value.hashCode();
+      }
+    }
+    return hash;
   }
 
   @Nullable
