@@ -18,14 +18,16 @@
 package org.apache.hudi
 
 import org.apache.hudi.HoodieConversionUtils.toScalaOption
+import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.model.{FileSlice, HoodieRecord, HoodieTableType}
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.log.InstantRange
 import org.apache.hudi.common.table.log.InstantRange.RangeType
 import org.apache.hudi.common.table.read.IncrementalQueryAnalyzer
 import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
+import org.apache.hudi.common.table.timeline.InstantComparison.{compareTimestamps, GREATER_THAN, LESSER_THAN}
 import org.apache.hudi.common.table.timeline.TimelineUtils.{concatTimeline, getCommitMetadata}
-import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.common.table.view.{FileSystemViewManager, HoodieTableFileSystemView}
 import org.apache.hudi.common.util.{Option => HOption, StringUtils}
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.listAffectedFilesForCommits
@@ -33,6 +35,7 @@ import org.apache.hudi.metadata.HoodieTableMetadataUtil.getWritePartitionPaths
 import org.apache.hudi.storage.StoragePathInfo
 
 import org.apache.hadoop.fs.GlobPattern
+import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SQLContext
 import org.apache.spark.sql.catalyst.InternalRow
@@ -47,8 +50,15 @@ trait MergeOnReadIncrementalRelation {
   def listFileSplits(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Map[InternalRow, Seq[FileSlice]]
   def getRequiredFilters: Seq[Filter]
   def getInstantRange: HOption[InstantRange] = HOption.empty()
+  def getFullFileSliceMergeBounds: Option[IncrementalMergeBounds] = None
   def getIncrementalFilesSize: Long
 }
+
+/**
+ * Bounds of the full-file-slice merge of an incremental read: a file group with log files is merged with the
+ * records up to `mergeRange`, and the merged rows whose commit time is in `outputCommitTimes` are returned.
+ */
+case class IncrementalMergeBounds(mergeRange: InstantRange, outputCommitTimes: Set[String])
 
 case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
                                             override val optParams: Map[String, String],
@@ -88,7 +98,8 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       mergeType = mergeType,
       fileSplits = fileSplits,
       includedInstantTimeSet = Option(includedCommits.map(_.requestedTime).toSet),
-      instantRangeOpt = getInstantRange,
+      instantRangeOpt = fullFileSliceMergeBounds.filter(_ => !fullTableScan)
+        .map(bounds => HOption.of(bounds.mergeRange)).getOrElse(getInstantRange),
       optionalFilters = optionalFilters,
       metaClient = metaClient,
       options = optParams)
@@ -99,18 +110,11 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       List()
     } else {
       val fileSlices = if (fullTableScan) {
-        listLatestFileSlices(partitionFilters, dataFilters)
+        fullTableScanFileSlices(partitionFilters, dataFilters)
       } else {
         val latestCommit = includedCommits.last.requestedTime
-
-        val fsView = new HoodieTableFileSystemView(
-          metaClient, timeline, affectedFilesInCommits)
-
-        val modifiedPartitions = getWritePartitionPaths(commitsMetadata)
-
-        modifiedPartitions.asScala.flatMap { relativePartitionPath =>
-          fsView.getLatestMergedFileSlicesBeforeOrOn(relativePartitionPath, latestCommit).iterator().asScala
-        }.toSeq
+        val modifiedPartitions = getWritePartitionPaths(commitsMetadata).asScala.toSeq
+        collectIncrementalFileSlices(modifiedPartitions, latestCommit)
       }
 
       buildSplits(filterFileSlices(fileSlices, globPattern))
@@ -122,19 +126,16 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
       List()
     } else {
       val fileSlices = if (fullTableScan) {
-        listLatestFileSlices(partitionFilters, dataFilters)
+        fullTableScanFileSlices(partitionFilters, dataFilters)
       } else {
         val latestCommit = includedCommits.last.requestedTime
-        val fsView = new HoodieTableFileSystemView(metaClient, timeline, affectedFilesInCommits)
         val modifiedPartitions = getWritePartitionPaths(commitsMetadata)
 
         // Evaluate the partition predicates against the modified partitions only, rather than listing
         // every partition of the table.
-        fileIndex.filterPartitionPaths(modifiedPartitions.asScala.toSeq,
+        val partitionPaths = fileIndex.filterPartitionPaths(modifiedPartitions.asScala.toSeq,
           HoodieFileIndex.convertFilterForTimestampKeyGenerator(metaClient, partitionFilters))
-          .flatMap { relativePartitionPath =>
-            fsView.getLatestMergedFileSlicesBeforeOrOn(relativePartitionPath, latestCommit).iterator().asScala
-          }
+        collectIncrementalFileSlices(partitionPaths, latestCommit)
       }
       filterFileSlices(fileSlices, globPattern)
     }
@@ -164,12 +165,161 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
   override def getInstantRange: HOption[InstantRange] =
     if (fullTableScan) queryContext.getInstantRange else HOption.empty()
 
+  override def getFullFileSliceMergeBounds: Option[IncrementalMergeBounds] = fullFileSliceMergeBounds
+
+  /**
+   * With [[mergeFullFileSlice]] enabled, the merge is bounded to the window end so log blocks written after the
+   * window in a full file slice are not merged in, and the merged rows are kept when they were written in the window.
+   */
+  private lazy val fullFileSliceMergeBounds: Option[IncrementalMergeBounds] =
+    if (mergeFullFileSlice && includedCommits.nonEmpty) {
+      Some(IncrementalMergeBounds(
+        InstantRange.builder().rangeType(RangeType.CLOSED_CLOSED).nullableBoundary(true)
+          .endInstant(includedCommits.map(_.requestedTime).max).build(),
+        includedCommits.map(_.requestedTime).toSet))
+    } else {
+      None
+    }
+
   override def getIncrementalFilesSize: Long = {
     // A full table scan lists the whole table, so the affected files would underestimate its size.
     if (fullTableScan) Long.MaxValue else affectedFilesInCommits.asScala.map(_.getLength).sum
   }
 
   override def shouldIncludeLogFiles(): Boolean = fullTableScan
+
+  /** Whether touched file groups are merged with their full file slices, per INCREMENTAL_READ_MERGE_FULL_FILE_SLICE. */
+  private lazy val mergeFullFileSlice: Boolean = HoodieSparkConfUtils.getConfigValue(optParams,
+    sqlContext.sparkSession.sessionState.conf, DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.key,
+    DataSourceReadOptions.INCREMENTAL_READ_MERGE_FULL_FILE_SLICE.defaultValue.toString).toBoolean
+
+  /**
+   * Collects the incremental file slices for the given modified partitions.
+   *
+   * The slices start from the files recorded in the window's commits (`affectedFilesInCommits`). On a
+   * MOR table, a slice whose base file was written before the window holds only the window's log files,
+   * yet resolving the current value of a record changed in the window needs the full file slice
+   * (HUDI #18943):
+   *  - EVENT_TIME_ORDERING: a record written in the window may carry a lower ordering value than the
+   *    version already in the base/earlier-log, so the existing version wins.
+   *  - Partial updates: a window log block holds only the changed columns, so the unchanged columns
+   *    must be filled in from the base file.
+   * When [[mergeFullFileSlice]] is enabled, such slices are replaced by the full slice of the same file
+   * group from a listing of their partitions (metadata-table-aware), so partitions whose touched file
+   * groups all have a base file in the window are not listed. The listing uses the table's commits and
+   * compaction timeline rather than the query timeline, which drops compaction instants under
+   * `hoodie.datasource.read.incr.skip_compact` and would hide a compacted base file. It is bounded to
+   * `latestCommit` so files written by later commits are not visible, and log files of instants that
+   * completed after the window end are dropped (see [[withoutLogsCompletedAfterWindow]]); the commit-time
+   * filter applied after the merge still restricts the returned records to the window.
+   *
+   * A slice is replaced when the listing holds every log file the window recorded for it, or when
+   * those log files still exist and a compaction has folded them into the base file of the listed slice.
+   * Otherwise the recorded slice is kept: when some log files were removed (e.g. by cleaning) and the
+   * full-table-scan fallback is disabled, the scan fails early with a file-not-found error pointing the
+   * user at `hoodie.datasource.read.incr.fallback.fulltablescan.enable` instead of returning a partial
+   * result.
+   */
+  private def collectIncrementalFileSlices(partitionPaths: Seq[String], latestCommit: String): Seq[FileSlice] = {
+    val affectedSlices = latestMergedFileSlices(new HoodieTableFileSystemView(metaClient, timeline, affectedFilesInCommits),
+      partitionPaths, latestCommit, _ => true)
+    val slicesWithoutBaseFile = affectedSlices.filter(slice => !slice.getBaseFile.isPresent)
+    if (!mergeFullFileSlice || metaClient.getTableType == HoodieTableType.COPY_ON_WRITE || slicesWithoutBaseFile.isEmpty) {
+      affectedSlices
+    } else {
+      val fileGroupsWithoutBaseFile = slicesWithoutBaseFile.iterator.map(_.getFileGroupId).toSet
+      val partitionsToList = fileGroupsWithoutBaseFile.toList.map(_.getPartitionPath).distinct
+      val engineContext = new HoodieSparkEngineContext(new JavaSparkContext(sqlContext.sparkContext))
+      val fsView = FileSystemViewManager.createInMemoryFileSystemViewWithTimeline(
+        engineContext, metaClient, fileIndex.getMetadataConfig,
+        metaClient.getCommitsAndCompactionTimeline.findInstantsBeforeOrEquals(latestCommit))
+      val fullSlices = latestMergedFileSlices(fsView, partitionsToList, latestCommit,
+        slice => fileGroupsWithoutBaseFile.contains(slice.getFileGroupId), loadPartitionsFirst = true)
+        .map(slice => slice.getFileGroupId -> withoutLogsCompletedAfterWindow(slice)).toMap
+      affectedSlices.map { slice =>
+        fullSlices.get(slice.getFileGroupId)
+          .filter(fullSlice => holdsWindowLogFiles(fullSlice, slice))
+          .getOrElse(slice)
+      }
+    }
+  }
+
+  /**
+   * Lists the latest file slices for the full-table-scan fallback. With [[mergeFullFileSlice]] enabled the
+   * merge is bounded by requested time only, so log files of instants completed after the window end are
+   * dropped here, as on the incremental listing. A late instant already folded into a base file by a later
+   * compaction or clustering cannot be separated from a latest-slice listing.
+   */
+  private def fullTableScanFileSlices(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Seq[FileSlice] = {
+    val slices = listLatestFileSlices(partitionFilters, dataFilters)
+    if (mergeFullFileSlice) {
+      slices.map(withoutLogsCompletedAfterWindow).filter(slice => slice.getBaseFile.isPresent || slice.getLogFiles.findAny().isPresent)
+    } else {
+      slices
+    }
+  }
+
+  /**
+   * Whether `fullSlice` holds the data of every log file the window recorded in `windowSlice`: either
+   * the log file itself, or a base file written by a compaction that folded it in.
+   */
+  private def holdsWindowLogFiles(fullSlice: FileSlice, windowSlice: FileSlice): Boolean = {
+    val fullSliceLogFileNames = logFileNames(fullSlice)
+    val missingLogFiles = windowSlice.getLogFiles.iterator().asScala
+      .filterNot(logFile => fullSliceLogFileNames.contains(logFile.getFileName)).toSeq
+    missingLogFiles.isEmpty || (fullSlice.getBaseFile.isPresent
+      && missingLogFiles.forall(logFile => compareTimestamps(logFile.getDeltaCommitTime, LESSER_THAN, fullSlice.getBaseInstantTime))
+      && logFilesExist(windowSlice))
+  }
+
+  /**
+   * Drops the log files of instants that completed after the window end. Such an instant can have a
+   * requested time before `latestCommit` (concurrent writers), so the requested-time bound of the
+   * listing keeps its log file, yet its records must not take part in the merge of this window.
+   */
+  private def withoutLogsCompletedAfterWindow(slice: FileSlice): FileSlice = {
+    if (instantsCompletedAfterWindow.isEmpty
+      || !slice.getLogFiles.iterator().asScala.exists(logFile => instantsCompletedAfterWindow.contains(logFile.getDeltaCommitTime))) {
+      slice
+    } else {
+      new FileSlice(slice.getFileGroupId, slice.getBaseInstantTime, slice.getBaseFile.orElse(null),
+        slice.getLogFiles.iterator().asScala
+          .filterNot(logFile => instantsCompletedAfterWindow.contains(logFile.getDeltaCommitTime)).toList.asJava)
+    }
+  }
+
+  /** Requested times of the delta commits that completed after the last instant of the window. */
+  private lazy val instantsCompletedAfterWindow: Set[String] = {
+    val windowEndCompletionTime = includedCommits.map(_.getCompletionTime).max
+    metaClient.getCommitsAndCompactionTimeline.filterCompletedInstants.getInstants.asScala
+      .filter(instant => compareTimestamps(instant.getCompletionTime, GREATER_THAN, windowEndCompletionTime))
+      .map(_.requestedTime).toSet
+  }
+
+  /**
+   * The latest merged file slices of `fsView` in the given partitions that satisfy `include`, optionally loading
+   * the partitions in one call first; closes the view.
+   */
+  private def latestMergedFileSlices(fsView: HoodieTableFileSystemView, partitionPaths: Seq[String],
+                                     latestCommit: String, include: FileSlice => Boolean,
+                                     loadPartitionsFirst: Boolean = false): Seq[FileSlice] = {
+    try {
+      if (loadPartitionsFirst) {
+        fsView.loadPartitions(partitionPaths.asJava)
+      }
+      partitionPaths.toList.flatMap { relativePartitionPath =>
+        fsView.getLatestMergedFileSlicesBeforeOrOn(relativePartitionPath, latestCommit).iterator().asScala
+          .filter(include)
+      }
+    } finally {
+      fsView.close()
+    }
+  }
+
+  private def logFileNames(slice: FileSlice): Set[String] = slice.getLogFiles.iterator().asScala.map(_.getFileName).toSet
+
+  private def logFilesExist(slice: FileSlice): Boolean =
+    slice.getLogFiles.iterator().asScala.forall(logFile => metaClient.getStorage.exists(logFile.getPath))
 
   private def filterFileSlices(fileSlices: Seq[FileSlice], pathGlobPattern: String): Seq[FileSlice] = {
     val filteredFileSlices = if (!StringUtils.isNullOrEmpty(pathGlobPattern)) {
@@ -199,6 +349,12 @@ trait HoodieIncrementalRelationV2Trait extends HoodieBaseRelation {
 
   protected def startInstantArchived: Boolean = !queryContext.getArchivedInstants.isEmpty
 
+  // Some files referenced by the commits in the incremental window no longer exist on storage
+  // (e.g. they were removed by cleaning). Such a window cannot be served from the incremental
+  // file listing alone.
+  protected lazy val hasMissingAffectedFiles: Boolean = HoodieBaseRelation.checkIfAnyFilesMissing(
+    sqlContext, metaClient, affectedFilesInCommits.asScala.map(_.getPath.toString))
+
   // Fallback to full table scan if any of the following conditions matches:
   //   1. the start commit is archived
   //   2. the end commit is archived
@@ -212,12 +368,10 @@ trait HoodieIncrementalRelationV2Trait extends HoodieBaseRelation {
     } else if (startInstantArchived) {
       true
     } else {
-      val missingFileFound = HoodieBaseRelation.checkIfAnyFilesMissing(
-        sqlContext, metaClient, affectedFilesInCommits.asScala.map(_.getPath.toString))
-      if (missingFileFound) {
+      if (hasMissingAffectedFiles) {
         logInfo("Falling back to full table scan as some files cannot be found.")
       }
-      missingFileFound
+      hasMissingAffectedFiles
     }
   }
 

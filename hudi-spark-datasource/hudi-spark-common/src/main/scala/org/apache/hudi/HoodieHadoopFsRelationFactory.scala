@@ -238,6 +238,9 @@ abstract class HoodieBaseHadoopFsRelationFactory(val sqlContext: SQLContext,
   /** Requested-time range to apply before file-group record merging, when required by the query. */
   protected def getInstantRange: HOption[InstantRange] = HOption.empty()
 
+  /** Bounds of the full-file-slice merge of an incremental query, when it is enabled. */
+  protected def getFullFileSliceMergeBounds: Option[IncrementalMergeBounds] = None
+
   protected def isCDC: Boolean = false
 
   override def buildFileFormat(): FileFormat = {
@@ -246,7 +249,8 @@ abstract class HoodieBaseHadoopFsRelationFactory(val sqlContext: SQLContext,
       HoodieTableSchema(tableStructSchema, tableSchema, internalSchemaOpt),
       tableConfig.getTableName, specifiedQueryTimestamp, getMandatoryFields, isMOR, isBootstrap,
       isIncremental, validCommits, shouldUseRecordPosition, getRequiredFilters,
-      tableConfig.isMultipleBaseFileFormatsEnabled, tableConfig.getBaseFileFormat, getInstantRange, Some(metaClient), isCDC)
+      tableConfig.isMultipleBaseFileFormatsEnabled, tableConfig.getBaseFileFormat, getInstantRange, Some(metaClient), isCDC,
+      getFullFileSliceMergeBounds)
   }
 
   override def buildBucketSpec(): Option[BucketSpec] = None
@@ -321,6 +325,9 @@ abstract class HoodieMergeOnReadIncrementalHadoopFsRelationFactory(override val 
   override protected def getRequiredFilters: Seq[Filter] = incrementalFileIndex.getRequiredFilters
 
   override protected def getInstantRange: HOption[InstantRange] = mergeOnReadIncrementalRelation.getInstantRange
+
+  override protected def getFullFileSliceMergeBounds: Option[IncrementalMergeBounds] =
+    mergeOnReadIncrementalRelation.getFullFileSliceMergeBounds
 
   override def buildPartitionSchema(): StructType = incrementalFileIndex.partitionSchema
 

@@ -17,11 +17,11 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieSchemaConversionUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
+import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieSchemaConversionUtils, HoodieTableSchema, IncrementalMergeBounds, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.cdc.{CDCFileGroupIterator, HoodieCDCFileGroupSplit, HoodieCDCFileIndex}
 import org.apache.hudi.common.config.{HoodieReaderConfig, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.FileSlice
+import org.apache.hudi.common.model.{FileSlice, HoodieRecord}
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.common.table.ParquetTableSchemaResolver
@@ -29,7 +29,7 @@ import org.apache.hudi.common.table.log.InstantRange
 import org.apache.hudi.common.table.read.{BatchSupport, HoodieFileGroupReader, HoodieRecordReader, TableState}
 import org.apache.hudi.common.table.read.lsm.{HoodieLsmFileGroupReader, LsmReaderUtils}
 import org.apache.hudi.common.util.{CloseableUtils, ConfigUtils, Option => HOption}
-import org.apache.hudi.common.util.collection.ClosableIterator
+import org.apache.hudi.common.util.collection.{ClosableIterator, CloseableFilterIterator}
 import org.apache.hudi.data.CloseableIteratorListener
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.io.storage.HoodieSparkParquetReader.ENABLE_LOGICAL_TIMESTAMP_REPAIR
@@ -50,10 +50,12 @@ import org.apache.spark.sql.execution.datasources.{PartitionedFile, SparkColumna
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnarBatchUtils}
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.{SerializableConfiguration, Utils}
 
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.util.function.{Predicate => JPredicate}
 
 import scala.collection.JavaConverters.{mapAsJavaMapConverter, seqAsJavaListConverter}
 import scala.reflect.ClassTag
@@ -83,7 +85,8 @@ private[parquet] class HoodieFileGroupReadState(val tableState: TableState,
                                                  val outputSchema: StructType,
                                                  val projectionInputSchema: StructType,
                                                  val baseFileReadSchemas: BaseFileReadSchemas,
-                                                 val evaluateRequiredFiltersPerRow: Boolean) extends Serializable {
+                                                 val evaluateRequiredFiltersPerRow: Boolean,
+                                                 val fullFileSliceMergeBounds: Option[IncrementalMergeBounds]) extends Serializable {
 
   /**
    * Parquet form of the table schema for base file reads. The conversion reads Hadoop's default resources, so it is
@@ -91,6 +94,14 @@ private[parquet] class HoodieFileGroupReadState(val tableState: TableState,
    */
   @transient lazy val tableSchemaAsMessageType: HOption[MessageType] =
     HOption.ofNullable(ParquetTableSchemaResolver.convertAvroSchemaToParquet(tableSchema.schema, new Configuration()))
+
+  /** The requested-time range bounding the full-file-slice merge of an incremental query. */
+  @transient lazy val fullFileSliceMergeRange: HOption[InstantRange] =
+    fullFileSliceMergeBounds.map(bounds => HOption.of(bounds.mergeRange)).getOrElse(HOption.empty[InstantRange]())
+
+  /** The commit times of the rows returned by the full-file-slice merge of an incremental query. */
+  @transient lazy val fullFileSliceMergeOutputCommitTimes: Set[UTF8String] =
+    fullFileSliceMergeBounds.map(_.outputCommitTimes.map(UTF8String.fromString)).getOrElse(Set.empty)
 }
 
 /**
@@ -186,12 +197,14 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
     state.readerProps.getBoolean(SCAN_RETURNS_BATCH_KEY, false)
 
   private def newReaderContext(state: HoodieFileGroupReadState,
-                               conf: StorageConfiguration[Configuration]): SparkFileFormatInternalRowReaderContext = {
+                               conf: StorageConfiguration[Configuration],
+                               requiredFilters: Seq[Filter],
+                               instantRangeOpt: HOption[InstantRange]): SparkFileFormatInternalRowReaderContext = {
     // requiredFilters preserve Spark's row-level filtering semantics, while instantRangeOpt
     // keeps out-of-range records from participating in the file-group merge itself.
     val readerContext = new SparkFileFormatInternalRowReaderContext(
-      fileGroupBaseFileReader.value, state.filters, state.requiredFilters, conf, state.tableState.getTableConfig,
-      sparkRequiredSchema = Some(state.requiredSchema), instantRangeOpt = state.instantRangeOpt)
+      fileGroupBaseFileReader.value, state.filters, requiredFilters, conf, state.tableState.getTableConfig,
+      sparkRequiredSchema = Some(state.requiredSchema), instantRangeOpt = instantRangeOpt)
     readerContext.enableLogicalTimestampFieldRepair(conf.getBoolean(ENABLE_LOGICAL_TIMESTAMP_REPAIR, true))
     readerContext
   }
@@ -205,7 +218,26 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
                                 state: HoodieFileGroupReadState,
                                 conf: StorageConfiguration[Configuration]): Iterator[InternalRow] = {
     val tableConfig = state.tableState.getTableConfig
-    val readerContext = newReaderContext(state, conf)
+    // For an incremental read with the full-file-slice merge enabled, on a file group that needs merging,
+    // the commit-time filter in requiredFilters must not be pushed into the file reads: it would drop the
+    // base-file row of a record whose latest version is outside the window before the merge, which breaks
+    // partial updates (unchanged columns come from the base file) and event-time ordering. The full file
+    // group is merged with inputs bounded to the window end, and the merged rows are then filtered
+    // by commit time.
+    val postMergeCommitTimeFilter =
+      if (state.fullFileSliceMergeBounds.isEmpty || !fileSlice.getLogFiles.findAny().isPresent) {
+        None
+      } else {
+        state.projectionInputSchema.getFieldIndex(HoodieRecord.COMMIT_TIME_METADATA_FIELD)
+          .map(idx => commitTimeRowFilter(idx, state.fullFileSliceMergeOutputCommitTimes))
+      }
+    val (readFilters, instantRangeOpt) =
+      if (postMergeCommitTimeFilter.isDefined) {
+        (Seq.empty[Filter], state.fullFileSliceMergeRange)
+      } else {
+        (state.requiredFilters, state.instantRangeOpt)
+      }
+    val readerContext = newReaderContext(state, conf, readFilters, instantRangeOpt)
     // The merger factory writes the payload class into the props it is given, so each file gets its own copy
     val props = TypedProperties.copy(state.readerProps)
     val baseFileLength = if (fileSlice.getBaseFile.isPresent) {
@@ -250,8 +282,12 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
       }
     // Append partition values to rows and project to output schema
     closeOnFailure(reader) {
+      val mergedIter: ClosableIterator[InternalRow] = postMergeCommitTimeFilter match {
+        case Some(predicate) => new CloseableFilterIterator[InternalRow](reader.getClosableIterator, predicate)
+        case None => reader.getClosableIterator
+      }
       appendPartitionAndProject(
-        reader.getClosableIterator,
+        mergedIter,
         state.projectionInputSchema,
         state.remainingPartitionSchema,
         state.outputSchema,
@@ -280,7 +316,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
     if (!batchesMatchOutput || LsmReaderUtils.shouldUseLsmReader(tableConfig, mergeType)) {
       toBatches(readFileSliceRows(file, fileSlice, fileSliceMapping, state, conf), state.outputSchema)
     } else {
-      val readerContext = newReaderContext(state, conf)
+      val readerContext = newReaderContext(state, conf, state.requiredFilters, state.instantRangeOpt)
       val dataFields = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(state.dataSchema).fields
       val fieldsByName = (dataFields ++ state.requiredSchema.fields).map(field => field.name -> field).toMap
       readerContext.setBatchSupport(HOption.of[BatchSupport[InternalRow, _]](new SparkColumnarBatchSupport(baseFileReader.value, file, fieldsByName,
@@ -366,6 +402,13 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
 }
 
 private[parquet] object HoodieFileGroupReaderFunction {
+
+  /** Keeps merged rows whose `_hoodie_commit_time` (at `commitTimeIdx`) is one of `commitTimes`. */
+  private def commitTimeRowFilter(commitTimeIdx: Int, commitTimes: Set[UTF8String]): JPredicate[InternalRow] =
+    new JPredicate[InternalRow] {
+      override def test(row: InternalRow): Boolean =
+        !row.isNullAt(commitTimeIdx) && commitTimes.contains(row.getUTF8String(commitTimeIdx))
+    }
 
   /**
    * Set by the planner in the reader props when the scan returns columnar batches, so every file slice of the scan
