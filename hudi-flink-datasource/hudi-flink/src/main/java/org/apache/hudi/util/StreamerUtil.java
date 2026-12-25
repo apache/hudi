@@ -432,6 +432,24 @@ public class StreamerUtil {
   }
 
   /**
+   * Checks the reader's merger selection without instantiating a custom merger during split planning.
+   */
+  public static boolean usesPartialUpdateMerger(HoodieTableConfig tableConfig, Configuration conf) {
+    // Before version 8 the reader infers the merge mode from the payload.
+    RecordMergeMode mode = tableConfig.getTableVersion().lesserThan(HoodieTableVersion.EIGHT)
+        ? HoodieTableConfig.inferRecordMergeModeFromPayloadClass(tableConfig.getPayloadClass())
+        : tableConfig.getRecordMergeMode();
+    if (mode != RecordMergeMode.CUSTOM) {
+      return false;
+    }
+
+    // Match FlinkRowDataReaderContext.getRecordMerger using the classes resolved by FlinkWriteClients.
+    Triple<RecordMergeMode, String, String> behavior = inferMergingBehavior(conf);
+    String mergeImplClasses = getMergerClasses(conf, behavior.getLeft(), behavior.getMiddle());
+    return mergeImplClasses.contains(PartialUpdateFlinkRecordMerger.class.getName());
+  }
+
+  /**
    * Write Flink checkpoint id as extra metadata, if write.extra.metadata.enabled is true.
    *
    * @param conf Flink configuration

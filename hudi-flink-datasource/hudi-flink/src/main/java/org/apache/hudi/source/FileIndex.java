@@ -23,6 +23,7 @@ import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
@@ -215,10 +216,14 @@ public class FileIndex implements Serializable, AutoCloseable {
       // no need to filter by col stats or error occurs.
       return filteredFileSlices;
     }
+    // Resolve the merger only once, and only if a slice contains logs.
+    Lazy<Boolean> canPruneWithLogs = Lazy.lazily(fileStatsIndex::canPruneSlicesWithLogs);
     List<FileSlice> result = filteredFileSlices.stream().filter(fileSlice -> {
       // if any file in the file slice is part of candidate file names, we need to include the file slice.
       // in other words, if all files in the file slice are not present in candidate file names, we can filter out the file slice.
-      return fileSlice.getAllFileNames().stream().anyMatch(candidateFiles::contains);
+      // Partial updates are an exception because a matching row can span multiple files.
+      boolean keepWithoutStats = fileSlice.hasLogFiles() && !canPruneWithLogs.get();
+      return keepWithoutStats || fileSlice.getAllFileNames().stream().anyMatch(candidateFiles::contains);
     }).collect(Collectors.toList());
     logPruningMsg(filteredFileSlices.size(), result.size(), "column stats pruning");
     return result;
