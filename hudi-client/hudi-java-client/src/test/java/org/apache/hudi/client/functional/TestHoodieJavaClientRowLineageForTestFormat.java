@@ -26,16 +26,23 @@ import org.apache.hudi.client.clustering.run.strategy.JavaExecutionStrategy;
 import org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionStrategy;
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.config.HoodieReaderConfig;
+import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.BaseFileRowLineage;
 import org.apache.hudi.common.model.CompactionOperation;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileGroupId;
+import org.apache.hudi.common.model.HoodieKey;
+import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordMerger;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
@@ -44,18 +51,25 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.PartialUpdateMode;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.log.HoodieLogFormat;
+import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
+import org.apache.hudi.common.table.log.block.HoodieLogBlock;
+import org.apache.hudi.common.table.read.BufferedRecord;
+import org.apache.hudi.common.table.read.BufferedRecords;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
+import org.apache.hudi.config.HoodiePayloadConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.io.CreateHandleFactory;
@@ -73,6 +87,9 @@ import org.apache.hudi.table.action.commit.JavaBulkInsertHelper;
 import org.apache.hudi.tableformat.TestTableFormat;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
+import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -149,12 +166,18 @@ public class TestHoodieJavaClientRowLineageForTestFormat extends HoodieJavaClien
   }
 
   private void initTable(HoodieTableType tableType, HoodieTableVersion tableVersion, boolean rowLineageEnabled) throws IOException {
+    initTable(tableType, tableVersion, rowLineageEnabled, Collections.emptyMap());
+  }
+
+  private void initTable(HoodieTableType tableType, HoodieTableVersion tableVersion, boolean rowLineageEnabled,
+                         Map<String, String> extraTableProps) throws IOException {
     storageConf.set(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "false");
     storageConf.set(HoodieTableConfig.TABLE_FORMAT.key(), "test-format");
     storageConf.set(HoodieMetadataConfig.ENABLE.key(), "false");
     Properties properties = new Properties();
     properties.setProperty(HoodieTableConfig.TABLE_FORMAT.key(), "test-format");
     properties.setProperty(HoodieWriteConfig.WRITE_TABLE_VERSION.key(), String.valueOf(tableVersion.versionCode()));
+    properties.putAll(extraTableProps);
     metaClient = TestTableFormat.setTableFormatConfigs(HoodieTestUtils.getMetaClientBuilder(tableType, properties, null)
         .initTable(storageConf.newInstance(), basePath), Collections.singletonMap(TestTableFormat.ROW_LINEAGE_ENABLED, String.valueOf(rowLineageEnabled)));
     assertEquals(tableVersion, metaClient.getTableConfig().getTableVersion());
@@ -162,13 +185,16 @@ public class TestHoodieJavaClientRowLineageForTestFormat extends HoodieJavaClien
   }
 
   private HoodieWriteConfig buildConfig(HoodieTableVersion tableVersion) {
+    return buildConfigBuilder(tableVersion).build();
+  }
+
+  private HoodieWriteConfig.Builder buildConfigBuilder(HoodieTableVersion tableVersion) {
     return getConfigBuilder(TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.SIMPLE)
         .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
         .withCompactionConfig(HoodieCompactionConfig.newBuilder()
             .compactionSmallFileSize(1024 * 1024).withMaxNumDeltaCommitsBeforeCompaction(1).build())
         .withWriteTableVersion(tableVersion.versionCode())
-        .withAutoUpgradeVersion(false)
-        .build();
+        .withAutoUpgradeVersion(false);
   }
 
   @ParameterizedTest
@@ -695,6 +721,324 @@ public class TestHoodieJavaClientRowLineageForTestFormat extends HoodieJavaClien
   }
 
   /**
+   * Under event-time ordering, an update with a lower ordering value loses to the base record, so the rewrite
+   * carries the base record over unchanged and keeps both its row ID and its last updated sequence number, whether
+   * the base file derives them or stores them. A winning update keeps its row ID and gets the sequence number of the
+   * rewritten base file.
+   */
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testLosingUpdateUnderEventTimeOrderingKeepsRowLineage(HoodieTableType tableType) throws Exception {
+    Map<String, String> tableProps = new HashMap<>();
+    tableProps.put(HoodieTableConfig.RECORD_MERGE_MODE.key(), RecordMergeMode.EVENT_TIME_ORDERING.name());
+    tableProps.put(HoodieTableConfig.ORDERING_FIELDS.key(), "timestamp");
+    initTable(tableType, HoodieTableVersion.current(), true, tableProps);
+    assertEquals(RecordMergeMode.EVENT_TIME_ORDERING, metaClient.getTableConfig().getRecordMergeMode());
+    assertEquals(Collections.singletonList("timestamp"), metaClient.getTableConfig().getOrderingFields());
+
+    HoodieWriteConfig config = buildConfigBuilder(HoodieTableVersion.current())
+        .withRecordMergeMode(RecordMergeMode.EVENT_TIME_ORDERING)
+        .withPayloadConfig(HoodiePayloadConfig.newBuilder().withPayloadOrderingFields("timestamp").build())
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    List<HoodieRecord> inserts = dataGen.generateInsertsForPartition("001", 6, PARTITION);
+    write(client, inserts, false);
+    HoodieBaseFile baseFile1 = getOnlyLatestBaseFile();
+    Map<String, Pair<Long, Long>> rowLineage1 = deriveRowLineage(storageConf, basePath, baseFile1);
+    Map<String, Long> timestamps1 = readLongColumn(baseFile1, "timestamp");
+
+    // Round 1: base file derives row lineage; losing update keeps both values, winning update gets a new sequence number
+    HoodieRecord losing1 = inserts.get(1);
+    HoodieRecord winning1 = inserts.get(3);
+    long baseTimestamp = timestamps1.get(losing1.getRecordKey());
+    long lowerTimestamp1 = baseTimestamp - 10_000L;
+    long higherTimestamp1 = baseTimestamp + 10_000L;
+    List<HoodieRecord> batch1 = concat(
+        dataGen.generateUpdatesWithTimestamp("002", Collections.singletonList(losing1), lowerTimestamp1),
+        dataGen.generateUpdatesWithTimestamp("002", Collections.singletonList(winning1), higherTimestamp1));
+    write(client, batch1, true);
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      assertEquals(baseFile1.getFileName(), getOnlyLatestBaseFile().getFileName());
+      compact(client);
+    }
+    HoodieBaseFile baseFile2 = getOnlyLatestBaseFile();
+    Map<String, Pair<Long, Long>> expectedStored2 = new LinkedHashMap<>(rowLineage1);
+    expectedStored2.put(winning1.getRecordKey(), storedOnUpdate(rowLineage1.get(winning1.getRecordKey())));
+    assertEquals(expectedStored2, readStoredRowLineage(storageConf, baseFile2));
+    Map<String, Long> timestamps2 = readLongColumn(baseFile2, "timestamp");
+    assertEquals(baseTimestamp, timestamps2.get(losing1.getRecordKey()));
+    assertEquals(higherTimestamp1, timestamps2.get(winning1.getRecordKey()));
+    Map<String, Pair<Long, Long>> rowLineage2 = deriveRowLineage(storageConf, basePath, baseFile2);
+    assertUpdatedRowLineage(basePath, baseFile2, rowLineage2, keys(Collections.singletonList(winning1)), rowLineage1);
+    assertRowLineageChangesWithCommitSeqNo(storageConf, basePath, baseFile1, baseFile2, 5, 1);
+
+    // Round 2: base file stores row lineage; losing updates on both previously-updated and unchanged rows keep both values
+    HoodieRecord winning2 = inserts.get(4);
+    long higherTimestamp2 = higherTimestamp1 + 10_000L;
+    List<HoodieRecord> batch2 = concat(
+        dataGen.generateUpdatesWithTimestamp("003", Collections.singletonList(winning1), baseTimestamp),
+        dataGen.generateUpdatesWithTimestamp("003", Collections.singletonList(losing1), lowerTimestamp1 - 10_000L),
+        dataGen.generateUpdatesWithTimestamp("003", Collections.singletonList(winning2), higherTimestamp2));
+    write(client, batch2, true);
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      assertEquals(baseFile2.getFileName(), getOnlyLatestBaseFile().getFileName());
+      compact(client);
+    }
+    HoodieBaseFile baseFile3 = getOnlyLatestBaseFile();
+    Map<String, Pair<Long, Long>> expectedStored3 = new LinkedHashMap<>(rowLineage2);
+    expectedStored3.put(winning2.getRecordKey(), storedOnUpdate(rowLineage2.get(winning2.getRecordKey())));
+    assertEquals(expectedStored3, readStoredRowLineage(storageConf, baseFile3));
+    Map<String, Long> timestamps3 = readLongColumn(baseFile3, "timestamp");
+    assertEquals(baseTimestamp, timestamps3.get(losing1.getRecordKey()));
+    assertEquals(higherTimestamp1, timestamps3.get(winning1.getRecordKey()));
+    assertEquals(higherTimestamp2, timestamps3.get(winning2.getRecordKey()));
+    assertUpdatedRowLineage(basePath, baseFile3, deriveRowLineage(storageConf, basePath, baseFile3),
+        keys(Collections.singletonList(winning2)), rowLineage2);
+    assertRowLineageChangesWithCommitSeqNo(storageConf, basePath, baseFile2, baseFile3, 5, 1);
+  }
+
+  /**
+   * Positional and key-based deletes in the middle of a base file remove the targeted rows under compaction without
+   * shifting the base-file row positions used to resolve the row IDs of surviving rows before, between and after the
+   * deletes, or of a row immediately following a deleted position that is updated in the same compaction.
+   */
+  @ParameterizedTest
+  @CsvSource({"NINE,true", "NINE,false", "TEN,true", "TEN,false"})
+  void testCompactionWithMidFileDeletesKeepsRowLineage(HoodieTableVersion tableVersion, boolean positionalDeletes) throws Exception {
+    initTable(HoodieTableType.MERGE_ON_READ, tableVersion, true);
+    HoodieWriteConfig config = buildConfigBuilder(tableVersion)
+        .withWriteRecordPositionsEnabled(positionalDeletes)
+        .withProps(Collections.singletonMap(HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key(), String.valueOf(positionalDeletes)))
+        .build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    List<HoodieRecord> inserts = dataGen.generateInsertsForPartition("001", 10, PARTITION);
+    write(client, inserts, false);
+    HoodieBaseFile baseFile1 = getOnlyLatestBaseFile();
+    List<String> keysInOrder1 = readKeysInFileOrder(baseFile1);
+    assertEquals(10, keysInOrder1.size());
+    Map<String, Pair<Long, Long>> rowLineage1 = deriveRowLineage(storageConf, basePath, baseFile1);
+
+    // Round 1: delete rows strictly inside baseFile1, whose row IDs are derived from file position
+    List<Long> midPositions1 = Arrays.asList(2L, 5L, 7L);
+    List<HoodieKey> deleteKeys1 = midPositions1.stream()
+        .map(pos -> new HoodieKey(keysInOrder1.get(pos.intValue()), PARTITION)).collect(Collectors.toList());
+    delete(client, deleteKeys1);
+    assertDeleteLogPositions(config, baseFile1, positionalDeletes ? midPositions1 : Collections.emptyList());
+
+    compact(client);
+    HoodieBaseFile baseFile2 = getOnlyLatestBaseFile();
+    assertNotEquals(baseFile1.getFileName(), baseFile2.getFileName());
+    Map<String, Pair<Long, Long>> expectedStored2 = new LinkedHashMap<>(rowLineage1);
+    deleteKeys1.forEach(key -> expectedStored2.remove(key.getRecordKey()));
+    assertEquals(expectedStored2, readStoredRowLineage(storageConf, baseFile2));
+    assertRowLineageChangesWithCommitSeqNo(storageConf, basePath, baseFile1, baseFile2, 7, 0);
+
+    // Round 2: delete rows in the middle of baseFile2 (which stores row lineage) and update the row right after a delete
+    List<String> keysInOrder2 = readKeysInFileOrder(baseFile2);
+    assertEquals(7, keysInOrder2.size());
+    Map<String, Pair<Long, Long>> rowLineage2 = deriveRowLineage(storageConf, basePath, baseFile2);
+    List<Long> midPositions2 = Arrays.asList(1L, 4L);
+    List<HoodieKey> deleteKeys2 = midPositions2.stream()
+        .map(pos -> new HoodieKey(keysInOrder2.get(pos.intValue()), PARTITION)).collect(Collectors.toList());
+    delete(client, deleteKeys2);
+    assertDeleteLogPositions(config, baseFile2, positionalDeletes ? midPositions2 : Collections.emptyList());
+
+    String updatedKey = keysInOrder2.get(2);
+    HoodieRecord updateAfterDelete = dataGen.generateUpdateRecord(new HoodieKey(updatedKey, PARTITION), "003");
+    write(client, Collections.singletonList(updateAfterDelete), true);
+
+    compact(client);
+    HoodieBaseFile baseFile3 = getOnlyLatestBaseFile();
+    assertNotEquals(baseFile2.getFileName(), baseFile3.getFileName());
+    Map<String, Pair<Long, Long>> expectedStored3 = new LinkedHashMap<>(rowLineage2);
+    deleteKeys2.forEach(key -> expectedStored3.remove(key.getRecordKey()));
+    expectedStored3.put(updatedKey, storedOnUpdate(rowLineage2.get(updatedKey)));
+    assertEquals(expectedStored3, readStoredRowLineage(storageConf, baseFile3));
+    assertUpdatedRowLineage(basePath, baseFile3, deriveRowLineage(storageConf, basePath, baseFile3),
+        Collections.singleton(updatedKey), rowLineage2);
+    assertRowLineageChangesWithCommitSeqNo(storageConf, basePath, baseFile2, baseFile3, 4, 1);
+  }
+
+  /**
+   * With a custom {@link HoodieRecordMerger} under {@link RecordMergeMode#CUSTOM}, returning the base record
+   * unchanged keeps both row lineage values, returning the incoming record or a newly merged record (built in either
+   * the base record's schema with resolved format meta columns or the incoming schema) keeps the row ID with a new
+   * sequence number, and returning a delete removes the row without affecting later rows' row IDs.
+   */
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testCustomRecordMergerKeepsRowLineage(HoodieTableType tableType) throws Exception {
+    Map<String, String> tableProps = new HashMap<>();
+    tableProps.put(HoodieTableConfig.RECORD_MERGE_MODE.key(), RecordMergeMode.CUSTOM.name());
+    tableProps.put(HoodieTableConfig.RECORD_MERGE_STRATEGY_ID.key(), CustomRiderRecordMerger.STRATEGY_ID);
+    initTable(tableType, HoodieTableVersion.current(), true, tableProps);
+    assertEquals(RecordMergeMode.CUSTOM, metaClient.getTableConfig().getRecordMergeMode());
+    assertEquals(CustomRiderRecordMerger.STRATEGY_ID, metaClient.getTableConfig().getRecordMergeStrategyId());
+    assertTrue(metaClient.getTableConfig().getPayloadClassIfPresent().isEmpty());
+
+    HoodieWriteConfig config = buildConfigBuilder(HoodieTableVersion.current())
+        .withRecordMergeMode(RecordMergeMode.CUSTOM)
+        .withRecordMergeStrategyId(CustomRiderRecordMerger.STRATEGY_ID)
+        .withRecordMergeImplClasses(CustomRiderRecordMerger.class.getName())
+        .build();
+    assertEquals(CustomRiderRecordMerger.class, config.getRecordMerger().getClass());
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    List<HoodieRecord> inserts = dataGen.generateInsertsForPartition("001", 7, PARTITION);
+    write(client, inserts, false);
+    HoodieBaseFile baseFile1 = getOnlyLatestBaseFile();
+    Map<String, Pair<Long, Long>> rowLineage1 = deriveRowLineage(storageConf, basePath, baseFile1);
+    Map<String, String> riders1 = readStringColumn(baseFile1, "rider");
+    Map<String, String> drivers1 = readStringColumn(baseFile1, "driver");
+
+    // Round 1: exercise every custom merger outcome on a base file that derives row lineage
+    HoodieRecord keepOlder = inserts.get(1);
+    HoodieRecord deletedByMerger = inserts.get(2);
+    HoodieRecord useNewer = inserts.get(3);
+    HoodieRecord combineOlderSchema = inserts.get(4);
+    HoodieRecord combineNewerSchema = inserts.get(5);
+    List<HoodieRecord> batch1 = new ArrayList<>(Arrays.asList(
+        updateWithRider(keepOlder.getKey(), "002", CustomRiderRecordMerger.KEEP_OLDER),
+        updateWithRider(deletedByMerger.getKey(), "002", CustomRiderRecordMerger.DELETE_BY_MERGER),
+        updateWithRider(useNewer.getKey(), "002", CustomRiderRecordMerger.USE_NEWER),
+        updateWithRider(combineOlderSchema.getKey(), "002", CustomRiderRecordMerger.COMBINE_OLDER_SCHEMA),
+        updateWithRider(combineNewerSchema.getKey(), "002", CustomRiderRecordMerger.COMBINE_NEWER_SCHEMA)));
+    // On copy-on-write, also include a new insert in the same small-file merge; on merge-on-read, keep only updates
+    // to existing keys so they land in a log file and are merged by compaction
+    HoodieRecord newInsert = tableType == HoodieTableType.COPY_ON_WRITE
+        ? dataGen.generateInsertsForPartition("002", 1, PARTITION).get(0) : null;
+    if (newInsert != null) {
+      batch1.add(newInsert);
+    }
+    write(client, batch1, true);
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      assertEquals(baseFile1.getFileName(), getOnlyLatestBaseFile().getFileName());
+      compact(client);
+    }
+    HoodieBaseFile baseFile2 = getOnlyLatestBaseFile();
+    List<HoodieRecord> updated1 = Arrays.asList(useNewer, combineOlderSchema, combineNewerSchema);
+    Map<String, Pair<Long, Long>> expectedStored2 = new LinkedHashMap<>(rowLineage1);
+    expectedStored2.remove(deletedByMerger.getRecordKey());
+    keys(updated1).forEach(key -> expectedStored2.put(key, storedOnUpdate(rowLineage1.get(key))));
+    if (newInsert != null) {
+      expectedStored2.put(newInsert.getRecordKey(), NO_ROW_LINEAGE);
+    }
+    assertEquals(expectedStored2, readStoredRowLineage(storageConf, baseFile2));
+
+    Map<String, String> riders2 = readStringColumn(baseFile2, "rider");
+    Map<String, String> drivers2 = readStringColumn(baseFile2, "driver");
+    assertEquals(riders1.get(keepOlder.getRecordKey()), riders2.get(keepOlder.getRecordKey()));
+    assertFalse(riders2.containsKey(deletedByMerger.getRecordKey()));
+    assertEquals(CustomRiderRecordMerger.USE_NEWER, riders2.get(useNewer.getRecordKey()));
+    assertEquals("driver-002", drivers2.get(useNewer.getRecordKey()));
+    assertEquals(CustomRiderRecordMerger.COMBINE_OLDER_SCHEMA, riders2.get(combineOlderSchema.getRecordKey()));
+    assertEquals(drivers1.get(combineOlderSchema.getRecordKey()), drivers2.get(combineOlderSchema.getRecordKey()));
+    assertEquals(CustomRiderRecordMerger.COMBINE_NEWER_SCHEMA, riders2.get(combineNewerSchema.getRecordKey()));
+    assertEquals(drivers1.get(combineNewerSchema.getRecordKey()), drivers2.get(combineNewerSchema.getRecordKey()));
+
+    Map<String, Pair<Long, Long>> rowLineage2 = deriveRowLineage(storageConf, basePath, baseFile2);
+    if (newInsert != null) {
+      assertNewRowLineage(basePath, baseFile2, rowLineage2, Collections.singleton(newInsert.getRecordKey()), rowLineage1.values());
+    }
+    assertUpdatedRowLineage(basePath, baseFile2, rowLineage2, keys(updated1), rowLineage1);
+    assertRowLineageChangesWithCommitSeqNo(storageConf, basePath, baseFile1, baseFile2, 3, 3);
+
+    // Round 2: base file now stores row lineage; keep-older on a previously updated row preserves its derived seqno
+    List<HoodieRecord> batch2 = Arrays.asList(
+        updateWithRider(useNewer.getKey(), "003", CustomRiderRecordMerger.KEEP_OLDER),
+        updateWithRider(keepOlder.getKey(), "003", CustomRiderRecordMerger.COMBINE_NEWER_SCHEMA));
+    write(client, batch2, true);
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      assertEquals(baseFile2.getFileName(), getOnlyLatestBaseFile().getFileName());
+      compact(client);
+    }
+    HoodieBaseFile baseFile3 = getOnlyLatestBaseFile();
+    Map<String, Pair<Long, Long>> expectedStored3 = new LinkedHashMap<>(rowLineage2);
+    expectedStored3.put(keepOlder.getRecordKey(), storedOnUpdate(rowLineage2.get(keepOlder.getRecordKey())));
+    assertEquals(expectedStored3, readStoredRowLineage(storageConf, baseFile3));
+    Map<String, String> riders3 = readStringColumn(baseFile3, "rider");
+    Map<String, String> drivers3 = readStringColumn(baseFile3, "driver");
+    assertEquals(CustomRiderRecordMerger.USE_NEWER, riders3.get(useNewer.getRecordKey()));
+    assertEquals(CustomRiderRecordMerger.COMBINE_NEWER_SCHEMA, riders3.get(keepOlder.getRecordKey()));
+    assertEquals(drivers1.get(keepOlder.getRecordKey()), drivers3.get(keepOlder.getRecordKey()));
+    assertUpdatedRowLineage(basePath, baseFile3, deriveRowLineage(storageConf, basePath, baseFile3),
+        Collections.singleton(keepOlder.getRecordKey()), rowLineage2);
+    assertRowLineageChangesWithCommitSeqNo(storageConf, basePath, baseFile2, baseFile3, newInsert != null ? 6 : 5, 1);
+  }
+
+  /**
+   * Custom Avro record merger driven by the incoming {@code rider} value so one merger exercises keeping the base
+   * record unchanged, picking the incoming record, combining fields into a new record in either schema, and deleting.
+   */
+  public static class CustomRiderRecordMerger implements HoodieRecordMerger {
+    static final String STRATEGY_ID = "f4b8e2c1-7a9d-4e3b-8c5f-1a2b3c4d5e6f";
+    static final String KEEP_OLDER = "keep-older";
+    static final String USE_NEWER = "use-newer";
+    static final String COMBINE_OLDER_SCHEMA = "combine-older-schema";
+    static final String COMBINE_NEWER_SCHEMA = "combine-newer-schema";
+    static final String DELETE_BY_MERGER = "delete-by-merger";
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <T> BufferedRecord<T> merge(BufferedRecord<T> older, BufferedRecord<T> newer,
+                                       RecordContext<T> recordContext, TypedProperties props) {
+      if (newer.isDelete()) {
+        return newer;
+      }
+      HoodieSchema newerSchema = recordContext.getSchemaFromBufferRecord(newer);
+      GenericRecord newerRecord = recordContext.convertToAvroRecord(newer.getRecord(), newerSchema);
+      String rider = newerRecord.get("rider").toString();
+      if (KEEP_OLDER.equals(rider)) {
+        return older;
+      }
+      if (DELETE_BY_MERGER.equals(rider)) {
+        return BufferedRecords.createDelete(newer.getRecordKey(), OrderingValues.getDefault());
+      }
+      if (USE_NEWER.equals(rider)) {
+        return newer;
+      }
+      HoodieSchema olderSchema = recordContext.getSchemaFromBufferRecord(older);
+      GenericRecord olderRecord = recordContext.convertToAvroRecord(older.getRecord(), olderSchema);
+      if (COMBINE_OLDER_SCHEMA.equals(rider)) {
+        GenericRecord merged = new GenericData.Record(olderSchema.toAvroSchema());
+        for (Schema.Field field : olderSchema.toAvroSchema().getFields()) {
+          // Take Hudi meta fields from newer when present (MOR compaction), keeping older's data and format meta columns
+          if (HoodieRecord.HOODIE_META_COLUMNS.contains(field.name()) && newerSchema.getField(field.name()).isPresent()) {
+            merged.put(field.pos(), newerRecord.get(field.name()));
+          } else {
+            merged.put(field.pos(), olderRecord.get(field.pos()));
+          }
+        }
+        merged.put("rider", rider);
+        return BufferedRecords.fromEngineRecord((T) merged, olderSchema, recordContext,
+            newer.getOrderingValue(), newer.getRecordKey(), false);
+      }
+      if (COMBINE_NEWER_SCHEMA.equals(rider)) {
+        GenericRecord merged = new GenericData.Record(newerSchema.toAvroSchema());
+        for (Schema.Field field : newerSchema.toAvroSchema().getFields()) {
+          merged.put(field.pos(), newerRecord.get(field.pos()));
+        }
+        merged.put("driver", olderRecord.get("driver"));
+        return BufferedRecords.fromEngineRecord((T) merged, newerSchema, recordContext,
+            newer.getOrderingValue(), newer.getRecordKey(), false);
+      }
+      return newer;
+    }
+
+    @Override
+    public HoodieRecord.HoodieRecordType getRecordType() {
+      return HoodieRecord.HoodieRecordType.AVRO;
+    }
+
+    @Override
+    public String getMergingStrategy() {
+      return STRATEGY_ID;
+    }
+  }
+
+  /**
    * Returns the keys of the records a snapshot read of the latest file slices of the partition gives, merging the
    * positional deletes of the log files by position if {@code usePositions}.
    */
@@ -741,6 +1085,72 @@ public class TestHoodieJavaClientRowLineageForTestFormat extends HoodieJavaClien
         .map(fileSlice -> fileSlice.getBaseFile().get()).collect(Collectors.toList());
     assertEquals(1, newBaseFiles.size(), "The updated rows are expected in one new file group");
     return newBaseFiles.get(0);
+  }
+
+  private HoodieRecord updateWithRider(HoodieKey key, String instantTime, String rider) {
+    GenericRecord record = (GenericRecord) dataGen.generateRandomValue(key, instantTime);
+    record.put("rider", rider);
+    return new HoodieAvroIndexedRecord(key, record);
+  }
+
+  private void delete(HoodieJavaWriteClient client, List<HoodieKey> keys) {
+    String instantTime = WriteClientTestUtils.createNewInstantTime();
+    WriteClientTestUtils.startCommitWithTime(client, instantTime);
+    List<WriteStatus> statuses = client.delete(keys, instantTime);
+    assertNoWriteErrors(statuses);
+    assertTrue(client.commit(instantTime, statuses));
+  }
+
+  private void assertDeleteLogPositions(HoodieWriteConfig config, HoodieBaseFile baseFile, List<Long> expectedPositions) throws Exception {
+    List<FileSlice> fileSlices = getLatestFileSlices();
+    assertEquals(1, fileSlices.size());
+    List<HoodieLogFile> logFiles = fileSlices.get(0).getLogFiles().collect(Collectors.toList());
+    assertFalse(logFiles.isEmpty(), "Expected at least one delete log file");
+    HoodieSchema schema = HoodieSchema.parse(config.getSchema());
+    List<Long> actualPositions = new ArrayList<>();
+    int deleteBlocks = 0;
+    for (HoodieLogFile logFile : logFiles) {
+      try (HoodieLogFormat.Reader reader = HoodieLogFormat.newReader(metaClient, logFile, schema)) {
+        while (reader.hasNext()) {
+          HoodieLogBlock block = reader.next();
+          assertTrue(block instanceof HoodieDeleteBlock, "Expected a delete block but got " + block.getClass().getSimpleName());
+          HoodieDeleteBlock deleteBlock = (HoodieDeleteBlock) block;
+          List<Long> blockPositions = deleteBlock.getRecordPositionList();
+          if (!expectedPositions.isEmpty()) {
+            assertEquals(baseFile.getCommitTime(), deleteBlock.getBaseFileInstantTimeOfPositions());
+          }
+          actualPositions.addAll(blockPositions);
+          deleteBlocks++;
+        }
+      }
+    }
+    assertTrue(deleteBlocks > 0, "Expected at least one delete block");
+    Collections.sort(actualPositions);
+    assertEquals(expectedPositions, actualPositions);
+  }
+
+  private Map<String, Long> readLongColumn(HoodieBaseFile baseFile, String column) throws IOException {
+    Map<String, Long> values = new LinkedHashMap<>();
+    try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), new Path(baseFile.getPath()))
+        .withConf(storageConf.unwrapAs(Configuration.class)).build()) {
+      Group row;
+      while ((row = reader.read()) != null) {
+        values.put(row.getString(HoodieRecord.RECORD_KEY_METADATA_FIELD, 0), row.getLong(column, 0));
+      }
+    }
+    return values;
+  }
+
+  private Map<String, String> readStringColumn(HoodieBaseFile baseFile, String column) throws IOException {
+    Map<String, String> values = new LinkedHashMap<>();
+    try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), new Path(baseFile.getPath()))
+        .withConf(storageConf.unwrapAs(Configuration.class)).build()) {
+      Group row;
+      while ((row = reader.read()) != null) {
+        values.put(row.getString(HoodieRecord.RECORD_KEY_METADATA_FIELD, 0), row.getString(column, 0));
+      }
+    }
+    return values;
   }
 
   private void write(HoodieJavaWriteClient client, List<HoodieRecord> records, boolean upsert) {

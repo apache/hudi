@@ -30,13 +30,16 @@ import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.PartialUpdateMode;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
@@ -60,6 +63,7 @@ import org.apache.hudi.table.action.commit.ReplacedFormatMetaColumns;
 import org.apache.hudi.tableformat.TestTableFormat;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
+import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -89,7 +93,10 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.apache.hudi.common.table.HoodieTableConfig.PARTIAL_UPDATE_UNAVAILABLE_VALUE;
+import static org.apache.hudi.common.table.HoodieTableConfig.RECORD_MERGE_PROPERTY_PREFIX;
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
+import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA_EVOLVED_1;
 import static org.apache.hudi.tableformat.TestTableFormat.FIRST_INSTANT_TIME_COLUMN;
 import static org.apache.hudi.tableformat.TestTableFormat.INSTANT_TIME_COLUMN;
 import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
@@ -464,6 +471,121 @@ public class TestHoodieJavaClientFormatMetaColumnForTestFormat extends HoodieJav
       assertTrue(e.getMessage().contains("is not at position 1"), e.getMessage());
       assertNull(values.valuesAt(3, keys.get(2)));
     }
+  }
+
+  /**
+   * On copy-on-write, a partial update merges the incoming record (in the write schema without format meta columns)
+   * with the base record and emits the merged record in the write schema. The file group reader's
+   * {@code setValuesOnWriteIfChanged} finds no format meta columns in that schema, so the merge handle appends them
+   * and populates both non-null columns through {@code FormatMetaColumnHandler#setNonNullValuesOnWrite}: the
+   * partially updated row keeps its first instant time and gets the write instant time, whether the replaced row
+   * derives its values from its base file or stores them.
+   */
+  @ParameterizedTest
+  @EnumSource(PartialUpdateMode.class)
+  void testPartialUpdateThroughMergeHandleSetsFormatMetaColumns(PartialUpdateMode partialUpdateMode) throws Exception {
+    initTable(HoodieTableType.COPY_ON_WRITE);
+    String unavailableMarker = "__unavailable__";
+    Properties partialProps = new Properties();
+    partialProps.setProperty(HoodieTableConfig.PARTIAL_UPDATE_MODE.key(), partialUpdateMode.name());
+    if (partialUpdateMode == PartialUpdateMode.FILL_UNAVAILABLE) {
+      partialProps.setProperty(RECORD_MERGE_PROPERTY_PREFIX + PARTIAL_UPDATE_UNAVAILABLE_VALUE, unavailableMarker);
+    }
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), partialProps);
+    metaClient = HoodieTestUtils.createMetaClient(storageConf, basePath);
+    assertEquals(Option.of(partialUpdateMode), metaClient.getTableConfig().getPartialUpdateMode());
+
+    String schema = TRIP_EXAMPLE_SCHEMA_EVOLVED_1;
+    HoodieWriteConfig.Builder configBuilder = getConfigBuilder(schema, HoodieIndex.IndexType.SIMPLE)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder()
+            .compactionSmallFileSize(1024 * 1024).withInlineCompaction(false).build());
+    if (partialUpdateMode == PartialUpdateMode.FILL_UNAVAILABLE) {
+      configBuilder.withProps(Collections.singletonMap(RECORD_MERGE_PROPERTY_PREFIX + PARTIAL_UPDATE_UNAVAILABLE_VALUE, unavailableMarker));
+    }
+    HoodieJavaWriteClient client = getHoodieWriteClient(configBuilder.build());
+
+    // Round 1: initial insert into one base file (no stored format meta columns)
+    List<HoodieRecord> inserts = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      inserts.add(generateEvolvedRecord(new HoodieKey("key-" + i, PARTITION), "001"));
+    }
+    String insertTime = write(client, inserts, false);
+    HoodieBaseFile baseFile1 = getOnlyLatestFileSlice(PARTITION).getBaseFile().get();
+    String preservedColumn = partialUpdateMode == PartialUpdateMode.IGNORE_DEFAULTS ? "extra_column1" : "driver";
+    Map<String, String> preserved1 = readStringColumn(baseFile1, preservedColumn);
+
+    // Partial update of inserts.get(1) plus a new insert into the same small base file
+    HoodieRecord updated = inserts.get(1);
+    HoodieRecord partialUpdate1 = generatePartialUpdate(updated.getKey(), "002", partialUpdateMode, unavailableMarker);
+    HoodieRecord newInsert = generateEvolvedRecord(new HoodieKey("key-new", PARTITION), "002");
+    String updateTime1 = write(client, Arrays.asList(partialUpdate1, newInsert), true);
+    HoodieBaseFile baseFile2 = getOnlyLatestFileSlice(PARTITION).getBaseFile().get();
+    assertEquals(baseFile1.getFileId(), baseFile2.getFileId());
+
+    Map<String, String> preserved2 = readStringColumn(baseFile2, preservedColumn);
+    Map<String, String> riders2 = readStringColumn(baseFile2, "rider");
+    assertEquals(preserved1.get(updated.getRecordKey()), preserved2.get(updated.getRecordKey()));
+    assertEquals("rider-002", riders2.get(updated.getRecordKey()));
+
+    Map<String, Long> expectedInstant2 = expectedValues(inserts, insertTime);
+    Map<String, Long> expectedFirst2 = new HashMap<>(expectedInstant2);
+    expectedInstant2.put(updated.getRecordKey(), Long.parseLong(updateTime1));
+    expectedInstant2.put(newInsert.getRecordKey(), Long.parseLong(updateTime1));
+    expectedFirst2.put(newInsert.getRecordKey(), Long.parseLong(updateTime1));
+    assertEquals(expectedInstant2, readColumn(baseFile2, INSTANT_TIME_COLUMN));
+    assertEquals(expectedFirst2, readColumn(baseFile2, FIRST_INSTANT_TIME_COLUMN));
+
+    // Round 2: base file now stores both format meta columns; partial-update both updated and newly inserted rows
+    String updateTime2 = write(client, Arrays.asList(
+        generatePartialUpdate(updated.getKey(), "003", partialUpdateMode, unavailableMarker),
+        generatePartialUpdate(newInsert.getKey(), "003", partialUpdateMode, unavailableMarker)), true);
+    HoodieBaseFile baseFile3 = getOnlyLatestFileSlice(PARTITION).getBaseFile().get();
+    assertEquals(baseFile1.getFileId(), baseFile3.getFileId());
+
+    Map<String, String> preserved3 = readStringColumn(baseFile3, preservedColumn);
+    Map<String, String> riders3 = readStringColumn(baseFile3, "rider");
+    assertEquals(preserved1.get(updated.getRecordKey()), preserved3.get(updated.getRecordKey()));
+    assertEquals("rider-003", riders3.get(updated.getRecordKey()));
+    assertEquals(preserved2.get(newInsert.getRecordKey()), preserved3.get(newInsert.getRecordKey()));
+    assertEquals("rider-003", riders3.get(newInsert.getRecordKey()));
+
+    Map<String, Long> expectedInstant3 = new HashMap<>(expectedInstant2);
+    expectedInstant3.put(updated.getRecordKey(), Long.parseLong(updateTime2));
+    expectedInstant3.put(newInsert.getRecordKey(), Long.parseLong(updateTime2));
+    assertEquals(expectedInstant3, readColumn(baseFile3, INSTANT_TIME_COLUMN));
+    assertEquals(expectedFirst2, readColumn(baseFile3, FIRST_INSTANT_TIME_COLUMN));
+  }
+
+  private HoodieRecord generateEvolvedRecord(HoodieKey key, String instantTime) throws IOException {
+    IndexedRecord record = dataGen.generateRandomValueAsPerSchema(
+        TRIP_EXAMPLE_SCHEMA_EVOLVED_1, key, instantTime, false, false, System.currentTimeMillis());
+    return new HoodieAvroIndexedRecord(key, record);
+  }
+
+  private HoodieRecord generatePartialUpdate(HoodieKey key, String instantTime,
+                                             PartialUpdateMode partialUpdateMode, String unavailableMarker) throws IOException {
+    GenericRecord record = (GenericRecord) dataGen.generateRandomValueAsPerSchema(
+        TRIP_EXAMPLE_SCHEMA_EVOLVED_1, key, instantTime, false, false, System.currentTimeMillis());
+    if (partialUpdateMode == PartialUpdateMode.IGNORE_DEFAULTS) {
+      record.put("extra_column1", null);
+    } else {
+      record.put("driver", unavailableMarker);
+    }
+    return new HoodieAvroIndexedRecord(key, record);
+  }
+
+  private Map<String, String> readStringColumn(HoodieBaseFile baseFile, String column) throws IOException {
+    Map<String, String> values = new HashMap<>();
+    try (ParquetReader<Group> reader = ParquetReader.builder(new GroupReadSupport(), new Path(baseFile.getPath()))
+        .withConf(storageConf.unwrapAs(Configuration.class)).build()) {
+      Group row;
+      while ((row = reader.read()) != null) {
+        boolean present = row.getType().containsField(column) && row.getFieldRepetitionCount(column) > 0;
+        values.put(row.getString(HoodieRecord.RECORD_KEY_METADATA_FIELD, 0), present ? row.getString(column, 0) : null);
+      }
+    }
+    return values;
   }
 
   private HoodieWriteConfig buildGlobalSimpleIndexConfig(boolean updatesAsDeletesAndInserts, long smallFileSize) {
