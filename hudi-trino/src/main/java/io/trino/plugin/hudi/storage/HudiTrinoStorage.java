@@ -154,6 +154,11 @@ public class HudiTrinoStorage
                 fileSystem.newInputFile(convertToLocation(path)).newStream());
     }
 
+    TrinoInputFile newInputFile(StoragePath path)
+    {
+        return fileSystem.newInputFile(convertToLocation(path));
+    }
+
     @Override
     public OutputStream append(StoragePath path)
             throws IOException
