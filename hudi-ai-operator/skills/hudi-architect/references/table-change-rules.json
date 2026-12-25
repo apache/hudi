@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "hudi": [
+    {
+      "keys": ["hoodie.table.type", "hoodie.datasource.write.table.type"],
+      "class": "new_table",
+      "verified": false,
+      "consequence": "In-place COW/MOR conversion is unverified with pending compaction, clustering or rollback. Plan a separate table."
+    },
+    {
+      "keys": ["hoodie.table.recordkey.fields", "hoodie.datasource.write.recordkey.field"],
+      "class": "new_table",
+      "consequence": "Existing row identities keep the old keys. Re-key the data and check for collisions before cutover."
+    },
+    {
+      "keys": ["hoodie.table.partition.fields", "hoodie.datasource.write.partitionpath.field", "hoodie.datasource.write.partitionpath.urlencode", "hoodie.datasource.write.hive_style_partitioning"],
+      "class": "new_table",
+      "consequence": "Existing partition paths retain the old layout. Repartition the data."
+    },
+    {
+      "keys": ["hoodie.table.keygenerator.class", "hoodie.table.keygenerator.type", "hoodie.datasource.write.keygenerator.class", "hoodie.datasource.write.keygenerator.type"],
+      "class": "new_table",
+      "consequence": "A different key generator can change the stored row identity or partition path."
+    },
+    {
+      "keys": ["hoodie.table.ordering.fields", "hoodie.table.precombine.field", "hoodie.datasource.write.precombine.field", "hoodie.record.merge.mode", "hoodie.record.merge.strategy.id", "hoodie.compaction.payload.class"],
+      "class": "new_table",
+      "verified": false,
+      "consequence": "Historical merges used the previous precedence rules. Validate a replay before cutover."
+    },
+    {
+      "keys": ["hoodie.populate.meta.fields"],
+      "class": "new_table",
+      "consequence": "Changing a flag does not populate missing metadata in existing files."
+    },
+    {
+      "keys": ["hoodie.table.version", "hoodie.write.table.version"],
+      "class": "table_property",
+      "route": "version-change-execution",
+      "consequence": "Use a supported upgrade or downgrade after checking every client. Never edit the stored version directly."
+    },
+    {
+      "keys": ["hoodie.table.name"],
+      "class": "table_property",
+      "route": "rename",
+      "consequence": "Use a supported table rename. Coordinate the catalog and writer names. Existing rows are not rewritten."
+    },
+    {
+      "keys": ["hoodie.parquet.max.file.size", "hoodie.parquet.small.file.limit", "hoodie.parquet.compression.codec", "hoodie.upsert.shuffle.parallelism"],
+      "class": "writer_config",
+      "consequence": "Applies to future writes. Existing files keep their layout until rewritten."
+    },
+    {
+      "keys": ["hoodie.clean.policy", "hoodie.clean.commits.retained", "hoodie.clean.hours.retained", "hoodie.clean.fileversions.retained"],
+      "class": "writer_config",
+      "consequence": "Future cleans can remove historical file versions. Check the slowest reader and rollback window first."
+    },
+    {
+      "keys": ["hoodie.compact.inline", "hoodie.compact.inline.trigger.strategy", "hoodie.compact.inline.max.delta.commits", "hoodie.compact.inline.max.delta.seconds"],
+      "class": "writer_config",
+      "consequence": "Changes future scheduling for merge-on-read writers. Check pending plans and external compactors."
+    },
+    {
+      "keys": ["hoodie.write.concurrency.mode"],
+      "class": "writer_config",
+      "consequence": "Coordinate all writers and table services. Verify locking and layout prerequisites before switching."
+    },
+    {
+      "keys": ["hoodie.index.type"],
+      "class": "writer_config",
+      "swappable": ["BLOOM", "GLOBAL_BLOOM", "SIMPLE", "GLOBAL_SIMPLE", "RECORD_INDEX", "RECORD_LEVEL_INDEX", "GLOBAL_RECORD_LEVEL_INDEX"],
+      "otherIndexes": ["BUCKET", "INMEMORY", "FLINK_STATE"],
+      "consequence": "Coordinate writers and check key uniqueness scope. Build and verify any required record index before switching. Existing files stay in place.",
+      "bucketConsequence": "Moving into or out of BUCKET changes key-to-file placement. Rewrite into a new table."
+    },
+    {
+      "keys": ["hoodie.bucket.index.num.buckets", "hoodie.bucket.index.hash.field", "hoodie.index.bucket.engine"],
+      "class": "new_table",
+      "consequence": "A fixed bucket layout determines file placement. Check for engine-specific resizing procedures before planning a rewrite.",
+      "verified": false
+    }
+  ],
+  "iceberg": [
+    {
+      "keys": ["write.target-file-size-bytes", "write.parquet.compression-codec", "write.format.default"],
+      "class": "table_property",
+      "consequence": "New files use the changed write defaults. Current data files retain their encoding and size."
+    },
+    {
+      "keys": ["partition-spec"],
+      "class": "table_property",
+      "route": "partition-evolution-execution",
+      "consequence": "Evolve the partition spec through the catalog. Existing files retain their original spec."
+    }
+  ]
+}

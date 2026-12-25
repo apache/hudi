@@ -48,6 +48,12 @@ Target Hudi version: **1.2.0**.
   but remains assessment-only: OCC is unverified, current schemas are incompatible with NBCC, and
   no multi-writer SQL is emitted.
 
+## Design and migration tools
+
+Each [command-line tool](scripts/) documents its inputs, examples and result columns
+in `--help`. From this directory, try `python3 scripts/key_profile.py --help`.
+For scripts with inline dependencies, `uv run` installs them in an isolated environment.
+
 ## How to invoke
 
 > **Data engineering / ETL teams:** see [RUNBOOK.md](RUNBOOK.md) for a step-by-step guide — setup, a pre-session workload checklist, how to read the ADR output, and current limitations.
