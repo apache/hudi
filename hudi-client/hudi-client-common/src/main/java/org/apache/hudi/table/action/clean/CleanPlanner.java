@@ -64,6 +64,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -129,18 +130,26 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
    * Get the list of data file names savepointed.
    */
   public Stream<String> getSavepointedDataFiles(String savepointTime) {
-    HoodieSavepointMetadata metadata = getSavepointMetadata(savepointTime);
+    HoodieSavepointMetadata metadata = getSavepointMetadata(hoodieTable, savepointTime);
     return metadata.getPartitionMetadata().values().stream().flatMap(s -> s.getSavepointDataFile().stream());
   }
 
-  private HoodieSavepointMetadata getSavepointMetadata(String savepointTimestamp) {
-    if (!hoodieTable.getSavepointTimestamps().contains(savepointTimestamp)) {
+  static Set<String> getSavepointedPartitions(HoodieTable<?, ?, ?, ?> table) {
+    return table.getSavepointTimestamps().stream()
+        .flatMap(savepointTime -> getSavepointMetadata(table, savepointTime).getPartitionMetadata().entrySet().stream())
+        .filter(entry -> !entry.getValue().getSavepointDataFile().isEmpty())
+        .map(Map.Entry::getKey)
+        .collect(Collectors.toSet());
+  }
+
+  private static HoodieSavepointMetadata getSavepointMetadata(HoodieTable<?, ?, ?, ?> table, String savepointTimestamp) {
+    if (!table.getSavepointTimestamps().contains(savepointTimestamp)) {
       throw new HoodieSavepointException(
           "Could not get data files for savepoint " + savepointTimestamp + ". No such savepoint.");
     }
-    HoodieInstant instant = hoodieTable.getMetaClient().createNewInstant(HoodieInstant.State.COMPLETED, HoodieTimeline.SAVEPOINT_ACTION, savepointTimestamp);
+    HoodieInstant instant = table.getMetaClient().createNewInstant(HoodieInstant.State.COMPLETED, HoodieTimeline.SAVEPOINT_ACTION, savepointTimestamp);
     try {
-      return hoodieTable.getActiveTimeline().readSavepointMetadata(instant);
+      return table.getActiveTimeline().readSavepointMetadata(instant);
     } catch (IOException e) {
       throw new HoodieSavepointException("Could not get savepointed data files for savepoint " + savepointTimestamp, e);
     }
@@ -401,7 +410,9 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
     // if there are no valid file groups
     // and no pending data files under the partition [IMPORTANT],
     // mark it to be deleted
-    if (fileGroups.isEmpty() && !hasPendingFiles(partitionPath)) {
+    if (fileGroups.isEmpty()
+        && !hasPendingFiles(partitionPath)
+        && !getSavepointedPartitions(hoodieTable).contains(partitionPath)) {
       toDeletePartition = true;
     }
     return Pair.of(toDeletePartition, deletePaths);
@@ -502,7 +513,8 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
       // mark it to be deleted
       if (fileGroups.isEmpty()
           && !hasPendingFiles(partitionPath)
-          && noSubsequentReplaceCommit(earliestInstant.requestedTime(), partitionPath)) {
+          && noSubsequentReplaceCommit(earliestInstant.requestedTime(), partitionPath)
+          && !getSavepointedPartitions(hoodieTable).contains(partitionPath)) {
         toDeletePartition = true;
       }
     }
