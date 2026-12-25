@@ -1,0 +1,39 @@
+{
+  "sources": [
+    "https://hudi.apache.org/docs/quick-start-guide/#spark-support-matrix",
+    "https://hudi.apache.org/docs/flink-quick-start-guide/#flink-support-matrix",
+    "https://hudi.apache.org/releases/release-1.1.1/",
+    "https://github.com/apache/hudi/blob/release-1.2.1/hudi-client/hudi-client-common/src/main/java/org/apache/hudi/config/HoodieWriteConfig.java"
+  ],
+  "bundles": {
+    "1.0": {
+      "spark": ["3.3", "3.4", "3.5"],
+      "flink": ["1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20"],
+      "read": [6, 8],
+      "write": [6, 8]
+    },
+    "1.1": {
+      "spark": ["3.3", "3.4", "3.5", "4.0"],
+      "flink": ["1.17", "1.18", "1.19", "1.20", "2.0"],
+      "read": [6, 8, 9],
+      "write": [6, 8, 9]
+    },
+    "1.2": {
+      "spark": ["3.3", "3.4", "3.5", "4.0", "4.1"],
+      "flink": ["1.17", "1.18", "1.19", "1.20", "2.0", "2.1"],
+      "read": [6, 8, 9],
+      "write": [6, 8, 9]
+    }
+  },
+  "minimum_table_version": {"index-v2": 9},
+  "features": {
+    "COPY_ON_WRITE": ["1.0", "1.1", "1.2"],
+    "MERGE_ON_READ": ["1.0", "1.1", "1.2"],
+    "files": ["1.0", "1.1", "1.2"],
+    "column_stats": ["1.0", "1.1", "1.2"],
+    "partition_stats": ["1.0", "1.1", "1.2"],
+    "bloom_filters": ["1.0", "1.1", "1.2"],
+    "record_index": ["1.0", "1.1", "1.2"],
+    "index-v2": ["1.1", "1.2"]
+  }
+}

@@ -1,0 +1,16 @@
+[
+  {
+    "source": "https://github.com/apache/hudi/pull/13188",
+    "table_versions": [8],
+    "writer_versions": ["1.0.0", "1.0.1"],
+    "symptom": "Spark reads after float-to-double schema evolution can return incorrect values.",
+    "fixed_in": "1.0.2"
+  },
+  {
+    "source": "https://github.com/apache/hudi/pull/19659",
+    "table_versions": [8, 9],
+    "writer_versions": ["1.1.1"],
+    "symptom": "A temporary LSM manifest left after a failed storage write can break archival or archived timeline loading.",
+    "fixed_in": "1.1.2"
+  }
+]
