@@ -51,6 +51,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -163,9 +164,7 @@ public class CleanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I, K,
     Map<String, PartitionCleanStat> partitionCleanStatsMap = partitionCleanStats
         .collect(Collectors.toMap(Pair::getKey, Pair::getValue));
 
-    List<String> partitionsToBeDeleted = table.getMetaClient().getTableConfig().isTablePartitioned() && cleanerPlan.getPartitionsToBeDeleted() != null
-        ? cleanerPlan.getPartitionsToBeDeleted()
-        : Collections.emptyList();
+    List<String> partitionsToBeDeleted = getPartitionsToBeDeleted(cleanerPlan);
     partitionsToBeDeleted.forEach(entry -> {
       if (!isNullOrEmpty(entry)) {
         deleteAndGetResult(table.getStorage(), table.getMetaClient().getBasePath() + "/" + entry, true);
@@ -194,6 +193,16 @@ public class CleanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I, K,
     }).collect(Collectors.toList());
   }
 
+  private List<String> getPartitionsToBeDeleted(HoodieCleanerPlan cleanerPlan) {
+    if (!table.getMetaClient().getTableConfig().isTablePartitioned()
+        || cleanerPlan.getPartitionsToBeDeleted() == null || cleanerPlan.getPartitionsToBeDeleted().isEmpty()) {
+      return Collections.emptyList();
+    }
+    Set<String> savepointedPartitions = CleanPlanner.getSavepointedPartitions(table);
+    return cleanerPlan.getPartitionsToBeDeleted().stream()
+        .filter(partition -> !savepointedPartitions.contains(partition))
+        .collect(Collectors.toList());
+  }
 
   /**
    * Executes the Cleaner plan stored in the instant metadata.
