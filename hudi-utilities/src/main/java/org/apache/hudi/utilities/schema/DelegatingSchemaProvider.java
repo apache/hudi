@@ -50,4 +50,12 @@ public final class DelegatingSchemaProvider extends SchemaProvider {
   public HoodieSchema getTargetHoodieSchema() {
     return targetSchemaProvider.getTargetHoodieSchema();
   }
+
+  @Override
+  public void refresh() {
+    sourceSchemaProvider.refresh();
+    if (targetSchemaProvider != sourceSchemaProvider) {
+      targetSchemaProvider.refresh();
+    }
+  }
 }
