@@ -407,7 +407,7 @@ case class ResolveImplementationsEarly(spark: SparkSession) extends Rule[Logical
             }
             val hoodieCatalogTable = new HoodieCatalogTable(spark, lr.catalogTable.get)
             val alignedQuery = alignQueryOutput(projectByUserSpecified.getOrElse(query), hoodieCatalogTable, partition, spark.sessionState.conf)
-            new InsertIntoHoodieTableCommand(lr, alignedQuery, partition, overwrite)
+            new InsertIntoHoodieTableCommand(lr, alignedQuery, partition, overwrite)(Some(hoodieCatalogTable))
           case _ => iis
         }
 

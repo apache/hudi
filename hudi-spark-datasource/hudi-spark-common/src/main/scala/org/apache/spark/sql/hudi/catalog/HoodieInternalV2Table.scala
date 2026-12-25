@@ -75,7 +75,7 @@ case class HoodieInternalV2Table(spark: SparkSession,
     new HoodieV1WriteBuilder(info.options, hoodieCatalogTable, spark)
   }
 
-  override def v1Table: CatalogTable = hoodieCatalogTable.table
+  override def v1Table: CatalogTable = catalogTable.getOrElse(hoodieCatalogTable.table)
 
   def v1TableWrapper: V1Table = V1Table(v1Table)
 

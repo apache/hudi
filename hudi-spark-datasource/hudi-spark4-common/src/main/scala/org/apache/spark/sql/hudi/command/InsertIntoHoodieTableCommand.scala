@@ -53,13 +53,17 @@ import org.apache.spark.sql.types.{StringType, StructField, StructType}
  *                        and `INSERT INTO tbl PARTITION (a=1, b) AS ...`
  *                        would have Map('a' -> Some('1'), 'b' -> None).
  * @param overwrite       overwrite existing table or partitions.
+ * @param hoodieCatalogTable the [[HoodieCatalogTable]] of the target table resolved during analysis, if any.
  */
 case class InsertIntoHoodieTableCommand(logicalRelation: LogicalRelation,
                                         query: LogicalPlan,
                                         partitionSpec: Map[String, Option[String]],
                                         overwrite: Boolean)
+                                       (val hoodieCatalogTable: Option[HoodieCatalogTable])
   extends DataWritingCommand {
   override def innerChildren: Seq[QueryPlan[_]] = Seq(query)
+
+  override protected def otherCopyArgs: Seq[AnyRef] = Seq(hoodieCatalogTable)
   override lazy val metrics: Map[String, SQLMetric] = HoodieCommandMetrics.metrics
 
   override def outputColumnNames: Seq[String] = {
@@ -70,12 +74,13 @@ case class InsertIntoHoodieTableCommand(logicalRelation: LogicalRelation,
     assert(logicalRelation.catalogTable.isDefined, "Missing catalog table")
 
     val table = logicalRelation.catalogTable.get
-    InsertIntoHoodieTableCommand.run(sparkSession, table, plan, partitionSpec, overwrite, metrics = metrics)
+    InsertIntoHoodieTableCommand.run(sparkSession, table, plan, partitionSpec, overwrite, metrics = metrics,
+      hoodieCatalogTableOpt = hoodieCatalogTable)
     DataWritingCommand.propogateMetrics(sparkSession.sparkContext, this, metrics)
     Seq.empty[Row]
   }
 
-  override def withNewChildInternal(newChild: LogicalPlan) : LogicalPlan = copy(query = newChild)
+  override def withNewChildInternal(newChild: LogicalPlan) : LogicalPlan = copy(query = newChild)(hoodieCatalogTable)
 }
 
 object InsertIntoHoodieTableCommand extends Logging with ProvidesHoodieConfig with SparkAdapterSupport {
@@ -93,6 +98,7 @@ object InsertIntoHoodieTableCommand extends Logging with ProvidesHoodieConfig wi
    * @param overwrite Whether to overwrite the table.
    * @param refreshTable Whether to refresh the table after insert finished.
    * @param extraOptions Extra options for insert.
+   * @param hoodieCatalogTableOpt The [[HoodieCatalogTable]] of `table` to reuse, if already built.
    */
   def run(sparkSession: SparkSession,
           table: CatalogTable,
@@ -101,8 +107,9 @@ object InsertIntoHoodieTableCommand extends Logging with ProvidesHoodieConfig wi
           overwrite: Boolean,
           refreshTable: Boolean = true,
           extraOptions: Map[String, String] = Map.empty,
-          metrics: Map[String, SQLMetric]): Boolean = {
-    val catalogTable = new HoodieCatalogTable(sparkSession, table)
+          metrics: Map[String, SQLMetric],
+          hoodieCatalogTableOpt: Option[HoodieCatalogTable] = None): Boolean = {
+    val catalogTable = hoodieCatalogTableOpt.getOrElse(new HoodieCatalogTable(sparkSession, table))
 
     val (mode, isOverWriteTable, isOverWritePartition, staticOverwritePartitionPathOpt) = if (overwrite) {
       deduceOverwriteConfig(sparkSession, catalogTable, partitionSpec, extraOptions)
