@@ -22,16 +22,22 @@ import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieLogFile;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.log.HoodieLogBlockMetadataScanner;
 import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieArchivalConfig;
 import org.apache.hudi.config.HoodieCleanConfig;
@@ -58,6 +64,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -234,6 +242,48 @@ public class TestHoodieClientOnMergeOnReadStorage extends HoodieClientTestBase {
     // Verify all the records.
     assertDataInMORTable(config, lastCommitBeforeLogCompaction, logCompactionTimeStamp.get(),
         storageConf, Arrays.asList(dataGen.getPartitionPaths()));
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"EIGHT", "TEN"})
+  public void testLogCompactionMergesRecordsWithSkipMergeInWriteConfig(HoodieTableVersion tableVersion) throws Exception {
+    Properties tableProps = new Properties();
+    tableProps.setProperty(HoodieTableConfig.VERSION.key(), String.valueOf(tableVersion.versionCode()));
+    metaClient = HoodieTestUtils.init(storageConf, basePath, HoodieTableType.MERGE_ON_READ, tableProps);
+    Properties mergeType = new Properties();
+    mergeType.setProperty(HoodieReaderConfig.MERGE_TYPE.key(), HoodieReaderConfig.REALTIME_SKIP_MERGE);
+    HoodieWriteConfig config = getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.SIMPLE)
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().withLogCompactionBlocksThreshold(1).build())
+        .withWriteTableVersion(tableVersion.versionCode())
+        .withAutoUpgradeVersion(false)
+        .withProps(mergeType)
+        .build();
+    SparkRDDWriteClient client = getHoodieWriteClient(config);
+    Map<String, String> riders = new TreeMap<>();
+
+    String insertTime = client.startCommit();
+    List<HoodieRecord> inserts = dataGen.generateInserts(insertTime, 20);
+    inserts.forEach(record -> riders.put(record.getRecordKey(), "rider-" + insertTime));
+    client.commit(insertTime, client.insert(jsc.parallelize(inserts, 1), insertTime));
+
+    String updateTime = client.startCommit();
+    List<HoodieRecord> updates = dataGen.generateUniqueUpdates(updateTime, 10);
+    updates.forEach(record -> riders.put(record.getRecordKey(), "rider-" + updateTime));
+    client.commit(updateTime, client.upsert(jsc.parallelize(updates, 1), updateTime));
+
+    String deleteTime = client.startCommit();
+    List<HoodieKey> deletes = dataGen.generateUniqueDeletes(5);
+    deletes.forEach(key -> riders.remove(key.getRecordKey()));
+    client.commit(deleteTime, client.delete(jsc.parallelize(deletes, 1), deleteTime));
+
+    Option<String> logCompactionTime = client.scheduleLogCompaction(Option.empty());
+    assertTrue(logCompactionTime.isPresent());
+    client.commitLogCompaction(logCompactionTime.get(), client.logCompact(logCompactionTime.get()), Option.empty());
+
+    Map<String, String> actual = new TreeMap<>();
+    GenericRecordValidationTestUtils.getRecordsMap(config, storageConf, dataGen)
+        .forEach((key, row) -> actual.put(key, row.get("rider").toString()));
+    assertEquals(riders, actual);
   }
 
   /**
