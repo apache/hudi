@@ -85,15 +85,15 @@ public class RecordLevelIndex extends BaseRecordLevelIndex {
    */
   @Override
   protected Option<Set<HoodieFileGroupId>> lookupCandidateFileGroupIds(List<FileSlice> fileSlices) {
-    Set<String> partitions = fileSlices.stream()
-        .map(FileSlice::getPartitionPath)
-        .collect(Collectors.toSet());
-    if (partitions.isEmpty()) {
-      return Option.empty();
+    Set<String> partitions = new HashSet<>();
+    for (FileSlice fileSlice : fileSlices) {
+      if (partitions.add(fileSlice.getPartitionPath()) && partitions.size() > MAX_PARTITIONS) {
+        log.info("The number of candidate partitions exceeds the partitioned record level index lookup threshold {}. Skipping pruning.",
+            MAX_PARTITIONS);
+        return Option.empty();
+      }
     }
-    if (partitions.size() > MAX_PARTITIONS) {
-      log.info("The number of candidate partitions {} exceeds the partitioned record level index lookup threshold {}. Skipping pruning.",
-          partitions.size(), MAX_PARTITIONS);
+    if (partitions.isEmpty()) {
       return Option.empty();
     }
 
