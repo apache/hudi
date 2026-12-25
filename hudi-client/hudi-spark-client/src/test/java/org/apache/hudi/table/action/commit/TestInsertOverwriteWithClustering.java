@@ -22,8 +22,11 @@ import org.apache.hudi.client.HoodieWriteResult;
 import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.client.clustering.plan.strategy.SparkConsistentBucketClusteringPlanStrategy;
 import org.apache.hudi.client.clustering.plan.strategy.SparkSingleFileSortPlanStrategy;
+import org.apache.hudi.client.clustering.run.strategy.SparkConsistentBucketClusteringExecutionStrategy;
 import org.apache.hudi.client.clustering.run.strategy.SparkSingleFileSortExecutionStrategy;
+import org.apache.hudi.client.clustering.update.strategy.SparkConsistentBucketDuplicateUpdateStrategy;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -36,9 +39,14 @@ import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.util.ClusteringUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieClusteringConfig;
+import org.apache.hudi.config.HoodieIndexConfig;
+import org.apache.hudi.config.HoodieInternalConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.data.HoodieJavaRDD;
+import org.apache.hudi.exception.HoodieClusteringUpdateException;
 import org.apache.hudi.exception.HoodieUpsertException;
+import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.HoodieClientTestBase;
@@ -53,12 +61,14 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -791,11 +801,128 @@ public class TestInsertOverwriteWithClustering extends HoodieClientTestBase {
         "Replaced file IDs should exactly match the file groups that existed before overwrite");
   }
 
+  @Test
+  public void testConsistentBucketDuplicateStrategyRejectsOverlappingOverwrite() throws Exception {
+    initPath("consistent_bucket_mor");
+    Properties props = getPropertiesForKeyGen(true);
+    props.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "_row_key");
+    initMetaClient(HoodieTableType.MERGE_ON_READ, props);
+
+    HoodieWriteConfig config = getConsistentBucketConfigBuilder(props, "partition1").build();
+    SparkRDDWriteClient client = getHoodieWriteClient(config);
+
+    String instant1 = nextInstant();
+    List<HoodieRecord> initialRecords = new ArrayList<>();
+    initialRecords.addAll(dataGen.generateInsertsForPartition(instant1, 20, "partition1"));
+    initialRecords.addAll(dataGen.generateInsertsForPartition(instant1, 20, "partition2"));
+    commitUpsert(client, jsc.parallelize(initialRecords, 2), instant1);
+
+    Option<String> clusteringInstantOpt = client.scheduleClustering(Option.empty());
+    assertTrue(clusteringInstantOpt.isPresent(), "Expected consistent-bucket clustering to be scheduled");
+    String clusteringInstant = clusteringInstantOpt.get();
+
+    HoodieTableMetaClient reloadedMetaClient = HoodieTableMetaClient.reload(this.metaClient);
+    Set<String> clusteredPartitions = ClusteringUtils
+        .getAllFileGroupsInPendingClusteringPlans(reloadedMetaClient).keySet().stream()
+        .map(HoodieFileGroupId::getPartitionPath)
+        .collect(Collectors.toSet());
+    assertEquals(new HashSet<>(Arrays.asList("partition1")), clusteredPartitions);
+
+    String nonOverlappingInstant = nextInstant();
+    commitInsertOverwrite(client,
+        jsc.parallelize(dataGen.generateInsertsForPartition(nonOverlappingInstant, 10, "partition2"), 2),
+        nonOverlappingInstant);
+    reloadedMetaClient = HoodieTableMetaClient.reload(this.metaClient);
+    assertTrue(reloadedMetaClient.getActiveTimeline().filterPendingClusteringTimeline().containsInstant(clusteringInstant));
+    assertTrue(reloadedMetaClient.getCommitTimeline().filterCompletedInstants().containsInstant(nonOverlappingInstant));
+
+    String dynamicOverwriteInstant = nextInstant();
+    HoodieUpsertException dynamicException = assertThrows(HoodieUpsertException.class, () ->
+        commitInsertOverwrite(client,
+            jsc.parallelize(dataGen.generateInsertsForPartition(dynamicOverwriteInstant, 10, "partition1"), 2),
+            dynamicOverwriteInstant));
+    assertInstanceOf(HoodieClusteringUpdateException.class, dynamicException.getCause());
+    assertTrue(dynamicException.getCause().getMessage().contains("Not allowed to replace the clustering file group"));
+    reloadedMetaClient = HoodieTableMetaClient.reload(this.metaClient);
+    assertTrue(reloadedMetaClient.getActiveTimeline().filterPendingClusteringTimeline().containsInstant(clusteringInstant));
+    assertFalse(reloadedMetaClient.getCommitTimeline().filterCompletedInstants().containsInstant(dynamicOverwriteInstant));
+
+    Properties staticProps = new Properties();
+    staticProps.putAll(props);
+    staticProps.setProperty(HoodieInternalConfig.STATIC_OVERWRITE_PARTITION_PATHS.key(), "partition1");
+    HoodieWriteConfig staticConfig = getConsistentBucketConfigBuilder(staticProps, "partition1").build();
+    SparkRDDWriteClient staticClient = getHoodieWriteClient(staticConfig);
+    String staticOverwriteInstant = nextInstant();
+    HoodieUpsertException staticException = assertThrows(HoodieUpsertException.class, () ->
+        commitInsertOverwrite(staticClient, jsc.emptyRDD(), staticOverwriteInstant));
+    assertInstanceOf(HoodieClusteringUpdateException.class, staticException.getCause());
+    assertTrue(staticException.getCause().getMessage().contains("Not allowed to replace the clustering file group"));
+    reloadedMetaClient = HoodieTableMetaClient.reload(this.metaClient);
+    assertTrue(reloadedMetaClient.getActiveTimeline().filterPendingClusteringTimeline().containsInstant(clusteringInstant));
+    assertFalse(reloadedMetaClient.getCommitTimeline().filterCompletedInstants().containsInstant(staticOverwriteInstant));
+
+    // INSERT_OVERWRITE_TABLE skips bucket index tagging (currentLocation == null) and replaces all partitions.
+    SparkRDDWriteClient tableOverwriteClient = getHoodieWriteClient(config);
+    String tableOverwriteInstant = nextInstant();
+    HoodieUpsertException tableOverwriteException = assertThrows(HoodieUpsertException.class, () ->
+        commitInsertOverwriteTable(tableOverwriteClient,
+            jsc.parallelize(dataGen.generateInsertsForPartition(tableOverwriteInstant, 10, "partition2"), 2),
+            tableOverwriteInstant));
+    assertInstanceOf(HoodieClusteringUpdateException.class, tableOverwriteException.getCause());
+    assertTrue(tableOverwriteException.getCause().getMessage().contains("Not allowed to replace the clustering file group"));
+    reloadedMetaClient = HoodieTableMetaClient.reload(this.metaClient);
+    assertTrue(reloadedMetaClient.getActiveTimeline().filterPendingClusteringTimeline().containsInstant(clusteringInstant));
+    assertFalse(reloadedMetaClient.getCommitTimeline().filterCompletedInstants().containsInstant(tableOverwriteInstant));
+
+    String concurrentUpsertInstant = nextInstant();
+    commitUpsert(tableOverwriteClient,
+        jsc.parallelize(dataGen.generateInsertsForPartition(concurrentUpsertInstant, 10, "partition1"), 2),
+        concurrentUpsertInstant);
+    reloadedMetaClient = HoodieTableMetaClient.reload(this.metaClient);
+    assertTrue(reloadedMetaClient.getActiveTimeline().filterPendingClusteringTimeline().containsInstant(clusteringInstant));
+    assertTrue(reloadedMetaClient.getActiveTimeline().getDeltaCommitTimeline().filterCompletedInstants().containsInstant(concurrentUpsertInstant));
+  }
+
+  private HoodieWriteConfig.Builder getConsistentBucketConfigBuilder(Properties props, String partitionFilter) {
+    return HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withSchema(TRIP_EXAMPLE_SCHEMA)
+        .withProps(props)
+        .withParallelism(2, 2)
+        .withBulkInsertParallelism(2)
+        .withFinalizeWriteParallelism(2)
+        .withDeleteParallelism(2)
+        .withRollbackParallelism(2)
+        .withIndexConfig(HoodieIndexConfig.newBuilder()
+            .fromProperties(props)
+            .withIndexType(HoodieIndex.IndexType.BUCKET)
+            .withBucketIndexEngineType(HoodieIndex.BucketIndexEngineType.CONSISTENT_HASHING)
+            .withBucketNum("4")
+            .withBucketMinNum(2)
+            .withBucketMaxNum(8)
+            .build())
+        .withClusteringConfig(HoodieClusteringConfig.newBuilder()
+            .withClusteringPlanStrategyClass(SparkConsistentBucketClusteringPlanStrategy.class.getName())
+            .withClusteringExecutionStrategyClass(SparkConsistentBucketClusteringExecutionStrategy.class.getName())
+            .withClusteringUpdatesStrategy(SparkConsistentBucketDuplicateUpdateStrategy.class.getName())
+            .withClusteringMaxNumGroups(10)
+            .withClusteringPartitionSelected(partitionFilter)
+            .build());
+  }
+
   // Hudi instant times are millisecond-resolution; sleep briefly between generations so
   // back-to-back instants in a single test method are strictly ordered.
   private String nextInstant() throws InterruptedException {
     Thread.sleep(2);
     return WriteClientTestUtils.createNewInstantTime();
+  }
+
+  private JavaRDD<WriteStatus> commitUpsert(SparkRDDWriteClient client, JavaRDD<HoodieRecord> records, String instantTime) {
+    WriteClientTestUtils.startCommitWithTime(client, instantTime);
+    JavaRDD<WriteStatus> writeStatuses = client.upsert(records, instantTime);
+    List<WriteStatus> statusList = writeStatuses.collect();
+    client.commit(instantTime, jsc.parallelize(statusList, 1));
+    return writeStatuses;
   }
 
   private JavaRDD<WriteStatus> commitInsert(SparkRDDWriteClient client, JavaRDD<HoodieRecord> records, String instantTime) {
@@ -817,6 +944,15 @@ public class TestInsertOverwriteWithClustering extends HoodieClientTestBase {
   private HoodieWriteResult commitInsertOverwrite(SparkRDDWriteClient client, JavaRDD<HoodieRecord> records, String instantTime) {
     WriteClientTestUtils.startCommitWithTime(client, instantTime, HoodieTimeline.REPLACE_COMMIT_ACTION);
     HoodieWriteResult result = client.insertOverwrite(records, instantTime);
+    List<WriteStatus> statusList = result.getWriteStatuses().collect();
+    client.commit(instantTime, jsc.parallelize(statusList, 1), Option.empty(), HoodieTimeline.REPLACE_COMMIT_ACTION,
+        result.getPartitionToReplaceFileIds());
+    return result;
+  }
+
+  private HoodieWriteResult commitInsertOverwriteTable(SparkRDDWriteClient client, JavaRDD<HoodieRecord> records, String instantTime) {
+    WriteClientTestUtils.startCommitWithTime(client, instantTime, HoodieTimeline.REPLACE_COMMIT_ACTION);
+    HoodieWriteResult result = client.insertOverwriteTable(records, instantTime);
     List<WriteStatus> statusList = result.getWriteStatuses().collect();
     client.commit(instantTime, jsc.parallelize(statusList, 1), Option.empty(), HoodieTimeline.REPLACE_COMMIT_ACTION,
         result.getPartitionToReplaceFileIds());
