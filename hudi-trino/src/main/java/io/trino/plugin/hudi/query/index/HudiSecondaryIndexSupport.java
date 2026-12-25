@@ -48,15 +48,25 @@ public class HudiSecondaryIndexSupport
         extends HudiBaseIndexSupport
 {
     private static final Logger log = Logger.get(HudiSecondaryIndexSupport.class);
-    private final CompletableFuture<Optional<Set<String>>> relevantFileIdsFuture;
+    private final CompletableFuture<Optional<Set<String>>> relevantFileIdsFuture = new CompletableFuture<>();
+    private final Lazy<HoodieTableMetadata> lazyTableMetadata;
+    private final TupleDomain<String> regularColumnPredicates;
     private final Duration secondaryIndexWaitTimeout;
-    private final long futureStartTimeMs;
+    private volatile long futureStartTimeMs;
 
     public HudiSecondaryIndexSupport(ConnectorSession session, SchemaTableName schemaTableName, Lazy<HoodieTableMetaClient> lazyMetaClient, Lazy<HoodieTableMetadata> lazyTableMetadata, TupleDomain<String> regularColumnPredicates)
     {
         super(log, schemaTableName, lazyMetaClient);
+        this.lazyTableMetadata = lazyTableMetadata;
+        this.regularColumnPredicates = regularColumnPredicates;
         this.secondaryIndexWaitTimeout = getSecondaryIndexWaitTimeout(session);
-        this.relevantFileIdsFuture = CompletableFuture.supplyAsync(() -> {
+    }
+
+    @Override
+    public CompletableFuture<?> startLookup()
+    {
+        this.futureStartTimeMs = System.currentTimeMillis();
+        return relevantFileIdsFuture.completeAsync(() -> {
             HoodieTimer timer = HoodieTimer.start();
             if (regularColumnPredicates.isAll() || lazyMetaClient.get().getIndexMetadata().isEmpty()) {
                 log.debug("Predicates cover all data, skipping secondary index lookup.");
@@ -102,8 +112,6 @@ public class HudiSecondaryIndexSupport
 
             return Optional.of(relevantFileIds);
         });
-
-        this.futureStartTimeMs = System.currentTimeMillis();
     }
 
     @Override

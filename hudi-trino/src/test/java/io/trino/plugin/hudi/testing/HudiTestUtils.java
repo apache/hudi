@@ -16,22 +16,30 @@ package io.trino.plugin.hudi.testing;
 import com.google.common.collect.ImmutableList;
 import io.trino.metastore.Column;
 import io.trino.metastore.HiveType;
+import io.trino.metastore.StorageFormat;
+import io.trino.metastore.Table;
+import io.trino.plugin.hive.HiveColumnHandle;
+import io.trino.plugin.hudi.HudiTableHandle;
+import io.trino.spi.predicate.TupleDomain;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.hudi.testing.TpchHudiTablesInitializer.FIELD_UUID;
 import static org.apache.hudi.common.model.HoodieRecord.HOODIE_META_COLUMNS;
+import static org.apache.hudi.common.model.HoodieTableType.COPY_ON_WRITE;
 import static org.apache.hudi.hive.util.HiveSchemaUtil.hoodieSchemaToMapSchema;
 
 public final class HudiTestUtils
@@ -42,6 +50,24 @@ public final class HudiTestUtils
             .addAll(HOODIE_META_COLUMNS)
             .add(FIELD_UUID)
             .build());
+
+    /** A coordinator-side handle of a copy-on-write table that reads its state through {@code metaClient}. */
+    public static HudiTableHandle createTableHandle(
+            Lazy<HoodieTableMetaClient> metaClient,
+            String basePath,
+            List<HiveColumnHandle> partitionColumns,
+            TupleDomain<HiveColumnHandle> regularPredicates)
+    {
+        Table table = Table.builder()
+                .setDatabaseName("schema")
+                .setTableName("table")
+                .setTableType("EXTERNAL_TABLE")
+                .setOwner(Optional.empty())
+                .withStorage(storage -> storage.setStorageFormat(StorageFormat.NULL_STORAGE_FORMAT).setLocation(basePath))
+                .build();
+        return new HudiTableHandle(table, metaClient, "schema", "table", basePath, COPY_ON_WRITE, partitionColumns,
+                Lazy.eagerly(List.of()), Set.of(), TupleDomain.all(), regularPredicates, OptionalLong.empty(), Optional.empty());
+    }
 
     /**
      * The schema Hive sync reads from a table to build its metastore columns: the latest table schema, with the

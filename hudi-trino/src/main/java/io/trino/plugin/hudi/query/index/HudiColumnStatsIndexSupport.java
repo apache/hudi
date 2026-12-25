@@ -74,11 +74,12 @@ public class HudiColumnStatsIndexSupport
 {
     private static final Logger log = Logger.get(HudiColumnStatsIndexSupport.class);
     // file name -> column name -> domain with column stats
-    private final CompletableFuture<Optional<Map<String, Map<String, Domain>>>> domainsWithStatsFuture;
+    private final CompletableFuture<Optional<Map<String, Map<String, Domain>>>> domainsWithStatsFuture = new CompletableFuture<>();
+    private final Lazy<HoodieTableMetadata> lazyTableMetadata;
     protected final TupleDomain<String> regularColumnPredicates;
     private final List<String> regularColumns;
     private final Duration columnStatsWaitTimeout;
-    private final long futureStartTimeMs;
+    private volatile long futureStartTimeMs;
 
     public HudiColumnStatsIndexSupport(ConnectorSession session, SchemaTableName schemaTableName, Lazy<HoodieTableMetaClient> lazyMetaClient, Lazy<HoodieTableMetadata> lazyTableMetadata, TupleDomain<String> regularColumnPredicates)
     {
@@ -88,13 +89,20 @@ public class HudiColumnStatsIndexSupport
     public HudiColumnStatsIndexSupport(Logger log, ConnectorSession session, SchemaTableName schemaTableName, Lazy<HoodieTableMetaClient> lazyMetaClient, Lazy<HoodieTableMetadata> lazyTableMetadata, TupleDomain<String> regularColumnPredicates)
     {
         super(log, schemaTableName, lazyMetaClient);
+        this.lazyTableMetadata = lazyTableMetadata;
         this.columnStatsWaitTimeout = getColumnStatsWaitTimeout(session);
         this.regularColumnPredicates = regularColumnPredicates;
         this.regularColumns = regularColumnPredicates.getDomains()
                 .map(domains -> new ArrayList<>(domains.keySet()))
                 .orElse(new ArrayList<>());
+    }
+
+    @Override
+    public CompletableFuture<?> startLookup()
+    {
+        this.futureStartTimeMs = System.currentTimeMillis();
         if (regularColumnPredicates.isAll() || regularColumnPredicates.getDomains().isEmpty()) {
-            this.domainsWithStatsFuture = CompletableFuture.completedFuture(Optional.empty());
+            domainsWithStatsFuture.complete(Optional.empty());
         }
         else {
             // Get filter columns
@@ -105,7 +113,7 @@ public class HudiColumnStatsIndexSupport
             Map<String, Type> columnTypes = regularColumnPredicates.getDomains().get().entrySet().stream()
                     .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().getType()));
 
-            domainsWithStatsFuture = CompletableFuture.supplyAsync(() -> {
+            domainsWithStatsFuture.completeAsync(() -> {
                 HoodieTimer timer = HoodieTimer.start();
                 if (!lazyMetaClient.get().getTableConfig().getMetadataPartitions()
                         .contains(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS)) {
@@ -136,7 +144,7 @@ public class HudiColumnStatsIndexSupport
                 return Optional.of(domainsWithStats);
             });
         }
-        this.futureStartTimeMs = System.currentTimeMillis();
+        return domainsWithStatsFuture;
     }
 
     @Override
