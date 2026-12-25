@@ -114,7 +114,7 @@ public final class BlobInlineMemoryLimit {
    * sized value; the configured {@link BlobTableConfig#INLINE_MAX_BYTES}, which the table pins, is left as the job set it.
    *
    * @return the threshold the round uses
-   * @throws BlobSourceConfigException when the fraction is not in (0, 1] (an IllegalArgumentException)
+   * @throws BlobSourceConfigException when the fraction is not in (0, 1]
    */
   public static long applyDriverInlineLimit(TypedProperties props, SparkConf conf) {
     return applyDriverInlineLimit(props, conf, HoodieBaseParquetWriter.supportsColumnStatisticsSwitch());
