@@ -34,6 +34,8 @@ import org.apache.hudi.avro.model.LongWrapper;
 import org.apache.hudi.avro.model.StringWrapper;
 import org.apache.hudi.avro.model.TimeMicrosWrapper;
 import org.apache.hudi.avro.model.TimestampMicrosWrapper;
+import org.apache.hudi.common.FormatMetaColumn;
+import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.avro.ConvertingGenericData;
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.avro.HoodieAvroUtils;
@@ -87,6 +89,7 @@ import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantGenerator;
 import org.apache.hudi.common.table.timeline.TimelineFactory;
+import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.common.util.FileFormatUtils;
@@ -144,6 +147,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
@@ -1123,7 +1127,8 @@ public class HoodieTableMetadataUtil {
                                                       boolean isTableInitializing,
                                                       Option<HoodieRecordType> recordType,
                                                       HoodieIndexVersion indexVersion) {
-    Map<String, HoodieSchema> columnsToIndexWithoutRequiredMetas = getColumnsToIndexWithoutRequiredMetaFields(metadataConfig, tableSchemaLazyOpt, isTableInitializing, recordType, indexVersion);
+    Map<String, HoodieSchema> columnsToIndexWithoutRequiredMetas =
+        getColumnsToIndexWithoutRequiredMetaFields(tableConfig, metadataConfig, tableSchemaLazyOpt, isTableInitializing, recordType, indexVersion);
     if (!tableConfig.populateMetaFields()) {
       return columnsToIndexWithoutRequiredMetas;
     }
@@ -1140,19 +1145,38 @@ public class HoodieTableMetadataUtil {
    * is empty, we will use metadataConfig.maxColumnsToIndexForColStats() and index the first n columns in the table in addition to the
    * required meta cols
    *
+   * @param tableConfig          table format and metadata settings
    * @param metadataConfig       metadata config
    * @param tableSchemaLazyOpt   lazy option of the table schema
    * @param isTableInitializing true if table is being initialized.
    * @param recordType           Option of record type. Used to determine which types are valid to index
    * @return Map of columns that should be indexed
    */
-  private static Map<String, HoodieSchema> getColumnsToIndexWithoutRequiredMetaFields(HoodieMetadataConfig metadataConfig,
+  private static Map<String, HoodieSchema> getColumnsToIndexWithoutRequiredMetaFields(HoodieTableConfig tableConfig,
+                                                                                HoodieMetadataConfig metadataConfig,
                                                                                 Lazy<Option<HoodieSchema>> tableSchemaLazyOpt,
                                                                                 boolean isTableInitializing,
                                                                                 Option<HoodieRecordType> recordType,
                                                                                 HoodieIndexVersion indexVersion) {
+    final Set<String> reservedFormatMetaColumnNames;
+    if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(tableConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))) {
+      TimelineLayoutVersion layoutVersion = tableConfig.getTimelineLayoutVersion()
+          .orElse(new TimelineLayoutVersion(TimelineLayoutVersion.CURR_VERSION));
+      reservedFormatMetaColumnNames = FormatMetaColumn.reservedNames(tableConfig.getTableFormat(layoutVersion).getFormatMetaColumns());
+    } else {
+      reservedFormatMetaColumnNames = Collections.emptySet();
+    }
+
     List<String> columnsToIndex = metadataConfig.getColumnsEnabledForColumnStatsIndex();
     if (!columnsToIndex.isEmpty()) {
+      if (!reservedFormatMetaColumnNames.isEmpty()) {
+        columnsToIndex = columnsToIndex.stream()
+            .filter(name -> !reservedFormatMetaColumnNames.contains(name.toLowerCase(Locale.ROOT)))
+            .collect(Collectors.toList());
+        if (columnsToIndex.isEmpty()) {
+          return Collections.emptyMap();
+        }
+      }
       // if explicitly overridden
       if (isTableInitializing) {
         Map<String, HoodieSchema> toReturn = new LinkedHashMap<>();
@@ -1174,7 +1198,10 @@ public class HoodieTableMetadataUtil {
     // if not overridden
     if (tableSchemaLazyOpt.get().isPresent()) {
       Map<String, HoodieSchema> colsToIndexSchemaMap = new LinkedHashMap<>();
-      tableSchemaLazyOpt.get().map(schema -> getFirstNSupportedFields(schema, metadataConfig.maxColumnsToIndexForColStats(), recordType, indexVersion)).orElse(Stream.empty())
+      tableSchemaLazyOpt.get()
+          .map(schema -> getFirstNSupportedFields(schema, metadataConfig.maxColumnsToIndexForColStats(), recordType,
+              indexVersion, reservedFormatMetaColumnNames))
+          .orElse(Stream.empty())
           .forEach(entry -> colsToIndexSchemaMap.put(entry.getKey(), entry.getValue()));
       return colsToIndexSchemaMap;
     } else {
@@ -1183,9 +1210,13 @@ public class HoodieTableMetadataUtil {
     }
   }
 
-  private static Stream<Pair<String, HoodieSchema>> getFirstNSupportedFields(HoodieSchema tableSchema, int n, Option<HoodieRecordType> recordType, HoodieIndexVersion indexVersion) {
+  private static Stream<Pair<String, HoodieSchema>> getFirstNSupportedFields(
+      HoodieSchema tableSchema, int n, Option<HoodieRecordType> recordType,
+      HoodieIndexVersion indexVersion, Set<String> reservedFormatMetaColumnNames) {
     return getFirstNFields(tableSchema.getFields().stream()
         .filter(field -> isColumnTypeSupported(field.schema(), recordType, indexVersion))
+        .filter(field -> reservedFormatMetaColumnNames.isEmpty()
+            || !reservedFormatMetaColumnNames.contains(field.name().toLowerCase(Locale.ROOT)))
         .map(field -> Pair.of(field.name(), field.schema())), n);
   }
 
