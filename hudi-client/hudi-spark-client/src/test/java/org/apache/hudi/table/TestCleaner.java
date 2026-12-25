@@ -1866,6 +1866,71 @@ public class TestCleaner extends HoodieCleanerTestBase {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({
+      "KEEP_LATEST_FILE_VERSIONS,false,true",
+      "KEEP_LATEST_FILE_VERSIONS,true,true",
+      "KEEP_LATEST_FILE_VERSIONS,false,false",
+      "KEEP_LATEST_FILE_VERSIONS,true,false",
+      "KEEP_LATEST_COMMITS,false,true",
+      "KEEP_LATEST_COMMITS,true,true",
+      "KEEP_LATEST_COMMITS,false,false",
+      "KEEP_LATEST_COMMITS,true,false"
+  })
+  void testArchivalKeepsReplaceCommitWhileDroppedPartitionIsOnStorage(HoodieCleaningPolicy policy, boolean archiveBeyondSavepoint,
+                                                                    boolean incrementalCleaning) throws Exception {
+    HoodieWriteConfig config = getConfigBuilder()
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().compactionSmallFileSize(0).build())
+        .withCleanConfig(HoodieCleanConfig.newBuilder()
+            .withAutoClean(false)
+            .withCleanerPolicy(policy)
+            .withIncrementalCleaningMode(incrementalCleaning)
+            .retainCommits(1)
+            .retainFileVersions(1)
+            .build())
+        .withArchivalConfig(HoodieArchivalConfig.newBuilder()
+            .withAutoArchive(false)
+            .archiveCommitsWith(2, 3)
+            .withArchiveBeyondSavepoint(archiveBeyondSavepoint)
+            .build())
+        .build();
+    try (SparkRDDWriteClient client = getHoodieWriteClient(config)) {
+      List<HoodieRecord> retained = new ArrayList<>();
+      String savepoint = insertTwoPartitions(client, retained);
+      client.savepoint(savepoint, "user", "comment");
+      String dropInstant = dropPartition(client, DEFAULT_FIRST_PARTITION_PATH);
+      updateRecords(client, retained, 3);
+      client.clean();
+      client.archive();
+      assertEquals(0, countRows(DEFAULT_FIRST_PARTITION_PATH));
+
+      client.deleteSavepoint(savepoint);
+      updateRecords(client, retained, 3);
+      client.archive();
+      assertEquals(0, countRows(DEFAULT_FIRST_PARTITION_PATH));
+      assertTrue(isReplaceCommitActive(dropInstant));
+
+      client.clean();
+      assertFalse(storage.exists(new StoragePath(basePath, DEFAULT_FIRST_PARTITION_PATH)));
+
+      updateRecords(client, retained, 3);
+      client.clean();
+      client.archive();
+      assertFalse(isReplaceCommitActive(dropInstant));
+      assertFalse(storage.exists(new StoragePath(basePath, DEFAULT_FIRST_PARTITION_PATH)));
+      assertEquals(10, countRows(DEFAULT_SECOND_PARTITION_PATH));
+    }
+  }
+
+  private long countRows(String partitionPath) {
+    return HoodieClientTestUtils.read(jsc, basePath, sqlContext, storage, basePath + "/" + partitionPath + "/*").count();
+  }
+
+  private boolean isReplaceCommitActive(String instantTime) {
+    return metaClient.reloadActiveTimeline().getCompletedReplaceTimeline().containsInstant(instantTime);
+  }
+
   private HoodieWriteConfig getDroppedPartitionConfig(boolean enableMetadataTable, HoodieCleaningPolicy policy) {
     return getConfigBuilder()
         .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(enableMetadataTable).build())
@@ -1902,11 +1967,12 @@ public class TestCleaner extends HoodieCleanerTestBase {
     }
   }
 
-  private void dropPartition(SparkRDDWriteClient client, String partitionPath) {
+  private String dropPartition(SparkRDDWriteClient client, String partitionPath) {
     String instantTime = client.startDeletePartitionCommit();
     HoodieWriteResult result = client.deletePartitions(Collections.singletonList(partitionPath), instantTime);
     client.commit(instantTime, result.getWriteStatuses(), Option.empty(), REPLACE_COMMIT_ACTION,
         result.getPartitionToReplaceFileIds());
+    return instantTime;
   }
 
   private List<String> listDataFiles(String partitionPath) throws IOException {
