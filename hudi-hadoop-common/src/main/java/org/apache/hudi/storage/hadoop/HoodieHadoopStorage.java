@@ -170,6 +170,15 @@ public class HoodieHadoopStorage extends HoodieStorage {
   }
 
   @Override
+  public SeekableDataInputStream openSeekable(StoragePath path, int bufferSize, StoragePathInfo knownInfo,
+                                              long readaheadBytes) throws IOException {
+    if (knownInfo == null && readaheadBytes <= 0) {
+      return openSeekable(path, bufferSize, false);
+    }
+    return HadoopObjectOpener.open(fs, path, bufferSize, knownInfo, readaheadBytes);
+  }
+
+  @Override
   public OutputStream append(StoragePath path) throws IOException {
     return fs.append(convertToHadoopPath(path));
   }
@@ -182,6 +191,11 @@ public class HoodieHadoopStorage extends HoodieStorage {
   @Override
   public StoragePathInfo getPathInfo(StoragePath path) throws IOException {
     return convertToStoragePathInfo(fs.getFileStatus(convertToHadoopPath(path)));
+  }
+
+  @Override
+  public StoragePathInfo getVersionedPathInfo(StoragePath path) throws IOException {
+    return new HadoopStoragePathInfo(fs.getFileStatus(convertToHadoopPath(path)));
   }
 
   @Override

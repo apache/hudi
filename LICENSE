@@ -548,3 +548,8 @@ The test resources of hudi-utilities include public-domain material:
 - An excerpt (60 s to 72 s) of the LibriVox recording of "The Selfish Giant" by Oscar Wilde, read by Joy Chan
   (https://archive.org/download/hpot_librivox/hpot_03_selfish_giant.mp3), in the audio tracks of the speech clips in
   hudi-utilities/src/test/fixtures/video-fixtures.zip. LibriVox recordings are in the public domain.
+- A transcript of the first 180 s of the same LibriVox recording, under
+  hudi-utilities/src/test/resources/org/apache/hudi/utilities/unstructured/embedding/audio/transcript/. Public domain.
+- Passages of "The Selfish Giant" from Project Gutenberg eBook #902, "The Happy Prince, and Other Tales"
+  (https://www.gutenberg.org/ebooks/902), under
+  hudi-utilities/src/test/resources/org/apache/hudi/utilities/unstructured/embedding/audio/whisper/. Public domain.
