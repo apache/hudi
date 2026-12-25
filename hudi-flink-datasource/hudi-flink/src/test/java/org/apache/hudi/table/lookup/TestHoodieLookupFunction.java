@@ -133,7 +133,6 @@ class TestHoodieLookupFunction {
     HoodieLookupFunction function = newLookupFunction(reader, conf);
     function.open(null);
 
-    Thread.currentThread().interrupt();
     try {
       assertThrows(RuntimeException.class, () -> function.lookup(lookupKey()));
       assertEquals(1, reader.closeCount, "The failed reload attempt should close the reader");
@@ -385,6 +384,7 @@ class TestHoodieLookupFunction {
 
     @Override
     public RowData read(RowData reuse) throws IOException {
+      Thread.currentThread().interrupt();
       throw new IOException("expected");
     }
 

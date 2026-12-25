@@ -21,11 +21,13 @@ package org.apache.hudi.table;
 import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.PartitionBucketIndexHashingConfig;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.index.HoodieIndex;
@@ -64,14 +66,18 @@ import org.apache.flink.table.connector.source.LookupTableSource;
 import org.apache.flink.table.connector.source.ScanTableSource;
 import org.apache.flink.table.connector.source.lookup.AsyncLookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
+import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
+import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.util.CompressedSerializedValue;
+import org.apache.flink.util.InstantiationUtil;
 import org.apache.hadoop.fs.Path;
 import org.hamcrest.CoreMatchers;
 import org.junit.jupiter.api.Test;
@@ -87,12 +93,14 @@ import org.mockito.MockedConstruction;
 
 import java.io.File;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -102,6 +110,7 @@ import static org.apache.hudi.keygen.constant.KeyGeneratorOptions.KEYGENERATOR_C
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.core.Is.is;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -304,6 +313,126 @@ public class TestHoodieTableSource {
     assertThrows(
         UnsupportedOperationException.class,
         () -> tableSource.getLookupRuntimeProvider(nestedLookupContext));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"COPY_ON_WRITE, heap", "COPY_ON_WRITE, rocksdb", "MERGE_ON_READ, heap", "MERGE_ON_READ, rocksdb"})
+  void testLookupCacheRefreshAfterCommit(String tableType, String cacheType) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(new File(tempFile, "table").getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, tableType);
+    conf.set(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true);
+    conf.set(FlinkOptions.LOOKUP_JOIN_CACHE_TYPE, cacheType);
+    conf.set(FlinkOptions.LOOKUP_JOIN_ROCKSDB_PATH, new File(tempFile, "rocksdb").getAbsolutePath());
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+
+    LookupFunction function = createLookupFunction(conf);
+    RowData existingKey = GenericRowData.of(StringData.fromString("id1"));
+    RowData newKey = GenericRowData.of(StringData.fromString("id9"));
+    function.open(null);
+    try {
+      assertLookupAge(function.lookup(existingKey), 23);
+      assertNull(function.lookup(newKey));
+
+      TestData.writeData(TestData.DATA_SET_UPDATE_INSERT, conf);
+      assertAll(
+          () -> assertLookupAge(function.lookup(existingKey), 24),
+          () -> assertLookupAge(function.lookup(newKey), 19));
+    } finally {
+      function.close();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"COPY_ON_WRITE", "MERGE_ON_READ"})
+  void testLookupCacheRefreshAfterOutOfOrderCompletion(String tableType) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, tableType);
+    conf.set(FlinkOptions.METADATA_ENABLED, false);
+    // Use separate partitions so the last write does not rewrite the earlier records.
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+    TestData.writeData(TestData.DATA_SET_PART3, conf);
+    TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
+
+    HoodieTableMetaClient client = StreamerUtil.createMetaClient(conf);
+    HoodieInstant lateCommit = client.getCommitsTimeline().filterCompletedInstants().nthInstant(1).get();
+    HoodieCommitMetadata metadata = TestUtils.deleteInstantFile(client, lateCommit);
+    RowData lateKey = GenericRowData.of(StringData.fromString("id3"));
+    RowData lastKey = GenericRowData.of(StringData.fromString("id12"));
+    LookupFunction function = createLookupFunction(conf);
+    function.open(null);
+    try {
+      assertLookupAge(function.lookup(lastKey), 27);
+      assertNull(function.lookup(lateKey));
+
+      // Complete the middle commit without changing the last requested instant.
+      TestUtils.saveInstantAsComplete(client, lateCommit, metadata);
+      assertLookupAge(function.lookup(lateKey), 53);
+      assertLookupAge(function.lookup(lastKey), 27);
+    } finally {
+      function.close();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testLookupTableCreatedAfterPlanning(boolean createBeforeOpen) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    Configuration readConf = new Configuration(conf);
+    readConf.set(FlinkOptions.READ_AS_STREAMING, true);
+    LookupFunction function = createLookupFunction(readConf);
+    RowData key = GenericRowData.of(StringData.fromString("id1"));
+    if (createBeforeOpen) {
+      TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+    }
+    function.open(null);
+    try {
+      if (!createBeforeOpen) {
+        assertNull(function.lookup(key));
+        TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+      }
+      assertLookupAge(function.lookup(key), 23);
+    } finally {
+      function.close();
+    }
+  }
+
+  @Test
+  void testLookupTableUpgradedAfterPlanning() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode());
+    conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+    assertEquals(HoodieTableVersion.SIX, StreamerUtil.createMetaClient(conf).getTableConfig().getTableVersion());
+    LookupFunction function = createLookupFunction(conf);
+
+    // The upgrade moves the active timeline from .hoodie to .hoodie/timeline before open().
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.EIGHT.versionCode());
+    TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
+    assertEquals(HoodieTableVersion.EIGHT, StreamerUtil.createMetaClient(conf).getTableConfig().getTableVersion());
+
+    function.open(null);
+    try {
+      assertAll(
+          () -> assertLookupAge(function.lookup(GenericRowData.of(StringData.fromString("id1"))), 23),
+          () -> assertLookupAge(function.lookup(GenericRowData.of(StringData.fromString("id12"))), 27));
+    } finally {
+      function.close();
+    }
+  }
+
+  private LookupFunction createLookupFunction(Configuration conf) throws Exception {
+    conf.set(FlinkOptions.LOOKUP_JOIN_CACHE_TTL, Duration.ZERO);
+    HoodieTableSource tableSource = createHoodieTableSource(conf);
+    LookupTableSource.LookupContext context = mock(LookupTableSource.LookupContext.class);
+    when(context.getKeys()).thenReturn(new int[][] {{0}});
+    LookupFunctionProvider provider = (LookupFunctionProvider) tableSource.getLookupRuntimeProvider(context);
+    return InstantiationUtil.clone(provider.createLookupFunction());
+  }
+
+  private static void assertLookupAge(Collection<RowData> rows, int expectedAge) {
+    assertNotNull(rows);
+    assertEquals(1, rows.size());
+    assertEquals(expectedAge, rows.iterator().next().getInt(2));
   }
 
   @ParameterizedTest
