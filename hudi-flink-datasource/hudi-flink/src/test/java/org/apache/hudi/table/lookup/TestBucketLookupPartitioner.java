@@ -22,6 +22,7 @@ import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.PartitionBucketIndexHashingConfig;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.index.bucket.BucketIdentifier;
@@ -38,11 +39,13 @@ import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.BatchExecutionOptions;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ExecutionOptions;
+import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.connector.Projection;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 import org.apache.flink.util.InstantiationUtil;
@@ -169,11 +172,13 @@ class TestBucketLookupPartitioner {
 
   @ParameterizedTest
   @CsvSource({"CUSTOM_AVRO, 'partition,name'", "COMPLEX_AVRO, partition", "COMPLEX_AVRO, 'partition,name'"})
-  void testSingleKeyUsesWriterDefaults(KeyGeneratorType type, String partitions) throws Exception {
+  void testSingleKeyUsesDefaultEncoding(KeyGeneratorType type, String partitions) throws Exception {
     conf.set(FlinkOptions.PARTITION_PATH_FIELD, partitions);
     conf.set(FlinkOptions.KEYGEN_CLASS_NAME, type.getClassName());
     StreamerUtil.checkKeygenGenerator(partitions.contains(","), conf);
-    assertMatchesWriter(ROW, 0);
+    // A single-field complex key defaults to FIELD_PREFIXED even when the lookup DDL omits the encoding.
+    assertEquals(BucketIdentifier.getBucketId("uuid:id1", "uuid", NUM_BUCKETS),
+        create(0).partition(GenericRowData.of(StringData.fromString("id1")), NUM_BUCKETS));
   }
 
   @ParameterizedTest
@@ -185,6 +190,23 @@ class TestBucketLookupPartitioner {
     conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), encoding.name());
     StreamerUtil.checkKeygenGenerator(partitions.contains(","), conf);
     assertMatchesWriter(ROW, 0);
+  }
+
+  @Test
+  void testUnresolvedSingleKeyEncodingDisablesShuffle() throws Exception {
+    conf.set(FlinkOptions.KEYGEN_CLASS_NAME, KeyGeneratorType.COMPLEX_AVRO.getClassName());
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.EIGHT.versionCode());
+    conf.setString(HoodieTableConfig.META_FIELDS_MODE.key(), "NONE");
+    assertNull(create(0));
+  }
+
+  @Test
+  void testBinaryRecordKeyDisablesShuffle() throws Exception {
+    HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    for (DataType type : Arrays.asList(DataTypes.BINARY(3), DataTypes.BYTES())) {
+      RowType lookupType = (RowType) DataTypes.ROW(DataTypes.FIELD("uuid", type)).getLogicalType();
+      assertNull(BucketLookupPartitioner.create(conf, metaClient, lookupType));
+    }
   }
 
   @Test
