@@ -23,6 +23,7 @@ import org.apache.hudi.common.model.PartitionBucketIndexHashingConfig;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.index.bucket.BucketIdentifier;
@@ -190,6 +191,19 @@ class TestBucketLookupPartitioner {
     conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), encoding.name());
     StreamerUtil.checkKeygenGenerator(partitions.contains(","), conf);
     assertMatchesWriter(ROW, 0);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testProjectedRecordKeyUsesPartitionFieldsForEncoding(boolean useNewEncoding) throws Exception {
+    conf.set(FlinkOptions.PARTITION_PATH_FIELD, "partition,name");
+    conf.setString(HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING.key(), Boolean.toString(useNewEncoding));
+    HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), "");
+    RowType lookupType = (RowType) Projection.of(new int[] {0}).project(TestConfigurations.ROW_TYPE);
+    BucketKeyProjection lookup = BucketKeyProjection.create(conf, metaClient, lookupType, Collections.singletonList("uuid"));
+    String writerKey = RowDataKeyGens.instance(conf, TestConfigurations.ROW_TYPE).getRecordKey(ROW);
+    assertEquals(writerKey, lookup.project(GenericRowData.of(ROW.getString(0))));
   }
 
   @Test

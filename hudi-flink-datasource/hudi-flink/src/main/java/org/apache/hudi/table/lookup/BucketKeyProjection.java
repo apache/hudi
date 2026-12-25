@@ -21,13 +21,13 @@ package org.apache.hudi.table.lookup;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieKeyException;
 import org.apache.hudi.keygen.KeyGenUtils;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
-import org.apache.hudi.sink.bulk.RowDataKeyGen;
-import org.apache.hudi.sink.bulk.RowDataKeyGens;
+import org.apache.hudi.sink.bulk.RowDataRecordKeyEncoder;
+import org.apache.hudi.table.format.FilePathUtils;
 
-import lombok.RequiredArgsConstructor;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.LogicalTypeFamily;
@@ -40,12 +40,20 @@ import java.util.Arrays;
 import java.util.List;
 
 /** Generates the writer's record key from Flink's compact lookup row. */
-@RequiredArgsConstructor
 final class BucketKeyProjection implements Serializable {
   private static final long serialVersionUID = 1L;
 
-  private final RowDataKeyGen keyGen;
+  private final RowDataRecordKeyEncoder recordKeyEncoder;
   private final int[] positions;
+
+  /** Generates record keys for projected rows using the table's partition fields only for key encoding. */
+  private BucketKeyProjection(
+      Configuration conf, RowType lookupType, String[] recordKeys, int[] positions, Option<ComplexKeyGenEncoding> encoding) {
+    this.recordKeyEncoder = new RowDataRecordKeyEncoder(lookupType, recordKeys, positions,
+        OptionsResolver.isConsistentLogicalTimestampEnabled(conf), encoding,
+        FilePathUtils.extractPartitionKeys(conf).length > 1, OptionsResolver.useComplexKeygenNewEncoding(conf));
+    this.positions = positions;
+  }
 
   @Nullable
   String project(RowData row) {
@@ -57,7 +65,7 @@ final class BucketKeyProjection implements Serializable {
       }
     }
     try {
-      return keyGen.getRecordKey(row);
+      return recordKeyEncoder.getRecordKey(row);
     } catch (HoodieKeyException e) {
       // An all-empty probe key cannot match a record accepted by the writer.
       return null;
@@ -73,22 +81,23 @@ final class BucketKeyProjection implements Serializable {
     }
     // The writer extracts hash fields from the encoded record key. Separators in an omitted
     // field can change that extraction even when the join covers every hash field.
-    int[] positions = new int[recordKeys.length];
-    for (int i = 0; i < recordKeys.length; i++) {
-      positions[i] = lookupType.getFieldIndex(recordKeys[i]);
+    int[] positions = RowDataRecordKeyEncoder.getFieldPositions(recordKeys, lookupType.getFieldNames());
+    for (int pos : positions) {
       // The writer stringifies byte[] by identity, so equal binary keys can hash to different buckets.
-      if (positions[i] < 0 || lookupType.getTypeAt(positions[i]).is(LogicalTypeFamily.BINARY_STRING)) {
+      if (pos < 0 || lookupType.getTypeAt(pos).is(LogicalTypeFamily.BINARY_STRING)) {
         return null;
       }
     }
+
+    Option<ComplexKeyGenEncoding> encoding;
     if (tableConfig.isComplexKeyGenWithSingleRecordKeyField()) {
-      Option<ComplexKeyGenEncoding> encoding = KeyGenUtils.resolveComplexKeyGenEncoding(metaClient);
+      encoding = KeyGenUtils.resolveComplexKeyGenEncoding(metaClient);
       if (encoding.isEmpty()) {
         return null;
       }
-      conf = new Configuration(conf);
-      conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), encoding.get().name());
+    } else {
+      encoding = OptionsResolver.getComplexKeygenEncoding(conf);
     }
-    return new BucketKeyProjection(RowDataKeyGens.instance(conf, lookupType, recordKeys), positions);
+    return new BucketKeyProjection(conf, lookupType, recordKeys, positions, encoding);
   }
 }
