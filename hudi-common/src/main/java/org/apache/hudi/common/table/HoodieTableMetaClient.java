@@ -43,6 +43,7 @@ import org.apache.hudi.common.table.timeline.CommitMetadataSerDe;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieArchivedTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantFileNameGenerator;
 import org.apache.hudi.common.table.timeline.InstantFileNameParser;
@@ -215,6 +216,7 @@ public class HoodieTableMetaClient implements Serializable {
     this.tableConfig = new HoodieTableConfig(this.storage, metaPath);
     this.indexMetadataOpt = readIndexDefFromStorage(this.storage, this.basePath, this.tableConfig);
     this.tableType = tableConfig.getTableType();
+    HoodieInstantTimeGenerator.setTableTimeZone(basePath, tableConfig.getTimelineTimezone(), Option.empty());
     Option<TimelineLayoutVersion> tableConfigVersion = tableConfig.getTimelineLayoutVersion();
     if (layoutVersion.isPresent() && tableConfigVersion.isPresent()) {
       // Ensure layout version passed in config is not lower than the one seen in hoodie.properties
@@ -542,6 +544,7 @@ public class HoodieTableMetaClient implements Serializable {
   public synchronized HoodieActiveTimeline getActiveTimeline() {
     if (activeTimeline == null) {
       activeTimeline = tableFormat.getTimelineFactory().createActiveTimeline(this);
+      setTableTimeZone(activeTimeline);
     }
     return activeTimeline;
   }
@@ -570,7 +573,16 @@ public class HoodieTableMetaClient implements Serializable {
    */
   public synchronized HoodieActiveTimeline reloadActiveTimeline() {
     activeTimeline = tableFormat.getTimelineFactory().createActiveTimeline(this);
+    setTableTimeZone(activeTimeline);
     return activeTimeline;
+  }
+
+  /**
+   * Lets new instant times of the table follow its timeline timezone without going before its latest instant.
+   */
+  private void setTableTimeZone(HoodieActiveTimeline timeline) {
+    HoodieInstantTimeGenerator.setTableTimeZone(basePath.toString(), tableConfig.getTimelineTimezone(),
+        timeline.lastInstant().map(HoodieInstant::requestedTime));
   }
 
   /**

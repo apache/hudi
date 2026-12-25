@@ -54,9 +54,6 @@ import scala.collection.JavaConverters._
 
 /**
  * Test suite for SparkSqlWriter class with format as "test-format" that implements org.apache.hudi.common.table.HoodieTableFormat.
- * All cases of using of {@link HoodieTimelineTimeZone.UTC} should be done in a separate test class {@link TestHoodieSparkSqlWriterUtc}.
- * Otherwise UTC tests will generate infinite loops, if there is any initiated test with time zone that is greater then UTC+0.
- * The reason is in a saved value in the heap of static {@link org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator.lastInstantTime}.
  */
 class TestHoodieSparkSqlWriterWithTestFormat extends HoodieSparkWriterTestBase {
 

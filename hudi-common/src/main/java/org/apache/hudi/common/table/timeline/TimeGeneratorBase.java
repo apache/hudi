@@ -79,6 +79,11 @@ public abstract class TimeGeneratorBase implements TimeGenerator, Serializable {
         Arrays.asList(HoodieLockException.class, InterruptedException.class), "acquire timeGenerator lock");
   }
 
+  @Override
+  public String getBasePath() {
+    return config.getBasePath();
+  }
+
   protected LockProvider<?> getLockProvider() {
     // Perform lazy initialization of lock provider only if needed
     if (lockProvider == null) {
