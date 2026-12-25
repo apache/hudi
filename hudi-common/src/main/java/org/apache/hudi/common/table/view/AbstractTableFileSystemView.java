@@ -45,6 +45,7 @@ import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.SamplingLogger;
 import org.apache.hudi.common.util.ValidationUtils;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
@@ -114,6 +115,8 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
   // Sampling logger for replaced file groups read logs (log at INFO once every 5 times)
   private final SamplingLogger replacedFileGroupsReadSamplingLogger = new SamplingLogger(log, 5);
 
+  private LostWriteDetector lostWriteDetector = new LostWriteDetector(LostWriteCheckMode.OFF);
+
   // Locks to control concurrency. Sync operations use write-lock blocking all fetch operations.
   // For the common-case, we allow concurrent read of single or multiple partitions
   private final ReentrantReadWriteLock globalLock = new ReentrantReadWriteLock();
@@ -146,6 +149,35 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
 
     resetBootstrapBaseFileMapping(Stream.empty());
     resetFileGroupsInPendingClustering(ClusteringUtils.getAllFileGroupsInPendingClusteringPlans(metaClient));
+  }
+
+  /**
+   * Sets how to report writes hidden by clustering. To be called before any partition is loaded.
+   */
+  void setLostWriteCheckMode(LostWriteCheckMode mode) {
+    this.lostWriteDetector = new LostWriteDetector(mode);
+  }
+
+  @VisibleForTesting
+  Map<HoodieFileGroupId, List<String>> getLostFiles() {
+    return lostWriteDetector.getLostFiles();
+  }
+
+  /**
+   * Looks for writes hidden by clustering in the given file groups.
+   *
+   * @param canFail whether the check may throw, or only warn
+   */
+  protected void checkForLostWrites(List<HoodieFileGroup> fileGroups, boolean canFail) {
+    if (!lostWriteDetector.isEnabled()) {
+      return;
+    }
+    fileGroups.forEach(fileGroup -> getReplaceInstant(fileGroup.getFileGroupId()).ifPresent(replaceInstant ->
+        lostWriteDetector.check(fileGroup, replaceInstant, metaClient, completionTimeQueryView, canFail)));
+  }
+
+  protected boolean isLostWriteCheckEnabled() {
+    return lostWriteDetector.isEnabled();
   }
 
   /**
@@ -209,6 +241,8 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
                         s.getFileId()), s.getBootstrapFileStatus())));
               }
             }
+            // before storing the partition, so that a failed check fails again on the next access
+            checkForLostWrites(value, true);
             storePartitionView(partition, value);
           }
         });
@@ -305,6 +339,7 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
     Map<HoodieFileGroupId, HoodieInstant> replacedFileGroups = resultStream.collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue,
         (instance1, instance2) -> compareTimestamps(instance1.requestedTime(), LESSER_THAN, instance2.requestedTime()) ? instance2 : instance1));
     resetReplacedFileGroups(replacedFileGroups);
+    lostWriteDetector.reset();
     // Sample log: log at INFO once every 5 times to track latencies, otherwise DEBUG
     replacedFileGroupsReadSamplingLogger.logInfoOrDebug(
         "Took {} ms to read {} instants, {} replaced file groups",
@@ -929,7 +964,9 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       return getLatestFileSlices(partition);
     } else {
       try {
-        Stream<FileSlice> fileSliceStream = buildFileGroups(partition, getAllFilesInPartition(partition), visibleCommitsAndCompactionTimeline, true).stream()
+        List<HoodieFileGroup> fileGroups = buildFileGroups(partition, getAllFilesInPartition(partition), visibleCommitsAndCompactionTimeline, true);
+        checkForLostWrites(fileGroups, false);
+        Stream<FileSlice> fileSliceStream = fileGroups.stream()
             .filter(fg -> !isFileGroupReplaced(fg))
             .map(HoodieFileGroup::getLatestFileSlice)
             .filter(Option::isPresent).map(Option::get)
@@ -1193,7 +1230,9 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       return getAllFileGroups(partition);
     } else {
       try {
-        Stream<HoodieFileGroup> fileGroupStream = buildFileGroups(partition, getAllFilesInPartition(partition), visibleCommitsAndCompactionTimeline, true).stream()
+        List<HoodieFileGroup> fileGroups = buildFileGroups(partition, getAllFilesInPartition(partition), visibleCommitsAndCompactionTimeline, true);
+        checkForLostWrites(fileGroups, false);
+        Stream<HoodieFileGroup> fileGroupStream = fileGroups.stream()
             .filter(fg -> !isFileGroupReplaced(fg));
         if (bootstrapIndex.useIndex()) {
           final Map<HoodieFileGroupId, BootstrapBaseFileMapping> bootstrapBaseFileMappings = getBootstrapBaseFileMappings(partition);
