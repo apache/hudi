@@ -1424,8 +1424,12 @@ case class MergeIntoHoodieTableCommand(mergeInto: MergeIntoTable) extends Hoodie
       HoodieWriteConfig.COMBINE_BEFORE_UPSERT.key() -> (!StringUtils.isNullOrEmpty(orderingFieldsAsString)).toString
     )
 
+    // The clauses are evaluated while the records are written, so a record that fails to write (for ex, an assigned
+    // value overflows) has to fail the statement
+    val defaultOpts = Map(HoodieWriteConfig.IGNORE_FAILED.key -> "false")
+
     val opts = combineOptions(hoodieCatalogTable, tableConfig, sparkSession.sessionState.conf,
-      defaultOpts = Map.empty, overridingOpts = overridingOpts)
+      defaultOpts = defaultOpts, overridingOpts = overridingOpts)
     opts + (HoodieWriteConfig.SPARK_SQL_MERGE_INTO_FAILS_ON_DUPLICATE_INSERTS_KEY -> failsOnDuplicateInserts(opts).toString)
   }
 
