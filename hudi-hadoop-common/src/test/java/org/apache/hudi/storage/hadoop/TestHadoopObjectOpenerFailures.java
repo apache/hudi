@@ -27,6 +27,7 @@ import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.FilterFileSystem;
+import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -41,6 +42,7 @@ import java.net.SocketTimeoutException;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -180,6 +182,7 @@ class TestHadoopObjectOpenerFailures {
 
   public static final class FakeBuilder {
     private final Throwable failure;
+    private final FSDataInputStream opened = mock(FSDataInputStream.class);
     private FileStatus status;
 
     private FakeBuilder(Throwable failure) {
@@ -205,13 +208,14 @@ class TestHadoopObjectOpenerFailures {
       if (failure instanceof RuntimeException) {
         throw (RuntimeException) failure;
       }
-      return CompletableFuture.completedFuture(null);
+      return CompletableFuture.completedFuture(opened);
     }
   }
 
   /** Only S3A is opened with the length the caller knows, and only with a real one; everything else gets the plain open. */
   @Test
   void onlyS3aIsOpenedWithAKnownLength() throws Exception {
+    assertFalse(HadoopObjectOpener.isS3A(LocalFileSystem.class));
     FakeBuilder other = new FakeBuilder(null);
     assertNull(HadoopObjectOpener.openWithStatus(api(), new FakeFileSystem(other), OBJECT, infoOfLength(4), 4096));
     assertNull(other.status);
@@ -223,7 +227,9 @@ class TestHadoopObjectOpenerFailures {
     Constructor<?> s3a = connector.loadClass(HadoopObjectOpener.S3A_FILE_SYSTEM).getConstructor(FakeBuilder.class);
     for (long length : new long[] {4, 0, -1}) {
       FakeBuilder builder = new FakeBuilder(null);
-      HadoopObjectOpener.openWithStatus(api(), (FileSystem) s3a.newInstance(builder), OBJECT, infoOfLength(length), 4096);
+      FSDataInputStream opened = HadoopObjectOpener.openWithStatus(api(), (FileSystem) s3a.newInstance(builder), OBJECT,
+          infoOfLength(length), 4096);
+      assertSame(length > 0 ? builder.opened : null, opened);
       if (length > 0) {
         assertEquals(length, builder.status.getLen());
       } else {
@@ -237,7 +243,8 @@ class TestHadoopObjectOpenerFailures {
   void theStatusTheStorageReturnedIsPassedToTheOpen() throws Exception {
     FileStatus checked = new FileStatus(4, false, 1, 4096, 7, OBJECT);
     FakeBuilder builder = new FakeBuilder(null);
-    HadoopObjectOpener.openWithStatus(api(), new FakeFileSystem(builder), OBJECT, new HadoopStoragePathInfo(checked), 4096);
+    assertSame(builder.opened,
+        HadoopObjectOpener.openWithStatus(api(), new FakeFileSystem(builder), OBJECT, new HadoopStoragePathInfo(checked), 4096));
     assertSame(checked, builder.status);
   }
 

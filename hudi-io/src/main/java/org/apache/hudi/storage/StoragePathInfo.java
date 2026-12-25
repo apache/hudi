@@ -153,7 +153,7 @@ public class StoragePathInfo implements Serializable, Comparable<StoragePathInfo
     if (this == o) {
       return true;
     }
-    if (!(o instanceof StoragePathInfo)) {
+    if (o == null || getClass() != o.getClass()) {
       return false;
     }
     StoragePathInfo that = (StoragePathInfo) o;

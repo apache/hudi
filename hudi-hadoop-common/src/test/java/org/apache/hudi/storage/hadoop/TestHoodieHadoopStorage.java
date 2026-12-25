@@ -206,9 +206,6 @@ public class TestHoodieHadoopStorage extends TestHoodieStorageBase {
     assertEquals(5L, versioned.getLength());
     assertEquals(plain.getModificationTime(), versioned.getModificationTime());
     assertEquals(plain.getPath(), versioned.getPath());
-    // equality is by path only, whichever call returned the info
-    assertEquals(plain, versioned);
-    assertEquals(versioned, plain);
     // the local file system reports no content version
     assertEquals(plain.getContentVersion(), versioned.getContentVersion());
     assertThrows(FileNotFoundException.class, () -> storage.getVersionedPathInfo(new StoragePath(getTempDir(), "versioned/absent")));

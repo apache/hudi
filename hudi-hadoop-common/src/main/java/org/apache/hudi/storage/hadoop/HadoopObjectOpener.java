@@ -128,21 +128,24 @@ final class HadoopObjectOpener {
    */
   static FSDataInputStream openWithStatus(OpenFileApi api, FileSystem fs, Path path, StoragePathInfo knownInfo, int bufferSize) throws IOException {
     FileStatus status = knownInfo instanceof HadoopStoragePathInfo ? ((HadoopStoragePathInfo) knownInfo).getFileStatus() : null;
-    if (status == null) {
-      if (knownInfo == null || knownInfo.getLength() <= 0 || !isS3A(fs.getClass())) {
-        return null;
-      }
-      if (!api.available()) {
+    boolean s3a = isS3A(fs.getClass());
+    if (status == null && (!s3a || knownInfo == null || knownInfo.getLength() <= 0)) {
+      return null;
+    }
+    if (!api.available()) {
+      if (s3a) {
         warnOnce("this Hadoop has no FileSystem#openFile");
-        return null;
       }
+      return null;
+    }
+    if (status == null) {
       status = s3aStatus(fs, path, knownInfo.getLength());
       if (status == null) {
         warnOnce("no S3AFileStatus could be built");
         return null;
       }
     }
-    return api.available() ? api.open(fs, path, status, status.getLen(), bufferSize) : null;
+    return api.open(fs, path, status, status.getLen(), bufferSize);
   }
 
   private static volatile boolean warned;
