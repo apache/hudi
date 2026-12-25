@@ -39,7 +39,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -49,6 +51,7 @@ import static org.apache.hudi.source.prune.ColumnStatsProbe.convertColumnStats;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -402,6 +405,81 @@ public class TestExpressionEvaluators {
   }
 
   @Test
+  void testDoubleEvaluatorsMatchBigDecimalReference() {
+    List<ColumnStats> intervals = Arrays.asList(
+        new ColumnStats(-0.0d, 0.0d, 1L),
+        new ColumnStats(0.0d, -0.0d, 0L),
+        new ColumnStats(-0.0d, -0.0d, 2L),
+        new ColumnStats(0.0d, 0.0d, 0L),
+        new ColumnStats(0.125d, 0.125d, 0L),
+        new ColumnStats(0.125d, Math.nextUp(0.125d), 1L),
+        new ColumnStats(Math.nextDown(0.125d), 0.125d, 1L),
+        new ColumnStats(0.1d, 0.3d, 0L),
+        new ColumnStats(Double.MIN_VALUE, Double.MIN_VALUE, 1L),
+        new ColumnStats(-Double.MIN_VALUE, Double.MIN_VALUE, 0L),
+        new ColumnStats(-Double.MAX_VALUE, Double.MAX_VALUE, 0L),
+        new ColumnStats(Double.MAX_VALUE, Double.MAX_VALUE, 0L),
+        new ColumnStats(-Double.MAX_VALUE, -Double.MAX_VALUE, 0L),
+        new ColumnStats(Math.nextDown(Double.MAX_VALUE), Double.MAX_VALUE, 0L),
+        new ColumnStats(-Double.MAX_VALUE, Math.nextDown(Double.MAX_VALUE), 0L),
+        new ColumnStats(null, null, 2L),
+        new ColumnStats(0.125d, null, 1L),
+        new ColumnStats(null, 0.125d, 1L),
+        new ColumnStats(Double.NaN, Double.NaN, 0L),
+        new ColumnStats(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0L),
+        new ColumnStats(0.125d, Double.POSITIVE_INFINITY, 0L));
+    List<Object> literals = Arrays.asList(
+        0.125d, -0.0d, 0.0d, 0.1d, 0.3d,
+        Math.nextUp(0.125d), Math.nextDown(0.125d),
+        Math.nextUp(0.0d), -Math.nextUp(0.0d),
+        Double.MIN_VALUE, -Double.MIN_VALUE, Double.MIN_VALUE * 2,
+        Double.MAX_VALUE, -Double.MAX_VALUE,
+        Math.nextDown(Double.MAX_VALUE), -Math.nextDown(Double.MAX_VALUE),
+        Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+        null, 0.125f, new BigDecimal("0.125"), 0L, 0, (short) 0, (byte) 0);
+    for (ColumnStats stats : intervals) {
+      for (Object literal : literals) {
+        assertDoubleEvaluatorsMatchReference(stats, literal);
+      }
+    }
+  }
+
+  @Test
+  void testDoubleInMatchesBigDecimalReference() {
+    List<ColumnStats> intervals = Arrays.asList(
+        new ColumnStats(-0.0d, 0.0d, 0L),
+        new ColumnStats(0.125d, 0.25d, 1L),
+        new ColumnStats(Double.MIN_VALUE, Double.MAX_VALUE, 0L),
+        new ColumnStats(null, 0.25d, 1L),
+        new ColumnStats(null, null, 1L));
+    Object[][] literalSets = {
+        {0.125d, 0.25d},
+        {-0.0d, 0.125d},
+        {0.0d, null, 0.25d},
+        {null},
+        {Double.NaN, 0.125d},
+        {0.125d, Double.NaN},
+        {0.125f, new BigDecimal("0.25")}
+    };
+    for (ColumnStats stats : intervals) {
+      for (Object[] values : literalSets) {
+        Map<String, ColumnStats> statsMap = Collections.singletonMap("f_double", stats);
+        ExpressionEvaluators.Evaluator actual = doubleFilter(BuiltInFunctionDefinitions.IN, values);
+        boolean expected;
+        try {
+          expected = referenceIn(stats, values);
+        } catch (NumberFormatException e) {
+          assertThrows(NumberFormatException.class, () -> actual.eval(statsMap),
+              "IN " + Arrays.toString(values) + " on " + stats);
+          continue;
+        }
+        assertEquals(expected, actual.eval(statsMap),
+            "IN " + Arrays.toString(values) + " on " + stats);
+      }
+    }
+  }
+
+  @Test
   void testAlwaysFalse() {
     FieldReferenceExpression ref = new FieldReferenceExpression("f_int", DataTypes.INT(), 2, 2);
     RowData indexRow = intIndexRow(11, 13);
@@ -488,6 +566,103 @@ public class TestExpressionEvaluators {
 
   public static Stream<Object> twelveObjects() {
     return Stream.of((byte) 12, (short) 12, 12, 12L, new BigDecimal(12), 12f, 12d);
+  }
+
+  private static void assertDoubleEvaluatorsMatchReference(ColumnStats stats, Object literal) {
+    Map<String, ColumnStats> statsMap = Collections.singletonMap("f_double", stats);
+    List<BuiltInFunctionDefinition> functions = Arrays.asList(
+        BuiltInFunctionDefinitions.EQUALS,
+        BuiltInFunctionDefinitions.NOT_EQUALS,
+        BuiltInFunctionDefinitions.LESS_THAN,
+        BuiltInFunctionDefinitions.GREATER_THAN,
+        BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL,
+        BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL);
+    for (BuiltInFunctionDefinition def : functions) {
+      ExpressionEvaluators.Evaluator actual = doubleFilter(def, literal);
+      boolean expected;
+      try {
+        expected = referenceBinary(def, stats, literal);
+      } catch (NumberFormatException e) {
+        assertThrows(NumberFormatException.class, () -> actual.eval(statsMap),
+            def + " " + literal + " on " + stats);
+        continue;
+      }
+      assertEquals(expected, actual.eval(statsMap), def + " " + literal + " on " + stats);
+    }
+  }
+
+  private static ExpressionEvaluators.Evaluator doubleFilter(
+      BuiltInFunctionDefinition def, Object... literals) {
+    List<ResolvedExpression> children = new ArrayList<>();
+    children.add(new FieldReferenceExpression("f_double", DataTypes.DOUBLE(), 0, 0));
+    for (Object literal : literals) {
+      children.add(literal == null
+          ? new ValueLiteralExpression(null, DataTypes.DOUBLE())
+          : new ValueLiteralExpression(literal));
+    }
+    return fromExpression(CallExpression.permanent(def, children, DataTypes.BOOLEAN()));
+  }
+
+  private static boolean referenceBinary(
+      BuiltInFunctionDefinition def, ColumnStats stats, Object literal) {
+    if (literal == null) {
+      return false;
+    }
+    Object minVal = stats.getMinVal();
+    Object maxVal = stats.getMaxVal();
+    if (BuiltInFunctionDefinitions.EQUALS.equals(def)) {
+      return minVal != null && maxVal != null
+          && compareToBigDecimal(minVal, literal) <= 0 && compareToBigDecimal(maxVal, literal) >= 0;
+    } else if (BuiltInFunctionDefinitions.NOT_EQUALS.equals(def)) {
+      return minVal != null && maxVal != null
+          && (compareToBigDecimal(minVal, literal) != 0 || compareToBigDecimal(maxVal, literal) != 0);
+    } else if (BuiltInFunctionDefinitions.LESS_THAN.equals(def)) {
+      return minVal != null && compareToBigDecimal(minVal, literal) < 0;
+    } else if (BuiltInFunctionDefinitions.GREATER_THAN.equals(def)) {
+      return maxVal != null && compareToBigDecimal(maxVal, literal) > 0;
+    } else if (BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL.equals(def)) {
+      return minVal != null && compareToBigDecimal(minVal, literal) <= 0;
+    } else if (BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL.equals(def)) {
+      return maxVal != null && compareToBigDecimal(maxVal, literal) >= 0;
+    }
+    throw new IllegalArgumentException("Unexpected function definition: " + def);
+  }
+
+  private static boolean referenceIn(ColumnStats stats, Object[] values) {
+    if (Arrays.stream(values).allMatch(value -> value == null)) {
+      return false;
+    }
+    Object minVal = stats.getMinVal();
+    Object maxVal = stats.getMaxVal();
+    if (minVal == null) {
+      return false;
+    }
+    return Arrays.stream(values).filter(value -> value != null)
+        .anyMatch(value -> compareToBigDecimal(minVal, value) <= 0
+            && compareToBigDecimal(maxVal, value) >= 0);
+  }
+
+  private static int compareToBigDecimal(Object left, Object right) {
+    return toBigDecimal(left).compareTo(toBigDecimal(right));
+  }
+
+  private static BigDecimal toBigDecimal(Object value) {
+    if (value instanceof BigDecimal) {
+      return (BigDecimal) value;
+    } else if (value instanceof Double) {
+      return BigDecimal.valueOf((Double) value);
+    } else if (value instanceof Float) {
+      return BigDecimal.valueOf(((Float) value).doubleValue());
+    } else if (value instanceof Long) {
+      return new BigDecimal((Long) value);
+    } else if (value instanceof Integer) {
+      return new BigDecimal((Integer) value);
+    } else if (value instanceof Short) {
+      return new BigDecimal((Short) value);
+    } else if (value instanceof Byte) {
+      return new BigDecimal((Byte) value);
+    }
+    throw new IllegalArgumentException("Unexpected value: " + value);
   }
 
   private static CallExpression call(
