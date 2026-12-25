@@ -33,8 +33,11 @@ limitations under the License.
 the `readContextResolved` honesty flag for Scala-declared configs. `schemaVersion` 3 adds
 `shortCircuits` / `shortCircuitHeuristic`, `gatedBy` and `noExternalConsumer`.
 
-`configs` is sorted by `key`, so regeneration produces a readable diff. Read `hudiVersion` and
-`generatedFrom` on every query; they belong in your answer.
+`configs` is sorted by `key`. The generator can append declarations with a null key and an
+explicit key resolution warning. Tools skip those declarations and report their count in
+the top-level `warnings` list. Disclose gaps when reporting missing keys or comparing
+releases. Duplicate primary keys, malformed entries and catalogs with no usable keys fail
+validation. Include `hudiVersion` and `generatedFrom` in every answer.
 
 ## A config entry
 
@@ -57,7 +60,7 @@ the `readContextResolved` honesty flag for Scala-declared configs. `schemaVersio
 | `documentation` | The `withDocumentation` text. |
 | `documentationSource` | `literal`, `resolvedFromConstants`, or `enumClass:<Name>` when the docs live on an enum. |
 | `enumDocumentation` | For `enumClass` docs: `{enum, file, description, values: [{value, description}]}`. **This is where valid values and their meanings live** for strategy-style configs. |
-| `validValues` | From `withValidValues`, when present. Often empty even for enum-valued configs — check `enumDocumentation` too. |
+| `validValues` | Accepted inputs resolved from the source. An explicit list takes precedence over the documented enum. Check `parseWarnings` when the list is empty. |
 | `alternatives` | From `withAlternatives`: older key names that still work. |
 | `sinceVersion`, `deprecatedAfter`, `supportedVersions` | Version metadata, when declared. |
 | `advanced` | `markAdvanced()` was called. A tuning knob, not a routine setting. |
@@ -141,114 +144,143 @@ When `readSites` has exactly 20 entries the list was capped — there may be mor
 
 ## Query recipes
 
-All of these assume you are in the skill directory.
+Run the fixed Python tools from the skill directory. They work offline with the standard
+library. Load the rows relevant to the question into the agent. The CLI and columns below
+are provisional until the shared tool contract in [#21205](https://github.com/apache/hudi/issues/21205)
+lands. The scripts in this directory consume the Hudi v2 or v3 catalog schema described above.
 
-**One config, everything:**
+Each successful call writes one JSON object to stdout. Pair each row with `columns` by position.
+`row_count` counts returned rows, `total_rows` counts all matches, and `truncated` signals omitted
+matches. `command` names the script and `engine` identifies the Python backend.
+`writer_engine` selects the target writer for lookup and review. Capture `catalog.hudiVersion`
+and `catalog.generatedFrom` as evidence. The diff carries both sources under `from` and `to`.
 
-```bash
-python3 - <<'EOF'
-import json
-catalog = json.load(open('config-catalog.json'))
-by_key = {c['key']: c for c in catalog['configs']}
-entry = by_key.get('hoodie.compact.inline.max.delta.commits')
-print(json.dumps(entry, indent=2) if entry else 'not in catalog')
-EOF
+A failed query exits 1 and returns `command` and `error` with `code`, `message` and `remedy`.
+A successful query with no matching rows exits 0. The tools read the bundled snapshot by
+default. Pass `--catalog` a JSON path or an archived release number to choose a different one.
+An unavailable release fails explicitly. The reader rejects malformed catalog fields,
+duplicate JSON keys and non-finite numbers, including values that overflow on conversion.
+
+### Lookup, effect analysis and recommendations
+
+```sh
+python3 scripts/config_lookup.py --key hoodie.metadata.index.column.stats.enable --engine spark
+python3 scripts/config_lookup.py --search 'small file' --limit 5
+python3 scripts/config_lookup.py --compare hoodie.compact.inline.max.delta.commits hoodie.compact.inline.trigger.strategy
 ```
 
-**Find by substring, in key or documentation:**
+- Choose one mode. A search ranks exact names and aliases first, then case-insensitive substrings
+  in names and aliases, then documentation matches. Narrow the term when truncated. The default
+  limit is ten summaries.
+  The columns are `key`, `type`, `documentation`, `effectiveDefault`, `sinceVersion` and
+  `deprecatedAfter`.
+- Confirm a match with `--key`. Use `--compare` for two rows in request order. Primary keys
+  take priority over aliases. An ambiguous alternative requires a canonical key.
+  Detailed rows add `requestedKey`, `alternatives`, `defaultValue`, `hasInferFunction`,
+  `engineDefaultsResolvedFrom`, `configGroup`, `advanced`, `validValues`, `enumDocumentation`,
+  `declaredIn`, `readSites`, `readContextResolved`, `gatingConditions`, `gatedBy`,
+  `shortCircuits`, `coConfigs`, `noExternalConsumer` and `parseWarnings`.
+- `--engine` accepts `spark`, `flink` or `java`. When omitted, keys with overrides return
+  all three engines under `effectiveDefault`. Read each `kind` and optional `value`.
+  `declared` and `engine` give the fallback and override respectively. `conditional`
+  gives both outcomes and the condition. Preserve `expression` as source.
+  `none`, `inferred` and `unresolved` provide no fixed value. A missing engine override
+  in a partial map or an unresolved branch makes that engine's default `unresolved`.
+  Where `hasInferFunction` is true, other properties may change the declared fallback.
 
-```bash
-python3 - <<'EOF'
-import json
-term = 'small file'
-for c in json.load(open('config-catalog.json'))['configs']:
-    haystack = (c['key'] + ' ' + (c['documentation'] or '')).lower()
-    if term in haystack:
-        print(c['key'], '|', c['defaultValue'], '| advanced', c['advanced'])
-EOF
+### Review a configuration bundle
+
+```sh
+python3 scripts/config_review.py --engine spark --writer-props writer.json --table-config table.json
 ```
 
-**Is this key an alternative of something else?**
+Supply either or both normalized JSON objects. Use `-` once to read stdin. Each object
+maps distinct keys to strings, numbers or booleans. For example, a writer can supply
+`{"hoodie.compact.inline.trigger.strategy":"TIME_ELAPSED","hoodie.compact.inline.max.delta.commits":20}`.
+The result reports `GATE_OFF` on the commit count. Supply persisted table properties
+separately. The tool never opens a table and omits property values from its findings.
 
-```bash
-python3 - <<'EOF'
-import json
-needle = 'hoodie.cleaner.policy'
-for c in json.load(open('config-catalog.json'))['configs']:
-    if needle in c['alternatives']:
-        print(needle, 'is an old alias of', c['key'])
-EOF
+Check `warnings` even when the review returns no rows. Version-dependent checks use
+`hoodie.table.version` from `--table-config` and cover table versions 6, 8, 9 and 10.
+An unsupported or malformed version produces a warning and skips those checks.
+Other checks still run. The review never infers a missing table version from
+`hoodie.write.table.version` or a catalog default.
+
+Pass `--engine spark` for Spark's existing-table checks outside overwrite mode. Supply
+the complete persisted configuration when checking record identity. On supported tables,
+Spark treats a missing stored record key as automatic key generation. Merge mode and
+strategy ID checks use the persisted equivalents on table versions 9 and 10.
+When a writer requests `hoodie.meta.fields.mode`, the stored mode takes precedence.
+If it is absent, Spark uses `NONE` when `hoodie.populate.meta.fields=false`
+and `ALL` when the flag is true or absent. Supply the full table configuration for this check.
+Spark permits a base file format override and a database name when the stored name is empty.
+For a Spark session with case-sensitive resolution, include `"spark.sql.caseSensitive": true`
+in the writer JSON as session context. The default is false. Record keys, ordering fields,
+partition fields, extractors and key generator classes always use strict comparisons.
+The stored key generator determines how Spark reads partition fields. Custom generators
+strip the type suffix, non-partitioned and global-delete generators ignore the field, and
+simple generators keep the writer's input verbatim.
+
+Each row gives `code`, `scope`, `key`, `relatedKey` and `reason`. A successful run can
+return findings. Check `UNKNOWN_KEY` against the selected release, resolve `AMBIGUOUS_ALIAS`
+with a canonical name and report `OUT_OF_SCOPE` for uncovered namespaces such as native
+Flink options. `DEPRECATED` carries the catalog version marker. Treat `NO_CONSUMER_FOUND`
+as a lead for source verification.
+
+`GATE_OFF`, `CONTRADICTION` and `RETENTION_WARNING` cover explicit Hudi rules for
+metadata indexes, streaming metadata writes, compaction triggers, cleaning and archival,
+conflicting aliases and writer/table mismatches. The review leaves arbitrary Java gate
+expressions unevaluated. Zero findings apply only to the supplied settings and checked rules.
+
+The concurrency checks follow `HoodieWriteConfig.Builder.validate()`. Early conflict
+detection requires optimistic concurrency control. Non-blocking concurrency control
+requires a merge-on-read table and a simple bucket index. The metadata table is exempt
+from the index requirement. Without `--engine`, the review flags an index setting only
+when it violates the requirement for every supported engine.
+The builder sets failed-write cleaning to `LAZY` for
+multi-writer modes before validation, so the review allows an initial `EAGER` setting.
+
+For Hudi 1.x, `--engine flink` reviews the settings passed by `FlinkWriteClients`.
+By default, the connector retains 30 commits for cleaning, uses an archival minimum
+of 40 and maximum of 50, and selects `KEEP_LATEST_COMMITS` even when the only
+retention option specifies hours or file versions. Lookup still reports the catalog's Core defaults.
+Without `--engine`, cleaning and archival findings require agreement across writers.
+
+Flink SQL can change the archival window before `FlinkWriteClients` applies explicit
+`hoodie.keep.*` properties. When the cleaner retention reaches the connector's
+archival minimum, `HoodieTableFactory` sets the minimum and maximum to the retained
+commit count plus 10 and 20, respectively. The review compares this path with
+direct writer construction. It reports shared findings and adds a single entry
+to `warnings` if the conclusions differ. Check the running writer's resolved
+`hoodie.keep.min.commits` and `hoodie.keep.max.commits` before advising a change.
+
+Native Flink options remain `OUT_OF_SCOPE`. Their values can reveal a difference
+between the two archival paths, but cannot establish a conflict on their own.
+The review also leaves checks that depend on `compaction.trigger.strategy` undecided
+until the effective setting is known. The same applies to `clean.policy`,
+`clean.retain_commits`, `archive.min_commits`, `archive.max_commits`, `index.type`
+and `table.type`. Explicit Core service and index properties applied by
+`FlinkWriteClients` still take precedence over connector defaults. Verify the
+resolved writer settings before reporting a conflict that depends on a native option.
+
+### Compare releases
+
+```sh
+python3 scripts/config_catalog_diff.py --from "$old_catalog" --to "$new_catalog"
 ```
 
-**The gating story for a config:**
-
-```bash
-python3 - <<'EOF'
-import json
-by_key = {c['key']: c for c in json.load(open('config-catalog.json'))['configs']}
-entry = by_key['hoodie.compact.inline.max.delta.commits']
-for gate in entry['gatingConditions']:
-    print('-', gate['condition'])
-    print('   at', gate['at'])
-EOF
-```
-
-**Everything in one config group:**
-
-```bash
-jq -r '.configs[] | select(.configGroup == "HoodieCleanConfig")
-       | "\(.key)\t\(.defaultValue)\t advanced=\(.advanced)"' config-catalog.json
-```
-
-**Deprecated configs:**
-
-```bash
-jq -r '.configs[] | select(.deprecatedAfter != null)
-       | "\(.key)\tdeprecated after \(.deprecatedAfter)"' config-catalog.json
-```
-
-**Configs with no resolved consumer** (a catalog gap, not proof the config is dead):
-
-```bash
-jq -r '.configs[] | select(.readSites | length == 0) | .key' config-catalog.json
-```
-
-**Every config whose default depends on the engine:**
-
-```bash
-jq -r '.configs[] | select(.engineDefaults != null)
-       | "\(.key)\tdeclared=\(.defaultValue)\tspark=\(.engineDefaults.spark)
-\tflink=\(.engineDefaults.flink)\tjava=\(.engineDefaults.java)"' config-catalog.json
-```
-
-**The default a user on one engine actually gets:**
-
-```bash
-python3 - <<'EOF'
-import json
-engine = 'spark'
-key = 'hoodie.metadata.index.column.stats.enable'
-catalog = json.load(open('config-catalog.json'))
-entry = {c['key']: c for c in catalog['configs']}[key]
-conditional = (entry.get('conditionalEngineDefaults') or {}).get(engine)
-if conditional:
-    print('%s on %s: %s when %s, else %s'
-          % (key, engine, conditional['whenTrue'], conditional['condition'],
-             conditional['whenFalse']))
-elif entry.get('engineDefaults'):
-    print('%s on %s: %s (declared %s)'
-          % (key, engine, entry['engineDefaults'].get(engine, 'UNRESOLVED'),
-             entry['defaultValue']))
-else:
-    print('%s: %s (no engine override)' % (key, entry['defaultValue']))
-EOF
-```
-
-**Scala-declared configs** (the `hoodie.datasource.*` keys Spark users set most):
-
-```bash
-jq -r '.configs[] | select(.language == "scala") | .key' config-catalog.json
-```
+Each argument is a generated JSON path or a release number resolving to
+`catalogs/<version>/config-catalog.json`. Rows contain `change`, `oldKey`, `newKey`,
+`oldDefault` and `newDefault`. Changes are `added`, `removed`, `renamed` or
+`default_changed`. A rename requires an unambiguous alternative linking a removed
+and an added key. A renamed key can also have a separate default change.
+Compare the declared values and all engine overrides, including conditions.
+The generator reads the current table version from each checkout. For example,
+`hoodie.write.table.version` can change while its Java initializer stays the same.
+`unresolved_defaults` lists common or renamed keys with an unresolved expression,
+missing engine value or incomplete condition. Report these even when `rows` is empty.
+A key can also have a `default_changed` row when a different engine has a known change.
+Regenerate older catalogs from the corresponding source tags to resolve more values.
 
 ## Worked example
 

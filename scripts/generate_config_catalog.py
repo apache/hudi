@@ -16,6 +16,7 @@
 # limitations under the License.
 #
 
+# Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 """Extract every Hudi configuration property from the source tree, with code context.
 
 The published configuration reference tells a user a config's key, default and
@@ -46,7 +47,7 @@ Standard library only. Written to degrade: anything it cannot fully parse still
 appears in the catalog, carrying a ``parseWarnings`` list.
 
 Usage:
-    python3 scripts/generate_config_catalog.py [--repo-root DIR] [--out-dir DIR]
+    python3 scripts/generate_config_catalog.py [--repo-root DIR] [--out-dir DIR | --archive-release]
 """
 
 import argparse
@@ -466,12 +467,66 @@ def lookup_string_constant(path, string_constants, owner_class, depth):
 ENUM_DESCRIPTION_RE = re.compile(r"@EnumDescription\s*\(")
 ENUM_FIELD_DESCRIPTION_RE = re.compile(r"@EnumFieldDescription\s*\(")
 ENUM_DECL_RE = re.compile(r"\benum\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+# A comment between the keyword and name can hide a target until we mask it.
+LITERAL_ENUM_RE = re.compile(
+    r"\benum\b\s*(?:/|(?:HoodieTableVersion|WriteOperationType|PartitionBucketIndexRule|"
+    r"HoodieTableType|HollowCommitHandling)\b)")
 # The last constant in an enum body is followed by `}` rather than `,` or `;`.
 ENUM_CONSTANT_RE = re.compile(r"\A\s*([A-Z][A-Z0-9_]*)\s*[,;(){}]")
 
 
-def collect_enum_documentation(repo_root):
-    """Pass 0b. Enum name -> its ``@EnumDescription`` and per-constant descriptions.
+def collect_enum_literals(text, literals):
+    """Read version codes and enum accessors from Java with comments masked."""
+    version = re.search(r"\benum\s+HoodieTableVersion\s*\{([^;}]*)", text)
+    if version:
+        codes = dict(re.findall(r"\b([A-Z_]+)\s*\(\s*(\d+)\s*[,)]", version[1]))
+        for name, code in codes.items():
+            literals[f"String.valueOf(HoodieTableVersion.{name}.versionCode())"] = code
+        current = re.search(r"\bHoodieTableVersion\s+current\s*\(\s*\)\s*\{\s*return\s+"
+                            r"(?:HoodieTableVersion\.)?([A-Z_]+)\s*;", text)
+        if current and current[1] in codes:
+            literals["HoodieTableVersion.current()"] = codes[current[1]]
+            literals["HoodieTableVersion.current().versionCode()"] = codes[current[1]]
+
+    # These enums expose their string constructor argument, which can
+    # differ from the enum identifier, through a method or a public field.
+    for enum, body in re.findall(r"\benum\s+(WriteOperationType|PartitionBucketIndexRule)\s*\{([^;}]*)", text):
+        for member, value in re.findall(r'\b([A-Z_]+)\s*\(\s*"([^"]+)"\s*\)', body):
+            if enum == "WriteOperationType":
+                literals[f"{enum}.{member}.value"] = value
+                literals[f"{enum}.{member}.value()"] = value
+            else:
+                literals[f"{enum}.{member}.name"] = value
+
+    # Only expand plain member lists. Annotated enums use their documentation below.
+    for name, body in re.findall(r"\benum\s+(HoodieTableType|HollowCommitHandling)\s*\{([A-Z0-9_,\s]+)[;}]", text):
+        members = [m.strip() for m in body.split(",") if m.strip()]
+        if members:
+            literals[f"enumNames({name}.class)"] = members
+            for member in members:
+                literals[f"{name}.{member}.name"] = member
+
+
+def resolve_valid_values(part, literals, enum_doc):
+    """Return the allowed strings, or None for an unsupported expression."""
+    expr = re.sub(r"\s+", "", part)
+    if expr in literals:
+        value = literals[expr]
+        return value if isinstance(value, list) else [value]
+    names = re.fullmatch(r"Arrays\.stream\((\w+)\.values\(\)\)\.map\(Enum::name\)\.toArray\(String\[\]::new\)", expr)
+    if names and enum_doc and names[1] == enum_doc["enum"] and enum_doc["values"]:
+        return [item["value"] for item in enum_doc["values"]]
+    bounds = re.fullmatch(r"IntStream\.rangeClosed\((\d+),(\d+)\)\.mapToObj\(Integer::toString\)"
+                          r"\.toArray\(String\[\]::new\)", expr)
+    if bounds:
+        start, end = map(int, bounds.groups())
+        if 0 <= end - start < 256:
+            return [str(i) for i in range(start, end + 1)]
+    return None
+
+
+def collect_enum_metadata(repo_root):
+    """Collect enum accessors and documented choices before resolving Scala constants.
 
     ``withDocumentation(SomeEnum.class)`` means the user-facing text for that
     config lives on the enum, not at the declaration. Without this the catalog
@@ -479,6 +534,7 @@ def collect_enum_documentation(repo_root):
     matter most.
     """
     documented = {}
+    literals = {}
     for file_path in walk_source_files(repo_root, (".java",)):
         if SOURCE_DIR_MARKER not in file_path:
             continue
@@ -487,9 +543,12 @@ def collect_enum_documentation(repo_root):
                 original = handle.read()
         except OSError:
             continue
-        if "@EnumDescription" not in original:
+        has_literals = "enum" in original and LITERAL_ENUM_RE.search(original)
+        if not has_literals and "@EnumDescription" not in original:
             continue
         masked = strip_comments_and_strings(original, keep_string_bodies=True)
+        if has_literals:
+            collect_enum_literals(masked, literals)
         for match in ENUM_DESCRIPTION_RE.finditer(masked):
             args, after = extract_call_args(masked, match.end() - 1)
             if args is None:
@@ -530,7 +589,7 @@ def collect_enum_documentation(repo_root):
                 ("description", concatenated_string_literal(args) or ""),
                 ("values", values),
             ])
-    return documented
+    return documented, literals
 
 
 STRING_CONSTANT_RE = re.compile(
@@ -544,7 +603,7 @@ SCALA_STRING_CONSTANT_RE = re.compile(
     r"(?::\s*String\s*)?=\s*(?P<value>[^\n]*?)\s*(?:\n|$)")
 
 
-def collect_string_constants(repo_root):
+def collect_string_constants(repo_root, literals=None):
     """Pass 0. (class, constant) -> its initializer expression, for key prefixes.
 
     Keyed both by owning class and by bare name. A bare name claimed by two
@@ -594,6 +653,8 @@ def collect_string_constants(repo_root):
         for match in SCALA_STRING_CONSTANT_RE.finditer(masked):
             name = match.group("name")
             value = match.group("value").strip()
+            if literals and isinstance(literals.get(value), str):
+                value = json.dumps(literals[value])
             # Only plain string expressions; a chain or a call is not a constant.
             if not value or len(value) > 400 or '"' not in value:
                 continue
@@ -778,9 +839,10 @@ def derived_from_config_key(expr, string_constants, owner_class, base_key_resolv
 
 def parse_declaration(masked_for_scan, original, match, file_path, repo_root,
                       string_constants, base_key_resolver=lambda path: None,
-                      enum_docs=None, scala=False):
+                      enum_docs=None, scala=False, literals=None):
     """Build one catalog entry from a declaration match. Never raises."""
     warnings = []
+    literals = literals or {}
     start = match.start()
     end = (find_scala_statement_end(original, start) if scala
            else find_statement_end(original, start))
@@ -855,6 +917,10 @@ def parse_declaration(masked_for_scan, original, match, file_path, repo_root,
             if parts:
                 default_value, default_is_literal = literal_or_expression(
                     parts[0], string_constants, enclosing_class)
+                if not default_is_literal:
+                    resolved = literals.get(re.sub(r"\s+", "", default_value))
+                    if isinstance(resolved, str):
+                        default_value, default_is_literal = resolved, True
                 has_default = True
                 if len(parts) > 1:
                     doc_on_default = concatenated_string_literal(parts[1])
@@ -935,6 +1001,13 @@ def parse_declaration(masked_for_scan, original, match, file_path, repo_root,
                             part, string_constants, enclosing_class, base_key_resolver)
                     if literal is None:
                         literal = enum_constant_name(part)
+                    if literal is None and step_name == "withValidValues":
+                        resolved = resolve_valid_values(part, literals, enum_documentation)
+                        if resolved is None:
+                            warnings.append("valid values could not be resolved: " + part[:160])
+                            return []
+                        values.extend(resolved)
+                        continue
                     values.append(literal if literal is not None
                                   else " ".join(part.split()))
                 return values
@@ -945,7 +1018,7 @@ def parse_declaration(masked_for_scan, original, match, file_path, repo_root,
     # rather than via withValidValues(...). Fall back to the enum's constants so that
     # "what can I set this to?" is answerable for strategy/policy configs, which are exactly
     # the ones where it matters most.
-    if not entry["validValues"] and enum_documentation:
+    if "withValidValues" not in step_names and enum_documentation:
         entry["validValues"] = [v["value"] for v in enum_documentation.get("values", []) if v.get("value")]
     entry["alternatives"] = collect_string_args("withAlternatives")
     since = collect_string_args("sinceVersion")
@@ -976,9 +1049,9 @@ def collect_declarations(repo_root, verbose=False):
     alias_pending_scala = []
     stats = defaultdict(int)
 
-    string_constants = collect_string_constants(repo_root)
+    enum_docs, literals = collect_enum_metadata(repo_root)
+    string_constants = collect_string_constants(repo_root, literals)
     stats["stringConstants"] = len(string_constants)
-    enum_docs = collect_enum_documentation(repo_root)
     stats["documentedEnums"] = len(enum_docs)
     if verbose:
         print("  string constants indexed: %d" % len(string_constants), file=sys.stderr)
@@ -1008,7 +1081,7 @@ def collect_declarations(repo_root, verbose=False):
             stats["declarationsSeen"] += 1
             entry, alias_target = parse_declaration(
                 masked, original, match, file_path, repo_root, string_constants,
-                resolve_base_key, enum_docs)
+                resolve_base_key, enum_docs, literals=literals)
             if alias_target is not None:
                 alias_pending.append((
                     find_enclosing_class(masked, match.start()),
@@ -1060,7 +1133,7 @@ def collect_declarations(repo_root, verbose=False):
             stats["declarationsSeen"] += 1
             entry, alias_target = parse_declaration(
                 masked, original, match, file_path, repo_root, string_constants,
-                resolve_base_key, enum_docs, scala=True)
+                resolve_base_key, enum_docs, scala=True, literals=literals)
             if entry is None:
                 stats["unparseable"] += 1
                 continue
@@ -2345,16 +2418,25 @@ def main(argv=None):
         "--repo-root",
         default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         help="Hudi checkout to scan (default: the repo this script lives in)")
-    parser.add_argument(
-        "--out-dir", default=None,
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument(
+        "--out-dir",
         help="Where to write config-catalog.json and config-catalog-summary.md "
              "(default: hudi-ai-operator/skills/hudi-config-consultant)")
+    destination.add_argument(
+        "--archive-release", action="store_true",
+        help="Store the final release catalog under catalogs/<hudiVersion>/ in the skill")
     parser.add_argument("--verbose", action="store_true", help="Per-pass progress on stderr")
     args = parser.parse_args(argv)
 
     repo_root = os.path.abspath(args.repo_root)
+    version = read_project_version(repo_root)
     out_dir = args.out_dir or os.path.join(
         repo_root, "hudi-ai-operator", "skills", "hudi-config-consultant")
+    if args.archive_release:
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version or ""):
+            parser.error("--archive-release requires a final x.y.z version in the root pom.xml")
+        out_dir = os.path.join(out_dir, "catalogs", version)
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -2366,7 +2448,7 @@ def main(argv=None):
         # 2: adds engineDefaults / conditionalEngineDefaults, and Scala-declared
         # configs with their readContextResolved honesty flag.
         ("schemaVersion", 3),
-        ("hudiVersion", read_project_version(repo_root)),
+        ("hudiVersion", version),
         ("generatedFrom", read_git_sha(repo_root)),
         ("configs", configs),
     ])
