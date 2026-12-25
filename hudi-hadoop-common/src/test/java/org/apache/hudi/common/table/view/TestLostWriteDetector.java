@@ -34,6 +34,7 @@ import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstant.State;
@@ -179,6 +180,25 @@ class TestLostWriteDetector extends HoodieCommonTestHarness {
     AbstractTableFileSystemView view = createView(FileSystemViewStorageType.MEMORY, LostWriteCheckMode.WARN, false);
     view.getLatestFileSlices(PARTITION);
     assertLost(view, "f1", log);
+  }
+
+  /**
+   * Before table version 8, a log file has the instant time of the base file, even if its writer failed.
+   */
+  @Test
+  void testOnlyBaseFilesAreCheckedBeforeTableVersionEight() throws IOException {
+    metaClient.getTableConfig().setTableVersion(HoodieTableVersion.SIX);
+    String base = createBaseFile("f1", T1);
+    commit(HoodieTimeline.COMMIT_ACTION, T1, "f1", base);
+    cluster(T2, slice("f1", base));
+    createLogFile("f1", T1);
+    assertNothingLost();
+
+    String lateBase = createBaseFile("f1", T3);
+    commit(HoodieTimeline.COMMIT_ACTION, T3, "f1", lateBase);
+    AbstractTableFileSystemView view = createView(FileSystemViewStorageType.MEMORY, LostWriteCheckMode.WARN, false);
+    view.getLatestFileSlices(PARTITION);
+    assertLost(view, "f1", lateBase);
   }
 
   @Test

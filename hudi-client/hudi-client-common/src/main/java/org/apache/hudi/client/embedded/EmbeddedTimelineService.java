@@ -222,6 +222,8 @@ public class EmbeddedTimelineService {
         .withRemoteTimelineClientMaxRetryIntervalMs(clientWriteConfig.getClientSpecifiedViewStorageConfig().getRemoteTimelineClientMaxRetryIntervalMs())
         .withRemoteTimelineClientRetryExceptions(clientWriteConfig.getClientSpecifiedViewStorageConfig().getRemoteTimelineClientRetryExceptions())
         .withRemoteResponseCharset(clientWriteConfig.getClientSpecifiedViewStorageConfig().getRemoteResponseCharset())
+        // for the backup view, which clients use if the timeline server fails
+        .withLostWriteCheckMode(clientWriteConfig.getClientSpecifiedViewStorageConfig().getLostWriteCheckMode())
         .build();
   }
 

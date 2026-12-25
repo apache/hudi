@@ -26,7 +26,8 @@ import org.apache.hudi.common.config.EnumFieldDescription;
  */
 @EnumDescription("Whether to look for committed writes that clustering has hidden, when loading a file system view. Clustering "
     + "replaces a file group as a whole, so a write that reaches the file group while it is being clustered is never read. "
-    + "The check reads the clustering plan of each replaced file group.")
+    + "The check reads the clustering plan of each replaced file group. It covers the views of writers, table services and the "
+    + "timeline server, but not queries.")
 public enum LostWriteCheckMode {
 
   @EnumFieldDescription("Do not check.")
@@ -35,6 +36,7 @@ public enum LostWriteCheckMode {
   @EnumFieldDescription("Log a warning with the file group and the hidden files.")
   WARN,
 
-  @EnumFieldDescription("Fail the loading of the partition. Views that sync incrementally, and stateless reads, only warn.")
+  @EnumFieldDescription("Fail the loading of the partition. This blocks writers and table services on the partition until the "
+      + "check is relaxed, so it is meant for tests. Incremental timeline sync and stateless reads only warn.")
   FAIL
 }

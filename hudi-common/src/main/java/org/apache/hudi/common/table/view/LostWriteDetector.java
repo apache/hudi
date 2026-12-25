@@ -24,6 +24,7 @@ import org.apache.hudi.avro.model.HoodieSliceInfo;
 import org.apache.hudi.common.model.HoodieFileGroup;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.CompletionTimeQueryView;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.ClusteringUtils;
@@ -57,8 +58,8 @@ import static org.apache.hudi.common.table.timeline.InstantComparison.compareTim
  * and committed after it has the smaller instant time.
  *
  * <p>File groups replaced by other operations are skipped, because those replace the data on purpose. So is the resizing
- * of consistent hashing buckets, where writers also write to the new file groups. Before table version 8, writers append to
- * existing log files, so a late write to a log file that the plan lists is not found.
+ * of consistent hashing buckets, where writers also write to the new file groups. Before table version 8, log files have the
+ * instant time of the base file, which does not tell whether their writer committed, so only base files are checked.
  */
 @Slf4j
 class LostWriteDetector implements Serializable {
@@ -119,7 +120,8 @@ class LostWriteDetector implements Serializable {
       return;
     }
     List<String> lost = findLostFiles(fileGroup, planned.get().getOrDefault(id, Collections.emptySet()),
-        replaceInstant.requestedTime(), completionTimeQueryView);
+        replaceInstant.requestedTime(), completionTimeQueryView,
+        metaClient.getTableConfig().getTableVersion().greaterThanOrEquals(HoodieTableVersion.EIGHT));
     if (!lost.isEmpty()) {
       report(String.format("Clustering %s replaced file group %s without reading its committed files %s. Queries do not return "
           + "these writes.", replaceInstant, id, lost), null, lostFiles.put(id, lost) == null, canFail);
@@ -136,7 +138,7 @@ class LostWriteDetector implements Serializable {
   }
 
   private static List<String> findLostFiles(HoodieFileGroup fileGroup, Set<String> planned, String clusteringTime,
-                                            CompletionTimeQueryView completionTimeQueryView) {
+                                            CompletionTimeQueryView completionTimeQueryView, boolean checkLogFiles) {
     // Older file slices are not in the plan either, but they were superseded before clustering was planned
     Option<String> plannedSlice = Option.fromJavaOptional(fileGroup.getAllFileSlices()
         .filter(slice -> slice.getBaseFile().map(baseFile -> planned.contains(baseFile.getFileName())).orElse(false)
@@ -153,7 +155,7 @@ class LostWriteDetector implements Serializable {
             }
           });
           slice.getLogFiles()
-              .filter(logFile -> completionTimeQueryView.isCompleted(logFile.getDeltaCommitTime()))
+              .filter(logFile -> checkLogFiles && completionTimeQueryView.isCompleted(logFile.getDeltaCommitTime()))
               // clustering skips log blocks that are newer than its own instant, even if the plan lists the file
               .filter(logFile -> !planned.contains(logFile.getFileName())
                   || compareTimestamps(logFile.getDeltaCommitTime(), GREATER_THAN, clusteringTime))
