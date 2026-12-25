@@ -31,6 +31,7 @@ import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.IOType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
@@ -47,8 +48,8 @@ import org.apache.hudi.util.HoodieSchemaConverter;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
-import org.apache.flink.table.types.logical.RowType;
 import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
@@ -110,7 +111,7 @@ public class HoodieRowDataCreateHandle implements Serializable {
     this.storage = table.getStorage();
     this.path = makeNewPath(partitionPath);
     this.eventTimeFieldGetter = skipMetadataWrite ? null
-        : initEventTimeFieldGetter(writeConfig, HoodieSchemaConverter.convertToRowType(writerSchema));
+        : initEventTimeFieldGetter(writeConfig, writerSchema);
 
     this.writeStatus = new WriteStatus(table.shouldTrackSuccessRecords(),
         writeConfig.getWriteStatusFailureFraction());
@@ -196,26 +197,26 @@ public class HoodieRowDataCreateHandle implements Serializable {
    * Initializes event time field getter from config (hoodie.payload.event.time.field).
    * Supports DOUBLE and BIGINT only. Returns null if not configured, not found, or unsupported type.
    */
-  private static RowData.FieldGetter initEventTimeFieldGetter(HoodieWriteConfig writeConfig, RowType rowType) {
+  private static RowData.FieldGetter initEventTimeFieldGetter(HoodieWriteConfig writeConfig, HoodieSchema writerSchema) {
     String eventTimeField = writeConfig.getPayloadConfig().getProps().getProperty(
         HoodiePayloadProps.PAYLOAD_EVENT_TIME_FIELD_PROP_KEY);
     if (eventTimeField == null || eventTimeField.isEmpty()) {
       return null;
     }
-    for (int i = 0; i < rowType.getFieldCount(); i++) {
-      if (rowType.getFieldNames().get(i).equals(eventTimeField)) {
-        RowType.RowField field = rowType.getFields().get(i);
-        LogicalTypeRoot root = field.getType().getTypeRoot();
-        if (root == LogicalTypeRoot.DOUBLE || root == LogicalTypeRoot.BIGINT) {
-          return RowData.createFieldGetter(field.getType(), i);
-        }
-        log.warn("Event time field '{}' has unsupported type {}. Only DOUBLE and BIGINT are supported. "
-            + "Event time metrics will be unavailable.", eventTimeField, root);
-        return null;
-      }
+    // Convert only this field, not the whole row: handles are created for every partition and file roll.
+    Option<HoodieSchemaField> field = writerSchema.getField(eventTimeField);
+    if (field.isEmpty()) {
+      log.warn("Event time field '{}' configured but not found in schema. Event time metrics will be unavailable.",
+          eventTimeField);
+      return null;
     }
-    log.warn("Event time field '{}' configured but not found in schema. Event time metrics will be unavailable.",
-        eventTimeField);
+    LogicalType type = HoodieSchemaConverter.convertToDataType(field.get().schema()).getLogicalType();
+    LogicalTypeRoot root = type.getTypeRoot();
+    if (root == LogicalTypeRoot.DOUBLE || root == LogicalTypeRoot.BIGINT) {
+      return RowData.createFieldGetter(type, field.get().pos());
+    }
+    log.warn("Event time field '{}' has unsupported type {}. Only DOUBLE and BIGINT are supported. "
+        + "Event time metrics will be unavailable.", eventTimeField, root);
     return null;
   }
 
