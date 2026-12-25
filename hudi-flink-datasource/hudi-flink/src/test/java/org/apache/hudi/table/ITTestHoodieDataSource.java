@@ -42,6 +42,8 @@ import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils;
+import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
+import org.apache.hudi.keygen.constant.KeyGeneratorType;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.sink.buffer.BufferMemoryType;
 import org.apache.hudi.sink.buffer.BufferType;
@@ -1442,6 +1444,20 @@ public class ITTestHoodieDataSource {
     List<Row> expected = fullKey ? asList(Row.of(1, 22), Row.of(2, null))
         : asList(Row.of(1, 21), Row.of(1, 22), Row.of(2, null));
     assertLookupShuffleResult(streamTableEnv, query, fullKey, expected);
+  }
+
+  @Test
+  void testBucketShuffleLookupUsesTableEncoding() throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    Configuration writer = bucketLookupConf("COPY_ON_WRITE");
+    writer.set(FlinkOptions.KEYGEN_CLASS_NAME, KeyGeneratorType.COMPLEX_AVRO.getClassName());
+    writer.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), ComplexKeyGenEncoding.FIELD_PREFIXED.name());
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, writer);
+
+    // The lookup DDL omits the encoding. With eight buckets, uuid:id1 maps to 6 and id1 maps to 5.
+    streamTableEnv.executeSql(sql("dim").option(FlinkOptions.PATH, writer.get(FlinkOptions.PATH))
+        .option(FlinkOptions.INDEX_TYPE, "BUCKET").option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8).end());
+    assertLookupShuffleResult(streamTableEnv, true);
   }
 
   @Test

@@ -18,14 +18,19 @@
 
 package org.apache.hudi.table.lookup;
 
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieKeyException;
+import org.apache.hudi.keygen.KeyGenUtils;
+import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.sink.bulk.RowDataKeyGen;
 import org.apache.hudi.sink.bulk.RowDataKeyGens;
 
 import lombok.RequiredArgsConstructor;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.types.logical.LogicalTypeFamily;
 import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
@@ -61,7 +66,8 @@ final class BucketKeyProjection implements Serializable {
 
   @Nullable
   static BucketKeyProjection create(Configuration conf, HoodieTableMetaClient metaClient, RowType lookupType, List<String> hashFields) {
-    String[] recordKeys = metaClient.getTableConfig().getRecordKeyFields().orElse(new String[0]);
+    HoodieTableConfig tableConfig = metaClient.getTableConfig();
+    String[] recordKeys = tableConfig.getRecordKeyFields().orElse(new String[0]);
     if (hashFields.isEmpty() || !Arrays.asList(recordKeys).containsAll(hashFields)) {
       return null;
     }
@@ -70,9 +76,18 @@ final class BucketKeyProjection implements Serializable {
     int[] positions = new int[recordKeys.length];
     for (int i = 0; i < recordKeys.length; i++) {
       positions[i] = lookupType.getFieldIndex(recordKeys[i]);
-      if (positions[i] < 0) {
+      // The writer stringifies byte[] by identity, so equal binary keys can hash to different buckets.
+      if (positions[i] < 0 || lookupType.getTypeAt(positions[i]).is(LogicalTypeFamily.BINARY_STRING)) {
         return null;
       }
+    }
+    if (tableConfig.isComplexKeyGenWithSingleRecordKeyField()) {
+      Option<ComplexKeyGenEncoding> encoding = KeyGenUtils.resolveComplexKeyGenEncoding(metaClient);
+      if (encoding.isEmpty()) {
+        return null;
+      }
+      conf = new Configuration(conf);
+      conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), encoding.get().name());
     }
     return new BucketKeyProjection(RowDataKeyGens.instance(conf, lookupType, recordKeys), positions);
   }
