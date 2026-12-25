@@ -134,7 +134,7 @@ public abstract class BaseCreateHandle<T, I, K, O> extends HoodieWriteHandle<T, 
         hoodieTable.getPartitionMetafileFormat());
     partitionMetadata.trySave(partitionPath);
     createMarkerFile(partitionPath,
-        FSUtils.makeBaseFileName(this.instantTime, this.writeToken, this.fileId, hoodieTable.getBaseFileExtension()));
+        FSUtils.makeBaseFileName(this.instantTime, this.writeToken, this.fileId, getBaseFileExtension()));
   }
 
   @Override
