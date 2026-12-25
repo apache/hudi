@@ -118,9 +118,8 @@ class TestCommonClientUtils {
    * Every base file format needs a case in the getLogBlockType switch; a missing one only surfaces as a
    * HoodieException on the inline log write path (write version below TEN), which is how VORTEX shipped (#19252).
    */
-  // TODO(#19252): drop the VORTEX exclusion once the VORTEX case lands in getLogBlockType.
   @ParameterizedTest
-  @EnumSource(value = HoodieFileFormat.class, mode = EnumSource.Mode.EXCLUDE, names = {"HOODIE_LOG", "VORTEX"})
+  @EnumSource(value = HoodieFileFormat.class, mode = EnumSource.Mode.EXCLUDE, names = {"HOODIE_LOG"})
   void testGetLogBlockTypeMapsEveryBaseFileFormat(HoodieFileFormat format) {
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
