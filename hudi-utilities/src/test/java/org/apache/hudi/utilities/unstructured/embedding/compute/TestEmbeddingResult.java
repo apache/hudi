@@ -18,19 +18,19 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.compute;
 
-import org.apache.hudi.exception.HoodieException;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
-/**
- * The compute step fails on a transient condition: a row still RETRYABLE after {@code compute.max.attempts} tries, a client
- * that cannot start, or a provider reported unavailable. It fails the Spark task.
- */
-public class EmbeddingComputeTransientException extends HoodieException {
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
-  public EmbeddingComputeTransientException(String message) {
-    super(message);
-  }
+class TestEmbeddingResult {
 
-  public EmbeddingComputeTransientException(String message, Throwable cause) {
-    super(message, cause);
+  /** A vector no search can rank is refused where a client reports it, not stored as a success. */
+  @ParameterizedTest
+  @ValueSource(floats = {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY})
+  void okRefusesAVectorThatIsNotFinite(float value) {
+    assertThrows(IllegalArgumentException.class, () -> EmbeddingResult.ok(new float[] {1, value}));
+    assertArrayEquals(new float[] {1, Float.MAX_VALUE}, EmbeddingResult.ok(new float[] {1, Float.MAX_VALUE}).getVector());
   }
 }

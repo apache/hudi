@@ -28,7 +28,7 @@ public final class EmbeddingCallStats implements Serializable {
   private static final long serialVersionUID = 1L;
 
   /** The stats of a client that reports none, or of a call that sent nothing. */
-  public static final EmbeddingCallStats NONE = new EmbeddingCallStats(0, 0, 0, -1L, 0L);
+  public static final EmbeddingCallStats NONE = new EmbeddingCallStats(0, 0, 0L);
 
   private final int requests;
   private final int retries;
@@ -43,11 +43,6 @@ public final class EmbeddingCallStats implements Serializable {
    */
   public EmbeddingCallStats(int requests, int retries, long rateLimitWaitMillis) {
     this(requests, retries, 0, -1L, 0L, rateLimitWaitMillis);
-  }
-
-  /** Stats of a call with no rate-limit wait. */
-  public EmbeddingCallStats(int requests, int retries, int bisectRequests, long providerPromptTokens, long wallMillis) {
-    this(requests, retries, bisectRequests, providerPromptTokens, wallMillis, 0L);
   }
 
   /**

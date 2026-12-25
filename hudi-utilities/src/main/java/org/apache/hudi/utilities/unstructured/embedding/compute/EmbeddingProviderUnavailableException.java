@@ -21,8 +21,7 @@ package org.apache.hudi.utilities.unstructured.embedding.compute;
 import org.apache.hudi.exception.HoodieException;
 
 /**
- * A client reports its provider unavailable. {@link MicroBatchEmbeddingIterator} then fails the task with
- * {@link EmbeddingComputeTransientException}, without a retry.
+ * A client reports its provider unavailable: compute then fails the task without trying the input again.
  */
 public class EmbeddingProviderUnavailableException extends HoodieException {
 

@@ -32,7 +32,8 @@ public final class EmbeddingResult {
     RETRYABLE_FAILURE,
     /**
      * Retrying cannot help (e.g. the provider rejects this input): the row goes to the compute error table and the writer's
-     * incremental rounds do not select it again; a snapshot or rewound read does, since its model column stays NULL.
+     * incremental rounds do not select it again; a snapshot or rewound read does, since its model column stays NULL. With the
+     * error table off, the round fails instead.
      */
     PERMANENT_FAILURE
   }
@@ -55,11 +56,16 @@ public final class EmbeddingResult {
 
   /**
    * @param vector the vector, copied, so a client may reuse its array
-   * @throws IllegalArgumentException if {@code vector} is null
+   * @throws IllegalArgumentException if {@code vector} is null or holds a NaN or an infinity, which no search can rank
    */
   public static EmbeddingResult ok(float[] vector) {
     if (vector == null) {
       throw new IllegalArgumentException("An OK embedding result needs a vector");
+    }
+    for (float value : vector) {
+      if (!Float.isFinite(value)) {
+        throw new IllegalArgumentException("An OK embedding result needs a vector of finite floats");
+      }
     }
     return new EmbeddingResult(Status.OK, vector.clone(), null);
   }

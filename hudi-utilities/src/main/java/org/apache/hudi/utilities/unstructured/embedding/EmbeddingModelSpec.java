@@ -41,12 +41,6 @@ public class EmbeddingModelSpec implements Serializable {
   /** The declared modalities, sorted; empty when the model declares none. */
   private final Set<String> modalities;
 
-  /** A model that declares no modality: compute refuses it ({@link #getModalities()}). */
-  public EmbeddingModelSpec(String alias, String column, int dimension, String clientClass, String provider,
-                            String modelName) {
-    this(alias, column, dimension, clientClass, provider, modelName, Collections.emptySet());
-  }
-
   /**
    * @param modalities the modalities the model is declared to embed ({@code text}, {@code image}); empty when undeclared
    */

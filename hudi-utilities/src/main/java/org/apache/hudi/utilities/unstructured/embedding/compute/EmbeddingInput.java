@@ -38,11 +38,6 @@ public class EmbeddingInput {
   private final BlobInputStreamSupplier stored;
   private final PreparedImageSupplier image;
 
-  /** A standalone provider input without source version metadata; both version fields default to zero. */
-  public EmbeddingInput(String sourcePathSha, long chunkId, String modality, String text) {
-    this(sourcePathSha, 0L, 0L, modality, chunkId, text);
-  }
-
   /** An embedding row's full source version identity, in key-column order, and its prepared text. */
   public EmbeddingInput(String sourcePathSha, long sourceModificationTime, long sourceFileSize, String modality, long chunkId, String text) {
     this.sourcePathSha = sourcePathSha;
@@ -68,16 +63,10 @@ public class EmbeddingInput {
   }
 
   /**
-   * The input of an image row: {@code stored} opens the row's {@code prepared_image}, and {@code image} prepares the model input
-   * from it for a model that declares {@code image} (null until image compute provides one). Both version fields default to
-   * zero, as for a standalone text input.
+   * The input of an image row with its full source version identity, in key-column order: {@code stored} opens the row's
+   * {@code prepared_image}, and {@code image} prepares the model input from it for a model that declares {@code image} (null until
+   * image compute provides one).
    */
-  public static EmbeddingInput storedImage(String sourcePathSha, long chunkId, String modality, BlobInputStreamSupplier stored,
-                                           PreparedImageSupplier image) {
-    return storedImage(sourcePathSha, 0L, 0L, modality, chunkId, stored, image);
-  }
-
-  /** The input of an image row with its full source version identity, in key-column order; see the overload above. */
   public static EmbeddingInput storedImage(String sourcePathSha, long sourceModificationTime, long sourceFileSize, String modality,
                                            long chunkId, BlobInputStreamSupplier stored, PreparedImageSupplier image) {
     return new EmbeddingInput(new EmbeddingInput(sourcePathSha, sourceModificationTime, sourceFileSize, modality, chunkId, null),
