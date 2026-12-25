@@ -32,6 +32,7 @@ import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
@@ -75,6 +76,7 @@ import org.apache.hudi.table.format.cow.CopyOnWriteInputFormat;
 import org.apache.hudi.table.format.mor.MergeOnReadInputFormat;
 import org.apache.hudi.table.format.mor.MergeOnReadInputSplit;
 import org.apache.hudi.table.format.mor.MergeOnReadTableState;
+import org.apache.hudi.table.lookup.BucketLookupPartitioner;
 import org.apache.hudi.table.lookup.HoodieLookupFunction;
 import org.apache.hudi.table.lookup.HoodieLookupTableReader;
 import org.apache.hudi.table.lookup.LookupRuntimeProviderFactory;
@@ -89,6 +91,7 @@ import org.apache.hudi.util.StreamerUtil;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.annotation.VisibleForTesting;
+import org.apache.flink.api.common.TaskInfo;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
@@ -102,6 +105,7 @@ import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.connector.ChangelogMode;
+import org.apache.flink.table.connector.Projection;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
 import org.apache.flink.table.connector.source.ScanTableSource;
@@ -111,9 +115,11 @@ import org.apache.flink.table.connector.source.abilities.SupportsProjectionPushD
 import org.apache.flink.table.connector.source.abilities.SupportsReadingMetadata;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.expressions.ResolvedExpression;
+import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.runtime.types.TypeInfoDataTypeConverter;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.util.function.SerializableFunction;
 
 import javax.annotation.Nullable;
 
@@ -127,6 +133,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -146,6 +153,7 @@ public class HoodieTableSource extends FileIndexReader implements
     SupportsLimitPushDown,
     SupportsFilterPushDown,
     LookupTableSource,
+    HoodieLookupShuffleSupport,
     SupportsReadingMetadata,
     HoodieVectorSearchSupport,
     Serializable {
@@ -170,6 +178,8 @@ public class HoodieTableSource extends FileIndexReader implements
   private ColumnStatsProbe columnStatsProbe;
   private PartitionPruners.PartitionPruner partitionPruner;
   private Option<Function<Integer, Integer>> dataBucketFunc; // numBuckets -> bucketId
+
+  private transient Lazy<BucketLookupPartitioner> lookupPartitioner;
 
   public HoodieTableSource(
       SerializableSchema schema,
@@ -423,15 +433,36 @@ public class HoodieTableSource extends FileIndexReader implements
   public LookupRuntimeProvider getLookupRuntimeProvider(LookupContext context) {
     Duration duration = conf.get(LOOKUP_JOIN_CACHE_TTL);
     boolean asyncEnabled = conf.get(LOOKUP_ASYNC);
+    RowType rowType = (RowType) getProducedDataType().notNull().getLogicalType();
+    int[] keys = getLookupKeys(context.getKeys());
+    // Flink probes the provider type repeatedly. Only the selected provider and getPartitioner() need the bucket layout.
+    Lazy<BucketLookupPartitioner> partitioner = HoodieLookupShuffleSupport.preferCustomShuffle(context)
+        ? Lazy.lazily(() -> BucketLookupPartitioner.create(conf, metaClient, (RowType) Projection.of(keys).project(rowType)))
+        : Lazy.eagerly(null);
+    this.lookupPartitioner = partitioner;
     return LookupRuntimeProviderFactory.create(
-        new HoodieLookupFunction(
-            // Lookup joins refresh their table metadata on each reload.
-            new HoodieLookupTableReader(() -> getBatchInputFormat(false), conf),
-            (RowType) getProducedDataType().notNull().getLogicalType(),
-            getLookupKeys(context.getKeys()),
+        () -> new HoodieLookupFunction(
+            lookupReaderFactory(partitioner.get()),
+            rowType,
+            keys,
             duration,
             conf
         ), asyncEnabled);
+  }
+
+  @Override
+  public java.util.Optional<InputDataPartitioner> getPartitioner() {
+    return java.util.Optional.ofNullable(lookupPartitioner).map(Lazy::get);
+  }
+
+  private SerializableFunction<FunctionContext, HoodieLookupTableReader> lookupReaderFactory(@Nullable BucketLookupPartitioner partitioner) {
+    if (partitioner == null) {
+      return ignored -> new HoodieLookupTableReader(() -> getBatchInputFormat(false, UnaryOperator.identity()), conf);
+    }
+    return functionContext -> {
+      TaskInfo task = HoodieLookupShuffleSupport.getTaskInfo(functionContext);
+      return new HoodieLookupTableReader(() -> getBatchInputFormat(false, slices -> partitioner.select(slices, task)), conf);
+    };
   }
 
   @Override
@@ -521,7 +552,7 @@ public class HoodieTableSource extends FileIndexReader implements
   }
 
   public InputFormat<RowData, ?> getInputFormat() {
-    return getBatchInputFormat(true);
+    return getBatchInputFormat(true, UnaryOperator.identity());
   }
 
   @VisibleForTesting
@@ -529,7 +560,7 @@ public class HoodieTableSource extends FileIndexReader implements
     return isStreaming ? getStreamInputFormat() : getInputFormat();
   }
 
-  private InputFormat<RowData, ?> getBatchInputFormat(boolean pinTableState) {
+  private InputFormat<RowData, ?> getBatchInputFormat(boolean pinTableState, UnaryOperator<List<FileSlice>> selectSlices) {
     final HoodieSchema tableSchema = getTableSchema();
     final String queryType = conf.get(FlinkOptions.QUERY_TYPE);
     final boolean cdcEnabled;
@@ -537,13 +568,13 @@ public class HoodieTableSource extends FileIndexReader implements
     switch (queryType) {
       case FlinkOptions.QUERY_TYPE_SNAPSHOT:
         if (HoodieTableType.valueOf(conf.get(FlinkOptions.TABLE_TYPE)) == HoodieTableType.COPY_ON_WRITE) {
-          return baseFileOnlyInputFormat(tableSchema);
+          return baseFileOnlyInputFormat(tableSchema, selectSlices);
         }
         cdcEnabled = false;
-        inputSplits = buildInputSplits(metaClient, conf);
+        inputSplits = buildInputSplits(metaClient, conf, selectSlices);
         break;
       case FlinkOptions.QUERY_TYPE_READ_OPTIMIZED:
-        return baseFileOnlyInputFormat(tableSchema);
+        return baseFileOnlyInputFormat(tableSchema, selectSlices);
       case FlinkOptions.QUERY_TYPE_INCREMENTAL:
         cdcEnabled = conf.get(FlinkOptions.CDC_ENABLED);
         inputSplits = buildIncrementalInputSplits(cdcEnabled);
@@ -633,8 +664,8 @@ public class HoodieTableSource extends FileIndexReader implements
         .limit(limit);
   }
 
-  private InputFormat<RowData, ?> baseFileOnlyInputFormat(HoodieSchema tableSchema) {
-    final List<FileSlice> fileSlices = getBaseFileOnlyFileSlices(metaClient);
+  private InputFormat<RowData, ?> baseFileOnlyInputFormat(HoodieSchema tableSchema, UnaryOperator<List<FileSlice>> selectSlices) {
+    final List<FileSlice> fileSlices = selectSlices.apply(getBaseFileOnlyFileSlices(metaClient));
     if (fileSlices.isEmpty()) {
       return InputFormats.EMPTY_INPUT_FORMAT;
     }

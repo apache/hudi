@@ -37,6 +37,7 @@ import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.runtime.typeutils.InternalSerializers;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
+import org.apache.flink.util.function.SerializableFunction;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -53,8 +54,8 @@ import java.util.stream.Collectors;
  * <p>Note: reference Flink FileSystemLookupFunction to avoid additional connector jar dependencies.
  *
  * <p>The underlying cache can be heap-based ({@code lookup.join.cache.type=heap}, default) or
- * RocksDB-backed ({@code lookup.join.cache.type=rocksdb}). The RocksDB option stores all dimension
- * table rows off-heap on local disk, preventing OutOfMemoryError when the dimension table is large.
+ * RocksDB-backed ({@code lookup.join.cache.type=rocksdb}). With bucket shuffle, both backends
+ * cache only rows from the file slices assigned to this subtask.
  */
 @Slf4j
 public class HoodieLookupFunction extends LookupFunction implements Serializable, Closeable {
@@ -67,13 +68,14 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   // interval between retries
   private static final Duration RETRY_INTERVAL = Duration.ofSeconds(10);
 
-  private final HoodieLookupTableReader partitionReader;
+  private final SerializableFunction<FunctionContext, HoodieLookupTableReader> readerFactory;
   private final RowData.FieldGetter[] lookupFieldGetters;
   private final Duration reloadInterval;
   private final TypeSerializer<RowData> serializer;
   private final RowType rowType;
   private final int[] lookupKeys;
 
+  private transient HoodieLookupTableReader partitionReader;
   // cache for lookup data
   private transient LookupCache cache;
   // timestamp when cache expires
@@ -82,7 +84,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   private transient HoodieTableMetaClient metaClient;
   private transient HoodieInstant currentCommit;
   private final Configuration conf;
-  protected FunctionContext functionContext;
+  protected transient FunctionContext functionContext;
 
   public HoodieLookupFunction(
       HoodieLookupTableReader partitionReader,
@@ -90,7 +92,16 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       int[] lookupKeys,
       Duration reloadInterval,
       Configuration conf) {
-    this.partitionReader = partitionReader;
+    this(ignored -> partitionReader, rowType, lookupKeys, reloadInterval, conf);
+  }
+
+  public HoodieLookupFunction(
+      SerializableFunction<FunctionContext, HoodieLookupTableReader> readerFactory,
+      RowType rowType,
+      int[] lookupKeys,
+      Duration reloadInterval,
+      Configuration conf) {
+    this.readerFactory = readerFactory;
     this.rowType = rowType;
     this.lookupKeys = lookupKeys;
     this.lookupFieldGetters = new RowData.FieldGetter[lookupKeys.length];
@@ -106,6 +117,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   @Override
   public void open(FunctionContext context) throws Exception {
     functionContext = context;
+    partitionReader = readerFactory.apply(context);
     cache = createCache();
     nextLoadTime = -1L;
     org.apache.hadoop.conf.Configuration hadoopConf = HadoopConfigurations.getHadoopConf(conf);

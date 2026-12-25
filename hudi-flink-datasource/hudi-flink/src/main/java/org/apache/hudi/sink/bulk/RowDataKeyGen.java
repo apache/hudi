@@ -18,14 +18,12 @@
 
 package org.apache.hudi.sink.bulk;
 
-import org.apache.hudi.common.function.SerializableFunctionUnchecked;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieKeyException;
-import org.apache.hudi.keygen.KeyGenerator;
 import org.apache.hudi.keygen.TimestampBasedAvroKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.util.RowDataProjection;
@@ -45,7 +43,7 @@ import java.util.List;
 
 import static org.apache.hudi.common.util.PartitionPathEncodeUtils.DEFAULT_PARTITION_PATH;
 import static org.apache.hudi.common.util.PartitionPathEncodeUtils.escapePathName;
-import static org.apache.hudi.keygen.KeyGenerator.DEFAULT_COLUMN_VALUE_SEPARATOR;
+import static org.apache.hudi.sink.bulk.RowDataRecordKeyEncoder.getFieldPositions;
 
 /**
  * Key generator for {@link RowData}.
@@ -59,21 +57,15 @@ public class RowDataKeyGen implements Serializable {
   private static final String DEFAULT_PARTITION_PATH_SEPARATOR = "/";
   private static final String DEFAULT_FIELD_SEPARATOR = ",";
 
-  private final String[] recordKeyFields;
+  private final RowDataRecordKeyEncoder recordKeyEncoder;
   private final String[] partitionPathFields;
 
-  private final RowDataProjection recordKeyProjection;
   private final RowDataProjection partitionPathProjection;
 
   private final boolean hiveStylePartitioning;
   private final boolean encodePartitionPath;
-  private final boolean consistentLogicalTimestampEnabled;
 
   private final Option<TimestampBasedAvroKeyGenerator> keyGenOpt;
-
-  // efficient code path
-  private SerializableFunctionUnchecked<RowData, String> simpleRecordKeyFunc;
-  private RowData.FieldGetter recordKeyFieldGetter;
 
   private boolean simplePartitionPath = false;
   private RowData.FieldGetter partitionPathFieldGetter;
@@ -93,27 +85,17 @@ public class RowDataKeyGen implements Serializable {
     this.partitionPathFields = partitionFields.split(DEFAULT_FIELD_SEPARATOR);
     this.hiveStylePartitioning = hiveStylePartitioning;
     this.encodePartitionPath = encodePartitionPath;
-    this.consistentLogicalTimestampEnabled = consistentLogicalTimestampEnabled;
 
     List<String> fieldNames = rowType.getFieldNames();
     List<LogicalType> fieldTypes = rowType.getChildren();
 
-    boolean simpleRecordKey = false;
-    boolean multiplePartitions = false;
     if (!recordKeys.isPresent()) {
-      this.recordKeyFields = null;
-      this.recordKeyProjection = null;
+      // AutoRowDataKeyGen generates keys without reading any record fields.
+      this.recordKeyEncoder = null;
     } else {
-      this.recordKeyFields = recordKeys.get().split(DEFAULT_FIELD_SEPARATOR);
-      if (this.recordKeyFields.length == 1) {
-        // efficient code path
-        simpleRecordKey = true;
-        int recordKeyIdx = fieldNames.indexOf(this.recordKeyFields[0]);
-        this.recordKeyFieldGetter = RowData.createFieldGetter(fieldTypes.get(recordKeyIdx), recordKeyIdx);
-        this.recordKeyProjection = null;
-      } else {
-        this.recordKeyProjection = getProjection(this.recordKeyFields, fieldNames, fieldTypes);
-      }
+      String[] recordKeyFields = recordKeys.get().split(DEFAULT_FIELD_SEPARATOR);
+      this.recordKeyEncoder = new RowDataRecordKeyEncoder(rowType, recordKeyFields, getFieldPositions(recordKeyFields, fieldNames),
+          consistentLogicalTimestampEnabled, complexKeygenEncoding, this.partitionPathFields.length > 1, useComplexKeygenNewEncoding);
     }
 
     if (this.partitionPathFields.length == 1) {
@@ -128,22 +110,6 @@ public class RowDataKeyGen implements Serializable {
       this.partitionPathProjection = null;
     } else {
       this.partitionPathProjection = getProjection(this.partitionPathFields, fieldNames, fieldTypes);
-      multiplePartitions = true;
-    }
-    if (simpleRecordKey) {
-      // the table's recorded encoding decides whether a single record key carries the `<field>:` prefix;
-      // without one (a table this job does not track), a single key with multiple partition fields is prefixed
-      boolean prefixSingleRecordKey = complexKeygenEncoding.isPresent()
-          ? complexKeygenEncoding.get().encodesFieldName()
-          : multiplePartitions && !useComplexKeygenNewEncoding;
-      if (prefixSingleRecordKey) {
-        this.simpleRecordKeyFunc = rowData -> {
-          String oriKey = getRecordKey(recordKeyFieldGetter.getFieldOrNull(rowData), this.recordKeyFields[0], consistentLogicalTimestampEnabled);
-          return new StringBuilder(this.recordKeyFields[0]).append(DEFAULT_COLUMN_VALUE_SEPARATOR).append(oriKey).toString();
-        };
-      } else {
-        this.simpleRecordKeyFunc = rowData -> getRecordKey(recordKeyFieldGetter.getFieldOrNull(rowData), this.recordKeyFields[0], consistentLogicalTimestampEnabled);
-      }
     }
     this.keyGenOpt = keyGenOpt;
   }
@@ -169,12 +135,7 @@ public class RowDataKeyGen implements Serializable {
   }
 
   public String getRecordKey(RowData rowData) {
-    if (this.simpleRecordKeyFunc != null) {
-      return this.simpleRecordKeyFunc.apply(rowData);
-    } else {
-      Object[] keyValues = this.recordKeyProjection.projectAsValues(rowData);
-      return getRecordKey(keyValues, this.recordKeyFields, consistentLogicalTimestampEnabled);
-    }
+    return recordKeyEncoder.getRecordKey(rowData);
   }
 
   /**
@@ -186,13 +147,7 @@ public class RowDataKeyGen implements Serializable {
    * removing them could make distinct record keys compare equal.
    */
   public String getRecordKeyForComparison(RowData rowData) {
-    if (this.simpleRecordKeyFunc != null) {
-      return getRecordKey(recordKeyFieldGetter.getFieldOrNull(rowData),
-          this.recordKeyFields[0], consistentLogicalTimestampEnabled);
-    } else {
-      Object[] keyValues = this.recordKeyProjection.projectAsValues(rowData);
-      return getRecordKeyForComparison(keyValues, this.recordKeyFields, consistentLogicalTimestampEnabled);
-    }
+    return recordKeyEncoder.getRecordKeyForComparison(rowData);
   }
 
   public String getPartitionPath(RowData rowData) {
@@ -205,24 +160,6 @@ public class RowDataKeyGen implements Serializable {
       Object[] partValues = this.partitionPathProjection.projectAsValues(rowData);
       return getRecordPartitionPath(partValues, this.partitionPathFields, this.hiveStylePartitioning, this.encodePartitionPath);
     }
-  }
-
-  private static String getRecordKey(Object[] keyValues, String[] keyFields, boolean consistentLogicalTimestampEnabled) {
-    return KeyGenerator.constructRecordKey(keyFields,
-        (key, index) -> StringUtils.objToString(getTimestampValue(consistentLogicalTimestampEnabled, keyValues[index])));
-  }
-
-  private static String getRecordKeyForComparison(Object[] keyValues, String[] keyFields, boolean consistentLogicalTimestampEnabled) {
-    return KeyGenerator.constructRecordKeyForComparison(keyFields,
-        (key, index) -> StringUtils.objToString(getTimestampValue(consistentLogicalTimestampEnabled, keyValues[index])));
-  }
-
-  private static Object getTimestampValue(boolean consistentLogicalTimestampEnabled, Object value) {
-    if (!consistentLogicalTimestampEnabled && (value instanceof TimestampData)) {
-      TimestampData timestampData = (TimestampData) value;
-      value = timestampData.toTimestamp().toInstant().toEpochMilli();
-    }
-    return value;
   }
 
   // reference: org.apache.hudi.keygen.KeyGenUtils.getRecordPartitionPath
@@ -252,13 +189,7 @@ public class RowDataKeyGen implements Serializable {
 
   // reference: org.apache.hudi.keygen.KeyGenUtils.getRecordKey
   public static String getRecordKey(Object recordKeyValue, String recordKeyField, boolean consistentLogicalTimestampEnabled) {
-    recordKeyValue = getTimestampValue(consistentLogicalTimestampEnabled, recordKeyValue);
-    String recordKey = StringUtils.objToString(recordKeyValue);
-    if (recordKey == null || recordKey.isEmpty()) {
-      throw new HoodieKeyException(String.format("recordKey value: \"%s\" for field: \"%s\" cannot be null or empty.",
-          recordKey, recordKeyField));
-    }
-    return recordKey;
+    return RowDataRecordKeyEncoder.getRecordKey(recordKeyValue, recordKeyField, consistentLogicalTimestampEnabled);
   }
 
   // reference: org.apache.hudi.keygen.KeyGenUtils.getPartitionPath
@@ -312,12 +243,5 @@ public class RowDataKeyGen implements Serializable {
     int[] positions = getFieldPositions(fields, schemaFields);
     LogicalType[] types = Arrays.stream(positions).mapToObj(schemaTypes::get).toArray(LogicalType[]::new);
     return RowDataProjection.instance(types, positions);
-  }
-
-  /**
-   * Returns the field positions of the given fields {@code fields} among all the fields {@code allFields}.
-   */
-  private static int[] getFieldPositions(String[] fields, List<String> allFields) {
-    return Arrays.stream(fields).mapToInt(allFields::indexOf).toArray();
   }
 }
