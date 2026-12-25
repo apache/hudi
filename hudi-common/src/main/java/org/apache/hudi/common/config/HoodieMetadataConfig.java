@@ -660,6 +660,28 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       .sinceVersion("1.1.0")
       .withDocumentation("Whether to use bloom filter in the files for lookup in the metadata table.");
 
+  public static final ConfigProperty<String> HFILE_COMPRESSION_ALGORITHM = ConfigProperty
+      .key(METADATA_PREFIX + ".hfile.compression.algorithm")
+      .noDefaultValue()
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Compression codec for the HFiles of the metadata table: its base files and the HFile "
+          + "data blocks in its log files. Supported values: NONE, GZ, ZSTD, LZ4, SNAPPY. When unset, the metadata table uses the "
+          + "default of `hoodie.hfile.compression.algorithm`; it does not inherit the data table's value. A lookup "
+          + "decompresses the whole HFile block holding the key, so a faster codec lowers lookup latency. A change "
+          + "only applies to files written afterwards; readers must support the codec of every file they read.");
+
+  public static final ConfigProperty<String> HFILE_BLOCK_SIZE = ConfigProperty
+      .key(METADATA_PREFIX + ".hfile.block.size")
+      .noDefaultValue()
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Block size in bytes for the HFile base files of the metadata table. When unset, the "
+          + "metadata table uses the default of `hoodie.hfile.block.size`; it does not inherit the data table's "
+          + "value. A lookup reads and decompresses the whole block holding the key, so smaller blocks reduce the "
+          + "work per lookup at the cost of a larger block index. A change only applies to base files written "
+          + "afterwards.");
+
   // Configs that control the bloom filter that is written to the file footer
   public static final ConfigProperty<String> BLOOM_FILTER_TYPE = ConfigProperty
       .key(METADATA_PREFIX + ".bloom.filter.type")
@@ -966,6 +988,23 @@ public final class HoodieMetadataConfig extends HoodieConfig {
     return getBooleanOrDefault(BLOOM_FILTER_ENABLE);
   }
 
+  /**
+   * @return the HFile compression codec for metadata table HFiles: {@link #HFILE_COMPRESSION_ALGORITHM} if set,
+   *         otherwise the default of {@link HoodieStorageConfig#HFILE_COMPRESSION_ALGORITHM_NAME}.
+   */
+  public String getHFileCompressionAlgorithm() {
+    return getStringOrDefault(HFILE_COMPRESSION_ALGORITHM, HoodieStorageConfig.HFILE_COMPRESSION_ALGORITHM_NAME.defaultValue());
+  }
+
+  /**
+   * @return the HFile block size in bytes for metadata table base files: {@link #HFILE_BLOCK_SIZE} if set,
+   *         otherwise the default of {@link HoodieStorageConfig#HFILE_BLOCK_SIZE}.
+   */
+  public int getHFileBlockSize() {
+    Integer blockSize = getInt(HFILE_BLOCK_SIZE);
+    return blockSize != null ? blockSize : Integer.parseInt(HoodieStorageConfig.HFILE_BLOCK_SIZE.defaultValue());
+  }
+
   public String getBloomFilterType() {
     return getStringOrDefault(BLOOM_FILTER_TYPE);
   }
@@ -1223,6 +1262,16 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
     public Builder withAsyncIndex(boolean asyncIndex) {
       metadataConfig.setValue(ASYNC_INDEX_ENABLE, String.valueOf(asyncIndex));
+      return this;
+    }
+
+    public Builder withHFileCompressionAlgorithm(String codec) {
+      metadataConfig.setValue(HFILE_COMPRESSION_ALGORITHM, codec);
+      return this;
+    }
+
+    public Builder withHFileBlockSize(int blockSize) {
+      metadataConfig.setValue(HFILE_BLOCK_SIZE, String.valueOf(blockSize));
       return this;
     }
 
