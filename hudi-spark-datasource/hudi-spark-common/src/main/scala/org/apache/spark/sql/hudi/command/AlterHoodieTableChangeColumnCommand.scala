@@ -72,22 +72,41 @@ case class AlterHoodieTableChangeColumnCommand(
           field
         }
       })
-    val (structName, nameSpace) = HoodieSchemaConversionUtils.getRecordNameAndNamespace(tableIdentifier.table)
-    val newSchema = HoodieSchemaConversionUtils.convertUserStructTypeToHoodieSchema(newTableSchema, structName, nameSpace)
+    AlterHoodieTableChangeColumnCommand.commitSchemaChange(sparkSession, hoodieCatalogTable, newTableSchema, newDataSchema)
+    Seq.empty[Row]
+  }
+}
+
+object AlterHoodieTableChangeColumnCommand {
+  /**
+   * Commits the changed schema to the table, then refreshes the schema in the catalog.
+   *
+   * @param sparkSession       The spark session.
+   * @param hoodieCatalogTable The hoodie catalog table.
+   * @param newTableSchema     The changed schema of all fields, including the partition fields.
+   * @param newDataSchema      The changed schema of the data fields.
+   */
+  def commitSchemaChange(sparkSession: SparkSession,
+                         hoodieCatalogTable: HoodieCatalogTable,
+                         newTableSchema: StructType,
+                         newDataSchema: StructType): Unit = {
+    val tableSchema = HoodieSchemaUtils.addMetadataFields(
+      new TableSchemaResolver(hoodieCatalogTable.metaClient).getTableSchema(false), false)
+    // The compatibility check compares record names, and the name in the catalog can differ from the
+    // one in the table schema, e.g. after a rename
+    val newSchema = HoodieSchemaConversionUtils.convertUserStructTypeToHoodieSchema(
+      newTableSchema, tableSchema.getName, tableSchema.getNamespace.orElse(null))
 
     // Validate the compatibility between new schema and origin schema.
-    validateSchema(newSchema, hoodieCatalogTable.metaClient)
+    validateSchema(newSchema, tableSchema, hoodieCatalogTable.metaClient)
     // Commit new schema to change the table schema
     AlterHoodieTableAddColumnsCommand.commitWithSchema(newSchema, hoodieCatalogTable, sparkSession)
 
     // Refresh the new schema to meta
     AlterHoodieTableAddColumnsCommand.refreshSchema(sparkSession, hoodieCatalogTable, newDataSchema)
-    Seq.empty[Row]
   }
 
-  private def validateSchema(newSchema: HoodieSchema, metaClient: HoodieTableMetaClient): Unit = {
-    val schemaUtil = new TableSchemaResolver(metaClient)
-    val tableSchema = HoodieSchemaUtils.addMetadataFields(schemaUtil.getTableSchema(false), false)
+  private def validateSchema(newSchema: HoodieSchema, tableSchema: HoodieSchema, metaClient: HoodieTableMetaClient): Unit = {
     if (!HoodieSchemaCompatibility.isSchemaCompatible(tableSchema, newSchema)) {
       throw new HoodieException("Failed schema compatibility check for newSchema :" + newSchema +
         ", origin table schema :" + tableSchema + ", base path :" + metaClient.getBasePath)
