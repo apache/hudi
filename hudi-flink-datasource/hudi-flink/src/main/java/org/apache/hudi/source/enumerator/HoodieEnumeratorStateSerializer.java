@@ -57,9 +57,7 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
       Collection<HoodieSourceSplitState> splitStates = obj.getPendingSplitStates();
       out.writeInt(splitStates.size());
       for (HoodieSourceSplitState splitState : splitStates) {
-        byte[] splitBytes = splitSerializer.serialize(splitState.getSplit());
-        out.writeInt(splitBytes.length);
-        out.write(splitBytes);
+        splitSerializer.serialize(splitState.getSplit(), out);
         out.writeUTF(splitState.getStatus().name());
       }
 
