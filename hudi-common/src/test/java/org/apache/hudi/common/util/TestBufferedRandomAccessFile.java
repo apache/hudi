@@ -22,12 +22,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Unit tests for {@link BufferedRandomAccessFile}, the buffered wrapper used to
@@ -35,8 +37,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * capacity is clamped to a 64K minimum, so the payloads here are deliberately
  * larger than that to force reads and seeks that cross buffer boundaries.
  *
- * <p>All fixtures are seeded via {@link Files#write} rather than the class's own
- * write path since Hudi opens this class only in read mode ("r") in production.
+ * <p>Read fixtures are seeded via {@link Files#write} since Hudi opens this
+ * class in read mode ("r") in production.
  */
 public class TestBufferedRandomAccessFile {
 
@@ -128,5 +130,42 @@ public class TestBufferedRandomAccessFile {
       assertEquals(-1, raf.read(), "Reading at EOF should return -1");
       assertEquals(PAYLOAD_SIZE, raf.getFilePointer(), "File pointer should stay at EOF");
     }
+  }
+
+  @Test
+  public void testNegativeSeekPreservesBufferedRead(@TempDir Path tempDir) throws Exception {
+    byte[] data = deterministicBytes(PAYLOAD_SIZE);
+    File file = seedFile(tempDir, "negative-seek.bin", data);
+    try (BufferedRandomAccessFile raf = new BufferedRandomAccessFile(file, "r")) {
+      raf.seek(17);
+      assertThrows(IOException.class, () -> raf.seek(-1));
+      assertEquals(17, raf.getFilePointer());
+      assertEquals(Byte.toUnsignedInt(data[17]), raf.read());
+    }
+  }
+
+  @Test
+  public void testSeekPastEofDoesNotExtendLength(@TempDir Path tempDir) throws Exception {
+    File file = seedFile(tempDir, "past-eof.bin", deterministicBytes(3));
+    try (BufferedRandomAccessFile raf = new BufferedRandomAccessFile(file, "r")) {
+      raf.seek(10);
+      assertEquals(10, raf.getFilePointer());
+      assertEquals(3, raf.length());
+      assertEquals(-1, raf.read());
+    }
+  }
+
+  @Test
+  public void testLengthIncludesUnflushedAppend(@TempDir Path tempDir) throws Exception {
+    File file = seedFile(tempDir, "append.bin", new byte[] {1, 2, 3});
+    try (BufferedRandomAccessFile raf = new BufferedRandomAccessFile(file, "rw")) {
+      raf.seek(3);
+      raf.write(42);
+      assertEquals(4, raf.length());
+      assertEquals(3, file.length());
+      raf.seek(10);
+      assertEquals(4, raf.length());
+    }
+    assertArrayEquals(new byte[] {1, 2, 3, 42}, Files.readAllBytes(file.toPath()));
   }
 }
