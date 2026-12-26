@@ -71,19 +71,33 @@ public class IndexRowUtils {
   }
 
   public static HoodieRecord convertToHoodieRecord(long instantMillis, RowData indexRow, HoodieWriteConfig dataWriteConfig) {
+    return convertToHoodieRecord(instantMillis, indexRow, dataWriteConfig,
+        getRecordKey(indexRow), getPartition(indexRow));
+  }
+
+  /**
+   * Converts an index row to a {@link HoodieRecord} using already decoded record key and partition
+   * path values, so callers that process many rows can decode each string once.
+   */
+  public static HoodieRecord convertToHoodieRecord(
+      long instantMillis,
+      RowData indexRow,
+      HoodieWriteConfig dataWriteConfig,
+      String recordKey,
+      String partition) {
     if (indexRow.getByte(INDEX_TYPE_ORD) == RLI_TYPE) {
       switch (indexRow.getRowKind()) {
         case INSERT:
           return HoodieMetadataPayload.createRecordIndexUpdate(
-              String.valueOf(indexRow.getString(KEY_ORD)),
-              String.valueOf(indexRow.getString(PARTITION_ORD)),
+              recordKey,
+              partition,
               String.valueOf(indexRow.getString(FILE_ID_ORD)),
               instantMillis,
               dataWriteConfig.getWritesFileIdEncoding());
         case DELETE:
           return HoodieMetadataPayload.createRecordIndexDelete(
-              String.valueOf(indexRow.getString(KEY_ORD)),
-              String.valueOf(indexRow.getString(PARTITION_ORD)),
+              recordKey,
+              partition,
               dataWriteConfig.isRecordLevelIndexEnabled());
         default:
           throw new HoodieException("Unsupported operation type for index row: " + indexRow.getRowKind());

@@ -52,7 +52,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 
 /**
  * A Flink stream writing function that handles writing index records to the metadata table.
@@ -85,7 +85,7 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
    */
   private transient HoodieFlinkTable<?> flinkTable;
 
-  private transient Function<RowData, String> dedupKeyExtractor;
+  private transient BiFunction<String, String, String> dedupKeyExtractor;
 
   public IndexWriteFunction(Configuration conf) {
     super(conf, true);
@@ -100,7 +100,7 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
         config.get(FlinkOptions.INDEX_RLI_WRITE_BUFFER_SIZE) * 1024 * 1024);
     this.indexDataBuffer = new SequentialRowDataBuffer(IndexRowUtils.INDEX_ROW_TYPE, memorySegmentPool);
     this.dedupKeyExtractor = this.writeClient.getConfig().isRecordLevelIndexEnabled()
-        ? IndexWriteFunction::getPartitionedDedupKey : IndexRowUtils::getRecordKey;
+        ? IndexWriteFunction::getPartitionedDedupKey : (recordKey, partition) -> recordKey;
   }
 
   @Override
@@ -164,17 +164,19 @@ public class IndexWriteFunction extends AbstractStreamWriteFunction<RowData> {
     long currentInstantMillis = HoodieMetadataPayload.parseRecordIndexInstantTime(this.currentInstant);
     while (rowItr.hasNext()) {
       RowData indexRow = rowItr.next();
+      // Decode the strings once; the iterator reuses the same row object across iterations.
+      String recordKey = IndexRowUtils.getRecordKey(indexRow);
+      String partition = IndexRowUtils.getPartition(indexRow);
       keyAndRecordMap.put(
-          dedupKeyExtractor.apply(indexRow),
-          IndexRowUtils.convertToHoodieRecord(currentInstantMillis, indexRow, writeConfig));
-      dataPartitions.add(IndexRowUtils.getPartition(indexRow));
+          dedupKeyExtractor.apply(recordKey, partition),
+          IndexRowUtils.convertToHoodieRecord(currentInstantMillis, indexRow, writeConfig, recordKey, partition));
+      dataPartitions.add(partition);
     }
     return Pair.of(new ArrayList<>(keyAndRecordMap.values()), dataPartitions);
   }
 
-  private static String getPartitionedDedupKey(RowData indexRow) {
-    String recordKey = IndexRowUtils.getRecordKey(indexRow);
-    return IndexRowUtils.getPartition(indexRow) + "/" + recordKey;
+  private static String getPartitionedDedupKey(String recordKey, String partition) {
+    return partition + "/" + recordKey;
   }
 
   @Override
