@@ -178,6 +178,79 @@ class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
     assertEquals(2, readStats.getNumUpdates());
   }
 
+  /**
+   * A delete with no ordering value, as the delete operation and SQL DELETE write it, removes the
+   * base record whatever its ordering value. A record written after that delete in a later log block
+   * must therefore replace the deleted base record even when its ordering value is lower.
+   */
+  @Test
+  void readWithEventTimeOrderingAndUpsertAfterCommitTimeDelete() throws IOException {
+    HoodieReadStats readStats = new HoodieReadStats();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    StorageConfiguration<?> storageConfiguration = mock(StorageConfiguration.class);
+    HoodieReaderContext<IndexedRecord> readerContext = new HoodieAvroReaderContext(storageConfiguration, tableConfig, Option.empty(), Option.empty());
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer = buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
+        RecordMergeMode.EVENT_TIME_ORDERING, Collections.singletonList("ts"), Option.of(Pair.of("counter", "3")));
+
+    // base records carry ts 1
+    fileGroupRecordBuffer.setBaseFileIterator(ClosableIterator.wrap(Arrays.asList(testRecord1, testRecord2, testRecord3).iterator()));
+
+    // record 2 is deleted without an ordering value
+    HoodieDeleteBlock deleteBlock = mock(HoodieDeleteBlock.class);
+    mockDeleteRecords(deleteBlock, DeleteRecord.create("2", ""));
+    // then written again with ts 0, lower than the deleted base record
+    HoodieDataBlock dataBlock = mock(HoodieDataBlock.class);
+    when(dataBlock.getSchema()).thenReturn(SCHEMA);
+    when(dataBlock.getEngineRecordIterator(readerContext)).thenReturn(ClosableIterator.wrap(Collections.singletonList(testRecord2EarlierUpdate).iterator()));
+
+    fileGroupRecordBuffer.processDeleteBlock(deleteBlock);
+    fileGroupRecordBuffer.processDataBlock(dataBlock, Option.empty());
+
+    List<IndexedRecord> actualRecords = getActualRecords(fileGroupRecordBuffer);
+    assertEquals(Arrays.asList(testRecord1, testRecord2EarlierUpdate, testRecord3), actualRecords);
+  }
+
+  /**
+   * A delete that comes after a delete with no ordering value removes every base record with the key,
+   * even when its own ordering value is lower than theirs.
+   */
+  @ParameterizedTest
+  // With 1 byte of memory the applied deletes spill to disk
+  @ValueSource(longs = {1073741824L, 1L})
+  void deleteAfterCommitTimeDeleteAppliesToEveryBaseRecordWithTheKey(long maxMemoryForMerge) throws IOException {
+    HoodieReadStats readStats = new HoodieReadStats();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    StorageConfiguration<?> storageConfiguration = mock(StorageConfiguration.class);
+    HoodieReaderContext<IndexedRecord> readerContext = new HoodieAvroReaderContext(storageConfiguration, tableConfig, Option.empty(), Option.empty());
+    // Sets the schema handler on the reader context
+    buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
+        RecordMergeMode.EVENT_TIME_ORDERING, Collections.singletonList("ts"), Option.empty()).close();
+    TypedProperties props = new TypedProperties();
+    props.setProperty(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), String.valueOf(maxMemoryForMerge));
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer = buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
+        RecordMergeMode.EVENT_TIME_ORDERING, Collections.singletonList("ts"), props, Option.empty());
+
+    // two base records share key 2, both with ts 1
+    fileGroupRecordBuffer.setBaseFileIterator(ClosableIterator.wrap(
+        Arrays.asList(testRecord2, testRecord1, createTestRecord("2", 4, 1L)).iterator()));
+
+    HoodieDeleteBlock deleteBlock1 = mock(HoodieDeleteBlock.class);
+    mockDeleteRecords(deleteBlock1, DeleteRecord.create("2", ""));
+    HoodieDeleteBlock deleteBlock2 = mock(HoodieDeleteBlock.class);
+    mockDeleteRecords(deleteBlock2, DeleteRecord.create("2", "", 0L));
+    fileGroupRecordBuffer.processDeleteBlock(deleteBlock1);
+    fileGroupRecordBuffer.processDeleteBlock(deleteBlock2);
+
+    assertEquals(Collections.singletonList(testRecord1), getActualRecords(fileGroupRecordBuffer));
+    fileGroupRecordBuffer.close();
+  }
+
   @ParameterizedTest
   @CsvSource({
       "9, false, false",
