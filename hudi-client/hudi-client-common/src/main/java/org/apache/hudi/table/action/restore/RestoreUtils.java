@@ -23,12 +23,32 @@ import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.exception.HoodieRollbackException;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.rollback.RestorePlanActionExecutor;
 
 import java.io.IOException;
+import java.util.Collection;
+import java.util.Set;
 
 public class RestoreUtils {
+
+  /**
+   * Validates that none of the commits planned to be rolled back by a restore is savepointed.
+   * Savepoints must be deleted explicitly before their commits can be rolled back.
+   *
+   * @param table              the table being restored
+   * @param instantsToRollback requested times of the instants planned to be rolled back
+   */
+  public static void validateSavepointRollbacks(HoodieTable table, Collection<String> instantsToRollback) {
+    Set<String> savepointTimestamps = table.getSavepointTimestamps();
+    for (String instantTime : instantsToRollback) {
+      if (savepointTimestamps.contains(instantTime)) {
+        throw new HoodieRollbackException(
+            "Could not rollback a savepointed commit. Delete savepoint first before rolling back " + instantTime);
+      }
+    }
+  }
 
   /**
    * Get Latest version of Restore plan corresponding to a restore instant.

@@ -32,6 +32,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.BaseActionExecutor;
+import org.apache.hudi.table.action.restore.RestoreUtils;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -100,6 +101,10 @@ public class RestorePlanActionExecutor<T, I, K, O> extends BaseActionExecutor<T,
             .map(entry -> new HoodieInstantInfo(entry.requestedTime(), entry.getAction()))
             .collect(Collectors.toList());
       }
+      // Fail before persisting the restore request, so a rejected restore leaves the table and timeline untouched.
+      RestoreUtils.validateSavepointRollbacks(table, instantsToRollback.stream()
+          .map(HoodieInstantInfo::getCommitTime)
+          .collect(Collectors.toList()));
       HoodieRestorePlan restorePlan = new HoodieRestorePlan(instantsToRollback, LATEST_RESTORE_PLAN_VERSION, savepointToRestoreTimestamp);
       table.getActiveTimeline().saveToRestoreRequested(restoreInstant, restorePlan);
       table.getMetaClient().reloadActiveTimeline();
