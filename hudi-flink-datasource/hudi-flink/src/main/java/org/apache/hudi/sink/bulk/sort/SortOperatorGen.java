@@ -316,6 +316,22 @@ public class SortOperatorGen {
         .append("      target.put(offset + i, (byte) 0);\n")
         .append("    }\n")
         .append("  }\n")
+        .append("  private static void putStringNormalizedKey(org.apache.flink.table.data.StringData value, ")
+        .append("org.apache.flink.core.memory.MemorySegment target, int offset, int numBytes) {\n")
+        .append("    if (!(value instanceof org.apache.flink.table.data.binary.BinaryStringData)) {\n")
+        .append("      putBytesNormalizedKey(value.toBytes(), target, offset, numBytes);\n")
+        .append("      return;\n")
+        .append("    }\n")
+        .append("    org.apache.flink.table.data.binary.BinaryStringData binary = ")
+        .append("(org.apache.flink.table.data.binary.BinaryStringData) value;\n")
+        // Copy the common case in one operation. Flink handles segment boundaries and zero padding.
+        .append("    if (binary.getSegments().length == 1 && binary.getSizeInBytes() >= numBytes) {\n")
+        .append("      binary.getSegments()[0].copyTo(binary.getOffset(), target, offset, numBytes);\n")
+        .append("    } else {\n")
+        .append("      org.apache.flink.table.runtime.operators.sort.SortUtil")
+        .append(".putStringNormalizedKey(binary, target, offset, numBytes);\n")
+        .append("    }\n")
+        .append("  }\n")
         .append("  private static void putBytesNormalizedKey(byte[] bytes, ")
         .append("org.apache.flink.core.memory.MemorySegment target, int offset, int numBytes) {\n")
         .append("    int len = java.lang.Math.min(bytes.length, numBytes);\n")
@@ -459,7 +475,7 @@ public class SortOperatorGen {
             + valueBytes + ");";
       case CHAR:
       case VARCHAR:
-        return "putBytesNormalizedKey(rowData.getString(" + sortIndex + ").toBytes(), target, " + offset + ", "
+        return "putStringNormalizedKey(rowData.getString(" + sortIndex + "), target, " + offset + ", "
             + valueBytes + ");";
       case BINARY:
       case VARBINARY:
