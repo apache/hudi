@@ -79,6 +79,10 @@ public abstract class BaseRestoreActionExecutor<T, I, K, O> extends BaseActionEx
       List<HoodieInstant> instantsToRollback = getInstantsToRollback(restoreInstant.get());
       ValidationUtils.checkArgument(restoreInstant.get().getState().equals(HoodieInstant.State.REQUESTED)
           || restoreInstant.get().getState().equals(HoodieInstant.State.INFLIGHT));
+      // Re-check before mutating the timeline, including when resuming an already persisted restore request.
+      RestoreUtils.validateSavepointRollbacks(table, instantsToRollback.stream()
+          .map(HoodieInstant::requestedTime)
+          .collect(Collectors.toList()));
       Map<String, List<HoodieRollbackMetadata>> instantToMetadata = new HashMap<>();
       if (restoreInstant.get().isRequested()) {
         table.getActiveTimeline().transitionRestoreRequestedToInflight(restoreInstant.get());
