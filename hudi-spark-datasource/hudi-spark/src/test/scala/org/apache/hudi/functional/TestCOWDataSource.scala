@@ -2768,6 +2768,16 @@ class TestCOWDataSource extends HoodieSparkClientTestBase with ScalaAssertionSup
       val stats = m.getHoodieWriteStat.asScala
       (stats.map(_.getNumInserts).sum, stats.map(_.getNumUpdateWrites).sum, stats.map(_.getNumDeletes).sum)
     })
+
+    if (populateMetaFields) {
+      // an untouched record keeps its commit time and takes the name of the file it is rewritten into
+      val Seq(first, second) = commits.map(_._1)
+      val Seq(p1File, p2File) = Seq("p1", "p2").map(p => latestFileSlices(basePath, p).head.getBaseFile.get.getFileName)
+      assertEquals(Seq(("1", second, p1File), ("3", first, p1File), ("4", first, p1File), ("5", second, p2File), ("7", second, p1File)),
+        spark.read.format("hudi").load(basePath)
+          .select("id", HoodieRecord.COMMIT_TIME_METADATA_FIELD, HoodieRecord.FILENAME_METADATA_FIELD).collect()
+          .map(r => (r.getString(0), r.getString(1), r.getString(2))).toSeq.sorted)
+    }
   }
 
   /**
@@ -2934,7 +2944,7 @@ class TestCOWDataSource extends HoodieSparkClientTestBase with ScalaAssertionSup
       HoodieWriteConfig.MERGE_ALLOW_DUPLICATE_ON_INSERTS_ENABLE.key -> allowDuplicateOnInserts.toString,
       HoodieWriteConfig.COMBINE_BEFORE_INSERT.key -> combineBeforeInsert.toString)
     writeRecords(spark, basePath, (1 to 4).map(i => rec(s"$i", 1, "p1", s"a$i")), INSERT_OPERATION_OPT_VAL, opts)
-    writeRecords(spark, basePath, Seq(rec("1", 2, "p1", "x1"), rec("5", 2, "p1", "e5"), rec("5", 3, "p1", "f5")),
+    writeRecords(spark, basePath, Seq(rec("1", 2, "p1", "x1"), rec("5", 3, "p1", "f5"), rec("5", 2, "p1", "e5")),
       INSERT_OPERATION_OPT_VAL, opts)
 
     val untouched = Seq(tableRow("2", "p1", 1, "a2"), tableRow("3", "p1", 1, "a3"), tableRow("4", "p1", 1, "a4"))
@@ -2960,7 +2970,7 @@ class TestCOWDataSource extends HoodieSparkClientTestBase with ScalaAssertionSup
     upsertUpdatesEveryCopyOfADuplicatedKey(indexType, sortMode, classOf[HoodieWriteMergeHandle[_, _, _, _]].getName)
 
   @Disabled("FileGroupReaderBasedMergeHandle updates only the first copy of a key that a base file holds more than once, "
-    + "where an upsert must update every copy")
+    + "where HoodieWriteMergeHandle updates every copy; which of the two an upsert should do is not decided")
   @ParameterizedTest
   @CsvSource(value = Array("BLOOM,GLOBAL_SORT", "SIMPLE,PARTITION_SORT", "BLOOM,NONE"))
   def testUpsertUpdatesEveryCopyOfADuplicatedKeyWithTheDefaultMergeHandle(indexType: String, sortMode: String): Unit =
@@ -3040,10 +3050,11 @@ class TestCOWDataSource extends HoodieSparkClientTestBase with ScalaAssertionSup
     writeRecords(spark, basePath, (10 to 14).map(i => rec(s"$i", 4, "p2", s"a$i")), operation, sizingOpts)
     val sizingStats = lastCommitStats(basePath)
     assertEquals(CommitCounts("commit", 5, 0, 0), commitCounts(sizingStats))
-    assertEquals(sizingStats.fileIds + p2BaseFile.getFileId, latestFileIds(basePath, "p2"))
+    assertTrue(sizingStats.fileIds.contains(p2BaseFile.getFileId), sizingStats.fileIds.toString)
+    assertEquals(sizingStats.fileIds, latestFileIds(basePath, "p2"))
     val p2RowCounts = latestFileSlices(basePath, "p2")
       .map(slice => slice.getFileId -> spark.read.parquet(slice.getBaseFile.get.getPath).count()).toMap
-    assertTrue(p2RowCounts(p2BaseFile.getFileId) <= 3, p2RowCounts.toString)
+    assertTrue(Set(2L, 3L).contains(p2RowCounts(p2BaseFile.getFileId)), p2RowCounts.toString)
     assertEquals(6L, p2RowCounts.values.sum)
     val key1 = if (operation == "upsert") tableRow("1", "p1", 2, "b1") else tableRow("1", "p1", 1, "a1")
     assertEquals(Seq(key1, tableRow("10", "p2", 4, "a10"), tableRow("11", "p2", 4, "a11"), tableRow("12", "p2", 4, "a12"),
