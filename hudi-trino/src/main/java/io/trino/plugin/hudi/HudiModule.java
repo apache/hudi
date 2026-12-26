@@ -18,6 +18,7 @@ import com.google.inject.Module;
 import com.google.inject.Scopes;
 import io.trino.filesystem.cache.CacheKeyProvider;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.base.security.ConnectorAccessControlModule;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.plugin.hive.HideDeltaLakeTables;
 import io.trino.plugin.hive.HiveNodePartitioningProvider;
@@ -44,6 +45,8 @@ public class HudiModule
         configBinder(binder).bindConfig(HudiConfig.class);
 
         binder.bind(boolean.class).annotatedWith(HideDeltaLakeTables.class).toInstance(false);
+
+        binder.install(new ConnectorAccessControlModule());
 
         newSetBinder(binder, SessionPropertiesProvider.class).addBinding().to(HudiSessionProperties.class).in(Scopes.SINGLETON);
         binder.bind(HudiTableProperties.class).in(Scopes.SINGLETON);

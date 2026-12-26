@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.filesystem.Location;
+import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.plugin.hive.HivePlugin;
 import io.trino.plugin.hudi.testing.TpchHudiTablesInitializer;
 import io.trino.testing.AbstractTestQueryFramework;
@@ -28,6 +29,8 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.testing.QueryAssertions.copyTpchTables;
@@ -35,6 +38,7 @@ import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.tpch.TpchTable.NATION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestHudiSharedMetastore
         extends AbstractTestQueryFramework
@@ -57,24 +61,24 @@ final class TestHudiSharedMetastore
         Path dataDirectory = queryRunner.getCoordinator().getBaseDataDir().resolve("hudi_data");
         dataDirectory.toFile().deleteOnExit();
 
+        // All catalogs share the same file metastore.
+        Map<String, String> metastore = ImmutableMap.of(
+                "hive.metastore", "file",
+                "hive.metastore.catalog.dir", dataDirectory.toString(),
+                "fs.hadoop.enabled", "true");
         queryRunner.installPlugin(new TestingHudiPlugin());
-        queryRunner.createCatalog(
-                "hudi",
-                "hudi",
-                ImmutableMap.of(
-                        "hive.metastore", "file",
-                        "hive.metastore.catalog.dir", dataDirectory.toString(),
-                        "fs.hadoop.enabled", "true"));
+        queryRunner.createCatalog("hudi", "hudi", metastore);
+        queryRunner.createCatalog("hudi_read_only", "hudi", ImmutableMap.<String, String>builder()
+                .putAll(metastore)
+                .put("hudi.security", "read-only")
+                .buildOrThrow());
+        queryRunner.createCatalog("hudi_system", "hudi", ImmutableMap.<String, String>builder()
+                .putAll(metastore)
+                .put("hudi.security", "system")
+                .buildOrThrow());
 
         queryRunner.installPlugin(new HivePlugin());
-        queryRunner.createCatalog(
-                "hive",
-                "hive",
-                ImmutableMap.of(
-                        // Intentionally sharing the file metastore directory with Hudi
-                        "hive.metastore", "file",
-                        "hive.metastore.catalog.dir", dataDirectory.toString(),
-                        "fs.hadoop.enabled", "true"));
+        queryRunner.createCatalog("hive", "hive", metastore);
 
         queryRunner.execute("CREATE SCHEMA hive.default");
 
@@ -195,6 +199,42 @@ final class TestHudiSharedMetastore
                     assertViewMetadata(reader, viewName, "a");
                 }
             }
+        }
+    }
+
+    @Test
+    void testReadOnlySharedView()
+    {
+        try (TestView view = new TestView(getQueryRunner()::execute, "hive.default.shared_view", "SELECT 1 a")) {
+            String viewName = view.getName().substring("hive.default.".length());
+            String readOnlyView = "hudi_read_only.default." + viewName;
+            assertQuery("SELECT * FROM " + readOnlyView, "VALUES 1");
+            assertViewMetadata("hudi_read_only", viewName, "a");
+            assertQueryFails("CREATE VIEW " + readOnlyView + "_new AS SELECT 1 a", "Access Denied: Cannot create view .*");
+            assertQueryFails("CREATE OR REPLACE VIEW " + readOnlyView + " AS SELECT 2 a", "Access Denied: Cannot create view .*");
+            assertQueryFails("COMMENT ON VIEW " + readOnlyView + " IS 'changed'", "Access Denied: Cannot comment view .*");
+            assertQueryFails("COMMENT ON COLUMN " + readOnlyView + ".a IS 'changed'", "Access Denied: Cannot comment column .*");
+            assertQueryFails("DROP VIEW " + readOnlyView, "Access Denied: Cannot drop view .*");
+            assertQuery("SELECT * FROM " + view.getName(), "VALUES 1");
+        }
+    }
+
+    @Test
+    void testSystemSecurity()
+    {
+        HudiConnector connector = (HudiConnector) getQueryRunner().getCoordinator().getConnector("hudi_system");
+        assertThatThrownBy(connector::getAccessControl).isInstanceOf(UnsupportedOperationException.class);
+        String viewName = "system_view_" + randomNameSuffix();
+        String view = "hudi_system.default." + viewName;
+        assertUpdate("CREATE VIEW " + view + " SECURITY INVOKER AS SELECT 1 a");
+        try {
+            assertQuery("SELECT * FROM " + view, "VALUES 1");
+            assertThat(connector.getInjector().getInstance(HiveMetastoreFactory.class)
+                    .createMetastore(Optional.empty())
+                    .getTable("default", viewName).orElseThrow().getOwner()).isEmpty();
+        }
+        finally {
+            assertUpdate("DROP VIEW " + view);
         }
     }
 
