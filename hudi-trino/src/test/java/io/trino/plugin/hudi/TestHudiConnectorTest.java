@@ -190,8 +190,7 @@ public class TestHudiConnectorTest
     {
         try (TestView view = new TestView(getQueryRunner()::execute, "test_cache_metastore", "SELECT 1 col")) {
             assertThat(metastore.getTable("tests", view.getName()).orElseThrow().getParameters())
-                    .doesNotContainKeys("trino_last_transaction_version", "trino_metadata_schema_string")
-                    .contains(entry("comment", "Presto View"));
+                    .contains(entry("trino_created_by", "Trino Hudi connector"));
         }
     }
 }

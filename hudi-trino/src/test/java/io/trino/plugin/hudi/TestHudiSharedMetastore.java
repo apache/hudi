@@ -170,36 +170,15 @@ final class TestHudiSharedMetastore
     @Test
     void testHudiSelectFromHiveView()
     {
-        try (TestView view = new TestView(getQueryRunner()::execute, "hive.default.hive_view", "SELECT * FROM hive.default.region")) {
-            String viewName = view.getName().substring("hive.default.".length());
-            assertQuery("SELECT * FROM hudi.default." + viewName, "SELECT * FROM region");
-            assertViewMetadata("hudi", viewName, "regionkey", "name", "comment");
-        }
+        assertSharedView("hive", "hudi", "SELECT * FROM hive.default.region", "SELECT * FROM region", "regionkey", "name", "comment");
+        assertSharedView("hive", "hudi", "SELECT 1 a", "VALUES 1", "a");
     }
 
     @Test
     void testHiveSelectFromHudiView()
     {
-        try (TestView view = new TestView(getQueryRunner()::execute, "hudi.default.hudi_view", "SELECT nationkey, name, regionkey, comment FROM hudi.default.nation")) {
-            String viewName = view.getName().substring("hudi.default.".length());
-            assertQuery("SELECT * FROM hive.default." + viewName, "SELECT * FROM nation");
-            assertViewMetadata("hive", viewName, "nationkey", "name", "regionkey", "comment");
-        }
-    }
-
-    @Test
-    void testSharedLiteralViews()
-    {
-        for (String catalog : List.of("hudi", "hive")) {
-            String prefix = catalog + ".default.";
-            try (TestView view = new TestView(getQueryRunner()::execute, prefix + "literal_view", "SELECT 1 a")) {
-                String viewName = view.getName().substring(prefix.length());
-                for (String reader : List.of("hudi", "hive")) {
-                    assertQuery("SELECT * FROM " + reader + ".default." + viewName, "VALUES 1");
-                    assertViewMetadata(reader, viewName, "a");
-                }
-            }
-        }
+        assertSharedView("hudi", "hive", "SELECT nationkey, name, regionkey, comment FROM hudi.default.nation", "SELECT * FROM nation", "nationkey", "name", "regionkey", "comment");
+        assertSharedView("hudi", "hive", "SELECT 1 a", "VALUES 1", "a");
     }
 
     @Test
@@ -235,6 +214,18 @@ final class TestHudiSharedMetastore
         }
         finally {
             assertUpdate("DROP VIEW " + view);
+        }
+    }
+
+    private void assertSharedView(String creator, String reader, String sql, String expected, String... columns)
+    {
+        String prefix = creator + ".default.";
+        try (TestView view = new TestView(getQueryRunner()::execute, prefix + "shared_view", sql)) {
+            String viewName = view.getName().substring(prefix.length());
+            for (String catalog : List.of(creator, reader)) {
+                assertQuery("SELECT * FROM " + catalog + ".default." + viewName, expected);
+                assertViewMetadata(catalog, viewName, columns);
+            }
         }
     }
 
