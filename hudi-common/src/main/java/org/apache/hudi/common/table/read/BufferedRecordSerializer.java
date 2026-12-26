@@ -68,6 +68,7 @@ public class BufferedRecordSerializer<T> implements CustomSerializer<BufferedRec
         }
         HoodieOperation operation = record.getHoodieOperation();
         output.writeByte(operation == null ? -1 : operation.getValue());
+        output.writeBoolean(record.isAfterCommitTimeOrderingDelete());
         kryo.writeClassAndObject(output, record.getOrderingValue());
 
         byte[] recordBytes = record.getRecord() == null ? new byte[0] : recordSerializer.serialize(record.getRecord());
@@ -87,6 +88,7 @@ public class BufferedRecordSerializer<T> implements CustomSerializer<BufferedRec
         }
         byte hoodieOperationValue = input.readByte();
         HoodieOperation operation = hoodieOperationValue == -1 ? null : HoodieOperation.fromValue(hoodieOperationValue);
+        boolean afterCommitTimeOrderingDelete = input.readBoolean();
         Comparable orderingValue = (Comparable) kryo.readClassAndObject(input);
 
         T record;
@@ -97,7 +99,7 @@ public class BufferedRecordSerializer<T> implements CustomSerializer<BufferedRec
         } else {
           record = recordSerializer.deserialize(input.readBytes(recordLength), schemaId);
         }
-        return new BufferedRecord<>(recordKey, orderingValue, record, schemaId, operation);
+        return new BufferedRecord<>(recordKey, orderingValue, record, schemaId, operation, afterCommitTimeOrderingDelete);
       }
     }
   }

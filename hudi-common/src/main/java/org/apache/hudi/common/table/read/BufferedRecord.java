@@ -23,7 +23,6 @@ import org.apache.hudi.common.model.HoodieOperation;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.OrderingValues;
 
-import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -38,7 +37,6 @@ import java.util.function.UnaryOperator;
  *
  * @param <T> The type of the engine specific row.
  */
-@AllArgsConstructor
 @Getter
 public class BufferedRecord<T> implements Serializable {
 
@@ -49,9 +47,29 @@ public class BufferedRecord<T> implements Serializable {
   @Nullable
   @Setter
   private HoodieOperation hoodieOperation;
+  /**
+   * Whether this record comes after a delete with no ordering value for the same key in the log files.
+   * Such a delete removes every older version of the record, the base file record included, so this
+   * record replaces the base file record whatever their ordering values.
+   */
+  private boolean afterCommitTimeOrderingDelete;
 
   public BufferedRecord() {
     this(null, null, null, null, null);
+  }
+
+  public BufferedRecord(String recordKey, Comparable orderingValue, T record, Integer schemaId, @Nullable HoodieOperation hoodieOperation) {
+    this(recordKey, orderingValue, record, schemaId, hoodieOperation, false);
+  }
+
+  public BufferedRecord(String recordKey, Comparable orderingValue, T record, Integer schemaId, @Nullable HoodieOperation hoodieOperation,
+                        boolean afterCommitTimeOrderingDelete) {
+    this.recordKey = recordKey;
+    this.orderingValue = orderingValue;
+    this.record = record;
+    this.schemaId = schemaId;
+    this.hoodieOperation = hoodieOperation;
+    this.afterCommitTimeOrderingDelete = afterCommitTimeOrderingDelete;
   }
 
   public boolean isDelete() {
@@ -64,6 +82,14 @@ public class BufferedRecord<T> implements Serializable {
 
   public boolean isCommitTimeOrderingDelete() {
     return isDelete() && OrderingValues.isDefault(orderingValue);
+  }
+
+  /**
+   * Marks this record as coming after a delete with no ordering value, see {@link #afterCommitTimeOrderingDelete}.
+   */
+  public BufferedRecord<T> markAfterCommitTimeOrderingDelete() {
+    this.afterCommitTimeOrderingDelete = true;
+    return this;
   }
 
   public BufferedRecord<T> toBinary(RecordContext<T> recordContext) {
@@ -114,11 +140,12 @@ public class BufferedRecord<T> implements Serializable {
     }
     BufferedRecord<?> that = (BufferedRecord<?>) o;
     return Objects.equals(recordKey, that.recordKey) && Objects.equals(orderingValue, that.orderingValue)
-        && Objects.equals(record, that.record) && Objects.equals(schemaId, that.schemaId) && hoodieOperation == that.hoodieOperation;
+        && Objects.equals(record, that.record) && Objects.equals(schemaId, that.schemaId) && hoodieOperation == that.hoodieOperation
+        && afterCommitTimeOrderingDelete == that.afterCommitTimeOrderingDelete;
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(recordKey, orderingValue, record, schemaId, hoodieOperation);
+    return Objects.hash(recordKey, orderingValue, record, schemaId, hoodieOperation, afterCommitTimeOrderingDelete);
   }
 }

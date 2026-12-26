@@ -212,7 +212,8 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
    * A copy of the delete, with its row if it has one, as the merge can modify the record it is given.
    */
   protected static <T> BufferedRecord<T> copy(BufferedRecord<T> delete) {
-    return new BufferedRecord<>(delete.getRecordKey(), delete.getOrderingValue(), delete.getRecord(), delete.getSchemaId(), delete.getHoodieOperation());
+    return new BufferedRecord<>(delete.getRecordKey(), delete.getOrderingValue(), delete.getRecord(), delete.getSchemaId(), delete.getHoodieOperation(),
+        delete.isAfterCommitTimeOrderingDelete());
   }
 
   @Override

@@ -1040,6 +1040,53 @@ class TestMORDataSource extends HoodieSparkClientTestBase with SparkDatasetMixin
     checkAnswer((1, "a0", 12, 101, false), readOpts)
   }
 
+  /**
+   * A delete operation carries no ordering value, so it removes the row whatever the row's ordering
+   * value. A later upsert of the same key writes a new row, even with a lower ordering value than
+   * the deleted one, as on a copy-on-write table. Merge on read must not bring the deleted row back
+   * from the base file, before or after compaction.
+   */
+  @ParameterizedTest
+  @CsvSource(Array("COPY_ON_WRITE,AVRO", "MERGE_ON_READ,AVRO", "MERGE_ON_READ,SPARK"))
+  def testUpsertAfterDeleteWithLowerOrderingValue(tableType: String, recordType: HoodieRecordType): Unit = {
+    val (writeOpts, readOpts) = getWriterReaderOpts(recordType)
+    val opts = writeOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+      RECORDKEY_FIELD.key -> "id",
+      PARTITIONPATH_FIELD.key -> "",
+      HoodieTableConfig.ORDERING_FIELDS.key -> "version",
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> RecordMergeMode.EVENT_TIME_ORDERING.name)
+    val _spark = spark
+    import _spark.implicits._
+
+    def write(rows: Seq[(Int, String, Int)], operation: String, extraOpts: Map[String, String] = Map.empty): Unit = {
+      rows.toDF("id", "name", "version").write.format("hudi")
+        .options(opts ++ extraOpts)
+        .option(OPERATION.key, operation)
+        .mode(SaveMode.Append)
+        .save(basePath)
+    }
+
+    def read(): Seq[(Int, String, Int)] = spark.read.format("hudi").options(readOpts).load(basePath)
+      .select("id", "name", "version").collect()
+      .map(r => (r.getInt(0), r.getString(1), r.getInt(2))).toSeq.sorted
+
+    write(Seq((1, "a", 100), (2, "b", 100)), INSERT_OPERATION_OPT_VAL)
+    write(Seq((1, "a", 100)), DELETE_OPERATION_OPT_VAL)
+    assertEquals(Seq((2, "b", 100)), read())
+
+    // key 1 comes back with a lower ordering value than the deleted row
+    write(Seq((1, "c", 90)), UPSERT_OPERATION_OPT_VAL)
+    assertEquals(Seq((1, "c", 90), (2, "b", 100)), read())
+
+    if (tableType == HoodieTableType.MERGE_ON_READ.name) {
+      write(Seq((2, "b", 100)), UPSERT_OPERATION_OPT_VAL, Map(
+        HoodieCompactionConfig.INLINE_COMPACT.key -> "true",
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"))
+      assertEquals(Seq((1, "c", 90), (2, "b", 100)), read())
+    }
+  }
+
   private def writeData(data: (Int, String, Int, Int, Boolean), opts: Map[String, String]): Unit = {
     val _spark = spark
     import _spark.implicits._
