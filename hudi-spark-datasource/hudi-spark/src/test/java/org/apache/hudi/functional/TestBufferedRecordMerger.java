@@ -69,6 +69,7 @@ import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -90,6 +91,7 @@ import static org.apache.hudi.common.table.HoodieTableConfig.PARTIAL_UPDATE_UNAV
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -294,6 +296,49 @@ class TestBufferedRecordMerger extends SparkClientFunctionalTestHarness {
       assertEquals(500, finalResult.getRecord().getLong(4));
     } else if (updateMode == PartialUpdateMode.FILL_UNAVAILABLE) {
       assertEquals("Older City", finalResult.getRecord().getString(3));
+    }
+  }
+
+  /**
+   * Records written after a delete with no ordering value replace the base record, even when their ordering
+   * values are lower. This holds for a second record as well, whichever of the two has the higher ordering value.
+   */
+  @ParameterizedTest
+  @CsvSource({
+      ", true",
+      ", false",
+      "IGNORE_DEFAULTS, true",
+      "IGNORE_DEFAULTS, false",
+      "FILL_UNAVAILABLE, true",
+      "FILL_UNAVAILABLE, false"
+  })
+  void testRecordsAfterCommitTimeOrderingDeleteReplaceBaseRecord(PartialUpdateMode updateMode, boolean secondIsHigher) throws IOException {
+    if (updateMode == PartialUpdateMode.FILL_UNAVAILABLE) {
+      props.put(
+          HoodieTableConfig.RECORD_MERGE_PROPERTY_PREFIX + PARTIAL_UPDATE_UNAVAILABLE_VALUE,
+          IGNORE_MARKERS_VALUE);
+    }
+    BufferedRecordMerger<InternalRow> merger = createMerger(readerContext, EVENT_TIME_ORDERING, Option.ofNullable(updateMode));
+    BufferedRecord<InternalRow> base = new BufferedRecord<>(
+        RECORD_KEY, ORDERING_VALUE, createFullRecord("base_id", "Base Name", 25, "Base City", 1000L), 1, null);
+    BufferedRecord<InternalRow> delete = new BufferedRecord<>(RECORD_KEY, OrderingValues.getDefault(), null, 1, HoodieOperation.DELETE);
+    BufferedRecord<InternalRow> first = new BufferedRecord<>(
+        RECORD_KEY, ORDERING_VALUE - 2, createFullRecord("first_id", "First Name", 30, "First City", 500L), 1, null);
+    BufferedRecord<InternalRow> second = new BufferedRecord<>(
+        RECORD_KEY, secondIsHigher ? ORDERING_VALUE - 1 : ORDERING_VALUE - 3,
+        createFullRecord("second_id", "Second Name", 0, IGNORE_MARKERS_VALUE, 0L), 1, null);
+
+    BufferedRecord<InternalRow> afterDelete = merger.deltaMerge(first, delete).get();
+    BufferedRecord<InternalRow> logRecord = merger.deltaMerge(second, afterDelete).orElse(afterDelete);
+    BufferedRecord<InternalRow> result = merger.finalMerge(base, logRecord);
+
+    assertSame(logRecord, result);
+    assertEquals(secondIsHigher ? "Second Name" : "First Name", result.getRecord().getString(1));
+    // The columns the second record leaves out come from the first record, not from the deleted base record
+    if (updateMode == PartialUpdateMode.IGNORE_DEFAULTS) {
+      assertEquals(30, result.getRecord().getInt(2));
+    } else if (updateMode == PartialUpdateMode.FILL_UNAVAILABLE) {
+      assertEquals("First City", result.getRecord().getString(3));
     }
   }
 

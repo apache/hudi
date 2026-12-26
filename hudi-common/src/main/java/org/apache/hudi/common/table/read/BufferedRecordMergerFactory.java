@@ -286,7 +286,7 @@ public class BufferedRecordMergerFactory {
       if (newerRecord.isDelete()) {
         return super.finalMerge(olderRecord, newerRecord);
       }
-      if (newerRecord.isCommitTimeOrderingDelete() || newerRecord.isAfterCommitTimeOrderingDelete()) {
+      if (newerRecord.isAfterCommitTimeOrderingDelete()) {
         return newerRecord;
       }
 
