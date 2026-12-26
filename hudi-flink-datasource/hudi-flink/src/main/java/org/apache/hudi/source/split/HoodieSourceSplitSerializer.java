@@ -56,6 +56,33 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
   @Override
   public byte[] serialize(HoodieSourceSplit obj) throws IOException {
     ByteArrayOutputStreamWithPos buffer = OUTPUT_BUFFER.get();
+    try {
+      writeSplit(obj, buffer);
+      return buffer.toByteArray();
+    } finally {
+      releaseBuffer(buffer);
+    }
+  }
+
+  /**
+   * Serializes the split and writes its byte length followed by its bytes to the given stream.
+   *
+   * <p>The serialized form is identical to {@link #serialize(HoodieSourceSplit)}. Callers that
+   * serialize many splits into one checkpoint stream can use this method to avoid allocating a
+   * byte array per split.
+   */
+  public void serialize(HoodieSourceSplit obj, DataOutputStream out) throws IOException {
+    ByteArrayOutputStreamWithPos buffer = OUTPUT_BUFFER.get();
+    try {
+      writeSplit(obj, buffer);
+      out.writeInt(buffer.size());
+      out.write(buffer.getBuf(), 0, buffer.size());
+    } finally {
+      releaseBuffer(buffer);
+    }
+  }
+
+  private void writeSplit(HoodieSourceSplit obj, ByteArrayOutputStreamWithPos buffer) throws IOException {
     try (DataOutputStream out = new DataOutputStream(buffer)) {
 
       // Serialize splitNum
@@ -139,13 +166,14 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
       }
 
       out.flush();
-      return buffer.toByteArray();
-    } finally {
-      if (buffer.getBuf().length > MAX_RETAINED_BUFFER_SIZE) {
-        OUTPUT_BUFFER.remove();
-      } else {
-        buffer.reset();
-      }
+    }
+  }
+
+  private static void releaseBuffer(ByteArrayOutputStreamWithPos buffer) {
+    if (buffer.getBuf().length > MAX_RETAINED_BUFFER_SIZE) {
+      OUTPUT_BUFFER.remove();
+    } else {
+      buffer.reset();
     }
   }
 
