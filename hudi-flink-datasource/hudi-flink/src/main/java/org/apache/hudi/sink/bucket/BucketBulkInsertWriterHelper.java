@@ -49,7 +49,7 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
 
   protected final int recordArity;
 
-  private String lastFileId; // for efficient code path
+  private StringData lastFileIdData; // for efficient code path
 
   public BucketBulkInsertWriterHelper(Configuration conf, HoodieTable<?, ?, ?, ?> hoodieTable, HoodieWriteConfig writeConfig,
                                       String instantTime, int taskPartitionId, long taskId, long taskEpochId, RowType rowType) {
@@ -62,8 +62,7 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
       RowData record = tuple.getRow(1, this.recordArity);
       String recordKey = keyGen.getRecordKey(record);
       String partitionPath = keyGen.getPartitionPath(record);
-      String fileId = tuple.getString(0).toString();
-      writeRecord(recordKey, partitionPath, fileId, record);
+      writeRecord(recordKey, partitionPath, tuple.getString(0), record);
     } catch (Throwable throwable) {
       IOException ioException = new IOException("Exception happened when bulk insert.", throwable);
       log.error("Global error thrown while trying to write records in HoodieRowDataCreateHandle", ioException);
@@ -74,13 +73,23 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
   protected void writeRecord(
       String recordKey,
       String partitionPath,
-      String fileId,
+      StringData fileIdData,
       RowData record) throws IOException {
-    if ((lastFileId == null) || !lastFileId.equals(fileId)) {
+    if (lastFileIdData == null || !fileIdData.equals(lastFileIdData)) {
+      String fileId = fileIdData.toString();
       handle = getRowCreateHandle(partitionPath, fileId);
-      lastFileId = fileId;
+      // Retain an independent copy because the source row may be reused by the caller.
+      lastFileIdData = StringData.fromString(fileId);
     }
     handle.write(recordKey, partitionPath, record);
+  }
+
+  protected void writeRecord(
+      String recordKey,
+      String partitionPath,
+      String fileId,
+      RowData record) throws IOException {
+    writeRecord(recordKey, partitionPath, StringData.fromString(fileId), record);
   }
 
   private HoodieRowDataCreateHandle getRowCreateHandle(String partitionPath, String fileId) throws IOException {
