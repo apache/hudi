@@ -65,7 +65,9 @@ public final class BufferedRandomAccessFile extends RandomAccessFile {
   private long currentPosition = 0L;
   private long validLastPosition = 0L;
   private long diskPosition = 0L;
-  private boolean isDirty = false;
+  // Exclusive end of buffered writes. A forward seek can move the cursor
+  // beyond this position without writing any more bytes.
+  private long dirtyEnd = 0L;
   private boolean isClosed = false;
   private boolean isEOF = false;
 
@@ -150,12 +152,12 @@ public final class BufferedRandomAccessFile extends RandomAccessFile {
    * @throws IOException
    */
   private void flushBuffer() throws IOException {
-    if (this.isDirty) {
+    if (this.dirtyEnd > 0) {
       alignDiskPositionToBufferStartIfNeeded();
-      int len = (int) (this.currentPosition - this.startPosition);
+      int len = (int) (this.dirtyEnd - this.startPosition);
       super.write(this.dataBuffer.array(), 0, len);
-      this.diskPosition = this.currentPosition;
-      this.isDirty = false;
+      this.diskPosition = this.dirtyEnd;
+      this.dirtyEnd = 0L;
     }
   }
 
@@ -210,6 +212,9 @@ public final class BufferedRandomAccessFile extends RandomAccessFile {
    */
   @Override
   public void seek(long pos) throws IOException {
+    if (pos < 0) {
+      throw new IOException("Negative seek offset");
+    }
     if (pos >= this.validLastPosition || pos < this.startPosition) {
       // seeking outside of current buffer -- flush and read
       this.flushBuffer();
@@ -242,7 +247,7 @@ public final class BufferedRandomAccessFile extends RandomAccessFile {
    */
   @Override
   public long length() throws IOException {
-    return Math.max(this.currentPosition, super.length());
+    return Math.max(this.dirtyEnd, super.length());
   }
 
   /**
@@ -369,7 +374,7 @@ public final class BufferedRandomAccessFile extends RandomAccessFile {
       int n = this.writeAtMost(b, off, len);
       off += n;
       len -= n;
-      this.isDirty = true;
+      this.dirtyEnd = this.currentPosition;
     }
   }
 
