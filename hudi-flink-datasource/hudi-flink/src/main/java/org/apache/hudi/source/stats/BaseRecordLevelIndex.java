@@ -182,6 +182,9 @@ public abstract class BaseRecordLevelIndex implements FlinkMetadataIndex {
    * filter2: `key1` in ('val1', 'val2', 'val3'), returns {"val1", "vale", "val3"}
    * filter3: `key1` = 'val1' OR `key1` = 'val2' or `key1` = 'val3', returns {"val1", "vale", "val3"}
    * filter4: `key1` = 'val1' AND `key2` in ('val2', 'val3'), returns {"key1:val1,key2:val2", "key1:val1,key2:val3"}
+   * <p>
+   * Returns an empty list if a record key has no literals, or if the number of keys exceeds {@code maxKeyNum}.
+   * The keys are counted before they are combined, so a query that exceeds the limit does not build all the combinations first.
    */
   @VisibleForTesting
   public static List<String> computeHoodieKeyFromFilters(
@@ -213,7 +216,7 @@ public abstract class BaseRecordLevelIndex implements FlinkMetadataIndex {
       if (numberOfCombinations > maxKeyNum) {
         log.warn("The number of keys from query predicate is at least {}, which exceeds the upper threshold: {}, skipping the rli pruning.",
             numberOfCombinations, maxKeyNum);
-        return new ArrayList<>();
+        return Collections.emptyList();
       }
       objectLiterals.forEach(val -> recordKeys.add(isComplexRecordKey
           ? keyField + KeyGenerator.DEFAULT_COLUMN_VALUE_SEPARATOR + normalizeLiteral(val, keyField, fieldType, consistentLogicalTimestampEnabled)

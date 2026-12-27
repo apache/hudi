@@ -551,8 +551,6 @@ public class TestRecordLevelIndex {
     when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[]{"key1", "key2"}));
     when(tableConfig.getPartitionFields()).thenReturn(Option.of(new String[]{"partition"}));
 
-    Configuration conf = new Configuration();
-
     // Test with multiple values for each record key field to test combinations
     // key1 in ['val1', 'val2'] AND key2 in ['val3', 'val4'] would produce 4 combinations,
     // which exceeds the limit of 3, so the result should be empty
@@ -581,8 +579,6 @@ public class TestRecordLevelIndex {
     when(metaClient.getTableConfig()).thenReturn(tableConfig);
     when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[]{"uuid"}));
     when(tableConfig.getPartitionFields()).thenReturn(Option.of(new String[]{"partition"}));
-
-    Configuration conf = new Configuration();
 
     // Test with multiple equal filters on same record key field
     // Values of the same field are added up: 1 + 1 = 2 keys, which exceeds the limit of 1
