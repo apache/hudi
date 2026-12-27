@@ -37,6 +37,9 @@ import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
+import org.apache.hudi.hadoop.fs.NonLocalSchemeLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -48,6 +51,7 @@ import org.apache.hudi.table.catalog.HoodieCatalogTestUtils;
 import org.apache.hudi.table.catalog.HoodieHiveCatalog;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.FlinkMiniCluster;
+import org.apache.hudi.utils.RuntimeContextUtils;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 import org.apache.hudi.utils.TestSQL;
@@ -57,19 +61,29 @@ import org.apache.hudi.utils.factory.CollectSinkTableFactory;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.GenericRecord;
+import org.apache.flink.api.common.functions.RichMapFunction;
+import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.JobManagerOptions;
+import org.apache.flink.connector.base.source.reader.fetcher.SplitFetcher;
 import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.operators.SourceOperator;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.api.config.ExecutionConfigOptions;
 import org.apache.flink.table.api.internal.TableEnvironmentImpl;
 import org.apache.flink.table.catalog.AbstractCatalog;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CollectionUtil;
 import org.apache.parquet.avro.AvroParquetReader;
@@ -77,8 +91,10 @@ import org.apache.parquet.hadoop.ParquetReader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -86,6 +102,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -106,6 +123,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -142,6 +160,7 @@ public class ITTestHoodieDataSource {
   // incomplete result. Re-reading from the same (already committed) table is idempotent, so retry a few
   // times before giving up. See submitAndFetchWithRetry.
   private static final int MAX_STREAM_READ_ATTEMPTS = 3;
+  private static final int SOURCE_V2_READERS = 2;
 
   private TableEnvironment streamTableEnv;
   private TableEnvironment batchTableEnv;
@@ -165,6 +184,87 @@ public class ITTestHoodieDataSource {
 
   @TempDir
   File tempFile;
+
+  @ParameterizedTest(name = "streaming={0}")
+  @ValueSource(booleans = {false, true})
+  @Timeout(180)
+  @ResourceLock("RecordingLocalFileSystem")
+  void testMetadataIoWithManySplits(boolean streaming) throws Exception {
+    Configuration writerConf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    writerConf.set(FlinkOptions.METADATA_ENABLED, false);
+    // Append mode assigns streaming splits by split number, so both readers get work.
+    writerConf.set(FlinkOptions.OPERATION, "insert");
+    int splits = 24;
+    List<RowData> expected = new ArrayList<>();
+    for (int i = 0; i < splits; i++) {
+      expected.add(TestData.insertRow(StringData.fromString("id" + i), StringData.fromString("name" + i), i,
+          TimestampData.fromEpochMillis(i), StringData.fromString("par" + i)));
+    }
+    TestData.writeData(expected, writerConf);
+
+    RecordingLocalFileSystem.reset();
+    try (RecordingLocalFileSystem.Scope ignored = RecordingLocalFileSystem.withScope(ITTestHoodieDataSource::inReader)) {
+      DataStream<Row> rows = readWithSourceV2(writerConf, streaming);
+      // Ask for one extra bounded row to also check end-of-input. A streaming source does not end.
+      List<Tuple2<Integer, Row>> records = rows.map(new TagReader())
+          .returns(Types.TUPLE(Types.INT, rows.getType())).executeAndCollect(streaming ? splits : splits + 1);
+      assertRowsEquals(records.stream().map(record -> record.f1).collect(Collectors.toList()), expected);
+      if (streaming) {
+        assertEquals(SOURCE_V2_READERS, records.stream().map(record -> record.f0).distinct().count());
+      }
+
+      Predicate<Call> dataOpen = Call.inScope().and(Call.operation("open")).and(Call.pathEndsWith(".parquet"))
+          .and(Call.underMetaFolder().negate());
+      assertEquals(splits, RecordingLocalFileSystem.getCalls(dataOpen).stream().map(Call::getPath).distinct().count(),
+          "Every planned file group should have a recorded reader-side data open");
+      Predicate<Call> properties = Call.operation("open").and(Call.pathEndsWith("/.hoodie/hoodie.properties"));
+      Predicate<Call> timeline = Call.operation("listStatus", "listLocatedStatus").and(Call.pathEndsWith("/.hoodie/timeline"));
+      for (Predicate<Call> metadata : Arrays.asList(properties, timeline)) {
+        assertTrue(RecordingLocalFileSystem.count(Call.inScope().negate().and(metadata)) > 0, "Expected planning/discovery I/O");
+        Predicate<Call> readerIo = Call.inScope().and(metadata);
+        assertEquals(0, RecordingLocalFileSystem.count(readerIo), () -> RecordingLocalFileSystem.describe(readerIo));
+      }
+    } finally {
+      RecordingLocalFileSystem.reset();
+    }
+  }
+
+  @ParameterizedTest(name = "streaming={0}")
+  @ValueSource(booleans = {false, true})
+  @Timeout(180)
+  @ResourceLock("RecordingLocalFileSystem")
+  void testPreV8UncommittedLogBlock(boolean streaming) throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
+    conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode());
+    conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    conf.set(FlinkOptions.METADATA_ENABLED, false);
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
+    RowData original = TestData.DATA_SET_INSERT.get(0);
+    RowData otherPartition = TestData.DATA_SET_INSERT.get(2);
+    TestData.writeData(Collections.singletonList(original), conf);
+    TestData.writeData(Collections.singletonList(TestData.DATA_SET_UPDATE_INSERT.get(0)), conf);
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    HoodieInstant update = metaClient.getCommitsTimeline().filterCompletedInstants().lastInstant().get();
+    String updatedLog = metaClient.getActiveTimeline().readCommitMetadata(update).getWriteStats().get(0).getPath();
+    assertTrue(updatedLog.contains(".log."), "The update must be a log block");
+    // Advance the scan's upper bound past the update. Keep its physical block but mark it inflight:
+    // checking only the split's latest commit, rather than its committed instants, would emit age 24.
+    TestData.writeData(Collections.singletonList(otherPartition), conf);
+    metaClient.reloadActiveTimeline().revertToInflight(update);
+
+    try (RecordingLocalFileSystem.Scope ignored = RecordingLocalFileSystem.withScope(ITTestHoodieDataSource::inReader)) {
+      List<Row> actual = readWithSourceV2(conf, streaming).executeAndCollect(streaming ? 2 : 3);
+      assertRowsEquals(actual, Arrays.asList(original, otherPartition));
+      assertTrue(RecordingLocalFileSystem.count(Call.inScope().and(Call.operation("open")).and(Call.pathEndsWith(updatedLog))) > 0,
+          "The reader must open the log containing the uncommitted update");
+      Predicate<Call> listTimeline = Call.inScope().and(Call.operation("listStatus", "listLocatedStatus")).and(Call.pathEndsWith("/.hoodie"));
+      assertEquals(0, RecordingLocalFileSystem.count(listTimeline), () -> RecordingLocalFileSystem.describe(listTimeline));
+    } finally {
+      RecordingLocalFileSystem.reset();
+    }
+  }
 
   @ParameterizedTest
   @MethodSource("tableTypeAndBooleanTrueFalseParams")
@@ -2943,6 +3043,86 @@ public class ITTestHoodieDataSource {
   }
 
   @ParameterizedTest
+  @MethodSource("tableTypeAndSourceV2AndBooleanTrueFalseParams")
+  void testHistoricalIncrementalReadWithDataSkipping(HoodieTableType tableType, boolean useSourceV2, boolean streaming) throws Exception {
+    batchTableEnv.executeSql(sql("writer")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.INDEX_BOOTSTRAP_ENABLED, true)
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), true)
+        .end());
+    execInsertSql(batchTableEnv, "insert into writer values "
+        + "('id1', 'alice', 23, TIMESTAMP '1970-01-01 00:00:01', 'par1'),"
+        + "('id2', 'bob', 23, TIMESTAMP '1970-01-01 00:00:01', 'par2')");
+    String firstCommit = HoodieTestUtils.createMetaClient(tempFile.getAbsolutePath())
+        .getCommitsTimeline().filterCompletedInstants().lastInstant().get().getCompletionTime();
+    // The update can remove age 23 from current stats of par1; par2 remains a matching control.
+    execInsertSql(batchTableEnv, "insert into writer values ('id1', 'alice', 50, TIMESTAMP '1970-01-01 00:00:02', 'par1')");
+    assertRowsEquals(execSelectSql(batchTableEnv, "select * from writer where age = 50"),
+        "[+I[id1, alice, 50, 1970-01-01T00:00:02, par1]]");
+
+    TableEnvironment readerEnv = streaming ? streamTableEnv : batchTableEnv;
+    readerEnv.executeSql(sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.READ_AS_STREAMING, streaming)
+        .option(FlinkOptions.READ_STREAMING_CHECK_INTERVAL, 2)
+        .option(FlinkOptions.READ_START_COMMIT, firstCommit)
+        .option(FlinkOptions.READ_END_COMMIT, firstCommit)
+        .option(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2)
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .option(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true)
+        .end());
+    String query = "select * from t1 where age = 23";
+    String expected = "[+I[id1, alice, 23, 1970-01-01T00:00:01, par1], "
+        + "+I[id2, bob, 23, 1970-01-01T00:00:01, par2]]";
+    if (streaming) {
+      assertRowsEquals(execSelectSqlWithExpectedNum(readerEnv, query, 2), expected);
+    } else {
+      assertRowsEquals(execSelectSql(readerEnv, query), expected);
+    }
+  }
+
+  @Test
+  void testDataSkippingWithMissingColumnStatsAfterIndexExpansion() throws Exception {
+    TableEnvironment tableEnv = batchTableEnv;
+    String hoodieTableDDL = sql("t1")
+        .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
+        .options(getDefaultKeys())
+        .option(FlinkOptions.TABLE_TYPE, COPY_ON_WRITE)
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), true)
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key(), false)
+        .option(HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key(), "age")
+        .option(FlinkOptions.READ_DATA_SKIPPING_ENABLED, false)
+        .end();
+    tableEnv.executeSql(hoodieTableDDL);
+
+    // The name column exists in the old data file, but only age is indexed.
+    tableEnv.executeSql("insert into t1 values "
+        + "('id1', 'alice', 25, TIMESTAMP '1970-01-01 00:00:01', 'par1')").await();
+
+    tableEnv.executeSql("alter table t1 set ('hoodie.metadata.index.column.stats.column.list' = 'age,name')");
+    // A new partition leaves the old file and its incomplete column statistics untouched.
+    tableEnv.executeSql("insert into t1 values "
+        + "('id2', 'bob', 30, TIMESTAMP '1970-01-01 00:00:02', 'par2')").await();
+
+    String query = "select * from t1 where age >= 0 and name = 'alice'";
+    String expected = "[+I[id1, alice, 25, 1970-01-01T00:00:01, par1]]";
+    List<Row> withoutSkipping = execSelectSql(tableEnv, query);
+    assertRowsEquals(withoutSkipping, expected);
+
+    tableEnv.executeSql("alter table t1 set ('read.data.skipping.enabled' = 'true')");
+    assertRowsEquals(execSelectSql(tableEnv, "select * from t1 where name = 'alice'"), expected);
+    // Adding a matching age predicate must not cause the old file to be skipped.
+    assertRowsEquals(execSelectSql(tableEnv, query), expected);
+  }
+
+  @ParameterizedTest
   @EnumSource(value = HoodieTableType.class)
   void testDataSkippingByFilteringFileSlice(HoodieTableType tableType) {
     // Case: column for different files inside one file slice can be different,
@@ -3161,14 +3341,15 @@ public class ITTestHoodieDataSource {
   }
 
   @ParameterizedTest
-  @EnumSource(value = HoodieTableType.class)
-  void testBucketPruning(HoodieTableType tableType) {
+  @MethodSource("tableTypeAndBooleanTrueFalseParams")
+  void testBucketPruning(HoodieTableType tableType, boolean useSourceV2) {
     TableEnvironment tableEnv = batchTableEnv;
     String hoodieTableDDL = sql("t1")
         .option(FlinkOptions.PATH, tempFile.getAbsolutePath())
         .options(getDefaultKeys())
         .option(FlinkOptions.INDEX_TYPE, "BUCKET")
         .option(FlinkOptions.TABLE_TYPE, tableType)
+        .option(FlinkOptions.READ_SOURCE_V2_ENABLED, useSourceV2)
         .end();
     tableEnv.executeSql(hoodieTableDDL);
 
@@ -3634,6 +3815,156 @@ public class ITTestHoodieDataSource {
         + "+I[id8, Han, 56, 1970-01-01T00:00:08, par4]]");
   }
 
+  // -------------------------------------------------------------------------
+  //  Cross-cluster access via hadoop_conf.dir
+  // -------------------------------------------------------------------------
+
+  /**
+   * Batch write then batch read, with 'hadoop_conf.dir' pointing at a conf
+   * directory that registers a non-local filesystem backed by local files.
+   */
+  @Test
+  public void testWriteAndReadWithHadoopConfDir() throws Exception {
+    File hadoopConfDir = createHadoopConfDirWithRemoteFs();
+
+    StoragePath path = new StoragePath("viewfs://remote-cluster" + tempFile.getAbsolutePath());
+
+    // ---- write ----
+    TableEnvironment writeEnv = batchTableEnv;
+    String writeDDL = sql("source")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .end();
+    writeEnv.executeSql(writeDDL);
+    writeEnv.executeSql(
+            "insert into source values "
+                + "('id1','Danny',23,TIMESTAMP '1970-01-01 00:00:01','par1'),"
+                + "('id2','Stephen',33,TIMESTAMP '1970-01-01 00:00:02','par1')")
+        .await();
+
+    // ---- read ----
+    String readDDL = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .option(FlinkOptions.METADATA_ENABLED, true)
+        .end();
+    batchTableEnv.executeSql(readDDL);
+
+    List<Row> result = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect());
+    assertRowsEquals(result, "[+I[id1, Danny, 23, 1970-01-01T00:00:01, par1], "
+        + "+I[id2, Stephen, 33, 1970-01-01T00:00:02, par1]]");
+  }
+
+  /**
+   * Incremental read with 'hadoop_conf.dir': the read path must use the
+   * configured conf dir (via HoodieTableSource / StreamReadMonitoringFunction),
+   * not the environment-discovered configuration.
+   */
+  @Test
+  public void testIncrementalReadWithHadoopConfDir() throws Exception {
+    File hadoopConfDir = createHadoopConfDirWithRemoteFs();
+    StoragePath path = new StoragePath("viewfs://remote-cluster" + tempFile.getAbsolutePath());
+    Configuration conf = TestConfigurations.getDefaultConf(path.toString());
+    conf.set(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath());
+    TestData.writeData(TestData.dataSetInsert(1, 2), conf);
+    TestData.writeData(TestData.dataSetInsert(3, 4), conf);
+    String secondCommit = StreamerUtil.createMetaClient(conf).getCommitsTimeline()
+        .filterCompletedInstants().lastInstant().get().requestedTime();
+
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_INCREMENTAL)
+        .option(FlinkOptions.READ_START_COMMIT, secondCommit)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .end();
+    batchTableEnv.executeSql(ddl);
+
+    List<Row> result = CollectionUtil.iterableToList(
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect());
+    assertRowsEquals(result, TestData.dataSetInsert(3, 4));
+  }
+
+  /**
+   * 'hadoop_conf.dir' pointing at a non-existent directory must fail fast —
+   * silently falling back to the environment configuration would resolve
+   * fs.defaultFS to the local filesystem instead of the intended cluster.
+   */
+  @Test
+  public void testReadWithInvalidHadoopConfDirFails() {
+    StoragePath path = new StoragePath(tempFile.toURI());
+    String nonExistentDir = new File(tempFile, "no-such-conf-dir").getAbsolutePath();
+
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, nonExistentDir)
+        .end();
+
+    // The table source validates the conf dir when the catalog/planner
+    // instantiates it (DDL registration or first query planning).
+    batchTableEnv.executeSql(ddl);
+    Throwable e = assertThrows(Exception.class,
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect().next());
+    assertTrue(getRootMessage(e).contains(nonExistentDir)
+            && getRootMessage(e).contains(FlinkOptions.HADOOP_CONF_DIR.key()),
+        "Error should name the invalid conf dir and the option key, got: "
+            + getRootMessage(e));
+  }
+
+  /**
+   * An existing directory that contains no Hadoop site files is also a
+   * configuration error — an empty Configuration would again resolve to the
+   * local filesystem.
+   */
+  @Test
+  public void testReadWithEmptyHadoopConfDirFails() {
+    StoragePath path = new StoragePath(tempFile.toURI());
+    File emptyDir = new File(tempFile, "empty-conf-dir");
+    assertTrue(emptyDir.mkdirs());
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, emptyDir.getAbsolutePath())
+        .end();
+
+    batchTableEnv.executeSql(ddl);
+    Throwable e = assertThrows(Exception.class,
+        () -> batchTableEnv.sqlQuery("select * from t1").execute().collect().next());
+    assertTrue(getRootMessage(e).contains(emptyDir.getAbsolutePath()),
+        "Error should name the invalid conf dir, got: " + getRootMessage(e));
+  }
+
+  /**
+   * 'hadoop.*' single-property options take precedence over the site files
+   * loaded from 'hadoop_conf.dir'.
+   */
+  @Test
+  public void testHadoopOptionOverridesConfDir() throws Exception {
+    File hadoopConfDir = createHadoopConfDirWithRemoteFs();
+    StoragePath path = new StoragePath(tempFile.toURI());
+    writeSiteXml(new File(hadoopConfDir, "core-site.xml"),
+        "test.prop", "site-value");
+
+    String ddl = sql("t1")
+        .option(FlinkOptions.PATH, path)
+        .option(FlinkOptions.HADOOP_CONF_DIR, hadoopConfDir.getAbsolutePath())
+        .option("hadoop.test.prop", "override-value")
+        .end();
+    batchTableEnv.executeSql(ddl);
+
+    // verify via HadoopConfigurations directly since the DDL path only
+    // exercises the conf inside the table source
+    Configuration flinkConf = new Configuration();
+    flinkConf.setString(FlinkOptions.HADOOP_CONF_DIR.key(),
+        hadoopConfDir.getAbsolutePath());
+    flinkConf.setString("hadoop.test.prop", "override-value");
+
+    org.apache.hadoop.conf.Configuration hadoopConf =
+        HadoopConfigurations.getHadoopConf(flinkConf);
+    assertEquals("override-value", hadoopConf.get("test.prop"),
+        "hadoop.* options must override values from the conf dir");
+  }
+
   @ParameterizedTest
   @MethodSource("indexAndPartitioningParams")
   void testWriteMultipleCommitWithDifferentLogBlockType(String indexType, boolean hiveStylePartitioning) throws Exception {
@@ -4067,6 +4398,41 @@ public class ITTestHoodieDataSource {
     return totalRecords;
   }
 
+  private static DataStream<Row> readWithSourceV2(Configuration writerConf, boolean streaming) {
+    Configuration conf = new Configuration(writerConf);
+    conf.set(FlinkOptions.READ_SOURCE_V2_ENABLED, true);
+    conf.set(FlinkOptions.READ_AS_STREAMING, streaming);
+    conf.set(FlinkOptions.READ_TASKS, SOURCE_V2_READERS);
+    if (streaming) {
+      conf.set(FlinkOptions.READ_START_COMMIT, FlinkOptions.START_COMMIT_EARLIEST);
+    }
+    conf.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.FILE_IMPL_KEY, RecordingLocalFileSystem.class.getName());
+    conf.setString(HadoopConfigurations.HADOOP_PREFIX + RecordingLocalFileSystem.DISABLE_CACHE_KEY, "true");
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment().setParallelism(SOURCE_V2_READERS);
+    StreamTableEnvironment tables = StreamTableEnvironment.create(env);
+    tables.executeSql(TestConfigurations.getCreateHoodieTableDDL("t1", conf.toMap()));
+    return tables.toChangelogStream(tables.from("t1"));
+  }
+
+  // Reader initialization and snapshot delivery run on the source operator thread. Split I/O runs
+  // on a Flink fetcher. Capture both without depending on thread names or the order of discovery.
+  private static boolean inReader() {
+    for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+      String className = frame.getClassName();
+      if (className.equals(SourceOperator.class.getName()) || className.equals(SplitFetcher.class.getName())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static class TagReader extends RichMapFunction<Row, Tuple2<Integer, Row>> {
+    @Override
+    public Tuple2<Integer, Row> map(Row row) {
+      return Tuple2.of(RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext()), row);
+    }
+  }
+
   /**
    * Return test params => (execution mode, table type).
    */
@@ -4134,7 +4500,7 @@ public class ITTestHoodieDataSource {
   }
 
   /**
-   * Return test params => (HoodieTableType, true/false, true/fase).
+   * Return test params => (HoodieTableType, true/false, true/false).
    */
   private static Stream<Arguments> tableTypeAndSourceV2AndBooleanTrueFalseParams() {
     Object[][] data =
@@ -4320,6 +4686,56 @@ public class ITTestHoodieDataSource {
     return CollectSinkTableFactory.RESULT.values().stream()
         .flatMap(Collection::stream)
         .collect(Collectors.toList());
+  }
+
+  /** Local-backed remote filesystem with eagerly loaded permissions for recursive listings. */
+  public static class ConfDirFileSystem extends NonLocalSchemeLocalFileSystem {
+    @Override
+    public org.apache.hadoop.fs.FileStatus getFileStatus(org.apache.hadoop.fs.Path path) throws IOException {
+      org.apache.hadoop.fs.FileStatus status = super.getFileStatus(path);
+      // RawLocalFileSystem loads permissions lazily using java.io.File, which requires a file URI.
+      status.setPath(new org.apache.hadoop.fs.Path(new File(path.toUri().getPath()).toURI()));
+      org.apache.hadoop.fs.FileStatus copy = new org.apache.hadoop.fs.FileStatus(status);
+      copy.setPath(makeQualified(path));
+      return copy;
+    }
+  }
+
+  /** Registers a non-local filesystem that cannot be resolved without the supplied configuration. */
+  private File createHadoopConfDirWithRemoteFs() throws IOException {
+    File dir = new File(tempFile, "remote-hadoop-conf");
+    assertTrue(dir.mkdirs());
+    org.apache.hadoop.conf.Configuration remoteConf = new org.apache.hadoop.conf.Configuration(false);
+    remoteConf.set("fs.viewfs.impl", ConfDirFileSystem.class.getName());
+    remoteConf.setBoolean("fs.viewfs.impl.disable.cache", true);
+    try (FileWriter writer = new FileWriter(new File(dir, "core-site.xml"))) {
+      remoteConf.writeXml(writer);
+    }
+    writeSiteXml(new File(dir, "hdfs-site.xml"), "dfs.replication", "1");
+    return dir;
+  }
+
+  private static void writeSiteXml(File file, String name, String value)
+      throws IOException {
+    String content = "<?xml version=\"1.0\"?>\n"
+        + "<configuration>\n"
+        + "  <property><name>" + name + "</name><value>" + value
+        + "</value></property>\n"
+        + "</configuration>\n";
+    try (FileWriter w = new FileWriter(file)) {
+      w.write(content);
+    }
+  }
+
+  private static String getRootMessage(Throwable t) {
+    StringBuilder sb = new StringBuilder();
+    while (t != null) {
+      if (t.getMessage() != null) {
+        sb.append(t.getMessage()).append("; ");
+      }
+      t = t.getCause();
+    }
+    return sb.toString();
   }
 
   private List<Row> fetchResultWithExpectedNum(TableEnvironment tEnv, TableResult tableResult) {

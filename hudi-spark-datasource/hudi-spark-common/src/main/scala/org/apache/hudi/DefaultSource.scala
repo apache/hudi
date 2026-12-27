@@ -37,7 +37,7 @@ import org.apache.hudi.util.SparkConfigUtils
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession, SQLContext}
 import org.apache.spark.sql.execution.streaming.{Sink, Source}
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.isUsingHiveCatalog
-import org.apache.spark.sql.hudi.streaming.{HoodieEarliestOffsetRangeLimit, HoodieLatestOffsetRangeLimit, HoodieSpecifiedOffsetRangeLimit, HoodieStreamSourceV1, HoodieStreamSourceV2}
+import org.apache.spark.sql.hudi.streaming.{HoodieEarliestOffsetRangeLimit, HoodieLatestOffsetRangeLimit, HoodieSourceAdmissionControl, HoodieSpecifiedOffsetRangeLimit, HoodieStreamSourceV1, HoodieStreamSourceV2}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.streaming.OutputMode
 import org.apache.spark.sql.types.StructType
@@ -201,10 +201,19 @@ class DefaultSource extends RelationProvider
                           optParams: Map[String, String],
                           partitionColumns: Seq[String],
                           outputMode: OutputMode): Sink = {
-    validateMultiWriterConfigs(optParams)
+    // Capture the flow's SQLConf once. The same canonical options must drive validation,
+    // checkpoint deduplication and every micro-batch write, even if the session changes later.
+    val sessionOpts = DataSourceOptionsHelper.collectSparkHoodieConfs(sqlContext, Map.empty)
+    val effectiveOpts = DataSourceOptionsHelper.collectSparkHoodieConfs(sqlContext, optParams)
+    val overriddenKeys = sessionOpts.keys.filter(key => effectiveOpts.get(key) != sessionOpts.get(key)).toSeq.sorted
+    if (overriddenKeys.nonEmpty) {
+      log.warn(s"Explicit streaming writer/storage options override session spark.hoodie.* settings for: ${overriddenKeys.mkString(", ")}. "
+        + "Check legacy table storage options if a flow's SET does not take effect.")
+    }
+    validateMultiWriterConfigs(effectiveOpts)
     new HoodieStreamingSink(
       sqlContext,
-      optParams,
+      effectiveOpts,
       partitionColumns,
       outputMode)
   }
@@ -224,6 +233,7 @@ class DefaultSource extends RelationProvider
                             schema: Option[StructType],
                             providerName: String,
                             parameters: Map[String, String]): (String, StructType) = {
+    HoodieSourceAdmissionControl.readLimit(DataSourceOptionsHelper.collectHoodieAndSparkHoodieConfs(sqlContext, parameters))
     val path = parameters.get("path")
     if (path.isEmpty || path.get == null) {
       throw new HoodieException(s"'path'  must be specified.")
@@ -241,6 +251,7 @@ class DefaultSource extends RelationProvider
                             schema: Option[StructType],
                             providerName: String,
                             parameters: Map[String, String]): Source = {
+    HoodieSourceAdmissionControl.readLimit(DataSourceOptionsHelper.collectHoodieAndSparkHoodieConfs(sqlContext, parameters))
     val offsetRangeLimit = parameters.getOrElse(START_OFFSET.key(), START_OFFSET.defaultValue()) match {
       case offset if offset.equalsIgnoreCase("earliest") =>
         HoodieEarliestOffsetRangeLimit

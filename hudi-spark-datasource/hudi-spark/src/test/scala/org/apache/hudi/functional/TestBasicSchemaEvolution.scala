@@ -21,10 +21,10 @@ import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieSch
 import org.apache.hudi.HoodieConversionUtils.toJavaOption
 import org.apache.hudi.common.config.{HoodieCommonConfig, RecordMergeMode}
 import org.apache.hudi.common.model.{HoodieRecord, HoodieTableType}
-import org.apache.hudi.common.table.{HoodieTableConfig, TableSchemaResolver}
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.util.Option
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieWriteConfig}
-import org.apache.hudi.exception.SchemaCompatibilityException
+import org.apache.hudi.exception.{ExceptionUtil, HoodieInsertException, HoodieUpsertException, SchemaCompatibilityException}
 import org.apache.hudi.functional.TestBasicSchemaEvolution.{dropColumn, injectColumnAt}
 import org.apache.hudi.testutils.{DataSourceTestUtils, HoodieSparkClientTestBase}
 import org.apache.hudi.util.JFunction
@@ -36,7 +36,7 @@ import org.apache.spark.sql.types.{DoubleType, IntegerType, LongType, StringType
 import org.junit.jupiter.api.{AfterEach, BeforeEach}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.{CsvSource, EnumSource, ValueSource}
+import org.junit.jupiter.params.provider.{CsvSource, EnumSource}
 
 import java.util.function.Consumer
 
@@ -381,11 +381,95 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
     // TODO add test w/ overlapping updates
   }
 
-  private def schemaOnReadOpts(tableType: HoodieTableType): Map[String, String] = commonOpts ++ Map(
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieTableType])
+  def testOrderingFieldTypeChangeRejected(tableType: HoodieTableType): Unit = {
+    val _spark = spark
+    import _spark.implicits._
+    // `timestamp` is the ordering field
+    val opts = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name,
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> RecordMergeMode.EVENT_TIME_ORDERING.name,
+      DataSourceWriteOptions.OPERATION.key -> DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+
+    def write(df: DataFrame, mode: SaveMode): Unit =
+      df.write.format("hudi").options(opts).mode(mode).save(basePath)
+
+    def readRows(): Seq[Row] = spark.read.format("hudi").load(basePath)
+      .select("_row_key", "name", "age", "timestamp")
+      .orderBy("_row_key")
+      .collect().toSeq
+
+    write(Seq(("1", "a1", 10, 1, "p1"), ("2", "a2", 20, 1, "p1"))
+      .toDF("_row_key", "name", "age", "timestamp", "partition"), SaveMode.Overwrite)
+
+    // int > long on the ordering field
+    val thrown = assertThrows(classOf[HoodieUpsertException]) {
+      write(Seq(("1", "a1_update", 10, 2L, "p1")).toDF("_row_key", "name", "age", "timestamp", "partition"), SaveMode.Append)
+    }
+    assertEquals("Ordering field 'timestamp' cannot change type from 'int' to 'long'. "
+      + "The type of an ordering field cannot be changed after the table is created.", ExceptionUtil.getRootCause(thrown).getMessage)
+    assertEquals(Seq(Row("1", "a1", 10, 1), Row("2", "a2", 20, 1)), readRows())
+
+    // int > long on a column that is not an ordering field
+    write(Seq(("1", "a1_update", 100L, 2, "p1")).toDF("_row_key", "name", "age", "timestamp", "partition"), SaveMode.Append)
+    val df = spark.read.format("hudi").load(basePath)
+    assertEquals(LongType, df.schema("age").dataType)
+    assertEquals(IntegerType, df.schema("timestamp").dataType)
+    assertEquals(Seq(Row("1", "a1_update", 100L, 2), Row("2", "a2", 20L, 1)), readRows())
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[HoodieTableType])
+  def testOrderingFieldTypeChangeByOperation(tableType: HoodieTableType): Unit = {
+    val _spark = spark
+    import _spark.implicits._
+    // `timestamp` is the ordering field
+    val opts = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name,
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> RecordMergeMode.EVENT_TIME_ORDERING.name)
+
+    def write(df: DataFrame, operation: String, mode: SaveMode = SaveMode.Append, extraOpts: Map[String, String] = Map.empty): Unit =
+      df.write.format("hudi").options(opts ++ extraOpts + (DataSourceWriteOptions.OPERATION.key -> operation)).mode(mode).save(basePath)
+
+    def readRows(): Seq[Row] = spark.read.format("hudi").load(basePath)
+      .select("_row_key", "name", "timestamp")
+      .orderBy("_row_key")
+      .collect().toSeq
+
+    write(Seq(("1", "a1", 1L, "p1"), ("2", "a2", 1L, "p1")).toDF("_row_key", "name", "timestamp", "partition"),
+      DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL, SaveMode.Overwrite)
+
+    // An int batch is written into the long ordering field
+    write(Seq(("1", "a1_update", 2, "p1")).toDF("_row_key", "name", "timestamp", "partition"), DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+    assertEquals(LongType, spark.read.format("hudi").load(basePath).schema("timestamp").dataType)
+    assertEquals(Seq(Row("1", "a1_update", 2L), Row("2", "a2", 1L)), readRows())
+
+    // long > double on the ordering field through the row writer bulk insert
+    val thrown = assertThrows(classOf[HoodieInsertException]) {
+      write(Seq(("3", "a3", 3.0, "p1")).toDF("_row_key", "name", "timestamp", "partition"),
+        DataSourceWriteOptions.BULK_INSERT_OPERATION_OPT_VAL, extraOpts = Map(DataSourceWriteOptions.ENABLE_ROW_WRITER.key -> "true"))
+    }
+    assertEquals("Ordering field 'timestamp' cannot change type from 'long' to 'double'. "
+      + "The type of an ordering field cannot be changed after the table is created.", ExceptionUtil.getRootCause(thrown).getMessage)
+    assertEquals(Seq(Row("1", "a1_update", 2L), Row("2", "a2", 1L)), readRows())
+
+    // insert_overwrite_table replaces every file group, so the type may change with it
+    write(Seq(("3", "a3", 3.0, "p1"), ("4", "a4", 3.0, "p2")).toDF("_row_key", "name", "timestamp", "partition"),
+      DataSourceWriteOptions.INSERT_OVERWRITE_TABLE_OPERATION_OPT_VAL)
+    assertEquals(DoubleType, spark.read.format("hudi").load(basePath).schema("timestamp").dataType)
+    assertEquals(Seq(Row("3", "a3", 3.0), Row("4", "a4", 3.0)), readRows())
+    write(Seq(("3", "a3_update", 4.0, "p1")).toDF("_row_key", "name", "timestamp", "partition"), DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+    assertEquals(Seq(Row("3", "a3_update", 4.0), Row("4", "a4", 3.0)), readRows())
+  }
+
+  private def schemaOnReadOpts(tableType: HoodieTableType, tableVersion: HoodieTableVersion): Map[String, String] = commonOpts ++ Map(
     DataSourceWriteOptions.TABLE_TYPE.key -> tableType.name,
     HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key -> "true",
     // HoodieSparkSqlWriter turns inline compaction on for batch MOR writes; keep commit 2 in a log file
-    HoodieCompactionConfig.INLINE_COMPACT.key -> "false")
+    HoodieCompactionConfig.INLINE_COMPACT.key -> "false",
+    HoodieWriteConfig.WRITE_TABLE_VERSION.key -> tableVersion.versionCode().toString,
+    HoodieWriteConfig.AUTO_UPGRADE_VERSION.key -> "false")
 
   /**
    * Add-column evolution under schema-on-read, read through the file-group reader. Commit 2 only
@@ -395,13 +479,14 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
    * an old-schema base file, and a pushed-down filter over `bonus` must be dropped for a file that
    * lacks the column (InternalSchemaUtils.reBuildFilterName's "added column" branch). The incremental
    * read after the evolution must return exactly the commit-2 records with their `bonus` values.
+   * Tables before version 8 check MOR log blocks against the committed instants as well.
    */
   @ParameterizedTest
-  @EnumSource(classOf[HoodieTableType])
-  def testSchemaOnReadAddColumnSnapshotAndIncrementalRead(tableType: HoodieTableType): Unit = {
+  @CsvSource(Array("COPY_ON_WRITE,SIX", "COPY_ON_WRITE,TEN", "MERGE_ON_READ,SIX", "MERGE_ON_READ,TEN"))
+  def testSchemaOnReadAddColumnSnapshotAndIncrementalRead(tableType: HoodieTableType, tableVersion: HoodieTableVersion): Unit = {
     val _spark = spark
     import _spark.implicits._
-    val opts = schemaOnReadOpts(tableType)
+    val opts = schemaOnReadOpts(tableType, tableVersion)
 
     // commit 1: ages 10..17, even ids in p1, odd ids in p2
     val v1 = (0 until 8).map(i => (s"id$i", s"n$i", 10 + i, 1L, if (i % 2 == 0) "p1" else "p2"))
@@ -411,7 +496,12 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
       .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL)
       .mode(SaveMode.Overwrite)
       .save(basePath)
-    val firstCompletion = DataSourceTestUtils.latestCommitCompletionTime(storage, basePath)
+    // Incremental reads of tables before version 8 range over requested times, later ones over completion times
+    val incrementalStart = if (tableVersion.lesserThan(HoodieTableVersion.EIGHT)) {
+      DataSourceTestUtils.latestCommitRequestTime(storage, basePath)
+    } else {
+      DataSourceTestUtils.latestCommitCompletionTime(storage, basePath)
+    }
 
     // commit 2, p1 only: update id2 and insert id8, both carrying the new nullable `bonus` column
     val v2 = Seq[(String, String, Int, Long, String, scala.Option[Double])](
@@ -449,7 +539,7 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
     val incremental = spark.read.format("hudi")
       .option(HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key, "true")
       .option(DataSourceReadOptions.QUERY_TYPE.key, DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL)
-      .option(DataSourceReadOptions.START_COMMIT.key, firstCompletion)
+      .option(DataSourceReadOptions.START_COMMIT.key, incrementalStart)
       .load(basePath)
     val incRows = incremental.select("_row_key", "bonus").collect().map(r => r.getString(0) -> r.getDouble(1)).toMap
     assertEquals(Map("id2" -> 100.0d, "id8" -> 300.0d), incRows)
@@ -460,17 +550,17 @@ class TestBasicSchemaEvolution extends HoodieSparkClientTestBase with ScalaAsser
    * spans a base-only int file (p2) and an int base file merged with a long log file (p1). The
    * top-level `age` promotion is atomic and is read with the vectorized parquet reader on. When the
    * same promotion is applied inside the `nested` struct the changed top-level column is no longer
-   * atomic: ParquetSchemaEvolutionUtils.getHadoopConfClone must reject it fast on the base slice
+   * atomic: ParquetSchemaEvolutionUtils.getFileReadConf must reject it fast on the base slice
    * instead of returning corrupt columns, and the workaround it advertises (disabling the vectorized
    * reader) must actually widen `nested.a` across both shapes. COW is covered by
    * TestLegacyParquetReadPath#testCowSnapshotReadWithNestedTypeChange.
    */
   @ParameterizedTest
-  @ValueSource(booleans = Array(false, true))
-  def testSchemaOnReadTypePromotionOnMorBaseAndLogMerge(promoteNested: Boolean): Unit = {
+  @CsvSource(Array("false,SIX", "false,TEN", "true,SIX", "true,TEN"))
+  def testSchemaOnReadTypePromotionOnMorBaseAndLogMerge(promoteNested: Boolean, tableVersion: HoodieTableVersion): Unit = {
     val _spark = spark
     import _spark.implicits._
-    val opts = schemaOnReadOpts(HoodieTableType.MERGE_ON_READ)
+    val opts = schemaOnReadOpts(HoodieTableType.MERGE_ON_READ, tableVersion)
     val widenedBase = 10000000000L
     // id4's `nested.a` only leaves the int range in the promoting arm
     val expectedNestedA4 = if (promoteNested) widenedBase + 4 else 4L

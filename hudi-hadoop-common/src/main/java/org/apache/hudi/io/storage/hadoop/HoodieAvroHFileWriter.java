@@ -24,6 +24,7 @@ import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.HFileUtils;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
@@ -40,13 +41,13 @@ import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 
+import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Map;
@@ -63,9 +64,9 @@ import static org.apache.hudi.common.util.StringUtils.getUTF8Bytes;
  * 1. Records should be added in order of keys
  * 2. There are no column stats
  */
+@Slf4j
 public class HoodieAvroHFileWriter
     implements HoodieAvroFileWriter {
-  private static final Logger LOG = LoggerFactory.getLogger(HoodieAvroHFileWriter.class);
   private static final AtomicLong RECORD_INDEX_COUNT = new AtomicLong(1);
   private final Path file;
   private final HoodieHFileConfig hfileConfig;
@@ -77,6 +78,8 @@ public class HoodieAvroHFileWriter
   private final boolean populateMetaFields;
   private final Option<HoodieSchemaField> keyFieldSchema;
   private HFileWriter writer;
+  private ByteCountingOutputStream outputStream;
+  private Option<Long> writtenFileSize = Option.empty();
   private String minRecordKey;
   private String maxRecordKey;
   private String prevRecordKey;
@@ -106,11 +109,18 @@ public class HoodieAvroHFileWriter
         .build();
     StorageConfiguration<Configuration> storageConf = new HadoopStorageConfiguration(conf);
     StoragePath filePath = new StoragePath(this.file.toUri());
-    OutputStream outputStream =  HoodieStorageUtils.getStorage(filePath, storageConf).create(filePath);
-    this.writer = new HFileWriterImpl(context, outputStream);
-    this.prevRecordKey = "";
-    writer.appendFileInfo(
-        HoodieAvroHFileReaderImplBase.SCHEMA_KEY, getUTF8Bytes(schema.toString()));
+    OutputStream outputStream = HoodieStorageUtils.getStorage(filePath, storageConf).create(filePath);
+    this.outputStream = new ByteCountingOutputStream(outputStream);
+    try {
+      this.writer = new HFileWriterImpl(context, this.outputStream);
+      this.prevRecordKey = "";
+      writer.appendFileInfo(
+          HoodieAvroHFileReaderImplBase.SCHEMA_KEY, getUTF8Bytes(schema.toString()));
+    } catch (RuntimeException e) {
+      CloseableUtils.closeSuppressing(writer != null ? writer : outputStream, e);
+      writer = null;
+      throw e;
+    }
   }
 
   @Override
@@ -139,7 +149,7 @@ public class HoodieAvroHFileWriter
     if (!this.hfileConfig.isAllowDuplicatesOnHfileWrites()) {
       // When allowDuplicatesOnHfileWrites is true, allow duplicates to be written to hFile.
       if (prevRecordKey.equals(recordKey)) {
-        LOG.info("Duplicate recordKey {} found while writing to HFile. Record payload {}", recordKey, record);
+        log.info("Duplicate recordKey {} found while writing to HFile. Record payload {}", recordKey, record);
         throw new HoodieDuplicateKeyException("Duplicate recordKey " + recordKey + " found while writing to HFile.");
       }
     }
@@ -179,5 +189,35 @@ public class HoodieAvroHFileWriter
     }
     writer.close();
     writer = null;
+    writtenFileSize = Option.of(outputStream.getCount());
+  }
+
+  @Override
+  public Option<Long> getWrittenFileSize() {
+    return writtenFileSize;
+  }
+
+  private static class ByteCountingOutputStream extends FilterOutputStream {
+    private long count;
+
+    ByteCountingOutputStream(OutputStream out) {
+      super(out);
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      out.write(b);
+      count++;
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) throws IOException {
+      out.write(b, off, len);
+      count += len;
+    }
+
+    long getCount() {
+      return count;
+    }
   }
 }

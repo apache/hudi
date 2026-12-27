@@ -32,6 +32,7 @@ import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
@@ -63,6 +64,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.metadata.BaseFileRecordParsingUtils;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
+import org.apache.hudi.metadata.HoodieRecordIndexEntrySizeEstimator;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.metadata.index.BaseIndexer;
@@ -123,7 +125,7 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         dataTableWriteConfig);
 
     // Initialize the file groups
-    final int fileGroupCount = estimateFileGroupCount(records);
+    final int fileGroupCount = estimateFileGroupCount(records, latestMergedPartitionFileSliceList);
     log.info("Initializing record index with {} file groups.", fileGroupCount);
     return new DataPartitionAndRecords(fileGroupCount, Option.ofNullable(dataPartition), records);
   }
@@ -341,15 +343,31 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         : HoodieMetadataPayload.RECORD_INDEX_FIELD_FILEID_ENCODING_RAW_STRING;
   }
 
-  protected int estimateFileGroupCount(HoodieData<HoodieRecord> records) {
-    int minFileGroupCount;
-    int maxFileGroupCount;
-    if (dataTableWriteConfig.isRecordLevelIndexEnabled()) {
-      minFileGroupCount = dataTableWriteConfig.getRecordLevelIndexMinFileGroupCount();
-      maxFileGroupCount = dataTableWriteConfig.getRecordLevelIndexMaxFileGroupCount();
+  /**
+   * Estimates the file group count from the records the index is initialized with, when it is not fixed. Entries take
+   * the size set by {@link HoodieMetadataConfig#INDEX_ENTRY_SIZE_BYTES} when set. Otherwise the entries of the global
+   * record index are sized from the base files of the file slices the records are read from; the partitioned record
+   * index, file ids stored as strings, and an estimate that fails use
+   * {@link HoodieTableMetadataUtil#RECORD_INDEX_AVERAGE_RECORD_SIZE} bytes.
+   */
+  protected int estimateFileGroupCount(HoodieData<HoodieRecord> records, List<FileSliceAndPartition> fileSlices) {
+    boolean partitioned = dataTableWriteConfig.isRecordLevelIndexEnabled();
+    int minFileGroupCount = partitioned
+        ? dataTableWriteConfig.getRecordLevelIndexMinFileGroupCount() : dataTableWriteConfig.getGlobalRecordLevelIndexMinFileGroupCount();
+    int maxFileGroupCount = partitioned
+        ? dataTableWriteConfig.getRecordLevelIndexMaxFileGroupCount() : dataTableWriteConfig.getGlobalRecordLevelIndexMaxFileGroupCount();
+    int averageRecordSize;
+    if (HoodieTableMetadataUtil.isFixedFileGroupCount(minFileGroupCount, maxFileGroupCount)) {
+      // a fixed file group count needs no entry size
+      averageRecordSize = RECORD_INDEX_AVERAGE_RECORD_SIZE;
     } else {
-      minFileGroupCount = dataTableWriteConfig.getGlobalRecordLevelIndexMinFileGroupCount();
-      maxFileGroupCount = dataTableWriteConfig.getGlobalRecordLevelIndexMaxFileGroupCount();
+      Option<Integer> configuredEntrySize = dataTableWriteConfig.getIndexEntrySizeBytes();
+      if (configuredEntrySize.isPresent()) {
+        averageRecordSize = configuredEntrySize.get();
+      } else {
+        // the partitioned record index keeps the fixed size
+        averageRecordSize = partitioned ? RECORD_INDEX_AVERAGE_RECORD_SIZE : estimateEntrySize(fileSlices);
+      }
     }
     Supplier<Long> recordCountSupplier = () -> {
       records.persist("MEMORY_AND_DISK_SER");
@@ -360,12 +378,33 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
     return HoodieTableMetadataUtil.estimateFileGroupCount(
         MetadataPartitionType.RECORD_INDEX,
         recordCountSupplier,
-        RECORD_INDEX_AVERAGE_RECORD_SIZE,
+        averageRecordSize,
         minFileGroupCount,
         maxFileGroupCount,
         dataTableWriteConfig.getRecordIndexGrowthFactor(),
         dataTableWriteConfig.getRecordIndexMaxFileGroupSizeBytes()
     );
+  }
+
+  /**
+   * Estimates the size of a global record index entry from the file slices, falling back to
+   * {@link HoodieTableMetadataUtil#RECORD_INDEX_AVERAGE_RECORD_SIZE} bytes when the estimate fails, as it only sizes the
+   * index and must not fail its initialization.
+   */
+  private int estimateEntrySize(List<FileSliceAndPartition> fileSlices) {
+    try {
+      if (getFileIdEncoding(dataTableMetaClient, dataTableWriteConfig) != HoodieMetadataPayload.RECORD_INDEX_FIELD_FILEID_ENCODING_UUID) {
+        // the estimate allows for file ids stored as UUID bits, which take far fewer bytes than file id strings
+        log.info("Estimating record index entries of table {} at {} bytes, as it stores file ids as strings",
+            dataTableMetaClient.getBasePath(), RECORD_INDEX_AVERAGE_RECORD_SIZE);
+        return RECORD_INDEX_AVERAGE_RECORD_SIZE;
+      }
+      return HoodieRecordIndexEntrySizeEstimator.estimateEntrySize(engineContext, dataTableMetaClient, fileSlices);
+    } catch (Exception e) {
+      log.warn("Failed to estimate the record index entry size of table {}, using {} bytes",
+          dataTableMetaClient.getBasePath(), RECORD_INDEX_AVERAGE_RECORD_SIZE, e);
+      return RECORD_INDEX_AVERAGE_RECORD_SIZE;
+    }
   }
 
   @VisibleForTesting
@@ -392,8 +431,11 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
     }
 
     try {
-      Map<String, List<HoodieWriteStat>> writeStatsByFileId = allWriteStats.stream().collect(Collectors.groupingBy(HoodieWriteStat::getFileId));
-      int parallelism = Math.max(Math.min(writeStatsByFileId.size(), metadataConfig.getRecordIndexMaxParallelism()), 1);
+      // a file group is identified by its partition and file id, the file id alone is only unique within a partition for files
+      // written outside Hudi
+      Map<HoodieFileGroupId, List<HoodieWriteStat>> writeStatsByFileGroupId = allWriteStats.stream()
+          .collect(Collectors.groupingBy(writeStat -> new HoodieFileGroupId(writeStat.getPartitionPath(), writeStat.getFileId())));
+      int parallelism = Math.max(Math.min(writeStatsByFileGroupId.size(), metadataConfig.getRecordIndexMaxParallelism()), 1);
       String basePath = dataTableMetaClient.getBasePath().toString();
       StorageConfiguration storageConfiguration = dataTableMetaClient.getStorageConf();
       // a table without record keys, e.g. one that registers files written outside Hudi, keys every row by file path and position
@@ -401,10 +443,10 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
       Option<HoodieSchema> writerSchemaOpt = HoodieTableMetadataUtil.tryResolveSchemaForTable(dataTableMetaClient);
       Option<HoodieSchema> finalWriterSchemaOpt = writerSchemaOpt;
       ReaderContextFactory<T> readerContextFactory = engineContext.getReaderContextFactory(dataTableMetaClient);
-      HoodieData<HoodieRecord> recordIndexRecords = engineContext.parallelize(new ArrayList<>(writeStatsByFileId.entrySet()), parallelism)
-          .flatMap(writeStatsByFileIdEntry -> {
-            String fileId = writeStatsByFileIdEntry.getKey();
-            List<HoodieWriteStat> writeStats = writeStatsByFileIdEntry.getValue();
+      HoodieData<HoodieRecord> recordIndexRecords = engineContext.parallelize(new ArrayList<>(writeStatsByFileGroupId.entrySet()), parallelism)
+          .flatMap(writeStatsByFileGroupIdEntry -> {
+            String fileId = writeStatsByFileGroupIdEntry.getKey().getFileId();
+            List<HoodieWriteStat> writeStats = writeStatsByFileGroupIdEntry.getValue();
             // Partition the write stats into base file and log file write stats
             List<HoodieWriteStat> baseFileWriteStats = writeStats.stream()
                 .filter(writeStat -> FSUtils.isBaseFile(new StoragePath(writeStat.getPath())))
@@ -428,7 +470,7 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
             }
             // Process log file write stats
             if (!logFileWriteStats.isEmpty()) {
-              String partitionPath = logFileWriteStats.get(0).getPartitionPath();
+              String partitionPath = writeStatsByFileGroupIdEntry.getKey().getPartitionPath();
               List<String> currentLogFilePaths = logFileWriteStats.stream()
                   .map(writeStat -> new StoragePath(dataTableMetaClient.getBasePath(), writeStat.getPath()).toString())
                   .collect(Collectors.toList());

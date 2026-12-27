@@ -71,6 +71,8 @@ import org.apache.hudi.utilities.ingestion.HoodieIngestionMetrics;
 import org.apache.hudi.utilities.ingestion.HoodieIngestionService;
 import org.apache.hudi.utilities.schema.SchemaProvider;
 import org.apache.hudi.utilities.sources.JsonDFSSource;
+import org.apache.hudi.utilities.sources.SourceContract;
+import org.apache.hudi.utilities.sources.SourceContracts;
 
 import com.beust.jcommander.JCommander;
 import com.beust.jcommander.Parameter;
@@ -221,6 +223,20 @@ public class HoodieStreamer implements Serializable {
   }
 
   /**
+   * Interrupts an in-progress ingestion. Unlike {@link #shutdownGracefully()} this neither closes nor waits: the sync
+   * is still running, and the thread owning it releases the resources once it returns. The interrupt lands mid-round,
+   * so the table can be left with an inflight instant that is rolled back on the next run.
+   */
+  public void interruptIngestion() {
+    ingestionService.ifPresent(ds -> {
+      if (!ds.isShutdown()) {
+        log.info("Interrupting ingestion for table {}", cfg.targetTableName);
+        ds.shutdown(true);
+      }
+    });
+  }
+
+  /**
    * Main method to start syncing.
    */
   public void sync() throws Exception {
@@ -242,7 +258,7 @@ public class HoodieStreamer implements Serializable {
 
     @Parameter(names = {"--target-base-path"},
         description = "base path for the target hoodie table. "
-            + "(Will be created if did not exist first time around. If exists, expected to be a hoodie table)",
+            + "(Will be created if did not exist first time around. If exists, expected to be a hoodie table or an empty directory.)",
         required = true)
     public String targetBasePath;
 
@@ -738,12 +754,17 @@ public class HoodieStreamer implements Serializable {
       this.sparkSession = SparkSession.builder().config(hoodieSparkContext.getConf()).getOrCreate();
       this.asyncCompactService = Option.empty();
       this.asyncClusteringService = Option.empty();
+      // the source's contract prepares the job before anything here reads its properties
+      SourceContract sourceContract = SourceContracts.forSource(cfg.sourceClassName);
+      this.props = sourceContract.prepareJobProperties(properties.get());
       this.postWriteTerminationStrategy = StringUtils.isNullOrEmpty(cfg.postWriteTerminationStrategyClass) ? Option.empty() :
-          TerminationStrategyUtils.createPostWriteTerminationStrategy(properties.get(), cfg.postWriteTerminationStrategyClass);
+          TerminationStrategyUtils.createPostWriteTerminationStrategy(props, cfg.postWriteTerminationStrategyClass);
       this.configurationHotUpdateStrategyOpt = StringUtils.isNullOrEmpty(cfg.configHotUpdateStrategyClass) ? Option.empty() :
-          ConfigurationHotUpdateStrategyUtils.createConfigurationHotUpdateStrategy(cfg.configHotUpdateStrategyClass, cfg, properties.get());
+          ConfigurationHotUpdateStrategyUtils.createConfigurationHotUpdateStrategy(cfg.configHotUpdateStrategyClass, cfg, props);
 
-      if (this.storage.exists(new StoragePath(cfg.targetBasePath))) {
+      final StoragePath basePath = new StoragePath(cfg.targetBasePath);
+      final StoragePath metaPath = new StoragePath(basePath, HoodieTableMetaClient.METAFOLDER_NAME);
+      if (this.storage.exists(metaPath)) {
         try {
           HoodieTableMetaClient meta = HoodieTableMetaClient.builder()
               .setConf(this.storage.getConf().newInstance())
@@ -755,8 +776,9 @@ public class HoodieStreamer implements Serializable {
           if (cfg.baseFileFormat == null) {
             cfg.baseFileFormat = "PARQUET"; // default for backward compatibility
           }
+          sourceContract.validateTargetTable(cfg.targetBasePath, meta.getTableConfig());
           Map<String, String> propsToValidate = new HashMap<>();
-          properties.get().forEach((k, v) -> propsToValidate.put(k.toString(), v.toString()));
+          props.forEach((k, v) -> propsToValidate.put(k.toString(), v.toString()));
           HoodieWriterUtils.validateTableConfig(this.sparkSession, org.apache.hudi.HoodieConversionUtils.mapAsScalaImmutableMap(propsToValidate), meta.getTableConfig());
         } catch (HoodieIOException e) {
           log.warn("Full exception msg {},  msg {}", e.getLocalizedMessage(), e.getMessage());
@@ -767,13 +789,16 @@ public class HoodieStreamer implements Serializable {
           }
         }
       } else {
+        if (!this.storage.isEmpty(basePath)) {
+          throw new HoodieException("Target base path " + cfg.targetBasePath + " is not empty and not a hoodie table. "
+              + "Please either delete the existing data or use a different path.");
+        }
         initializeTableTypeAndBaseFileFormat();
       }
 
       checkArgument(!cfg.filterDupes || cfg.operation != WriteOperationType.UPSERT,
           "'--filter-dupes' needs to be disabled when '--op' is 'UPSERT' to ensure updates are not missed.");
 
-      this.props = properties.get();
       log.info(toSortedTruncatedString(props));
 
       this.schemaProvider = UtilHelpers.wrapSchemaProviderWithPostProcessor(
@@ -807,6 +832,8 @@ public class HoodieStreamer implements Serializable {
       if (streamSync != null) {
         streamSync.close();
       }
+      // runs only after the properties changed
+      this.props = SourceContracts.forSource(cfg.sourceClassName).prepareJobProperties(props);
       streamSync = new StreamSync(cfg, sparkSession, props, hoodieSparkContext,
           (FileSystem) storage.getFileSystem(), hiveConf, this::onInitializingWriteClient,
           new DefaultStreamContext(schemaProvider, Option.empty()));
@@ -828,6 +855,7 @@ public class HoodieStreamer implements Serializable {
           while (!isShutdownRequested()) {
             try {
               long start = System.currentTimeMillis();
+              throwIfAsyncTableServiceFailed();
               // Send a heartbeat metrics event to track the active ingestion job for this table.
               streamSync.getMetrics().updateStreamerHeartbeatTimestamp(start);
               // check if deltastreamer need to update the configuration before the sync
@@ -846,10 +874,7 @@ public class HoodieStreamer implements Serializable {
                 log.info("Enqueuing new pending compaction instant ({})", scheduledCompactionInstantAndRDD.get().getLeft());
                 asyncCompactService.get().enqueuePendingAsyncServiceInstant(scheduledCompactionInstantAndRDD.get().getLeft().get());
                 asyncCompactService.get().waitTillPendingAsyncServiceInstantsReducesTo(cfg.maxPendingCompactions);
-                if (asyncCompactService.get().hasError()) {
-                  error = true;
-                  throw new HoodieException("Async compaction failed.  Shutting down Delta Sync...");
-                }
+                throwIfAsyncTableServiceFailed();
               }
               if (clusteringConfig.isAsyncClusteringEnabled()) {
                 Option<String> clusteringInstant = streamSync.getClusteringInstantOpt();
@@ -857,10 +882,7 @@ public class HoodieStreamer implements Serializable {
                   log.info("Scheduled async clustering for instant: {}", clusteringInstant.get());
                   asyncClusteringService.get().enqueuePendingAsyncServiceInstant(clusteringInstant.get());
                   asyncClusteringService.get().waitTillPendingAsyncServiceInstantsReducesTo(cfg.maxPendingClustering);
-                  if (asyncClusteringService.get().hasError()) {
-                    error = true;
-                    throw new HoodieException("Async clustering failed.  Shutting down Delta Sync...");
-                  }
+                  throwIfAsyncTableServiceFailed();
                 }
               }
               // check if deltastreamer need to be shutdown
@@ -888,6 +910,22 @@ public class HoodieStreamer implements Serializable {
         }
         return true;
       }, executor), executor);
+    }
+
+    /**
+     * Stops ingestion when an async table service stopped with an error, with that error as the cause.
+     * Checked on every round of ingestion, not only when a new compaction or
+     * clustering is scheduled, so that ingestion does not go on without its table services.
+     */
+    private void throwIfAsyncTableServiceFailed() {
+      if (asyncCompactService.isPresent() && asyncCompactService.get().hasError()) {
+        throw new HoodieException("Async compaction failed.  Shutting down Delta Sync...",
+            asyncCompactService.get().getFailure().orElse(null));
+      }
+      if (asyncClusteringService.isPresent() && asyncClusteringService.get().hasError()) {
+        throw new HoodieException("Async clustering failed.  Shutting down Delta Sync...",
+            asyncClusteringService.get().getFailure().orElse(null));
+      }
     }
 
     private void handleUpsertException(HoodieUpsertException ue) {

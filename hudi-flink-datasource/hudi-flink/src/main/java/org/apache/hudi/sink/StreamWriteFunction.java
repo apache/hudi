@@ -35,7 +35,9 @@ import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metrics.FlinkStreamWriteMetrics;
 import org.apache.hudi.sink.buffer.PreemptiveMemorySegmentPool;
+import org.apache.hudi.sink.buffer.RowDataBinaryBuffer;
 import org.apache.hudi.sink.buffer.RowDataBucket;
+import org.apache.hudi.sink.buffer.SequentialRowDataBuffer;
 import org.apache.hudi.sink.buffer.TotalSizeTracer;
 import org.apache.hudi.sink.bulk.RowDataKeyGen;
 import org.apache.hudi.sink.bulk.RowDataKeyGens;
@@ -61,7 +63,6 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
 import org.apache.flink.table.runtime.generated.NormalizedKeyComputer;
 import org.apache.flink.table.runtime.generated.RecordComparator;
-import org.apache.flink.table.runtime.operators.sort.BinaryInMemorySortBuffer;
 import org.apache.flink.table.runtime.util.MemorySegmentPool;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.Collector;
@@ -84,7 +85,7 @@ import static org.apache.hudi.common.util.HoodieRecordUtils.getOrderingFieldName
  *
  * <p><h2>Work Flow</h2>
  *
- * <p>The function firstly buffers the data (RowData) in a binary buffer based on {@code BinaryInMemorySortBuffer}.
+ * <p>The function firstly buffers the data (RowData) in a paged {@link RowDataBinaryBuffer} per bucket.
  * It flushes(write) the records batch when the batch size exceeds the configured size {@link FlinkOptions#WRITE_BATCH_SIZE}
  * or the memory of the binary buffer is exhausted, and could not append any more data or a Flink checkpoint starts.
  * After a batch has been written successfully, the function notifies its operator coordinator {@link StreamWriteOperatorCoordinator}
@@ -355,7 +356,7 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
     boolean success = doBufferRecord(bucketID, record);
     if (!success) {
       // 2. reclaim pages. A buffer whose write returned false must never be reused because
-      // BinaryInMemorySortBuffer may already have changed its variable-length storage state.
+      // the failed append may have written a partial row.
       reclaimMemoryAfterFailedWrite(bucketID);
 
       // 2.1 retry once with a newly-created buffer
@@ -552,7 +553,7 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
       RowDataBucket rowDataBucket) {
     writeMetrics.startFileFlush();
 
-    sortBucketIfNeeded(rowDataBucket);
+    rowDataBucket.sort();
     Iterator<BinaryRowData> rowItr =
         new MutableIteratorWrapperIterator<>(
             rowDataBucket.getDataIterator(), () -> new BinaryRowData(rowType.getFieldCount()));
@@ -560,18 +561,18 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
         rowItr, rowData -> recordConverter.convert(rowData, rowDataBucket.getBucketInfo()));
 
     List<WriteStatus> statuses = writeFunction.write(
-        deduplicateRecordsIfNeeded(recordItr), rowDataBucket.getBucketInfo(), instant);
+        deduplicateRecordsIfNeeded(recordItr, recordKeyComputer != null), rowDataBucket.getBucketInfo(), instant);
     writeMetrics.endFileFlush();
     writeMetrics.increaseNumOfFilesWritten();
     return statuses;
   }
 
-  private BinaryInMemorySortBuffer createDataBuffer() {
+  private RowDataBinaryBuffer createDataBuffer() {
     if (recordKeyComputer == null) {
-      return BufferUtils.createBuffer(rowType, preemptiveMemorySegmentPool);
+      return new SequentialRowDataBuffer(rowType, preemptiveMemorySegmentPool);
     }
     try {
-      return BufferUtils.createBuffer(
+      return BufferUtils.createStableSortBuffer(
           rowType,
           preemptiveMemorySegmentPool,
           recordKeyComputer,
@@ -584,21 +585,15 @@ public class StreamWriteFunction extends AbstractStreamWriteFunction<HoodieFlink
     }
   }
 
-  private void sortBucketIfNeeded(RowDataBucket rowDataBucket) {
-    if (recordKeyComputer == null) {
-      return;
-    }
-    try {
-      rowDataBucket.sort();
-    } catch (IOException e) {
-      throw new HoodieException("Failed to sort buffered RowData records by record key.", e);
-    }
+  protected Iterator<HoodieRecord> deduplicateRecordsIfNeeded(Iterator<HoodieRecord> records) {
+    // Other write paths can call this method without sorting their input first.
+    return deduplicateRecordsIfNeeded(records, false);
   }
 
-  protected Iterator<HoodieRecord> deduplicateRecordsIfNeeded(Iterator<HoodieRecord> records) {
+  private Iterator<HoodieRecord> deduplicateRecordsIfNeeded(Iterator<HoodieRecord> records, boolean isSortedByRecordKey) {
     if (config.get(FlinkOptions.PRE_COMBINE)) {
-      return FlinkWriteHelper.newInstance().deduplicateRecords(
-          records, null, -1, this.writeClient.getConfig().getSchema(),
+      return FlinkWriteHelper.newInstance().deduplicateSortedRecords(
+          records, isSortedByRecordKey, this.writeClient.getConfig().getSchema(),
           this.writeClient.getConfig().getProps(),
           recordMerger, readerContext, orderingFieldNames.toArray(new String[0]));
     } else {

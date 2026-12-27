@@ -219,8 +219,10 @@ public class SchemaRegistryProvider extends SchemaProvider {
         connection = getConnection(registryUrl);
       }
       ObjectMapper mapper = new ObjectMapper();
-      JsonNode node = mapper.readTree(getStream(connection));
-      return node.get("schema").asText();
+      try (InputStream stream = getStream(connection)) {
+        JsonNode node = mapper.readTree(stream);
+        return node.get("schema").asText();
+      }
     } catch (Exception e) {
       throw new HoodieSchemaFetchException("Failed to fetch schema from registry (legacy method)", e);
     }
@@ -307,7 +309,11 @@ public class SchemaRegistryProvider extends SchemaProvider {
 
   }
 
+  /**
+   * @deprecated since 1.2.0, use {@link #getSourceHoodieSchema()} instead.
+   */
   @Override
+  @Deprecated
   public Schema getSourceSchema() {
     String registryUrl = getStringWithAltKeys(config, HoodieSchemaProviderConfig.SRC_SCHEMA_REGISTRY_URL);
     try {
@@ -320,7 +326,11 @@ public class SchemaRegistryProvider extends SchemaProvider {
     }
   }
 
+  /**
+   * @deprecated since 1.2.0, use {@link #getTargetHoodieSchema()} instead.
+   */
   @Override
+  @Deprecated
   public Schema getTargetSchema() {
     String registryUrl = getStringWithAltKeys(config, HoodieSchemaProviderConfig.SRC_SCHEMA_REGISTRY_URL);
     String targetRegistryUrl =

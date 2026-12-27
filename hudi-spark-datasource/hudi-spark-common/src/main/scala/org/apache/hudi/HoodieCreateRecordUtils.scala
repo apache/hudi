@@ -18,12 +18,11 @@
 
 package org.apache.hudi
 
-import org.apache.hudi.DataSourceWriteOptions.INSERT_DROP_DUPS
+import org.apache.hudi.DataSourceWriteOptions.{INSERT_DROP_DUPS, SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY}
 import org.apache.hudi.common.avro.{AvroRecordContext, HoodieAvroUtils}
 import org.apache.hudi.common.config.{RecordMergeMode, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model._
-import org.apache.hudi.common.model.WriteOperationType.isChangingRecords
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaCache}
 import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.table.read.DeleteContext
@@ -67,6 +66,9 @@ object HoodieCreateRecordUtils {
   def createHoodieRecordRdd(args: createHoodieRecordRddArgs) = {
     val df = args.df
     val config = args.config
+    // A global record level index keys an entry by the record key alone, so the insert of a moved record replaces it,
+    // while a partitioned one keys it by the partition too, so the delete of the move removes the old partition's entry
+    val ignoreIndexUpdateOfMoveDelete = !config.isRecordLevelIndexEnabled
     val parameters = args.parameters
     val recordName = args.recordName
     val recordNameSpace = args.recordNameSpace
@@ -108,8 +110,12 @@ object HoodieCreateRecordUtils {
         !preppedSparkSqlWrites
       }
     }
+    // A prepped record of a Spark SQL write that may hold other partition values than the partition it was read
+    // from is moved to the partition the key generator gives it
+    val movesPreppedRecords = preppedSparkSqlWrites &&
+      parameters.getOrElse(SPARK_SQL_WRITES_PREPPED_MOVES_RECORDS_KEY, "false").toBoolean
     // we can skip key generator for prepped flow
-    val usePreppedInsteadOfKeyGen = preppedSparkSqlWrites || preppedWriteOperation
+    val usePreppedInsteadOfKeyGen = (preppedSparkSqlWrites || preppedWriteOperation) && !movesPreppedRecords
 
     // NOTE: Avro's [[Schema]] can't be effectively serialized by JVM native serialization framework
     //       (due to containing cyclic refs), therefore we have to convert it to string before
@@ -125,7 +131,7 @@ object HoodieCreateRecordUtils {
 
         avroRecords.mapPartitions(it => {
           val sparkPartitionId = TaskContext.getPartitionId()
-          val keyGenProps = TypedProperties.copy(config.getProps)
+          val keyGenProps = KeyGenUtils.withComplexKeyGenEncoding(TypedProperties.copy(config.getProps), args.tableConfig)
           if (autoGenerateRecordKeys) {
             keyGenProps.setProperty(KeyGenUtils.RECORD_KEY_GEN_PARTITION_ID_CONFIG, String.valueOf(sparkPartitionId))
             keyGenProps.setProperty(KeyGenUtils.RECORD_KEY_GEN_INSTANT_TIME_CONFIG, instantTime)
@@ -135,15 +141,21 @@ object HoodieCreateRecordUtils {
           val consistentLogicalTimestampEnabled = parameters.getOrElse(
             DataSourceWriteOptions.KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED.key(),
             DataSourceWriteOptions.KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED.defaultValue()).toBoolean
-          val requiresPayload = isChangingRecords(operation) && !config.isFileGroupReaderBasedMergeHandle
           val mergeProps = ConfigUtils.getMergeProps(config.getProps, args.tableConfig)
           val deleteContext = new DeleteContext(mergeProps, writerSchema).withReaderSchema(writerSchema);
 
           // handle dropping partition columns
-          it.map { avroRec =>
+          it.flatMap { avroRec =>
             val isDelete: Boolean = AvroRecordContext.getFieldAccessorInstance.isDeleteRecord(avroRec, deleteContext)
-            val (hoodieKey: HoodieKey, recordLocation: HOption[HoodieRecordLocation]) = HoodieCreateRecordUtils.getHoodieKeyAndMaybeLocationFromAvroRecord(keyGenerator, avroRec,
+            val (readKey: HoodieKey, readLocation: HOption[HoodieRecordLocation]) = HoodieCreateRecordUtils.getHoodieKeyAndMaybeLocationFromAvroRecord(keyGenerator, avroRec,
               preppedSparkSqlWrites || preppedWriteOperation, preppedSparkSqlWrites || preppedWriteOperation || preppedSparkSqlMergeInto)
+            val movedTo = if (movesPreppedRecords && !isDelete) {
+              Some(keyGenerator.get.getPartitionPath(avroRec)).filter(_ != readKey.getPartitionPath)
+            } else {
+              None
+            }
+            val hoodieKey = movedTo.map(new HoodieKey(readKey.getRecordKey, _)).getOrElse(readKey)
+            val recordLocation = if (movedTo.isDefined) HOption.empty[HoodieRecordLocation]() else readLocation
             val avroRecWithoutMeta: GenericRecord = if (preppedSparkSqlWrites || preppedSparkSqlMergeInto || preppedWriteOperation) {
               HoodieAvroUtils.rewriteRecord(avroRec, org.apache.hudi.common.schema.HoodieSchemaUtils.removeMetadataFields(dataFileSchema).toAvroSchema)
             } else {
@@ -159,12 +171,21 @@ object HoodieCreateRecordUtils {
               val orderingVal = getOrderingValue(orderingFields, avroRec, hoodieKey.getRecordKey,
                 consistentLogicalTimestampEnabled, requiresOrderingValue)
               HoodieRecordUtils.createHoodieRecord(processedRecord, orderingVal, hoodieKey,
-                config.getPayloadClass, null, recordLocation, requiresPayload, isDelete)
+                config.getPayloadClass, null, recordLocation, isDelete)
             } else {
               HoodieRecordUtils.createHoodieRecord(processedRecord, hoodieKey,
-                config.getPayloadClass, recordLocation, requiresPayload, isDelete)
+                config.getPayloadClass, recordLocation, isDelete)
             }
-            hoodieRecord
+            if (movedTo.isDefined) {
+              val deleteRecord = HoodieRecordUtils.generateEmptyAvroRecord(readKey, OrderingValues.getDefault, config.getPayloadClass, null)
+              deleteRecord.setIgnoreIndexUpdate(ignoreIndexUpdateOfMoveDelete)
+              if (readLocation.isPresent) {
+                deleteRecord.setCurrentLocation(readLocation.get)
+              }
+              Iterator[HoodieRecord[_]](deleteRecord, hoodieRecord)
+            } else {
+              Iterator[HoodieRecord[_]](hoodieRecord)
+            }
           }
         }).toJavaRDD()
 
@@ -176,7 +197,7 @@ object HoodieCreateRecordUtils {
 
         df.queryExecution.toRdd.mapPartitions { it =>
           val sparkPartitionId = TaskContext.getPartitionId()
-          val keyGenProps = TypedProperties.copy(config.getProps)
+          val keyGenProps = KeyGenUtils.withComplexKeyGenEncoding(TypedProperties.copy(config.getProps), args.tableConfig)
           if (autoGenerateRecordKeys) {
             keyGenProps.setProperty(KeyGenUtils.RECORD_KEY_GEN_PARTITION_ID_CONFIG, String.valueOf(sparkPartitionId))
             keyGenProps.setProperty(KeyGenUtils.RECORD_KEY_GEN_INSTANT_TIME_CONFIG, instantTime)
@@ -192,16 +213,30 @@ object HoodieCreateRecordUtils {
           // NOTE: To make sure we properly transform records
           val finalStructTypeRowWriter = getCachedUnsafeRowWriter(sourceStructType, finalStructType)
 
-          it.map { sourceRow =>
-            val (key: HoodieKey, recordLocation: Option[HoodieRecordLocation]) =
+          it.flatMap { sourceRow =>
+            val (readKey: HoodieKey, readLocation: Option[HoodieRecordLocation]) =
               HoodieCreateRecordUtils.getHoodieKeyAndMayBeLocationFromSparkRecord(sparkKeyGenerator, sourceRow, sourceStructType,
                 preppedSparkSqlWrites || preppedWriteOperation, preppedSparkSqlWrites || preppedWriteOperation || preppedSparkSqlMergeInto)
+            val movedTo = if (movesPreppedRecords) {
+              Some(sparkKeyGenerator.get.getPartitionPath(sourceRow, sourceStructType).toString).filter(_ != readKey.getPartitionPath)
+            } else {
+              None
+            }
+            val key = movedTo.map(new HoodieKey(readKey.getRecordKey, _)).getOrElse(readKey)
+            val recordLocation = if (movedTo.isDefined) None else readLocation
             val targetRow = finalStructTypeRowWriter(sourceRow)
             val hoodieSparkRecord = new HoodieSparkRecord(key, targetRow, dataFileStructType, false)
             if (recordLocation.isDefined) {
               hoodieSparkRecord.setCurrentLocation(recordLocation.get)
             }
-            hoodieSparkRecord
+            if (movedTo.isDefined) {
+              val deleteRecord = new HoodieEmptyRecord[InternalRow](readKey, HoodieRecord.HoodieRecordType.SPARK)
+              deleteRecord.setIgnoreIndexUpdate(ignoreIndexUpdateOfMoveDelete)
+              readLocation.foreach(deleteRecord.setCurrentLocation)
+              Iterator[HoodieRecord[_]](deleteRecord, hoodieSparkRecord)
+            } else {
+              Iterator[HoodieRecord[_]](hoodieSparkRecord)
+            }
           }
         }.toJavaRDD().asInstanceOf[JavaRDD[HoodieRecord[_]]]
     }

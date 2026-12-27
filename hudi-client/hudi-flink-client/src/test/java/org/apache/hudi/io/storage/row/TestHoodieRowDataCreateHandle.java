@@ -23,13 +23,18 @@ import org.apache.hudi.client.model.HoodieRowDataCreation;
 import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.model.HoodiePayloadProps;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordDelegate;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieFlinkTable;
+import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.HoodieFlinkClientTestHarness;
 import org.apache.hudi.util.HoodieSchemaConverter;
 
@@ -40,20 +45,35 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.stream.Stream;
 
+import static org.apache.hudi.common.model.DefaultHoodieRecordPayload.METADATA_EVENT_TIME_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Test cases for {@link HoodieRowDataCreateHandle}.
@@ -129,35 +149,116 @@ public class TestHoodieRowDataCreateHandle extends HoodieFlinkClientTestHarness 
   }
 
   @Test
-  public void testEventTimeFieldIndexWithDoubleType() throws Exception {
-    // Schema with DOUBLE event_time field
-    DataType dataType = DataTypes.ROW(
-        DataTypes.FIELD("uuid", DataTypes.VARCHAR(20)),
-        DataTypes.FIELD("name", DataTypes.VARCHAR(20)),
-        DataTypes.FIELD("age", DataTypes.INT()),
-        DataTypes.FIELD("event_time", DataTypes.DOUBLE()),
-        DataTypes.FIELD("partition", DataTypes.VARCHAR(20))
-    ).notNull();
-    RowType baseRowType = (RowType) dataType.getLogicalType();
+  void testCloseTakesFileSizeFromWriter() throws Exception {
+    RowType rowType = (RowType) DataTypes.ROW(DataTypes.FIELD("id", DataTypes.STRING())).notNull().getLogicalType();
+    HoodieSchema schema = HoodieSchemaConverter.convertToSchema(rowType);
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withEngineType(EngineType.FLINK)
+        .withEmbeddedTimelineServerEnabled(false)
+        .withSchema(schema.toString())
+        .build();
+    HoodieFlinkTable<?> table = spy(HoodieFlinkTable.create(config, context, metaClient));
+    HoodieStorage storage = spy(table.getStorage());
+    doReturn(storage).when(table).getStorage();
+    HoodieRowDataCreateHandle handle = new HoodieRowDataCreateHandle(
+        table, config, PARTITION_PATH, FILE_ID, INSTANT_TIME, TASK_PARTITION_ID, TASK_ID, TASK_EPOCH_ID,
+        HoodieSchemaUtils.addMetadataFields(schema, false), false, false);
+    handle.write("id1", PARTITION_PATH, GenericRowData.of(StringData.fromString("id1")));
+    WriteStatus status = handle.close();
 
+    verify(storage, never()).getPathInfo(argThat(path -> path.getName().equals(handle.getFileName())));
+    long fileLength = metaClient.getStorage().getPathInfo(new StoragePath(basePath, status.getStat().getPath())).getLength();
+    assertEquals(fileLength, status.getStat().getFileSizeInBytes());
+    assertEquals(fileLength, status.getStat().getTotalWriteBytes());
+  }
+
+  static Stream<Arguments> eventTimes() {
+    return Stream.of(
+        Arguments.of(DataTypes.BIGINT(), new Long[] {null, 0L, Long.MIN_VALUE, Long.MAX_VALUE,
+            999_999_999L, 10_000_000_000L, 999_999_999_999L, 10_000_000_000_000L,
+            -99_999_999L, -1_000_000_000L, -99_999_999_999L, -1_000_000_000_000L}),
+        Arguments.of(DataTypes.BIGINT(), new Long[] {1_000_000_000L, 9_999_999_999L, -100_000_000L, -999_999_999L}),
+        Arguments.of(DataTypes.BIGINT(), new Long[] {1_000_000_000_000L, 9_999_999_999_999L, -100_000_000_000L, -999_999_999_999L}),
+        Arguments.of(DataTypes.DOUBLE(), new Double[] {null, Double.NaN, Double.POSITIVE_INFINITY, 999_999_999.9,
+            1_729_512_000.9, 1_729_512_000_123.9, -123_456_789.9, -987_654_321_123.9}));
+  }
+
+  @ParameterizedTest
+  @MethodSource("eventTimes")
+  void testNumericEventTimesMatchStringMetadata(DataType type, Number[] values) throws IOException {
+    HoodieRowDataCreateHandle handle = createEventTimeHandle(type, false);
+    WriteStatus expected = new WriteStatus();
+    expected.setStat(new HoodieWriteStat());
+    for (int i = 0; i < values.length; i++) {
+      String key = "id" + i;
+      Number value = values[i];
+      expected.markSuccess(HoodieRecordDelegate.create(key, PARTITION_PATH), Option.ofNullable(value)
+          .map(v -> Collections.singletonMap(METADATA_EVENT_TIME_KEY, Long.toString(v.longValue()))));
+      handle.write(key, PARTITION_PATH, GenericRowData.of(value));
+      assertEquals(expected.getStat().getMinEventTime(), handle.writeStatus.getStat().getMinEventTime(), key);
+      assertEquals(expected.getStat().getMaxEventTime(), handle.writeStatus.getStat().getMaxEventTime(), key);
+    }
+    WriteStatus status = handle.close();
+    assertEquals(expected.getTotalRecords(), status.getTotalRecords());
+    assertEquals(0, status.getTotalErrorRecords());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testFailedWriteDoesNotContributeEventTime(boolean trackSuccess) throws IOException {
+    HoodieRowDataCreateHandle handle = createEventTimeHandle(DataTypes.BIGINT(), false);
+    handle.writeStatus.setTrackSuccessRecords(trackSuccess);
+    doThrow(new IOException("write failed")).when(handle.fileWriter).writeRow(eq("bad"), any());
+    handle.write("bad", PARTITION_PATH, GenericRowData.of(1_729_512_000L));
+    handle.write("ok", PARTITION_PATH, GenericRowData.of(1_729_512_123L));
+
+    WriteStatus status = handle.close();
+    assertEquals(2, status.getTotalRecords());
+    assertEquals(1, status.getTotalErrorRecords());
+    assertEquals(1_729_512_123_000L, status.getStat().getMinEventTime());
+    assertEquals(1_729_512_123_000L, status.getStat().getMaxEventTime());
+    assertEquals(trackSuccess ? 1 : 0, status.getWrittenRecordDelegates().size());
+    if (trackSuccess) {
+      assertEquals("ok", status.getWrittenRecordDelegates().get(0).getRecordKey());
+    }
+  }
+
+  @Test
+  void testSkipMetadataWriteSkipsConfiguredEventTime() throws IOException {
+    HoodieRowDataCreateHandle handle = createEventTimeHandle(DataTypes.BIGINT(), true);
+    handle.write("id", PARTITION_PATH, GenericRowData.of(1_729_512_000L));
+    WriteStatus status = handle.close();
+    assertEquals(1, status.getTotalRecords());
+    assertEquals(0, status.getTotalErrorRecords());
+    assertNull(status.getStat().getMinEventTime());
+    assertNull(status.getStat().getMaxEventTime());
+  }
+
+  private HoodieRowDataCreateHandle createEventTimeHandle(DataType type, boolean skipMetadataWrite) {
+    HoodieSchema schema = HoodieSchemaConverter.convertToSchema(
+        DataTypes.ROW(DataTypes.FIELD("event_time", type)).notNull().getLogicalType());
     Properties props = new Properties();
     props.setProperty(HoodiePayloadProps.PAYLOAD_EVENT_TIME_FIELD_PROP_KEY, "event_time");
     HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
         .withPath(basePath)
+        .withEngineType(EngineType.FLINK)
         .withProperties(props)
+        .withWriteIgnoreFailed(true)
         .withEmbeddedTimelineServerEnabled(false)
-        .withSchema(HoodieSchemaConverter.convertToSchema(baseRowType).getAvroSchema().toString())
+        .withSchema(schema.toString())
         .build();
-
     HoodieFlinkTable<?> table = HoodieFlinkTable.create(config, context, metaClient);
-
-    HoodieRowDataCreateHandle handle = new HoodieRowDataCreateHandle(
+    return new HoodieRowDataCreateHandle(
         table, config, PARTITION_PATH, FILE_ID, INSTANT_TIME,
         TASK_PARTITION_ID, TASK_ID, TASK_EPOCH_ID,
-        HoodieSchemaUtils.addMetadataFields(HoodieSchemaConverter.convertToSchema(baseRowType), false), false, false);
-
-    assertNotNull(handle);
-    // Verify the handle was created successfully with event time configured
+        skipMetadataWrite ? schema : HoodieSchemaUtils.addMetadataFields(schema, false), false, skipMetadataWrite) {
+      @Override
+      protected HoodieRowDataFileWriter createNewFileWriter(
+          Path path, HoodieTable table, HoodieWriteConfig config, String instantTime) throws IOException {
+        return spy(super.createNewFileWriter(path, table, config, instantTime));
+      }
+    };
   }
 
   @Test

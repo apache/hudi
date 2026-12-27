@@ -20,7 +20,6 @@ package org.apache.hudi.sink.utils;
 
 import org.apache.hudi.adapter.CollectOutputAdapter;
 import org.apache.hudi.adapter.TestStreamConfigs;
-import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
@@ -34,7 +33,6 @@ import org.apache.hudi.sink.bulk.RowDataKeyGens;
 import org.apache.hudi.sink.bulk.sort.SortOperator;
 import org.apache.hudi.sink.bulk.sort.SortOperatorGen;
 import org.apache.hudi.sink.common.AbstractWriteFunction;
-import org.apache.hudi.sink.event.WriteMetadataEvent;
 import org.apache.hudi.util.HoodieSchemaConverter;
 import org.apache.hudi.util.StreamerUtil;
 
@@ -117,6 +115,7 @@ public class BulkInsertFunctionWrapper<I> implements TestFunctionWrapper<I> {
   public void openFunction() throws Exception {
     this.coordinator.start();
     this.coordinator.setExecutor(new MockCoordinatorExecutor(coordinatorContext));
+    this.coordinator.setInstantRequestExecutor(new MockCoordinatorExecutor(coordinatorContext));
     setupWriteFunction();
     setupMapFunction();
     if (needSortInput) {
@@ -132,15 +131,6 @@ public class BulkInsertFunctionWrapper<I> implements TestFunctionWrapper<I> {
     } else {
       writeFunction.processElement(routedRecord, null, null);
     }
-  }
-
-  public WriteMetadataEvent[] getEventBuffer() {
-    return Option.ofNullable(this.coordinator.getEventBuffer()).map(EventBuffers.EventBuffer::getDataWriteEventBuffer).orElse(null);
-  }
-
-  @Override
-  public WriteMetadataEvent[] getEventBuffer(long checkpointId) {
-    return Option.ofNullable(this.coordinator.getEventBuffer(checkpointId)).map(EventBuffers.EventBuffer::getDataWriteEventBuffer).orElse(null);
   }
 
   public OperatorEvent getNextEvent() {
@@ -184,6 +174,7 @@ public class BulkInsertFunctionWrapper<I> implements TestFunctionWrapper<I> {
     this.coordinator = new StreamWriteOperatorCoordinator(conf, this.coordinatorContext);
     this.coordinator.start();
     this.coordinator.setExecutor(new MockCoordinatorExecutor(coordinatorContext));
+    this.coordinator.setInstantRequestExecutor(new MockCoordinatorExecutor(coordinatorContext));
   }
 
   public void checkpointFails(long checkpointId) {

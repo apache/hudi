@@ -16,6 +16,7 @@ package io.trino.plugin.hudi;
 import io.trino.metastore.HiveType;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hudi.testing.MaxRankRecordMerger;
+import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
@@ -142,6 +143,25 @@ class TestHudiMergeRequiredColumns
         // The recovered handles are typed from their Avro fields
         assertThat(extended.get(1).getType()).isEqualTo(BIGINT);
         assertThat(extended.getLast().getType()).isEqualTo(VARCHAR);
+    }
+
+    @Test
+    public void testNullOnlyMergeRequiredFieldIsLeftOut()
+    {
+        // A merge-required field that can only hold null has no Trino type and no column in the files; it is left
+        // out, while the other required fields are still recovered
+        HoodieSchema dataSchema = HoodieSchema.fromAvroSchema(SchemaBuilder.record("rec").fields()
+                .requiredString("id")
+                .requiredLong("ts")
+                .name("seq").type().nullType().noDefault()
+                .name(OPERATION_METADATA_FIELD).type(Schema.createUnion(Schema.create(Schema.Type.NULL))).noDefault()
+                .endRecord());
+        List<HiveColumnHandle> projection = List.of(
+                createBaseColumn("id", 0, HiveType.HIVE_STRING, VARCHAR, REGULAR, Optional.empty()));
+
+        assertThat(appendMissingMergeRequiredColumns(dataSchema, projection, eventTimeOrderedOn("ts,seq"), new TypedProperties()))
+                .extracting(HiveColumnHandle::getName)
+                .containsExactly("id", "ts");
     }
 
     @Test

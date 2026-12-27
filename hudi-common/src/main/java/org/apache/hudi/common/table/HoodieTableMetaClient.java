@@ -66,6 +66,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.TableNotFoundException;
 import org.apache.hudi.io.util.FileIOUtils;
+import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.keygen.constant.KeyGeneratorType;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.HoodieInstantWriter;
@@ -166,7 +167,8 @@ public class HoodieTableMetaClient implements Serializable {
 
   // In-memory cache for archived timeline based on the start instant time
   // Only one entry should be present in this map
-  private final Map<String, HoodieArchivedTimeline> archivedTimelineMap = new HashMap<>();
+  // Not serialized, so a copy shipped to an executor does not carry the loaded archived instants and their details
+  private transient Map<String, HoodieArchivedTimeline> archivedTimelineMap = new HashMap<>();
 
   protected StoragePath basePath;
   protected StoragePath metaPath;
@@ -250,6 +252,7 @@ public class HoodieTableMetaClient implements Serializable {
    * @return true if index definition is updated.
    */
   public boolean buildIndexDefinition(HoodieIndexDefinition indexDefinition) {
+    reloadIndexMetadata();
     String indexName = indexDefinition.getIndexName();
     boolean updateIndexDefn = true;
     if (indexMetadataOpt.isPresent()) {
@@ -290,11 +293,34 @@ public class HoodieTableMetaClient implements Serializable {
    * @param indexName Name of the index
    */
   public void deleteIndexDefinition(String indexName) {
+    reloadIndexMetadata();
     checkState(indexMetadataOpt.isPresent(), "Index metadata is not present");
     indexMetadataOpt.get().getIndexDefinitions().remove(indexName);
     writeIndexMetadataToStorage();
     if (indexMetadataOpt.get().getIndexDefinitions().isEmpty()) {
       indexMetadataOpt = Option.empty();
+    }
+  }
+
+  /**
+   * Reloads the index definitions from storage, to see the definitions that another meta client of the table wrote
+   * since this one loaded them. For example the metadata writer registers a secondary index created through write
+   * options with its own meta client, and the write that creates the index must see it to index its own records.
+   *
+   * <p>The definitions are also reloaded before they are changed. They are written as one file, so a change applied
+   * to the definitions this meta client loaded earlier would drop the definitions that another meta client of the
+   * table wrote since, for example the secondary index definition that the metadata writer registers during a commit
+   * before the commit updates the column stats index definition.
+   */
+  public void reloadIndexMetadata() {
+    StoragePath indexDefinitionPath = new StoragePath(getIndexDefinitionPath());
+    try {
+      Option<byte[]> bytesOpt = FileIOUtils.readDataFromPath(storage, indexDefinitionPath, true);
+      if (bytesOpt.isPresent()) {
+        indexMetadataOpt = Option.of(HoodieIndexMetadata.fromJson(fromUTF8Bytes(bytesOpt.get())));
+      }
+    } catch (IOException e) {
+      throw new HoodieIOException("Could not load index definition at path: " + indexDefinitionPath, e);
     }
   }
 
@@ -387,6 +413,7 @@ public class HoodieTableMetaClient implements Serializable {
     in.defaultReadObject();
 
     storage = null; // will be lazily initialized
+    archivedTimelineMap = new HashMap<>();
   }
 
   private void writeObject(java.io.ObjectOutputStream out) throws IOException {
@@ -641,19 +668,13 @@ public class HoodieTableMetaClient implements Serializable {
                                                 boolean shouldCreateTableConfig) throws IOException {
     log.info("Initializing {} as hoodie table", basePath);
     final HoodieStorage storage = HoodieStorageUtils.getStorage(basePath, storageConf);
-    if (!storage.exists(basePath)) {
-      storage.createDirectory(basePath);
-    }
+    storage.createDirectory(basePath);
     StoragePath metaPathDir = new StoragePath(basePath, METAFOLDER_NAME);
-    if (!storage.exists(metaPathDir)) {
-      storage.createDirectory(metaPathDir);
-    }
+    storage.createDirectory(metaPathDir);
 
     // create schema folder
     StoragePath schemaPathDir = new StoragePath(metaPathDir, SCHEMA_FOLDER_NAME);
-    if (!storage.exists(schemaPathDir)) {
-      storage.createDirectory(schemaPathDir);
-    }
+    storage.createDirectory(schemaPathDir);
 
     // if anything other than default timeline path is specified, create that too
     String timelinePropVal = ConfigUtils.getStringWithAltKeys(props, TIMELINE_PATH, true);
@@ -661,31 +682,23 @@ public class HoodieTableMetaClient implements Serializable {
     timelineLayout = timelineLayout == null ? TimelineLayoutVersion.CURR_VERSION : timelineLayout;
     if (!StringUtils.isNullOrEmpty(timelinePropVal) && TimelineLayoutVersion.VERSION_2.equals(timelineLayout)) {
       timelineDir = new StoragePath(metaPathDir, timelinePropVal);
-      if (!storage.exists(timelineDir)) {
-        storage.createDirectory(timelineDir);
-      }
+      storage.createDirectory(timelineDir);
     }
 
     // if anything other than default timeline history path is specified, create that too
     String archiveLogPropVal = ConfigUtils.getStringWithAltKeys(props, HoodieTableConfig.TIMELINE_HISTORY_PATH, true);
     if (!StringUtils.isNullOrEmpty(archiveLogPropVal) && TimelineLayoutVersion.VERSION_2.equals(timelineLayout)) {
       StoragePath archiveLogDir = new StoragePath(timelineDir, archiveLogPropVal);
-      if (!storage.exists(archiveLogDir)) {
-        storage.createDirectory(archiveLogDir);
-      }
+      storage.createDirectory(archiveLogDir);
     }
 
     // Always create temporaryFolder which is needed for finalizeWrite for Hoodie tables
     final StoragePath temporaryFolder = new StoragePath(basePath, HoodieTableMetaClient.TEMPFOLDER_NAME);
-    if (!storage.exists(temporaryFolder)) {
-      storage.createDirectory(temporaryFolder);
-    }
+    storage.createDirectory(temporaryFolder);
 
     // Always create auxiliary folder which is needed to track compaction workloads (stats and any metadata in future)
     final StoragePath auxiliaryFolder = new StoragePath(basePath, HoodieTableMetaClient.AUXILIARYFOLDER_NAME);
-    if (!storage.exists(auxiliaryFolder)) {
-      storage.createDirectory(auxiliaryFolder);
-    }
+    storage.createDirectory(auxiliaryFolder);
 
     initializeBootstrapDirsIfNotExists(basePath, storage);
     if (shouldCreateTableConfig) {
@@ -698,17 +711,13 @@ public class HoodieTableMetaClient implements Serializable {
     // Create bootstrap index by partition folder if it does not exist
     final StoragePath bootstrap_index_folder_by_partition =
         new StoragePath(basePath, HoodieTableMetaClient.BOOTSTRAP_INDEX_BY_PARTITION_FOLDER_PATH);
-    if (!storage.exists(bootstrap_index_folder_by_partition)) {
-      storage.createDirectory(bootstrap_index_folder_by_partition);
-    }
+    storage.createDirectory(bootstrap_index_folder_by_partition);
 
 
     // Create bootstrap index by file-id folder if it does not exist
     final StoragePath bootstrap_index_folder_by_fileids =
         new StoragePath(basePath, HoodieTableMetaClient.BOOTSTRAP_INDEX_BY_FILE_ID_FOLDER_PATH);
-    if (!storage.exists(bootstrap_index_folder_by_fileids)) {
-      storage.createDirectory(bootstrap_index_folder_by_fileids);
-    }
+    storage.createDirectory(bootstrap_index_folder_by_fileids);
   }
 
   /**
@@ -1018,10 +1027,12 @@ public class HoodieTableMetaClient implements Serializable {
     private Boolean bootstrapIndexEnable;
     private Boolean populateMetaFields;
     private MetaFieldsMode metaFieldsMode;
+    private ComplexKeyGenEncoding complexKeyGenEncoding;
     private String keyGeneratorClassProp;
     private String partitionValueExtractorClass;
     private String keyGeneratorType;
     private Boolean slashSeparatedDatePartitioning;
+    private Boolean timestampPartitionFractionalSeconds;
     private Boolean hiveStylePartitioningEnable;
     private Boolean urlEncodePartitioning;
     private HoodieTimelineTimeZone commitTimeZone;
@@ -1188,6 +1199,11 @@ public class HoodieTableMetaClient implements Serializable {
       return this;
     }
 
+    public TableBuilder setComplexKeyGenEncoding(ComplexKeyGenEncoding complexKeyGenEncoding) {
+      this.complexKeyGenEncoding = complexKeyGenEncoding;
+      return this;
+    }
+
     public TableBuilder setMetaFieldsMode(MetaFieldsMode metaFieldsMode) {
       this.metaFieldsMode = metaFieldsMode;
       return this;
@@ -1219,6 +1235,11 @@ public class HoodieTableMetaClient implements Serializable {
 
     public TableBuilder setSlashSeparatedDatePartitioning(Boolean slashSeparatedDatePartitioning) {
       this.slashSeparatedDatePartitioning = slashSeparatedDatePartitioning;
+      return this;
+    }
+
+    public TableBuilder setTimestampPartitionFractionalSeconds(Boolean timestampPartitionFractionalSeconds) {
+      this.timestampPartitionFractionalSeconds = timestampPartitionFractionalSeconds;
       return this;
     }
 
@@ -1306,7 +1327,57 @@ public class HoodieTableMetaClient implements Serializable {
           }
         }
       }
+      return setTableFormatConfigs(props);
+    }
+
+    /**
+     * Keeps the {@code hoodie.table.format.*} settings among the given properties. Settings of a
+     * pluggable table format are its own to interpret; they must reach {@link HoodieTableFormat#init}
+     * through the table config from the very first commit on.
+     */
+    public TableBuilder setTableFormatConfigs(Map<?, ?> props) {
+      String tableFormatPrefix = HoodieTableConfig.TABLE_FORMAT.key() + ".";
+      props.forEach((key, value) -> {
+        if (key instanceof String && ((String) key).startsWith(tableFormatPrefix) && value != null) {
+          this.others.put(key, String.valueOf(value));
+        }
+      });
       return this;
+    }
+
+    /**
+     * Carries caller-owned properties into the new table, for keys {@link HoodieTableConfig} does not define. The builder does
+     * not interpret their keys or values.
+     *
+     * @throws IllegalArgumentException for a key (or alternative key) of a defined table config, which the builder sets itself
+     */
+    public TableBuilder setAdditionalProperties(Properties properties) {
+      Set<String> definedKeys = definedTableConfigKeys();
+      properties.stringPropertyNames().forEach(key -> checkArgument(!definedKeys.contains(key),
+          () -> "Additional table property " + key + " is a defined table config; set it through the table builder"));
+      this.others.putAll(properties);
+      return this;
+    }
+
+    private static Set<String> definedTableConfigKeys() {
+      return HoodieTableConfig.definedTableConfigs().stream()
+          .flatMap(config -> Stream.concat(Stream.of(config.key()), config.getAlternatives().stream()))
+          .collect(Collectors.toSet());
+    }
+
+    /**
+     * Sets this builder from the config of an existing table, to write that table's properties again (a rename, a
+     * truncate): as {@link #fromProperties(Properties)}, and keeps the properties {@link HoodieTableConfig} does not define,
+     * which the table was created with through {@link #setAdditionalProperties(Properties)}.
+     */
+    public TableBuilder fromTableConfig(HoodieTableConfig tableConfig) {
+      Properties tableProperties = tableConfig.getProps();
+      fromProperties(tableProperties);
+      Set<String> definedKeys = definedTableConfigKeys();
+      Properties additional = new Properties();
+      tableProperties.stringPropertyNames().stream().filter(key -> !definedKeys.contains(key))
+          .forEach(key -> additional.setProperty(key, tableProperties.getProperty(key)));
+      return setAdditionalProperties(additional);
     }
 
     public TableBuilder fromMetaClient(HoodieTableMetaClient metaClient) {
@@ -1331,6 +1402,16 @@ public class HoodieTableMetaClient implements Serializable {
           String value = hoodieConfig.getString(configProperty);
           if (value != null) {
             this.others.put(configProperty.key(), value);
+          }
+        }
+      }
+      setTableFormatConfigs(properties);
+      // A writer of a table of a pluggable table format that names no index takes the default index of the format,
+      // so the index type or class the table is created with is kept for writers that do not read the catalog
+      if (!NativeTableFormat.TABLE_FORMAT.equalsIgnoreCase(hoodieConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))) {
+        for (String indexKey : new String[] {"hoodie.index.type", "hoodie.index.class"}) {
+          if (!StringUtils.isNullOrEmpty(hoodieConfig.getString(indexKey))) {
+            this.others.put(indexKey, hoodieConfig.getString(indexKey));
           }
         }
       }
@@ -1411,6 +1492,9 @@ public class HoodieTableMetaClient implements Serializable {
       if (hoodieConfig.contains(HoodieTableConfig.RECORDKEY_FIELDS)) {
         setRecordKeyFields(hoodieConfig.getString(HoodieTableConfig.RECORDKEY_FIELDS));
       }
+      if (hoodieConfig.contains(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING)) {
+        setComplexKeyGenEncoding(ComplexKeyGenEncoding.fromString(hoodieConfig.getString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING)));
+      }
       if (hoodieConfig.contains(HoodieTableConfig.TIMELINE_TIMEZONE)) {
         setCommitTimezone(HoodieTimelineTimeZone.valueOf(hoodieConfig.getStringOrDefault(HoodieTableConfig.TIMELINE_TIMEZONE)));
       }
@@ -1436,6 +1520,9 @@ public class HoodieTableMetaClient implements Serializable {
       }
       if (hoodieConfig.contains(HoodieTableConfig.SLASH_SEPARATED_DATE_PARTITIONING)) {
         setSlashSeparatedDatePartitioning(hoodieConfig.getBoolean(HoodieTableConfig.SLASH_SEPARATED_DATE_PARTITIONING));
+      }
+      if (hoodieConfig.contains(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)) {
+        setTimestampPartitionFractionalSeconds(hoodieConfig.getBoolean(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS));
       }
       if (hoodieConfig.contains(HoodieTableConfig.PARTITION_EXTRACTOR_CLASS)) {
         setPartitionValueExtractorClass(hoodieConfig.getString(HoodieTableConfig.PARTITION_EXTRACTOR_CLASS));
@@ -1560,6 +1647,16 @@ public class HoodieTableMetaClient implements Serializable {
       if (null != partitionFields) {
         tableConfig.setValue(HoodieTableConfig.PARTITION_FIELDS, partitionFields);
       }
+      if (null != timestampPartitionFractionalSeconds) {
+        ValidationUtils.checkArgument(!timestampPartitionFractionalSeconds || tableVersion.greaterThanOrEquals(HoodieTableVersion.TEN),
+            () -> HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key() + "=true needs table version 10 or later, since an older "
+                + "writer truncates the fractional seconds of a TIMESTAMP partition value; the table is created at version " + tableVersion.versionCode());
+        tableConfig.setValue(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS, Boolean.toString(timestampPartitionFractionalSeconds));
+      } else if (StringUtils.nonEmpty(partitionFields)) {
+        // Recorded even when false, so a later change of the default never changes the table's layout
+        tableConfig.setValue(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS,
+            Boolean.toString(tableVersion.greaterThanOrEquals(HoodieTableVersion.TEN)));
+      }
       if (null != recordKeyFields) {
         tableConfig.setValue(HoodieTableConfig.RECORDKEY_FIELDS, recordKeyFields);
       }
@@ -1594,6 +1691,13 @@ public class HoodieTableMetaClient implements Serializable {
                 USER_PROVIDED.name()));
         KeyGeneratorType type = KeyGeneratorType.valueOf(keyGeneratorType);
         tableConfig.setValue(HoodieTableConfig.KEY_GENERATOR_TYPE, type.name());
+      }
+      if (tableConfig.isComplexKeyGenWithSingleRecordKeyField() && metaFieldsMode.isRecordKeyPopulated()) {
+        // The property describes the record keys the table's data carries, not what the table version implies:
+        // a version 8 table storing bare values keeps VALUE_ONLY across the upgrade to 9 and above. The builder
+        // therefore records what the caller declares, defaulting to the `<field>:<value>` keys a new table gets.
+        ComplexKeyGenEncoding encoding = complexKeyGenEncoding != null ? complexKeyGenEncoding : ComplexKeyGenEncoding.FIELD_PREFIXED;
+        tableConfig.setValue(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING, encoding.name());
       }
       if (null != slashSeparatedDatePartitioning) {
         tableConfig.setValue(HoodieTableConfig.SLASH_SEPARATED_DATE_PARTITIONING, Boolean.toString(slashSeparatedDatePartitioning));
@@ -1664,6 +1768,15 @@ public class HoodieTableMetaClient implements Serializable {
 
     public HoodieTableMetaClient initTable(StorageConfiguration<?> storageConf, StoragePath basePath) throws IOException {
       Properties props = build();
+      String fractionalSecondsKey = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key();
+      if (null == timestampPartitionFractionalSeconds && props.containsKey(fractionalSecondsKey)
+          && HoodieStorageUtils.getStorage(basePath, storageConf).exists(
+              new StoragePath(new StoragePath(basePath, METAFOLDER_NAME), HoodieTableConfig.HOODIE_PROPERTIES_FILE))) {
+        // Only a new table takes the default. A table that exists and records no value truncates, and has to keep
+        // doing so when it is initialized again, as ALTER TABLE RENAME does from the table's own properties. A
+        // recorded value comes back only through the properties the table is initialized from.
+        props.remove(fractionalSecondsKey);
+      }
       createTableLayoutOnStorage(storageConf, basePath, props, timelineLayoutVersion, true);
       HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder().setConf(storageConf).setBasePath(basePath)
           .setMetaserverConfig(props)

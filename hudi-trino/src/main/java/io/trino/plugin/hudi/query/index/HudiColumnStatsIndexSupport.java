@@ -26,7 +26,9 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.CharType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
@@ -41,11 +43,13 @@ import org.apache.hudi.metadata.ColumnStatsIndexPrefixRawKey;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.common.util.Lazy;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -62,6 +66,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.UuidType.UUID;
 import static java.lang.Float.floatToRawIntBits;
 
 public class HudiColumnStatsIndexSupport
@@ -106,6 +111,8 @@ public class HudiColumnStatsIndexSupport
                         .contains(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS)) {
                     return Optional.empty();
                 }
+                Set<String> unreliableStatsColumns = getUnreliableStatsColumns(log, schemaTableName,
+                        lazyMetaClient.get().getTableConfig().getTableVersion(), columnTypes, HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS);
 
                 Map<String, Map<String, Domain>> domainsWithStats =
                         lazyTableMetadata.get().getRecordsByKeyPrefixes(
@@ -115,6 +122,8 @@ public class HudiColumnStatsIndexSupport
                                 .stream()
                                 .filter(f -> f.getData().getColumnStatMetadata().isPresent())
                                 .map(f -> f.getData().getColumnStatMetadata().get())
+                                // Statistics that can be wrong are left out, so the file has none for the column
+                                .filter(stats -> !unreliableStatsColumns.contains(stats.getColumnName()))
                                 .collect(Collectors.groupingBy(
                                         HoodieMetadataColumnStats::getFileName,
                                         Collectors.toMap(
@@ -249,9 +258,48 @@ public class HudiColumnStatsIndexSupport
         return true;
     }
 
+    /**
+     * Returns the given columns of the types writers below table version 10 can have stored wrong statistics for, if the
+     * table is below version 10, see {@link HoodieColumnRangeMetadata#hasReliableStatsOfAllTypes}: their statistics are
+     * left out.
+     */
+    static Set<String> getUnreliableStatsColumns(Logger log, SchemaTableName schemaTableName, HoodieTableVersion tableVersion,
+            Map<String, Type> columnTypes, String indexName)
+    {
+        if (HoodieColumnRangeMetadata.hasReliableStatsOfAllTypes(tableVersion)) {
+            return Set.of();
+        }
+        List<String> columns = columnTypes.entrySet().stream()
+                .filter(entry -> isTypeWithUnreliableStats(entry.getKey(), entry.getValue()))
+                .map(Map.Entry::getKey)
+                .sorted()
+                .toList();
+        if (!columns.isEmpty()) {
+            log.warn("Ignoring %s of columns %s of %s: the table is at version %s, whose writers may have stored wrong statistics for REAL, "
+                    + "DOUBLE, string and binary columns. Upgrading the table to version 10 rebuilds column_stats and partition_stats and "
+                    + "restores data skipping on these columns.",
+                    indexName, columns, schemaTableName, tableVersion.versionCode());
+        }
+        return Set.copyOf(columns);
+    }
+
+    /**
+     * Whether writers below table version 10 can have stored wrong statistics for the column, of the given type: REAL,
+     * DOUBLE, string, binary and UUID columns other than those
+     * {@link HoodieColumnRangeMetadata#isMetaColumnWithReliableStats} names.
+     */
+    static boolean isTypeWithUnreliableStats(String column, Type type)
+    {
+        return type != null && !HoodieColumnRangeMetadata.isMetaColumnWithReliableStats(column)
+                && (type.equals(REAL) || type.equals(DOUBLE) || type instanceof VarcharType || type instanceof CharType
+                        || type instanceof VarbinaryType || type.equals(UUID));
+    }
+
     static Domain getDomainFromColumnStats(String colName, Type type, HoodieMetadataColumnStats statistics)
     {
-        if (statistics == null) {
+        // A null null count, or no min / max for non-null values, marks a column the file holds no statistics for
+        if (statistics == null || statistics.getNullCount() == null || statistics.getValueCount() == null
+                || HoodieColumnRangeMetadata.hasUnknownValues(statistics)) {
             return Domain.all(type);
         }
         boolean hasNullValue = statistics.getNullCount() != 0L;

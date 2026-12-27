@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{RelationTimeTravel, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.parser.{ParseErrorListener, ParseException, ParserInterface}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, TimeTravelRelation}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, TimeTravelRelation, UnresolvedWith}
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.types.{DataType, StructType}
 
@@ -51,11 +51,16 @@ class HoodieCommonSqlParser(session: SparkSession, delegate: ParserInterface)
   /**
    * Rewrites Spark's native time-travel node into Hudi's [[TimeTravelRelation]] so that
    * `TIMESTAMP/VERSION AS OF` on Hudi tables resolves through the Hudi resolution rule.
+   * The analyzer turns it back into Spark's node when the relation is not a Hudi table.
    */
   private def convertNativeTimeTravel(plan: LogicalPlan): LogicalPlan = {
     plan.transformDownWithSubqueries {
       case RelationTimeTravel(relation: UnresolvedRelation, timestamp, version) =>
-        TimeTravelRelation(relation, timestamp, version)
+        TimeTravelRelation(relation, timestamp, version, relation)
+      // The CTE definitions of a WITH clause are not children of UnresolvedWith, so the transform does
+      // not reach them; rewrite them separately.
+      case withClause: UnresolvedWith =>
+        sparkAdapter.getCatalystPlanUtils.transformCteDefinitions(withClause, convertNativeTimeTravel)
     }
   }
 

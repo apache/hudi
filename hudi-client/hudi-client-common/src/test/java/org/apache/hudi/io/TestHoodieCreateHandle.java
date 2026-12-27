@@ -35,6 +35,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileWriter;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieInsertException;
 import org.apache.hudi.io.storage.TestFileWriter;
 import org.apache.hudi.storage.HoodieStorage;
@@ -73,7 +74,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 @ExtendWith(MockitoExtension.class)
 public class TestHoodieCreateHandle extends HoodieCommonTestHarness {
@@ -223,6 +226,50 @@ public class TestHoodieCreateHandle extends HoodieCommonTestHarness {
   }
 
   @Test
+  void testCloseTakesFileSizeFromWriter() throws Exception {
+    HoodieStorage storage = spy(metaClient.getStorage());
+    HoodieTable table = new TestBaseHoodieTable(writeConfig, getEngineContext(), metaClient) {
+      @Override
+      public HoodieStorage getStorage() {
+        return storage;
+      }
+    };
+    HoodieCreateHandle createHandle = new HoodieCreateHandle<>(
+        writeConfig, TEST_INSTANT_TIME, table, TEST_PARTITION_PATH, TEST_FILE_ID, taskContextSupplier);
+    for (HoodieRecord record : dataGen.generateInserts(TEST_INSTANT_TIME, 4)) {
+      createHandle.doWrite(record, TEST_SCHEMA, new TypedProperties());
+    }
+    List<WriteStatus> writeStatuses = createHandle.close();
+
+    verify(storage, never()).getPathInfo(any());
+    HoodieWriteStat stat = writeStatuses.get(0).getStat();
+    long fileLength = metaClient.getStorage().getPathInfo(new StoragePath(basePath, stat.getPath())).getLength();
+    assertEquals(fileLength, stat.getFileSizeInBytes());
+    assertEquals(fileLength, stat.getTotalWriteBytes());
+  }
+
+  @Test
+  void testCloseReadsFileSizeFromStorageWhenWriterDoesNotReportIt() throws Exception {
+    HoodieStorage storage = spy(metaClient.getStorage());
+    HoodieTable table = new TestBaseHoodieTable(writeConfig, getEngineContext(), metaClient) {
+      @Override
+      public HoodieStorage getStorage() {
+        return storage;
+      }
+    };
+    HoodieCreateHandle createHandle = new HoodieCreateHandle<Object, Object, Object, Object>(
+        writeConfig, TEST_INSTANT_TIME, table, TEST_PARTITION_PATH, TEST_FILE_ID, taskContextSupplier) {
+      @Override
+      protected HoodieFileWriter initializeFileWriter() throws IOException {
+        return new TestFileWriter(path, hoodieTable.getStorage(), false);
+      }
+    };
+    HoodieWriteStat stat = ((WriteStatus) createHandle.close().get(0)).getStat();
+
+    verify(storage).getPathInfo(new StoragePath(basePath, stat.getPath()));
+  }
+
+  @Test
   public void testDoWriteWithPreserveMetadata() throws Exception {
     HoodieCreateHandle createHandle = new HoodieCreateHandle<>(
         writeConfig, TEST_INSTANT_TIME, hoodieTable, TEST_PARTITION_PATH,
@@ -342,21 +389,6 @@ public class TestHoodieCreateHandle extends HoodieCommonTestHarness {
 
   @Test
   void testMarkerFileCreatedWhenFileWriterWriteFails() throws Exception {
-    // Create a custom HoodieCreateHandle that uses TestFileWriter that succeeds on initialization but fails on write
-    class CreateHandleWithFileWriterWriteFailure extends HoodieCreateHandle<Object, Object, Object, Object> {
-      public CreateHandleWithFileWriterWriteFailure(HoodieWriteConfig config, String instantTime,
-                                                HoodieTable<Object, Object, Object, Object> hoodieTable,
-                                                String partitionPath, String fileId,
-                                                TaskContextSupplier taskContextSupplier) {
-        super(config, instantTime, hoodieTable, partitionPath, fileId, taskContextSupplier);
-      }
-
-      @Override
-      protected HoodieFileWriter initializeFileWriter() throws IOException {
-        return new TestFileWriter(path, hoodieTable.getStorage(), false, true);
-      }
-    }
-
     CreateHandleWithFileWriterWriteFailure createHandle = new CreateHandleWithFileWriterWriteFailure(
         writeConfig, TEST_INSTANT_TIME, hoodieTable, TEST_PARTITION_PATH, TEST_FILE_ID, taskContextSupplier);
     
@@ -390,6 +422,42 @@ public class TestHoodieCreateHandle extends HoodieCommonTestHarness {
     assertDoesNotThrow(() -> createHandle.fileWriter.close());
     assertFalse(createHandle.fileWriter.canWrite());
     assertDoesNotThrow(createHandle::close);
+  }
+
+  @Test
+  void testFileWriterClosedWhenDoWriteFails() throws Exception {
+    HoodieWriteConfig failOnWriteConfig = HoodieWriteConfig.newBuilder()
+        .withProps(writeConfig.getProps())
+        .withWriteIgnoreFailed(false)
+        .build();
+    HoodieTable failOnWriteTable = new TestBaseHoodieTable(failOnWriteConfig, getEngineContext(), metaClient);
+    CreateHandleWithFileWriterWriteFailure createHandle = new CreateHandleWithFileWriterWriteFailure(
+        failOnWriteConfig, TEST_INSTANT_TIME, failOnWriteTable, TEST_PARTITION_PATH, TEST_FILE_ID, taskContextSupplier);
+    HoodieRecord testRecord = dataGen.generateInserts(TEST_INSTANT_TIME, 1).get(0);
+
+    HoodieFileWriter fileWriter = createHandle.fileWriter;
+    HoodieException exception = assertThrows(HoodieException.class, () ->
+        createHandle.doWrite(testRecord, TEST_SCHEMA, new TypedProperties()));
+
+    assertEquals("Simulated file writer write failure", exception.getMessage());
+    assertNull(createHandle.fileWriter);
+    assertTrue(createHandle.isClosed());
+    assertFalse(fileWriter.canWrite());
+    assertDoesNotThrow(createHandle::close);
+  }
+
+  private static class CreateHandleWithFileWriterWriteFailure extends HoodieCreateHandle<Object, Object, Object, Object> {
+    CreateHandleWithFileWriterWriteFailure(HoodieWriteConfig config, String instantTime,
+                                           HoodieTable<Object, Object, Object, Object> hoodieTable,
+                                           String partitionPath, String fileId,
+                                           TaskContextSupplier taskContextSupplier) {
+      super(config, instantTime, hoodieTable, partitionPath, fileId, taskContextSupplier);
+    }
+
+    @Override
+    protected HoodieFileWriter initializeFileWriter() throws IOException {
+      return new TestFileWriter(path, hoodieTable.getStorage(), false, true);
+    }
   }
 
   /**

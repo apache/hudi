@@ -37,6 +37,7 @@ import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
@@ -44,6 +45,8 @@ import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.hadoop.ParquetInputFormat;
 import org.apache.parquet.hadoop.ParquetReader;
+import org.apache.parquet.hadoop.api.ReadSupport;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.SchemaRepair;
 import org.apache.spark.sql.HoodieInternalRowUtils;
@@ -81,6 +84,7 @@ public class HoodieSparkParquetReader implements HoodieSparkFileReader {
 
   public static final String ENABLE_LOGICAL_TIMESTAMP_REPAIR = "spark.hudi.logicalTimestampField.repair.enable";
   private final StoragePath path;
+  private final Option<StoragePathInfo> pathInfo;
   private final HoodieStorage storage;
   private final FileFormatUtils parquetUtils;
   private final List<ClosableIterator> readerIterators = new ArrayList<>();
@@ -89,7 +93,19 @@ public class HoodieSparkParquetReader implements HoodieSparkFileReader {
   private Option<HoodieSchema> schemaOption = Option.empty();
 
   public HoodieSparkParquetReader(HoodieStorage storage, StoragePath path) {
+    this(storage, path, Option.empty());
+  }
+
+  /**
+   * @param pathInfo path and length of the file, so the key and footer reads do not look up the file status
+   */
+  public HoodieSparkParquetReader(HoodieStorage storage, StoragePathInfo pathInfo) {
+    this(storage, pathInfo.getPath(), Option.of(pathInfo));
+  }
+
+  private HoodieSparkParquetReader(HoodieStorage storage, StoragePath path, Option<StoragePathInfo> pathInfo) {
     this.path = path;
+    this.pathInfo = pathInfo;
     this.storage = storage.newInstance(path, storage.getConf().newInstance());
     // Avoid adding record in list element when convert parquet schema to avro schema
     this.storage.getConf().set(ADD_LIST_ELEMENT_RECORDS, "false");
@@ -99,17 +115,19 @@ public class HoodieSparkParquetReader implements HoodieSparkFileReader {
 
   @Override
   public String[] readMinMaxRecordKeys() {
-    return parquetUtils.readMinMaxRecordKeys(storage, path);
+    return pathInfo.isPresent() ? parquetUtils.readMinMaxRecordKeys(storage, pathInfo.get()) : parquetUtils.readMinMaxRecordKeys(storage, path);
   }
 
   @Override
   public BloomFilter readBloomFilter() {
-    return parquetUtils.readBloomFilterFromMetadata(storage, path);
+    return pathInfo.isPresent() ? parquetUtils.readBloomFilterFromMetadata(storage, pathInfo.get()) : parquetUtils.readBloomFilterFromMetadata(storage, path);
   }
 
   @Override
   public Set<Pair<String, Long>> filterRowKeys(Set<String> candidateRowKeys) {
-    return parquetUtils.filterRowKeys(storage, path, candidateRowKeys);
+    return pathInfo.isPresent()
+        ? parquetUtils.filterRowKeys(storage, pathInfo.get(), candidateRowKeys)
+        : parquetUtils.filterRowKeys(storage, path, candidateRowKeys);
   }
 
   @Override
@@ -209,8 +227,8 @@ public class HoodieSparkParquetReader implements HoodieSparkFileReader {
         Option$.MODULE$.empty(), true, true,
         rebaseDateSpec,
         messageSchema);
-    ParquetReader<InternalRow> reader = ParquetReader.builder(readSupport, new Path(path.toUri()))
-        .withConf(storage.getConf().unwrapAs(Configuration.class))
+    HadoopInputFile inputFile = HadoopInputFile.fromPath(new Path(path.toUri()), storage.getConf().unwrapAs(Configuration.class));
+    ParquetReader<InternalRow> reader = ParquetUtils.withHadoopReadOptions(new InputFileReaderBuilder(readSupport, inputFile), inputFile)
         .build();
     UnsafeProjection projection = evolution.generateUnsafeProjection();
     ParquetReaderIterator<InternalRow> parquetReaderIterator = new ParquetReaderIterator<>(reader);
@@ -274,5 +292,25 @@ public class HoodieSparkParquetReader implements HoodieSparkFileReader {
   @Override
   public long getTotalRecords() {
     return parquetUtils.getRowCount(storage, path);
+  }
+
+  /**
+   * Builds the reader from a {@link HadoopInputFile}, whose {@link Configuration} becomes the reader's
+   * configuration (see {@link ParquetUtils#withHadoopReadOptions}). {@code ParquetReader.builder(ReadSupport, Path)}
+   * creates a new {@link Configuration} and loads the Hadoop default resources for every file, even when
+   * {@code withConf} replaces it.
+   */
+  private static class InputFileReaderBuilder extends ParquetReader.Builder<InternalRow> {
+    private final ReadSupport<InternalRow> readSupport;
+
+    InputFileReaderBuilder(ReadSupport<InternalRow> readSupport, HadoopInputFile file) {
+      super(file);
+      this.readSupport = readSupport;
+    }
+
+    @Override
+    protected ReadSupport<InternalRow> getReadSupport() {
+      return readSupport;
+    }
   }
 }

@@ -59,7 +59,6 @@ import org.apache.hudi.common.schema.internal.utils.SchemaChangeUtils;
 import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
@@ -82,10 +81,12 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieCommitException;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.exception.HoodieRestoreException;
 import org.apache.hudi.exception.HoodieRollbackException;
 import org.apache.hudi.exception.HoodieSavepointException;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.keygen.KeyGenUtils;
 import org.apache.hudi.keygen.constant.KeyGeneratorType;
 import org.apache.hudi.metadata.HoodieMetadataWriteUtils;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
@@ -96,6 +97,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.BulkInsertPartitioner;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.commit.BaseWriteHelper;
 import org.apache.hudi.table.action.commit.CommitMetadataResolverFactory;
 import org.apache.hudi.table.action.restore.RestoreUtils;
 import org.apache.hudi.table.action.savepoint.SavepointHelpers;
@@ -116,14 +118,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
 import static org.apache.hudi.common.model.HoodieCommitMetadata.SCHEMA_KEY;
 import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN_OR_EQUALS;
-import static org.apache.hudi.keygen.KeyGenUtils.getComplexKeygenErrorMessage;
-import static org.apache.hudi.keygen.KeyGenUtils.isComplexKeyGeneratorWithSingleRecordKeyField;
 import static org.apache.hudi.metadata.HoodieTableMetadata.getMetadataTableBasePath;
 
 /**
@@ -147,6 +149,9 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   @Getter
   @Setter
   private transient WriteOperationType operationType;
+  // The operation type of each instant started by preWrite, since table services and other writes of
+  // this client can run between a write and its commit
+  private final transient Map<String, WriteOperationType> operationTypesByInstant = new ConcurrentHashMap<>();
 
   protected transient Timer.Context writeTimer = null;
 
@@ -250,6 +255,20 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
                              Option<BiConsumer<HoodieTableMetaClient, HoodieCommitMetadata>> extraPreCommitFunc,
                              boolean skipStreamingWritesToMetadataTable,
                              Option<HoodieTable> hoodieTableOpt) {
+    try {
+      return commitStatsAndRunPostCommit(instantTime, tableWriteStats, extraMetadata, commitActionType, partitionToReplaceFileIds,
+          extraPreCommitFunc, skipStreamingWritesToMetadataTable, hoodieTableOpt);
+    } finally {
+      operationTypesByInstant.remove(instantTime);
+    }
+  }
+
+  private boolean commitStatsAndRunPostCommit(String instantTime, TableWriteStats tableWriteStats,
+                                              Option<Map<String, String>> extraMetadata,
+                                              String commitActionType, Map<String, List<String>> partitionToReplaceFileIds,
+                                              Option<BiConsumer<HoodieTableMetaClient, HoodieCommitMetadata>> extraPreCommitFunc,
+                                              boolean skipStreamingWritesToMetadataTable,
+                                              Option<HoodieTable> hoodieTableOpt) {
     // Skip the empty commit if not allowed
     if (!config.allowEmptyCommit() && tableWriteStats.isEmptyDataTableWriteStats()) {
       return true;
@@ -257,19 +276,22 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     extraMetadata = updateExtraMetadata(extraMetadata);
     log.info("Committing {} action {}", instantTime, commitActionType);
     // Create a Hoodie table which encapsulated the commits and files visible
-    HoodieTable table = hoodieTableOpt.orElse(createTable(config));
+    HoodieTable table = hoodieTableOpt.orElseGet(() -> createTable(config));
     HoodieCommitMetadata metadata = CommitMetadataResolverFactory.get(
             table.getMetaClient().getTableConfig().getTableVersion(), config.getEngineType(),
             table.getMetaClient().getTableType(), commitActionType)
         .reconcileMetadataForMissingFiles(config, context, table, instantTime,
             CommitUtils.buildMetadata(tableWriteStats.getDataTableWriteStats(), partitionToReplaceFileIds,
-                extraMetadata, operationType, config.getWriteSchema(), commitActionType));
+                extraMetadata, operationTypesByInstant.getOrDefault(instantTime, operationType), config.getWriteSchema(), commitActionType));
     HoodieInstant inflightInstant = table.getMetaClient().createNewInstant(State.INFLIGHT, commitActionType, instantTime);
     WriterHeartbeatUtils.abortIfHeartbeatExpired(instantTime, table, heartbeatClient, config);
     this.txnManager.beginStateChange(Option.of(inflightInstant),
         lastCompletedTxnAndMetadata.isPresent() ? Option.of(lastCompletedTxnAndMetadata.get().getLeft()) : Option.empty());
     try {
-      preCommit(metadata);
+      preCommit(table, metadata);
+      if (config.shouldWriteUpdatesAsDeletesAndInserts() && HoodieTimeline.DELTA_COMMIT_ACTION.equals(commitActionType)) {
+        BaseWriteHelper.validateNoCompactionRequestedAfterDeletes(createMetaClient(true), instantTime, metadata);
+      }
       if (extraPreCommitFunc.isPresent()) {
         extraPreCommitFunc.get().accept(table.getMetaClient(), metadata);
       }
@@ -418,12 +440,16 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
 
   /**
    * Any pre-commit actions like conflict resolution goes here.
+   * @param commitTable the table the commit was prepared with, created before the transaction started.
    * @param metadata commit metadata for which pre commit is being invoked.
    */
-  protected void preCommit(HoodieCommitMetadata metadata) {
+  protected void preCommit(HoodieTable commitTable, HoodieCommitMetadata metadata) {
     // Create a Hoodie table after startTxn which encapsulated the commits and files visible.
-    // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload
-    HoodieTable table = createTable(config);
+    // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload.
+    // Only conflict resolution and rolling metadata read the timeline of this table.
+    boolean readsTimeline = config.needResolveWriteConflict(metadata.getOperationType(), commitTable.isMetadataTable(), config,
+        commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty());
+    HoodieTable table = readsTimeline ? createTable(config) : commitTable;
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
 
     // Merge rolling metadata after conflict resolution, still within the lock
@@ -586,10 +612,34 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   public void preWrite(String instantTime, WriteOperationType writeOperationType,
                        HoodieTableMetaClient metaClient, Option<HoodieData<HoodieRecord<T>>> recordsOpt) {
+    boolean preppedWrite = writeOperationType == WriteOperationType.UPSERT_PREPPED || writeOperationType == WriteOperationType.INSERT_PREPPED
+        || writeOperationType == WriteOperationType.DELETE_PREPPED;
+    if (preppedWrite && !writesPreppedRecordsAsDeletesAndInserts(writeOperationType) && config.shouldWriteUpdatesAsDeletesAndInserts()
+        && metaClient.getTableType() == HoodieTableType.MERGE_ON_READ) {
+      // Prepped records skip the index and the write helper that splits updates, so they reach the log
+      // writer with the caller's locations: updates land in logs as data blocks and deletes lack positions
+      throw new HoodieNotSupportedException("Prepped writes (" + writeOperationType + ") are not supported on "
+          + "merge-on-read tables when " + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " is enabled");
+    }
+    if ((preppedWrite || writeOperationType == WriteOperationType.UPSERT || writeOperationType == WriteOperationType.INSERT
+        || writeOperationType == WriteOperationType.DELETE) && config.shouldWriteUpdatesAsDeletesAndInserts()
+        && metaClient.getTableType() == HoodieTableType.MERGE_ON_READ) {
+      BaseWriteHelper.validateUpdatesAsDeletesAndInserts(config, metaClient, writeOperationType);
+    }
     setOperationType(writeOperationType);
     this.lastCompletedTxnAndMetadata = txnManager.isLockRequired()
         ? TransactionUtils.getLastCompletedTxnInstantAndMetadata(metaClient) : Option.empty();
     this.pendingInflightAndRequestedInstants = TransactionUtils.getInflightAndRequestedInstants(metaClient);
+    // Drops only the operation types of completed instants, since the timeline of the given meta client can be loaded
+    // before a write of this client started and then does not list that write as pending
+    if (!operationTypesByInstant.isEmpty()) {
+      HoodieTimeline completedTimeline = metaClient.getActiveTimeline().filterCompletedInstants();
+      operationTypesByInstant.keySet().removeIf(completedTimeline::containsInstant);
+    }
+    if (!WriteOperationType.isTableService(writeOperationType)) {
+      // A table service commits through the table service client, which sets its own operation type
+      operationTypesByInstant.put(instantTime, writeOperationType);
+    }
     this.pendingInflightAndRequestedInstants.remove(instantTime);
     tableServiceClient.setLastCompletedTxnAndMetadata(this.lastCompletedTxnAndMetadata);
     tableServiceClient.setPendingInflightAndRequestedInstants(this.pendingInflightAndRequestedInstants);
@@ -597,6 +647,15 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     tableServiceClient.startAsyncArchiveService(this);
 
     runPreWriteValidators(instantTime, writeOperationType, metaClient, recordsOpt);
+  }
+
+  /**
+   * Whether this client writes the located records of the given prepped operation on a merge-on-read table the way
+   * {@link HoodieWriteConfig#WRITE_UPDATES_AS_DELETES_AND_INSERTS} asks for: an update as a positional delete at its
+   * location plus an insert, and a delete with its record position.
+   */
+  protected boolean writesPreppedRecordsAsDeletesAndInserts(WriteOperationType writeOperationType) {
+    return false;
   }
 
   /**
@@ -678,6 +737,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
           table::getBaseFileOnlyView, extraMetadata);
     } finally {
       this.heartbeatClient.stop(instantTime);
+      operationTypesByInstant.remove(instantTime);
     }
   }
 
@@ -1145,7 +1205,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   @VisibleForTesting
   String startCommit(Option<String> providedInstantTime, String actionType, HoodieTableMetaClient metaClient) {
-    if (needsUpgrade(metaClient)) {
+    if (needsUpgradeOrBackfill(metaClient)) {
       // unclear what instant to use, since upgrade does have a given instant.
       executeUsingTxnManager(Option.empty(), () -> tryUpgrade(metaClient, Option.empty()));
     }
@@ -1154,7 +1214,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
         HoodieTimeline.COMMIT_ACTION, () -> tableServiceClient.rollbackFailedWrites(metaClient));
 
     txnManager.beginStateChange(Option.empty(), lastCompletedTxnAndMetadata.map(Pair::getLeft));
-    String instantTime;
+    String instantTime = null;
     HoodieInstant instant = null;
     try {
       instantTime = providedInstantTime.orElseGet(() -> createNewInstantTime(false));
@@ -1175,6 +1235,17 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
         instant = metaClient.createNewInstant(State.REQUESTED, actionType, instantTime);
         metaClient.getActiveTimeline().createNewInstant(instant);
       }
+    } catch (RuntimeException | Error failure) {
+      // The caller does not know the allocated instant until startCommit returns. In particular, a
+      // failed timeline write must not leave its heartbeat running on a client reused by streaming.
+      if (instantTime != null && config.getFailedWritesCleanPolicy().isLazy()) {
+        try {
+          heartbeatClient.stop(instantTime);
+        } catch (RuntimeException cleanupFailure) {
+          failure.addSuppressed(cleanupFailure);
+        }
+      }
+      throw failure;
     } finally {
       txnManager.endStateChange(Option.ofNullable(instant));
     }
@@ -1453,10 +1524,9 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   }
 
   /**
-   * Performs necessary bootstrapping operations (for ex, validating whether Metadata Table has to be bootstrapped).
+   * Performs necessary bootstrapping operations and validates the table properties.
    *
-   * <p>NOTE: THIS OPERATION IS EXECUTED UNDER LOCK, THEREFORE SHOULD AVOID ANY OPERATIONS
-   *          NOT REQUIRING EXTERNAL SYNCHRONIZATION
+   * <p>Upgrade and metadata table initialization execute under lock. Table properties are validated afterward.
    *
    * @param metaClient instance of {@link HoodieTableMetaClient}
    * @param instantTime current inflight instant time
@@ -1467,15 +1537,15 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
       ownerInstant = Option.of(metaClient.createNewInstant(HoodieInstant.State.INFLIGHT, CommitUtils.getCommitActionType(operationType,
           metaClient.getTableType()), instantTime.get()));
     }
-    boolean requiresInitTable = needsUpgrade(metaClient) || config.isMetadataTableEnabled();
-    if (!requiresInitTable) {
-      return;
+    boolean requiresInitTable = needsUpgradeOrBackfill(metaClient) || config.isMetadataTableEnabled();
+    if (requiresInitTable) {
+      executeUsingTxnManager(ownerInstant, () -> {
+        tryUpgrade(metaClient, instantTime);
+        // TODO: this also does MT table management..
+        initMetadataTable(instantTime, metaClient);
+      });
     }
-    executeUsingTxnManager(ownerInstant, () -> {
-      tryUpgrade(metaClient, instantTime);
-      // TODO: this also does MT table management..
-      initMetadataTable(instantTime, metaClient);
-    });
+    validateAgainstTableProperties(metaClient, config, operationType);
   }
 
   /**
@@ -1515,9 +1585,6 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     doInitTable(operationType, metaClient, instantTime);
     HoodieTable table = createTable(config, metaClient);
 
-    // Validate table properties
-    validateAgainstTableProperties(table.getMetaClient().getTableConfig(), config);
-
     switch (operationType) {
       case INSERT:
       case INSERT_PREPPED:
@@ -1545,7 +1612,20 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   }
 
   /**
-   * Pure validation: this method reads both configs and throws, and never modifies either.
+   * A write that keys records needs {@link HoodieTableConfig#COMPLEX_KEYGEN_ENCODING} recorded before it keys them.
+   * Engines that key records outside the client (Spark, the streamer) record it when ingestion is set up, before
+   * this client exists, so the default only checks; a client whose callers hand it keyed records may record it here.
+   */
+  protected void ensureComplexKeyGenEncodingRecorded(HoodieTableMetaClient metaClient) {
+    HoodieTableConfig tableConfig = metaClient.getTableConfig();
+    if (KeyGenUtils.requireComplexKeyGenEncodingTracked(tableConfig) && !tableConfig.getComplexKeyGenEncoding().isPresent()) {
+      throw new HoodieException(KeyGenUtils.getComplexKeygenEncodingMissingMessage());
+    }
+  }
+
+  /**
+   * Validates the write configuration against the table properties. For writes that key records,
+   * ensures the complex key generator encoding is recorded; engines may record a missing encoding.
    *
    * <p>Nothing reconciles the write config against the table beforehand. That is deliberate: the mode
    * is read further down the write path by handles and writer factories, some of which hold no table
@@ -1553,7 +1633,11 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    * in. This gate is what makes that true, by refusing writes whose meta-field settings do not already
    * agree with the table.
    */
-  public void validateAgainstTableProperties(HoodieTableConfig tableConfig, HoodieWriteConfig writeConfig) {
+  public void validateAgainstTableProperties(HoodieTableMetaClient metaClient, HoodieWriteConfig writeConfig, WriteOperationType operationType) {
+    if (WriteOperationType.isInsert(operationType) || WriteOperationType.isChangingRecords(operationType)) {
+      ensureComplexKeyGenEncodingRecorded(metaClient);
+    }
+    HoodieTableConfig tableConfig = metaClient.getTableConfig();
     // mismatch of table versions.
     CommonClientUtils.validateTableVersion(tableConfig, writeConfig);
 
@@ -1615,11 +1699,6 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
             HoodieTableConfig.META_FIELDS_MODE.key(), tableConfig.getMetaFieldsMode()));
       }
     }
-    if (tableConfig.getTableVersion().lesserThan(HoodieTableVersion.NINE)
-            && config.enableComplexKeygenValidation()
-            && isComplexKeyGeneratorWithSingleRecordKeyField(tableConfig)) {
-      throw new HoodieException(getComplexKeygenErrorMessage("ingestion"));
-    }
     //Check to make sure it's not a COW table with consistent hashing bucket index
     if (tableConfig.getTableType() == HoodieTableType.COPY_ON_WRITE) {
       HoodieIndex.IndexType indexType = writeConfig.getIndexType();
@@ -1657,6 +1736,12 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   public void releaseResources(String instantTime) {
     // stop heartbeat for instant
     heartbeatClient.stop(instantTime);
+    operationTypesByInstant.remove(instantTime);
+  }
+
+  @VisibleForTesting
+  public Map<String, WriteOperationType> getOperationTypesByInstant() {
+    return Collections.unmodifiableMap(operationTypesByInstant);
   }
 
   @Override
@@ -1678,8 +1763,10 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   }
 
   /**
-   * Upgrades the hoodie table if need be when moving to a new Hudi version.
-   * This method is called within a lock. Try to avoid double locking from within this method.
+   * Upgrades the hoodie table if need be when moving to a new Hudi version, and backfills the table configs
+   * that readers of the table version need but the table does not carry.
+   * This method is called within a lock, except when the Flink stream write coordinator calls it on start.
+   * Try to avoid double locking from within this method.
    * @param metaClient instance of {@link HoodieTableMetaClient} to use.
    * @param instantTime instant time of interest if we have one.
    */
@@ -1704,11 +1791,31 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
       metaClient.reloadTableConfig();
       metaClient.reloadActiveTimeline();
     }
+
+    backfillTableConfigs(metaClient);
   }
 
-  private boolean needsUpgrade(HoodieTableMetaClient metaClient) {
+  private void backfillTableConfigs(HoodieTableMetaClient metaClient) {
+    if (!HoodieTableConfig.getMissingKeyGeneratorClass(metaClient.getTableConfig()).isPresent()) {
+      return;
+    }
+    // another writer may have backfilled the table since this meta client loaded its config
+    metaClient.reloadTableConfig();
+    Option<String> missingKeyGeneratorClass = HoodieTableConfig.getMissingKeyGeneratorClass(metaClient.getTableConfig());
+    if (missingKeyGeneratorClass.isPresent()) {
+      log.info("Backfilling {}={} for table {}", HoodieTableConfig.KEY_GENERATOR_CLASS_NAME.key(),
+          missingKeyGeneratorClass.get(), metaClient.getBasePath());
+      Properties updatedProps = new Properties();
+      updatedProps.setProperty(HoodieTableConfig.KEY_GENERATOR_CLASS_NAME.key(), missingKeyGeneratorClass.get());
+      HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), updatedProps);
+      metaClient.reloadTableConfig();
+    }
+  }
+
+  private boolean needsUpgradeOrBackfill(HoodieTableMetaClient metaClient) {
     UpgradeDowngrade upgradeDowngrade = new UpgradeDowngrade(metaClient, config, context, upgradeDowngradeHelper);
-    return upgradeDowngrade.needsUpgrade(config.getWriteVersion());
+    return upgradeDowngrade.needsUpgrade(config.getWriteVersion())
+        || HoodieTableConfig.getMissingKeyGeneratorClass(metaClient.getTableConfig()).isPresent();
   }
 
   /**
@@ -1842,6 +1949,8 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     String historySchemaStr = schemaUtil.getTableHistorySchemaStrFromCommitMetadata().orElseGet(
         () -> SerDeHelper.inheritSchemas(getInternalSchema(schemaUtil), ""));
     HoodieSchema schema = InternalSchemaConverter.convert(newSchema, HoodieSchemaUtils.getRecordQualifiedName(config.getTableName()));
+    // Validate before the commit starts, so that a rejected change leaves no instant on the timeline
+    createTable(config, metaClient).validateAlterSchema(schema);
     String commitActionType = CommitUtils.getCommitActionType(WriteOperationType.ALTER_SCHEMA, metaClient.getTableType());
     String instantTime = startCommit(commitActionType, metaClient);
     config.setSchema(schema.toString());

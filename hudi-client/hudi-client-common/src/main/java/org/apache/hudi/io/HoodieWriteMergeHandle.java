@@ -19,6 +19,7 @@
 package org.apache.hudi.io;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
@@ -31,13 +32,18 @@ import org.apache.hudi.common.model.HoodieWriteStat.RuntimeStats;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.MetadataValues;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.serialization.DefaultSerializer;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.table.read.BufferedRecords;
+import org.apache.hudi.common.table.read.FormatMetaColumnHandler;
+import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.DefaultSizeEstimator;
 import org.apache.hudi.common.util.HoodieRecordSizeEstimator;
+import org.apache.hudi.common.util.HoodieRecordUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileReader;
@@ -115,10 +121,17 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
   protected final MetaFieldsMode metaFieldsMode =
       hoodieTable.getMetaClient().getTableConfig().getMetaFieldsMode();
 
+  // Whether a MERGE INTO writes through the handle; a table service, which preserves the metadata, reads its records
+  // from log files.
+  private final boolean usesExpressionPayload = !preserveMetadata && HoodieRecordUtils.isExpressionPayloadClass(config.getPayloadClass());
+
   protected long recordsWritten = 0;
   protected long recordsDeleted = 0;
   protected long updatedRecordsWritten = 0;
   protected long insertRecordsWritten = 0;
+  // The data schema with the format meta columns, and the handler that sets their values on write, see writeToFile
+  private HoodieSchema writeSchemaWithFormatMetaColumns;
+  private FormatMetaColumnHandler<T> formatMetaColumnsOnWrite;
 
   public HoodieWriteMergeHandle(HoodieWriteConfig config, String instantTime, HoodieTable<T, I, K, O> hoodieTable,
                                 MergeContext<T> mergeContext, String partitionPath, String fileId,
@@ -146,9 +159,9 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
    */
   public HoodieWriteMergeHandle(HoodieWriteConfig config, String instantTime, HoodieTable<T, I, K, O> hoodieTable,
                                 Map<String, HoodieRecord<T>> keyToNewRecords, String partitionPath, String fileId,
-                                HoodieBaseFile dataFileToBeMerged, TaskContextSupplier taskContextSupplier,
+                                HoodieBaseFile baseFile, TaskContextSupplier taskContextSupplier,
                                 Option<BaseKeyGenerator> keyGeneratorOpt) {
-    super(config, instantTime, hoodieTable, MergeContext.create(Collections.emptyIterator()), partitionPath, fileId, taskContextSupplier, dataFileToBeMerged, keyGeneratorOpt,
+    super(config, instantTime, hoodieTable, MergeContext.create(Collections.emptyIterator()), partitionPath, fileId, taskContextSupplier, baseFile, keyGeneratorOpt,
         // preserveMetadata is disabled by default for MDT but enabled otherwise
         !HoodieTableMetadata.isMetadataTable(config.getBasePath()));
     this.keyToNewRecords = keyToNewRecords;
@@ -192,7 +205,7 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
       fileWriter = HoodieFileWriterFactory.getFileWriter(
           instantTime, newFilePath, hoodieTable.getStorage(),
 
-          config, writeSchemaWithMetaFields, taskContextSupplier, getRecordType());
+          getFileWriterConfig(), writeSchemaWithMetaFields, taskContextSupplier, getRecordType());
     } catch (IOException io) {
       log.error("Error in update task at commit {}", instantTime, io);
       writeStatus.setGlobalError(io);
@@ -203,6 +216,41 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
 
   protected HoodieRecord.HoodieRecordType getRecordType() {
     return recordMerger.getRecordType();
+  }
+
+  /**
+   * Fails if the table format declares format meta columns, as this handle does not carry them over to the file it
+   * writes. A handle that carries them over overrides this method.
+   */
+  @Override
+  protected List<FormatMetaColumn> getFormatMetaColumns() {
+    return checkNoFormatMetaColumns();
+  }
+
+  /**
+   * Fails if the table format declares format meta columns, and returns no format meta columns otherwise.
+   */
+  protected final List<FormatMetaColumn> checkNoFormatMetaColumns() {
+    if (!hoodieTable.isMetadataTable()) {
+      FormatMetaColumn.checkNotDeclared(hoodieTable.getMetaClient().getTableFormat(), getClass());
+    }
+    return Collections.emptyList();
+  }
+
+  /**
+   * Returns the format meta columns the table format declares, none for the metadata table.
+   */
+  protected List<FormatMetaColumn> getTableFormatMetaColumns() {
+    return hoodieTable.isMetadataTable() ? Collections.emptyList() : hoodieTable.getMetaClient().getTableFormat().getFormatMetaColumns();
+  }
+
+  /**
+   * Returns a handler of the format meta columns of the records read from the file group, empty without format meta
+   * columns. Fails if the table format cannot resolve their values for the base file.
+   */
+  protected Option<FormatMetaColumnHandler<T>> createFormatMetaColumnHandler() {
+    return FormatMetaColumnHandler.create(readerContext.getRecordContext(), formatMetaColumns, hoodieTable.getMetaClient(),
+        Option.ofNullable(baseFileToMerge), instantTime);
   }
 
   /**
@@ -384,9 +432,14 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
         BufferedRecord<T> oldBufferedRecord = BufferedRecords.fromHoodieRecord(oldRecord, oldSchema, readerContext.getRecordContext(), props, orderingFields, false);
         BufferedRecord<T> newBufferedRecord = BufferedRecords.fromHoodieRecord(newRecord, newSchema,
             readerContext.getRecordContext(), props, orderingFields, deleteContext);
-        BufferedRecord<T> mergeResult = recordMerger.merge(oldBufferedRecord, newBufferedRecord, readerContext.getRecordContext(), props);
+        // A record that a global index already merged while tagging it is final: the MERGE clauses are not evaluated on it again
+        BufferedRecord<T> mergeResult = usesExpressionPayload && HoodieRecordUtils.isMergedRecordOfExpressionPayloadWrite(newRecord)
+            ? newBufferedRecord
+            : recordMerger.merge(oldBufferedRecord, newBufferedRecord, readerContext.getRecordContext(), props);
         HoodieSchema combineRecordSchema = readerContext.getRecordContext().getSchemaFromBufferRecord(mergeResult);
-        HoodieRecord combinedRecord = readerContext.getRecordContext().constructHoodieRecord(mergeResult);
+        // The merge result is final: build it without the payload, which would decode it with the payload's own
+        // schema and re-apply payload logic (e.g. the NOT MATCHED clause of ExpressionPayload) to the merged row.
+        HoodieRecord combinedRecord = readerContext.getRecordContext().constructFinalHoodieRecord(mergeResult);
         if (combinedRecord.shouldIgnore(combineRecordSchema, props)) {
           // If it is an IGNORE_RECORD, just copy the old record, and do not update the new record.
           copyOldRecord = true;
@@ -437,10 +490,41 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
           : record;
       fileWriter.write(key.getRecordKey(), populatedRecord, writeSchemaWithMetaFields, props);
     } else {
+      if (!formatMetaColumns.isEmpty()) {
+        record = appendFormatMetaColumnValuesOnWrite(key.getRecordKey(), record, schema, props);
+        schema = writeSchemaWithFormatMetaColumns;
+      }
       // rewrite the record to include metadata fields in schema, and the values will be set later.
       record = record.prependMetaFields(schema, writeSchemaWithMetaFields, new MetadataValues(), config.getProps());
       fileWriter.writeWithMetadata(key, record, writeSchemaWithMetaFields, props);
     }
+  }
+
+  /**
+   * Sets the handler of the format meta columns that gives the values of a record written as new or changed. A handle
+   * that writes the records of a file group reader sets the handler of the reader, so that a record the reader
+   * returns as a changed version of a record of the base file gets the values on update for that record.
+   */
+  protected void setFormatMetaColumnsOnWrite(FormatMetaColumnHandler<T> formatMetaColumnsOnWrite) {
+    this.formatMetaColumnsOnWrite = formatMetaColumnsOnWrite;
+  }
+
+  /**
+   * Appends the format meta columns to a record written as new or changed, with their values on update or on write.
+   */
+  private HoodieRecord<T> appendFormatMetaColumnValuesOnWrite(String recordKey, HoodieRecord<T> record, HoodieSchema schema, Properties props) {
+    if (writeSchemaWithFormatMetaColumns == null) {
+      writeSchemaWithFormatMetaColumns = HoodieSchemaUtils.appendFormatMetaColumns(writeSchema, formatMetaColumns);
+    }
+    if (formatMetaColumnsOnWrite == null) {
+      formatMetaColumnsOnWrite = FormatMetaColumnHandler.create(readerContext.getRecordContext(), formatMetaColumns,
+          hoodieTable.getMetaClient(), Option.empty(), instantTime).get();
+    }
+    HoodieRecord<T> newRecord = record.rewriteRecordWithNewSchema(schema, props, writeSchemaWithFormatMetaColumns);
+    T data = newRecord.getData();
+    ValidationUtils.checkState(formatMetaColumnsOnWrite.setNonNullValuesOnWrite(recordKey, data, writeSchemaWithFormatMetaColumns) == data,
+        "The format meta columns of a record have to be updated in place");
+    return newRecord;
   }
 
   protected void writeIncomingRecords() throws IOException {
@@ -473,19 +557,10 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
       }
 
       markClosed();
-      writeIncomingRecords();
-
-      if (keyToNewRecords instanceof Closeable) {
-        ((Closeable) keyToNewRecords).close();
+      try (Closeable records = keyToNewRecords instanceof Closeable ? (Closeable) keyToNewRecords : null) {
+        writeIncomingRecords();
       }
-
-      keyToNewRecords = null;
-      writtenRecordKeys = null;
-
-      fileWriter.close();
-      fileWriter = null;
-
-      long fileSizeInBytes = storage.getPathInfo(newFilePath).getLength();
+      long fileSizeInBytes = getWrittenFileSize(closeFileWriter(), newFilePath);
       HoodieWriteStat stat = writeStatus.getStat();
 
       stat.setTotalWriteBytes(fileSizeInBytes);
@@ -506,8 +581,32 @@ public class HoodieWriteMergeHandle<T, I, K, O> extends HoodieAbstractMergeHandl
 
       return Collections.singletonList(writeStatus);
     } catch (IOException e) {
+      closeFileWriterQuietly(e);
       throw new HoodieUpsertException("Failed to close UpdateHandle", e);
+    } catch (RuntimeException e) {
+      closeFileWriterQuietly(e);
+      throw e;
+    } finally {
+      keyToNewRecords = null;
+      writtenRecordKeys = null;
     }
+  }
+
+  private Option<Long> closeFileWriter() throws IOException {
+    try {
+      if (fileWriter != null) {
+        fileWriter.close();
+        return fileWriter.getWrittenFileSize();
+      }
+      return Option.empty();
+    } finally {
+      fileWriter = null;
+    }
+  }
+
+  protected void closeFileWriterQuietly(Throwable failure) {
+    CloseableUtils.closeSuppressing(fileWriter, failure);
+    fileWriter = null;
   }
 
   public void performMergeDataValidationCheck(WriteStatus writeStatus) {

@@ -22,6 +22,7 @@ import org.apache.hudi.adapter.MaskingOutputAdapter;
 import org.apache.hudi.adapter.Utils;
 import org.apache.hudi.client.HoodieFlinkWriteClient;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.ClusteringOperation;
 import org.apache.hudi.common.model.FileSlice;
@@ -74,8 +75,8 @@ import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
 import org.apache.flink.streaming.runtime.tasks.StreamTask;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.binary.BinaryRowData;
+import org.apache.flink.table.runtime.generated.GeneratedRecordComparator;
 import org.apache.flink.table.runtime.generated.NormalizedKeyComputer;
-import org.apache.flink.table.runtime.generated.RecordComparator;
 import org.apache.flink.table.runtime.operators.TableStreamOperator;
 import org.apache.flink.table.runtime.operators.sort.BinaryExternalSorter;
 import org.apache.flink.table.runtime.typeutils.AbstractRowDataSerializer;
@@ -166,6 +167,7 @@ public class ClusteringOperator extends TableStreamOperator<ClusteringCommitEven
     this.writeConfig = FlinkWriteClients.getHoodieClientConfig(this.conf, false, false);
     this.writeClient = FlinkWriteClients.createWriteClient(conf, getRuntimeContext());
     this.table = writeClient.getHoodieTable();
+    FormatMetaColumn.checkNotDeclared(table.getMetaClient().getTableFormat(), getClass());
 
     this.schema = HoodieSchemaConverter.convertToSchema(
         rowType,
@@ -337,7 +339,7 @@ public class ClusteringOperator extends TableStreamOperator<ClusteringCommitEven
   private BinaryExternalSorter initSorter(SortOperatorGen sortOperatorGen) {
     ClassLoader cl = getContainingTask().getUserCodeClassLoader();
     NormalizedKeyComputer computer = sortOperatorGen.generateNormalizedKeyComputer("SortComputer").newInstance(cl);
-    RecordComparator comparator = sortOperatorGen.generateRecordComparator("SortComparator").newInstance(cl);
+    GeneratedRecordComparator genComparator = sortOperatorGen.generateRecordComparator("SortComparator");
 
     MemoryManager memManager = getContainingTask().getEnvironment().getMemoryManager();
     BinaryExternalSorter sorter = Utils.getBinaryExternalSorter(
@@ -348,7 +350,7 @@ public class ClusteringOperator extends TableStreamOperator<ClusteringCommitEven
             (AbstractRowDataSerializer) binarySerializer,
             binarySerializer,
             computer,
-            comparator,
+            () -> genComparator.newInstance(cl),
             this.conf);
     sorter.startThreads();
 

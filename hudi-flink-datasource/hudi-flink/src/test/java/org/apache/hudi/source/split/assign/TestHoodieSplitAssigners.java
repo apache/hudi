@@ -19,9 +19,12 @@
 package org.apache.hudi.source.split.assign;
 
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.util.hash.BucketIndexUtil;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.index.bucket.BucketIdentifier;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -32,6 +35,39 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Test cases for {@link HoodieSplitAssigners}.
  */
 public class TestHoodieSplitAssigners {
+
+  @Test
+  void testFileIdRoutingWithConfiguredMaxParallelism() {
+    HoodieSplitAssigner assigner = HoodieSplitAssigners.createHoodieSplitAssigner(new Configuration(), 4, 256);
+    for (int i = 0; i < 32; i++) {
+      String fileId = "file" + i;
+      assertEquals(KeyGroupRangeAssignment.assignKeyToParallelOperator(fileId, 256, 4),
+          assigner.assign(i, "partition", fileId));
+    }
+  }
+
+  @Test
+  void testAppendRoutingUsesSplitNumber() {
+    Configuration conf = new Configuration();
+    conf.set(FlinkOptions.OPERATION, "insert");
+    HoodieSplitAssigner assigner = HoodieSplitAssigners.createHoodieSplitAssigner(conf, 4, 256);
+    assertEquals(3, assigner.assign(7, "partition", "00000003-file"));
+  }
+
+  @Test
+  void testBucketRoutingUsesPartitionAndFileId() {
+    Configuration conf = new Configuration();
+    conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_MERGE_ON_READ);
+    conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 3);
+    HoodieSplitAssigner assigner = HoodieSplitAssigners.createHoodieSplitAssigner(conf, 4, 256);
+    for (String partition : new String[] {"partition=par1", "partition=par2"}) {
+      for (int bucket = 0; bucket < 3; bucket++) {
+        assertEquals(BucketIndexUtil.getPartitionIndexFunc(4).apply(3, partition, bucket),
+            assigner.assign(1, partition, BucketIdentifier.newBucketFileIdPrefix(bucket)));
+      }
+    }
+  }
 
   @Test
   public void testCreateDefaultAssigner() {

@@ -172,6 +172,18 @@ public abstract class RecordContext<T> implements Serializable {
   public abstract T constructEngineRecord(HoodieSchema recordSchema, Object[] fieldValues);
 
   /**
+   * Sets the field at the given position of the record to the given value, converted to the engine type.
+   *
+   * @param record the record in engine-specific type
+   * @param pos    the position of the field in the record
+   * @param value  the value to set, possibly null
+   * @return the record with the field set, which is the given record when it can be updated in place
+   */
+  public T setValue(T record, int pos, Object value) {
+    throw new UnsupportedOperationException("Setting a field of a record is not supported by " + getClass().getSimpleName());
+  }
+
+  /**
    * Returns the engine record type produced by this context (e.g. {@code AVRO}, {@code SPARK}, {@code FLINK},
    * {@code HIVE}). This mirrors the concrete type of records built by {@link #constructEngineRecord}, so callers that
    * feed those engine records into a {@link org.apache.hudi.io.storage.HoodieFileWriter} can pick a writer that
@@ -213,7 +225,8 @@ public abstract class RecordContext<T> implements Serializable {
   /**
    * Converts the value to the engine-native type representation that can be stored directly
    * as a field value inside an engine record, e.g., {@code UTF8String} for a {@link String}
-   * value in Spark.
+   * value in Spark. An ordering value in its comparable form, see {@link #ensureComparability},
+   * is converted back to the stored form, e.g., {@code HoodieUTF8String} to {@code UTF8String} in Spark.
    * <p>
    * NOTE: The returned value is NOT guaranteed to support comparison on every engine
    * (e.g., Spark's {@code UTF8String} no longer supports {@code compareTo}, see SPARK-46832).

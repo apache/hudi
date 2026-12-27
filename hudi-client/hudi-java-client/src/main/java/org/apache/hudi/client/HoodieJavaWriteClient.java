@@ -34,6 +34,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.JavaHoodieIndexFactory;
+import org.apache.hudi.keygen.KeyGenUtils;
 import org.apache.hudi.metadata.HoodieTableMetadataWriter;
 import org.apache.hudi.metadata.JavaHoodieBackedTableMetadataWriter;
 import org.apache.hudi.table.BulkInsertPartitioner;
@@ -60,6 +61,16 @@ public class HoodieJavaWriteClient<T> extends
   @Override
   protected void updateColumnsToIndexWithColStats(HoodieTableMetaClient metaClient, List<String> columnsToIndex) {
     // no op
+  }
+
+  /**
+   * The Java client has no ingestion setup of its own: callers key their records and hand them over, so the
+   * client records the encoding of a table that predates it from the table's data, on the meta client that
+   * {@code initTable} has already loaded for the write.
+   */
+  @Override
+  protected void ensureComplexKeyGenEncodingRecorded(HoodieTableMetaClient metaClient) {
+    KeyGenUtils.recordComplexKeygenEncodingIfMissing(metaClient, config);
   }
 
   public HoodieJavaWriteClient(HoodieEngineContext context,
@@ -198,6 +209,7 @@ public class HoodieJavaWriteClient<T> extends
                                   String instantTime) {
     HoodieTable<T, List<HoodieRecord<T>>, List<HoodieKey>, List<WriteStatus>> table =
         initTable(WriteOperationType.DELETE, Option.ofNullable(instantTime));
+    table.validateDeleteSchema();
     preWrite(instantTime, WriteOperationType.DELETE, table.getMetaClient());
     HoodieWriteMetadata<List<WriteStatus>> result = table.delete(context,instantTime, keys);
     return postWrite(result, instantTime, table);
@@ -207,6 +219,7 @@ public class HoodieJavaWriteClient<T> extends
   public List<WriteStatus> deletePrepped(List<HoodieRecord<T>> preppedRecords, final String instantTime) {
     HoodieTable<T, List<HoodieRecord<T>>, List<HoodieKey>, List<WriteStatus>> table =
         initTable(WriteOperationType.DELETE_PREPPED, Option.ofNullable(instantTime));
+    table.validateDeleteSchema();
     preWrite(instantTime, WriteOperationType.DELETE_PREPPED, table.getMetaClient(), Option.of(HoodieListData.eager(preppedRecords)));
     HoodieWriteMetadata<List<WriteStatus>> result = table.deletePrepped(context,instantTime, preppedRecords);
     return postWrite(result, instantTime, table);
@@ -236,8 +249,13 @@ public class HoodieJavaWriteClient<T> extends
       if (writer.isInitialized()) {
         if (writer.hasPartitionsStateChanged()) {
           metaClient.reloadTableConfig();
+          // the writer may have registered the definition of an index created through write options. The Java client
+          // has no streaming metadata writes, the reload keeps the meta client in line with the Spark client
+          metaClient.reloadIndexMetadata();
         }
-        writer.performTableServices(inFlightInstantTimestamp);
+        if (config.getMetadataConfig().isInlineTableServicesEnabled()) {
+          writer.performTableServices(inFlightInstantTimestamp);
+        }
       }
     } catch (Exception e) {
       throw new HoodieException("Failed to instantiate Metadata table ", e);

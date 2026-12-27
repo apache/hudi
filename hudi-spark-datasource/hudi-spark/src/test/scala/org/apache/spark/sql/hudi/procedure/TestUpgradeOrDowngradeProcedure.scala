@@ -17,14 +17,20 @@
 
 package org.apache.spark.sql.hudi.procedure
 
+import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.common.config.HoodieConfig
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion}
+import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_FILE_NAME_GENERATOR
-import org.apache.hudi.common.util.{BinaryUtil, ConfigUtils, StringUtils}
-import org.apache.hudi.metadata.MetadataPartitionType
+import org.apache.hudi.common.util.{BinaryUtil, ConfigUtils, Option => HOption, StringUtils}
+import org.apache.hudi.functional.ComplexKeyGenFixtures._
+import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding
+import org.apache.hudi.metadata.{HoodieIndexVersion, MetadataPartitionType}
 import org.apache.hudi.storage.StoragePath
+import org.apache.hudi.table.upgrade.TestUpgradeDowngrade.getFixtureName
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
+import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.NAME_FORMAT_0_X
 import org.junit.jupiter.api.Assertions.assertTrue
 
@@ -152,6 +158,41 @@ class TestUpgradeOrDowngradeProcedure extends HoodieSparkProcedureTestBase {
     }
   }
 
+  /**
+   * The version 6 complex keygen fixtures predate the encoding property, so `upgrade_table` has to read the
+   * table's data to record it. A table below version 8 is still on the version 1 timeline layout.
+   */
+  test("Test upgrade_table on a version 6 single-field complex keygen table records its key encoding") {
+    Seq((COMPLEX_KEYGEN_FIXTURE_SUFFIX, ComplexKeyGenEncoding.FIELD_PREFIXED),
+      (COMPLEX_KEYGEN_BARE_FIXTURE_SUFFIX, ComplexKeyGenEncoding.VALUE_ONLY)).foreach { case (suffix, expectedEncoding) =>
+      withTempDir { tmp =>
+        val fixtureName = getFixtureName(HoodieTableVersion.SIX, suffix)
+        HoodieTestUtils.extractZipToDirectory(COMPLEX_KEYGEN_FIXTURES_PATH + fixtureName, tmp.toPath, getClass)
+        val fixtureTableName = fixtureName.replace(".zip", "")
+        val tablePath = tmp.toPath.resolve(fixtureTableName).toString
+        val tableName = generateTableName
+        spark.sql(s"create table $tableName using hudi location '$tablePath'")
+        val storedKeys = spark.read.format("hudi").load(tablePath).select("_hoodie_record_key").collect().map(_.getString(0)).sorted
+
+        checkAnswer(s"call upgrade_table(table => '$tableName', to_version => '${HoodieTableVersion.current().name()}')")(Seq(true))
+        val metaClient = createMetaClient(spark, tablePath)
+        assertResult(HoodieTableVersion.current())(metaClient.getTableConfig.getTableVersion)
+        assertResult(HOption.of(expectedEncoding))(metaClient.getTableConfig.getComplexKeyGenEncoding)
+
+        // upserting the existing records must update them in place, with the keys they are stored under
+        val ts = 10000L // above every ordering value the fixture holds
+        fixtureRows(spark, FIXTURE_IDS, ts).write.format("hudi")
+          .options(fixtureWriteOpts(fixtureTableName))
+          .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+          .mode(SaveMode.Append)
+          .save(tablePath)
+        val afterUpsert = spark.read.format("hudi").load(tablePath)
+        assertResult(storedKeys.toSeq)(afterUpsert.select("_hoodie_record_key").collect().map(_.getString(0)).sorted.toSeq)
+        assertResult(FIXTURE_IDS.size)(afterUpsert.filter(s"ts = $ts").count())
+      }
+    }
+  }
+
   test("Test downgrade table to version six") {
     withTempDir { tmp =>
       val tableName = generateTableName
@@ -204,6 +245,66 @@ class TestUpgradeOrDowngradeProcedure extends HoodieSparkProcedureTestBase {
           // Ensure files and record index partition are available after downgrade
           assertTrue(metaClient.getTableConfig.isMetadataTableAvailable)
           assertTrue(metaClient.getTableConfig.isMetadataPartitionAvailable(MetadataPartitionType.RECORD_INDEX))
+        }
+      }
+    }
+  }
+
+  Seq("EIGHT", "SIX").foreach { toVersion =>
+    test(s"Test downgrade table with column stats and a secondary index to version $toVersion") {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        val version = HoodieTableVersion.valueOf(toVersion)
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.record.index.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          // Creating an index requires a lock provider
+          "hoodie.write.lock.provider" -> "org.apache.hudi.core.transaction.lock.InProcessLockProvider"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  name string,
+               |  price double,
+               |  ts long
+               |) using hudi
+               | location '$tablePath'
+               | options (
+               |  type = 'cow',
+               |  primaryKey = 'id',
+               |  preCombineField = 'ts'
+               | )
+         """.stripMargin)
+          // The NaN file has no statistics for price, so the column stats rebuild after the downgrade stores a
+          // range without statistics at the older version. Readers below version 10 ignore DOUBLE stats, so the
+          // query at the end checks that the rebuild and the read succeed, not pruning.
+          spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000), (2, 'a2', double('NaN'), 1000)")
+          spark.sql(s"create index idx_name on $tableName (name)")
+          val partitions = createMetaClient(spark, tablePath).getTableConfig.getMetadataPartitions
+          assertTrue(partitions.contains("secondary_index_idx_name"))
+          assertTrue(partitions.contains(MetadataPartitionType.COLUMN_STATS.getPartitionPath))
+
+          checkAnswer(s"call downgrade_table(table => '$tableName', to_version => '$toVersion')")(Seq(true))
+          val metaClient = createMetaClient(spark, tablePath)
+          assertResult(version)(metaClient.getTableConfig.getTableVersion)
+          assertResult(false)(metaClient.getTableConfig.getMetadataPartitions.contains("secondary_index_idx_name"))
+          if (version == HoodieTableVersion.EIGHT) {
+            // Column stats are dropped, and not built again before the next write
+            assertResult(false)(metaClient.getTableConfig.getMetadataPartitions.contains(MetadataPartitionType.COLUMN_STATS.getPartitionPath))
+            assertResult(false)(metaClient.getIndexForMetadataPartition(MetadataPartitionType.COLUMN_STATS.getPartitionPath).isPresent)
+          }
+
+          withSQLConf("hoodie.write.table.version" -> version.versionCode.toString) {
+            spark.sql(s"insert into $tableName values (3, 'a3', 30, 1000)")
+            val written = createMetaClient(spark, tablePath)
+            assertResult(version)(written.getTableConfig.getTableVersion)
+            assertTrue(written.getTableConfig.getMetadataPartitions.contains(MetadataPartitionType.COLUMN_STATS.getPartitionPath))
+            assertResult(HoodieIndexVersion.V1)(written.getIndexForMetadataPartition(MetadataPartitionType.COLUMN_STATS.getPartitionPath).get.getVersion)
+            checkAnswer(s"select id, name from $tableName where price > 5 order by id")(Seq(1, "a1"), Seq(2, "a2"), Seq(3, "a3"))
+          }
         }
       }
     }

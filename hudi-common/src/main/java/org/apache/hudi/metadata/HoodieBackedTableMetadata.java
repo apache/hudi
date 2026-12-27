@@ -87,7 +87,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -206,7 +205,7 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
 
     // Can only prune partitions if the number of partition levels matches partition fields
     // Here we'll check the first selected partition to see whether the numbers match.
-    if (hiveStylePartitioningEnabled
+    if (hiveStylePartitioningEnabled && !selectedPartitionPaths.isEmpty()
         && getPathPartitionLevel(partitionFields, selectedPartitionPaths.get(0)) == partitionFields.fields().size()) {
       return selectedPartitionPaths.stream()
           .filter(p ->
@@ -816,7 +815,7 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
   public Map<String, String> stats() {
     MetadataPartitionType[] metadataPartitionTypes = MetadataPartitionType.getValidValues(metadataMetaClient.getTableConfig().getTableVersion());
     Set<String> allMetadataPartitionPaths = Arrays.stream(metadataPartitionTypes).map(MetadataPartitionType::getPartitionPath).collect(Collectors.toSet());
-    return metrics.map(m -> m.getStats(true, metadataMetaClient, this, allMetadataPartitionPaths)).orElseGet(HashMap::new);
+    return HoodieMetadataMetrics.getStats(true, metadataMetaClient, this, allMetadataPartitionPaths);
   }
 
   @Override

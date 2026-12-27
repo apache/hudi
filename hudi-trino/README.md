@@ -54,6 +54,43 @@ mvn -Phudi-trino,hudi-trino-tests -pl hudi-trino test
 
 CI follows the same two steps: `.github/workflows/hudi_trino_ci.yml` runs `bootstrap_trino.sh` against the pinned commit (cached per `trino.sha`), then runs with both profiles enabled.
 
+The tests resolve dependency versions from Hudi's root pom, while the shipped plugin bundles Trino's. The nightly `.github/workflows/hudi_trino_dependency_drift.yml` compares the two classpaths with `scripts/trino/check_dependency_drift.py` and files or updates an issue when versions differ.
+
+## Benchmarks
+
+Local MOR read benchmarks live in test scope under `io.trino.plugin.hudi.benchmark`. They need no cluster and no S3, and are named `*Benchmark` so surefire and CI never pick them up. Each one asserts its results against the generator's expected values, so a fast but wrong change fails the run.
+
+```
+# merge buffer: one file group's log records through the spillable map, sized by HudiTrinoReaderContext
+mvn -Phudi-trino,hudi-trino-tests -pl hudi-trino test -Dtest=HudiMergeBufferBenchmark \
+    -Dsurefire.failIfNoSpecifiedTests=false
+
+# end to end: _ro vs _rt queries on a generated TPC-DS-shaped MOR table, storage behind injected S3 latency
+mvn -Phudi-trino,hudi-trino-tests -pl hudi-trino test -Dtest=HudiMorReadBenchmark \
+    -Dsurefire.failIfNoSpecifiedTests=false
+```
+
+Knobs (`-D` system properties):
+
+| Knob | Default | Meaning |
+|---|---|---|
+| `bench.partitions` | 48 | store_sales partitions |
+| `bench.rowsPerPartition` | 60000 | base rows per partition; keep base files above Trino's 3 MB `parquet.small-file-threshold` (40000 rows give about 2.9 MB), or each is read whole |
+| `bench.updateFraction` | 0.10 | fraction of keys updated in each of the three update rounds |
+| `bench.deleteFraction` | 0.01 | fraction of keys deleted in the delete round |
+| `bench.rounds` | 3 | measured runs after one warmup |
+| `bench.workers` | 1 | extra Trino workers; the coordinator also runs splits |
+| `bench.s3.getMillis` / `headMillis` / `listMillis` | 20 / 15 / 40 | latency charged per storage GET / HEAD / LIST |
+| `bench.s3.latency.enabled` | 1 | 0 turns the injected latency off (CPU-bound run) |
+| `bench.nativeLogs` | false | true writes table version 10 native logs instead of version 9 Avro logs |
+| `bench.metadata` | true | false writes no metadata table and sets `hudi.metadata-enabled=false`, so partitions are listed from storage |
+| `bench.s3.samples` | false | true prints one example path per request and file type |
+| `bench.logRecords` | 300000 | log records in `HudiMergeBufferBenchmark` |
+
+`HudiMorReadBenchmark` prints one line per query with wall time, CPU, base-file input bytes and storage calls per file type, and appends the same to `target/hudi-mor-read-benchmark.jsonl` together with the run's start time and settings. Log file bytes are not part of the input bytes, so log reads show only in the storage calls.
+
+With the metadata table on (the default), planning reads it before the `dpp` scenario's date filter is ready, so at the default latencies the filter arrives close to the 1 s `hudi.dynamic-filtering.wait-timeout` (about 0.8 s for `_ro` and 1.0 s for `_rt`) and `dpp default` can differ from `dpp df_wait_10s` between runs. `-Dbench.metadata=false` brings it down to about 0.2 s and 0.4 s. To see the scans start before the filter arrives, raise the latencies, for example `-Dbench.s3.getMillis=100 -Dbench.s3.headMillis=75 -Dbench.s3.listMillis=200`.
+
 ## End-to-end tests (docker)
 
 The testcontainers E2E suite (`hudi-integ-test`, classes `ITTestTrino*` under
@@ -64,9 +101,9 @@ project mirroring the upstream `trinodb/trino` `plugin/trino-hudi` shim planned 
 RFC-105 (not yet released upstream). CI runs the same flow via
 `.github/workflows/hudi_trino_e2e.yml`.
 
-The plugin is built at the pinned `trino.version` while the server image is the released
-`trino.e2e.version`; CI auto-skips the suite during SPI drift windows (SPI or filesystem changes
-between the two).
+CI builds the Trino server image from the pinned `trino.sha`
+(`docker/trino/build_trino_server_image.sh`), so the plugin and the server always come from
+the same commit.
 
 Local flow (after bootstrap):
 
@@ -89,9 +126,16 @@ TRINO_VERSION=$(sed -n 's|.*<trino.version>\(.*\)</trino.version>.*|\1|p' pom.xm
 mvn -f docker/trino/shim/pom.xml clean package -DskipTests -Ddep.hudi.version="$HUDI_VERSION"
 unzip -o -q "docker/trino/shim/target/trino-hudi-$TRINO_VERSION.zip" -d docker/trino/shim/target  # trino-maven-plugin 24 emits only the zip
 
-# 4. Build the Trino image (locally tagged; never published). The base server defaults to
-#    trino.e2e.version; pass --trino-version to override it.
-docker/trino/build_image.sh --plugin-dir "docker/trino/shim/target/trino-hudi-$TRINO_VERSION"
+# 3a. Optional, JDK 25: build the server image from a trinodb/trino checkout at trino.sha
+#     (the same one bootstrap used). Builds the whole trino repo, so it takes a while.
+docker/trino/build_trino_server_image.sh /path/to/trino
+TRINO_SHA=$(sed -n 's|.*<trino.sha>\(.*\)</trino.sha>.*|\1|p' pom.xml)
+
+# 4. Build the Trino image (locally tagged; never published) on the server from 3a.
+#    Without --base-image it falls back to the released trinodb/trino:<trino.e2e.version>
+#    (or --trino-version), which only boots when the pin's SPI matches that release.
+docker/trino/build_image.sh --plugin-dir "docker/trino/shim/target/trino-hudi-$TRINO_VERSION" \
+    --base-image "hudi-trino-server:$TRINO_SHA"
 
 # 5. JDK 17: run the suite (only the spark402 compose pair has the trino service)
 mvn verify -pl hudi-integ-test -Dscala-2.13 -Dscala.binary.version=2.13 -Dspark4.0 \

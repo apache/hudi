@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +73,7 @@ public class FileIndex implements Serializable, AutoCloseable {
   private final ColumnStatsProbe colStatsProbe;                    // for probing column stats
   private final Function<String, Integer> partitionBucketIdFunc;   // for bucket pruning
   private List<String> partitionPaths;                             // cache of partition paths
+  private int totalPartitionCount;                                // partition count before pruning
   private final FileStatsIndex fileStatsIndex;                     // for data skipping
   private final Option<BaseRecordLevelIndex> recordLevelIndex;
   private final HoodieTableMetaClient metaClient;
@@ -92,7 +94,7 @@ public class FileIndex implements Serializable, AutoCloseable {
     this.partitionPruner = Option.ofNullable(partitionPruner);
     this.fileStatsIndex = new FileStatsIndex(path.toString(), rowType, conf, metaClient);
     this.partitionBucketIdFunc = partitionBucketIdFunc;
-    List<ExpressionEvaluators.Evaluator> evaluators = Option.ofNullable(colStatsProbe).map(ColumnStatsProbe::getEvaluators).orElse(Collections.emptyList());
+    List<ExpressionEvaluators.Evaluator> evaluators = Option.ofNullable(this.colStatsProbe).map(ColumnStatsProbe::getEvaluators).orElse(Collections.emptyList());
     this.recordLevelIndex = BaseRecordLevelIndex.create(path.toString(), conf, metaClient, evaluators, rowType);
     this.metaClient = metaClient;
   }
@@ -177,8 +179,10 @@ public class FileIndex implements Serializable, AutoCloseable {
     List<FileSlice> filteredFileSlices;
     // bucket pruning
     if (this.partitionBucketIdFunc != null) {
+      Map<String, String> bucketIdsByPartition = new HashMap<>();
+      Function<String, String> resolveBucketId = partitionPath -> BucketIdentifier.bucketIdStr(partitionBucketIdFunc.apply(partitionPath));
       filteredFileSlices = fileSlices.stream().filter(fileSlice -> {
-        String bucketIdStr = BucketIdentifier.bucketIdStr(partitionBucketIdFunc.apply(fileSlice.getPartitionPath()));
+        String bucketIdStr = bucketIdsByPartition.computeIfAbsent(fileSlice.getPartitionPath(), resolveBucketId);
         return fileSlice.getFileGroupId().getFileId().contains(bucketIdStr);
       }).collect(Collectors.toList());
       logPruningMsg(fileSlices.size(), filteredFileSlices.size(), "bucket pruning");
@@ -196,9 +200,17 @@ public class FileIndex implements Serializable, AutoCloseable {
       logPruningMsg(prevSize, filteredFileSlices.size(), "record level index pruning");
     }
 
-    // data skipping based on column stats
+    // data skipping based on column stats, check the index first to avoid collecting partitions and file names for nothing
+    if (colStatsProbe == null || filteredFileSlices.isEmpty() || !fileStatsIndex.isIndexAvailable()) {
+      return filteredFileSlices;
+    }
+    List<String> candidatePartitions = filteredFileSlices.stream().map(FileSlice::getPartitionPath).distinct().collect(Collectors.toList());
+    // Avoid expanding column prefixes when the remaining files still span every partition.
+    if (candidatePartitions.size() == totalPartitionCount) {
+      candidatePartitions = Collections.emptyList();
+    }
     List<String> allFiles = filteredFileSlices.stream().map(FileSlice::getAllFileNames).flatMap(List::stream).collect(Collectors.toList());
-    Set<String> candidateFiles = fileStatsIndex.computeCandidateFiles(colStatsProbe, allFiles);
+    Set<String> candidateFiles = fileStatsIndex.computeCandidateFiles(colStatsProbe, allFiles, candidatePartitions);
     if (candidateFiles == null) {
       // no need to filter by col stats or error occurs.
       return filteredFileSlices;
@@ -232,6 +244,7 @@ public class FileIndex implements Serializable, AutoCloseable {
   @VisibleForTesting
   public void reset() {
     this.partitionPaths = null;
+    this.totalPartitionCount = 0;
   }
 
   // -------------------------------------------------------------------------
@@ -249,6 +262,7 @@ public class FileIndex implements Serializable, AutoCloseable {
     }
     List<String> allPartitionPaths = this.tableExists ? FSUtils.getAllPartitionPaths(new HoodieFlinkEngineContext(hadoopConf), metaClient, metadataConfig)
         : Collections.emptyList();
+    this.totalPartitionCount = allPartitionPaths.size();
     this.partitionPaths = partitionPruner.map(pruner -> pruner.filter(allPartitionPaths).stream().collect(Collectors.toList())).orElse(allPartitionPaths);
     return this.partitionPaths;
   }

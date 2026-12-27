@@ -24,10 +24,12 @@ import org.apache.hudi.common.config.{HoodieConfig, HoodieMetadataConfig, TypedP
 import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT}
 import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieLogFile}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
-import org.apache.hudi.common.util.StringUtils
+import org.apache.hudi.common.util.{ConfigUtils, StringUtils}
+import org.apache.hudi.config.HoodieIndexConfig
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex
 import org.apache.hudi.core.read.BaseHoodieTableFileIndex.PartitionPath
 import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.index.HoodieIndex.IndexType
 import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils
 import org.apache.hudi.keygen.{TimestampBasedAvroKeyGenerator, TimestampBasedKeyGenerator}
 import org.apache.hudi.storage.{StoragePath, StoragePathInfo}
@@ -130,7 +132,9 @@ case class HoodieFileIndex(spark: SparkSession,
     new SecondaryIndexSupport(spark, metadataConfig, metaClient),
     new ExpressionIndexSupport(spark, schema, metadataConfig, metaClient),
     new BloomFiltersIndexSupport(spark, metadataConfig, metaClient),
-    new ColumnStatsIndexSupport(spark, schema, rawHoodieSchema, metadataConfig, metaClient)
+    new ColumnStatsIndexSupport(spark, schema, rawHoodieSchema, metadataConfig, metaClient,
+      resolveColumnsById = HoodieBaseRelation.isSchemaEvolutionEnabledOnRead(options, spark),
+      queryInstant = options.get(DataSourceReadOptions.TIME_TRAVEL_AS_OF_INSTANT.key).map(HoodieSqlCommonUtils.formatQueryInstant))
   )
 
   private val enableHoodieExtension = spark.sessionState.conf.getConfString("spark.sql.extensions", "")
@@ -200,11 +204,10 @@ case class HoodieFileIndex(spark: SparkSession,
       partitionFilters
     }
 
-    val slices = filterFileSlices(dataFilters, effectivePartitionFilters).flatMap(
-      { case (partitionOpt, fileSlices) =>
-        fileSlices.filter(!_.isEmpty).map(fs => (InternalRow.fromSeq(partitionOpt.get.getValues), fs))
-      }
-    )
+    val slices = filterFileSlices(dataFilters, effectivePartitionFilters).map {
+      case (partitionOpt, fileSlices) =>
+        (InternalRow.fromSeq(partitionOpt.get.getValues), fileSlices.filter(!_.isEmpty))
+    }
     prepareFileSlices(slices)
   }
 
@@ -213,24 +216,26 @@ case class HoodieFileIndex(spark: SparkSession,
     HoodieFileIndex.extractNestedPartitionFilters(dataFilters, getPartitionColumns.toSet)
   }
 
-  protected def prepareFileSlices(slices: Seq[(InternalRow, FileSlice)]): Seq[PartitionDirectory] = {
+  protected def prepareFileSlices(slices: Seq[(InternalRow, Seq[FileSlice])]): Seq[PartitionDirectory] = {
     hasPushedDownPartitionPredicates = true
 
-    val prunedPartitionsAndFilteredFileSlices = slices.map {
-      case (partitionValues, fileSlice) =>
+    val prunedPartitionsAndFilteredFileSlices = slices.filter(_._2.nonEmpty).flatMap {
+      case (partitionValues, fileSlices) =>
         if (shouldEmbedFileSlices) {
-          PartitionDirectoryConverter.convertFileSliceToPartitionDirectory(
+          PartitionDirectoryConverter.convertFileSlicesToPartitionDirectories(
             partitionValues,
-            fileSlice,
+            fileSlices,
             hoodieConfig)
         } else {
-          val baseFileStatusOpt = getBaseFileInfo(Option.apply(fileSlice.getBaseFile.orElse(null)))
-          val logPathInfoStream = fileSlice.getLogFiles.map[StoragePathInfo](JFunction.toJavaFunction[HoodieLogFile, StoragePathInfo](lf => lf.getPathInfo))
-          val files = logPathInfoStream.collect(Collectors.toList[StoragePathInfo]).asScala
-          baseFileStatusOpt.foreach(f => files.append(f))
-          val allCandidateFiles = files.map(fileInfo => new FileStatus(fileInfo.getLength, fileInfo.isDirectory, 0, fileInfo.getBlockSize,
-            fileInfo.getModificationTime, new Path(fileInfo.getPath.toUri))).toSeq
-          sparkAdapter.getSparkPartitionedFileUtils.newPartitionDirectory(partitionValues, allCandidateFiles)
+          val allCandidateFiles = fileSlices.flatMap { fileSlice =>
+            val baseFileStatusOpt = getBaseFileInfo(Option.apply(fileSlice.getBaseFile.orElse(null)))
+            val logPathInfoStream = fileSlice.getLogFiles.map[StoragePathInfo](JFunction.toJavaFunction[HoodieLogFile, StoragePathInfo](lf => lf.getPathInfo))
+            val files = logPathInfoStream.collect(Collectors.toList[StoragePathInfo]).asScala
+            baseFileStatusOpt.foreach(f => files.append(f))
+            files.map(fileInfo => new FileStatus(fileInfo.getLength, fileInfo.isDirectory, 0, fileInfo.getBlockSize,
+              fileInfo.getModificationTime, new Path(fileInfo.getPath.toUri)))
+          }
+          Seq(sparkAdapter.getSparkPartitionedFileUtils.newPartitionDirectory(partitionValues, allCandidateFiles))
         }
     }
 
@@ -256,14 +261,17 @@ case class HoodieFileIndex(spark: SparkSession,
   def filterFileSlices(dataFilters: Seq[Expression], partitionFilters: Seq[Expression],
                        isPartitionPruneOnly: Boolean = false)
   : Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])] = {
+    // NOTE: Index stats are byte-ordered and index keys are the values' bytes, so a filter over a string of a
+    //       non-binary collation can not use any index. Spark still applies it to the rows read
+    val indexableDataFilters = dataFilters.filterNot(hasNonBinaryCollation)
 
     val (isPruned, prunedPartitionsAndFileSlices) =
-      prunePartitionsAndGetFileSlices(dataFilters, partitionFilters)
+      prunePartitionsAndGetFileSlices(indexableDataFilters, partitionFilters)
     hasPushedDownPartitionPredicates = true
 
     // Skip data skipping when: no file slices, no data filters, or partition-prune-only mode
     // (planning phase — data skipping runs later during execution).
-    if (prunedPartitionsAndFileSlices.isEmpty || dataFilters.isEmpty || isPartitionPruneOnly) {
+    if (prunedPartitionsAndFileSlices.isEmpty || indexableDataFilters.isEmpty || isPartitionPruneOnly) {
       prunedPartitionsAndFileSlices
     } else {
       // Look up candidate files names in the col-stats or record level index, if all of the following conditions are true
@@ -272,14 +280,14 @@ case class HoodieFileIndex(spark: SparkSession,
       //    - Record-level Index is present
       //    - List of predicates (filters) is present
       val candidateFilesNamesOpt: Option[Set[String]] =
-        lookupCandidateFilesInMetadataTable(dataFilters, prunedPartitionsAndFileSlices, isPruned) match {
+        lookupCandidateFilesInMetadataTable(indexableDataFilters, prunedPartitionsAndFileSlices, isPruned) match {
         case Success(opt) => opt
         case Failure(e) =>
           logError("Failed to lookup candidate files in File Index", e)
 
-          spark.sqlContext.getConf(DataSkippingFailureMode.configName, DataSkippingFailureMode.Fallback.value) match {
-            case DataSkippingFailureMode.Fallback.value => Option.empty
-            case DataSkippingFailureMode.Strict.value => throw new HoodieException(e);
+          DataSkippingFailureMode.fromConf(spark, e) match {
+            case DataSkippingFailureMode.Fallback => Option.empty
+            case DataSkippingFailureMode.Strict => throw new HoodieException(e);
           }
       }
 
@@ -291,21 +299,8 @@ case class HoodieFileIndex(spark: SparkSession,
       val prunedPartitionsAndFilteredFileSlices = prunedPartitionsAndFileSlices.map {
         case (partitionOpt, fileSlices) =>
           // Filter in candidate files based on the col-stats or record level index lookup
-          val candidateFileSlices: Seq[FileSlice] = {
-            fileSlices.filter(fs => {
-              val fileSliceFiles = fs.getLogFiles.map[String](JFunction.toJavaFunction[HoodieLogFile, String](lf => lf.getPath.getName))
-                .collect(Collectors.toSet[String])
-              val baseFileStatusOpt = getBaseFileInfo(Option.apply(fs.getBaseFile.orElse(null)))
-              baseFileStatusOpt.exists(f => fileSliceFiles.add(f.getPath.getName))
-              if (candidateFilesNamesOpt.isDefined) {
-                // if any file in the file slice is part of candidate file names, we need to inclue the file slice.
-                // in other words, if all files in the file slice is not present in candidate file names, we can filter out the file slice.
-                fileSliceFiles.stream().filter(fileSliceFile => candidateFilesNamesOpt.get.contains(fileSliceFile)).findAny().isPresent
-              } else {
-                true
-              }
-            })
-          }
+          val candidateFileSlices: Seq[FileSlice] =
+            fileSlices.filter(fs => candidateFilesNamesOpt.forall(isCandidateFileSlice(fs, _)))
 
           totalFileSliceSize += fileSlices.size
           candidateFileSliceSize += candidateFileSlices.size
@@ -338,6 +333,7 @@ case class HoodieFileIndex(spark: SparkSession,
                                       partitionFilters: Seq[Expression]):
   (Boolean, Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])]) = {
     val isPartitionedTable = getPartitionColumns.length > 0
+    lazy val partitionStatsIndexSupport = new PartitionStatsIndexSupport(spark, schema, rawHoodieSchema, metadataConfig, metaClient)
     val prunedPartitionsTuple: (Boolean, Seq[PartitionPath]) =
       if (isPartitionedTable && partitionFilters.nonEmpty) {
         // For partitioned table and partition filters, prune the partitions by the partition filters
@@ -346,11 +342,11 @@ case class HoodieFileIndex(spark: SparkSession,
         } else {
           (true, listMatchingPartitionPaths(partitionFilters))
         }
-      } else if (isPartitionedTable && isDataSkippingEnabled) {
-        // For partitioned table and no partition filters, if data skipping is enabled,
-        // try using the PARTITION_STATS index to prune the partitions
-        val prunedPartitionPaths = new PartitionStatsIndexSupport(spark, schema, rawHoodieSchema, metadataConfig, metaClient)
-          .prunePartitions(this, dataFilters)
+      } else if (isPartitionedTable && isDataSkippingEnabled && partitionStatsIndexSupport.supportsQueryType(options)) {
+        // Both PARTITION_STATS and the expression index fallback use latest-snapshot partition statistics.
+        val prunedPartitionPaths = pruneWithFailureMode("partition stats") {
+          partitionStatsIndexSupport.prunePartitions(this, dataFilters)
+        }
         if (prunedPartitionPaths.nonEmpty) {
           try {
             (true, prunedPartitionPaths.get.map(e => convertToPartitionPath(e)).toSeq)
@@ -362,7 +358,9 @@ case class HoodieFileIndex(spark: SparkSession,
         } else if (isExpressionIndexEnabled) {
           val expressionIndexSupport = getExpressionIndexSupport
           lazy val filterReferencedColumns = collectReferencedColumns(spark, dataFilters, schema)
-          val exprIndexPrunedPartitionsOpt = expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
+          val exprIndexPrunedPartitionsOpt = pruneWithFailureMode("expression") {
+            expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
+          }
           if (exprIndexPrunedPartitionsOpt.nonEmpty) {
             (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
           } else {
@@ -384,6 +382,28 @@ case class HoodieFileIndex(spark: SparkSession,
     (prunedPartitionsTuple._1, getInputFileSlices(prunedPartitionsTuple._2: _*).asScala.map(
       { case (partition, fileSlices) =>
         (Option.apply(partition), fileSlices.asScala.map(f => f.withLogFiles(includeLogFiles)).toSeq) }).toSeq)
+  }
+
+  /**
+   * Applies [[DataSkippingFailureMode]] to partition pruning, as [[SparkBaseIndexSupport.computeCandidateIsStrict]]
+   * does to file pruning: on a failure, no pruning (all partitions are listed) in fallback mode, and the
+   * error in strict mode
+   */
+  private def pruneWithFailureMode(indexName: String)(prune: => Option[Set[String]]): Option[Set[String]] = {
+    try {
+      prune
+    } catch {
+      case NonFatal(e) =>
+        DataSkippingFailureMode.fromConf(spark, e) match {
+          case DataSkippingFailureMode.Fallback =>
+            // NOTE: Partitions are pruned at planning and again when listing files, so the stack trace is
+            //       logged at debug level only
+            logWarning(s"Failed to prune partitions with the $indexName index, listing all partitions: $e")
+            logDebug(s"Failed to prune partitions with the $indexName index", e)
+            Option.empty
+          case DataSkippingFailureMode.Strict => throw e
+        }
+    }
   }
 
   private def getExpressionIndexSupport: ExpressionIndexSupport = {
@@ -440,7 +460,9 @@ case class HoodieFileIndex(spark: SparkSession,
         if (indexSupport.isIndexAvailable && indexSupport.supportsQueryType(options)) {
           val prunedFileNames = indexSupport.computeCandidateIsStrict(spark, this, queryFilters, queryReferencedColumns,
             prunedPartitionsAndFileSlices, shouldPushDownFilesFilter)
-          if (prunedFileNames.nonEmpty) {
+          // The lookup ends at the first index that answers. An answer that keeps every file slice prunes nothing, so
+          // it is passed over: the indexes after this one, for ex column stats on the other conjuncts, still get to prune
+          if (prunedFileNames.exists(!keepsEveryFileSlice(_, prunedPartitionsAndFileSlices))) {
             return Try(prunedFileNames)
           }
         }
@@ -449,6 +471,24 @@ case class HoodieFileIndex(spark: SparkSession,
     validateConfig()
     Option.empty
   }
+
+  /**
+   * A file slice is kept when any of its files is a candidate. In other words, it is filtered out when none of its
+   * files, base file or log file, is a candidate: a slice whose log file is dropped but whose base file is kept is not
+   * pruned.
+   */
+  private def isCandidateFileSlice(fileSlice: FileSlice, candidateFileNames: Set[String]): Boolean = {
+    val baseFileName = getBaseFileInfo(Option.apply(fileSlice.getBaseFile.orElse(null))).map(_.getPath.getName)
+    baseFileName.exists(candidateFileNames.contains) ||
+      fileSlice.getLogFiles.iterator().asScala.exists(logFile => candidateFileNames.contains(logFile.getPath.getName))
+  }
+
+  /** Whether the candidate files keep every file slice, that is whether they prune nothing. */
+  private def keepsEveryFileSlice(candidateFileNames: Set[String],
+                                  prunedPartitionsAndFileSlices: Seq[(Option[BaseHoodieTableFileIndex.PartitionPath], Seq[FileSlice])]): Boolean =
+    prunedPartitionsAndFileSlices.forall { case (_, fileSlices) =>
+      fileSlices.forall(fileSlice => fileSlice.isEmpty || isCandidateFileSlice(fileSlice, candidateFileNames))
+    }
 
   override def refresh(): Unit = {
     super.refresh()
@@ -533,6 +573,16 @@ object HoodieFileIndex extends Logging {
 
     val Fallback: Val = Val("fallback")
     val Strict: Val   = Val("strict")
+
+    /**
+     * Returns the failure mode set in the session, matched case-insensitively. An unknown value fails with
+     * `indexError`, the error of the failed index lookup, as the cause
+     */
+    def fromConf(spark: SparkSession, indexError: Throwable): DataSkippingFailureMode = {
+      val mode = spark.sqlContext.getConf(configName, Fallback.value)
+      values.find(_.toString.equalsIgnoreCase(mode)).getOrElse(throw new HoodieException(
+        s"Invalid value '$mode' for $configName, expected one of: ${values.mkString(", ")}", indexError))
+    }
   }
 
   /**
@@ -654,14 +704,21 @@ object HoodieFileIndex extends Logging {
       properties.setProperty(PARTITIONPATH_FIELD.key, HoodieTableConfig.getPartitionFieldPropForKeyGenerator(tableConfig).orElse(""))
       properties.setProperty(HoodieTableConfig.PARTITION_EXTRACTOR_CLASS.key(), tableConfig.getPartitionExtractorClass.orElse(""))
 
-      // for simple bucket index, we need to set the INDEX_TYPE, BUCKET_INDEX_HASH_FIELD, BUCKET_INDEX_NUM_BUCKETS
-      val database = getDatabaseName(tableConfig, spark.catalog.currentDatabase)
-      val tableName = tableConfig.getTableName
-
-      if (spark.catalog.tableExists(database, tableName)) {
-        val tableIdentifier = TableIdentifier(tableName, Some(database))
-        val table = HoodieCatalogTable(spark, tableIdentifier)
-        table.catalogProperties.foreach(kv => properties.setProperty(kv._1, kv._2))
+      // The catalog entry only completes the simple bucket index options, which hoodie.properties does not record,
+      // so it is consulted only when the read declares a bucket index and only those options are copied.
+      if (isBucketIndexDeclared(properties)) {
+        val database = getDatabaseName(tableConfig, spark.catalog.currentDatabase)
+        val tableName = tableConfig.getTableName
+        try {
+          if (spark.catalog.tableExists(database, tableName)) {
+            val table = HoodieCatalogTable(spark, TableIdentifier(tableName, Some(database)))
+            table.catalogProperties.filter { case (key, _) => bucketIndexCatalogKeys.contains(key) }
+            .foreach(kv => properties.setProperty(kv._1, kv._2))
+          }
+        } catch {
+          case NonFatal(e) =>
+            logWarning(s"Skipping catalog properties for table $tableName: lookup of $database.$tableName failed", e)
+        }
       }
     }
 
@@ -690,7 +747,7 @@ object HoodieFileIndex extends Logging {
               case Literal(value, dataType) if dataType.isInstanceOf[StringType] =>
                 try {
                   val converted = outDateFormat.format(inDateFormat.parse(value.toString))
-                  Literal(UTF8String.fromString(converted), StringType)
+                  Literal(UTF8String.fromString(converted), dataType)
                 } catch {
                   case _: java.text.ParseException =>
                     try {
@@ -698,7 +755,7 @@ object HoodieFileIndex extends Logging {
                     } catch {
                       case e: Exception => throw new HoodieException("Partition filter for TimestampKeyGenerator cannot be converted to format " + outDateFormat.toString, e)
                     }
-                    Literal(UTF8String.fromString(value.toString), StringType)
+                    Literal(UTF8String.fromString(value.toString), dataType)
                 }
             }
           }
@@ -719,6 +776,13 @@ object HoodieFileIndex extends Logging {
           throw new IllegalArgumentException("'path' or 'glob paths' option required"))
     Seq(new StoragePath(path))
   }
+
+  private val bucketIndexCatalogKeys: Set[String] = Set(
+    HoodieIndexConfig.INDEX_TYPE, HoodieIndexConfig.BUCKET_INDEX_ENGINE_TYPE, HoodieIndexConfig.BUCKET_INDEX_HASH_FIELD,
+    HoodieIndexConfig.BUCKET_INDEX_NUM_BUCKETS, HoodieIndexConfig.BUCKET_QUERY_INDEX).map(_.key)
+
+  private def isBucketIndexDeclared(properties: TypedProperties): Boolean =
+    IndexType.BUCKET.name.equalsIgnoreCase(ConfigUtils.getStringWithAltKeys(properties, HoodieIndexConfig.INDEX_TYPE, ""))
 
   // if database name is not set, fall back to use 'default' instead of failing
   def getDatabaseName(tableConfig: HoodieTableConfig, defaultDatabase: String)  = {

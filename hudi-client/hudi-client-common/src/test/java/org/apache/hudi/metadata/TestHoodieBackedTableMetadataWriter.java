@@ -78,6 +78,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
@@ -85,6 +86,7 @@ import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -571,6 +573,30 @@ class TestHoodieBackedTableMetadataWriter {
     writer.compactIfNecessary(writeClient, Option.empty());
     assertThrows(HoodieException.class, () -> writer.compactIfNecessary(writeClient, Option.empty()));
     assertThrows(HoodieException.class, () -> writer.compactIfNecessary(writeClient, Option.empty()));
+  }
+
+  @Test
+  void compactIfNecessaryDerivesInstantFromPendingDataTableInstantWithoutGeneratingOne() {
+    // A data table instant pending but completed on the metadata table bounds the compaction instant.
+    HoodieTableMetaClient dataMetaClient = mock(HoodieTableMetaClient.class, RETURNS_DEEP_STUBS);
+    when(dataMetaClient.reloadActiveTimeline().filterInflightsAndRequested()
+        .filter(any()).firstInstant()).thenReturn(Option.of(
+            INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, "20261219000000100")));
+    HoodieTableMetaClient metadataMetaClient = mock(HoodieTableMetaClient.class, RETURNS_DEEP_STUBS);
+    when(metadataMetaClient.getActiveTimeline().filterCompletedInstants().containsInstant(any(String.class))).thenReturn(false);
+
+    HoodieBackedTableMetadataWriter<List<HoodieRecord>, List<?>> writer =
+        mock(HoodieBackedTableMetadataWriter.class, CALLS_REAL_METHODS);
+    writer.dataMetaClient = dataMetaClient;
+    writer.metadataMetaClient = metadataMetaClient;
+    writer.metadataWriteConfig = mock(HoodieWriteConfig.class);
+    writer.metrics = Option.empty();
+
+    BaseHoodieWriteClient writeClient = mock(BaseHoodieWriteClient.class);
+    writer.compactIfNecessary(writeClient, Option.empty());
+
+    verify(writeClient).scheduleCompactionAtInstant("20261219000000099", Option.empty());
+    verify(writeClient, never()).createNewInstantTime(anyBoolean());
   }
 
   private static void setField(Object target, String name, Object value) throws Exception {

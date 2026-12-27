@@ -27,8 +27,10 @@ import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.schema.internal.InternalSchema
 import org.apache.hudi.common.schema.internal.convert.InternalSchemaConverter
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, TableSchemaResolver}
+import org.apache.hudi.common.table.log.InstantRange
 import org.apache.hudi.common.table.log.InstantRange.RangeType
 import org.apache.hudi.common.table.timeline.HoodieTimeline
+import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.common.util.StringUtils.isNullOrEmpty
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.keygen.{CustomAvroKeyGenerator, CustomKeyGenerator, TimestampBasedAvroKeyGenerator, TimestampBasedKeyGenerator}
@@ -209,9 +211,6 @@ abstract class HoodieBaseHadoopFsRelationFactory(val sqlContext: SQLContext,
 
   private lazy val shouldUseRecordPosition: Boolean = checkIfPositionalMergingEnabled()
 
-  private lazy val queryTimestamp: Option[String] =
-    specifiedQueryTimestamp.orElse(toScalaOption(timeline.lastInstant()).map(_.requestedTime))
-
   private lazy val timeline: HoodieTimeline =
   // NOTE: We're including compaction here since it's not considering a "commit" operation
     metaClient.getCommitsAndCompactionTimeline.filterCompletedInstants
@@ -236,13 +235,18 @@ abstract class HoodieBaseHadoopFsRelationFactory(val sqlContext: SQLContext,
 
   protected def getRequiredFilters: Seq[Filter]
 
+  /** Requested-time range to apply before file-group record merging, when required by the query. */
+  protected def getInstantRange: HOption[InstantRange] = HOption.empty()
+
+  protected def isCDC: Boolean = false
+
   override def buildFileFormat(): FileFormat = {
     val tableConfig = metaClient.getTableConfig
     new HoodieFileGroupReaderBasedFileFormat(basePath.toString,
       HoodieTableSchema(tableStructSchema, tableSchema, internalSchemaOpt),
-      tableConfig.getTableName, queryTimestamp.get, getMandatoryFields, isMOR, isBootstrap,
+      tableConfig.getTableName, specifiedQueryTimestamp, getMandatoryFields, isMOR, isBootstrap,
       isIncremental, validCommits, shouldUseRecordPosition, getRequiredFilters,
-      tableConfig.isMultipleBaseFileFormatsEnabled, tableConfig.getBaseFileFormat)
+      tableConfig.isMultipleBaseFileFormatsEnabled, tableConfig.getBaseFileFormat, getInstantRange, Some(metaClient), isCDC)
   }
 
   override def buildBucketSpec(): Option[BucketSpec] = None
@@ -316,6 +320,8 @@ abstract class HoodieMergeOnReadIncrementalHadoopFsRelationFactory(override val 
 
   override protected def getRequiredFilters: Seq[Filter] = incrementalFileIndex.getRequiredFilters
 
+  override protected def getInstantRange: HOption[InstantRange] = mergeOnReadIncrementalRelation.getInstantRange
+
   override def buildPartitionSchema(): StructType = incrementalFileIndex.partitionSchema
 
   override def buildDataSchema(): StructType = incrementalFileIndex.dataSchema
@@ -355,6 +361,8 @@ class HoodieMergeOnReadCDCHadoopFsRelationFactory(override val sqlContext: SQLCo
   override def buildPartitionSchema(): StructType = StructType(Nil)
 
   override protected def getRequiredFilters: Seq[Filter] = Seq.empty
+
+  override protected def isCDC: Boolean = true
 }
 
 class HoodieCopyOnWriteSnapshotHadoopFsRelationFactory(override val sqlContext: SQLContext,
@@ -470,6 +478,6 @@ class HoodieCopyOnWriteCDCHadoopFsRelationFactory(override val sqlContext: SQLCo
   override def buildPartitionSchema(): StructType = StructType(Nil)
 
   override protected def getRequiredFilters: Seq[Filter] = Seq.empty
+
+  override protected def isCDC: Boolean = true
 }
-
-
