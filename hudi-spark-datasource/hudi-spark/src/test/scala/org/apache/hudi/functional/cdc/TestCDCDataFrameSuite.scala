@@ -18,17 +18,19 @@
 
 package org.apache.hudi.functional.cdc
 
-import org.apache.hudi.DataSourceWriteOptions
+import org.apache.hudi.{DataSourceUtils, DataSourceWriteOptions}
 import org.apache.hudi.DataSourceWriteOptions.{MOR_TABLE_TYPE_OPT_VAL, PARTITIONPATH_FIELD_OPT_KEY, PRECOMBINE_FIELD_OPT_KEY, RECORDKEY_FIELD_OPT_KEY}
 import org.apache.hudi.QuickstartUtils.getQuickstartWriteConfigs
-import org.apache.hudi.common.model.HoodieRecord
+import org.apache.hudi.client.SparkRDDWriteClient
+import org.apache.hudi.common.model.{HoodieRecord, HoodieRecordPayload}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.table.cdc.{HoodieCDCOperation, HoodieCDCSupplementalLoggingMode}
 import org.apache.hudi.common.table.cdc.HoodieCDCSupplementalLoggingMode.OP_KEY_ONLY
 import org.apache.hudi.common.table.cdc.HoodieCDCUtils.schemaBySupplementalLoggingMode
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.{deleteRecordsToStrings, recordsToStrings}
-import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.common.util.{Option => HOption}
+import org.apache.hudi.config.{HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.HoodieException
 
 import org.apache.avro.generic.GenericRecord
@@ -37,7 +39,7 @@ import org.apache.spark.sql.types.{ArrayType, DateType, DecimalType, IntegerType
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.{CsvSource, EnumSource}
+import org.junit.jupiter.params.provider.{CsvSource, EnumSource, ValueSource}
 
 import java.time.{Instant, LocalDate}
 
@@ -1023,6 +1025,53 @@ class TestCDCDataFrameSuite extends HoodieCDCTestBase {
           }
         }
       }
+    }
+  }
+
+  /**
+   * The changes of a delta commit written while a compaction is pending stay the same after the compaction completes.
+   * With the INMEMORY index, inserts go to log files, so the compacted file slices have no base file.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = Array("SIMPLE", "INMEMORY"))
+  def testCDCAfterPendingCompactionCompletes(indexType: String): Unit = {
+    val options = commonOpts ++ Map(
+      DataSourceWriteOptions.TABLE_TYPE.key() -> DataSourceWriteOptions.MOR_TABLE_TYPE_OPT_VAL,
+      HoodieIndexConfig.INDEX_TYPE.key -> indexType,
+      "hoodie.compact.inline" -> "false",
+      "hoodie.compact.inline.max.delta.commits" -> "1"
+    )
+
+    def write(records: java.util.List[String], mode: SaveMode): Unit = {
+      spark.read.json(spark.sparkContext.parallelize(records.asScala.toList, 2))
+        .write.format("org.apache.hudi")
+        .options(options)
+        .mode(mode)
+        .save(basePath)
+    }
+
+    def changes(): Seq[String] = {
+      val cdcData = cdcDataFrame("000")
+      assertCDCOpCnt(cdcData, 100, 80, 0)
+      cdcData.collect().map(_.toString).sorted.toSeq
+    }
+
+    write(recordsToStrings(dataGen.generateInserts("000", 100)), SaveMode.Overwrite)
+    write(recordsToStrings(dataGen.generateUniqueUpdates("001", 50)), SaveMode.Append)
+
+    val client = DataSourceUtils.createHoodieClient(
+      spark.sparkContext, "", basePath, "hoodie_test", options.asJava).asInstanceOf[SparkRDDWriteClient[HoodieRecordPayload[Nothing]]]
+    try {
+      val compactionInstant = client.scheduleCompaction(HOption.empty()).get()
+      write(recordsToStrings(dataGen.generateUniqueUpdates("002", 30)), SaveMode.Append)
+      val changesBeforeCompaction = changes()
+
+      client.commitCompaction(compactionInstant, client.compact(compactionInstant), HOption.empty())
+      metaClient = createMetaClient(spark, basePath)
+      assertTrue(metaClient.getActiveTimeline.filterCompletedInstants.containsInstant(compactionInstant))
+      assertEquals(changesBeforeCompaction, changes())
+    } finally {
+      client.close()
     }
   }
 

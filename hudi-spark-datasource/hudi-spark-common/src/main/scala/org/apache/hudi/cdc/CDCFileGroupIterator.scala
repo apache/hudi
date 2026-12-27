@@ -20,7 +20,7 @@
 package org.apache.hudi.cdc
 
 import org.apache.hudi.{HoodieSchemaConversionUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
-import org.apache.hudi.HoodieConversionUtils.toJavaOption
+import org.apache.hudi.HoodieConversionUtils.{toJavaOption, toScalaOption}
 import org.apache.hudi.HoodieDataSourceHelper.AvroDeserializerSupport
 import org.apache.hudi.cdc.CDCFileGroupIterator.{CDC_OPERATION_DELETE, CDC_OPERATION_INSERT, CDC_OPERATION_UPDATE}
 import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieMemoryConfig, HoodieMetadataConfig, HoodieReaderConfig, TypedProperties}
@@ -486,7 +486,7 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
    * Otherwise we need to re-load what we need.
    */
   private def loadBeforeFileSliceIfNeeded(fileSlice: FileSlice): Unit = {
-    val files = List(fileSlice.getBaseFile.get().getPath) ++
+    val files = toScalaOption(fileSlice.getBaseFile).map(_.getPath).toList ++
       fileSlice.getLogFiles.collect(Collectors.toList[HoodieLogFile]).asScala
         .map(f => f.getPath.toUri.toString).toList
     val same = files.sorted == beforeImageFiles.sorted.toList
