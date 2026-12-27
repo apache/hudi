@@ -605,11 +605,11 @@ public class TestRecordLevelIndex {
 
   @Test
   public void testComputeHoodieKeyFromFiltersWithZeroLimit() {
-    // A limit of 0 allows no keys at all, so even a single key exceeds it
-    List<ExpressionEvaluators.Evaluator> evaluators = createColumnStatsProbe(
-        BuiltInFunctionDefinitions.EQUALS, "uuid", Collections.singletonList("id1"));
+    // A limit of 0 allows no keys, so even one key exceeds it
+    List<ExpressionEvaluators.Evaluator> evaluators = createColumnStatsProbe(BuiltInFunctionDefinitions.EQUALS, "uuid", Collections.singletonList("id1"));
+
     String[] recordKeyFields = {"uuid"};
     List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false, 0);
-    assertEquals(Collections.emptyList(), result, "Should return empty list when the limit is 0");
+    assertEquals(Collections.emptyList(), result, "Should return empty list when the limit = 0");
   }
 }
