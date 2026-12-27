@@ -100,6 +100,7 @@ public class TestRecordLevelIndex {
           DataTypes.FIELD("partition", DataTypes.VARCHAR(10)))
       .notNull();
   private static final RowType ROW_TYPE_MULTI_KEYS = (RowType) ROW_DATA_TYPE_MULTI_KEYS.getLogicalType();
+  private static final int MAX_KEY_NUM = 8;
 
   @Test
   void testPartitionedRliGroupsKeysByShardWithinPartition() {
@@ -327,7 +328,7 @@ public class TestRecordLevelIndex {
     List<ExpressionEvaluators.Evaluator> evaluators = createColumnStatsProbe(
         BuiltInFunctionDefinitions.EQUALS, "uuid", Collections.singletonList("id1"));
     String[] recordKeyFields = {"uuid"};
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false, MAX_KEY_NUM);
     assertEquals(Collections.singletonList("id1"), result, "Should return the simple record key value");
   }
 
@@ -339,7 +340,7 @@ public class TestRecordLevelIndex {
     List<ExpressionEvaluators.Evaluator> evaluators = createColumnStatsProbe(
         BuiltInFunctionDefinitions.EQUALS, "uuid", Collections.singletonList("id1"));
     List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(
-        evaluators, new String[]{"uuid"}, TestConfigurations.ROW_TYPE, false, prefixedSingleFieldKey);
+        evaluators, new String[]{"uuid"}, TestConfigurations.ROW_TYPE, false, prefixedSingleFieldKey, MAX_KEY_NUM);
     String expected = "FIELD_PREFIXED".equals(persistedEncoding) ? "uuid:id1" : "id1";
     assertEquals(Collections.singletonList(expected), result, "The lookup key must match the stored encoding");
   }
@@ -356,7 +357,7 @@ public class TestRecordLevelIndex {
     // Test with IN operator
     List<ExpressionEvaluators.Evaluator> evaluators = createColumnStatsProbe(BuiltInFunctionDefinitions.IN, "uuid", Arrays.asList("id1", "id2", "id3"));
     String[] recordKeyFields = {"uuid"};
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false, MAX_KEY_NUM);
     assertEquals(Arrays.asList("id1", "id2", "id3"), result, "Should return all the IN operator values");
   }
 
@@ -372,7 +373,7 @@ public class TestRecordLevelIndex {
     // Test with OR operator (which should be converted to IN)
     List<ExpressionEvaluators.Evaluator> evaluators = createOrColumnStatsProbe("uuid", Arrays.asList("id1", "id2", "id3"));
     String[] recordKeyFields = {"uuid"};
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false, MAX_KEY_NUM);
     // Note: OR with two values "id1" and "id2" should result in the literals from both evaluators
     assertEquals(Arrays.asList("id1", "id2", "id3"), result, "Should return values from OR operator");
   }
@@ -400,7 +401,7 @@ public class TestRecordLevelIndex {
             DataTypes.BOOLEAN())
     );
     String[] recordKeyFields = {"key1", "key2"};
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, ROW_TYPE_MULTI_KEYS, false, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, ROW_TYPE_MULTI_KEYS, false, false, MAX_KEY_NUM);
     // For complex keys, the format should be key1:val1,key2:val2
     assertEquals(Arrays.asList("key1:val1" + KeyGenerator.DEFAULT_RECORD_KEY_PARTS_SEPARATOR + "key2:val2"), result,
         "Should return composite key with complex record keys");
@@ -434,7 +435,8 @@ public class TestRecordLevelIndex {
     );
     String[] recordKeyFields = {"f_timestamp", "f_decimal"};
     RowType rowType = (RowType) ROW_DATA_TYPE_HOODIE_KEY_SPECIAL_DATA_TYPE.getLogicalType();
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, rowType, consistentLogicalTimestampEnabled, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(
+        ExpressionEvaluators.fromExpression(expressions), recordKeyFields, rowType, consistentLogicalTimestampEnabled, false, MAX_KEY_NUM);
     String expectedTimestampVal = RowDataKeyGen.getRecordKey(TimestampData.fromEpochMillis(1), "f_timestamp", consistentLogicalTimestampEnabled);
     assertEquals(Arrays.asList("f_timestamp:" + expectedTimestampVal + KeyGenerator.DEFAULT_RECORD_KEY_PARTS_SEPARATOR + "f_decimal:1.10"), result,
         "Should return composite key with complex record keys");
@@ -464,7 +466,7 @@ public class TestRecordLevelIndex {
             DataTypes.BOOLEAN())
     );
     String[] recordKeyFields = {"uuid"};
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, TestConfigurations.ROW_TYPE, false, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, TestConfigurations.ROW_TYPE, false, false, MAX_KEY_NUM);
     // This should return both values
     assertEquals(Arrays.asList("id1", "id2"), result, "Should return multiple values for same field");
   }
@@ -482,7 +484,7 @@ public class TestRecordLevelIndex {
     List<ExpressionEvaluators.Evaluator> evaluators = createColumnStatsProbe(
         BuiltInFunctionDefinitions.EQUALS, "nonKeyField", Collections.singletonList("val1"));
     String[] recordKeyFields = {"uuid"};
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false, MAX_KEY_NUM);
     assertEquals(Collections.emptyList(), result, "Should return empty list when filtering on non-record key field");
 
     CallExpression keyExpr = CallExpression.permanent(
@@ -501,7 +503,7 @@ public class TestRecordLevelIndex {
         DataTypes.BOOLEAN());
 
     evaluators = ExpressionEvaluators.fromExpression(Collections.singletonList(orExpression));
-    result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false);
+    result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false, MAX_KEY_NUM);
     assertEquals(Collections.emptyList(), result, "Should return empty list when filtering on or predicate including multiple fields");
   }
 
@@ -531,7 +533,7 @@ public class TestRecordLevelIndex {
             DataTypes.BOOLEAN())
     );
     String[] recordKeyFields = {"key1", "key2"};
-    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, ROW_TYPE_MULTI_KEYS, false, false);
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, ROW_TYPE_MULTI_KEYS, false, false, 4);
     // Should have 4 combinations: (val1,val3), (val1,val4), (val2,val3), (val2,val4)
     List<String> expected = Arrays.asList(
         "key1:val1" + KeyGenerator.DEFAULT_RECORD_KEY_PARTS_SEPARATOR + "key2:val3",
@@ -540,5 +542,74 @@ public class TestRecordLevelIndex {
         "key1:val2" + KeyGenerator.DEFAULT_RECORD_KEY_PARTS_SEPARATOR + "key2:val4"
     );
     assertEquals(expected, result, "Should return all combinations of complex record keys");
+  }
+
+  @Test
+  public void testComputeHoodieKeyFromFiltersWithComplexRecordKeyMultipleValuesLimitExceeded() {
+    // Setup mock table config with multiple record key fields
+    when(metaClient.getTableConfig()).thenReturn(tableConfig);
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[]{"key1", "key2"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.of(new String[]{"partition"}));
+
+    Configuration conf = new Configuration();
+
+    // Test with multiple values for each record key field to test combinations
+    // key1 in ['val1', 'val2'] AND key2 in ['val3', 'val4'] would produce 4 combinations,
+    // which exceeds the limit of 3, so the result should be empty
+    List<ResolvedExpression> expressions = Arrays.asList(
+        CallExpression.permanent(
+            BuiltInFunctionDefinitions.IN,
+            Arrays.asList(new FieldReferenceExpression("key1", DataTypes.STRING(), 0, 0),
+                new ValueLiteralExpression("val1", DataTypes.STRING().notNull()),
+                new ValueLiteralExpression("val2", DataTypes.STRING().notNull())),
+            DataTypes.BOOLEAN()),
+        CallExpression.permanent(
+            BuiltInFunctionDefinitions.IN,
+            Arrays.asList(new FieldReferenceExpression("key2", DataTypes.STRING(), 0, 0),
+                new ValueLiteralExpression("val3", DataTypes.STRING().notNull()),
+                new ValueLiteralExpression("val4", DataTypes.STRING().notNull())),
+            DataTypes.BOOLEAN())
+    );
+    String[] recordKeyFields = {"key1", "key2"};
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, ROW_TYPE_MULTI_KEYS, false, false, 3);
+    assertEquals(Collections.emptyList(), result, "Should return empty list when the combinations exceed the limit");
+  }
+
+  @Test
+  public void testComputeHoodieKeyFromFiltersWithMultipleSimpleKeysLimitExceeded() {
+    // Setup mock table config with single record key field
+    when(metaClient.getTableConfig()).thenReturn(tableConfig);
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[]{"uuid"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.of(new String[]{"partition"}));
+
+    Configuration conf = new Configuration();
+
+    // Test with multiple equal filters on same record key field
+    // Values of the same field are added up: 1 + 1 = 2 keys, which exceeds the limit of 1
+    List<ResolvedExpression> expressions = Arrays.asList(
+        CallExpression.permanent(
+            BuiltInFunctionDefinitions.EQUALS,
+            Arrays.asList(new FieldReferenceExpression("uuid", DataTypes.STRING(), 0, 0),
+                new ValueLiteralExpression("id1", DataTypes.STRING().notNull())),
+            DataTypes.BOOLEAN()),
+        CallExpression.permanent(
+            BuiltInFunctionDefinitions.EQUALS,
+            Arrays.asList(new FieldReferenceExpression("uuid", DataTypes.STRING(), 0, 0),
+                new ValueLiteralExpression("id2", DataTypes.STRING().notNull())),
+            DataTypes.BOOLEAN())
+    );
+    String[] recordKeyFields = {"uuid"};
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(ExpressionEvaluators.fromExpression(expressions), recordKeyFields, TestConfigurations.ROW_TYPE, false, false, 1);
+    assertEquals(Collections.emptyList(), result, "Should return empty list when the values of the same field exceed the limit");
+  }
+
+  @Test
+  public void testComputeHoodieKeyFromFiltersWithZeroLimit() {
+    // A limit of 0 allows no keys at all, so even a single key exceeds it
+    List<ExpressionEvaluators.Evaluator> evaluators = createColumnStatsProbe(
+        BuiltInFunctionDefinitions.EQUALS, "uuid", Collections.singletonList("id1"));
+    String[] recordKeyFields = {"uuid"};
+    List<String> result = BaseRecordLevelIndex.computeHoodieKeyFromFilters(evaluators, recordKeyFields, TestConfigurations.ROW_TYPE, false, false, 0);
+    assertEquals(Collections.emptyList(), result, "Should return empty list when the limit is 0");
   }
 }
