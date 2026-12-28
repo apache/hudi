@@ -23,11 +23,14 @@ import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.source.split.HoodieCdcSourceSplit;
 import org.apache.hudi.source.split.HoodieSourceSplit;
+import org.apache.hudi.source.split.HoodieSourceSplitSerializer;
 import org.apache.hudi.source.split.HoodieSourceSplitState;
 import org.apache.hudi.source.split.HoodieSourceSplitStatus;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +38,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -494,6 +498,45 @@ public class TestHoodieEnumeratorStateSerializer {
     assertEquals(1L, deserializedStates.get(0).getSplit().getConsumed());
     assertFalse(deserializedStates.get(1).getSplit().getBasePath().isPresent());
     assertEquals(Integer.MAX_VALUE, deserializedStates.get(2).getSplit().getFileOffset());
+  }
+
+  @Test
+  public void testSerializedStateMatchesVersionOneLayout() throws IOException {
+    HoodieSourceSplit plainSplit = createTestSplit(1, "file1", "/partition1");
+    plainSplit.updatePosition(3, 99L);
+    HoodieSourceSplit logOnlySplit = new HoodieSourceSplit(2, null,
+        Option.of(Arrays.asList("log-1", "log-2")), "/test/table", "/分区/二",
+        "payload_combine", "20240122120000", "file2", Option.empty());
+    List<HoodieSourceSplitState> splitStates = Arrays.asList(
+        new HoodieSourceSplitState(plainSplit, HoodieSourceSplitStatus.ASSIGNED),
+        new HoodieSourceSplitState(logOnlySplit, HoodieSourceSplitStatus.UNASSIGNED));
+
+    HoodieSourceSplitSerializer splitSerializer = new HoodieSourceSplitSerializer();
+    ByteArrayOutputStream expected = new ByteArrayOutputStream();
+    try (DataOutputStream out = new DataOutputStream(expected)) {
+      out.writeInt(splitStates.size());
+      for (HoodieSourceSplitState splitState : splitStates) {
+        byte[] splitBytes = splitSerializer.serialize(splitState.getSplit());
+        out.writeInt(splitBytes.length);
+        out.write(splitBytes);
+        out.writeUTF(splitState.getStatus().name());
+      }
+      out.writeBoolean(true);
+      out.writeUTF("20240122153045678");
+      out.writeBoolean(false);
+    }
+
+    HoodieSplitEnumeratorState original = new HoodieSplitEnumeratorState(
+        splitStates, Option.of("20240122153045678"), Option.empty());
+    byte[] serialized = serializer.serialize(original);
+
+    assertArrayEquals(expected.toByteArray(), serialized);
+    HoodieSplitEnumeratorState deserialized = serializer.deserialize(serializer.getVersion(), serialized);
+    List<HoodieSourceSplitState> restored = new ArrayList<>(deserialized.getPendingSplitStates());
+    assertEquals(plainSplit, restored.get(0).getSplit());
+    assertEquals(HoodieSourceSplitStatus.ASSIGNED, restored.get(0).getStatus());
+    assertEquals(logOnlySplit, restored.get(1).getSplit());
+    assertEquals(HoodieSourceSplitStatus.UNASSIGNED, restored.get(1).getStatus());
   }
 
   /**

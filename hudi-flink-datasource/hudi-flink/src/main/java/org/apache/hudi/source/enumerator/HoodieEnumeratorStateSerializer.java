@@ -25,9 +25,9 @@ import org.apache.hudi.source.split.HoodieSourceSplitStatus;
 
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.core.memory.ByteArrayOutputStreamWithPos;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -50,32 +50,40 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
 
   @Override
   public byte[] serialize(HoodieSplitEnumeratorState obj) throws IOException {
-    try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-         DataOutputStream out = new DataOutputStream(baos)) {
+    ByteArrayOutputStreamWithPos baos = new ByteArrayOutputStreamWithPos();
+    DataOutputStream out = new DataOutputStream(baos);
 
-      // Serialize pending split states
-      Collection<HoodieSourceSplitState> splitStates = obj.getPendingSplitStates();
-      out.writeInt(splitStates.size());
-      for (HoodieSourceSplitState splitState : splitStates) {
-        splitSerializer.serialize(splitState.getSplit(), out);
-        out.writeUTF(splitState.getStatus().name());
-      }
-
-      // Serialize lastEnumeratedInstant
-      out.writeBoolean(obj.getLastEnumeratedInstant().isPresent());
-      if (obj.getLastEnumeratedInstant().isPresent()) {
-        out.writeUTF(obj.getLastEnumeratedInstant().get());
-      }
-
-      // Serialize lastEnumeratedInstantOffset
-      out.writeBoolean(obj.getLastEnumeratedInstantOffset().isPresent());
-      if (obj.getLastEnumeratedInstantOffset().isPresent()) {
-        out.writeUTF(obj.getLastEnumeratedInstantOffset().get());
-      }
-
-      out.flush();
-      return baos.toByteArray();
+    // Serialize pending split states
+    Collection<HoodieSourceSplitState> splitStates = obj.getPendingSplitStates();
+    out.writeInt(splitStates.size());
+    for (HoodieSourceSplitState splitState : splitStates) {
+      // Write the split directly into the checkpoint buffer: reserve its length, write the split,
+      // backfill the length and restore the end position before writing its status.
+      int lengthPos = baos.getPosition();
+      out.writeInt(0);
+      int splitStart = baos.getPosition();
+      HoodieSourceSplitSerializer.writeSplit(splitState.getSplit(), out);
+      int splitEnd = baos.getPosition();
+      baos.setPosition(lengthPos);
+      out.writeInt(splitEnd - splitStart);
+      baos.setPosition(splitEnd);
+      out.writeUTF(splitState.getStatus().name());
     }
+
+    // Serialize lastEnumeratedInstant
+    out.writeBoolean(obj.getLastEnumeratedInstant().isPresent());
+    if (obj.getLastEnumeratedInstant().isPresent()) {
+      out.writeUTF(obj.getLastEnumeratedInstant().get());
+    }
+
+    // Serialize lastEnumeratedInstantOffset
+    out.writeBoolean(obj.getLastEnumeratedInstantOffset().isPresent());
+    if (obj.getLastEnumeratedInstantOffset().isPresent()) {
+      out.writeUTF(obj.getLastEnumeratedInstantOffset().get());
+    }
+
+    out.flush();
+    return baos.toByteArray();
   }
 
   @Override

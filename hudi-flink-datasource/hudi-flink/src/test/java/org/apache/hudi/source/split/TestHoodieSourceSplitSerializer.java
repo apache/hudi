@@ -1464,7 +1464,7 @@ public class TestHoodieSourceSplitSerializer {
   }
 
   @Test
-  public void testSerializeToStreamWritesLengthPrefixedBytes() throws IOException {
+  public void testWriteSplitToStreamMatchesSerializeBytes() throws IOException {
     HoodieSourceSplit longSplit = new HoodieSourceSplit(
         1, "base-path", Option.of(Arrays.asList("log-1", "log-2", "log-3")), "/table/path",
         "/partition", "read_optimized", "19700101000000000", "file-long", Option.empty());
@@ -1477,11 +1477,21 @@ public class TestHoodieSourceSplitSerializer {
 
     ByteArrayOutputStream buffer = new ByteArrayOutputStream();
     try (DataOutputStream out = new DataOutputStream(buffer)) {
-      serializer.serialize(longSplit, out);
-      serializer.serialize(shortSplit, out);
+      HoodieSourceSplitSerializer.writeSplit(longSplit, out);
+      HoodieSourceSplitSerializer.writeSplit(shortSplit, out);
     }
 
-    try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(buffer.toByteArray()))) {
+    // Both splits are written back to back without separators or length prefixes.
+    assertArrayEquals(concat(expectedLong, expectedShort), buffer.toByteArray());
+
+    ByteArrayOutputStream prefixed = new ByteArrayOutputStream();
+    try (DataOutputStream out = new DataOutputStream(prefixed)) {
+      out.writeInt(expectedLong.length);
+      HoodieSourceSplitSerializer.writeSplit(longSplit, out);
+      out.writeInt(expectedShort.length);
+      HoodieSourceSplitSerializer.writeSplit(shortSplit, out);
+    }
+    try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(prefixed.toByteArray()))) {
       byte[] first = new byte[in.readInt()];
       in.readFully(first);
       byte[] second = new byte[in.readInt()];
@@ -1490,5 +1500,11 @@ public class TestHoodieSourceSplitSerializer {
       assertArrayEquals(expectedLong, first);
       assertArrayEquals(expectedShort, second);
     }
+  }
+
+  private static byte[] concat(byte[] first, byte[] second) {
+    byte[] result = Arrays.copyOf(first, first.length + second.length);
+    System.arraycopy(second, 0, result, first.length, second.length);
+    return result;
   }
 }
