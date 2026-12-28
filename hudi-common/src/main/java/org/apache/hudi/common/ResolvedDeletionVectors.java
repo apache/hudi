@@ -51,6 +51,8 @@ public final class ResolvedDeletionVectors implements Serializable {
 
   /**
    * Identifier of the state of the table format the deletion vectors were resolved for, opaque to Hudi and never null.
+   * A table service that rewrites base files commits with it, see
+   * {@link org.apache.hudi.common.HoodieTableFormat#validateCommit}.
    */
   private final String stateId;
 
@@ -73,12 +75,21 @@ public final class ResolvedDeletionVectors implements Serializable {
     if (!fileSlice.getBaseFile().isPresent()) {
       return fileSlice;
     }
-    String baseFilePath = fileSlice.getBaseFile().get().getPath();
+    // A copy even without a deletion vector, as it records that the deletion vector was resolved
+    return fileSlice.withDeletionVector(getRef(fileSlice.getBaseFile().get().getPath()).orElse(null));
+  }
+
+  /**
+   * Returns the deletion vector of a base file, or empty when it has none.
+   *
+   * @param baseFilePath the full path of the base file
+   * @throws HoodieException if the base file has no entry
+   */
+  public Option<DeletionVectorRef> getRef(String baseFilePath) {
     Option<DeletionVectorRef> ref = refs.get(baseFilePath);
     if (ref == null) {
       throw new HoodieException("The table format resolved no deletion vector entry for base file " + baseFilePath);
     }
-    // A copy even without a deletion vector, as it records that the deletion vector was resolved
-    return fileSlice.withDeletionVector(ref.orElse(null));
+    return ref;
   }
 }

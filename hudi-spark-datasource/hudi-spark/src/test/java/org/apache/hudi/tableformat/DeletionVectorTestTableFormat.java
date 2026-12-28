@@ -23,7 +23,12 @@ import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.DeletionVectorSupport;
 import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.ResolvedDeletionVectors;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
+import org.apache.hudi.common.model.HoodieWriteStat;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.util.Option;
@@ -44,6 +49,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 /**
  * A native-backed table format whose deletion vectors a test sets: each deletes positions of a base file in the state
@@ -61,6 +67,8 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
   private static final List<String> RESOLVED_INSTANTS = Collections.synchronizedList(new ArrayList<>());
   // Partitions the deletion vectors were resolved for, in order
   private static final List<String> RESOLVED_PARTITIONS = Collections.synchronizedList(new ArrayList<>());
+  // The state id each compaction or clustering commit was validated with, by requested time
+  private static final Map<String, String> COMMITTED_STATE_IDS = new ConcurrentHashMap<>();
   // The directory the partitions of the table are under, from the first resolve
   private static final AtomicReference<String> TABLE_ROOT = new AtomicReference<>();
 
@@ -76,6 +84,34 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
   @Override
   public Option<DeletionVectorSupport> getDeletionVectorSupport() {
     return Option.of(new Support());
+  }
+
+  /**
+   * Rejects a commit that rewrites a file group whose base file gained a deletion vector after the state its deletion
+   * vectors were resolved against, as the rewritten file group would bring back the rows it deletes.
+   */
+  @Override
+  public void validateCommit(HoodieCommitMetadata commitMetadata, String instantTime, HoodieTableMetaClient metaClient) {
+    String stateId = commitMetadata.getDeletionVectorStateId();
+    if (stateId == null) {
+      return;
+    }
+    COMMITTED_STATE_IDS.put(instantTime, stateId);
+    String resolvedAt = COMPLETION_TIMES.get(stateId);
+    Set<String> rewrittenFileIds = commitMetadata.getWriteStats().stream().map(HoodieWriteStat::getFileId).collect(Collectors.toSet());
+    if (commitMetadata instanceof HoodieReplaceCommitMetadata) {
+      ((HoodieReplaceCommitMetadata) commitMetadata).getPartitionToReplaceFileIds().values().forEach(rewrittenFileIds::addAll);
+    }
+    DELETES.forEach((baseFileName, deletes) -> {
+      if (rewrittenFileIds.contains(FSUtils.getFileId(baseFileName)) && deletes.higherKey(resolvedAt) != null) {
+        throw new HoodieException("Commit " + instantTime + " rewrites base file " + baseFileName
+            + ", which gained a deletion vector after state " + stateId);
+      }
+    });
+  }
+
+  public static Map<String, String> committedStateIds() {
+    return new HashMap<>(COMMITTED_STATE_IDS);
   }
 
   /**
@@ -107,6 +143,7 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
     COMPLETION_TIMES.clear();
     RESOLVED_INSTANTS.clear();
     RESOLVED_PARTITIONS.clear();
+    COMMITTED_STATE_IDS.clear();
     TABLE_ROOT.set(null);
   }
 

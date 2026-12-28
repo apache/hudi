@@ -166,6 +166,7 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
       // Before any group is submitted, and after a subclass has settled the write config
       // (SparkBinaryCopyClusteringExecutionStrategy replaces it before calling this method).
       runInvariants = canUseRowWriter ? newRowWriterRunInvariants() : newRecordsRunInvariants();
+      resolveDeletionVectors(clusteringPlan);
       // execute clustering for each group async and collect WriteStatus
       Stream<HoodieData<WriteStatus>> writeStatusesStream = FutureUtils.allOf(
               clusteringPlan.getInputGroups().stream()
@@ -434,7 +435,8 @@ public abstract class MultipleSparkJobExecutionStrategy<T>
                                                 TypedProperties readerProperties) {
     List<ClusteringOperation> clusteringOps = clusteringGroup.getSlices().stream()
         .map(ClusteringOperation::create).collect(Collectors.toList());
-    String basePath = getWriteConfig().getBasePath();
+    // The base path the deletion vectors of the plan were resolved with, so their full base file paths match
+    String basePath = getHoodieTable().getMetaClient().getBasePath().toString();
     final boolean usePosition = getWriteConfig().getBooleanOrDefault(MERGE_USE_RECORD_POSITIONS);
     String internalSchemaStr = getWriteConfig().getInternalSchema();
     HoodieTableMetaClient metaClient = getHoodieTable().getMetaClient();

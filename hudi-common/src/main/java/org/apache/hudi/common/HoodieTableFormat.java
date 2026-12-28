@@ -51,6 +51,20 @@ public interface HoodieTableFormat extends Serializable {
   }
 
   /**
+   * Called before a compaction or clustering commit is written to the metadata table and completed in the Hudi
+   * timeline, under the transaction lock. A table format with deletion vectors rejects the commit here when it rewrites
+   * a base file whose deletion vector changed after {@link HoodieCommitMetadata#getDeletionVectorStateId}, as the
+   * rewritten file would bring back the rows that deletion vector deletes. A commit rejected here stays inflight.
+   *
+   * @param commitMetadata the metadata of the commit, with the state of the table format its deletion vectors were
+   *                       resolved against
+   * @param instantTime    the requested time of the commit
+   * @param metaClient     the meta client of the table
+   */
+  default void validateCommit(HoodieCommitMetadata commitMetadata, String instantTime, HoodieTableMetaClient metaClient) {
+  }
+
+  /**
    * Called just after marking the write action as complete in hoodie timeline. Implementation expected to save additional state needed in
    * extraMetadata.
    *
@@ -60,7 +74,6 @@ public interface HoodieTableFormat extends Serializable {
    * @param metaClient metaClient from HoodieTable.
    * @param viewManager viewManager from HoodieTable.
    */
-
   default void commit(
       HoodieCommitMetadata commitMetadata,
       HoodieInstant completedInstant,

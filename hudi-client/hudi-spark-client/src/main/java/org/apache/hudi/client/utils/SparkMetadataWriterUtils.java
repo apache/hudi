@@ -347,6 +347,9 @@ public class SparkMetadataWriterUtils {
         .withAllowInflightInstants(true)
         .withBaseFileOption(baseFileOption)
         .withLogFiles(logFileStream)
+        .withDeletionVector(entry.deletionVector())
+        .withDeletionVectorSupport(entry.deletionVector() != null && entry.deletionVector().isPresent()
+            ? metaClient.getTableFormat().getDeletionVectorSupport().orElse(null) : null)
         .withPartitionPath(partition)
         .build();
     try {

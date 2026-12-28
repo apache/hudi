@@ -54,6 +54,8 @@ import static org.apache.hudi.common.table.timeline.TimelineMetadataUtils.conver
 import static org.apache.hudi.common.testutils.HoodieTestUtils.COMMIT_METADATA_SER_DE;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -216,6 +218,21 @@ public class TestHoodieCommitMetadata {
     assertEquals("111", commitMetadata2.partitionToWriteStats.get("partition1").get(0).getFileId());
     assertEquals("222", commitMetadata2.partitionToWriteStats.get("partition1").get(1).getFileId());
     assertEquals("333", commitMetadata2.partitionToWriteStats.get("partition2").get(0).getFileId());
+  }
+
+  @Test
+  void testDeletionVectorStateIdIsNotPersisted() throws Exception {
+    HoodieCommitMetadata commitMetadata = new HoodieCommitMetadata(true);
+    HoodieWriteStat writeStat = new HoodieWriteStat();
+    writeStat.setFileId("111");
+    commitMetadata.addWriteStat("partition1", writeStat);
+    commitMetadata.setDeletionVectorStateId("state-1");
+    assertFalse(commitMetadata.toJsonString().contains("state-1"));
+    HoodieInstant instant = INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.COMPLETED, "commit", "1");
+    HoodieCommitMetadata readBack = COMMIT_METADATA_SER_DE.deserialize(instant,
+        new ByteArrayInputStream(convertMetadataToByteArray(commitMetadata, COMMIT_METADATA_SER_DE)), () -> false, HoodieCommitMetadata.class);
+    assertNull(readBack.getDeletionVectorStateId());
+    assertEquals("111", readBack.getPartitionToWriteStats().get("partition1").get(0).getFileId());
   }
 
   private org.apache.hudi.avro.model.HoodieWriteStat createWriteStat(String fileId, String baseFile, List<String> logFiles) {

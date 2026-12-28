@@ -27,12 +27,14 @@ import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.avro.reflect.AvroIgnore;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -77,6 +79,17 @@ public class HoodieCommitMetadata implements Serializable {
   @Setter
   @EqualsAndHashCode.Exclude
   protected WriteOperationType operationType = WriteOperationType.UNKNOWN;
+
+  /**
+   * Identifier of the state of the table format that the deletion vectors of the commit were resolved against, for
+   * {@link org.apache.hudi.common.HoodieTableFormat#validateCommit} to reject the commit if what it rewrites changed since. Never
+   * persisted; null when the commit resolved no deletion vector.
+   */
+  @Setter
+  @JsonIgnore
+  @AvroIgnore
+  @EqualsAndHashCode.Exclude
+  protected String deletionVectorStateId;
 
   // for ser/deser
   public HoodieCommitMetadata() {
