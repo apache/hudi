@@ -24,6 +24,7 @@ import org.apache.hudi.avro.model.HoodieIndexPlan;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantGenerator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
@@ -162,6 +163,12 @@ public class ScheduleIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<
     if (!config.getWriteConcurrencyMode().supportsMultiWriter() || StringUtils.isNullOrEmpty(config.getLockProviderClass())) {
       throw new HoodieIndexException(String.format("Need to set %s as %s or %s and configure lock provider class",
           WRITE_CONCURRENCY_MODE.key(), OPTIMISTIC_CONCURRENCY_CONTROL.name(), NON_BLOCKING_CONCURRENCY_CONTROL.name()));
+    }
+    HoodieTimeline pendingRestores = table.getActiveTimeline().getRestoreTimeline().filterInflightsAndRequested();
+    if (!pendingRestores.empty()) {
+      throw new HoodieIndexException(String.format(
+          "Cannot schedule indexing while restore is in progress. Pending restores: %s",
+          pendingRestores.getInstantsAsStream().map(HoodieInstant::requestedTime).collect(Collectors.toList())));
     }
   }
 
