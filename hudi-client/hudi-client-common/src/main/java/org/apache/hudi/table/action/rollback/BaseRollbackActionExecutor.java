@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.rollback;
 
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.client.heartbeat.HoodieHeartbeatClient;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.HoodieRollbackStat;
@@ -265,6 +266,25 @@ public abstract class BaseRollbackActionExecutor<T, I, K, O> extends BaseActionE
    */
   protected List<HoodieRollbackStat> executeRollback(HoodieInstant instantToRollback, HoodieRollbackPlan rollbackPlan) {
     return RollbackHelperFactory.getRollbackHelper(table, config).performRollback(context, instantTime, instantToRollback, rollbackPlan.getRollbackRequests());
+  }
+
+  /**
+   * Rolling back a completed unregistration of zero copy bootstrap registers its partitions again.
+   */
+  protected void restoreZeroCopyBootstrapRegistry() {
+    if (!instantToRollback.isCompleted() || !HoodieTimeline.REPLACE_COMMIT_ACTION.equals(instantToRollback.getAction())) {
+      return;
+    }
+    if (!skipLocking) {
+      this.txnManager.beginStateChange(Option.empty(), Option.empty());
+    }
+    try {
+      ZeroCopyBootstrapPartitionRegistrar.restoreRegistryBefore(table.getMetaClient(), instantToRollback);
+    } finally {
+      if (!skipLocking) {
+        this.txnManager.endStateChange(Option.empty());
+      }
+    }
   }
 
   protected void finishRollback(HoodieInstant inflightInstant, HoodieRollbackMetadata rollbackMetadata) throws HoodieIOException {

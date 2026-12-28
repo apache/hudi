@@ -66,6 +66,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -93,6 +94,8 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
   private final Map<HoodieFileGroupId, CompactionOperation> fgIdToPendingLogCompactionOperations;
   private final HoodieTable<T, I, K, O> hoodieTable;
   private final ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry;
+  // loaded once needed
+  private transient volatile Set<String> unregisteredPartitions;
   private final HoodieWriteConfig config;
   private final transient HoodieEngineContext context;
   @Getter(AccessLevel.PACKAGE)
@@ -602,12 +605,26 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
    * the table records for it, under the table: that removes it from the metadata table and deletes nothing.
    */
   private CleanFileInfo cleanFileInfo(String partitionPath, HoodieBaseFile baseFile) {
-    if (zeroCopyBootstrapRegistry.hasExternalFiles(partitionPath) && isExternallyCreated(baseFile)) {
+    if (isExternallyCreated(baseFile) && isRegisteredOrWas(partitionPath)) {
       String recordedFileName = ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(baseFile.getFileName(), baseFile.getCommitTime());
       StoragePath partitionPathUnderTable = FSUtils.constructAbsolutePath(hoodieTable.getMetaClient().getBasePath(), partitionPath);
       return new CleanFileInfo(new StoragePath(partitionPathUnderTable, recordedFileName).toString(), false);
     }
     return new CleanFileInfo(baseFile.getPath(), false);
+  }
+
+  /**
+   * The registry is gone once every partition is unregistered. The unregistering commit then tells: it stays in the
+   * active timeline until the file groups it replaced are cleaned.
+   */
+  private boolean isRegisteredOrWas(String partitionPath) {
+    if (zeroCopyBootstrapRegistry.hasExternalFiles(partitionPath)) {
+      return true;
+    }
+    if (unregisteredPartitions == null) {
+      unregisteredPartitions = ZeroCopyBootstrapRegistry.unregisteredInActiveTimeline(hoodieTable.getMetaClient(), Option.empty()).keySet();
+    }
+    return unregisteredPartitions.contains(partitionPath);
   }
 
   private static boolean isExternallyCreated(HoodieBaseFile baseFile) {

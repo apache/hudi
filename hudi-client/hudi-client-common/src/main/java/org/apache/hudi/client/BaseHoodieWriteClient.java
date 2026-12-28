@@ -970,6 +970,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    * @param savepointTime Savepoint time to rollback to
    */
   public void restoreToSavepoint(String savepointTime) {
+    validateConfigForRestore(savepointTime);
     boolean initializeMetadataTableIfNecessary = config.isMetadataTableEnabled();
     if (initializeMetadataTableIfNecessary && shouldDeleteMdtBeforeRestore(savepointTime)) {
       HoodieTableMetadataUtil.deleteMetadataTable(config.getBasePath(), context);
@@ -984,6 +985,18 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
         + " is enabled");
     restoreToInstant(savepointTime, initializeMetadataTableIfNecessary);
     SavepointHelpers.validateSavepointRestore(table, savepointTime);
+  }
+
+  /**
+   * Rejects a config that partitions registered by zero copy bootstrap do not support if the restore brings some back.
+   * Call before anything is rolled back. Metadata indexes that the table has and the config disables are dropped when the
+   * restore updates the metadata table.
+   */
+  private void validateConfigForRestore(String targetInstant) {
+    HoodieTableMetaClient metaClient = createMetaClient(true);
+    if (ZeroCopyBootstrapPartitionRegistrar.restoresRegisteredPartitions(metaClient, targetInstant)) {
+      ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, metaClient);
+    }
   }
 
   /**
@@ -1085,6 +1098,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   public HoodieRestoreMetadata restoreToInstant(final String savepointToRestoreTimestamp, boolean initialMetadataTableIfNecessary) throws HoodieRestoreException {
     log.info("Begin restore to instant {}", savepointToRestoreTimestamp);
     Timer.Context timerContext = metrics.getRollbackCtx();
+    validateConfigForRestore(savepointToRestoreTimestamp);
     try {
       HoodieTable<T, I, K, O> table = initTable(WriteOperationType.UNKNOWN, Option.empty(), initialMetadataTableIfNecessary);
       Pair<String, Option<HoodieRestorePlan>> timestampAndRestorePlan = scheduleAndGetRestorePlan(savepointToRestoreTimestamp, table);
@@ -1225,6 +1239,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    * @return the instant generated for the delete partition commit
    */
   public String startDeletePartitionCommit(HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.removeIfEverythingUnregistered(txnManager, metaClient);
     ZeroCopyBootstrapPartitionRegistrar.validateBeforeCommitStarts(metaClient, config);
     String instantTime = tableServiceClient.startDeletePartitionCommit(metaClient).requestedTime();
     if (config.getFailedWritesCleanPolicy().isLazy()) {
@@ -1244,6 +1259,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   @VisibleForTesting
   String startCommit(Option<String> providedInstantTime, String actionType, HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.removeIfEverythingUnregistered(txnManager, metaClient);
     ZeroCopyBootstrapPartitionRegistrar.validateBeforeCommitStarts(metaClient, config);
     if (needsUpgradeOrBackfill(metaClient)) {
       // unclear what instant to use, since upgrade does have a given instant.

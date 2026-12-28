@@ -139,6 +139,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     // validate everything before the table config is changed
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
+    removeIfEverythingUnregistered(writeClient.getTransactionManager(), metaClient);
     // commits completed by now are covered by the checks below; later ones are checked at commit, under the lock
     HoodieTimeline checkedCommits = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
     String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
@@ -166,6 +167,10 @@ public class ZeroCopyBootstrapPartitionRegistrar {
         HoodieTimeline.REPLACE_COMMIT_ACTION, Collections.emptyMap(), Option.of((lockedMetaClient, metadata) -> {
           HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(lockedMetaClient);
           ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
+          if (!latestMetaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+            // the partitions would be invisible, and writes since then were not checked against them
+            throw new HoodieException("The last registered partition of the table was unregistered concurrently; retry registering " + partitions);
+          }
           resolveSourceBasePath(latestMetaClient, Option.of(resolvedSourceBasePath));
           validateNoSchemaOnReadEvolution(latestMetaClient);
           validateNotWrittenSince(latestMetaClient, checkedCommits, partitions);
@@ -269,9 +274,92 @@ public class ZeroCopyBootstrapPartitionRegistrar {
           if (!gone.isEmpty()) {
             throw new HoodieException("Partitions " + gone + " were unregistered concurrently");
           }
+          metadata.addMetadata(ZeroCopyBootstrapRegistry.REGISTRY_BEFORE_KEY, latest.toCommitMetadata());
           latest.withoutPartitions(partitions, instantTime).write(latestMetaClient, instantTime);
         }));
+    removeIfEverythingUnregistered(writeClient.getTransactionManager(), HoodieTableMetaClient.reload(metaClient));
     return instantTime;
+  }
+
+  /**
+   * Once every partition is unregistered, removes the table properties and the registry snapshots, which ends the
+   * restrictions of zero copy bootstrap. The unregistering commit holds what a rollback or restore needs to bring them
+   * back. If this is interrupted, the table stays restricted until the next write or registration does it.
+   *
+   * @param metaClient its table config is reloaded if the properties are removed
+   */
+  public static void removeIfEverythingUnregistered(TransactionManager transactionManager, HoodieTableMetaClient metaClient) {
+    if (!ZeroCopyBootstrapRegistry.load(metaClient).isEverythingUnregistered()) {
+      return;
+    }
+    transactionManager.beginStateChange(Option.empty(), Option.empty());
+    try {
+      HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(metaClient);
+      if (ZeroCopyBootstrapRegistry.load(latestMetaClient).isEverythingUnregistered()) {
+        removeZeroCopyBootstrap(latestMetaClient);
+      }
+    } finally {
+      transactionManager.endStateChange(Option.empty());
+    }
+    metaClient.reloadTableConfig();
+  }
+
+  /**
+   * The source base path stays if partitions bootstrapped with skeleton files use it.
+   */
+  private static void removeZeroCopyBootstrap(HoodieTableMetaClient metaClient) {
+    Set<String> properties = new HashSet<>();
+    properties.add(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key());
+    if (!BootstrapIndex.getBootstrapIndex(metaClient).useIndex()) {
+      properties.add(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key());
+    }
+    // the properties first: with them, a missing snapshot would look like partitions that were never registered
+    HoodieTableConfig.delete(metaClient.getStorage(), metaClient.getMetaPath(), properties);
+    ZeroCopyBootstrapRegistry.deleteSnapshots(metaClient);
+  }
+
+  /**
+   * Brings back the registry and the table properties of before an unregistration, which is about to be rolled back.
+   * Call before its instant is, and under the lock. Does nothing for another replace commit.
+   *
+   * @param instant a completed replace commit
+   */
+  public static void restoreRegistryBefore(HoodieTableMetaClient metaClient, HoodieInstant instant) {
+    HoodieCommitMetadata metadata;
+    try {
+      metadata = metaClient.getActiveTimeline().readReplaceCommitMetadata(instant);
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to read " + instant, e);
+    }
+    String registryBefore = metadata.getMetadata(ZeroCopyBootstrapRegistry.REGISTRY_BEFORE_KEY);
+    if (registryBefore == null) {
+      return;
+    }
+    // the snapshots first: with the properties alone, the table would look like it has no registered partition
+    String sourceBasePath = ZeroCopyBootstrapRegistry.restoreSnapshots(metaClient, registryBefore);
+    Properties properties = new Properties();
+    properties.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), sourceBasePath);
+    properties.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), properties);
+    metaClient.reloadTableConfig();
+  }
+
+  /**
+   * Ends the restrictions after a restore to before the first registration.
+   */
+  public static void removeIfNothingRegisteredAfterRestore(HoodieTableMetaClient metaClient) {
+    HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(metaClient);
+    if (latestMetaClient.getTableConfig().isRegisterOnlyBootstrapEnabled() && ZeroCopyBootstrapRegistry.load(latestMetaClient).isEmpty()) {
+      removeZeroCopyBootstrap(latestMetaClient);
+      metaClient.reloadTableConfig();
+    }
+  }
+
+  /**
+   * Whether restoring to the instant rolls back an unregistration, and so brings registered partitions back.
+   */
+  public static boolean restoresRegisteredPartitions(HoodieTableMetaClient metaClient, String restoreToInstant) {
+    return !ZeroCopyBootstrapRegistry.unregisteredInActiveTimeline(metaClient, Option.of(restoreToInstant)).isEmpty();
   }
 
   private static boolean sourceExists(HoodieTableMetaClient metaClient, ZeroCopyBootstrapRegistry registry, String partition) {
@@ -320,13 +408,16 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects a bucket index, schema-on-read evolution, and any metadata table partition other than files.
+   * Rejects a config with a bucket index, schema-on-read evolution, or any metadata table partition other than files.
+   * {@link #validateOnlyFilesMetadataPartition} checks the partitions that the table already has.
    */
   public static void validateWriteConfig(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
     validateIndexType(writeConfig);
     validateNoImplicitSchemaEvolution(writeConfig);
-    List<String> unsupported = MetadataPartitionType.getEnabledPartitions(writeConfig.getMetadataConfig(), metaClient).stream()
-        .filter(type -> type != MetadataPartitionType.FILES)
+    HoodieMetadataConfig metadataConfig = writeConfig.getMetadataConfig();
+    List<String> unsupported = !metadataConfig.isEnabled() ? Collections.emptyList()
+        : Arrays.stream(MetadataPartitionType.getValidValues(metaClient.getTableConfig().getTableVersion()))
+        .filter(type -> type != MetadataPartitionType.FILES && type.isMetadataPartitionEnabled(metadataConfig, metaClient.getTableConfig()))
         .map(MetadataPartitionType::getPartitionPath).sorted().collect(Collectors.toList());
     if (!unsupported.isEmpty()) {
       throw new HoodieException("Zero copy bootstrap supports only the " + MetadataPartitionType.FILES.getPartitionPath()
@@ -370,7 +461,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     }
     validateNotRegistered(registry, partitions);
     validatePartitionLayout(metaClient.getTableConfig(), partitions);
-    validateNotUnregisteredInActiveTimeline(metaClient, registry, partitions);
+    validateNotUnregisteredInActiveTimeline(metaClient, partitions);
 
     String basePath = metaClient.getBasePath().toString();
     StorageConfiguration<?> storageConf = metaClient.getStorageConf();
@@ -605,13 +696,11 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   /**
    * Re-registering while the unregistration is active would reuse the file ids it replaced, hiding the files.
    */
-  private static void validateNotUnregisteredInActiveTimeline(HoodieTableMetaClient metaClient, ZeroCopyBootstrapRegistry registry,
-                                                              List<String> partitions) {
-    HoodieTimeline timeline = metaClient.getActiveTimeline();
+  private static void validateNotUnregisteredInActiveTimeline(HoodieTableMetaClient metaClient, List<String> partitions) {
+    Map<String, String> unregistered = ZeroCopyBootstrapRegistry.unregisteredInActiveTimeline(metaClient, Option.empty());
     for (String partition : partitions) {
-      Option<String> unregisteredAt = registry.getUnregisteringInstantTime(partition);
-      if (unregisteredAt.isPresent() && timeline.containsInstant(unregisteredAt.get())) {
-        throw new HoodieException("Partition " + partition + " was unregistered at " + unregisteredAt.get()
+      if (unregistered.containsKey(partition)) {
+        throw new HoodieException("Partition " + partition + " was unregistered at " + unregistered.get(partition)
             + "; it cannot be registered again while that instant is in the active timeline");
       }
     }
@@ -677,6 +766,8 @@ public class ZeroCopyBootstrapPartitionRegistrar {
         props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), sourceBasePath);
       }
       if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+        // left over if removing them was interrupted
+        ZeroCopyBootstrapRegistry.deleteSnapshots(metaClient);
         props.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
       }
       if (props.isEmpty()) {

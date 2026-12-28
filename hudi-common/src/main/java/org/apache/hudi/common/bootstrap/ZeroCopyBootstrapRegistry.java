@@ -21,6 +21,7 @@ package org.apache.hudi.common.bootstrap;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -56,12 +57,16 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Partitions registered by zero copy bootstrap, read in place under the table's bootstrap base path.
  * <p>
  * Their files are recorded as {@code <originalFileName>_<instantTime>_hudiext}. Each (un)registration writes a full
  * snapshot to {@code .hoodie/.aux/.register_only_bootstrap/<instant>.json}; readers use the latest completed one.
+ * <p>
+ * Once no partition is registered, the snapshots and the table properties are removed. An unregistering commit
+ * therefore holds what is still needed then: the partitions it replaced, and the registry before it for a rollback.
  */
 public class ZeroCopyBootstrapRegistry implements Serializable {
 
@@ -71,12 +76,18 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
 
   public static final String UNREGISTRATION_KEY = "zeroCopyBootstrapUnregistration";
 
+  /**
+   * Commit metadata key of an unregistration: the registry before it, as in a snapshot, with the source base path.
+   */
+  public static final String REGISTRY_BEFORE_KEY = "zeroCopyBootstrapRegistryBefore";
+
   private static final int VERSION = 1;
   private static final Pattern SNAPSHOT_FILE_NAME = Pattern.compile("^(\\d+)\\.json$");
   private static final String VERSION_KEY = "version";
   private static final String PARTITIONS_KEY = "partitions";
   private static final String UNREGISTERED_KEY = "unregistered";
   private static final String INSTANT_TIME_KEY = "instantTime";
+  private static final String SOURCE_BASE_PATH_KEY = "sourceBasePath";
 
   private static final ZeroCopyBootstrapRegistry EMPTY =
       new ZeroCopyBootstrapRegistry(Collections.emptyMap(), Collections.emptyMap(), null, null, null);
@@ -121,11 +132,15 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     return "true".equals(metadata.getMetadata(REGISTRATION_KEY));
   }
 
+  public static boolean isUnregistrationCommit(HoodieCommitMetadata metadata) {
+    return "true".equals(metadata.getMetadata(UNREGISTRATION_KEY));
+  }
+
   /**
    * Whether the commit registered or unregistered partitions; CDC queries skip both.
    */
   public static boolean changesRegistration(HoodieCommitMetadata metadata) {
-    return isRegistrationCommit(metadata) || "true".equals(metadata.getMetadata(UNREGISTRATION_KEY));
+    return isRegistrationCommit(metadata) || isUnregistrationCommit(metadata);
   }
 
   /**
@@ -134,21 +149,12 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * registry, also once instants are archived. Call under the commit lock, with a reloaded timeline.
    */
   public static void validateNoLaterRegistrationCompleted(HoodieTableMetaClient metaClient, String instantTime) {
-    metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().findInstantsAfter(instantTime)
-        .getInstantsAsStream()
-        .filter(instant -> HoodieTimeline.REPLACE_COMMIT_ACTION.equals(instant.getAction()))
-        .forEach(instant -> {
-          HoodieCommitMetadata metadata;
-          try {
-            metadata = metaClient.getActiveTimeline().readReplaceCommitMetadata(instant);
-          } catch (IOException e) {
-            throw new HoodieIOException("Failed to read " + instant, e);
-          }
-          if (changesRegistration(metadata)) {
-            throw new HoodieException("Partitions were registered or unregistered concurrently by instant " + instant.requestedTime()
-                + ", which started after instant " + instantTime + "; retry");
-          }
-        });
+    completedReplaceCommits(metaClient, Option.of(instantTime)).forEach((laterInstant, metadata) -> {
+      if (changesRegistration(metadata)) {
+        throw new HoodieException("Partitions were registered or unregistered concurrently by instant " + laterInstant
+            + ", which started after instant " + instantTime + "; retry");
+      }
+    });
   }
 
   /**
@@ -162,14 +168,44 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
+   * Partitions unregistered in the active timeline, with the latest instant that did. Unlike the registry, this also
+   * covers a table that no longer has a registered partition. Reads every completed replace commit after the instant.
+   */
+  public static Map<String, String> unregisteredInActiveTimeline(HoodieTableMetaClient metaClient, Option<String> afterInstant) {
+    Map<String, String> partitionToInstant = new HashMap<>();
+    completedReplaceCommits(metaClient, afterInstant).forEach((instantTime, metadata) -> {
+      if (isUnregistrationCommit(metadata)) {
+        metadata.getPartitionToReplaceFileIds().keySet().forEach(partition -> partitionToInstant.merge(partition, instantTime,
+            (first, second) -> first.compareTo(second) > 0 ? first : second));
+      }
+    });
+    return partitionToInstant;
+  }
+
+  private static Map<String, HoodieReplaceCommitMetadata> completedReplaceCommits(HoodieTableMetaClient metaClient, Option<String> afterInstant) {
+    HoodieTimeline commits = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+    Map<String, HoodieReplaceCommitMetadata> instantToMetadata = new HashMap<>();
+    (afterInstant.isPresent() ? commits.findInstantsAfter(afterInstant.get()) : commits).getInstantsAsStream()
+        .filter(instant -> HoodieTimeline.REPLACE_COMMIT_ACTION.equals(instant.getAction()))
+        .forEach(instant -> {
+          try {
+            instantToMetadata.put(instant.requestedTime(), metaClient.getActiveTimeline().readReplaceCommitMetadata(instant));
+          } catch (IOException e) {
+            throw new HoodieIOException("Failed to read " + instant, e);
+          }
+        });
+    return instantToMetadata;
+  }
+
+  /**
    * Fails time travel to an instant before the latest unregistration: reads resolve files against the latest registry,
-   * which no longer has the unregistered partitions.
+   * which no longer has the unregistered partitions. Archived unregistrations of a table that no longer has registered
+   * partitions are not known; time travel to before the active timeline fails on its own.
    */
   public static void validateTimeTravel(HoodieTableMetaClient metaClient, String queryInstant) {
-    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
-      return;
-    }
-    load(metaClient).unregistered.values().stream().max(String::compareTo)
+    Stream.concat(load(metaClient).unregistered.values().stream(),
+            unregisteredInActiveTimeline(metaClient, Option.of(queryInstant)).values().stream())
+        .max(String::compareTo)
         .filter(unregistering -> InstantComparison.compareTimestamps(queryInstant, InstantComparison.LESSER_THAN, unregistering))
         .ifPresent(unregistering -> {
           throw new HoodieNotSupportedException("Time travel to " + queryInstant + " is not supported: partitions registered by zero copy "
@@ -195,12 +231,84 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     String sourceBasePath = metaClient.getTableConfig().getBootstrapBasePath().orElse(null);
     Option<String> snapshot = latestCompletedSnapshot(metaClient.getStorage(), folder(metaClient.getBasePath()), activeTimeline);
     if (!snapshot.isPresent()) {
+      validateNotRemovedSince(metaClient, activeTimeline);
       return new ZeroCopyBootstrapRegistry(Collections.emptyMap(), Collections.emptyMap(), sourceBasePath, metaClient.getStorageConf(), null);
     }
-    Map<String, Map<String, Map<String, String>>> content = readSnapshot(metaClient.getStorage(),
+    Map<String, Object> content = readSnapshot(metaClient.getStorage(),
         new StoragePath(folder(metaClient.getBasePath()), snapshot.get() + ".json"));
-    return new ZeroCopyBootstrapRegistry(flatten(content.get(PARTITIONS_KEY)), flatten(content.get(UNREGISTERED_KEY)),
+    return new ZeroCopyBootstrapRegistry(section(content, PARTITIONS_KEY), section(content, UNREGISTERED_KEY),
         sourceBasePath, metaClient.getStorageConf(), snapshot.get());
+  }
+
+  /**
+   * Fails a read that started before the last partition was unregistered, and finds the snapshots removed since: it
+   * would silently leave out the partitions that its timeline still has.
+   */
+  private static void validateNotRemovedSince(HoodieTableMetaClient metaClient, HoodieTimeline activeTimeline) {
+    if (HoodieTableConfig.loadFromHoodieProps(metaClient.getStorage(), metaClient.getMetaPath()).isRegisterOnlyBootstrapEnabled()) {
+      return;
+    }
+    HoodieTimeline known = activeTimeline.filterCompletedInstants();
+    HoodieTableMetaClient latest = HoodieTableMetaClient.reload(metaClient);
+    if (unregisteredInActiveTimeline(latest, Option.empty()).values().stream().anyMatch(instant -> !known.containsInstant(instant))) {
+      throw new HoodieException("The partitions registered by zero copy bootstrap in " + metaClient.getBasePath()
+          + " were unregistered concurrently; retry with a reloaded table");
+    }
+  }
+
+  /**
+   * Whether every partition was unregistered, so that the snapshots and the table properties can be removed. False
+   * before the first registration completed.
+   */
+  public boolean isEverythingUnregistered() {
+    return partitions.isEmpty() && snapshotInstant != null;
+  }
+
+  /**
+   * Deletes all snapshots.
+   */
+  public static void deleteSnapshots(HoodieTableMetaClient metaClient) {
+    StoragePath folder = folder(metaClient.getBasePath());
+    try {
+      if (metaClient.getStorage().exists(folder)) {
+        metaClient.getStorage().deleteDirectory(folder);
+      }
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to delete " + folder, e);
+    }
+  }
+
+  /**
+   * The registry as unregistering commits keep it, see {@link #REGISTRY_BEFORE_KEY}.
+   */
+  public String toCommitMetadata() {
+    Map<String, Object> content = toSnapshot();
+    content.put(SOURCE_BASE_PATH_KEY, sourceBasePath);
+    return JsonUtils.toString(content);
+  }
+
+  /**
+   * Writes the snapshots of the registry before an unregistration that is rolled back, since they may have been removed.
+   * One is written for each instant that changed it: a restore may go on to roll these back too.
+   *
+   * @return the source base path at that time
+   */
+  public static String restoreSnapshots(HoodieTableMetaClient metaClient, String registryBefore) {
+    Map<String, Object> content = parse(registryBefore.getBytes(StandardCharsets.UTF_8), "the unregistering commit");
+    Map<String, String> partitions = section(content, PARTITIONS_KEY);
+    Map<String, String> unregistered = section(content, UNREGISTERED_KEY);
+    if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
+      // left over from an interrupted removal or rollback
+      deleteSnapshots(metaClient);
+    }
+    Stream.concat(partitions.values().stream(), unregistered.values().stream()).distinct().forEach(instant ->
+        new ZeroCopyBootstrapRegistry(until(partitions, instant), until(unregistered, instant), null, null, null).write(metaClient, instant));
+    return (String) content.get(SOURCE_BASE_PATH_KEY);
+  }
+
+  private static Map<String, String> until(Map<String, String> partitionToInstant, String instant) {
+    return partitionToInstant.entrySet().stream().filter(entry -> entry.getValue().compareTo(instant) <= 0)
+        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
   }
 
   public ZeroCopyBootstrapRegistry withPartitions(Collection<String> relativePartitionPaths, String instantTime) {
@@ -228,13 +336,7 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
    * That one stays: a restore may roll back every registration still in the active timeline, and then falls back to it.
    */
   public void write(HoodieTableMetaClient metaClient, String instantTime) {
-    Map<String, Object> content = new HashMap<>();
-    content.put(VERSION_KEY, VERSION);
-    content.put(PARTITIONS_KEY, nest(partitions));
-    if (!unregistered.isEmpty()) {
-      content.put(UNREGISTERED_KEY, nest(unregistered));
-    }
-    byte[] bytes = JsonUtils.toString(content).getBytes(StandardCharsets.UTF_8);
+    byte[] bytes = JsonUtils.toString(toSnapshot()).getBytes(StandardCharsets.UTF_8);
     StoragePath folder = folder(metaClient.getBasePath());
     deleteSnapshot(metaClient, instantTime);
     metaClient.getStorage().createImmutableFileInPath(new StoragePath(folder, instantTime + ".json"),
@@ -248,6 +350,16 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
         deleteSnapshot(metaClient, archived.get(i));
       }
     }
+  }
+
+  private Map<String, Object> toSnapshot() {
+    Map<String, Object> content = new HashMap<>();
+    content.put(VERSION_KEY, VERSION);
+    content.put(PARTITIONS_KEY, nest(partitions));
+    if (!unregistered.isEmpty()) {
+      content.put(UNREGISTERED_KEY, nest(unregistered));
+    }
+    return content;
   }
 
   /**
@@ -279,10 +391,6 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
 
   public Option<String> getInstantTime(String relativePartitionPath) {
     return Option.ofNullable(partitions.get(relativePartitionPath));
-  }
-
-  public Option<String> getUnregisteringInstantTime(String relativePartitionPath) {
-    return Option.ofNullable(unregistered.get(relativePartitionPath));
   }
 
   /**
@@ -460,25 +568,29 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     return activeTimeline.getTimelineOfActions(HoodieTimeline.WRITE_AND_SAVEPOINT_ACTIONS).filterCompletedInstants();
   }
 
-  private static Map<String, Map<String, Map<String, String>>> readSnapshot(HoodieStorage storage, StoragePath snapshot) {
-    byte[] bytes = FileIOUtils.readDataFromPath(storage, snapshot)
-        .orElseThrow(() -> new HoodieIOException("Zero copy bootstrap registry " + snapshot + " is gone; retry with a reloaded timeline"));
+  private static Map<String, Object> readSnapshot(HoodieStorage storage, StoragePath snapshot) {
+    return parse(FileIOUtils.readDataFromPath(storage, snapshot)
+        .orElseThrow(() -> new HoodieIOException("Zero copy bootstrap registry " + snapshot + " is gone; retry with a reloaded timeline")),
+        snapshot.toString());
+  }
+
+  private static Map<String, Object> parse(byte[] bytes, String source) {
     try {
       Map<String, Object> content = JsonUtils.getObjectMapper().readValue(bytes, new TypeReference<Map<String, Object>>() {});
       int version = ((Number) content.get(VERSION_KEY)).intValue();
       if (version != VERSION) {
-        throw new HoodieIOException("Unsupported zero copy bootstrap registry version " + version + " in " + snapshot);
+        throw new HoodieIOException("Unsupported zero copy bootstrap registry version " + version + " in " + source);
       }
-      Map<String, Map<String, Map<String, String>>> result = new HashMap<>();
-      for (String key : new String[] {PARTITIONS_KEY, UNREGISTERED_KEY}) {
-        @SuppressWarnings("unchecked")
-        Map<String, Map<String, String>> section = (Map<String, Map<String, String>>) content.get(key);
-        result.put(key, section == null ? Collections.emptyMap() : section);
-      }
-      return result;
+      return content;
     } catch (IOException e) {
-      throw new HoodieIOException("Failed to read zero copy bootstrap registry " + snapshot, e);
+      throw new HoodieIOException("Failed to read zero copy bootstrap registry in " + source, e);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, String> section(Map<String, Object> content, String key) {
+    Map<String, Map<String, String>> section = (Map<String, Map<String, String>>) content.get(key);
+    return section == null ? Collections.emptyMap() : flatten(section);
   }
 
   private static Map<String, String> flatten(Map<String, Map<String, String>> nested) {

@@ -811,6 +811,259 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * Once the last partition is unregistered, nothing of zero copy bootstrap is left in the table, and it takes what the
+   * registered partitions did not allow. The unregistered files are still never deleted, and time travel to before the
+   * unregistration still fails.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRestrictionsEndWithLastUnregistration(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    List<StoragePathInfo> hiveFiles = givenRegisteredAndNativePartition(tablePath, hivePath, metadataEnabled, false);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 201);
+    writeHivePartition(hivePath, "datestr=2022-01-03", 301);
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-02");
+    String beforeUnregistration = lastCompletedCommit(tablePath);
+
+    unregister(tablePath, metadataEnabled, REGISTERED_PARTITION);
+    assertZeroCopyBootstrapEnabled(tablePath, hivePath);
+    HoodieTableMetaClient plannedBefore = reloadMetaClient(tablePath);
+    plannedBefore.getActiveTimeline();
+    unregister(tablePath, metadataEnabled, "datestr=2022-01-02");
+    assertZeroCopyBootstrapRemoved(tablePath);
+    // a query planned before would leave out the partition that its timeline still has
+    Exception stale = assertThrows(Exception.class, () -> ZeroCopyBootstrapRegistry.load(plannedBefore));
+    assertTrue(rootCauseMessage(stale).contains("unregistered concurrently"), rootCauseMessage(stale));
+
+    // before the replaced file groups are cleaned
+    writeRows(tablePath, metadataEnabled, metadataEnabled, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+    assertEquals(metadataEnabled, reloadMetaClient(tablePath).getTableConfig().getMetadataPartitions().contains("column_stats"));
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2);
+    assertIds(readWithDataSkipping(tablePath).where("id > 0"), 1, 2);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, metadataEnabled))) {
+      HoodieCleanMetadata cleanMetadata = client.clean();
+      if (metadataEnabled) {
+        List<String> cleaned = cleanMetadata.getPartitionMetadata().get(REGISTERED_PARTITION).getSuccessDeleteFiles();
+        assertEquals(parquetFileCount(hiveFiles), cleaned.size(), cleaned.toString());
+        assertTrue(metadataTableFiles(tablePath, REGISTERED_PARTITION).isEmpty());
+        assertTrue(metadataTableFiles(tablePath, "datestr=2022-01-02").isEmpty());
+      }
+    }
+    assertHiveFilesExist(hiveFiles);
+    assertTrue(storage.exists(new StoragePath(hivePath, "datestr=2022-01-02")));
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2);
+
+    Exception timeTravel = assertThrows(Exception.class, () -> sparkSession.read().format("hudi")
+        .option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
+        .option("as.of.instant", beforeUnregistration).load(tablePath).collectAsList());
+    assertTrue(rootCauseMessage(timeTravel).contains("Time travel to " + beforeUnregistration + " is not supported"), rootCauseMessage(timeTravel));
+
+    JobConf jobConf = new JobConf(storageConf.unwrapAs(Configuration.class));
+    FileInputFormat.setInputPaths(jobConf, new Path(tablePath, "datestr=2026-10-01"));
+    HoodieParquetInputFormat inputFormat = new HoodieParquetInputFormat();
+    inputFormat.setConf(jobConf);
+    assertEquals(1, inputFormat.listStatus(jobConf).length);
+    ZeroCopyBootstrapRegistry.validateReadable(reloadMetaClient(tablePath).getTableConfig(), "Flink");
+
+    if (!metadataEnabled) {
+      // registering starts over; a partition just unregistered would reuse the replaced file ids
+      Exception e = assertThrows(Exception.class, () -> register(tablePath, tableSchema(tablePath), false, false, hivePath, "datestr=2022-01-02"));
+      assertTrue(rootCauseMessage(e).contains("was unregistered at"), rootCauseMessage(e));
+      register(tablePath, tableSchema(tablePath), false, false, hivePath, "datestr=2022-01-03");
+      assertZeroCopyBootstrapEnabled(tablePath, hivePath);
+      assertIds(readTable(tablePath, false), 1, 2, 301);
+      unregister(tablePath, false, "datestr=2022-01-03");
+      assertZeroCopyBootstrapRemoved(tablePath);
+    }
+    Map<String, String> bucketIndex = new HashMap<>();
+    bucketIndex.put("hoodie.index.type", HoodieIndex.IndexType.BUCKET.name());
+    bucketIndex.put("hoodie.bucket.index.num.buckets", "2");
+    writeRows(tablePath, metadataEnabled, false, "insert", SaveMode.Append, bucketIndex, RowFactory.create(3, "carol", "2026-10-03"));
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2, 3);
+    if (metadataEnabled) {
+      addColumnWithSchemaOnRead(tablePath);
+      assertTrue(tableSchema(tablePath).contains("extra"));
+    }
+  }
+
+  /**
+   * A restore to before the unregistrations registers the partitions again as of then, also when the registry was
+   * removed, the replaced file groups cleaned and another metadata index built since.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRestoreBringsBackUnregisteredPartitions(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 201);
+    writeHivePartition(hivePath, "datestr=2022-01-03", 301);
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-01");
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-02");
+    String registered = lastCompletedCommit(tablePath);
+    savepoint(tablePath, metadataEnabled);
+
+    // the registry before the last unregistration no longer has the first partition, and has one registered later
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-03");
+    unregister(tablePath, metadataEnabled, "datestr=2022-01-01");
+    unregister(tablePath, metadataEnabled, "datestr=2022-01-02", "datestr=2022-01-03");
+    assertZeroCopyBootstrapRemoved(tablePath);
+    writeRows(tablePath, metadataEnabled, metadataEnabled, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, metadataEnabled))) {
+      client.clean();
+    }
+
+    if (metadataEnabled) {
+      List<HoodieInstant> timeline = reloadMetaClient(tablePath).getActiveTimeline().getInstants();
+      try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), true, true))) {
+        Exception e = assertThrows(Exception.class, () -> client.restoreToSavepoint(registered));
+        assertTrue(rootCauseMessage(e).contains("Disable these metadata indexes"), rootCauseMessage(e));
+      }
+      assertEquals(timeline, reloadMetaClient(tablePath).getActiveTimeline().getInstants(), "nothing is rolled back");
+    }
+    restore(tablePath, metadataEnabled, registered);
+    assertZeroCopyBootstrapEnabled(tablePath, hivePath);
+    assertEquals(new HashSet<>(Arrays.asList("datestr=2022-01-01", "datestr=2022-01-02")),
+        ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).getPartitionPaths());
+    assertIds(readTable(tablePath, metadataEnabled), 1, 101, 102, 201);
+    if (metadataEnabled) {
+      assertEquals(Collections.singleton("files"), reloadMetaClient(tablePath).getTableConfig().getMetadataPartitions());
+      assertFalse(metadataTableFiles(tablePath, "datestr=2022-01-01").isEmpty(), "entries that were cleaned are back");
+    }
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Append, RowFactory.create(3, "carol", "2026-10-03"));
+    assertIds(readTable(tablePath, metadataEnabled), 1, 3, 101, 102, 201);
+  }
+
+  /**
+   * A restore to before the first registration leaves nothing of zero copy bootstrap behind, whether or not every
+   * partition was unregistered since.
+   */
+  @ParameterizedTest
+  @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+  public void testRestoreToBeforeFirstRegistration(boolean metadataEnabled, boolean unregisterAll) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 201);
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    // the metadata table cannot be restored to the first commit of a table
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+    String beforeRegistration = lastCompletedCommit(tablePath);
+    savepoint(tablePath, metadataEnabled);
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-01");
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, "datestr=2022-01-02");
+    unregister(tablePath, metadataEnabled, "datestr=2022-01-01");
+    if (unregisterAll) {
+      unregister(tablePath, metadataEnabled, "datestr=2022-01-02");
+    }
+
+    restore(tablePath, metadataEnabled, beforeRegistration);
+    assertZeroCopyBootstrapRemoved(tablePath);
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2);
+    writeRows(tablePath, metadataEnabled, metadataEnabled, SaveMode.Append, RowFactory.create(3, "carol", "2026-10-03"));
+    assertIds(readTable(tablePath, metadataEnabled), 1, 2, 3);
+  }
+
+  /**
+   * If the process dies after the last unregistration commits, the table stays restricted until the next write, or
+   * registration, removes what is left.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testInterruptedRemovalIsFinishedLater(boolean byRegistration) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 201);
+    unregister(tablePath, true, REGISTERED_PARTITION);
+    // as the commit left it
+    String unregistration = lastCompletedCommit(tablePath);
+    setSourceBasePath(tablePath, hivePath);
+    Properties enabled = new Properties();
+    enabled.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
+    HoodieTableConfig.update(storage, reloadMetaClient(tablePath).getMetaPath(), enabled);
+    ZeroCopyBootstrapRegistry.empty().withoutPartitions(Collections.singletonList(REGISTERED_PARTITION), unregistration)
+        .write(reloadMetaClient(tablePath), unregistration);
+    assertTrue(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).isEverythingUnregistered());
+    assertIds(readTable(tablePath, true), 1);
+
+    if (byRegistration) {
+      register(tablePath, tableSchema(tablePath), true, false, hivePath, "datestr=2022-01-02");
+      assertZeroCopyBootstrapEnabled(tablePath, hivePath);
+      assertIds(readTable(tablePath, true), 1, 201);
+    } else {
+      writeRows(tablePath, true, true, SaveMode.Append, RowFactory.create(2, "bob", "2026-10-02"));
+      assertZeroCopyBootstrapRemoved(tablePath);
+      assertIds(readTable(tablePath, true), 1, 2);
+    }
+  }
+
+  /**
+   * A registration that started before the last partition was unregistered fails at commit: the table properties are
+   * gone, so its partitions would be invisible.
+   */
+  @Test
+  public void testRegistrationFailsWhenLastPartitionIsUnregisteredConcurrently() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 201);
+    AtomicBoolean unregistered = new AtomicBoolean();
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient(context, writeConfig(tablePath, tableSchema(tablePath), true, false)) {
+      @Override
+      public String startCommit(String actionType, HoodieTableMetaClient metaClient) {
+        if (unregistered.compareAndSet(false, true)) {
+          unregister(tablePath, true, REGISTERED_PARTITION);
+        }
+        return super.startCommit(actionType, metaClient);
+      }
+    }) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Collections.singletonList("datestr=2022-01-02")));
+      assertTrue(rootCauseMessage(e).contains("was unregistered concurrently"), rootCauseMessage(e));
+    }
+    assertZeroCopyBootstrapRemoved(tablePath);
+    register(tablePath, tableSchema(tablePath), true, false, hivePath, "datestr=2022-01-02");
+    assertIds(readTable(tablePath, true), 1, 201);
+  }
+
+  private void unregister(String tablePath, boolean metadataEnabled, String... partitions) {
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, false))) {
+      ZeroCopyBootstrapPartitionRegistrar.unregister(client, Arrays.asList(partitions));
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private void savepoint(String tablePath, boolean metadataEnabled) throws Exception {
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false))) {
+      client.savepoint("user", "comment");
+    }
+  }
+
+  private void restore(String tablePath, boolean metadataEnabled, String instantTime) throws Exception {
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false))) {
+      client.restoreToSavepoint(instantTime);
+    }
+  }
+
+  private void assertZeroCopyBootstrapEnabled(String tablePath, String hivePath) {
+    HoodieTableConfig tableConfig = reloadMetaClient(tablePath).getTableConfig();
+    assertTrue(tableConfig.isRegisterOnlyBootstrapEnabled());
+    assertEquals(new StoragePath(hivePath), new StoragePath(tableConfig.getBootstrapBasePath().get()));
+  }
+
+  private void assertZeroCopyBootstrapRemoved(String tablePath) throws IOException {
+    HoodieTableConfig tableConfig = reloadMetaClient(tablePath).getTableConfig();
+    assertFalse(tableConfig.contains(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE));
+    assertFalse(tableConfig.contains(HoodieTableConfig.BOOTSTRAP_BASE_PATH));
+    assertFalse(storage.exists(new StoragePath(tablePath, HoodieTableMetaClient.REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH)));
+  }
+
+  /**
    * An unregistering writer that would build another metadata index is rejected before the commit starts.
    */
   @Test
