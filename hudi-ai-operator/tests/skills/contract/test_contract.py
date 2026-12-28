@@ -23,6 +23,7 @@ import decimal
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -234,7 +235,7 @@ class HelperTest(unittest.TestCase):
     def test_redact(self):
         cases = {
             "s3a://" + FAKE_KEY_ID + ":secret@bucket/x": "s3a://***@bucket/x",
-            "s3://u:pa/ss@b/t": "s3://u:pa/ss@b/t",
+            "s3://u:pa/ss@b/t": "s3://***@b/t",
             "hdfs://nn/data/x@archive": "hdfs://nn/data/x@archive",
             "s3://u:p@ss@b/t": "s3://***@b/t",
             "abfss://c@a.dfs.core.windows.net/t?sv=2020&sig=xyz":
@@ -254,6 +255,13 @@ class HelperTest(unittest.TestCase):
             "api_key=S apikey=S": "api_key=*** apikey=***",
             "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----": "***",
             "key " + FAKE_KEY_ID + " used": "key *** used",
+            "s3a://" + FAKE_KEY_ID + ":wJalrXUtn/FEMI@bucket/t": "s3a://***@bucket/t",
+            "hdfs://nn:8020/data/x@archive": "hdfs://nn:8020/data/x@archive",
+            "Authorization: Basic dXNlcjpwYXNz": "Authorization: *** ***",
+            "header Basic dXNlcjpwYXNz": "header Basic ***",
+            "fs.azure.sas.c.a=sig=abc&sv=1": "fs.azure.sas.c.a=***&sv=1",
+            "sig=abc&sv=1": "sig=***&sv=1",
+            "run --password hunter2 --path /t": "run --password *** --path /t",
             "s3://bucket/table": "s3://bucket/table",
             "design.size=5": "design.size=5",
             "basic compaction": "basic compaction",
@@ -355,15 +363,79 @@ class HelperTest(unittest.TestCase):
         assert_contract(out, code)
         self.assertEqual(out["rows"], [["1.0"]])
 
-    def test_secret_pairs_and_dict_values_are_masked(self):
+    def test_secret_pairs_are_masked(self):
         rows = [["fs.s3a.secret.key", "SEKRET1"], ["hoodie.table.name", "t"],
-                ["conf", {"aws_secret_access_key": "SEKRET2", "region": "us"}]]
+                ["fs.s3a.encryption.key", "SEKRET2"], ["parquet.encryption.key.list", "SEKRET3"],
+                ["fs.azure.sas.c.a.blob.core.windows.net", "SEKRET4"]]
         out, code = run_tool(lambda a: lt.result(["property", "value"], rows,
                                                  secret_pairs=("property", "value")))
         assert_contract(out, code)
         self.assertNotIn("SEKRET", json.dumps(out))
         self.assertEqual(out["rows"][1], ["hoodie.table.name", "t"])
-        self.assertEqual(out["rows"][2][1]["region"], "us")
+
+    def test_struct_values_are_data(self):
+        struct = {"input_tokens": 12, "token_count": 3, "secret_santa": "bob"}
+        out, code = run_tool(lambda a: lt.result(["s"], [[struct]]))
+        assert_contract(out, code)
+        self.assertEqual(out["rows"][0][0], struct)
+
+    def test_rows_must_be_sequences(self):
+        for rows in ([{"id": 1}], ["ab"], [1]):
+            with self.subTest(rows=rows):
+                out, code = run_tool(lambda a, rows=rows: lt.result(["id"], rows))
+                assert_contract(out, code)
+                self.assertEqual(out["error"]["code"], "TOOL_ERROR")
+
+    def test_blank_call_and_unicode_digits_are_refused(self):
+        with self.assertRaises(ValueError):
+            lt.ToolError("TOOL_ERROR", "m", "r", call=" ")
+        with self.assertRaises(ValueError):
+            lt.gap("c", "apache/hudi#\u0661\u0662", "d")
+        with self.assertRaises(lt.argparse.ArgumentTypeError):
+            lt.instant_time("\uff12" * 14)
+
+    def test_secret_arguments_are_not_echoed(self):
+        parser = lt.Parser(prog="sample_tool.py")
+        out, code = run_tool(lambda a: lt.result(["x"], []),
+                             ["--secret-key", "SEKRET1", "--password", "SEKRET2"], parser)
+        assert_contract(out, code)
+        self.assertEqual(out["error"]["code"], "INVALID_ARGUMENT")
+        self.assertNotIn("SEKRET", json.dumps(out))
+
+    def test_non_utf8_text_is_valid_json_text(self):
+        out, code = run_tool(lambda a: lt.result(["x"], [], warnings=["bad \udcff byte"]))
+        assert_contract(out, code)
+        self.assertNotIn("\\udc", json.dumps(out, ensure_ascii=False))
+        "".join(out["warnings"]).encode("utf-8")
+
+    def test_the_real_stdout_holds_only_the_json(self):
+        script = ("import os, sys\nsys.path.insert(0, %r)\nimport lakehouse_tool as lt\n"
+                  "def execute(args):\n    os.write(1, b'native noise\\n')\n"
+                  "    print('python noise')\n    return lt.result(['x'], [[1]])\n"
+                  "code = lt.run('sample_tool', lt.Parser(prog='t'), execute, [])\n"
+                  "print('after')\nsys.exit(code)\n" % str(Path(lt.__file__).parent))
+        done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                              check=False)
+        lines = done.stdout.splitlines()
+        self.assertEqual(len(lines), 2, done.stdout)
+        assert_contract(json.loads(lines[0]), done.returncode)
+        self.assertEqual(lines[1], "after")
+        self.assertIn("native noise", done.stderr)
+        self.assertIn("python noise", done.stderr)
+
+    def test_hudi_defaults_conf_is_not_read_as_table_properties(self):
+        seen = {}
+
+        def open_table(path, options):
+            seen["conf"] = os.environ.get("HUDI_CONF_DIR")
+            return mock.Mock()
+        fake = mock.Mock()
+        fake.HudiTable.side_effect = open_table
+        with mock.patch.dict(sys.modules, {"hudi": fake}), \
+                mock.patch.dict(os.environ, {"HUDI_CONF_DIR": "/conf"}):
+            lt.open_hudi_table("/t")
+            self.assertEqual(os.environ["HUDI_CONF_DIR"], "/conf")
+        self.assertIsNone(seen["conf"])
 
     def test_data_values_are_not_over_redacted(self):
         values = ["struct<password:string>", "basic compaction", "s3://b/t?versionId=3"]
@@ -429,19 +501,23 @@ class HeaderTest(unittest.TestCase):
             self.HEAD: [],
             h("data", "Hudi, Iceberg", "python, spark", "yes"): [],
             h("data-action", "Iceberg", "spark", "yes"): [],
-            "": ["no '# Tool:' header"],
+            "": [],
+            self.MAIN: ["no '# Tool:' header"],
             "#!/usr/bin/env python3\n# Licensed\n\n" + self.HEAD: [],
             self.HELPER_HEAD: [],
             "# Tool helper:\n": ["malformed"],
             self.HEAD + self.HELPER_HEAD: ["2 header lines"],
-            "x = 1\n" + self.HEAD: ["no '# Tool:' header"],
+            "x = 1\n" + self.HEAD + self.MAIN: ["no '# Tool:' header"],
+            "x = 1\n": [],
+            "#!/usr/bin/env python3\nx = 1\n": ["no '# Tool:' header"],
+            "import sys\nsys.exit(main())\n": ["no '# Tool:' header"],
             h("data-action", "Hudi", "spark", "no"): ["benefits from Spark"],
             "# Tool: metadata | Formats: Hudi | Backends: python\n": ["malformed"],
             h("metadata", "Hudi", "python, spark", "no"): ["python only"],
             h("data", "Hudi", "python", "no"): ["benefits from Spark"],
             h("data-action", "Hudi", "python", "yes"): ["spark back end"],
             self.HEAD + self.HEAD: ["2 header lines"],
-            '"""Doc."""\n' + self.HEAD: ["no '# Tool:' header"],
+            '"""Doc."""\n' + self.HEAD + self.MAIN: ["no '# Tool:' header"],
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -460,14 +536,14 @@ class HeaderTest(unittest.TestCase):
             Path(root, "b", "scripts", headers.HELPER).write_text(self.HELPER_HEAD + "two = 2\n")
             Path(root, "a", "scripts", "run.sh").write_text("#!/bin/sh\n")
             Path(root, "a", "scripts", "notes.txt").write_text("text\n")
-            Path(root, "a", "scripts", "bad.py").write_bytes(b"\xff\xfe x = 1\n")
+            Path(root, "a", "scripts", "bad.py").write_bytes(
+                b"\xff\xfe x = 1\nif __name__ == '__main__':\n    pass\n")
             found = headers.problems(root)
-        self.assertEqual(len(found), 5, found)
+        self.assertEqual(len(found), 4, found)
         self.assertIn("a/scripts/bad.py: no '# Tool:' header", found[0])
         self.assertIn("a/scripts/run.sh: a runnable file", found[1])
         self.assertIn("b/scripts/tool.py: no '# Tool:' header", found[2])
-        self.assertIn("c/scripts/tool.py: no '# Tool:' header", found[3])
-        self.assertIn("differ", found[4])
+        self.assertIn("differ", found[3])
 
     def test_tools_are_found_however_they_start(self):
         bodies = ["if __name__=='__main__':\n    pass\n",
@@ -484,6 +560,23 @@ class HeaderTest(unittest.TestCase):
             found = headers.problems(root)
         self.assertEqual(len(found), len(bodies), found)
         self.assertNotIn("helper.py", " ".join(found))
+
+    def test_a_tool_needs_the_helper_beside_it_and_a_bom_is_allowed(self):
+        with tempfile.TemporaryDirectory() as root:
+            scripts = Path(root, "s", "scripts")
+            scripts.mkdir(parents=True)
+            (scripts / "tool.py").write_text("\ufeff" + self.HEAD + "import lakehouse_tool\n",
+                                             encoding="utf-8")
+            found = headers.problems(root)
+            self.assertEqual(len(found), 1, found)
+            self.assertIn("no copy of it", found[0])
+            (scripts / headers.HELPER).write_text(self.HELPER_HEAD)
+            self.assertEqual(headers.problems(root), [])
+
+    def test_nothing_to_check_fails(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(headers.main(["check", root]), 1)
+            self.assertEqual(headers.main(["check", str(Path(root, "missing"))]), 1)
 
     def test_repository_tools_have_headers(self):
         self.assertEqual(headers.problems(HERE.parents[2] / "skills"), [])
