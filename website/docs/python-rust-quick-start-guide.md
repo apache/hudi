@@ -1,18 +1,19 @@
 ---
 title: "Python/Rust Quick Start"
 toc: true
-last_modified_at: 2026-12-14T00:00:00-08:00
+last_modified_at: 2026-12-27T00:00:00-08:00
 ---
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-[hudi-rs](https://github.com/apache/hudi-rs) is the native Rust implementation of Apache Hudi with Python bindings.
-With `pip install hudi`, a single Python process creates Hudi tables and upserts, updates and deletes rows in them,
-with no JVM and no Spark, and the same tables are read by Spark, Trino, DuckDB, Polars, DataFusion and every other
-engine supporting Hudi. Upserts, updates and deletes stay under a second on a single node as tables grow into the
-millions of rows. Every write maintains the table's metadata table and record-level index, so updating or deleting
-a handful of rows in a large table costs a few index lookups and the rewrite of the file groups that hold those
-rows, not a scan of the table.
+hudi-rs (`pip install hudi` / `cargo add hudi`) reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.
+
+[hudi-rs](https://github.com/apache/hudi-rs) is the native Rust implementation of Apache Hudi, with Python and C++
+bindings. Polars, through Arrow, and DataFusion query the same tables. Every write maintains the table's metadata
+table and record-level index, so updating or deleting a handful of rows in a large table costs a few index lookups and
+the rewrite of the file groups that hold those rows, not a scan of the table. A Merge-on-Read table appends log files
+instead of rewriting file groups: in the [benchmark below](#use-cases-and-numbers), on tables of up to 10 million
+rows, upsert and delete commits average under a second on a single node.
 
 This page gets you from `pip install` to a table you can upsert into, delete from, and read incrementally, then
 shows how to query it from Python, Rust, DuckDB, Polars, and DataFusion.
